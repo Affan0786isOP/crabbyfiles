@@ -157,6 +157,41 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Open an http(s) URL in the system browser (`xdg-open` on
+/// Linux, `ShellExecuteW` on Windows, NSWorkspace on macOS).
+/// Only http/https URLs are accepted, so a caller can never
+/// smuggle a local file or custom-scheme handler through here.
+pub fn open_url(url: &str) -> io::Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http(s) URLs can be opened",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows_open_path(Path::new(url))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::open_url(url)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no browser opener on this OS",
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Linux
 // ---------------------------------------------------------------------------

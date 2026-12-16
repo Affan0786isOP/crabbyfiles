@@ -14,14 +14,21 @@
 //!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
 //! - [`search`] — find-all / next / prev over extracted text
-//! - [`annotations`] — highlights + notes (page + rect in
-//!   points) persisted to a sidecar JSON next to the PDF,
-//!   with move/recolor/duplicate/undo editing
+//! - [`annotations`] — highlights, underlines, strikeouts,
+//!   free-text boxes + notes (page + rect in points) persisted
+//!   to a sidecar JSON next to the PDF, with author/resolved
+//!   review state, move/recolor/duplicate/undo editing and
+//!   markdown export
+//! - [`forms`] — AcroForm field parsing, validated filling,
+//!   XFDF/FDF export and XFDF import
+//! - [`extract`] — layout-aware text extraction: positioned
+//!   runs grouped into lines/words in reading order
 //! - [`bake`] — write annotations into the PDF as real /Annots
 //!   (incremental update) and import existing /Annots for editing
 //! - [`recent`] — recent files with last-read page
-//! - [`print`] — print settings model + page-range parsing
-//!   (spooler integration is a later platform slice)
+//! - [`print`] — print settings + page-range parsing + full
+//!   job planning (odd/even, reverse, collation, booklet
+//!   imposition, N-up; spooler is a later platform slice)
 //! - [`sample`] — generated 3-page sample PDF for first run,
 //!   tests and screenshot QA
 //! - [`json`] — own minimal JSON for the sidecar files
@@ -31,6 +38,8 @@ pub mod annotations;
 pub mod bake;
 pub mod cmap;
 pub mod document;
+pub mod extract;
+pub mod forms;
 pub mod json;
 pub mod outline_nav;
 pub mod print;
@@ -46,12 +55,14 @@ pub use annotations::{
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use document::{Document, OpenError};
+pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
+pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
     OutlineRow,
 };
-pub use print::PrintSettings;
+pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::OutlineItem;
 pub use search::{SearchHit, SearchOptions, SearchSession};

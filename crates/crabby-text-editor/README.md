@@ -24,6 +24,33 @@ cargo run -p crabby-text-editor -- [FILE...]
   Model: `src/outline.rs` (`Document::outline`, `minimap_rows`).
 - Themes cycle Light → Dark → Glass (`Theme` button,
   `CRABBY_EDIT_THEME=light|dark|glass`).
+- **Multi-cursor** (`src/multicursor.rs`): Ctrl+Shift+D adds the
+  next occurrence of the selection/word, Ctrl+Shift+L selects all
+  occurrences, Ctrl+Alt+Up/Down adds a cursor above/below,
+  Alt+click adds a caret, Esc collapses. Typing, Enter,
+  Backspace/Delete and Left/Right apply at every cursor as one
+  undo step; extra selections/carets are painted and the status
+  bar shows the cursor count.
+- **Code folding** (`src/folding.rs`): brace blocks (strings/
+  comments skipped), Python/YAML indentation, Markdown headings
+  and `#region` markers. Ctrl+Shift+[ folds at the caret,
+  Ctrl+Shift+] unfolds, gutter chevrons toggle, folded blocks show
+  a `⋯ N lines` chip, and jumping into a folded block unfolds its
+  ancestors. Lexical, not a parser. The module also carries the
+  minimap viewport/click mapping used by the strip.
+- **Snippets** (`src/snippets.rs`): VS Code body syntax
+  (`$1`, `${1:default}`, `${1|a,b|}` choices, mirrors, `$0`,
+  `$TM_FILENAME` variables, escapes; regex transforms are kept
+  literal with a warning, not mangled). Built-ins per language;
+  type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and press
+  Tab, then Tab through placeholders.
+- **Encoding + line endings** (`src/encoding.rs`): BOM detection
+  for UTF-8/UTF-16LE/BE/UTF-32LE/BE, BOM-less UTF-16 heuristic,
+  Windows-1252 fallback for legacy files (CJK encodings are not
+  guessed). The detected encoding and LF/CRLF/CR ending are shown
+  in the status bar and preserved on save — a UTF-16LE PowerShell
+  script stays UTF-16LE. Repaired bytes and unrepresentable
+  characters are reported, never silent.
 
 ## Agent API
 

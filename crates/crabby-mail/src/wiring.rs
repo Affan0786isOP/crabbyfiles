@@ -2,13 +2,21 @@
 //! source, IMAP sync, and the SMTP offline outbox.
 //!
 //! Credential rules (enforced here, not left to the UI):
-//! - A password is held only in memory for the session
-//!   ([`SessionVault`]) or read once from the
-//!   `CRABBY_MAIL_PASSWORD` environment variable at startup. It
-//!   is never written to the JSON store, never logged, and its
-//!   `Debug` output is redacted. There is no OS keychain backend
-//!   yet; the UI labels the source honestly instead of implying
-//!   one exists.
+//! - A password is held in memory for the session
+//!   ([`SessionVault`]), read once from `CRABBY_MAIL_PASSWORD`,
+//!   or — only when the user opts in — stored in the OS
+//!   keychain (`crate::keychain`: Secret Service / Credential
+//!   Manager / macOS Keychain, no file fallback). It is never
+//!   written to the JSON store or logged, and its `Debug`
+//!   output is redacted. The UI labels the source honestly.
+//! - OAuth accounts authenticate with SASL XOAUTH2 (IMAP +
+//!   SMTP). The refresh token lives in the OS keychain, the
+//!   access token in memory only, refreshed proactively before
+//!   a cycle; `invalid_grant` clears the credential and asks
+//!   for a fresh sign-in instead of retrying forever. Provider
+//!   sign-in itself is `crate::oauth::OAuthFlow` (loopback
+//!   redirect + PKCE); it completes only with a configured
+//!   client id (see docs/CRABBY_MAIL_OAUTH.md).
 //! - Account setup refuses plaintext (`TlsMode::None`) server
 //!   configs outright, matching the protocol layer's refusal to
 //!   send credentials unencrypted.
@@ -17,25 +25,29 @@
 //!   Offline (network) or Failed with the server's scrubbed
 //!   error text, and queued mail stays queued.
 //!
-//! Sent mail is APPENDed to the server Sent folder after the
-//! SMTP drain (best-effort: delivery already happened, failures
-//! surface as warnings), and [`IdleWatch`] + [`idle_round`]
-//! drive IDLE push-triggered resync with a labeled polling
-//! fallback when the server has no IDLE. The protocol layer also
-//! implements EXPUNGE and CONDSTORE flag sync (not yet driven by
-//! this wiring's sync cycle). Password / app-password auth is
-//! what the dialog offers; XOAUTH2 SASL exists in the protocol
-//! layer and the OAuth2 flow is designed in `crate::oauth`
-//! (needs a registered client id + keychain storage before it
-//! can be offered).
+//! One cycle: incremental multi-folder IMAP sync (CONDSTORE
+//! flag refresh, expunge reconciliation, UIDVALIDITY relabel —
+//! see `protocol::sync_with_client_auth`), SMTP outbox drain,
+//! APPEND of sent mail to the server Sent folder via a
+//! persisted pending-append queue (retried with backoff,
+//! Message-ID dedupe before re-APPEND, TRYCREATE recovery),
+//! and upload of changed compose drafts to server Drafts
+//! (replacing the previous server copy). [`IdleWatch`] +
+//! [`run_idle_session`] drive a persistent IDLE connection
+//! (one login, re-IDLE rounds) with a labeled polling fallback
+//! when the server has no IDLE.
 
 use std::fmt;
 
+use crate::keychain::{oauth_refresh_key, password_key, SecretStore, KEYCHAIN_SERVICE};
 use crate::protocol::{
-    send_queued, send_queued_with_client, sync_account, sync_with_client, DrainReport, ImapClient,
-    MailError, QueueState, Secret, SmtpClient, SyncReport, Transport,
+    send_queued_auth, send_queued_with_client, sync_account_auth, sync_with_client_auth,
+    AuthCredential, DrainReport, ImapClient, ImapSearch, MailError, QueueState, Secret, SmtpClient,
+    SyncReport, Transport,
 };
-use crate::{is_valid_email, Account, MailStore, ServerConfig, SyncState, TlsMode};
+use crate::{
+    is_valid_email, Account, FolderKind, MailStore, PendingAppend, ServerConfig, SyncState, TlsMode,
+};
 
 /// Environment variable read once at startup for the account
 /// password / app password. Session-only; never persisted.
@@ -51,6 +63,14 @@ pub enum CredentialSourceKind {
     None,
     Environment,
     Session,
+    /// Password loaded from the OS keychain (user opted in).
+    Keychain,
+    /// OAuth sign-in; refresh token in the OS keychain, access
+    /// token in memory only.
+    OAuth,
+    /// OAuth sign-in held for this session only (keychain
+    /// unavailable or declined; sign-in repeats next launch).
+    OAuthSession,
 }
 
 impl CredentialSourceKind {
@@ -61,21 +81,49 @@ impl CredentialSourceKind {
                 "password from CRABBY_MAIL_PASSWORD (session only, not saved)"
             }
             CredentialSourceKind::Session => "password held for this session only (not saved)",
+            CredentialSourceKind::Keychain => "password from the OS keychain",
+            CredentialSourceKind::OAuth => {
+                "OAuth sign-in (refresh token in OS keychain, access token in memory)"
+            }
+            CredentialSourceKind::OAuthSession => {
+                "OAuth sign-in held for this session only (not saved)"
+            }
         }
     }
 }
 
-/// In-memory credential holder. The value is overwritten on
-/// clear/drop and never appears in `Debug`, logs, or the store.
+enum VaultCredential {
+    Password(String),
+    OAuth(Box<OAuthCredential>),
+}
+
+struct OAuthCredential {
+    provider: crate::oauth::OAuthProvider,
+    client_id: String,
+    tokens: crate::oauth::TokenSet,
+    refresh_in_keychain: bool,
+}
+
+/// In-memory credential holder: a password, or an OAuth token
+/// set. Values are overwritten on clear/drop and never appear
+/// in `Debug`, logs, or the store. Persistence, when the user
+/// opts in, goes only to the OS keychain (`crate::keychain`) —
+/// never to `mailbox.json`.
 pub struct SessionVault {
-    value: Option<String>,
+    credential: Option<VaultCredential>,
     kind: CredentialSourceKind,
+}
+
+impl Default for SessionVault {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl SessionVault {
     pub fn empty() -> Self {
         Self {
-            value: None,
+            credential: None,
             kind: CredentialSourceKind::None,
         }
     }
@@ -88,35 +136,89 @@ impl SessionVault {
     pub fn from_env_value(value: Option<String>) -> Self {
         match value {
             Some(v) if !v.is_empty() => Self {
-                value: Some(v),
+                credential: Some(VaultCredential::Password(v)),
                 kind: CredentialSourceKind::Environment,
             },
             _ => Self::empty(),
         }
     }
 
+    /// Hold a typed password for this session only.
     pub fn set_session(&mut self, value: String) {
         self.clear();
         if !value.is_empty() {
-            self.value = Some(value);
+            self.credential = Some(VaultCredential::Password(value));
             self.kind = CredentialSourceKind::Session;
         }
     }
 
+    /// Hold a password loaded from the OS keychain.
+    pub fn set_keychain_password(&mut self, value: String) {
+        self.clear();
+        if !value.is_empty() {
+            self.credential = Some(VaultCredential::Password(value));
+            self.kind = CredentialSourceKind::Keychain;
+        }
+    }
+
+    /// Hold an OAuth token set after provider sign-in (or after
+    /// loading the refresh token from the keychain, in which
+    /// case the access token starts empty and
+    /// [`SessionVault::ensure_fresh`] mints one before use).
+    pub fn set_oauth(
+        &mut self,
+        provider: crate::oauth::OAuthProvider,
+        client_id: String,
+        tokens: crate::oauth::TokenSet,
+        refresh_in_keychain: bool,
+    ) {
+        self.clear();
+        self.credential = Some(VaultCredential::OAuth(Box::new(OAuthCredential {
+            provider,
+            client_id,
+            tokens,
+            refresh_in_keychain,
+        })));
+        self.kind = if refresh_in_keychain {
+            CredentialSourceKind::OAuth
+        } else {
+            CredentialSourceKind::OAuthSession
+        };
+    }
+
     pub fn clear(&mut self) {
-        if let Some(mut v) = self.value.take() {
-            // Best-effort overwrite of the live buffer.
-            let bytes = unsafe { v.as_bytes_mut() };
-            for b in bytes.iter_mut() {
-                *b = 0;
+        match self.credential.take() {
+            Some(VaultCredential::Password(mut v)) => wipe(&mut v),
+            Some(VaultCredential::OAuth(mut cred)) => {
+                wipe(&mut cred.tokens.access_token);
+                if let Some(refresh) = cred.tokens.refresh_token.as_mut() {
+                    wipe(refresh);
+                }
             }
-            std::hint::black_box(&v);
+            None => {}
         }
         self.kind = CredentialSourceKind::None;
     }
 
     pub fn has_credential(&self) -> bool {
-        self.value.as_deref().is_some_and(|v| !v.is_empty())
+        match &self.credential {
+            Some(VaultCredential::Password(v)) => !v.is_empty(),
+            Some(VaultCredential::OAuth(cred)) => {
+                !cred.tokens.access_token.is_empty() || cred.tokens.can_refresh()
+            }
+            None => false,
+        }
+    }
+
+    pub fn is_oauth(&self) -> bool {
+        matches!(self.credential, Some(VaultCredential::OAuth(_)))
+    }
+
+    pub fn oauth_provider(&self) -> Option<crate::oauth::OAuthProvider> {
+        match &self.credential {
+            Some(VaultCredential::OAuth(cred)) => Some(cred.provider),
+            _ => None,
+        }
     }
 
     pub fn kind(&self) -> CredentialSourceKind {
@@ -127,13 +229,206 @@ impl SessionVault {
         }
     }
 
-    /// A fresh `Secret` for one connect attempt.
+    /// A fresh password `Secret` for one connect attempt.
+    /// `None` for OAuth credentials (use
+    /// [`SessionVault::auth_credential`]).
     pub fn secret(&self) -> Option<Secret> {
-        self.value
-            .as_ref()
-            .filter(|v| !v.is_empty())
-            .map(|v| Secret::new(v.clone()))
+        match &self.credential {
+            Some(VaultCredential::Password(v)) if !v.is_empty() => Some(Secret::new(v.clone())),
+            _ => None,
+        }
     }
+
+    /// The credential for one connect attempt, password or
+    /// XOAUTH2. `None` when an OAuth access token still has to
+    /// be minted by [`SessionVault::ensure_fresh`].
+    pub fn auth_credential(&self) -> Option<AuthCredential> {
+        match &self.credential {
+            Some(VaultCredential::Password(v)) if !v.is_empty() => {
+                Some(AuthCredential::password(v.clone()))
+            }
+            Some(VaultCredential::OAuth(cred)) if !cred.tokens.access_token.is_empty() => {
+                Some(AuthCredential::xoauth2(cred.tokens.access_token.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Refresh the OAuth access token when it is missing or
+    /// near expiry. Returns true when a refresh happened. On
+    /// `invalid_grant` the credential is cleared and the error
+    /// tells the user to sign in again — retrying a dead
+    /// refresh token forever would just hammer the provider.
+    /// A rotated refresh token is written back to the keychain
+    /// when it lives there.
+    pub fn ensure_fresh(
+        &mut self,
+        endpoint: &dyn crate::oauth::TokenEndpoint,
+        keychain: Option<&dyn SecretStore>,
+        email: &str,
+        now_unix: i64,
+    ) -> Result<bool, String> {
+        let Some(VaultCredential::OAuth(cred)) = &mut self.credential else {
+            return Ok(false);
+        };
+        if !cred.tokens.access_token.is_empty() && !cred.tokens.needs_refresh(now_unix) {
+            return Ok(false);
+        }
+        let provider = cred.provider;
+        let client_id = cred.client_id.clone();
+        let in_keychain = cred.refresh_in_keychain;
+        match crate::oauth::refresh_tokens(endpoint, &provider, &client_id, &cred.tokens, now_unix)
+        {
+            Ok(fresh) => {
+                let rotated = fresh.refresh_token.clone();
+                cred.tokens = fresh;
+                if in_keychain {
+                    if let (Some(store), Some(refresh)) = (keychain, rotated) {
+                        // Best-effort: the in-memory token works
+                        // either way; a keychain write failure
+                        // only means signing in again next launch
+                        // if the provider invalidated the old one.
+                        let _ = store.set(
+                            KEYCHAIN_SERVICE,
+                            &oauth_refresh_key(email, provider.id),
+                            &refresh,
+                        );
+                    }
+                }
+                Ok(true)
+            }
+            Err(e) if crate::oauth::is_invalid_grant(&e) => {
+                self.clear();
+                Err("OAuth sign-in expired or was revoked; open Account and sign in again.".into())
+            }
+            Err(e) => Err(format!("refreshing the OAuth access token failed: {e}")),
+        }
+    }
+
+    /// Load the account's credential from the OS keychain:
+    /// a remembered password, or an OAuth refresh token (the
+    /// access token is minted by `ensure_fresh` before the
+    /// first connect). Returns false when the keychain holds
+    /// nothing for this account. `client_id` is required for
+    /// OAuth accounts (refresh needs it); without one the
+    /// refresh token cannot be used and false is returned.
+    pub fn load_from_keychain(
+        &mut self,
+        store: &dyn SecretStore,
+        account: &Account,
+        client_id: Option<String>,
+    ) -> Result<bool, String> {
+        match &account.auth_method {
+            crate::AuthMethod::Password => {
+                match store.get(KEYCHAIN_SERVICE, &password_key(&account.email)) {
+                    Ok(Some(password)) => {
+                        self.set_keychain_password(password);
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            crate::AuthMethod::OAuth(provider_id) => {
+                let Some(provider) = crate::oauth::provider_by_id(provider_id) else {
+                    return Err(format!("unknown OAuth provider {provider_id:?}"));
+                };
+                let Some(client_id) = client_id.filter(|id| !id.trim().is_empty()) else {
+                    return Ok(false);
+                };
+                match store.get(
+                    KEYCHAIN_SERVICE,
+                    &oauth_refresh_key(&account.email, provider.id),
+                ) {
+                    Ok(Some(refresh)) => {
+                        self.set_oauth(
+                            provider,
+                            client_id,
+                            crate::oauth::TokenSet {
+                                access_token: String::new(),
+                                refresh_token: Some(refresh),
+                                expires_at_unix: 0,
+                                scope: String::new(),
+                            },
+                            true,
+                        );
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
+    }
+
+    /// Persist the held credential to the OS keychain (password
+    /// or OAuth refresh token). The caller surfaces errors
+    /// honestly; nothing is written anywhere else.
+    pub fn remember_in_keychain(
+        &mut self,
+        store: &dyn SecretStore,
+        email: &str,
+    ) -> Result<(), String> {
+        match &mut self.credential {
+            Some(VaultCredential::Password(value)) => {
+                store
+                    .set(KEYCHAIN_SERVICE, &password_key(email), value)
+                    .map_err(|e| e.to_string())?;
+                self.kind = CredentialSourceKind::Keychain;
+                Ok(())
+            }
+            Some(VaultCredential::OAuth(cred)) => {
+                let refresh = cred
+                    .tokens
+                    .refresh_token
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        "the provider issued no refresh token, so sign-in cannot be remembered"
+                            .to_string()
+                    })?;
+                store
+                    .set(
+                        KEYCHAIN_SERVICE,
+                        &oauth_refresh_key(email, cred.provider.id),
+                        refresh,
+                    )
+                    .map_err(|e| e.to_string())?;
+                cred.refresh_in_keychain = true;
+                self.kind = CredentialSourceKind::OAuth;
+                Ok(())
+            }
+            None => Err("no credential to remember".into()),
+        }
+    }
+
+    /// Delete this account's keychain entries (password and
+    /// OAuth refresh token). Used on disconnect; provider-side
+    /// revocation is `oauth::revoke_token` where supported.
+    pub fn forget_in_keychain(
+        store: &dyn SecretStore,
+        email: &str,
+        provider_id: Option<&str>,
+    ) -> Result<(), String> {
+        store
+            .delete(KEYCHAIN_SERVICE, &password_key(email))
+            .map_err(|e| e.to_string())?;
+        if let Some(provider_id) = provider_id {
+            store
+                .delete(KEYCHAIN_SERVICE, &oauth_refresh_key(email, provider_id))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn wipe(value: &mut String) {
+    // Best-effort overwrite of the live buffer.
+    let bytes = unsafe { value.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        *b = 0;
+    }
+    std::hint::black_box(&*value);
 }
 
 impl fmt::Debug for SessionVault {
@@ -365,6 +660,7 @@ impl AccountSetupForm {
             acc.email = email;
             acc.imap = Some(imap);
             acc.smtp = Some(smtp);
+            acc.auth_method = crate::AuthMethod::Password;
             // Configured, not connected: only a finished sync
             // cycle may claim Connected.
             acc.sync_state = SyncState::Offline;
@@ -580,7 +876,7 @@ impl SyncSession {
         if !has_credential {
             self.phase = SyncPhase::Ready;
             self.last_error = Some(
-                "No password available for this session. Open Account and enter it, or set CRABBY_MAIL_PASSWORD."
+                "No credential available for this session. Open Account to enter a password or sign in, or set CRABBY_MAIL_PASSWORD."
                     .into(),
             );
             return Err(self.last_error.clone().unwrap());
@@ -653,6 +949,10 @@ pub struct CycleOutcome {
     pub smtp_skipped_nothing_due: bool,
     /// Sent messages APPENDed to the server Sent folder.
     pub appended_to_sent: usize,
+    /// Compose drafts uploaded to the server Drafts folder.
+    pub uploaded_drafts: usize,
+    /// Sent messages still awaiting APPEND after this cycle.
+    pub pending_appends: usize,
 }
 
 impl CycleOutcome {
@@ -663,6 +963,12 @@ impl CycleOutcome {
                 "synced {} folders, {} new, {} already present",
                 sync.folders_synced, sync.imported, sync.already_present
             ));
+            if sync.removed > 0 {
+                parts.push(format!("{} removed by another client", sync.removed));
+            }
+            if sync.flags_refreshed > 0 {
+                parts.push(format!("{} flag update(s)", sync.flags_refreshed));
+            }
             if !sync.folder_errors.is_empty() {
                 parts.push(format!(
                     "{} folder(s) skipped: {}",
@@ -688,6 +994,18 @@ impl CycleOutcome {
         if self.appended_to_sent > 0 {
             parts.push(format!("filed {} in server Sent", self.appended_to_sent));
         }
+        if self.uploaded_drafts > 0 {
+            parts.push(format!(
+                "uploaded {} draft(s) to server Drafts",
+                self.uploaded_drafts
+            ));
+        }
+        if self.pending_appends > 0 {
+            parts.push(format!(
+                "{} sent message(s) still to file in server Sent",
+                self.pending_appends
+            ));
+        }
         if self.smtp_skipped_nothing_due {
             parts.push("Outbox empty, SMTP not contacted".into());
         }
@@ -710,11 +1028,288 @@ fn outcome_error(err: &MailError) -> CycleOutcome {
     }
 }
 
+fn merge_warning(outcome: &mut CycleOutcome, warning: Option<String>) {
+    if let Some(warning) = warning {
+        outcome.warning = Some(match outcome.warning.take() {
+            Some(existing) => format!("{existing}; {warning}"),
+            None => warning,
+        });
+    }
+}
+
+/// Queue sent raw messages for APPEND to server Sent.
+/// De-duplicated by Message-ID against entries already pending,
+/// so a re-run cycle never files the same message twice.
+pub fn enqueue_pending_appends(
+    store: &mut MailStore,
+    account_id: &str,
+    raw_messages: &[String],
+    now_unix: i64,
+) -> usize {
+    let mut queued = 0;
+    for raw in raw_messages {
+        let message_id = message_id_of_raw(raw);
+        if let Some(mid) = &message_id {
+            if store.pending_appends.iter().any(|q| {
+                q.account_id == account_id && q.message_id.as_deref() == Some(mid.as_str())
+            }) {
+                continue;
+            }
+        }
+        let id = format!(
+            "append-{}-{}",
+            now_unix,
+            store.pending_appends.len() + queued + 1
+        );
+        store.pending_appends.push(PendingAppend {
+            id,
+            account_id: account_id.to_string(),
+            folder_kind: FolderKind::Sent,
+            raw_message: raw.clone(),
+            message_id,
+            queued_unix: now_unix,
+            attempts: 0,
+            next_attempt_unix: now_unix,
+            last_error: None,
+        });
+        queued += 1;
+    }
+    queued
+}
+
+/// `Message-ID:` header value from a raw RFC 5322 message
+/// (header block only, unfolding not needed for our own ids).
+pub fn message_id_of_raw(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("message-id:") {
+            let value = line[line.len() - rest.len()..].trim();
+            let value = value.trim_matches(|c| c == '<' || c == '>');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Remote folder name for a system kind (special-use LIST
+/// mapping), falling back to the conventional name.
+fn remote_folder_name<T: Transport>(
+    client: &mut ImapClient<T>,
+    kind: FolderKind,
+    fallback: &str,
+) -> String {
+    client
+        .list_folders()
+        .ok()
+        .and_then(|folders| folders.into_iter().find(|f| f.kind == kind).map(|f| f.name))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// APPEND with TRYCREATE recovery: when the server refuses
+/// because the folder does not exist, CREATE it and retry once.
+/// The synchronizing literal means the body was never sent on
+/// the refused attempt.
+fn append_with_trycreate<T: Transport>(
+    client: &mut ImapClient<T>,
+    folder: &str,
+    flags: &crate::Flags,
+    raw: &[u8],
+) -> Result<crate::AppendResult, MailError> {
+    match client.append(folder, flags, None, raw) {
+        Ok(result) => Ok(result),
+        Err(e) if e.to_string().to_ascii_uppercase().contains("TRYCREATE") => {
+            client.create_folder(folder)?;
+            client.append(folder, flags, None, raw)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Attempt every due pending APPEND for the account on an
+/// authenticated client. Retries (attempts > 0) first search
+/// the target folder for the Message-ID: if a previous attempt
+/// actually landed before a crash/disconnect, the entry is
+/// retired instead of filing a duplicate. Failures back off
+/// and stay queued; the mail is already delivered, so this is
+/// never a send failure. Returns (filed, first warning).
+pub fn attempt_pending_appends<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    now_unix: i64,
+) -> (usize, Option<String>) {
+    let due_ids: Vec<String> = store
+        .pending_appends
+        .iter()
+        .filter(|q| q.account_id == account_id && q.is_due(now_unix))
+        .map(|q| q.id.clone())
+        .collect();
+    if due_ids.is_empty() {
+        return (0, None);
+    }
+    let sent_folder = remote_folder_name(client, FolderKind::Sent, "Sent");
+    let flags = crate::Flags {
+        read: true,
+        ..crate::Flags::default()
+    };
+    let mut filed = 0usize;
+    let mut first_warning = None;
+    for id in due_ids {
+        let Some(entry) = store.pending_appends.iter().find(|q| q.id == id).cloned() else {
+            continue;
+        };
+        // Dedupe on retry: already on the server?
+        if entry.attempts > 0 {
+            if let Some(mid) = &entry.message_id {
+                let already = client.select(&sent_folder).is_ok()
+                    && client
+                        .search(&ImapSearch {
+                            header_message_id: Some(mid.clone()),
+                            ..ImapSearch::default()
+                        })
+                        .map(|uids| !uids.is_empty())
+                        .unwrap_or(false);
+                if already {
+                    store.pending_appends.retain(|q| q.id != id);
+                    filed += 1;
+                    continue;
+                }
+            }
+        }
+        match append_with_trycreate(client, &sent_folder, &flags, entry.raw_message.as_bytes()) {
+            Ok(result) => {
+                store.pending_appends.retain(|q| q.id != id);
+                filed += 1;
+                // Label the local Sent copy with its server UID
+                // so expunge reconciliation can track it.
+                if let (Some(uid), Some(mid)) = (result.uid, &entry.message_id) {
+                    let remote = crate::RemoteFolder {
+                        name: sent_folder.clone(),
+                        delimiter: None,
+                        attributes: Vec::new(),
+                        kind: FolderKind::Sent,
+                    };
+                    let label = crate::imap_label(&remote, result.uid_validity, uid);
+                    if let Some(sent_local) = store
+                        .system_folder(account_id, FolderKind::Sent)
+                        .map(|f| f.id.clone())
+                    {
+                        if let Some(msg) = store.messages.iter_mut().find(|m| {
+                            m.account_id == account_id
+                                && m.folder_id == sent_local
+                                && m.message_id_header.as_deref() == Some(mid.as_str())
+                        }) {
+                            if !msg.labels.contains(&label) {
+                                msg.labels.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let warning =
+                    format!("sent mail could not be filed in server {sent_folder} yet: {e}");
+                if first_warning.is_none() {
+                    first_warning = Some(warning.clone());
+                }
+                if let Some(pending) = store.pending_appends.iter_mut().find(|q| q.id == id) {
+                    pending.attempts += 1;
+                    pending.next_attempt_unix =
+                        now_unix + PendingAppend::backoff_secs(pending.attempts);
+                    pending.last_error = Some(warning);
+                }
+            }
+        }
+    }
+    (filed, first_warning)
+}
+
+/// Upload changed compose drafts to the server Drafts folder.
+/// A draft whose revision was already uploaded is skipped; an
+/// edited draft APPENDs a fresh copy and best-effort removes
+/// the previous server copy (UID STORE \Deleted + UID EXPUNGE,
+/// UIDPLUS only — without it the old copy stays rather than
+/// expunging other clients' deleted mail). Returns
+/// (uploaded, first warning).
+pub fn upload_drafts_with_client<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    now_unix: i64,
+) -> (usize, Option<String>) {
+    let Some(account) = store.account(account_id).cloned() else {
+        return (0, None);
+    };
+    let draft_ids: Vec<String> = store
+        .drafts
+        .iter()
+        .filter(|d| {
+            d.account_id == account_id
+                && d.uploaded_revision != Some(d.revision)
+                && !(d.to.is_empty() && d.subject.trim().is_empty() && d.body.trim().is_empty())
+        })
+        .map(|d| d.id.clone())
+        .collect();
+    if draft_ids.is_empty() {
+        return (0, None);
+    }
+    let drafts_folder = remote_folder_name(client, FolderKind::Drafts, "Drafts");
+    let from = crate::Address::new(Some(&account.display_name), &account.email);
+    let mut uploaded = 0usize;
+    let mut first_warning = None;
+    for id in draft_ids {
+        let Some(draft) = store.drafts.iter().find(|d| d.id == id).cloned() else {
+            continue;
+        };
+        let old_uid = draft.remote_uid;
+        match client.append_draft(&drafts_folder, &draft, from.clone(), now_unix) {
+            Ok(result) => {
+                uploaded += 1;
+                if let Some(stored) = store.drafts.iter_mut().find(|d| d.id == id) {
+                    stored.remote_uid = result.uid;
+                    stored.remote_uid_validity = result.uid_validity;
+                    stored.uploaded_revision = Some(draft.revision);
+                }
+                // Replace: remove the previous server copy.
+                if let Some(old) = old_uid {
+                    if Some(old) != result.uid && client.supports_uidplus() {
+                        let deleted = crate::Flags {
+                            deleted: true,
+                            ..crate::Flags::default()
+                        };
+                        if client.select(&drafts_folder).is_ok()
+                            && client
+                                .store_flags(old, &deleted, &crate::Flags::default())
+                                .is_ok()
+                        {
+                            let _ = client.uid_expunge(&old.to_string());
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if first_warning.is_none() {
+                    first_warning = Some(format!(
+                        "draft could not be uploaded to server {drafts_folder}: {e}"
+                    ));
+                }
+            }
+        }
+    }
+    (uploaded, first_warning)
+}
+
 /// One full cycle over already-connected clients (the mock
 /// integration path): IMAP sync first, then drain due outbox
-/// entries through the authenticated SMTP client. A sync
-/// failure skips the send so queued mail is never half-tried
-/// against a link that just proved dead.
+/// entries through the authenticated SMTP client, APPEND sent
+/// mail, and upload drafts. A sync failure skips the send so
+/// queued mail is never half-tried against a link that just
+/// proved dead.
 pub fn perform_cycle_with_clients<T: Transport, U: Transport>(
     store: &mut MailStore,
     account_id: &str,
@@ -723,11 +1318,32 @@ pub fn perform_cycle_with_clients<T: Transport, U: Transport>(
     imap: &mut ImapClient<T>,
     smtp: Option<&mut SmtpClient<U>>,
 ) -> CycleOutcome {
-    let sync = match sync_with_client(
+    perform_cycle_auth_with_clients(
+        store,
+        account_id,
+        &AuthCredential::password(secret.expose().to_string()),
+        now_unix,
+        imap,
+        smtp,
+    )
+}
+
+/// Like [`perform_cycle_with_clients`], authenticating IMAP
+/// with a password or XOAUTH2 credential. The SMTP client must
+/// already be authenticated by the caller.
+pub fn perform_cycle_auth_with_clients<T: Transport, U: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+    imap: &mut ImapClient<T>,
+    smtp: Option<&mut SmtpClient<U>>,
+) -> CycleOutcome {
+    let sync = match sync_with_client_auth(
         store,
         account_id,
         imap,
-        secret,
+        auth,
         now_unix,
         SYNC_LIMIT_PER_FOLDER,
     ) {
@@ -749,43 +1365,92 @@ pub fn perform_cycle_with_clients<T: Transport, U: Transport>(
                 .collect();
             let drain = send_queued_with_client(store, account_id, client, now_unix);
             if !drain.failed_ids.is_empty() {
-                outcome.warning = QueueStatus::summarize(store, account_id, now_unix)
-                    .last_error
-                    .map(|e| format!("send failed, will retry: {e}"));
+                merge_warning(
+                    &mut outcome,
+                    QueueStatus::summarize(store, account_id, now_unix)
+                        .last_error
+                        .map(|e| format!("send failed, will retry: {e}")),
+                );
             }
             let sent_raws: Vec<String> = drain
                 .sent_ids
                 .iter()
                 .filter_map(|id| raw_by_id.get(id).cloned())
                 .collect();
-            let (appended, append_error) = append_sent_with_client(imap, &sent_raws);
-            outcome.appended_to_sent = appended;
-            if let Some(error) = append_error {
-                outcome.warning = Some(match outcome.warning.take() {
-                    Some(existing) => format!("{existing}; {error}"),
-                    None => error,
-                });
-            }
+            enqueue_pending_appends(store, account_id, &sent_raws, now_unix);
             outcome.drain = Some(drain);
         }
         None => {
             outcome.smtp_skipped_nothing_due = true;
         }
     }
+    // APPEND retries run even when nothing was just sent: a
+    // previous cycle may have left entries pending.
+    let (filed, warning) = attempt_pending_appends(store, account_id, imap, now_unix);
+    outcome.appended_to_sent = filed;
+    merge_warning(&mut outcome, warning);
+    let (uploaded, warning) = upload_drafts_with_client(store, account_id, imap, now_unix);
+    outcome.uploaded_drafts = uploaded;
+    merge_warning(&mut outcome, warning);
+    outcome.pending_appends = store
+        .pending_appends
+        .iter()
+        .filter(|q| q.account_id == account_id)
+        .count();
     outcome
 }
 
-/// Production cycle used by the GUI worker thread: connect
-/// IMAP (TLS per config), sync every folder, then connect SMTP
-/// and drain due outbox entries. Each leg reconnects so a
-/// failure in one never leaves a half-open client behind.
+/// Production cycle used by the GUI worker thread. Refreshes
+/// the OAuth access token first when needed, then connects
+/// IMAP (TLS per config) for sync, SMTP for the outbox drain,
+/// and IMAP again for pending APPENDs + draft upload. Each leg
+/// reconnects so a failure in one never leaves a half-open
+/// client behind. The vault is borrowed mutably so a refreshed
+/// token (and a cleared dead credential) survives the cycle.
 pub fn perform_live_cycle(
     store: &mut MailStore,
     account_id: &str,
-    secret: &Secret,
+    vault: &mut SessionVault,
     now_unix: i64,
 ) -> CycleOutcome {
-    let sync = match sync_account(store, account_id, secret, now_unix) {
+    let email = store
+        .account(account_id)
+        .map(|a| a.email.clone())
+        .unwrap_or_default();
+    let keychain = crate::SystemSecretStore::new();
+    if let Err(e) = vault.ensure_fresh(
+        &crate::oauth::HttpsTokenEndpoint,
+        Some(&keychain),
+        &email,
+        now_unix,
+    ) {
+        return CycleOutcome {
+            error: Some(e),
+            ..CycleOutcome::default()
+        };
+    }
+    let Some(auth) = vault.auth_credential() else {
+        return CycleOutcome {
+            error: Some(
+                "No credential available for this session. Open Account and enter it, \
+                 sign in, or set CRABBY_MAIL_PASSWORD."
+                    .into(),
+            ),
+            ..CycleOutcome::default()
+        };
+    };
+    perform_live_cycle_auth(store, account_id, &auth, now_unix)
+}
+
+/// [`perform_live_cycle`] with an explicit credential (mock /
+/// caller-managed refresh).
+pub fn perform_live_cycle_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> CycleOutcome {
+    let sync = match sync_account_auth(store, account_id, auth, now_unix) {
         Ok(report) => report,
         Err(e) => return outcome_error(&e),
     };
@@ -803,29 +1468,22 @@ pub fn perform_live_cycle(
         .iter()
         .map(|q| (q.id.clone(), q.raw_message.clone()))
         .collect();
-    match send_queued(store, account_id, secret, now_unix) {
+    match send_queued_auth(store, account_id, auth, now_unix) {
         Ok(drain) => {
             if !drain.failed_ids.is_empty() {
-                outcome.warning = QueueStatus::summarize(store, account_id, now_unix)
-                    .last_error
-                    .map(|e| format!("send failed, will retry: {e}"));
+                merge_warning(
+                    &mut outcome,
+                    QueueStatus::summarize(store, account_id, now_unix)
+                        .last_error
+                        .map(|e| format!("send failed, will retry: {e}")),
+                );
             }
             let sent_raws: Vec<String> = drain
                 .sent_ids
                 .iter()
                 .filter_map(|id| raw_by_id.get(id).cloned())
                 .collect();
-            if !sent_raws.is_empty() {
-                match append_sent_live(store, account_id, secret, &sent_raws) {
-                    Ok(appended) => outcome.appended_to_sent = appended,
-                    Err(error) => {
-                        outcome.warning = Some(match outcome.warning.take() {
-                            Some(existing) => format!("{existing}; {error}"),
-                            None => error,
-                        });
-                    }
-                }
-            }
+            enqueue_pending_appends(store, account_id, &sent_raws, now_unix);
             outcome.drain = Some(drain);
         }
         Err(e) => {
@@ -835,17 +1493,43 @@ pub fn perform_live_cycle(
             outcome.offline = matches!(e, MailError::Io(_));
         }
     }
+    // APPEND + draft leg on a fresh IMAP connection, whenever
+    // there is anything due (including retries from earlier
+    // cycles) — not only when this cycle sent mail.
+    let append_due = store
+        .pending_appends
+        .iter()
+        .any(|q| q.account_id == account_id && q.is_due(now_unix));
+    let drafts_due = store
+        .drafts
+        .iter()
+        .any(|d| d.account_id == account_id && d.uploaded_revision != Some(d.revision));
+    if append_due || drafts_due {
+        match append_and_drafts_live(store, account_id, auth, now_unix) {
+            Ok((filed, uploaded, warning)) => {
+                outcome.appended_to_sent = filed;
+                outcome.uploaded_drafts = uploaded;
+                merge_warning(&mut outcome, warning);
+            }
+            Err(error) => merge_warning(&mut outcome, Some(error)),
+        }
+    }
+    outcome.pending_appends = store
+        .pending_appends
+        .iter()
+        .filter(|q| q.account_id == account_id)
+        .count();
     outcome
 }
 
-/// Production APPEND leg: fresh IMAP connection, login, file
-/// sent mail in server Sent, logout.
-fn append_sent_live(
-    store: &MailStore,
+/// Production APPEND/draft leg: fresh IMAP connection,
+/// authenticate, file pending sent mail + upload drafts, logout.
+fn append_and_drafts_live(
+    store: &mut MailStore,
     account_id: &str,
-    secret: &Secret,
-    raw_messages: &[String],
-) -> Result<usize, String> {
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> Result<(usize, usize, Option<String>), String> {
     let account = store
         .account(account_id)
         .ok_or_else(|| format!("unknown account {account_id}"))?;
@@ -854,16 +1538,99 @@ fn append_sent_live(
         .clone()
         .ok_or_else(|| "no IMAP server configured for APPEND".to_string())?;
     let mut client = ImapClient::connect(&config)
-        .map_err(|e| format!("sent mail not filed in server Sent: {e}"))?;
-    client
-        .login(&config.username, secret)
-        .map_err(|e| format!("sent mail not filed in server Sent: {e}"))?;
-    let (appended, error) = append_sent_with_client(&mut client, raw_messages);
+        .map_err(|e| format!("sent mail not filed in server Sent yet: {e}"))?;
+    auth.authenticate_imap(&mut client, &config.username)
+        .map_err(|e| format!("sent mail not filed in server Sent yet: {e}"))?;
+    let (filed, warning) = attempt_pending_appends(store, account_id, &mut client, now_unix);
+    let (uploaded, draft_warning) =
+        upload_drafts_with_client(store, account_id, &mut client, now_unix);
     let _ = client.logout();
-    match error {
-        Some(error) if appended == 0 => Err(error),
-        _ => Ok(appended),
+    let warning = match (warning, draft_warning) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    };
+    Ok((filed, uploaded, warning))
+}
+
+/// Write an OAuth-signed-in account into the store: provider
+/// server presets, XOAUTH2 auth method, configured-not-connected
+/// state. A demo account is left untouched (fresh account
+/// created), mirroring the password form. Returns the account
+/// id. Tokens are the caller's to vault/keychain; nothing
+/// secret is stored here.
+pub fn apply_oauth_account(
+    store: &mut MailStore,
+    existing_id: Option<&str>,
+    provider: &crate::oauth::OAuthProvider,
+    email: &str,
+    display_name: &str,
+) -> Result<String, String> {
+    let email = email.trim().to_string();
+    if !is_valid_email(&email) {
+        return Err("Enter a valid email address before signing in.".into());
     }
+    let display_name = {
+        let name = display_name.trim();
+        if name.is_empty() {
+            email.split('@').next().unwrap_or("Mail").to_string()
+        } else {
+            name.to_string()
+        }
+    };
+    let reusable = existing_id.filter(|id| {
+        store
+            .account(id)
+            .is_some_and(|a| a.sync_state != SyncState::DemoLocal)
+    });
+    let account_id = match reusable {
+        Some(id) => id.to_string(),
+        None => store.add_account(&display_name, &email),
+    };
+    if let Some(acc) = store.accounts.iter_mut().find(|a| a.id == account_id) {
+        acc.display_name = display_name;
+        acc.email = email.clone();
+        acc.imap = Some(ServerConfig {
+            host: provider.imap_host.to_string(),
+            port: 993,
+            tls: TlsMode::ImplicitTls,
+            username: email.clone(),
+        });
+        acc.smtp = Some(ServerConfig {
+            host: provider.smtp_host.to_string(),
+            port: 587,
+            tls: TlsMode::StartTls,
+            username: email,
+        });
+        acc.auth_method = crate::AuthMethod::OAuth(provider.id.to_string());
+        acc.sync_state = SyncState::Offline;
+    }
+    Ok(account_id)
+}
+
+/// Run one provider sign-in: bind the loopback listener, hand
+/// the authorization URL to `open_browser` (system browser in
+/// the GUI, a scripted GET in tests), wait for the redirect,
+/// exchange the code. Identity verification (IMAP XOAUTH2
+/// login) happens on the first sync cycle; a token for the
+/// wrong account fails there with the server's error.
+pub fn complete_oauth_sign_in(
+    provider: crate::oauth::OAuthProvider,
+    client_id: String,
+    email_hint: Option<&str>,
+    open_browser: &dyn Fn(&str) -> Result<(), String>,
+    endpoint: &dyn crate::oauth::TokenEndpoint,
+    cancel: &std::sync::atomic::AtomicBool,
+    now_unix: i64,
+) -> Result<crate::oauth::TokenSet, String> {
+    let flow = crate::oauth::OAuthFlow::begin(provider, client_id)?;
+    open_browser(&flow.authorization_url(email_hint))?;
+    flow.complete(
+        endpoint,
+        std::time::Duration::from_secs(300),
+        cancel,
+        now_unix,
+    )
 }
 
 // ---------------------------------------------------------------- IDLE watch
@@ -1017,10 +1784,11 @@ pub fn idle_round<T: Transport>(
 }
 
 /// Append sent messages to the server Sent folder on an
-/// authenticated client. Best-effort by design: the mail is
-/// already delivered and filed locally, so failures are
-/// reported as a warning, never as a send failure. Returns
-/// (appended, first error).
+/// authenticated client (one-shot helper; the cycle path uses
+/// the persisted pending-append queue instead). Best-effort by
+/// design: the mail is already delivered and filed locally, so
+/// failures are reported as a warning, never as a send
+/// failure. Returns (appended, first error).
 pub fn append_sent_with_client<T: Transport>(
     client: &mut ImapClient<T>,
     raw_messages: &[String],
@@ -1028,16 +1796,7 @@ pub fn append_sent_with_client<T: Transport>(
     if raw_messages.is_empty() {
         return (0, None);
     }
-    let sent_folder = client
-        .list_folders()
-        .ok()
-        .and_then(|folders| {
-            folders
-                .into_iter()
-                .find(|f| f.kind == crate::FolderKind::Sent)
-                .map(|f| f.name)
-        })
-        .unwrap_or_else(|| "Sent".to_string());
+    let sent_folder = remote_folder_name(client, FolderKind::Sent, "Sent");
     let flags = crate::Flags {
         read: true,
         ..crate::Flags::default()
@@ -1045,7 +1804,7 @@ pub fn append_sent_with_client<T: Transport>(
     let mut appended = 0usize;
     let mut first_error = None;
     for raw in raw_messages {
-        match client.append(&sent_folder, &flags, None, raw.as_bytes()) {
+        match append_with_trycreate(client, &sent_folder, &flags, raw.as_bytes()) {
             Ok(_) => appended += 1,
             Err(e) => {
                 if first_error.is_none() {
@@ -1057,6 +1816,74 @@ pub fn append_sent_with_client<T: Transport>(
         }
     }
     (appended, first_error)
+}
+
+/// How a persistent IDLE session ended.
+#[derive(Debug)]
+pub enum IdleSessionOutcome {
+    /// Folder changed; run a sync cycle.
+    Resync(Vec<crate::protocol::IdleEvent>),
+    /// Server has no IDLE; poll instead (labeled in the UI).
+    Unsupported,
+    /// Stop flag set between rounds.
+    Stopped,
+    /// Connection lost / server BYE; reconnect after backoff.
+    Failed(MailError),
+}
+
+/// Persistent IDLE session on one authenticated connection:
+/// SELECT once, then IDLE rounds (`DONE` + re-IDLE) until the
+/// folder changes, the stop flag is set, or the connection
+/// dies. This replaces reconnect-and-login every round, which
+/// hammered servers with a fresh login a minute. `on_round`
+/// fires after each quiet round (heartbeat/label refresh).
+/// `max_rounds` bounds the session for tests; production
+/// passes `None` and relies on resync/stop/failure.
+pub fn run_idle_session<T: Transport>(
+    client: &mut ImapClient<T>,
+    folder: &str,
+    round_timeout: std::time::Duration,
+    max_rounds: Option<usize>,
+    stop: &std::sync::atomic::AtomicBool,
+    on_round: &mut dyn FnMut(),
+) -> IdleSessionOutcome {
+    use std::sync::atomic::Ordering;
+    if !client.capabilities().is_empty() && !client.supports_idle() {
+        return IdleSessionOutcome::Unsupported;
+    }
+    if let Err(e) = client.select(folder) {
+        return IdleSessionOutcome::Failed(e);
+    }
+    let mut rounds = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return IdleSessionOutcome::Stopped;
+        }
+        if let Some(max) = max_rounds {
+            if rounds >= max {
+                return IdleSessionOutcome::Stopped;
+            }
+        }
+        rounds += 1;
+        match client.idle_wait(round_timeout) {
+            Ok(events) => {
+                if events.iter().any(|e| e.needs_resync()) {
+                    return IdleSessionOutcome::Resync(events);
+                }
+                if events
+                    .iter()
+                    .any(|e| matches!(e, crate::protocol::IdleEvent::Bye(_)))
+                {
+                    return IdleSessionOutcome::Failed(MailError::Server(
+                        "server closed the IDLE connection".into(),
+                    ));
+                }
+                on_round();
+            }
+            Err(MailError::Unsupported(_)) => return IdleSessionOutcome::Unsupported,
+            Err(e) => return IdleSessionOutcome::Failed(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1231,7 +2058,7 @@ mod tests {
             username: "demo@example.com".into(),
         });
         let err = session.begin(&store, &acc, false, NOW).unwrap_err();
-        assert!(err.contains("No password available"), "{err}");
+        assert!(err.contains("No credential available"), "{err}");
         session.begin(&store, &acc, true, NOW).unwrap();
         assert_eq!(session.phase, SyncPhase::Connecting);
         assert!(session.begin(&store, &acc, true, NOW).is_err());
@@ -1566,5 +2393,466 @@ mod tests {
         watch.mark_unsupported();
         assert_eq!(watch.tick(NOW), IdleAction::PollInstead);
         assert!(watch.label().contains("polling"));
+    }
+
+    // ---------------- vault / keychain / OAuth ----------------
+
+    struct MockTokenEndpoint {
+        response: String,
+    }
+    impl crate::oauth::TokenEndpoint for MockTokenEndpoint {
+        fn post_form(&self, _url: &str, _body: &str) -> Result<String, String> {
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn vault_oauth_refresh_rotation_and_invalid_grant() {
+        let keychain = crate::MemorySecretStore::new();
+        let mut vault = SessionVault::empty();
+        vault.set_oauth(
+            crate::oauth::GOOGLE,
+            "client-123".into(),
+            crate::oauth::TokenSet {
+                access_token: String::new(),
+                refresh_token: Some("refresh-old".into()),
+                expires_at_unix: 0,
+                scope: String::new(),
+            },
+            false,
+        );
+        assert!(vault.has_credential());
+        assert!(
+            vault.auth_credential().is_none(),
+            "access token not minted yet"
+        );
+        assert_eq!(vault.kind(), CredentialSourceKind::OAuthSession);
+        // Remember in keychain, then refresh rotates the token
+        // and the rotation is written back.
+        vault
+            .remember_in_keychain(&keychain, "demo@gmail.com")
+            .unwrap();
+        assert_eq!(vault.kind(), CredentialSourceKind::OAuth);
+        let endpoint = MockTokenEndpoint {
+            response:
+                r#"{"access_token":"ya29.fake","expires_in":3600,"refresh_token":"refresh-new"}"#
+                    .into(),
+        };
+        assert!(vault
+            .ensure_fresh(&endpoint, Some(&keychain), "demo@gmail.com", NOW)
+            .unwrap());
+        assert!(vault.auth_credential().is_some_and(|a| a.is_oauth()));
+        assert_eq!(
+            keychain
+                .get(
+                    crate::KEYCHAIN_SERVICE,
+                    &crate::oauth_refresh_key("demo@gmail.com", "google")
+                )
+                .unwrap()
+                .as_deref(),
+            Some("refresh-new")
+        );
+        // Fresh token: no second refresh.
+        assert!(!vault
+            .ensure_fresh(&endpoint, Some(&keychain), "demo@gmail.com", NOW)
+            .unwrap());
+        // invalid_grant clears the credential with honest UX.
+        let endpoint = MockTokenEndpoint {
+            response: r#"{"error":"invalid_grant","error_description":"revoked"}"#.into(),
+        };
+        let err = vault
+            .ensure_fresh(&endpoint, Some(&keychain), "demo@gmail.com", NOW + 7200)
+            .unwrap_err();
+        assert!(err.contains("sign in again"), "{err}");
+        assert!(!vault.has_credential());
+    }
+
+    #[test]
+    fn vault_keychain_round_trip_password_and_oauth() {
+        let keychain = crate::MemorySecretStore::new();
+        let mut store = MailStore::new();
+        let acc = store.add_account("Demo", "demo@example.com");
+        store.accounts[0].imap = Some(ServerConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            tls: TlsMode::ImplicitTls,
+            username: "demo@example.com".into(),
+        });
+        store.accounts[0].smtp = Some(ServerConfig {
+            host: "smtp.example.com".into(),
+            port: 587,
+            tls: TlsMode::StartTls,
+            username: "demo@example.com".into(),
+        });
+        // Nothing remembered yet.
+        let mut vault = SessionVault::empty();
+        assert!(!vault
+            .load_from_keychain(&keychain, store.account(&acc).unwrap(), None)
+            .unwrap());
+        // Remember a password, load it in a fresh vault.
+        vault.set_session(FAKE_PASSWORD.into());
+        vault
+            .remember_in_keychain(&keychain, "demo@example.com")
+            .unwrap();
+        assert_eq!(vault.kind(), CredentialSourceKind::Keychain);
+        let mut vault2 = SessionVault::empty();
+        assert!(vault2
+            .load_from_keychain(&keychain, store.account(&acc).unwrap(), None)
+            .unwrap());
+        assert_eq!(vault2.kind(), CredentialSourceKind::Keychain);
+        assert!(vault2.secret().is_some());
+        assert!(!store.serialize().contains(FAKE_PASSWORD));
+        // OAuth account: refresh token loads, access token is
+        // minted on ensure_fresh.
+        let acc2 = apply_oauth_account(
+            &mut store,
+            None,
+            &crate::oauth::GOOGLE,
+            "demo@gmail.com",
+            "Demo",
+        )
+        .unwrap();
+        let account = store.account(&acc2).unwrap().clone();
+        assert_eq!(account.imap.as_ref().unwrap().host, "imap.gmail.com");
+        assert_eq!(account.smtp.as_ref().unwrap().host, "smtp.gmail.com");
+        assert_eq!(
+            account.auth_method,
+            crate::AuthMethod::OAuth("google".into())
+        );
+        keychain
+            .set(
+                crate::KEYCHAIN_SERVICE,
+                &crate::oauth_refresh_key("demo@gmail.com", "google"),
+                "refresh-fake",
+            )
+            .unwrap();
+        let mut vault3 = SessionVault::empty();
+        // Without a client id the refresh token cannot be used.
+        assert!(!vault3
+            .load_from_keychain(&keychain, &account, None)
+            .unwrap());
+        assert!(vault3
+            .load_from_keychain(&keychain, &account, Some("client-123".into()))
+            .unwrap());
+        assert!(vault3.is_oauth());
+        assert_eq!(vault3.kind(), CredentialSourceKind::OAuth);
+        // Forget removes both entries.
+        SessionVault::forget_in_keychain(&keychain, "demo@example.com", None).unwrap();
+        SessionVault::forget_in_keychain(&keychain, "demo@gmail.com", Some("google")).unwrap();
+        assert!(keychain.is_empty());
+    }
+
+    #[test]
+    fn oauth_sign_in_flow_with_scripted_browser() {
+        let endpoint = MockTokenEndpoint {
+            response: r#"{"access_token":"ya29.fake","expires_in":3600,"refresh_token":"1//fake"}"#
+                .into(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let tokens = complete_oauth_sign_in(
+            crate::oauth::GOOGLE,
+            "client-123".into(),
+            Some("demo@gmail.com"),
+            &|url| {
+                // Scripted browser: extract redirect + state and
+                // GET the loopback callback like the provider.
+                assert!(url.starts_with("https://accounts.google.com/"));
+                let redirect = url
+                    .split("redirect_uri=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .unwrap()
+                    .replace("%3A", ":")
+                    .replace("%2F", "/");
+                let state = url
+                    .split("state=")
+                    .nth(1)
+                    .and_then(|rest| rest.split('&').next())
+                    .unwrap()
+                    .to_string();
+                let authority = redirect
+                    .strip_prefix("http://")
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap()
+                    .to_string();
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut stream = std::net::TcpStream::connect(authority.as_str()).unwrap();
+                    let _ = stream.write_all(
+                        format!(
+                            "GET /oauth/callback?code=code-1&state={state} HTTP/1.1\r\n\
+                             Host: {authority}\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                });
+                Ok(())
+            },
+            &endpoint,
+            &cancel,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(tokens.refresh_token.as_deref(), Some("1//fake"));
+        assert!(!format!("{tokens:?}").contains("ya29.fake"));
+    }
+
+    // ---------------- pending APPEND + drafts ----------------
+
+    #[test]
+    fn pending_append_retry_dedupes_by_message_id() {
+        let (mut store, acc) = configured_store_with_queue();
+        let raw = "From: Demo <demo@example.com>\r\n\
+                   Message-ID: <wire-1@example.com>\r\n\
+                   Subject: Queued hello\r\n\r\nSent through the mock.\r\n"
+            .to_string();
+        assert_eq!(
+            enqueue_pending_appends(&mut store, &acc, std::slice::from_ref(&raw), NOW),
+            1
+        );
+        // Re-enqueue of the same Message-ID is a no-op.
+        assert_eq!(enqueue_pending_appends(&mut store, &acc, &[raw], NOW), 0);
+        assert_eq!(store.pending_appends.len(), 1);
+        // Simulate a previous attempt that may have landed.
+        store.pending_appends[0].attempts = 1;
+        // The wiring mock SEARCH returns UID 7: already filed.
+        let (imap_port, imap_server) = mock_server(imap_handler(true));
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(imap_port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        let (filed, warning) = attempt_pending_appends(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(filed, 1);
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(store.pending_appends.is_empty());
+        let _ = imap.logout();
+        imap_server.join().unwrap();
+        // Pending state survives a store round trip.
+        enqueue_pending_appends(
+            &mut store,
+            &acc,
+            &["Message-ID: <x@example.com>\r\n\r\nbody\r\n".to_string()],
+            NOW,
+        );
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(back.pending_appends.len(), 1);
+        assert_eq!(
+            back.pending_appends[0].message_id.as_deref(),
+            Some("x@example.com")
+        );
+    }
+
+    #[test]
+    fn append_trycreate_creates_folder_and_retries() {
+        let (mut store, acc) = configured_store_with_queue();
+        enqueue_pending_appends(
+            &mut store,
+            &acc,
+            &["Message-ID: <tc@example.com>\r\nSubject: Hi\r\n\r\nbody\r\n".to_string()],
+            NOW,
+        );
+        let (port, server) = mock_server(|r, w| {
+            send(w, "* OK mock ready\r\n");
+            let mut appends = 0;
+            loop {
+                let line = recv(r);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = line.split_whitespace().next().unwrap_or("a000").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    appends += 1;
+                    if appends == 1 {
+                        // Refused before the literal: body never sent.
+                        send(w, &format!("{tag} NO [TRYCREATE] no such folder\r\n"));
+                    } else {
+                        let n: usize = line
+                            .rsplit('{')
+                            .next()
+                            .and_then(|t| t.trim_end_matches('}').parse().ok())
+                            .unwrap_or(0);
+                        send(w, "+ ready\r\n");
+                        let mut buf = vec![0u8; n + 2];
+                        use std::io::Read as _;
+                        let _ = r.read_exact(&mut buf);
+                        send(w, &format!("{tag} OK [APPENDUID 55 43] done\r\n"));
+                    }
+                } else if upper.contains(" CREATE") {
+                    send(w, &format!("{tag} OK created\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        let (filed, warning) = attempt_pending_appends(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(filed, 1, "{warning:?}");
+        assert!(store.pending_appends.is_empty());
+        let _ = imap.logout();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn draft_upload_replaces_previous_server_copy() {
+        let (mut store, acc) = configured_store_with_queue();
+        let mut draft = ComposeDraft::new("draft-1", &acc, NOW);
+        draft.to = vec!["maya@example.com".into()];
+        draft.subject = "Draft subject".into();
+        draft.body = "Draft body".into();
+        draft.revision = 3;
+        store.drafts.push(draft);
+        let (port, server) = mock_server(|r, w| {
+            send(w, "* OK mock ready\r\n");
+            let mut appends = 0u64;
+            loop {
+                let line = recv(r);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = line.split_whitespace().next().unwrap_or("a000").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE UIDPLUS\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren \\Drafts) \"/\" \"Drafts\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    appends += 1;
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|t| t.trim_end_matches('}').parse().ok())
+                        .unwrap_or(0);
+                    send(w, "+ ready\r\n");
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    assert!(
+                        String::from_utf8_lossy(&buf).contains("Draft subject"),
+                        "draft raw uploaded"
+                    );
+                    send(
+                        w,
+                        &format!("{tag} OK [APPENDUID 55 {}] done\r\n", 40 + appends),
+                    );
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains("UID STORE") {
+                    send(w, "* 1 FETCH (UID 41 FLAGS (\\Draft \\Deleted))\r\n");
+                    send(w, &format!("{tag} OK store done\r\n"));
+                } else if upper.contains("UID EXPUNGE") {
+                    send(w, "* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK expunge done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        let (uploaded, warning) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(uploaded, 1, "{warning:?}");
+        assert_eq!(store.drafts[0].remote_uid, Some(41));
+        assert_eq!(store.drafts[0].uploaded_revision, Some(3));
+        // Unchanged revision: no re-upload.
+        let (uploaded, _) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(uploaded, 0);
+        // Edited draft: APPEND new copy, expunge the old UID.
+        store.drafts[0].revision = 4;
+        store.drafts[0].body = "Edited body".into();
+        let (uploaded, warning) = upload_drafts_with_client(&mut store, &acc, &mut imap, NOW);
+        assert_eq!(uploaded, 1, "{warning:?}");
+        assert_eq!(store.drafts[0].remote_uid, Some(42));
+        assert_eq!(store.drafts[0].uploaded_revision, Some(4));
+        let _ = imap.logout();
+        server.join().unwrap();
+    }
+
+    // ---------------- persistent IDLE session ----------------
+
+    #[test]
+    fn idle_session_reuses_one_login_across_rounds() {
+        let (port, server) = mock_server(|r, w| {
+            send(w, "* OK mock ready\r\n");
+            let mut logins = 0;
+            let mut idles = 0;
+            loop {
+                let line = recv(r);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = line.split_whitespace().next().unwrap_or("a000").to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" LOGIN") {
+                    logins += 1;
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE UIDPLUS\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n* OK [UIDVALIDITY 55] v\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains(" IDLE") {
+                    idles += 1;
+                    send(w, "+ idling\r\n");
+                    if idles == 2 {
+                        // New mail on the second round.
+                        send(w, "* 2 EXISTS\r\n");
+                    }
+                    let done = recv(r);
+                    assert_eq!(done, "DONE");
+                    send(w, &format!("{tag} OK idle done\r\n"));
+                    if idles == 2 {
+                        assert_eq!(logins, 1, "one login for the whole session");
+                    }
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let secret = Secret::new(FAKE_PASSWORD);
+        let mut imap = ImapClient::new(connect_mock(port)).unwrap();
+        imap.login("demo@example.com", &secret).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut rounds = 0;
+        let outcome = run_idle_session(
+            &mut imap,
+            "INBOX",
+            Duration::from_millis(300),
+            None,
+            &stop,
+            &mut || rounds += 1,
+        );
+        assert!(
+            matches!(outcome, IdleSessionOutcome::Resync(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(rounds, 1, "first round quiet, second resyncs");
+        let _ = imap.logout();
+        server.join().unwrap();
     }
 }

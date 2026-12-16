@@ -3,10 +3,12 @@
 //! Newline-delimited JSON-RPC 2.0 on stdin/stdout, the MCP
 //! stdio transport. Each bus action becomes one MCP tool
 //! (`files.copy` → `files__copy`; dots are not valid in every
-//! client's tool-name grammar). `tools/list` reflects grant
-//! state in tool annotations/descriptions, but listing is not
-//! authorization: every `tools/call` re-checks grants and
-//! confirmation in the registry, and denials come back as
+//! client's tool-name grammar). `tools/list` shows only tools
+//! this session is granted — ungranted, sensitive, host-only,
+//! and unavailable verbs are not disclosed to a caller that
+//! cannot use them (a zero-grant session lists nothing) — and
+//! listing is not authorization: every `tools/call` re-checks
+//! grants and confirmation in the registry, and denials come back as
 //! `isError` results with a stable machine-readable code so the
 //! calling agent can adjust instead of retrying blindly.
 //!
@@ -92,7 +94,7 @@ pub fn handle_message(
                 (
                     "instructions",
                     Json::s(
-                        "Crabby suite semantic actions. Deny-by-default: ungranted tools \
+                        "Crabby suite semantic actions. Call bus__session to introspect this session's effective grants and allowed actions. Deny-by-default: ungranted tools \
                          return permission_denied. Pass _dry_run:true to plan a mutation. \
                          A confirmation-gated mutation returns a plan and a single-use \
                          confirmation_token; it executes only after host approval, by \
@@ -136,6 +138,7 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
     let tools: Vec<Json> = host
         .descriptors(session)
         .iter()
+        .filter(|(_, allowed, _)| *allowed)
         .map(|(desc, allowed, reason)| {
             let mut schema = desc.input_schema.clone();
             if let Json::Obj(map) = &mut schema {

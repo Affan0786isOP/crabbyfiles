@@ -178,12 +178,18 @@ fn simulation_confirmation_and_token_misuse() {
         reg.simulate("bus.audit", &empty_args(), &ctx).decision,
         PolicyDecision::Deny
     );
-    // Live session: meta reads allow with no grants.
+    // Live session, zero grants: bus.actions (filtered
+    // discovery) allows; bus.audit is a sensitive read and
+    // denies without an explicit grant.
     ctx.session = SessionAssumption::Active;
     ctx.session_grants = Some(vec![]);
     assert_eq!(
-        reg.simulate("bus.audit", &empty_args(), &ctx).decision,
+        reg.simulate("bus.actions", &empty_args(), &ctx).decision,
         PolicyDecision::Allow
+    );
+    assert_eq!(
+        reg.simulate("bus.audit", &empty_args(), &ctx).decision,
+        PolicyDecision::Deny
     );
     let _ = std::fs::remove_dir_all(&base);
 }

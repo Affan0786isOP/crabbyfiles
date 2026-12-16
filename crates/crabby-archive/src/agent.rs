@@ -8,9 +8,15 @@
 //! - Default is read-only listing/integrity. Entry *contents*
 //!   need the separate `can_read_content` grant, are size-capped,
 //!   and every read is audited.
-//! - Extract/create destinations must lie inside a host-granted
-//!   root (`allowed_root`); with no root granted both are
-//!   refused outright, so an agent cannot pick arbitrary paths.
+//! - Extract/create destinations *and create sources* must lie
+//!   inside a host-granted root (`allowed_root`), judged after
+//!   resolving symlinks in existing ancestors; with no root
+//!   granted both are refused outright, so an agent cannot pick
+//!   arbitrary paths or archive files from outside the grant
+//!   into it. Credential-named components (`.env`, `.ssh/…`)
+//!   are refused in destinations, entry names, and source trees:
+//!  archiving must not launder a secret under a benign name,
+//!  and extracting must not plant one (e.g. `.ssh/authorized_keys`).
 //! - `Overwrite::Replace` additionally needs the separate
 //!   `can_overwrite` grant. The default extract mode is `Skip`.
 //! - Underneath, `ArchiveDoc::extract` preflights everything
@@ -24,6 +30,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::probe::ArchiveProbe;
 use crate::{
     ArchiveDoc, CreateSpec, DropQueue, EntryView, ExtractReport, IntegrityReport, Overwrite,
     SortKey,
@@ -108,6 +115,45 @@ fn absolute_lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// Resolve a path that may not exist yet: canonicalize the
+/// nearest existing ancestor (following symlinks) and append the
+/// remaining components lexically. A destination under a
+/// symlinked directory inside the root is judged by where it
+/// will actually land, not by its lexical spelling.
+fn resolve_lexical(p: &Path) -> PathBuf {
+    let absolute = absolute_lexical(p);
+    let mut ancestor: &Path = &absolute;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let canonical = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(c) => break c,
+            Err(_) => {
+                let Some(name) = ancestor.file_name() else {
+                    break absolute.clone();
+                };
+                rest.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    break absolute.clone();
+                };
+                ancestor = parent;
+            }
+        }
+    };
+    let mut resolved = canonical;
+    for component in rest.iter().rev() {
+        resolved.push(component);
+    }
+    resolved
+}
+
+/// First credential-named component of `rel`, if any.
+fn sensitive_component(rel: &Path) -> Option<String> {
+    rel.components().find_map(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        crabby_agent_types::is_sensitive_file_name(&name).then(|| name.into_owned())
+    })
+}
+
 impl AgentApi {
     pub fn new(
         doc: ArchiveDoc,
@@ -140,6 +186,15 @@ impl AgentApi {
         let mut entries = self.doc.visible_entries(query, SortKey::ArchiveOrder);
         entries.truncate(1000);
         Ok(entries)
+    }
+
+    /// Structural probe of the opened archive (ZIP64, split
+    /// volumes, TAR variant, encryption counts). Read-only.
+    pub fn probe(&self) -> Result<ArchiveProbe, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the archive".into());
+        }
+        Ok(self.doc.probe.clone())
     }
 
     pub fn test_integrity(&self) -> Result<IntegrityReport, String> {
@@ -244,6 +299,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "probe",
+                "Structural probe (ZIP64/split/TAR variant/encryption)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "test_integrity",
                 "Decode-check every entry",
                 self.permissions.can_read,
@@ -326,8 +388,8 @@ impl AgentApi {
             );
             return Err("permission denied: no allowed_root granted by host".into());
         };
-        let root_abs = absolute_lexical(root);
-        let dest_abs = absolute_lexical(dest);
+        let root_abs = resolve_lexical(root);
+        let dest_abs = resolve_lexical(dest);
         if !dest_abs.starts_with(&root_abs) {
             self.log(
                 now,
@@ -345,7 +407,121 @@ impl AgentApi {
                 dest.display()
             ));
         }
+        // Writing into a credential-named subtree plants secrets
+        // (extract to `.ssh/` + `authorized_keys`); refuse it
+        // like reading one.
+        if let Ok(rel) = dest_abs.strip_prefix(&root_abs) {
+            if let Some(name) = sensitive_component(rel) {
+                self.log(
+                    now,
+                    action,
+                    format!("refused: destination contains sensitive name {name:?}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "destination contains sensitive name {name:?}; denied by default"
+                ));
+            }
+        }
         Ok(dest_abs)
+    }
+
+    /// Confine one create_archive source: it must exist, resolve
+    /// (through symlinks) inside the granted root, and its tree
+    /// must contain no credential-named descendant. Without this,
+    /// `create_archive` was a tree-copy verb with no source
+    /// confinement at all: archive `~/.env` (or a folder holding
+    /// `notes.txt -> ../.env`, or `.ssh/`) into the root under a
+    /// benign archive name and read it back. Symlink descendants
+    /// are skipped by `DropQueue::expand`, never followed, so
+    /// the walk does not descend them either; a top-level source
+    /// symlink is judged by its canonical target.
+    fn gate_source(&mut self, root_abs: &Path, src: &Path, now: i64) -> Result<PathBuf, String> {
+        let refuse = |api: &mut Self, reason: String| -> String {
+            api.log(
+                now,
+                "create_archive",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            reason
+        };
+        let canonical = match std::fs::canonicalize(src) {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("source {} cannot be resolved: {e}", src.display()),
+                ))
+            }
+        };
+        if !canonical.starts_with(root_abs) {
+            return Err(refuse(
+                self,
+                format!("source {} is outside the granted root", src.display()),
+            ));
+        }
+        if let Ok(rel) = canonical.strip_prefix(root_abs) {
+            if let Some(name) = sensitive_component(rel) {
+                return Err(refuse(
+                    self,
+                    format!("source contains sensitive name {name:?}; denied by default"),
+                ));
+            }
+        }
+        // Walk the tree (not following symlinks) for
+        // credential-named descendants, capped so a huge tree
+        // is refused rather than walked forever.
+        const MAX_SOURCE_ENTRIES: usize = 100_000;
+        let mut seen = 0usize;
+        let mut stack = vec![canonical.clone()];
+        while let Some(path) = stack.pop() {
+            seen += 1;
+            if seen > MAX_SOURCE_ENTRIES {
+                return Err(refuse(
+                    self,
+                    format!("source tree exceeds {MAX_SOURCE_ENTRIES} entries"),
+                ));
+            }
+            if path != canonical {
+                if let Some(name) = path.file_name().map(|n| n.to_string_lossy()) {
+                    if crabby_agent_types::is_sensitive_file_name(&name) {
+                        return Err(refuse(
+                            self,
+                            format!(
+                                "sensitive file name {name:?} inside {} is denied by default",
+                                src.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
+                    Ok(items) => {
+                        for item in items {
+                            match item {
+                                Ok(item) => stack.push(item.path()),
+                                Err(e) => {
+                                    return Err(refuse(
+                                        self,
+                                        format!("cannot list {}: {e}", path.display()),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return Err(refuse(self, format!("cannot list {}: {e}", path.display())))
+                    }
+                },
+                Ok(_) => {}
+                Err(e) => return Err(refuse(self, format!("cannot stat {}: {e}", path.display()))),
+            }
+        }
+        Ok(canonical)
     }
 
     /// Extract `indices` (or all when `None`) under `dest`,
@@ -374,6 +550,34 @@ impl AgentApi {
                 "no state changed",
             );
             return Err("permission denied: replacing files needs can_overwrite".into());
+        }
+        // Entry names are agent/archive-controlled: extracting
+        // `.ssh/authorized_keys` or `.env` under a benign dest
+        // plants a credential the dest check cannot see.
+        let selected: Vec<usize> = match indices {
+            Some(idxs) => idxs.to_vec(),
+            None => (0..self.doc.entries.len()).collect(),
+        };
+        for idx in &selected {
+            if let Some(entry_name) = self.doc.entries.get(*idx).map(|e| e.name.clone()) {
+                let rel = PathBuf::from(entry_name.replace('\\', "/"));
+                if let Some(name) = sensitive_component(&rel) {
+                    self.log(
+                        now,
+                        action,
+                        format!(
+                            "refused: entry {:?} contains sensitive name {name:?}",
+                            entry_name
+                        ),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!(
+                        "entry {:?} contains sensitive name {name:?}; denied by default",
+                        entry_name
+                    ));
+                }
+            }
         }
         let result = match indices {
             Some(idxs) => self.doc.extract(idxs, &dest, overwrite),
@@ -424,8 +628,20 @@ impl AgentApi {
             );
             return Err("create_archive needs 1..=1000 paths".into());
         }
+        // Sources are confined like destinations (see
+        // gate_source): no archiving outside the grant, no
+        // credential-named descendants laundered into the root.
+        let root_abs = resolve_lexical(
+            self.allowed_root
+                .as_deref()
+                .expect("gate_dest required a root"),
+        );
+        let mut confined = Vec::with_capacity(paths.len());
+        for src in paths {
+            confined.push(self.gate_source(&root_abs, src, now)?);
+        }
         let mut queue = DropQueue::new();
-        queue.add_paths(paths);
+        queue.add_paths(&confined);
         match queue.create_file(spec, &out) {
             Ok((bytes, warnings)) => {
                 self.log(
@@ -530,5 +746,120 @@ mod tests {
             .create_archive(&[src], &out, CreateSpec::default(), true, 205)
             .is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_archive_sources_confined_and_not_sensitive() {
+        // Regression: create_archive confined only the output.
+        // Sources could be anywhere on disk, so archiving
+        // `~/.env` (or a tree holding one) into the granted
+        // root laundered it under a benign archive name.
+        let base = tempdir("create-confine");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".env"), b"SECRET").unwrap();
+        std::fs::write(outside.join("plain.txt"), b"plain").unwrap();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("main.txt"), b"m").unwrap();
+        std::fs::write(proj.join(".env"), b"SECRET").unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_content: true,
+            can_control: true,
+            can_overwrite: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(sample_archive(), Some(root.clone()), perms);
+        for (i, src) in [
+            outside.join(".env"),
+            outside.join("plain.txt"),
+            proj.clone(),
+            root.join(".env"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            std::fs::write(root.join(".env"), b"SECRET").unwrap();
+            let out = root.join(format!("made{i}.zip"));
+            assert!(
+                api.create_archive(
+                    std::slice::from_ref(src),
+                    &out,
+                    CreateSpec::default(),
+                    true,
+                    300 + i as i64
+                )
+                .is_err(),
+                "source {} must be refused",
+                src.display()
+            );
+            assert!(!out.exists(), "refused create must write nothing");
+        }
+        // A benign in-root source still archives.
+        let ok_src = root.join("note.txt");
+        std::fs::write(&ok_src, b"hello").unwrap();
+        api.create_archive(
+            &[ok_src],
+            &root.join("ok.zip"),
+            CreateSpec::default(),
+            true,
+            310,
+        )
+        .unwrap();
+        // Extracting into a credential subtree plants secrets.
+        assert!(api
+            .extract(None, &root.join(".ssh"), Overwrite::Skip, true, 311)
+            .is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_dest_and_source_symlinks_judged_by_target() {
+        use std::os::unix::fs::symlink;
+        let base = tempdir("symlink-confine");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        std::fs::write(root.join(".env"), b"SECRET").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(".env", root.join("notes.txt")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_content: true,
+            can_control: true,
+            can_overwrite: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(sample_archive(), Some(root.clone()), perms);
+        // Destination through a symlinked dir lands outside.
+        assert!(api
+            .extract(None, &root.join("escape/out"), Overwrite::Skip, true, 400)
+            .is_err());
+        assert!(!outside.join("out").exists());
+        // Benign-named source symlinks to a secret / outside.
+        for (i, src) in [root.join("notes.txt"), root.join("link.txt")]
+            .iter()
+            .enumerate()
+        {
+            let out = root.join(format!("made{i}.zip"));
+            assert!(api
+                .create_archive(
+                    std::slice::from_ref(src),
+                    &out,
+                    CreateSpec::default(),
+                    true,
+                    401 + i as i64
+                )
+                .is_err());
+            assert!(!out.exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

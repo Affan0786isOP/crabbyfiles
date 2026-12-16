@@ -16,3 +16,9 @@ render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-suite-ui = { path = "../crabby-suite-ui" }
+# Argon2id vault KDF (RFC 9106), RustCrypto pure-Rust implementation,
+# exact-pinned per ADR 0002; justification + honest audit status in
+# docs/DEPENDENCY_AUDIT.md. Minimal features: alloc (memory blocks)
+# + zeroize; no password-hash PHC strings, no getrandom (salt comes
+# from our OS RNG), no rayon parallelism.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }

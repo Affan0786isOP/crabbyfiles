@@ -11,3 +11,4 @@ render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 crabby-core = { path = "../core" }
+crabby-suite-ui = { path = "../crabby-suite-ui" }

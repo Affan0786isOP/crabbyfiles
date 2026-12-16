@@ -149,6 +149,7 @@ a regression test. Real hardware remains untested.
 | Serial COM1 + debugcon logging, ring log | Implemented |
 | Memory map fetch + `ExitBootServices` retry loop | Implemented |
 | Memory-map sanitize + bump frame allocator | Implemented, host-tested |
+| Buddy frame allocator + reclaim policy | Implemented in core, host-tested; **not yet wired into boot path** (bump allocator still runs at boot) — see `docs/FRAME_ALLOC.md` |
 | ACPI RSDP discovery + MADT walk | Implemented in boot path (RSDP → XSDT/RSDT → MADT, checksum-verified; defaults + log if absent) |
 | ACPI table parsing (RSDP/XSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
@@ -164,6 +165,7 @@ a regression test. Real hardware remains untested.
 | Storage/network drivers | virtio-blk/net + NVMe **probe-only** (identified, registers decoded, never operated; no DMA/IRQ grant) — see `docs/DRIVERS.md` |
 | USB, GPU, audio drivers | **Design only** — see `docs/DRIVERS.md` |
 | Userspace, syscalls, ELF loading | **Subset implemented + QEMU-verified**: static ELF64 loader (W^X, hostile-header validation), per-process CR3, `int 0x80` syscalls (exit/write/yield/getpid/uptime/brk), fault-kill; no fork/exec/signals/IPC/FS, no ASLR, FPU state not saved — see `docs/USERSPACE.md` |
+| Dual-personality syscall/capability layer | **Model only, host-tested**: typed syscall table, deny-by-default capability tokens, Linux/Windows translation stubs (file/process subset) over common kernel objects, agent semantic gateway above the kernel, audit/undo hooks — not wired into the boot image, no Linux/Windows binary runs on it — see `docs/KERNEL_PERSONALITY.md` |
 | Separate kernel image loaded by bootloader | **Not implemented** — unified image; `BootInfo` is already a versioned `repr(C)` ABI so the split does not change the contract |
 | Secure Boot signing | **Not implemented** — unsigned image; will not boot with Secure Boot enforcing |
 | Real-hardware boot | **Not tested** — QEMU/OVMF only (see smoke result above) |
@@ -197,7 +199,7 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 83 host tests
+cargo test                                   # 94 host tests
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 ./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
@@ -222,8 +224,9 @@ so `cargo test` for the whole research workspace works anywhere.
    major fork — see `docs/DRIVERS.md`.
 4. ~~**Heap + kernel threads/scheduler subsets**~~ and
    ~~**Userspace + ELF + syscall + preemption subsets**~~: done
-   (`docs/SCHED_HEAP.md`, `docs/USERSPACE.md`). Remaining: buddy
-   frame allocator with reclaim, per-task kernel stacks +
+   (`docs/SCHED_HEAP.md`, `docs/USERSPACE.md`). Remaining: wire the buddy
+   frame allocator with reclaim into the boot path (host-tested in
+   core, `docs/FRAME_ALLOC.md`), per-task kernel stacks +
    blocking syscalls, FPU/XSAVE ownership, SYSCALL/SYSRET entry,
    spawn/wait/signals, IPC with capability grants, heap
    locking/slab/`GlobalAlloc` decision, SMP/AP bring-up.

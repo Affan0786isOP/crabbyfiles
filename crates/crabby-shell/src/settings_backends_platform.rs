@@ -127,6 +127,11 @@ impl ToolCaps {
                 localectl: true,
                 upower: true,
                 ip: true,
+                gsettings: true,
+                powerprofilesctl: true,
+                bluetoothctl: true,
+                lpoptions: true,
+                xset: true,
             },
         }
     }
@@ -181,6 +186,52 @@ pub fn stored_reason(platform: Platform, id: &str) -> Option<&'static str> {
         | (Platform::MacOs, "default_apps.mail")
         | (Platform::MacOs, "default_apps.files") => {
             Some("needs duti (not installed); preference stored")
+        }
+        (Platform::Windows, "display.night_light") | (Platform::MacOs, "display.night_light") => {
+            Some("no stock night-light CLI on this OS; preference stored")
+        }
+        (Platform::Windows, "sound.system_sounds") | (Platform::MacOs, "sound.system_sounds") => {
+            Some("no stock system-sounds CLI on this OS; preference stored")
+        }
+        (Platform::Windows, "network.metered") | (Platform::MacOs, "network.metered") => {
+            Some("metered state is per-network on this OS with no stock CLI; preference stored")
+        }
+        (Platform::Windows, "power.battery_saver") => Some(
+            "Windows battery saver has no stock CLI (powercfg schemes vary); preference stored",
+        ),
+        (Platform::Windows, "printers.duplex") | (Platform::Windows, "printers.color") => {
+            Some("no stock printer-defaults CLI on Windows; preference stored")
+        }
+        (Platform::Windows, "bluetooth.discoverable") => {
+            Some("Windows has no stock Bluetooth discoverable CLI; preference stored")
+        }
+        (Platform::MacOs, "bluetooth.discoverable") => {
+            Some("needs blueutil (not installed); preference stored")
+        }
+        (Platform::Windows, "time.keyboard_layout") | (Platform::MacOs, "time.keyboard_layout") => {
+            Some("no stock CLI switches the keyboard layout exactly; preference stored")
+        }
+        (Platform::Linux, "power.sleep") => {
+            Some("needs gsettings (GNOME power settings); preference stored")
+        }
+        (Platform::Linux, "power.screen_off") => Some("needs gsettings or xset; preference stored"),
+        (Platform::Linux, "display.night_light") | (Platform::Linux, "sound.system_sounds") => {
+            Some("needs gsettings (GNOME session settings); preference stored")
+        }
+        (Platform::Linux, "network.metered") => {
+            Some("needs nmcli with an active connection; preference stored")
+        }
+        (Platform::Linux, "power.battery_saver") => {
+            Some("needs powerprofilesctl; preference stored")
+        }
+        (Platform::Linux, "bluetooth.discoverable") => {
+            Some("needs bluetoothctl (BlueZ); preference stored")
+        }
+        (Platform::Linux, "printers.duplex") | (Platform::Linux, "printers.color") => {
+            Some("needs lpoptions (CUPS); preference stored")
+        }
+        (Platform::MacOs, "printers.duplex") | (Platform::MacOs, "printers.color") => {
+            Some("needs lpoptions (CUPS); preference stored")
         }
         (Platform::Other, _) => Some("no backend for this platform; preference stored"),
         _ => None,
@@ -1093,6 +1144,36 @@ pub fn valid_locale_tag(tag: &str) -> bool {
             .all(|p| (2..=4).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// Bare language tags from the Settings catalog (`es`, `hi`, ...)
+/// get their canonical default region so `localectl`/`Set-Culture`
+/// receive a locale that actually exists (`es_ES.UTF-8`, not
+/// `es.UTF-8`). Tags that already carry a region pass through.
+pub fn normalize_locale_tag(tag: &str) -> String {
+    if tag.contains('-') {
+        return tag.to_string();
+    }
+    let region = match tag {
+        "en" => "US",
+        "es" => "ES",
+        "fr" => "FR",
+        "de" => "DE",
+        "hi" => "IN",
+        "ja" => "JP",
+        "ar" => "SA",
+        "ru" => "RU",
+        "pt" => "BR",
+        "zh" => "CN",
+        "ko" => "KR",
+        "it" => "IT",
+        "nl" => "NL",
+        "pl" => "PL",
+        "tr" => "TR",
+        "id" => "ID",
+        _ => return tag.to_string(),
+    };
+    format!("{tag}-{region}")
+}
+
 pub fn plan_locale_for(
     platform: Platform,
     caps: &ToolCaps,
@@ -1101,6 +1182,8 @@ pub fn plan_locale_for(
     if !valid_locale_tag(tag) {
         return Err(format!("invalid locale tag: {tag}"));
     }
+    let normalized = normalize_locale_tag(tag);
+    let tag = normalized.as_str();
     // macOS AppleLocale uses underscore form (en_US).
     let apple = tag.replace('-', "_");
     Ok(match platform {
@@ -1281,7 +1364,42 @@ pub fn plan_sleep_timeout_for(platform: Platform, caps: &ToolCaps, minutes: u32)
             },
             true,
         ),
-        _ => plan("power.sleep_timeout", label, Vec::new(), true),
+        Platform::Linux => plan(
+            "power.sleep_timeout",
+            label,
+            if caps.linux.gsettings {
+                // GNOME settings-daemon power plugin (user-level
+                // dconf): type + timeout for AC and battery.
+                let secs = (minutes * 60).to_string();
+                let kind = if minutes == 0 { "nothing" } else { "suspend" };
+                let base = "org.gnome.settings-daemon.plugins.power";
+                vec![(
+                    "gsettings",
+                    vec![
+                        argv(&["gsettings", "set", base, "sleep-inactive-ac-type", kind]),
+                        argv(&["gsettings", "set", base, "sleep-inactive-ac-timeout", &secs]),
+                        argv(&[
+                            "gsettings",
+                            "set",
+                            base,
+                            "sleep-inactive-battery-type",
+                            kind,
+                        ]),
+                        argv(&[
+                            "gsettings",
+                            "set",
+                            base,
+                            "sleep-inactive-battery-timeout",
+                            &secs,
+                        ]),
+                    ],
+                )]
+            } else {
+                Vec::new()
+            },
+            true,
+        ),
+        Platform::Other => plan("power.sleep_timeout", label, Vec::new(), true),
     }
 }
 
@@ -1349,6 +1467,351 @@ pub fn plan_default_browser_mac(caps: &ToolCaps, bundle_id: &str) -> Result<Back
         } else {
             Vec::new()
         },
+        true,
+    ))
+}
+
+// ---------- screen-off / session toggles / printer defaults ----------
+
+fn bool_word(on: bool) -> &'static str {
+    if on {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Screen-off (display sleep) timeout in minutes, 0 = never.
+/// Confirmation-gated like the sleep timeout.
+pub fn plan_screen_off_for(platform: Platform, caps: &ToolCaps, minutes: u32) -> BackendPlan {
+    let minutes = minutes.min(24 * 60);
+    let label = if minutes == 0 {
+        "Screen off: never".to_string()
+    } else {
+        format!("Screen off after {minutes} min")
+    };
+    match platform {
+        Platform::Windows => plan(
+            "power.screen_off",
+            label,
+            if caps.powercfg {
+                vec![(
+                    "powercfg",
+                    vec![
+                        argv(&[
+                            "powercfg",
+                            "/change",
+                            "monitor-timeout-ac",
+                            &minutes.to_string(),
+                        ]),
+                        argv(&[
+                            "powercfg",
+                            "/change",
+                            "monitor-timeout-dc",
+                            &minutes.to_string(),
+                        ]),
+                    ],
+                )]
+            } else {
+                Vec::new()
+            },
+            true,
+        ),
+        Platform::MacOs => plan(
+            "power.screen_off",
+            label,
+            if caps.pmset {
+                vec![(
+                    "pmset",
+                    vec![argv(&["pmset", "-a", "displaysleep", &minutes.to_string()])],
+                )]
+            } else {
+                Vec::new()
+            },
+            true,
+        ),
+        Platform::Linux => {
+            let secs = minutes * 60;
+            let mut alts: Vec<(&'static str, Vec<Vec<String>>)> = Vec::new();
+            if caps.linux.gsettings {
+                alts.push((
+                    "gsettings",
+                    vec![argv(&[
+                        "gsettings",
+                        "set",
+                        "org.gnome.desktop.session",
+                        "idle-delay",
+                        &format!("uint32 {secs}"),
+                    ])],
+                ));
+            }
+            if caps.linux.xset {
+                alts.push((
+                    "xset",
+                    vec![argv(&["xset", "dpms", "0", "0", &secs.to_string()])],
+                ));
+            }
+            plan("power.screen_off", label, alts, true)
+        }
+        Platform::Other => plan("power.screen_off", label, Vec::new(), true),
+    }
+}
+
+/// Night light: GNOME color plugin on Linux; no stock CLI on
+/// Windows/macOS (stored-only with that reason).
+pub fn plan_night_light_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let alts = if platform == Platform::Linux && caps.linux.gsettings {
+        vec![(
+            "gsettings",
+            vec![argv(&[
+                "gsettings",
+                "set",
+                "org.gnome.settings-daemon.plugins.color",
+                "night-light-enabled",
+                bool_word(on),
+            ])],
+        )]
+    } else {
+        Vec::new()
+    };
+    plan(
+        "display.night_light",
+        format!("Night light {}", if on { "on" } else { "off" }),
+        alts,
+        true,
+    )
+}
+
+/// System (event) sounds: GNOME sound schema on Linux.
+pub fn plan_system_sounds_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let alts = if platform == Platform::Linux && caps.linux.gsettings {
+        vec![(
+            "gsettings",
+            vec![argv(&[
+                "gsettings",
+                "set",
+                "org.gnome.desktop.sound",
+                "event-sounds",
+                bool_word(on),
+            ])],
+        )]
+    } else {
+        Vec::new()
+    };
+    plan(
+        "sound.system_sounds",
+        format!("System sounds {}", if on { "on" } else { "off" }),
+        alts,
+        true,
+    )
+}
+
+/// Parse `nmcli -t -f NAME,TYPE connection show --active` and
+/// return the first non-loopback connection name. nmcli escapes
+/// `:` and `\` inside fields with a backslash in terse mode.
+pub fn parse_nmcli_active_connection(out: &str) -> Option<String> {
+    for line in out.lines() {
+        // Split on the last unescaped ':' (TYPE never contains one).
+        let mut split = None;
+        let bytes = line.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b':' && (i == 0 || bytes[i - 1] != b'\\') {
+                split = Some(i);
+            }
+        }
+        let Some(i) = split else { continue };
+        let (name, kind) = (&line[..i], &line[i + 1..]);
+        if kind.trim() == "loopback" || name.is_empty() {
+            continue;
+        }
+        let name = name.replace("\\:", ":").replace("\\\\", "\\");
+        if valid_connection_name(&name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn valid_connection_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name.chars().all(|c| !c.is_control())
+}
+
+/// Metered flag on the active NetworkManager connection.
+pub fn plan_metered_for(
+    platform: Platform,
+    caps: &ToolCaps,
+    connection: Option<&str>,
+    on: bool,
+) -> BackendPlan {
+    let alts = match (platform, connection) {
+        (Platform::Linux, Some(conn)) if caps.linux.nmcli && valid_connection_name(conn) => {
+            vec![(
+                "nmcli",
+                vec![argv(&[
+                    "nmcli",
+                    "connection",
+                    "modify",
+                    conn,
+                    "connection.metered",
+                    if on { "yes" } else { "no" },
+                ])],
+            )]
+        }
+        _ => Vec::new(),
+    };
+    plan(
+        "network.metered",
+        format!("Metered connection {}", if on { "on" } else { "off" }),
+        alts,
+        true,
+    )
+}
+
+/// Battery saver: power-profiles-daemon on Linux, Low Power Mode
+/// via pmset on macOS (fails honestly where unsupported).
+pub fn plan_battery_saver_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let alts = match platform {
+        Platform::Linux if caps.linux.powerprofilesctl => vec![(
+            "powerprofilesctl",
+            vec![argv(&[
+                "powerprofilesctl",
+                "set",
+                if on { "power-saver" } else { "balanced" },
+            ])],
+        )],
+        Platform::MacOs if caps.pmset => vec![(
+            "pmset",
+            vec![argv(&[
+                "pmset",
+                "-a",
+                "lowpowermode",
+                if on { "1" } else { "0" },
+            ])],
+        )],
+        _ => Vec::new(),
+    };
+    plan(
+        "power.battery_saver",
+        format!("Battery saver {}", if on { "on" } else { "off" }),
+        alts,
+        true,
+    )
+}
+
+/// Bluetooth discoverable: BlueZ `bluetoothctl` on Linux,
+/// `blueutil --discoverable` on macOS when installed.
+pub fn plan_bluetooth_discoverable_for(
+    platform: Platform,
+    caps: &ToolCaps,
+    on: bool,
+) -> BackendPlan {
+    let alts = match platform {
+        Platform::Linux if caps.linux.bluetoothctl => vec![(
+            "bluetoothctl",
+            vec![argv(&[
+                "bluetoothctl",
+                "discoverable",
+                if on { "on" } else { "off" },
+            ])],
+        )],
+        Platform::MacOs if caps.blueutil => vec![(
+            "blueutil",
+            vec![argv(&[
+                "blueutil",
+                "--discoverable",
+                if on { "1" } else { "0" },
+            ])],
+        )],
+        _ => Vec::new(),
+    };
+    plan(
+        "bluetooth.discoverable",
+        format!("Bluetooth discoverable {}", if on { "on" } else { "off" }),
+        alts,
+        true,
+    )
+}
+
+/// CUPS printer default option (`sides`, `print-color-mode`) via
+/// `lpoptions` for the chosen (or system default) printer.
+/// Key/value are allowlisted; the printer name is validated.
+pub fn plan_printer_option_for(
+    platform: Platform,
+    caps: &ToolCaps,
+    printer: Option<&str>,
+    key: &str,
+    value: &str,
+) -> Result<BackendPlan, String> {
+    let allowed: &[(&str, &[&str])] = &[
+        ("sides", &["one-sided", "two-sided-long-edge"]),
+        ("print-color-mode", &["color", "monochrome"]),
+    ];
+    let Some((_, values)) = allowed.iter().find(|(k, _)| *k == key) else {
+        return Err(format!("printer option not allowlisted: {key}"));
+    };
+    if !values.contains(&value) {
+        return Err(format!(
+            "printer option value not allowlisted: {key}={value}"
+        ));
+    }
+    if let Some(pr) = printer {
+        if pr.is_empty()
+            || pr.len() > 128
+            || pr.starts_with('-')
+            || pr.chars().any(|c| c.is_control())
+        {
+            return Err(format!("invalid printer name: {pr}"));
+        }
+    }
+    let has_lpoptions =
+        matches!(platform, Platform::Linux | Platform::MacOs) && caps.linux.lpoptions;
+    let alts = if has_lpoptions {
+        let mut args: Vec<String> = vec!["lpoptions".into()];
+        if let Some(pr) = printer {
+            args.push("-p".into());
+            args.push(pr.to_string());
+        }
+        args.push("-o".into());
+        args.push(format!("{key}={value}"));
+        vec![("lpoptions", vec![args])]
+    } else {
+        Vec::new()
+    };
+    Ok(plan(
+        "printers.option",
+        format!("Printer {key}={value}"),
+        alts,
+        true,
+    ))
+}
+
+/// Keyboard layout via `localectl set-x11-keymap` (admin/polkit
+/// mediated, fails honestly unprivileged). Catalog id `uk` maps
+/// to the xkb layout `gb`.
+pub fn plan_keyboard_layout_for(
+    platform: Platform,
+    caps: &ToolCaps,
+    layout: &str,
+) -> Result<BackendPlan, String> {
+    if layout.len() < 2 || layout.len() > 3 || !layout.chars().all(|c| c.is_ascii_lowercase()) {
+        return Err(format!("invalid keyboard layout: {layout}"));
+    }
+    let xkb = if layout == "uk" { "gb" } else { layout };
+    let alts = if platform == Platform::Linux && caps.linux.localectl {
+        vec![(
+            "localectl",
+            vec![argv(&["localectl", "set-x11-keymap", xkb])],
+        )]
+    } else {
+        Vec::new()
+    };
+    Ok(plan(
+        "time.keyboard_layout",
+        format!("Keyboard layout {xkb}"),
+        alts,
         true,
     ))
 }
@@ -1629,5 +2092,120 @@ mod tests {
             );
         let radio = read_radio_state_for(Platform::MacOs, &runner, &caps).unwrap();
         assert_eq!(radio.wifi, Some(true));
+    }
+
+    #[test]
+    fn system_plan_rows_plans_and_gates() {
+        let caps = ToolCaps::all();
+        // Sleep: Linux gsettings, never = type nothing.
+        let sleep = plan_sleep_timeout_for(Platform::Linux, &caps, 30);
+        assert!(sleep.confirmation_required);
+        assert_eq!(sleep.alternatives[0].0, "gsettings");
+        assert!(sleep.alternatives[0].1[1].contains(&"1800".to_string()));
+        let never = plan_sleep_timeout_for(Platform::Linux, &caps, 0);
+        assert!(never.alternatives[0].1[0].contains(&"nothing".to_string()));
+        // Screen off: gsettings idle-delay first, xset fallback.
+        let off = plan_screen_off_for(Platform::Linux, &caps, 10);
+        assert_eq!(off.alternatives.len(), 2);
+        assert!(off.alternatives[0].1[0].contains(&"uint32 600".to_string()));
+        assert_eq!(
+            off.alternatives[1].1[0],
+            argv(&["xset", "dpms", "0", "0", "600"])
+        );
+        let win = plan_screen_off_for(Platform::Windows, &caps, 15);
+        assert_eq!(win.alternatives[0].1.len(), 2);
+        // Session toggles: Linux real, Windows stored-only w/ reason.
+        assert!(!plan_night_light_for(Platform::Linux, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(plan_night_light_for(Platform::Windows, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(stored_reason(Platform::Windows, "display.night_light").is_some());
+        assert!(!plan_system_sounds_for(Platform::Linux, &caps, false)
+            .alternatives
+            .is_empty());
+        // Metered: needs a validated active connection.
+        assert_eq!(
+            parse_nmcli_active_connection("lo:loopback\nHome WiFi:802-11-wireless\n").as_deref(),
+            Some("Home WiFi")
+        );
+        assert_eq!(
+            parse_nmcli_active_connection("Cafe\\:5G:802-11-wireless\n").as_deref(),
+            Some("Cafe:5G")
+        );
+        let metered = plan_metered_for(Platform::Linux, &caps, Some("Home WiFi"), true);
+        assert!(metered.alternatives[0].1[0].contains(&"yes".to_string()));
+        assert!(plan_metered_for(Platform::Linux, &caps, None, true)
+            .alternatives
+            .is_empty());
+        assert!(
+            plan_metered_for(Platform::Linux, &caps, Some("-evil"), true)
+                .alternatives
+                .is_empty()
+        );
+        // Battery saver / discoverable.
+        assert_eq!(
+            plan_battery_saver_for(Platform::Linux, &caps, true).alternatives[0].1[0],
+            argv(&["powerprofilesctl", "set", "power-saver"])
+        );
+        assert!(plan_battery_saver_for(Platform::Windows, &caps, true)
+            .alternatives
+            .is_empty());
+        assert_eq!(
+            plan_bluetooth_discoverable_for(Platform::Linux, &caps, true).alternatives[0].1[0],
+            argv(&["bluetoothctl", "discoverable", "on"])
+        );
+        // Printer options: allowlist only.
+        let pr = plan_printer_option_for(
+            Platform::Linux,
+            &caps,
+            Some("Laser"),
+            "sides",
+            "two-sided-long-edge",
+        )
+        .unwrap();
+        assert_eq!(
+            pr.alternatives[0].1[0],
+            argv(&[
+                "lpoptions",
+                "-p",
+                "Laser",
+                "-o",
+                "sides=two-sided-long-edge"
+            ])
+        );
+        assert!(plan_printer_option_for(Platform::Linux, &caps, None, "sides", "evil").is_err());
+        assert!(
+            plan_printer_option_for(Platform::Linux, &caps, Some("-p"), "sides", "one-sided")
+                .is_err()
+        );
+        assert!(plan_printer_option_for(
+            Platform::Windows,
+            &caps,
+            None,
+            "print-color-mode",
+            "monochrome"
+        )
+        .unwrap()
+        .alternatives
+        .is_empty());
+        // Keyboard: uk -> gb, injection refused.
+        let kb = plan_keyboard_layout_for(Platform::Linux, &caps, "uk").unwrap();
+        assert_eq!(
+            kb.alternatives[0].1[0],
+            argv(&["localectl", "set-x11-keymap", "gb"])
+        );
+        assert!(plan_keyboard_layout_for(Platform::Linux, &caps, "us;rm").is_err());
+        // Locale: bare tags normalize to a real region.
+        assert_eq!(normalize_locale_tag("hi"), "hi-IN");
+        assert_eq!(normalize_locale_tag("pt-br"), "pt-br");
+        let loc = plan_locale_for(Platform::Linux, &caps, "es").unwrap();
+        assert!(loc.alternatives[0].1[0].contains(&"LANG=es_ES.UTF-8".to_string()));
+        // Unconfirmed execution refuses and runs nothing.
+        let runner = MockRunner::new();
+        let out = execute_plan(&runner, &sleep, false);
+        assert_eq!(out, ApplyOutcome::NeedsConfirmation);
+        assert!(runner.calls().is_empty());
     }
 }

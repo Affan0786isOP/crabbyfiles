@@ -23,23 +23,28 @@
 //! SMTP submission (EHLO/STARTTLS/AUTH incl. XOAUTH2/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
 //! a persistent offline outbox queue. [`wiring`] connects the
-//! account-setup UI, the session/env credential source, multi-
-//! folder IMAP sync, and the SMTP outbox drain into one sync
-//! cycle with honest phase/queue/error surfaces. Credentials are
-//! refused on plaintext and are never stored in the local JSON
-//! store; an unconfigured account still shows the labeled demo
+//! account-setup UI, the credential source (session vault, env,
+//! OS keychain via [`keychain`], OAuth via [`oauth`]),
+//! incremental multi-folder IMAP sync, the SMTP outbox drain,
+//! pending APPENDs and draft upload into one sync cycle with
+//! honest phase/queue/error surfaces. Credentials are refused
+//! on plaintext and are never stored in the local JSON store;
+//! an unconfigured account still shows the labeled demo
 //! mailbox, never a fake "connected". HTML-only bodies render as
 //! safe extracted text (no scripts, images, or link following).
 
 pub mod protocol;
 pub use protocol::{
-    apply_mailbox_events, drain_queue, format_imap_internal_date, parse_uid_set,
-    parse_untagged_event, send_message, send_queued, sync_account, AppendResult, ConnectionState,
-    DrainReport, EventApplyReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult,
-    MailboxEvent, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder, RemoteMessage, Secret,
-    SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
+    apply_mailbox_events, drain_queue, format_imap_internal_date, imap_label, parse_imap_label,
+    parse_uid_set, parse_untagged_event, send_message, send_message_auth, send_queued,
+    send_queued_auth, sync_account, sync_account_auth, sync_with_client_auth, AppendResult,
+    AuthCredential, ConnectionState, DrainReport, EventApplyReport, IdleEvent, ImapClient,
+    ImapSearch, MailError, MailResult, MailboxEvent, OutgoingMessage, QueueState, QueuedMessage,
+    RemoteFolder, RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport,
+    Transport, IDLE_REISSUE_SECS,
 };
 
+pub mod keychain;
 pub mod oauth;
 pub mod productivity;
 pub use productivity::{
@@ -48,11 +53,18 @@ pub use productivity::{
 };
 
 pub mod wiring;
+pub use keychain::{
+    oauth_refresh_key, password_key, KeychainError, KeychainResult, MemorySecretStore, SecretStore,
+    SystemSecretStore, KEYCHAIN_SERVICE,
+};
 pub use wiring::{
-    account_is_configured, append_sent_with_client, idle_round, is_valid_host,
-    perform_cycle_with_clients, perform_live_cycle, AccountSetupForm, CredentialSourceKind,
-    CycleOutcome, IdleAction, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase,
-    SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
+    account_is_configured, append_sent_with_client, apply_oauth_account, attempt_pending_appends,
+    complete_oauth_sign_in, enqueue_pending_appends, idle_round, is_valid_host, message_id_of_raw,
+    perform_cycle_auth_with_clients, perform_cycle_with_clients, perform_live_cycle,
+    perform_live_cycle_auth, run_idle_session, upload_drafts_with_client, AccountSetupForm,
+    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
+    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
+    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -299,6 +311,40 @@ impl SyncState {
     }
 }
 
+/// How an account authenticates. This is configuration, not a
+/// credential: the password / refresh token itself lives in the
+/// session vault or the OS keychain (`crate::keychain`), never
+/// in the JSON store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    /// OAuth2 provider id (`crate::oauth::provider_by_id`);
+    /// IMAP/SMTP authenticate with SASL XOAUTH2.
+    OAuth(String),
+}
+
+impl AuthMethod {
+    pub fn as_str(&self) -> String {
+        match self {
+            AuthMethod::Password => "password".into(),
+            AuthMethod::OAuth(provider) => format!("oauth:{provider}"),
+        }
+    }
+    pub fn from_store_str(s: &str) -> AuthMethod {
+        match s.strip_prefix("oauth:") {
+            Some(provider) if !provider.is_empty() => AuthMethod::OAuth(provider.to_string()),
+            _ => AuthMethod::Password,
+        }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            AuthMethod::Password => "password / app password".into(),
+            AuthMethod::OAuth(provider) => format!("OAuth sign-in ({provider})"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     pub id: AccountId,
@@ -307,6 +353,51 @@ pub struct Account {
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
     pub sync_state: SyncState,
+    pub auth_method: AuthMethod,
+}
+
+/// Per-folder incremental-sync state persisted between cycles:
+/// the UIDVALIDITY the local `imap:` labels belong to, the
+/// CONDSTORE HIGHESTMODSEQ last seen (flag sync via
+/// CHANGEDSINCE), and the highest UID imported. Keyed by remote
+/// folder name because that is what SELECT uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderSyncState {
+    pub account_id: AccountId,
+    pub remote_folder: String,
+    pub uid_validity: Option<u64>,
+    pub highest_modseq: Option<u64>,
+    pub last_uid: u64,
+}
+
+/// A sent message that still has to be APPENDed to the server
+/// Sent folder. Persisted (raw message only, never credentials)
+/// so a failed APPEND is retried on later cycles instead of
+/// silently leaving the server copy missing; retries first
+/// check the server for the Message-ID so a crash after a
+/// successful APPEND cannot file a duplicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAppend {
+    pub id: String,
+    pub account_id: AccountId,
+    /// Remote folder kind to file into (Sent today).
+    pub folder_kind: FolderKind,
+    pub raw_message: String,
+    pub message_id: Option<String>,
+    pub queued_unix: i64,
+    pub attempts: u32,
+    pub next_attempt_unix: i64,
+    pub last_error: Option<String>,
+}
+
+impl PendingAppend {
+    pub fn is_due(&self, now_unix: i64) -> bool {
+        self.next_attempt_unix <= now_unix
+    }
+    /// Exponential backoff, 1 min doubling to a 1 h cap.
+    pub fn backoff_secs(attempts: u32) -> i64 {
+        (60i64 << attempts.saturating_sub(1).min(6)).min(3600)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -700,6 +791,11 @@ pub struct MailStore {
     /// Persistent offline outbox (envelope + raw message, never
     /// credentials). Drained by `protocol::send_queued`.
     pub outbox_queue: Vec<QueuedMessage>,
+    /// Incremental-sync state per remote folder (CONDSTORE
+    /// modseq, UIDVALIDITY, last UID).
+    pub folder_sync: Vec<FolderSyncState>,
+    /// Sent mail awaiting APPEND to the server Sent folder.
+    pub pending_appends: Vec<PendingAppend>,
     next_id: u64,
 }
 
@@ -723,6 +819,7 @@ impl MailStore {
             imap: None,
             smtp: None,
             sync_state: SyncState::NotConfigured,
+            auth_method: AuthMethod::Password,
         });
         for kind in FolderKind::SYSTEM {
             self.folders.push(Folder {
@@ -1663,6 +1760,13 @@ pub struct ComposeDraft {
     pub revision: u64,
     pub dirty: bool,
     pub last_saved_unix: Option<i64>,
+    /// Server Drafts copy: UID + UIDVALIDITY from APPENDUID and
+    /// the local revision that was uploaded, so an edited draft
+    /// replaces (APPEND new + UID EXPUNGE old) instead of
+    /// piling up copies. `None` until first uploaded.
+    pub remote_uid: Option<u64>,
+    pub remote_uid_validity: Option<u64>,
+    pub uploaded_revision: Option<u64>,
 }
 
 impl ComposeDraft {
@@ -1682,6 +1786,9 @@ impl ComposeDraft {
             revision: 0,
             dirty: false,
             last_saved_unix: None,
+            remote_uid: None,
+            remote_uid_validity: None,
+            uploaded_revision: None,
         }
     }
 
@@ -2698,6 +2805,7 @@ impl MailStore {
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
+                                ("auth_method".into(), Json::Str(a.auth_method.as_str())),
                             ])
                         })
                         .collect(),
@@ -2825,6 +2933,24 @@ impl MailStore {
                                         .map(|t| Json::Num(t as f64))
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "remote_uid".into(),
+                                    d.remote_uid
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "remote_uid_validity".into(),
+                                    d.remote_uid_validity
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "uploaded_revision".into(),
+                                    d.uploaded_revision
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -2893,6 +3019,66 @@ impl MailStore {
                         .collect(),
                 ),
             ),
+            (
+                "folder_sync".into(),
+                Json::Arr(
+                    self.folder_sync
+                        .iter()
+                        .map(|f| {
+                            Json::Obj(vec![
+                                ("account_id".into(), Json::Str(f.account_id.clone())),
+                                ("remote_folder".into(), Json::Str(f.remote_folder.clone())),
+                                (
+                                    "uid_validity".into(),
+                                    f.uid_validity
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "highest_modseq".into(),
+                                    f.highest_modseq
+                                        .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("last_uid".into(), Json::Num(f.last_uid as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "pending_appends".into(),
+                Json::Arr(
+                    self.pending_appends
+                        .iter()
+                        .map(|q| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(q.id.clone())),
+                                ("account_id".into(), Json::Str(q.account_id.clone())),
+                                (
+                                    "folder_kind".into(),
+                                    Json::Str(q.folder_kind.as_str().into()),
+                                ),
+                                ("raw_message".into(), Json::Str(q.raw_message.clone())),
+                                (
+                                    "message_id".into(),
+                                    q.message_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("queued_unix".into(), Json::Num(q.queued_unix as f64)),
+                                ("attempts".into(), Json::Num(q.attempts as f64)),
+                                (
+                                    "next_attempt_unix".into(),
+                                    Json::Num(q.next_attempt_unix as f64),
+                                ),
+                                (
+                                    "last_error".into(),
+                                    q.last_error.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -2918,6 +3104,12 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .and_then(SyncState::from_str)
                     .unwrap_or(SyncState::NotConfigured),
+                // Absent in older stores: password auth.
+                auth_method: a
+                    .get("auth_method")
+                    .and_then(Json::as_str)
+                    .map(AuthMethod::from_store_str)
+                    .unwrap_or_default(),
             });
         }
         for f in j.get("folders").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -3013,6 +3205,9 @@ impl MailStore {
                 revision: d.get("revision").and_then(Json::as_u64).unwrap_or(0),
                 dirty: d.get("dirty").and_then(Json::as_bool).unwrap_or(false),
                 last_saved_unix: d.get("last_saved_unix").and_then(Json::as_i64),
+                remote_uid: d.get("remote_uid").and_then(Json::as_u64),
+                remote_uid_validity: d.get("remote_uid_validity").and_then(Json::as_u64),
+                uploaded_revision: d.get("uploaded_revision").and_then(Json::as_u64),
             });
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -3061,6 +3256,46 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .and_then(QueueState::from_str)
                     .unwrap_or(QueueState::Queued),
+                last_error: q
+                    .get("last_error")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+            });
+        }
+        // Absent in older stores: empty incremental state.
+        for f in j.get("folder_sync").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.folder_sync.push(FolderSyncState {
+                account_id: f.str_or("account_id", ""),
+                remote_folder: f.str_or("remote_folder", ""),
+                uid_validity: f.get("uid_validity").and_then(Json::as_u64),
+                highest_modseq: f.get("highest_modseq").and_then(Json::as_u64),
+                last_uid: f.get("last_uid").and_then(Json::as_u64).unwrap_or(0),
+            });
+        }
+        for q in j
+            .get("pending_appends")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+        {
+            store.pending_appends.push(PendingAppend {
+                id: q.str_or("id", ""),
+                account_id: q.str_or("account_id", ""),
+                folder_kind: q
+                    .get("folder_kind")
+                    .and_then(Json::as_str)
+                    .and_then(FolderKind::from_str)
+                    .unwrap_or(FolderKind::Sent),
+                raw_message: q.str_or("raw_message", ""),
+                message_id: q
+                    .get("message_id")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
+                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                next_attempt_unix: q
+                    .get("next_attempt_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0),
                 last_error: q
                     .get("last_error")
                     .and_then(Json::as_str)
@@ -3265,17 +3500,18 @@ Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smar
 
 The mailbox is stored as JSON under the app data dir
 (CRABBY_MAIL_DATA_DIR overrides it). Open Account in the window
-to configure IMAP/SMTP servers (STARTTLS or implicit TLS only);
-Sync now runs IMAP sync plus the SMTP Outbox drain. The
-password is held for the session only, or read once from
-CRABBY_MAIL_PASSWORD at startup; it is never saved. Until an
-account is configured the window shows labeled demo data, and
-composed mail is never shown as sent before the server
-accepts it. The dialog offers password/app-password auth;
-XOAUTH2 SASL is implemented in the protocol layer and the
-OAuth2 flow is designed (docs/CRABBY_MAIL_OAUTH.md) but not
-offered until a client id is registered. IDLE push resync
-and APPEND to the server Sent folder are wired.
+to configure IMAP/SMTP servers (STARTTLS or implicit TLS only)
+or sign in with OAuth. Sync now runs incremental IMAP sync,
+the SMTP Outbox drain, sent-mail APPEND and draft upload.
+Credentials live in the session vault, CRABBY_MAIL_PASSWORD,
+or the OS keychain on opt-in; never in the mailbox file.
+Until an account is configured the window shows labeled demo
+data, and composed mail is never shown as sent before the
+server accepts it. OAuth sign-in (XOAUTH2 IMAP/SMTP) completes
+when a client id is configured via
+CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>; Crabby has no embedded
+client id yet (docs/CRABBY_MAIL_OAUTH.md). IDLE push resync
+runs on a persistent connection.
 
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens
@@ -4029,5 +4265,57 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(96_400), "94.1 KB");
         assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+    #[test]
+    fn store_round_trips_auth_sync_state_and_pending_appends() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        store.accounts[0].auth_method = AuthMethod::OAuth("google".into());
+        store.folder_sync.push(FolderSyncState {
+            account_id: acc.clone(),
+            remote_folder: "INBOX".into(),
+            uid_validity: Some(777),
+            highest_modseq: Some(42),
+            last_uid: 99,
+        });
+        store.pending_appends.push(PendingAppend {
+            id: "append-1".into(),
+            account_id: acc.clone(),
+            folder_kind: FolderKind::Sent,
+            raw_message: "Message-ID: <x@example.com>\r\n\r\nbody\r\n".into(),
+            message_id: Some("x@example.com".into()),
+            queued_unix: NOW,
+            attempts: 2,
+            next_attempt_unix: NOW + 120,
+            last_error: Some("trycreate".into()),
+        });
+        let mut draft = ComposeDraft::new("d-remote", &acc, NOW);
+        draft.remote_uid = Some(41);
+        draft.remote_uid_validity = Some(55);
+        draft.uploaded_revision = Some(3);
+        store.drafts.push(draft);
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(
+            back.accounts[0].auth_method,
+            AuthMethod::OAuth("google".into())
+        );
+        assert_eq!(back.folder_sync, store.folder_sync);
+        assert_eq!(back.pending_appends, store.pending_appends);
+        let draft = back.drafts.iter().find(|d| d.id == "d-remote").unwrap();
+        assert_eq!(draft.remote_uid, Some(41));
+        assert_eq!(draft.uploaded_revision, Some(3));
+        assert_eq!(PendingAppend::backoff_secs(1), 60);
+        assert_eq!(PendingAppend::backoff_secs(99), 3600);
+
+        // A store written before these fields existed still
+        // loads, defaulting to password auth and empty state.
+        let legacy = r#"{"format":"crabby-mail-store","version":1,"next_id":1,
+            "accounts":[{"id":"a1","display_name":"Demo","email":"demo@example.com",
+            "imap":null,"smtp":null,"sync_state":"offline"}],
+            "folders":[],"messages":[],"drafts":[],"rules":[],"outbox_queue":[]}"#;
+        let back = MailStore::deserialize(legacy).unwrap();
+        assert_eq!(back.accounts[0].auth_method, AuthMethod::Password);
+        assert!(back.folder_sync.is_empty());
+        assert!(back.pending_appends.is_empty());
     }
 }

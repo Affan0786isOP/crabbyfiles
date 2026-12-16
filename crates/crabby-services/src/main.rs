@@ -503,35 +503,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
-        p.circle(Point::new(w * 0.06, h * 0.92), 140.0, BLUE.with_alpha(24));
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header.
-    let cy = 38.0;
-    p.circle(Point::new(44.0, cy), 17.0, BRAND);
-    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(
-        Point::new(38.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    p.circle(
-        Point::new(50.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    text.draw(&mut p, "Crabby Services", 72.0, 36.0, 22.0, t.text);
+    // OS header band (shared suite chrome) drawn after subtitle below.
     let c = counts(&app.services);
     let privilege = if is_elevated() {
         "running as root".to_string()
@@ -542,62 +516,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         "{} services  ·  {}  ·  {}",
         c.total, app.source_note, privilege
     );
-    text.draw(
-        &mut p,
-        &text.fit(&sub, 13.0, l.theme_btns[0].x() - 84.0),
-        73.0,
-        58.0,
-        13.0,
-        t.text_muted,
-    );
 
-    // Theme segmented control + Refresh.
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        }
-        let col = if t.kind == *kind {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
-    }
-    let rb = l.refresh_btn;
-    suite::button_surface(
+    suite::draw_os_header(
         &mut p,
-        rb,
-        suite::Btn::Normal,
+        w,
+        "Crabby Services",
+        &sub,
+        t.kind,
         &suite::palette(t.kind),
-        suite::BtnState {
-            hover: rb.contains(app.hover),
-            ..Default::default()
-        },
-    );
-    text.draw_center(
-        &mut p,
-        "Refresh",
-        rb.center().x,
-        rb.center().y + 5.0,
-        13.0,
-        t.text,
+        l.theme_btns,
+        l.refresh_btn,
+        l.refresh_btn.contains(app.hover),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
     );
 
     draw_cards(app, text, &mut p, &l, &c);
@@ -1019,6 +950,27 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let value = text.fit(value, 13.0, inner_w - 108.0);
         text.draw_right(p, &value, l.detail.right() - 16.0, y, 13.0, t.text);
         y += 21.0;
+    }
+
+    // Guidance fills the detail column and sets expectations:
+    // every control below asks first, nothing runs silently.
+    if y < btn_top - 44.0 {
+        p.line(
+            Point::new(x, y + 2.0),
+            Point::new(l.detail.right() - 16.0, y + 2.0),
+            1.0,
+            t.border,
+        );
+        let note = if app.demo {
+            "Demo data: controls show the confirmation flow only and never touch a real service."
+        } else if svc.state.is_running() {
+            "Running now. Stop, restart and disable ask for confirmation first and may need administrator approval."
+        } else {
+            "Not running. Start and enable ask for confirmation first and may need administrator approval."
+        };
+        for (i, line) in text.wrap(note, 12.0, inner_w, 2).iter().enumerate() {
+            text.draw(p, line, x, y + 22.0 + i as f32 * 16.0, 12.0, t.text_muted);
+        }
     }
 
     // Action buttons, disabled with reason when unavailable.

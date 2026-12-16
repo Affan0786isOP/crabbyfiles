@@ -1,8 +1,9 @@
 //! Crabby Office: Writer (rich text), Sheets (formulas) and
 //! Slides (presentations) in one suite crate on the Crabby UI
 //! engine (foundation/platform/render/text/ui/crabby-suite-ui
-//! path crates only; no new external dependencies, no C, no
-//! frameworks, no webview, no telemetry, no emojis).
+//! plus crabby-core's ZIP reader, path crates only; no new
+//! external dependencies, no C, no frameworks, no webview, no
+//! telemetry, no emojis).
 //!
 //! The three models are real, tested data structures, not
 //! screenshots with strings behind them:
@@ -20,15 +21,20 @@
 //! thumbnails and Light/Dark/Glass themes; `main.rs` is the
 //! interactive window plus a headless `--render` screenshot mode.
 //!
-//! Honest limits live in `GAPS.md` in this crate: there is no
-//! OOXML (.docx/.xlsx/.pptx) or ODF compatibility and none is
-//! claimed.
+//! [`import`] is read-only OOXML/ODF import (.docx/.xlsx/.pptx
+//! and .odt/.ods/.odp) into the three models, with unsupported
+//! features reported as warnings rather than faked. There is
+//! no OOXML/ODF *writing*: saving uses the Crabby own formats.
+//!
+//! Honest limits live in `GAPS.md` in this crate.
 
+pub mod import;
 pub mod sheet;
 pub mod slides;
 pub mod ui;
 pub mod writer;
 
+pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedOffice};
 pub use sheet::{CellAddr, CellValue, Sheet};
 pub use slides::{Deck, Shape, ShapeKind, Slide};
 pub use writer::{Block, Document, Paragraph, Run};

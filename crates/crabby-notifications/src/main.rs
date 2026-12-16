@@ -504,6 +504,17 @@ fn urgency_color(u: Urgency, pal: &Pal) -> Color {
     }
 }
 
+/// Width a chrome button needs so its label never truncates:
+/// measured label plus the density button padding on both
+/// sides (the same padding `chrome::button` fits the label
+/// inside) plus a small breathing margin for fake-bold.
+/// Hardcoding `label + 40` broke as soon as the user's
+/// padding slider moved `button_pad_x` past 20px.
+fn btn_w(text: &Text, label: &str, size: f32) -> f32 {
+    let pad_x = crabby_suite_ui::density::metrics().button_pad_x;
+    text.width(label, size) + pad_x * 2.0 + 6.0
+}
+
 /// Deterministic per-app avatar color from the app id.
 fn app_color(app_id: &str) -> Color {
     const COLORS: [u32; 6] = [0x2e6fb8, 0x1f7a4d, 0x7a4fa3, 0xb26a00, 0x0e7c86, 0xa03d63];
@@ -668,10 +679,9 @@ fn draw_inbox(
         (FocusMode::DoNotDisturb, "Do not disturb", "focus:dnd"),
         (FocusMode::Focus, "Focus", "focus:focus"),
     ];
-    let widths = [58.0, 124.0, 66.0];
     let mut mx = x + 16.0;
-    for (i, (mode, label, id)) in modes.iter().enumerate() {
-        let bw = widths[i];
+    for (mode, label, id) in modes.iter() {
+        let bw = btn_w(text, label, 12.0);
         let r = Rect::new(mx, y + 44.0, bw, 34.0);
         mx += bw + 6.0;
         let style = if app.center.focus == *mode {
@@ -868,7 +878,7 @@ fn draw_inbox(
     }
     let groups = app.center.groups();
     // Measure total height for scroll clamping.
-    let card_h = 100.0;
+    let card_h = 108.0;
     let group_h = 34.0;
     let total: f32 = groups
         .iter()
@@ -919,10 +929,12 @@ fn draw_inbox(
                     CRAB,
                 );
             }
-            // Collapse/expand chevron on the group header.
+            // Collapse/expand chevron on the group header,
+            // left of the Clear button (sized to its label).
+            let clear_w = btn_w(text, "Clear", 12.0);
             let collapsed = app.collapsed_groups.contains(&group.app_id);
             if group.notification_ids.len() > 1 {
-                let chev = Rect::new(lx + lw - 112.0, cy + 2.0, 28.0, 26.0);
+                let chev = Rect::new(lx + lw - clear_w - 36.0, cy + 2.0, 28.0, 28.0);
                 let c = chev.center();
                 let ink = pal.muted;
                 if collapsed {
@@ -955,7 +967,7 @@ fn draw_inbox(
                 app.hits
                     .push(chev, format!("toggle-group:{}", group.app_id));
             }
-            let clear_r = Rect::new(lx + lw - 76.0, cy + 2.0, 76.0, 26.0);
+            let clear_r = Rect::new(lx + lw - clear_w, cy + 2.0, clear_w, 28.0);
             chrome::button(
                 text,
                 p,
@@ -966,7 +978,7 @@ fn draw_inbox(
                 clear_r.contains(app.hover),
                 12.0,
             );
-            if clear_r.y() >= y - 4.0 && clear_r.y() + 26.0 <= y + h + 4.0 {
+            if clear_r.y() >= y - 4.0 && clear_r.y() + 28.0 <= y + h + 4.0 {
                 app.hits
                     .push(clear_r, format!("clear-group:{}", group.app_id));
             }
@@ -1092,14 +1104,30 @@ fn draw_notification_card(
     // Body, two lines max.
     let body_lines = text.wrap(&n.body, 12.5, w - 36.0, 2);
     for (i, line) in body_lines.iter().enumerate() {
-        text.draw(p, line, tx, y + 47.0 + i as f32 * 16.0, 12.5, pal.muted);
+        text.draw(p, line, tx, y + 47.0 + i as f32 * 15.0, 12.5, pal.muted);
     }
     // Footer: actions left, Details/Snooze/Dismiss right.
-    let fy = y + h - 34.0;
+    // Measure the right cluster first so the inline actions
+    // get the remaining budget instead of a fixed cap that
+    // truncated long labels.
+    let fy = y + h - 42.0;
+    let right_labels = [
+        ("Dismiss", format!("dismiss:{}", n.id)),
+        ("Snooze 15m", format!("snooze:{}", n.id)),
+        ("Details", format!("details:{}", n.id)),
+    ];
+    let right_w: f32 = right_labels
+        .iter()
+        .map(|(label, _)| btn_w(text, label, 12.0) + 8.0)
+        .sum();
+    let actions_right = x + w - 14.0 - right_w - 12.0;
     let mut bx = tx;
     for action in n.actions.iter().take(2) {
-        let bw = (text.width(&action.label, 12.0) + 40.0).min(210.0);
-        let br = Rect::new(bx, fy, bw, 26.0);
+        let bw = btn_w(text, &action.label, 12.0).min((actions_right - bx).max(0.0));
+        if bw < 48.0 {
+            break;
+        }
+        let br = Rect::new(bx, fy, bw, 30.0);
         chrome::button(
             text,
             p,
@@ -1114,24 +1142,16 @@ fn draw_notification_card(
         bx += bw + 8.0;
     }
     if let Some(key) = &n.group_key {
-        text.draw(
-            p,
-            &format!("Thread: {key}"),
-            bx + 2.0,
-            fy + 17.0,
-            11.5,
-            pal.faint,
-        );
+        let thread = format!("Thread: {key}");
+        if bx + 2.0 + text.width(&thread, 11.5) <= actions_right {
+            text.draw(p, &thread, bx + 2.0, fy + 19.0, 11.5, pal.faint);
+        }
     }
     let mut rx = x + w - 14.0;
-    for (label, id) in [
-        ("Dismiss", format!("dismiss:{}", n.id)),
-        ("Snooze 15m", format!("snooze:{}", n.id)),
-        ("Details", format!("details:{}", n.id)),
-    ] {
-        let bw = text.width(label, 12.0) + 40.0;
+    for (label, id) in right_labels {
+        let bw = btn_w(text, label, 12.0);
         rx -= bw;
-        let br = Rect::new(rx, fy, bw, 26.0);
+        let br = Rect::new(rx, fy, bw, 30.0);
         let style = if label == "Dismiss" {
             Btn::Danger
         } else {
@@ -1175,7 +1195,8 @@ fn draw_history(
         12.5,
         pal.muted,
     );
-    let clear = Rect::new(x + w - 150.0, y, 150.0, 34.0);
+    let clear_w = btn_w(text, "Clear history", 12.5).max(150.0);
+    let clear = Rect::new(x + w - clear_w, y, clear_w, 34.0);
     chrome::button(
         text,
         p,
@@ -1444,8 +1465,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     let Some(n) = app.toast.and_then(|id| app.center.get(id).cloned()) else {
         return;
     };
-    let tw = 372.0;
-    let th = 104.0;
+    let tw = 384.0;
+    let th = 114.0;
     let x = w - 16.0 - tw;
     let y = chrome::title_h() + 56.0;
     let r = Rect::new(x, y, tw, th);
@@ -1499,11 +1520,11 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         Color::WHITE.with_alpha(205),
     );
     // Footer actions.
-    let fy = y + th - 32.0;
+    let fy = y + th - 42.0;
     let mut bx = x + 16.0;
     if let Some(action) = n.actions.first() {
-        let bw = text.width(&action.label, 12.0) + 40.0;
-        let br = Rect::new(bx, fy, bw, 24.0);
+        let bw = btn_w(text, &action.label, 12.0);
+        let br = Rect::new(bx, fy, bw, 28.0);
         chrome::button(
             text,
             p,
@@ -1517,7 +1538,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         app.hits.push(br, format!("action:{}:{}", n.id, action.id));
         bx += bw + 8.0;
     }
-    let open = Rect::new(bx, fy, text.width("Open", 12.0) + 40.0, 24.0);
+    let open = Rect::new(bx, fy, btn_w(text, "Open", 12.0), 28.0);
     chrome::button(
         text,
         p,
@@ -1530,8 +1551,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     );
     app.hits.push(open, format!("toast-open:{}", n.id));
     let snooze_label = "Snooze";
-    let sw = text.width(snooze_label, 12.0) + 40.0;
-    let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 24.0);
+    let sw = btn_w(text, snooze_label, 12.0);
+    let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 28.0);
     chrome::button(
         text,
         p,
@@ -1626,7 +1647,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let ay = y + dh - 104.0;
             let mut bx = x + 28.0;
             for action in n.actions.iter().take(3) {
-                let bw = (text.width(&action.label, 12.5) + 42.0).min(230.0);
+                let bw = btn_w(text, &action.label, 12.5).min(240.0);
                 let br = Rect::new(bx, ay, bw, 34.0);
                 chrome::button(
                     text,
@@ -1658,7 +1679,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ("Snooze 15m", "dialog-snooze:15"),
                 ("Snooze 1h", "dialog-snooze:60"),
             ] {
-                let bw = text.width(label, 12.5) + 42.0;
+                let bw = btn_w(text, label, 12.5);
                 let br = Rect::new(bx, by, bw, 36.0);
                 chrome::button(
                     text,
@@ -1673,8 +1694,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 app.hits.push(br, id);
                 bx += bw + 8.0;
             }
-            let close_w = 92.0;
-            let dismiss_w = 104.0;
+            let close_w = btn_w(text, "Close", 12.5).max(92.0);
+            let dismiss_w = btn_w(text, "Dismiss", 12.5).max(104.0);
             let dismiss_r = Rect::new(
                 x + dw - 28.0 - close_w - 8.0 - dismiss_w,
                 by,
@@ -1789,7 +1810,7 @@ fn confirm_dialog(
     let by = y + dh - 58.0;
     let mut bx = x + dw - 28.0;
     for (label, id, style) in buttons.iter().rev() {
-        let bw = text.width(label, 12.5) + 42.0;
+        let bw = btn_w(text, label, 12.5);
         bx -= bw;
         let br = Rect::new(bx, by, bw, 38.0);
         chrome::button(

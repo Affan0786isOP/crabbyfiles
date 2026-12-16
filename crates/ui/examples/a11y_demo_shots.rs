@@ -11,7 +11,9 @@
 use std::path::PathBuf;
 
 use render::{Framebuffer, Painter};
-use ui::a11y_demo::{base_theme, paint_accessibility_settings, showcase_settings, DemoText};
+use ui::a11y_demo::{
+    base_theme, paint_accessibility_settings, paint_keyboard_aids, showcase_settings, DemoText,
+};
 use ui::{AccessibilitySettings, ContrastMode, HighContrastTheme, SystemPreferences, ThemeKind};
 
 fn crc32(data: &[u8]) -> u32 {
@@ -123,6 +125,28 @@ fn main() {
         {
             let mut p = Painter::new(&mut fb);
             paint_accessibility_settings(&mut p, &text, base_theme(kind), &settings, &system);
+        }
+        let path = out_dir.join(name);
+        std::fs::write(&path, encode_png(&fb)).expect("write png");
+        println!("wrote {}", path.display());
+    }
+    // Keyboard input aids (sticky/slow/bounce wired into the
+    // real input path), Light/Dark/Glass.
+    for (name, kind) in [
+        ("a11y-input-light.png", ThemeKind::Light),
+        ("a11y-input-dark.png", ThemeKind::Dark),
+        ("a11y-input-glass.png", ThemeKind::Glass),
+    ] {
+        let mut fb = Framebuffer::new(1280, 800);
+        {
+            let mut p = Painter::new(&mut fb);
+            paint_keyboard_aids(
+                &mut p,
+                &text,
+                base_theme(kind),
+                &showcase_settings(),
+                &system,
+            );
         }
         let path = out_dir.join(name);
         std::fs::write(&path, encode_png(&fb)).expect("write png");

@@ -70,7 +70,11 @@ jobs:
           # our variable-time scalar multiplication; its
           # elliptic-curve/primefield/primeorder/ff/group tree is
           # the 2026-12-16 addition, justified in
-          # docs/DEPENDENCY_AUDIT.md). Everything else is
+          # docs/DEPENDENCY_AUDIT.md), argon2 (vault Argon2id KDF,
+          # direct dep of crates/crabby-security; blake2/base64ct
+          # are its built transitive deps, password-hash/phc are
+          # lockfile-only optional-feature metadata, never built —
+          # verified with cargo tree --target all). Everything else is
           # their transitive tree:
           # RustCrypto/dalek trait and backend crates, proc-macro
           # support (syn/quote/proc-macro2/unicode-ident), build-time
@@ -82,10 +86,13 @@ jobs:
           import re, sys
           allow = {
               ("aead", "0.6.1"),
+              ("argon2", "0.6.0"),
               ("aes", "0.9.4"),
               ("aes-gcm", "0.11.1"),
               ("autocfg", "1.5.2"),
               ("base16ct", "1.0.0"),
+              ("base64ct", "1.8.3"),
+              ("blake2", "0.11.0"),
               ("block-buffer", "0.12.2"),
               ("cfg-if", "1.0.5"),
               ("chacha20", "0.10.2"),
@@ -117,6 +124,8 @@ jobs:
               ("libc", "0.2.191"),
               ("num-traits", "0.2.19"),
               ("p256", "0.14.0"),
+              ("password-hash", "0.6.1"),
+              ("phc", "0.6.1"),
               ("poly1305", "0.9.1"),
               ("polyval", "0.7.3"),
               ("primefield", "0.14.0"),

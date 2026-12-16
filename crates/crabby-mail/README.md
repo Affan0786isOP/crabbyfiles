@@ -95,11 +95,15 @@ client (implicit TLS and STARTTLS; no downgrade path):
   password field. Validation errors show in the dialog; saving a
   demo mailbox creates a fresh account instead of mixing demo
   mail into a real one, and saving never claims Connected.
-- **Credentials**: the password is held in memory for the session
-  only, or read once from `CRABBY_MAIL_PASSWORD` at startup
-  (which also opts into a startup sync). It is never written to
-  `mailbox.json`, never logged, and the dialog labels the source.
-  There is no OS keychain backend yet.
+- **Credentials**: the password is held in memory for the
+  session, read once from `CRABBY_MAIL_PASSWORD` at startup, or
+  stored in the OS keychain when the user opts in with
+  "Remember in OS keychain" (`src/keychain.rs`: Secret Service /
+  Windows Credential Manager / macOS Keychain, no file
+  fallback). It is never written to `mailbox.json` or logged,
+  and the dialog labels the source. OAuth accounts keep the
+  refresh token in the keychain and the access token in memory,
+  refreshed before each cycle.
 - **Sync now / Ctrl+R / queueing a message** runs one cycle on a
   background thread: multi-folder IMAP sync, then SMTP drain of
   due Outbox entries (manual sync also requeues failed entries).
@@ -107,12 +111,17 @@ client (implicit TLS and STARTTLS; no downgrade path):
   (queued/due/next retry/failed), the cycle summary, and scrubbed
   server errors surface in the sidebar card and footer. While a
   cycle runs, mutating input is paused so the store swap on
-  completion cannot discard edits. After a successful cycle an
-  IDLE watcher (own IMAP connection, 60-second rounds, exponential
-  backoff) triggers resync on new mail; a server without IDLE
-  falls back to labeled 5-minute polling. Sent mail is APPENDed
-  to the server Sent folder after the SMTP drain (best-effort:
-  failures warn, delivery already happened).
+  completion cannot discard edits. Sync is incremental:
+  CONDSTORE flag refresh (batched header FETCH otherwise),
+  expunge reconciliation, and UIDVALIDITY relabeling, with
+  per-folder state persisted between cycles. After a successful
+  cycle a persistent IDLE watcher (one login, DONE + re-IDLE
+  rounds, exponential-backoff reconnect) triggers resync on new
+  mail; a server without IDLE falls back to labeled 5-minute
+  polling. Sent mail is APPENDed to the server Sent folder via
+  a persisted pending-append queue (backoff retries, Message-ID
+  dedupe, TRYCREATE recovery), and changed drafts upload to
+  server Drafts replacing the previous copy.
 
 Tests are mock-server only (loopback sockets scripted in-process,
 fake passwords, simulated STARTTLS upgrade): no real account is
@@ -124,13 +133,15 @@ interop test.
 
 - Until an account is configured in the Account dialog the
   window opens on the labeled demo mailbox. The dialog offers
-  password/app-password auth; XOAUTH2 SASL (IMAP + SMTP) and the
-  OAuth2/PKCE building blocks are implemented and mock-tested,
-  but provider sign-in is not offered until Crabby has registered
-  OAuth client IDs and an OS-keychain backend for refresh tokens
-  (see `docs/CRABBY_MAIL_OAUTH.md`). No CONDSTORE; no OS keychain
-  backend (session/env credential only). One configured account
-  is shown; account switching is future work.
+  password/app-password auth and OAuth provider sign-in; the
+  OAuth flow (PKCE, loopback redirect, HTTPS token exchange,
+  XOAUTH2 IMAP/SMTP, keychain refresh-token storage) is
+  implemented and mock-tested, but completes only with a
+  configured client id (`CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`)
+  until Crabby registers its own (see
+  `docs/CRABBY_MAIL_OAUTH.md`). Keychain backends still need
+  real-desktop verification. One configured account is shown;
+  account switching is future work.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 will fail the handshake. No revocation checking (see
   `foundation::tls_client`).

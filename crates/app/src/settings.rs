@@ -447,6 +447,14 @@ pub(crate) struct AppSettings {
     pub focus_highlight: bool,
     pub captions: bool,
     pub large_pointer: bool,
+    /// Keyboard input aids, wired into the real input path
+    /// (see `ui::input_aids`): sticky keys latch/lock modifiers,
+    /// slow keys require a hold, bounce keys ignore fast repeats.
+    pub sticky_keys: bool,
+    pub slow_keys: bool,
+    pub slow_keys_delay_ms: i64,
+    pub bounce_keys: bool,
+    pub bounce_keys_window_ms: i64,
     pub auto_backup: bool,
     /// No settings file existed at load (true first run). Not persisted.
     pub first_run: bool,
@@ -456,7 +464,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_pref: ThemePref::System,
-            accent_hex: ACCENTS[0].1.to_string(),
+            // Crab orange by default (the suite identity accent);
+            // a saved accent choice always wins over this default.
+            accent_hex: "#EA580C".to_string(),
             density: Density::Comfortable,
             font_size: 14,
             ui_scale_pct: 100,
@@ -504,6 +514,11 @@ impl Default for AppSettings {
             focus_highlight: true,
             captions: false,
             large_pointer: false,
+            sticky_keys: false,
+            slow_keys: false,
+            slow_keys_delay_ms: 500,
+            bounce_keys: false,
+            bounce_keys_window_ms: 500,
             auto_backup: true,
             first_run: false,
         }
@@ -676,6 +691,17 @@ impl AppSettings {
                 .unwrap_or(true),
             captions: cfg.get_bool("accessibility.captions").unwrap_or(false),
             large_pointer: cfg.get_bool("accessibility.large_pointer").unwrap_or(false),
+            sticky_keys: cfg.get_bool("accessibility.sticky_keys").unwrap_or(false),
+            slow_keys: cfg.get_bool("accessibility.slow_keys").unwrap_or(false),
+            slow_keys_delay_ms: cfg
+                .get_int("accessibility.slow_keys_delay_ms")
+                .unwrap_or(500)
+                .clamp(50, 5000),
+            bounce_keys: cfg.get_bool("accessibility.bounce_keys").unwrap_or(false),
+            bounce_keys_window_ms: cfg
+                .get_int("accessibility.bounce_keys_window_ms")
+                .unwrap_or(500)
+                .clamp(50, 5000),
             auto_backup: cfg.get_bool("recovery.auto_backup").unwrap_or(true),
             first_run: false,
         }
@@ -821,6 +847,23 @@ impl AppSettings {
             "accessibility.large_pointer",
             ConfigValue::Bool(self.large_pointer),
         );
+        cfg.set(
+            "accessibility.sticky_keys",
+            ConfigValue::Bool(self.sticky_keys),
+        );
+        cfg.set("accessibility.slow_keys", ConfigValue::Bool(self.slow_keys));
+        cfg.set(
+            "accessibility.slow_keys_delay_ms",
+            ConfigValue::Integer(self.slow_keys_delay_ms),
+        );
+        cfg.set(
+            "accessibility.bounce_keys",
+            ConfigValue::Bool(self.bounce_keys),
+        );
+        cfg.set(
+            "accessibility.bounce_keys_window_ms",
+            ConfigValue::Integer(self.bounce_keys_window_ms),
+        );
         cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
     }
 
@@ -860,19 +903,92 @@ impl AppSettings {
     }
 
     pub(crate) fn accent_color(&self) -> Color {
-        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0x00, 0x67, 0xc0))
+        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0xea, 0x58, 0x0c))
+    }
+
+    /// The shared accessibility settings object for this record:
+    /// high contrast, reduced motion, text scale and the focus
+    /// indicator, in the `ui` model every surface resolves
+    /// against. Before this wiring `high_contrast` /
+    /// `focus_highlight` / `large_pointer` were stored and shown
+    /// in Settings but never applied anywhere.
+    pub(crate) fn a11y_settings(&self) -> ui::AccessibilitySettings {
+        ui::AccessibilitySettings {
+            contrast: if self.high_contrast {
+                // Keep the user's light/dark choice: Desert is
+                // the light AAA palette, Night Sky the dark one.
+                ui::ContrastMode::Theme(if self.theme_pref.is_dark() {
+                    ui::HighContrastTheme::NightSky
+                } else {
+                    ui::HighContrastTheme::Desert
+                })
+            } else {
+                ui::ContrastMode::Off
+            },
+            reduced_motion: if self.reduce_motion {
+                ui::Preference::On
+            } else {
+                ui::Preference::Off
+            },
+            // Glass + high contrast is opaque via the palette;
+            // reduced transparency as its own preference is not
+            // yet a Settings row, so follow the host.
+            reduced_transparency: ui::Preference::System,
+            scale: self.density_settings(),
+            text_scale_follows_system: false,
+            focus_indicator: ui::FocusIndicator::new(
+                if self.focus_highlight { 3.5 } else { 2.0 },
+                2.0,
+                self.focus_highlight,
+            ),
+            underline_links: false,
+            cursor_scale: if self.large_pointer { 2.0 } else { 1.0 },
+            sticky_keys: self.sticky_keys,
+            key_filter: ui::KeyFilter {
+                slow_keys: self.slow_keys,
+                accept_delay_ms: self.slow_keys_delay_ms.max(0) as u64,
+                bounce_keys: self.bounce_keys,
+                bounce_window_ms: self.bounce_keys_window_ms.max(0) as u64,
+            },
+            mouse_keys: false,
+            mouse_keys_speed: 400,
+        }
+        .clamped()
     }
 
     pub(crate) fn theme(&self) -> Theme {
-        let base = match self.theme_pref {
-            ThemePref::Glass => Theme::glass(),
-            ThemePref::Dark => Theme::dark(),
-            ThemePref::Light => Theme::light(),
-            ThemePref::System if system_dark() => Theme::dark(),
-            ThemePref::System => Theme::light(),
+        // Explorer carries the Crabby design system (harbor navy /
+        // warm paper / crab orange from the shared suite palette),
+        // not the generic grey/blue `ui::Theme` defaults: the
+        // flagship surface must read as the same OS as the suite
+        // apps in Light, Dark and Glass. The user's accent and
+        // density/font settings still layer on top.
+        let kind = match self.theme_pref {
+            ThemePref::Glass => ui::ThemeKind::Glass,
+            ThemePref::Dark => ui::ThemeKind::Dark,
+            ThemePref::Light => ui::ThemeKind::Light,
+            ThemePref::System if system_dark() => ui::ThemeKind::Dark,
+            ThemePref::System => ui::ThemeKind::Light,
         };
-        base.with_accent(self.accent_color())
-            .with_density(self.density_settings(), self.font_size as f32)
+        let themed = crabby_suite_ui::theme_for(kind)
+            .with_accent(self.accent_color())
+            .with_density(self.density_settings(), self.font_size as f32);
+        // High contrast wins over accent/density colours (AAA
+        // palette, opaque even from Glass); density geometry and
+        // the user's font size survive because apply_to_theme
+        // re-derives metrics from the same scale settings. The
+        // base font is restored after, since apply_to_theme
+        // assumes the 14px default.
+        if self.high_contrast {
+            let mut t = self
+                .a11y_settings()
+                .apply_to_theme(themed, &ui::SystemPreferences::default());
+            t.font_size = themed.font_size;
+            t.row_height = themed.row_height;
+            t
+        } else {
+            themed
+        }
     }
 
     /// The shared density/scale/text model for this record.
@@ -1112,6 +1228,8 @@ fn control_w(cw: f32) -> f32 {
 fn row_h(section: usize, i: usize) -> f32 {
     if section >= 6 && i == 0 {
         96.0 // depth hero card
+    } else if section == 9 && i >= 1 {
+        48.0 // Accessibility has nine rows; compact cards fit them
     } else if section == 0 && i == 1 {
         ACCENT_CARD_H
     } else {
@@ -1351,12 +1469,14 @@ fn layout(
             // Depth pages: hero (row 0) + six control rows.
             // Kind per row: 0 toggle, 1 segment x3, 2 segment x4,
             // 3 slider, 4 action button. Id = section*10 + row.
-            const KINDS: [[u8; 6]; 5] = [
-                [3, 3, 0, 0, 4, 0], // Display
-                [1, 3, 2, 2, 0, 4], // Power
-                [0, 0, 1, 1, 1, 4], // Privacy
-                [3, 0, 0, 0, 0, 0], // Accessibility
-                [0, 4, 4, 4, 4, 4], // Recovery
+            const KINDS: [&[u8]; 5] = [
+                &[3, 3, 0, 0, 4, 0], // Display
+                &[1, 3, 2, 2, 0, 4], // Power
+                &[0, 0, 1, 1, 1, 4], // Privacy
+                // Accessibility: text, contrast, focus, motion,
+                // captions, pointer, sticky, slow, bounce keys.
+                &[3, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[0, 4, 4, 4, 4, 4], // Recovery
             ];
             for (j, kind) in KINDS[section - 6].iter().enumerate() {
                 let row = j + 1;
@@ -2861,11 +2981,20 @@ impl App {
             94 => s.reduce_motion = !s.reduce_motion,
             95 => s.captions = !s.captions,
             96 => s.large_pointer = !s.large_pointer,
+            97 => s.sticky_keys = !s.sticky_keys,
+            98 => s.slow_keys = !s.slow_keys,
+            99 => s.bounce_keys = !s.bounce_keys,
             101 => s.auto_backup = !s.auto_backup,
             _ => {}
         }
         if id == 94 {
             self.apply_reduce_motion();
+        }
+        // High contrast / focus highlight / large pointer take
+        // effect immediately, not on next launch.
+        if matches!(id, 92 | 93 | 96 | 97 | 98 | 99) {
+            self.apply_appearance();
+            self.sync_a11y_surface();
         }
     }
     fn depth_segment(&mut self, id: u8, k: u8) {
@@ -2995,6 +3124,11 @@ impl App {
                 s.focus_highlight = d.focus_highlight;
                 s.captions = d.captions;
                 s.large_pointer = d.large_pointer;
+                s.sticky_keys = d.sticky_keys;
+                s.slow_keys = d.slow_keys;
+                s.slow_keys_delay_ms = d.slow_keys_delay_ms;
+                s.bounce_keys = d.bounce_keys;
+                s.bounce_keys_window_ms = d.bounce_keys_window_ms;
                 s.auto_backup = d.auto_backup;
                 if let Some(dlg) = &mut self.settings_dlg {
                     dlg.reset_armed = false;
@@ -3022,6 +3156,9 @@ impl App {
             94 => s.reduce_motion,
             95 => s.captions,
             96 => s.large_pointer,
+            97 => s.sticky_keys,
+            98 => s.slow_keys,
+            99 => s.bounce_keys,
             101 => s.auto_backup,
             _ => false,
         }
@@ -3315,8 +3452,8 @@ impl App {
             t.accent_text,
         );
         // Row labels.
-        let rows: [(&str, &str); 6] = match section {
-            6 => [
+        let rows: &[(&str, &str)] = match section {
+            6 => &[
                 ("Brightness", "If backlight is writable"),
                 ("Display scale", "75–200%, all Crabby apps"),
                 ("Night light", "Warm tint preference"),
@@ -3324,7 +3461,7 @@ impl App {
                 ("Displays", "Re-read display devices"),
                 ("Adaptive brightness", "Ambient sensor if present"),
             ],
-            7 => [
+            7 => &[
                 ("Power mode", "Background work budget"),
                 ("Battery saver at", "Engage saver below this"),
                 ("Turn screen off", "Crabby shell preference"),
@@ -3332,7 +3469,7 @@ impl App {
                 ("Battery saver", "Reduce background indexing"),
                 ("Battery", "Re-read power supplies"),
             ],
-            8 => [
+            8 => &[
                 ("Diagnostics", "Off: nothing collected"),
                 ("Activity history", "Recent files, local only"),
                 ("Camera", "Apps must ask first"),
@@ -3340,15 +3477,18 @@ impl App {
                 ("Location", "Apps must ask first"),
                 ("Permissions store", "Where these choices live"),
             ],
-            9 => [
+            9 => &[
                 ("Text size", "80–225%, text only"),
                 ("High contrast", "Stronger borders, focus"),
                 ("Focus highlight", "Keyboard focus ring"),
                 ("Reduce motion", "Instant states, no fades"),
                 ("Captions", "Captions in media apps"),
                 ("Large pointer", "Bigger cursor in apps"),
+                ("Sticky keys", "Tap Ctrl/Shift/Alt, then the key"),
+                ("Slow keys", "Hold a key 500 ms to register"),
+                ("Bounce keys", "Ignore fast repeats of a key"),
             ],
-            _ => [
+            _ => &[
                 ("Auto-backup settings", "Snapshot before update"),
                 ("Recovery snapshot", "Copy settings locally"),
                 ("Export settings", "settings-export.toml"),
@@ -3397,7 +3537,7 @@ impl App {
             }
         }
         // Footer: backend honesty + last action status.
-        let footer_y = row_top(section, 7, r) + 6.0;
+        let footer_y = row_top(section, rows.len() + 1, r) + 6.0;
         let backend = if d.fixture {
             format!("{} · fixture data (CRABBY_SYSFS_ROOT)", d.platform_label)
         } else {
@@ -3751,5 +3891,151 @@ mod tests {
         assert!((t2.font_size - 30.0).abs() < 0.01);
         assert!(t2.row_height >= t2.font_size * 1.9);
         assert_eq!(split_paths(" ~/a, /b ;~/c "), vec!["~/a", "/b", "~/c"]);
+    }
+
+    #[test]
+    fn high_contrast_and_focus_highlight_actually_apply() {
+        // Regression: these Settings toggles were stored but
+        // never reached the theme / focus ring.
+        for pref in [ThemePref::Light, ThemePref::Dark, ThemePref::Glass] {
+            let s = AppSettings {
+                theme_pref: pref,
+                high_contrast: true,
+                focus_highlight: true,
+                large_pointer: true,
+                reduce_motion: true,
+                ..AppSettings::default()
+            };
+            let t = s.theme();
+            for c in [t.background, t.surface, t.content, t.control, t.border] {
+                assert_eq!(c.a, 255, "HC token translucent for {pref:?}");
+            }
+            for bg in [t.background, t.surface, t.content, t.surface_selected] {
+                assert!(
+                    t.text.contrast_ratio(bg) >= 7.0,
+                    "HC text on {} = {:.2} for {pref:?}",
+                    bg.to_hex(),
+                    t.text.contrast_ratio(bg)
+                );
+            }
+            let a11y = s.a11y_settings();
+            assert!(a11y.focus_indicator.always_visible);
+            assert_eq!(a11y.focus_indicator.thickness, 3.5);
+            assert_eq!(a11y.cursor_scale, 2.0);
+            assert_eq!(a11y.reduced_motion, ui::Preference::On);
+        }
+        // Off means off: plain theme, standard ring.
+        let plain = AppSettings {
+            focus_highlight: false,
+            ..AppSettings::default()
+        };
+        assert_eq!(plain.a11y_settings().contrast, ui::ContrastMode::Off);
+        assert!(!plain.a11y_settings().focus_indicator.always_visible);
+        assert_eq!(plain.a11y_settings().focus_indicator.thickness, 2.0);
+    }
+
+    #[test]
+    fn keyboard_aids_settings_roundtrip_and_reach_input_path() {
+        // Regression: sticky/slow/bounce were hardcoded off in
+        // a11y_settings() and had no Settings rows, so the input
+        // aids could never be enabled.
+        let s = AppSettings {
+            sticky_keys: true,
+            slow_keys: true,
+            slow_keys_delay_ms: 750,
+            bounce_keys: true,
+            bounce_keys_window_ms: 300,
+            ..AppSettings::default()
+        };
+        let a11y = s.a11y_settings();
+        assert!(a11y.sticky_keys);
+        assert!(a11y.key_filter.slow_keys && a11y.key_filter.accept_delay_ms == 750);
+        assert!(a11y.key_filter.bounce_keys && a11y.key_filter.bounce_window_ms == 300);
+        // Persisted and reloaded intact.
+        let mut cfg = Config::parse("").unwrap();
+        s.apply_to_config(&mut cfg);
+        let back = AppSettings::from_config(&Config::parse(&cfg.serialize()).unwrap());
+        assert!(back.sticky_keys && back.slow_keys && back.bounce_keys);
+        assert_eq!(back.slow_keys_delay_ms, 750);
+        assert_eq!(back.bounce_keys_window_ms, 300);
+        // Out-of-range delays clamp instead of wedging input.
+        let cfg = Config::parse(
+            "[accessibility]\nslow_keys_delay_ms = 99999\nbounce_keys_window_ms = 1\n",
+        )
+        .unwrap();
+        let clamped = AppSettings::from_config(&cfg);
+        assert_eq!(clamped.slow_keys_delay_ms, 5000);
+        assert_eq!(clamped.bounce_keys_window_ms, 50);
+        // Accessibility page: nine rows, sticky/slow/bounce
+        // toggles (97/98/99) inside the dialog at 1280x800.
+        let (r, acts) = layout(9, 1280.0, 800.0, 0, false, false);
+        for id in [97u8, 98, 99] {
+            let (_, rect) = acts
+                .iter()
+                .find(|(a, _)| matches!(a, Act::DepthToggle(i) if *i == id))
+                .unwrap_or_else(|| panic!("toggle {id} missing"));
+            assert!(
+                rect.bottom() <= r.bottom(),
+                "toggle {id} overflows dialog: {rect:?} vs {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_theme_carries_crabby_identity() {
+        // Default accent is crab orange, and every theme's surfaces
+        // come from the shared suite palette (warm paper / harbor
+        // navy / glass), never the generic grey/blue defaults.
+        assert_eq!(AppSettings::default().accent_hex, "#EA580C");
+        for (pref, kind) in [
+            (ThemePref::Light, ui::ThemeKind::Light),
+            (ThemePref::Dark, ui::ThemeKind::Dark),
+            (ThemePref::Glass, ui::ThemeKind::Glass),
+        ] {
+            let s = AppSettings {
+                theme_pref: pref,
+                ..AppSettings::default()
+            };
+            let t = s.theme();
+            let pal = crabby_suite_ui::palette(kind);
+            assert_eq!(t.kind, kind);
+            assert_eq!(t.text, pal.ink, "{pref:?} ink");
+            assert_eq!(t.border, pal.border, "{pref:?} border");
+            // Body and secondary text stay WCAG AA on the content
+            // surface they are read on (composited for Glass).
+            let content = t.content.blend_over(t.background);
+            for fg in [t.text, t.text_muted] {
+                assert!(
+                    fg.contrast_ratio(content) >= 4.5,
+                    "{pref:?} text contrast {:.2}",
+                    fg.contrast_ratio(content)
+                );
+            }
+            // The crab accent (small text: breadcrumbs, links)
+            // clears AA on the resting background after shading.
+            assert!(
+                t.accent.contrast_ratio(t.background) >= 4.5,
+                "{pref:?} accent contrast {:.2}",
+                t.accent.contrast_ratio(t.background)
+            );
+            // Selection tint keeps body text legible.
+            let sel = t.surface_selected.blend_over(content);
+            assert!(t.text.contrast_ratio(sel) >= 4.5, "{pref:?} selection");
+        }
+        // Light and Dark are visibly different materials, and Dark
+        // is harbor navy (blue-dominant), not neutral grey.
+        let light = AppSettings {
+            theme_pref: ThemePref::Light,
+            ..AppSettings::default()
+        }
+        .theme();
+        let dark = AppSettings {
+            theme_pref: ThemePref::Dark,
+            ..AppSettings::default()
+        }
+        .theme();
+        assert_ne!(light.background, dark.background);
+        assert!(dark.background.b > dark.background.r + 20);
+        assert!(light.background.r > light.background.b);
     }
 }

@@ -1,7 +1,10 @@
 # Shell WM control: EWMH writes, Wayland layer-shell, notification actions, screenshot portal
 
 Status: isolated branch `feat/shell-wm-control-ewmh-layer-notify-portal`;
-layer-shell live bind added on `feat/shell-login-lock-greetd-layer-live`.
+layer-shell live bind added on `feat/shell-login-lock-greetd-layer-live`;
+buffer presentation + input routing added on
+`morning3/wayland-presentation`; shell-binary taskbar driving
+(opt-in) added on `morning5/wayland-presentation`.
 Pure Rust, no new dependencies. Everything below is labelled
 **wired**, **subset**, or **research**; nothing here claims a
 live compositor surface that does not exist.
@@ -9,7 +12,7 @@ live compositor surface that does not exist.
 | Piece | State | Where |
 |---|---|---|
 | X11/EWMH control writes, gated | **wired** (library + CLI; GUI not driving it yet) | `crates/crabby-wm/src/ewmh_control.rs` |
-| Wayland layer-shell | **subset, live-bound** (codec/lifecycle + global bind capped v5, create/configure/ack/destroy a real layer surface; buffer presentation + input routing + shell-binary driving not wired) + research below | `crates/platform/src/layer_shell.rs`, `crates/platform/src/wayland_client.rs` |
+| Wayland layer-shell | **subset, live-bound** (codec/lifecycle + global bind capped v5, create/configure/ack/destroy a real layer surface, `wl_shm` buffer presentation with per-surface fractional scaling, pointer/keyboard input routing to a separate layer queue, input regions, in-place reconfigure, per-output creation; shell taskbar driving opt-in/default-off with toplevel fallback; layer IME/popups not wired) + research below | `crates/platform/src/layer_shell.rs`, `crates/platform/src/wayland_client.rs`, `crates/crabby-shell/src/layer_taskbar.rs` |
 | Notifications D-Bus server + actions | **wired** headless (`--serve-dbus`); GUI/server centers not merged | `crates/crabby-notifications/src/dbus_server.rs` |
 | Screenshot portal | **wired earlier**, hardened here (response parser + image gate) | `crates/crabby-shell/src/capture.rs` |
 
@@ -146,16 +149,74 @@ against the in-tree mock compositor (advertises v99, bound v5;
 taskbar surface configured 1920×48, ack serial observed,
 destroy observed; absence case errors instead of faking).
 
+### Buffer presentation + input routing (landed on `morning3/wayland-presentation`)
+
+`WaylandWindow::present_layer_surface(id, frame, w, h)`
+presents device-pixel frames to a layer surface: its own
+`wl_shm` pool (never shared with the toplevel), attach +
+full damage (`damage_buffer` on compositor v4+) + commit.
+Scale is per-surface: a `wp_fractional_scale_v1` +
+`wp_viewport` pair is created for the layer `wl_surface`
+when advertised (viewport destination = configured logical
+size, buffer at device pixels — e.g. a 1920x48 taskbar at
+125% takes a 2400x60 frame even when the toplevel is at
+150%); without a viewporter only integer buffer scales are
+accepted. `layer_shell::plan_presentation` (pure, unit
+tested) enforces the expected device size and names it on
+mismatch instead of silently stretching. Frames offered
+before configure or while all pool buffers are busy are
+deferred and presented on configure-ack / buffer release.
+`set_layer_input_region` supports click-through / card-only
+hit areas. Pointer and keyboard enter targets are tracked
+and motion/button/axis/key/text/focus route by entered
+surface into a separate layer queue
+(`poll_layer_event`/`next_layer_event`), so panel input
+cannot land in the explorer toplevel; input for unknown
+surfaces is dropped. Text-input enter for a layer surface
+does not activate toplevel IME (layer IME not wired).
+
+Verified against the in-tree mock compositor: deferred
+pre-configure frame auto-presented at 125% with viewport
+destination 1920x48, damage 2400x60 and pool pixels
+observed; busy-pool deferral presented on release;
+wrong-size frame rejected naming 2400x60; layer
+pointer/keyboard events on the layer queue with none leaked
+to the toplevel queue; input region rects and
+viewport/fractional destroy observed.
+
+### Shell-binary taskbar driving (landed on `morning5/wayland-presentation`)
+
+Layer operations are exposed on the generic
+`platform::Window` trait (default: unsupported/`None`, so
+X11/Windows/macOS and layer-less compositors fall back
+honestly) and implemented by the Wayland backend, including
+in-place `reconfigure_layer_surface` (size/anchor/zone/
+margin/keyboard + version-gated `set_layer`; namespace
+change refused) and `create_layer_surface_on_output`
+(unknown output id errors instead of silently landing on
+another monitor). `crabby-shell` drives its taskbar as the
+`crabby-taskbar` layer surface only when explicitly opted
+in (`CRABBY_SHELL_LAYER_TASKBAR=1` or `--layer-taskbar`,
+plus `CRABBY_BACKEND=wayland`; default off): it presents
+the rendered taskbar strip at the surface's own scale,
+routes layer pointer input into the shell's click/hover
+handling with coordinates translated into shell space,
+reconfigures when the bar height changes, and drops back
+to toplevel-only (logged + status line) if the compositor
+closes the surface or a present/reconfigure fails.
+Desktop/panels still live in the ordinary shell window, so
+the strip is mirrored there until panels get their own
+surfaces; keyboard interactivity stays `none`.
+
 ### Next slice (not done)
 
-Present `wl_shm` buffers to layer surfaces and route their
-pointer/keyboard input, then drive the shell taskbar (and
-notification banners/launcher/greeter) as layer surfaces from
-the shell binary instead of toplevels, surfacing
-`layer_shell_status()` in shell settings. No real compositor
-was available in the dev VM (no sway/weston), so the live bind
-is mock-verified, not live-compositor-verified — that check is
-still owed.
+Notification banners/launcher/greeter as layer surfaces,
+panels off the toplevel, surfacing `layer_shell_status()`
+in shell settings, shell-side output choice, layer-surface
+text-input/IME, and `get_popup`.
+No real compositor was available in the dev VM (no
+sway/weston), so all of the above is mock-verified, not
+live-compositor-verified — that check is still owed.
 
 ## 3. Notifications D-Bus actions
 

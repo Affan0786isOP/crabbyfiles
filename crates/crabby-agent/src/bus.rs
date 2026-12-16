@@ -32,10 +32,24 @@
 //!   sessions; a sink failure is sticky and gates further calls
 //!   (fail closed) instead of being swallowed.
 //! - **Undo ids.** A mutation that can be undone returns an
-//!   opaque `undo_id`; [`Registry::undo`] (tool `bus.undo`)
-//!   reverses exactly that mutation. Undo itself needs the
-//!   grant for the original action and, when the original
-//!   needed confirmation, confirmation again.
+//!   opaque, unguessable `undo_id` (128 random bits, never a
+//!   sequence number); [`Registry::undo`] (tool `bus.undo`)
+//!   reverses exactly that mutation. Undo needs the grant for
+//!   the original action, confirmation again when the original
+//!   needed it, and the *same actor* that performed the
+//!   mutation (a registry-wide `*` grant is the operator
+//!   override). Another actor who learns or guesses an id
+//!   cannot spend it, and planning an undo leaks no plan text
+//!   to a non-owner.
+//! - **Meta reads are scoped.** `bus.actions` is discovery of
+//!   the caller's *granted* actions only: a zero-grant caller
+//!   sees an empty list, never the full catalog of sensitive,
+//!   host-only, and unavailable verbs. `bus.audit` is a
+//!   sensitive read needing an explicit grant (`bus.audit`,
+//!   `bus.*`, or `*`; never `readonly`), and returns only the
+//!   caller's own entries unless the grant is `*` — audit
+//!   details and undo ids of other actors are not a
+//!   zero-grant (or cross-session) read.
 //!
 //! Sensitive reads (terminal output, cmdlines, document
 //! bodies, EXIF) are excluded from `readonly`; unavailable
@@ -405,6 +419,9 @@ pub struct PlannedAction {
 
 struct UndoRecord {
     id: String,
+    /// Actor that performed the mutation; only it (or a `*`
+    /// operator grant) may undo it.
+    owner: String,
     action_id: String,
     app: String,
     token: UndoToken,
@@ -424,7 +441,6 @@ pub struct Registry {
     audit: Vec<AuditEntry>,
     next_seq: u64,
     undos: Vec<UndoRecord>,
-    next_undo: u64,
     audit_sink: Option<PersistentAuditLog>,
     /// Sticky sink failure: while set, calls refuse new work
     /// (except reading `bus.audit`) until the host rebuilds the
@@ -449,7 +465,6 @@ impl Registry {
             audit: Vec::new(),
             next_seq: 1,
             undos: Vec::new(),
-            next_undo: 1,
             audit_sink: None,
             audit_error: None,
         }
@@ -550,8 +565,30 @@ impl Registry {
         })
     }
 
+    /// True when `actor` may spend this undo record: the actor
+    /// that performed the mutation, or a registry-wide `*`
+    /// operator grant. (Behind the host gate the session layer
+    /// applies the same rule with session grants, so a wide
+    /// registry grant cannot launder a narrow session into
+    /// another actor's undo.)
+    fn undo_owner_allows(&self, actor: &str, record: &UndoRecord) -> bool {
+        record.owner == actor || self.grants.iter().any(|g| g == "*")
+    }
+
+    /// Owner of an undo record, for the host gate's ownership
+    /// check. Crate-internal: transports must not learn whose
+    /// mutation an id refers to.
+    pub(crate) fn undo_owner(&self, undo_id: &str) -> Option<&str> {
+        self.undos
+            .iter()
+            .find(|u| u.id == undo_id)
+            .map(|u| u.owner.as_str())
+    }
+
     /// All descriptors across apps, plus the `bus.*` meta
-    /// actions, each annotated with grant state.
+    /// actions, each annotated with grant state. This is the
+    /// host-side full listing; the agent-facing `bus.actions`
+    /// call filters it to granted actions only.
     pub fn descriptors(&self) -> Vec<(ActionDescriptor, bool, String)> {
         let mut out = Vec::new();
         for app in &self.apps {
@@ -571,14 +608,48 @@ impl Registry {
                 out.push((desc, allowed, reason));
             }
         }
+        // bus.undo is usable exactly when some granted mutation
+        // could have produced an undo id (or a direct bus grant).
+        let any_granted_mutation = out.iter().any(|(d, allowed, _)| *allowed && d.mutates);
+        let any_granted = out.iter().any(|(_, allowed, _)| *allowed);
         for desc in bus_descriptors() {
-            // bus.actions/bus.audit are read-only meta; bus.undo
-            // is gated per original action at call time.
-            let allowed = !desc.mutates || self.grants.iter().any(|g| g == "*" || g == "bus.*");
-            let reason = if desc.mutates {
-                "requires the grant of the original action".to_string()
-            } else {
-                "always available".to_string()
+            let (allowed, reason) = match desc.id.as_str() {
+                // Discovery lists granted actions only, so it is
+                // safe for any caller; a zero-grant caller gets
+                // an empty list, not the catalog (and not even
+                // bus.actions itself).
+                "bus.actions" => (any_granted, "lists granted actions only".to_string()),
+                // Sensitive: explicit grant only, own entries
+                // only unless `*` (see call_inner).
+                "bus.audit" => {
+                    let allowed = self.is_granted(&desc);
+                    (
+                        allowed,
+                        if allowed {
+                            "granted (own audit entries unless `*`)".to_string()
+                        } else {
+                            "not granted (sensitive; excluded from `readonly`)".to_string()
+                        },
+                    )
+                }
+                // Own-session introspection: callable by any
+                // live caller (like bus.actions), but only
+                // *listed* as allowed when the caller holds a
+                // grant or an explicit bus.session grant, so a
+                // zero-grant caller's bus.actions/MCP listing
+                // stays empty. bus.audit stays explicit above.
+                "bus.session" => (
+                    any_granted || self.is_granted(&desc),
+                    "own-session introspection only".to_string(),
+                ),
+                _ => {
+                    let allowed = any_granted_mutation
+                        || self.grants.iter().any(|g| g == "*" || g == "bus.*");
+                    (
+                        allowed,
+                        "requires the grant of the original action and its owner".to_string(),
+                    )
+                }
             };
             out.push((desc, allowed, reason));
         }
@@ -751,7 +822,7 @@ impl Registry {
         if action_id != "bus.audit" {
             self.audit_gate()?;
         }
-        let planned = self.plan_inner(action_id, args);
+        let planned = self.plan_inner(actor, action_id, args);
         // Sensitive/host-only plans may embed argv/body/query
         // text: audit carries outcome codes only for them.
         let redact = match &planned {
@@ -798,13 +869,26 @@ impl Registry {
         planned
     }
 
-    fn plan_inner(&mut self, action_id: &str, args: &Json) -> Result<PlannedAction, BusError> {
+    fn plan_inner(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        args: &Json,
+    ) -> Result<PlannedAction, BusError> {
         match action_id {
-            "bus.actions" | "bus.audit" => {
+            "bus.actions" | "bus.audit" | "bus.session" => {
                 let desc = bus_descriptors()
                     .into_iter()
                     .find(|d| d.id == action_id)
                     .expect("bus meta descriptor");
+                // bus.actions plans for anyone (the result is
+                // filtered to granted actions); bus.audit is a
+                // sensitive read and plans only under a grant.
+                if action_id == "bus.audit" && !self.is_granted(&desc) {
+                    return Err(BusError::PermissionDenied {
+                        reason: "bus.audit is not granted to this caller".into(),
+                    });
+                }
                 return Ok(PlannedAction {
                     plan: desc.description.clone(),
                     descriptor: desc,
@@ -824,6 +908,14 @@ impl Registry {
                 if record.used {
                     return Err(BusError::Conflict {
                         reason: format!("{undo_id} was already undone"),
+                    });
+                }
+                // Ownership before any plan text: a non-owner
+                // learns neither what the mutation was nor its
+                // token description.
+                if !self.undo_owner_allows(actor, record) {
+                    return Err(BusError::PermissionDenied {
+                        reason: "undo_id belongs to a different actor".into(),
                     });
                 }
                 let original = record.action_id.clone();
@@ -872,7 +964,8 @@ impl Registry {
     }
 
     /// Execute (or dry-run) one semantic action by qualified id.
-    /// Also serves the `bus.actions` / `bus.audit` / `bus.undo`
+    /// Also serves the `bus.actions` / `bus.audit` /
+    /// `bus.session` / `bus.undo`
     /// meta actions so every transport gets them for free.
     ///
     /// In-process host API: `actor` and `opts.confirmed` are
@@ -948,9 +1041,14 @@ impl Registry {
         }
         match action_id {
             "bus.actions" => {
+                // Granted actions only: ungranted, sensitive,
+                // host-only, and unavailable verbs are not
+                // disclosed to a caller that cannot use them
+                // (a zero-grant caller sees an empty list).
                 let actions: Vec<Json> = self
                     .descriptors()
                     .iter()
+                    .filter(|(_, allowed, _)| *allowed)
                     .map(|(d, allowed, reason)| d.to_json(*allowed, reason))
                     .collect();
                 self.record(
@@ -963,7 +1061,60 @@ impl Registry {
                 );
                 return Ok(Json::obj(vec![("actions", Json::Arr(actions))]));
             }
+            "bus.session" => {
+                // In-process scope: this registry's grants.
+                // Behind the host gate, `Host::request`
+                // intercepts this action and reports the
+                // session-effective view instead, so an agent
+                // never sees registry grants it cannot use.
+                let include_actions = args
+                    .get("include_actions")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                let result = introspection_json(
+                    "registry",
+                    actor,
+                    &self.grants,
+                    &self.descriptors(),
+                    include_actions,
+                    Vec::new(),
+                );
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    "session introspection (registry scope)".into(),
+                    None,
+                    now_unix,
+                );
+                return Ok(result);
+            }
             "bus.audit" => {
+                // Sensitive read: explicit grant only (`readonly`
+                // never covers it), and only the caller's own
+                // entries — other actors' details and undo ids
+                // stay private — unless the grant is the `*`
+                // operator grant. Denials are audited like any
+                // other denial (the read itself is not).
+                let desc = bus_descriptors()
+                    .into_iter()
+                    .find(|d| d.id == "bus.audit")
+                    .expect("bus meta descriptor");
+                if !self.is_granted(&desc) {
+                    let err = BusError::PermissionDenied {
+                        reason: "bus.audit is not granted to this caller".into(),
+                    };
+                    self.record(
+                        actor,
+                        action_id,
+                        AuditOutcome::Denied,
+                        err.to_string(),
+                        None,
+                        now_unix,
+                    );
+                    return Err(err);
+                }
+                let see_all = self.grants.iter().any(|g| g == "*");
                 let limit = args
                     .get("limit")
                     .and_then(Json::as_u64)
@@ -973,6 +1124,7 @@ impl Registry {
                     .audit
                     .iter()
                     .rev()
+                    .filter(|e| see_all || e.actor == actor)
                     .take(limit)
                     .map(AuditEntry::to_json)
                     .collect();
@@ -1106,17 +1258,44 @@ impl Registry {
                 let mut result = outcome.result;
                 let mut undo_id = None;
                 if let Some(token) = outcome.undo {
-                    let id = format!("undo-{}", self.next_undo);
-                    self.next_undo += 1;
-                    self.undos.push(UndoRecord {
-                        id: id.clone(),
-                        action_id: desc.id.clone(),
-                        app: desc.app.clone(),
-                        token,
-                        requires_confirmation: desc.requires_confirmation,
-                        used: false,
-                    });
-                    undo_id = Some(id);
+                    // Unguessable id: a sequence number would let
+                    // any granted actor enumerate other actors'
+                    // mutations. If the OS RNG fails the mutation
+                    // stands but no undo id is issued — never a
+                    // predictable fallback.
+                    match random_undo_id() {
+                        Some(id) => {
+                            self.undos.push(UndoRecord {
+                                id: id.clone(),
+                                owner: actor.to_string(),
+                                action_id: desc.id.clone(),
+                                app: desc.app.clone(),
+                                token,
+                                requires_confirmation: desc.requires_confirmation,
+                                used: false,
+                            });
+                            // Bounded retention: drop spent
+                            // records first, then the oldest, so
+                            // a mutation loop cannot grow host
+                            // memory without bound.
+                            const UNDO_RECORD_CAP: usize = 1024;
+                            while self.undos.len() > UNDO_RECORD_CAP {
+                                let pos = self.undos.iter().position(|u| u.used).unwrap_or(0);
+                                self.undos.remove(pos);
+                            }
+                            undo_id = Some(id);
+                        }
+                        None => {
+                            if let Json::Obj(map) = &mut result {
+                                map.insert(
+                                    "undo_warning".into(),
+                                    Json::s(
+                                        "mutation applied but no undo id issued:                                          OS randomness unavailable",
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Json::Obj(map) = &mut result {
                     map.insert(
@@ -1213,6 +1392,23 @@ impl Registry {
                 actor,
                 "bus.undo",
                 AuditOutcome::Failed,
+                err.to_string(),
+                Some(undo_id.to_string()),
+                now_unix,
+            );
+            return Err(err);
+        }
+        // Ownership first: another actor's undo id is not
+        // spendable here even with the original action's grant
+        // (`*` operator grant excepted).
+        if !self.undo_owner_allows(actor, &self.undos[pos]) {
+            let err = BusError::PermissionDenied {
+                reason: "undo_id belongs to a different actor".into(),
+            };
+            self.record(
+                actor,
+                "bus.undo",
+                AuditOutcome::Denied,
                 err.to_string(),
                 Some(undo_id.to_string()),
                 now_unix,
@@ -1335,6 +1531,134 @@ impl Registry {
     }
 }
 
+/// 128-bit random undo id from the OS RNG (same audited path
+/// as host confirmation tokens). `None` on RNG failure: the
+/// caller issues no id rather than a guessable one.
+fn random_undo_id() -> Option<String> {
+    let mut buf = [0u8; 16];
+    foundation::tls::fill_random(&mut buf).ok()?;
+    let mut id = String::with_capacity(5 + 32);
+    id.push_str("undo_");
+    for byte in buf {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    Some(id)
+}
+
+/// Render capability introspection from an already-annotated
+/// descriptor list. The caller decides the scope: the registry
+/// passes its own grants, the host gate passes the
+/// session-effective (registry ∩ session) annotation, so the
+/// two can never be confused. Only the caller's own grant
+/// patterns are echoed; no other session, token, or host
+/// configuration is included. `extra` carries host-only fields
+/// (session id, confirmation TTL, pending counts).
+pub(crate) fn introspection_json(
+    scope: &str,
+    actor: &str,
+    grants: &[String],
+    descriptors: &[(ActionDescriptor, bool, String)],
+    include_actions: bool,
+    extra: Vec<(&str, Json)>,
+) -> Json {
+    let count = |pred: &dyn Fn(&ActionDescriptor, bool) -> bool| {
+        descriptors
+            .iter()
+            .filter(|(desc, allowed, _)| pred(desc, *allowed))
+            .count()
+    };
+    let mut apps: std::collections::BTreeMap<&str, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (desc, allowed, _) in descriptors {
+        let entry = apps.entry(desc.app.as_str()).or_default();
+        entry.0 += 1;
+        if *allowed {
+            entry.1 += 1;
+        }
+    }
+    let allowed_actions: Vec<Json> = if include_actions {
+        descriptors
+            .iter()
+            .filter(|(_, allowed, _)| *allowed)
+            .map(|(desc, _, _)| Json::s(&desc.id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let num = |n: usize| Json::Num(n as f64);
+    let mut pairs: Vec<(&str, Json)> = vec![
+        ("scope", Json::s(scope)),
+        ("actor", Json::s(actor)),
+        (
+            "grants",
+            Json::Arr(grants.iter().map(|g| Json::s(g.as_str())).collect()),
+        ),
+        (
+            "counts",
+            Json::obj(vec![
+                ("total", num(descriptors.len())),
+                ("available", num(count(&|d, _| d.available))),
+                ("unavailable", num(count(&|d, _| !d.available))),
+                ("allowed", num(count(&|_, a| a))),
+                ("denied", num(count(&|_, a| !a))),
+                (
+                    "allowed_readonly",
+                    num(count(&|d, a| a && !d.mutates)),
+                ),
+                (
+                    "allowed_mutating",
+                    num(count(&|d, a| a && d.mutates)),
+                ),
+                (
+                    "allowed_requires_confirmation",
+                    num(count(&|d, a| a && d.requires_confirmation)),
+                ),
+                (
+                    "allowed_sensitive",
+                    num(count(&|d, a| a && d.sensitive)),
+                ),
+                (
+                    "allowed_host_confirmation_only",
+                    num(count(&|d, a| a && d.host_confirmation_only)),
+                ),
+            ]),
+        ),
+        (
+            "apps",
+            Json::Arr(
+                apps.into_iter()
+                    .map(|(app, (total, allowed))| {
+                        Json::obj(vec![
+                            ("app", Json::s(app)),
+                            ("total", num(total)),
+                            ("allowed", num(allowed)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("include_actions", Json::Bool(include_actions)),
+        ("allowed_actions", Json::Arr(allowed_actions)),
+        (
+            "notes",
+            Json::Arr(vec![
+                Json::s("deny by default: an action not in allowed_actions is refused"),
+                Json::s(
+                    "confirmation-gated mutations execute only after host approval,                      by re-calling with the single-use confirmation token before it expires",
+                ),
+                Json::s(
+                    "unavailable verbs (including lock/login/credential verbs) are                      never grantable, not even by *",
+                ),
+                Json::s(
+                    "bus.undo is annotated conservatively; execution needs the                      original action's grant",
+                ),
+            ]),
+        ),
+    ];
+    pairs.extend(extra);
+    Json::obj(pairs)
+}
+
 fn bus_descriptors() -> Vec<ActionDescriptor> {
     let empty = Json::obj(vec![
         ("type", Json::s("object")),
@@ -1357,7 +1681,29 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             id: "bus.audit".into(),
             app: "bus".into(),
             name: "audit".into(),
-            description: "Recent audit entries (newest first)".into(),
+            description: "Recent audit entries (sensitive: explicit grant, own entries unless `*`)"
+                .into(),
+            mutates: false,
+            requires_confirmation: false,
+            available: true,
+            sensitive: true,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![
+                ("type", Json::s("object")),
+                (
+                    "properties",
+                    Json::obj(vec![(
+                        "limit",
+                        Json::obj(vec![("type", Json::s("integer"))]),
+                    )]),
+                ),
+            ]),
+        },
+        ActionDescriptor {
+            id: "bus.session".into(),
+            app: "bus".into(),
+            name: "session".into(),
+            description: "Introspect this session's effective capabilities: actor, grant patterns, allowed actions and counts (deny by default; read-only)".into(),
             mutates: false,
             requires_confirmation: false,
             available: true,
@@ -1368,8 +1714,8 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
                 (
                     "properties",
                     Json::obj(vec![(
-                        "limit",
-                        Json::obj(vec![("type", Json::s("integer"))]),
+                        "include_actions",
+                        Json::obj(vec![("type", Json::s("boolean"))]),
                     )]),
                 ),
             ]),

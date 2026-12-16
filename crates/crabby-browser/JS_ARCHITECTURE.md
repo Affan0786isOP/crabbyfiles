@@ -102,7 +102,7 @@ Rejected alternatives:
 ## Honest limits (labeled in UI/banner)
 
 - Not spec-complete: no generators, proxies, symbols, BigInt,
-  destructuring, private `#fields`, static blocks, lookahead/
+  private `#fields`, static blocks, lookahead/
   lookbehind/named regex groups, unicode property escapes,
   import maps (bare specifiers are a labeled error), live module
   bindings (imports are value snapshots), or JIT.
@@ -112,7 +112,13 @@ Rejected alternatives:
 - Regex indices are char indices (equal to JS UTF-16 indices
   for BMP text; astral characters count once here).
 - `let`/`const` are function-scoped like `var` (no TDZ/block
-  scope); default parameters are parsed but not applied. A
+  scope). Destructuring (declarations, parameters, for-of,
+  catch, assignment; nested/defaults/rest/computed keys),
+  spread (calls, array/object literals) and rest/default
+  parameters are desugared at parse time and applied.
+  `matchMedia`/`innerWidth`/`innerHeight` read the document
+  media env the shell sets from canvas + theme; listeners are
+  accepted but not fired on resize/theme change yet. A
   derived constructor that never calls `super()` still gets its
   fields initialized (lenient, instead of a TDZ error).
 - Scripts run after the whole document is parsed, not during
@@ -135,6 +141,6 @@ Rejected alternatives:
    script-requested navigation with a redirect-loop guard.
 2. Webfont fetch/decode/render per `WEBFONTS.md` (WOFF + TTF/OTF
    first; Brotli decision for WOFF2).
-3. JS depth as real pages demand it: destructuring, block
-   scoping/TDZ, default/rest parameters applied, generators;
+3. JS depth as real pages demand it: block scoping/TDZ,
+   generators, optional-call short-circuiting;
    re-evaluate Boa if the subset ceiling becomes the bottleneck.

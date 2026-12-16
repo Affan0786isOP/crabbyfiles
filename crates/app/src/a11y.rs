@@ -8,9 +8,13 @@
 
 use crate::*;
 use ui::accessibility::{
-    A11yCommand, A11yNode, A11yState, A11yTreeBuilder, RangeValue, Role, SelectMode,
+    A11yCommand, A11yNode, A11yState, A11yTreeBuilder, LiveRegion, RangeValue, Role, SelectMode,
 };
 use ui::atspi;
+use ui::{
+    FocusEntry, FocusModality, GroupId, NavDirection, NavKey, NavResult, SemanticIssue,
+    SemanticNode, WidgetId,
+};
 
 /// One keyboard-focusable control, in traversal order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,34 +141,215 @@ impl App {
         }
     }
 
-    /// Move keyboard focus; returns the new target.
+    /// Stable action id for a focus target (shared with the
+    /// accessibility tree, so keyboard focus, AT focus and the
+    /// focus registry always name the same control).
+    pub(crate) fn focus_action_id(&self, target: FocusTarget) -> String {
+        match target {
+            FocusTarget::Tab(id) => format!("tab:{id}"),
+            FocusTarget::NewTab => "tab.new".to_string(),
+            FocusTarget::TopButton(id) => format!("top:{id}"),
+            FocusTarget::Nav(i) => {
+                ["nav.back", "nav.forward", "nav.up", "nav.refresh"][i.min(3)].to_string()
+            }
+            FocusTarget::Address => "field.address".to_string(),
+            FocusTarget::Search => "field.search".to_string(),
+            FocusTarget::Place(i) => self
+                .places
+                .get(i)
+                .map(|place| format!("place:{}", place.path.display()))
+                .unwrap_or_else(|| format!("place:{i}")),
+            FocusTarget::Sort(key) => format!(
+                "sort:{}",
+                match key {
+                    SortKey::Name => "name",
+                    SortKey::Type => "type",
+                    SortKey::Size => "size",
+                    SortKey::Modified => "modified",
+                }
+            ),
+            FocusTarget::ToggleHidden => "toggle.hidden".to_string(),
+            FocusTarget::Row(vi) => self
+                .visible_entry(vi)
+                .map(|e| format!("row:{}", e.path.display()))
+                .unwrap_or_else(|| format!("row:{vi}")),
+        }
+    }
+
+    /// Alt+letter mnemonic for a target, when it has one.
+    /// Documented in docs/ACCESSIBILITY.md; letters avoid the
+    /// Ctrl shortcuts and Alt+Enter (Properties).
+    fn access_key_for(target: FocusTarget) -> Option<char> {
+        match target {
+            FocusTarget::NewTab => Some('n'),
+            FocusTarget::Nav(0) => Some('b'),
+            FocusTarget::Nav(1) => Some('f'),
+            FocusTarget::Nav(2) => Some('u'),
+            FocusTarget::Nav(3) => Some('r'),
+            FocusTarget::Address => Some('d'),
+            FocusTarget::Search => Some('e'),
+            FocusTarget::ToggleHidden => Some('h'),
+            FocusTarget::TopButton("settings") => Some('s'),
+            _ => None,
+        }
+    }
+
+    /// Push the current settings into the shared a11y surface
+    /// (high contrast, focus indicator, reduced motion, text
+    /// scale). Called on startup and whenever Settings changes
+    /// an accessibility preference.
+    pub(crate) fn sync_a11y_surface(&mut self) {
+        let system = ui::SystemPreferences {
+            reduced_motion: settings::system_reduce_motion(),
+            ..Default::default()
+        };
+        self.a11y_surface
+            .update_settings(self.settings.a11y_settings(), system);
+    }
+
+    /// Rebuild the focus registry from the current layout and
+    /// point it at `kb_focus`. Tabs and sidebar places are
+    /// roving groups (one Tab stop each, arrows move inside —
+    /// Windows/ARIA practice); everything else is its own stop.
+    /// The file list stays one stop via `roving_row`.
+    pub(crate) fn sync_focus_registry(&mut self, w: f32, h: f32) {
+        let targets = self.focus_targets();
+        let entries: Vec<FocusEntry> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &target)| {
+                let bounds = self.focus_rect(target, w, h).unwrap_or(Rect::ZERO);
+                let mut entry = FocusEntry::new(WidgetId(i as u32 + 1), bounds)
+                    .action_id(self.focus_action_id(target));
+                if let Some(key) = Self::access_key_for(target) {
+                    entry = entry.access_key(key);
+                }
+                entry = match target {
+                    FocusTarget::Tab(_) | FocusTarget::NewTab => entry.group(GroupId(1)),
+                    FocusTarget::Place(_) => entry.group(GroupId(2)),
+                    _ => entry,
+                };
+                entry
+            })
+            .collect();
+        let modality = self.a11y_surface.modality();
+        self.a11y_surface.sync_entries(entries);
+        match self.kb_focus {
+            Some(target) => {
+                let action = self.focus_action_id(target);
+                self.a11y_surface.focus_action(&action, modality);
+            }
+            None => self.a11y_surface.blur(),
+        }
+    }
+
+    /// Move keyboard focus (Tab / Shift+Tab) through the shared
+    /// focus registry; returns the new target. Modal overlays
+    /// own Tab: never move focus underneath one.
     pub(crate) fn cycle_focus(&mut self, forward: bool, w: f32, h: f32) -> Option<FocusTarget> {
-        // Modal overlays own Tab; never move focus underneath one.
         if self.modal_open() {
             return None;
         }
-        let targets = self.focus_targets();
-        if targets.is_empty() {
-            return None;
+        if self.kb_focus.is_none() {
+            self.kb_focus = match self.focus {
+                Focus::Address => Some(FocusTarget::Address),
+                Focus::Search => Some(FocusTarget::Search),
+                _ => None,
+            };
         }
-        // When a text field has focus, traversal starts from that field.
-        let current = self.kb_focus.or(match self.focus {
-            Focus::Address => Some(FocusTarget::Address),
-            Focus::Search => Some(FocusTarget::Search),
-            _ => None,
-        });
-        let next = match current.and_then(|c| targets.iter().position(|t| *t == c)) {
-            Some(i) if forward => targets[(i + 1) % targets.len()],
-            Some(i) => targets[(i + targets.len() - 1) % targets.len()],
-            None if forward => targets[0],
-            None => targets[targets.len() - 1],
+        self.sync_focus_registry(w, h);
+        let key = if forward {
+            NavKey::Tab
+        } else {
+            NavKey::ShiftTab
         };
-        self.set_kb_focus(next, w, h);
-        Some(next)
+        match self.a11y_surface.handle_nav_key(key, i18n::is_rtl()) {
+            NavResult::Focused(action) => {
+                let target = self.focus_target_for(&action)?;
+                self.set_kb_focus(target, w, h);
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
+    /// Alt+letter access key: focus the matching control.
+    /// Returns true when a control claimed the letter.
+    pub(crate) fn handle_access_key(&mut self, ch: char, w: f32, h: f32) -> bool {
+        if self.modal_open() {
+            return false;
+        }
+        self.sync_focus_registry(w, h);
+        match self
+            .a11y_surface
+            .handle_nav_key(NavKey::AccessKey(ch), i18n::is_rtl())
+        {
+            NavResult::Focused(action) => match self.focus_target_for(&action) {
+                Some(target) => {
+                    self.set_kb_focus(target, w, h);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Arrow-key focus movement for non-list controls: roving
+    /// groups (tabs Left/Right, places Up/Down) move inside the
+    /// group; other controls move spatially. Returns true when
+    /// focus moved. File-row arrows keep their list semantics in
+    /// `on_key` and never reach here.
+    pub(crate) fn handle_focus_arrow(&mut self, dir: NavDirection, w: f32, h: f32) -> bool {
+        let Some(current) = self.kb_focus else {
+            return false;
+        };
+        if matches!(current, FocusTarget::Row(_)) || self.modal_open() {
+            return false;
+        }
+        // Axis discipline: horizontal arrows leave the vertical
+        // places group spatially instead of cycling inside it,
+        // and vertical arrows leave the horizontal tab group.
+        let spatial_only = match current {
+            FocusTarget::Place(_) => {
+                matches!(dir, NavDirection::Left | NavDirection::Right)
+            }
+            FocusTarget::Tab(_) | FocusTarget::NewTab => {
+                matches!(dir, NavDirection::Up | NavDirection::Down)
+            }
+            _ => true,
+        };
+        self.sync_focus_registry(w, h);
+        match self
+            .a11y_surface
+            .handle_arrow(dir, i18n::is_rtl(), spatial_only)
+        {
+            NavResult::Focused(action) => match self.focus_target_for(&action) {
+                Some(target) if target != current => {
+                    self.set_kb_focus(target, w, h);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub(crate) fn set_kb_focus(&mut self, target: FocusTarget, w: f32, h: f32) {
+        self.set_kb_focus_modality(target, w, h, FocusModality::Keyboard);
+    }
+
+    pub(crate) fn set_kb_focus_modality(
+        &mut self,
+        target: FocusTarget,
+        w: f32,
+        h: f32,
+        modality: FocusModality,
+    ) {
         self.kb_focus = Some(target);
+        self.sync_focus_registry(w, h);
+        let action = self.focus_action_id(target);
+        self.a11y_surface.focus_action(&action, modality);
         match target {
             FocusTarget::Address => {
                 self.focus = Focus::Address;
@@ -189,6 +374,199 @@ impl App {
         }
         if std::env::var_os("CRABBY_A11Y_DUMP").is_some() {
             print!("{}", format_a11y_dump(&self.build_a11y_tree(w, h)));
+        }
+    }
+
+    /// A pointer click landed on `target`: focus follows the
+    /// pointer (ring suppressed unless the user enabled the
+    /// persistent focus highlight), so the next Tab continues
+    /// from the clicked control instead of the top.
+    pub(crate) fn note_pointer_focus(&mut self, target: FocusTarget, w: f32, h: f32) {
+        self.kb_focus = Some(target);
+        self.sync_focus_registry(w, h);
+        let action = self.focus_action_id(target);
+        self.a11y_surface
+            .focus_action(&action, FocusModality::Pointer);
+    }
+
+    /// Queue a live-region announcement (status changes screen
+    /// readers should speak). The status-bar node is also marked
+    /// polite in the published tree, which is what the bridges
+    /// diff into Announcement events today.
+    pub(crate) fn announce(&mut self, text: impl Into<String>, assertive: bool) {
+        let at_ms = self.a11y_clock_ms();
+        self.a11y_surface.announce(
+            text,
+            if assertive {
+                LiveRegion::Assertive
+            } else {
+                LiveRegion::Polite
+            },
+            at_ms,
+        );
+    }
+
+    fn a11y_clock_ms(&self) -> u64 {
+        self.a11y_started.elapsed().as_millis() as u64
+    }
+
+    // ---------- keyboard input aids (sticky / slow / bounce) ----------
+
+    fn modifier_label(m: ui::Modifier) -> &'static str {
+        match m {
+            ui::Modifier::Shift => "Shift",
+            ui::Modifier::Control => "Ctrl",
+            ui::Modifier::Alt => "Alt",
+            ui::Modifier::Super => "Super",
+        }
+    }
+
+    /// Arm the companion-text gate for a delivered key: sticky
+    /// Ctrl/Alt/Super is a shortcut (drop the text the OS still
+    /// emits), sticky Shift alone uppercases it.
+    fn arm_text_gate(&mut self, d: &ui::DeliveredKey) {
+        if d.sticky_shortcut() {
+            self.a11y_drop_text = true;
+        } else if d.sticky_applied[0] {
+            self.a11y_upper_text = true;
+        }
+    }
+
+    /// Every platform key-down goes through the aids first.
+    /// Returns true to quit (same contract as `on_key`).
+    pub(crate) fn on_key_input(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
+        let now = self.a11y_clock_ms();
+        match self.a11y_surface.process_key_down(key, mods, now) {
+            ui::KeyDownOutcome::Deliver(d) => {
+                self.arm_text_gate(&d);
+                self.on_key(d.key, d.modifiers, w, h, window)
+            }
+            ui::KeyDownOutcome::Pending => {
+                // Slow keys: buffer companion text until the
+                // press matures or is cancelled on release.
+                self.a11y_buffered_text = Some(Vec::new());
+                false
+            }
+            ui::KeyDownOutcome::Suppressed => {
+                if matches!(key, Key::Char(_)) {
+                    self.a11y_drop_text = true;
+                }
+                false
+            }
+            ui::KeyDownOutcome::ModifierDown(_) => false,
+        }
+    }
+
+    /// Key release: completes sticky taps, cancels pending slow
+    /// keys. Returns true when the UI changed (indicator/text).
+    pub(crate) fn on_key_release(&mut self, key: Key) -> bool {
+        let now = self.a11y_clock_ms();
+        match self.a11y_surface.process_key_up(key, now) {
+            ui::KeyUpOutcome::StickyTap(m, state) => {
+                let what = match state {
+                    ui::StickyState::Latched => "latched for the next key",
+                    ui::StickyState::Locked => "locked on",
+                    ui::StickyState::Off => "off",
+                };
+                self.announce(format!("{} {}", Self::modifier_label(m), what), false);
+                true
+            }
+            ui::KeyUpOutcome::PendingCancelled(_) => {
+                self.a11y_buffered_text = None;
+                true
+            }
+            ui::KeyUpOutcome::None => false,
+        }
+    }
+
+    /// Deliver a matured slow key. `Some(quit)` when one fired.
+    pub(crate) fn poll_a11y_input(
+        &mut self,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> Option<bool> {
+        let now = self.a11y_clock_ms();
+        let d = self.a11y_surface.poll_input(now)?;
+        let buffered = self.a11y_buffered_text.take().unwrap_or_default();
+        let quit = self.on_key(d.key, d.modifiers, w, h, window);
+        if !d.sticky_shortcut() && !buffered.is_empty() {
+            let text: String = buffered.concat();
+            let text = if d.sticky_applied[0] {
+                text.to_uppercase()
+            } else {
+                text
+            };
+            self.on_text(&text);
+        }
+        Some(quit)
+    }
+
+    /// Companion-text gate (see field docs in main.rs).
+    pub(crate) fn gate_text(&mut self, s: String) -> Option<String> {
+        if let Some(buf) = &mut self.a11y_buffered_text {
+            buf.push(s);
+            return None;
+        }
+        if self.a11y_drop_text {
+            self.a11y_drop_text = false;
+            return None;
+        }
+        if self.a11y_upper_text {
+            self.a11y_upper_text = false;
+            return Some(s.to_uppercase());
+        }
+        Some(s)
+    }
+
+    /// Latched/locked modifier pills at the right end of the
+    /// status bar (left end in RTL): outlined = latched for the
+    /// next key, filled = locked on.
+    pub(crate) fn draw_sticky_indicator(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        w: f32,
+        sy: f32,
+        rtl: bool,
+    ) {
+        let t = &self.theme;
+        let mut labels: Vec<(String, bool)> = Vec::new();
+        for m in ui::Modifier::ALL {
+            match self.a11y_surface.sticky_state(m) {
+                ui::StickyState::Latched => {
+                    labels.push((format!("{} latched", Self::modifier_label(m)), false))
+                }
+                ui::StickyState::Locked => {
+                    labels.push((format!("{} locked", Self::modifier_label(m)), true))
+                }
+                ui::StickyState::Off => {}
+            }
+        }
+        let widths: Vec<f32> = labels
+            .iter()
+            .map(|(label, _)| text.width(label, 12.0) + 24.0)
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 8.0 * labels.len().saturating_sub(1) as f32;
+        let mut x = if rtl { 16.0 } else { w - 16.0 - total };
+        for ((label, locked), pw) in labels.iter().zip(widths) {
+            let r = Rect::new(x, sy + 6.0, pw, 22.0);
+            if *locked {
+                p.rounded_rect(r, 11.0, t.accent);
+                text.draw(p, label, x + 12.0, sy + 21.0, 12.0, t.accent_text);
+            } else {
+                p.rounded_rect(r, 11.0, t.control);
+                p.border(r, 11.0, 1.5, t.accent);
+                text.draw(p, label, x + 12.0, sy + 21.0, 12.0, t.text);
+            }
+            x += pw + 8.0;
         }
     }
 
@@ -351,18 +729,28 @@ impl App {
         }
     }
 
-    /// Draw the visible keyboard focus ring (on top of content, under
-    /// menus/dialogs which draw after this in `draw`).
+    /// Draw the visible keyboard focus ring (on top of content,
+    /// under menus/dialogs which draw after this in `draw`).
+    /// Honours focus modality (suppressed after pointer focus,
+    /// Windows `:focus-visible` behaviour) and the user's focus
+    /// indicator preference (thickness/offset/always-visible
+    /// from Settings > Accessibility > Focus highlight).
     pub(crate) fn draw_focus_ring(&self, p: &mut Painter, w: f32, h: f32) {
         let Some(target) = self.kb_focus else { return };
         if self.modal_open() {
             return;
         }
+        let indicator = self.a11y_surface.settings.focus_indicator;
+        if !indicator.always_visible && self.a11y_surface.modality() == FocusModality::Pointer {
+            return;
+        }
         let Some(r) = self.focus_rect(target, w, h) else {
             return;
         };
-        // Clip row rings to the content area so a partially scrolled row
-        // does not paint over the header/status bar.
+        let ring = indicator.ring_rect(r);
+        let radius = indicator.ring_radius(8.0);
+        // Clip row rings to the content area so a partially
+        // scrolled row does not paint over the header/status bar.
         if matches!(target, FocusTarget::Row(_)) {
             p.push_clip(Rect::new(
                 self.content_left(w),
@@ -370,10 +758,10 @@ impl App {
                 self.content_right(w) - self.content_left(w),
                 h - content_top() - STATUS_H,
             ));
-            p.border(r, 8.0, 2.5, self.theme.accent);
+            p.border(ring, radius, indicator.thickness, self.theme.accent);
             p.pop_clip();
         } else {
-            p.border(r.inflate(1.5), 9.0, 2.5, self.theme.accent);
+            p.border(ring, radius, indicator.thickness, self.theme.accent);
         }
     }
 
@@ -465,7 +853,7 @@ impl App {
             A11yCommand::Activate { action_id } => self.a11y_activate(action_id, w, h, window),
             A11yCommand::Focus { action_id } => match self.focus_target_for(action_id) {
                 Some(target) => {
-                    self.set_kb_focus(target, w, h);
+                    self.set_kb_focus_modality(target, w, h, FocusModality::Programmatic);
                     true
                 }
                 None => false,
@@ -715,8 +1103,55 @@ impl App {
         }
     }
 
-    /// Build the accessibility tree from current UI state.
+    /// Rich semantics tree for the current UI state: the bridge
+    /// snapshot lifted into `SemanticNode`, enriched with set
+    /// position / current markers, keyboard shortcuts and a
+    /// polite live region on the status bar. This is what
+    /// `build_a11y_tree` publishes and what the audit lints.
+    pub(crate) fn build_semantic_tree(&self, w: f32, h: f32) -> SemanticNode {
+        let mut root = SemanticNode::from_a11y_node(&self.build_a11y_tree_raw(w, h));
+        fn enrich(node: &mut SemanticNode) {
+            if node.role == Role::StatusBar {
+                node.live = LiveRegion::Polite;
+            }
+            let shortcut = match node.action_id.as_deref() {
+                Some("tab.new") => Some("Ctrl+T"),
+                Some("field.address") => Some("Ctrl+L"),
+                Some("field.search") => Some("Ctrl+F"),
+                Some("nav.refresh") => Some("F5"),
+                Some("toggle.hidden") => Some("Ctrl+H"),
+                _ => None,
+            };
+            if let Some(shortcut) = shortcut {
+                node.shortcut = Some(shortcut.to_string());
+            }
+            for child in node.children.iter_mut() {
+                enrich(child);
+            }
+        }
+        enrich(&mut root);
+        ui::enrich_semantics(&mut root);
+        root
+    }
+
+    /// Audit the semantics tree (unnamed controls, duplicate
+    /// ids, dangling relations). Used by tests and the a11y
+    /// dump; production publishing does not pay for it per frame.
+    pub(crate) fn audit_a11y_tree(&self, w: f32, h: f32) -> Vec<SemanticIssue> {
+        ui::audit_tree(&self.build_semantic_tree(w, h))
+    }
+
+    /// Build the accessibility tree from current UI state,
+    /// published through the semantics layer so set position,
+    /// current markers and shortcuts reach the bridges.
     pub(crate) fn build_a11y_tree(&self, w: f32, h: f32) -> A11yNode {
+        let root = self.build_semantic_tree(w, h);
+        let mut next_id = 0u64;
+        root.to_a11y_node(&mut next_id)
+            .unwrap_or_else(|| self.build_a11y_tree_raw(w, h))
+    }
+
+    fn build_a11y_tree_raw(&self, w: f32, h: f32) -> A11yNode {
         let mut b = A11yTreeBuilder::new();
         let tab = self.tab_ref();
         let title = format!("CrabbyFiles — {}", tab.current.display());

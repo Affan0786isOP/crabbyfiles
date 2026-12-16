@@ -7,6 +7,7 @@
 
 pub mod a11y_demo;
 pub mod a11y_settings;
+pub mod a11y_wiring;
 pub mod accessibility;
 pub mod animation;
 pub mod atspi;
@@ -16,6 +17,7 @@ pub mod density;
 pub mod dialog;
 pub mod focus;
 pub mod focus_nav;
+pub mod input_aids;
 pub mod layout;
 pub mod list;
 pub mod menu;
@@ -30,7 +32,8 @@ pub mod wasm;
 pub mod widgets;
 
 pub use accessibility::{
-    A11yCommand, A11yNode, A11yShared, A11yState, A11yTreeBuilder, RangeValue, Role, SelectMode,
+    A11yCommand, A11yNode, A11yShared, A11yState, A11yTreeBuilder, LiveRegion, RangeValue, Role,
+    SelectMode,
 };
 pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
 pub use density::{Density, DensityMetrics, UiScaleSettings};
@@ -63,4 +66,9 @@ pub use focus_nav::{
 pub use semantics::{
     accessible_description, accessible_name, audit_tree, reading_order, visual_order, Announcement,
     AnnouncementQueue, Current, Orientation, SemanticIssue, SemanticNode, Severity,
+};
+
+pub use a11y_wiring::{enrich_semantics, publish_semantics, A11ySurface, FocusRing, NavResult};
+pub use input_aids::{
+    key_code, modifier_for_key, DeliveredKey, InputAids, KeyDownOutcome, KeyUpOutcome,
 };

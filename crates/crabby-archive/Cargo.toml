@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 crabby-core = { path = "../core" }
+# Internal, pure Rust: shared sensitive-name check for the agent facade.
+crabby-agent-types = { path = "../crabby-agent-types" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
 render = { path = "../render" }

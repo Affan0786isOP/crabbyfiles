@@ -4,8 +4,11 @@
 //!
 //!   crabby-office [--app writer|sheets|slides]
 //!                 [--theme light|dark|glass] [--demo]
+//!                 [--open file.docx|.xlsx|.pptx|.odt|.ods|.odp]
 //!   crabby-office --app sheets --render out.png  (headless)
-//! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER.
+//! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER / _OPEN.
+//! `--open` imports an Office file read-only (see
+//! `crabby_office::import`); saving still writes Crabby formats.
 //!
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
@@ -16,6 +19,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crabby_office::import::import_path;
 use crabby_office::ui::{draw, AppMode, OfficeApp};
 use crabby_suite_ui::chrome::{self, Text};
 use foundation::Point;
@@ -27,6 +31,7 @@ struct Args {
     app: Option<AppMode>,
     theme: Option<ThemeKind>,
     demo: bool,
+    open: Option<String>,
     render: Option<String>,
     help: bool,
 }
@@ -36,6 +41,7 @@ fn parse_args() -> Result<Args, String> {
         app: None,
         theme: None,
         demo: false,
+        open: None,
         render: None,
         help: false,
     };
@@ -54,6 +60,7 @@ fn parse_args() -> Result<Args, String> {
                 a.theme =
                     Some(chrome::theme_from_str(&v).ok_or_else(|| format!("unknown theme {v:?}"))?);
             }
+            "--open" => a.open = Some(value("--open")?),
             "--render" => a.render = Some(value("--render")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
@@ -66,21 +73,26 @@ Crabby Office — Writer, Sheets and Slides
 
 Usage: crabby-office [--app writer|sheets|slides]
                      [--theme light|dark|glass] [--demo]
-                     [--render out.png]
+                     [--open <file>] [--render out.png]
 
   --app <name>    Start on writer|sheets|slides (default writer;
                   env CRABBY_OFFICE_APP works too)
   --theme <name>  Light, Dark or Glass (default light;
                   env CRABBY_OFFICE_THEME too)
   --demo          Seeded demo documents, labelled DEMO DATA
+  --open <file>   Import a .docx/.xlsx/.pptx/.odt/.ods/.odp file
+                  read-only into its surface (env
+                  CRABBY_OFFICE_OPEN too); unsupported features
+                  are listed in the status line. Saving still
+                  writes the Crabby format file.
   --render <path> Render one frame headlessly to a PNG and exit
                   (demo state; env CRABBY_OFFICE_RENDER too)
   --help          This text
 
 Keyboard: typing edits, Enter commits, arrows move selection,
 Ctrl+Z/Y undo/redo, Ctrl+S saves the Crabby format file,
-Tab cycles the three apps. Honest limits: no .docx/.xlsx/.pptx
-compatibility — see crates/crabby-office/GAPS.md.
+Tab cycles the three apps. Honest limits: Office import is
+read-only and partial — see crates/crabby-office/GAPS.md.
 ";
 
 fn main() {
@@ -116,8 +128,29 @@ fn main() {
         .render
         .clone()
         .or_else(|| std::env::var("CRABBY_OFFICE_RENDER").ok());
-    let demo = args.demo || render.is_some();
+    let open = args
+        .open
+        .clone()
+        .or_else(|| std::env::var("CRABBY_OFFICE_OPEN").ok());
+    // An opened file replaces the demo seed; --render alone
+    // still renders demo state for screenshot QA.
+    let demo = open.is_none() && (args.demo || render.is_some());
     let mut app = OfficeApp::new(kind, mode, demo);
+    if let Some(path) = &open {
+        match import_path(std::path::Path::new(path)) {
+            Ok(imported) => {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
+                app.load_imported(imported, &name);
+            }
+            Err(e) => {
+                eprintln!("crabby-office: cannot open {path}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let text = Text::load();
 
     if let Some(path) = render {

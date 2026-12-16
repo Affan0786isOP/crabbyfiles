@@ -198,6 +198,105 @@ run on those OSes. Nothing in this document should be read as
   politeness (status changes are not announced). Range values and
   text caret/selection ranges now exist on `A11yNode`.
 
+## Wiring (2026-12-16, morning3/a11y-wiring)
+
+The overnight6 model pieces (focus registry, semantics, AAA
+high-contrast palettes, reduced motion/text scaling) are now
+wired into the surfaces instead of sitting beside them:
+
+- **Shared controller** (`crates/ui/src/a11y_wiring.rs`,
+  `A11ySurface`): one object per surface owning the focus
+  registry, accessibility settings resolution, announcements
+  and sticky/slow/bounce key aids. Entries re-sync per layout
+  with focus preserved by stable `action_id`; the ring honours
+  modality (suppressed after pointer focus) and the user's
+  focus-indicator preference; themes/durations resolve through
+  it so high contrast, reduced transparency, reduced motion
+  and text scale cannot be forgotten per-surface.
+  `publish_semantics` enriches (set position, current markers,
+  orientation), audits, and converts the rich tree; set
+  position/current/shortcut/heading/level/required now fold
+  into the bridge description channel instead of being dropped.
+- **Explorer** (`crates/app/src/a11y.rs`): Tab/Shift+Tab route
+  through the registry (tabs and sidebar places are roving
+  groups — one Tab stop each, arrows move inside; the file
+  list keeps its roving row), Alt+letter access keys focus
+  controls (Alt+N new tab, Alt+B back, Alt+F forward, Alt+U
+  up, Alt+R refresh, Alt+D address, Alt+E search, Alt+H show
+  hidden, Alt+S settings), arrows on non-list controls move
+  focus spatially/groupwise instead of moving the file
+  selection, pointer clicks record pointer modality, and the
+  focus ring uses the Settings focus-highlight thickness/
+  always-visible preference. Settings > Accessibility > High
+  contrast now actually applies (Desert for light themes,
+  Night Sky for dark/glass, AAA, opaque) live, as do focus
+  highlight and large pointer. The published tree goes through
+  the semantics layer (set position/current/shortcuts reach
+  AT), the status bar is a polite live region, and navigation
+  queues a live-region announcement.
+- **Suite UI** (`crates/crabby-suite-ui/src/a11y.rs`,
+  `SuiteA11y`): the click-hit registry is the single source
+  for pointer, keyboard and AT. `Hits::push_semantic` carries
+  label/role/state/access-key/group/shortcut; `SuiteA11y`
+  syncs hits into focus entries + a semantics tree, routes
+  Tab/arrows/Home/End/PageUp/PageDown/Alt+letter/Enter/Space,
+  paints the modality-aware ring, and resolves palette/theme
+  with high contrast (AAA, opaque), reduced transparency,
+  reduced motion and text scale from the shared settings file
+  (`SuiteA11y::load`). Suite apps still have to adopt
+  `push_semantic` + key routing per app — the shared path
+  exists and is tested, per-app adoption is the remaining
+  work, and plain `push` controls are flagged by the audit.
+
+Still owed, unchanged: **no verification with a real screen
+reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
+claims it.
+
+## Input-path wiring (2026-12-16, morning5/a11y-input)
+
+Sticky/slow/bounce keys are no longer models beside the input
+path; Explorer routes every platform key event through them:
+
+- **Pipeline** (`crates/ui/src/input_aids.rs`, `InputAids`,
+  owned by `A11ySurface`): a modifier pressed and released
+  alone is a sticky tap (latch, then lock, then release); a
+  modifier held during another key is an ordinary chord and
+  never latches. Delivered keys carry latched/locked modifiers
+  merged in, latches consumed on delivery. Slow keys hold the
+  press pending and deliver on poll once the accept delay
+  elapses (early release discards); bounce keys suppress a
+  same-key repeat inside the window. Auto-repeat of a pending
+  slow key does not restart its timer.
+- **Explorer** (`crates/app/src/a11y.rs`, main loop): key-down
+  goes through `process_key_down`, key-up through
+  `process_key_up` (releases were previously ignored entirely),
+  slow keys poll every loop iteration with a 10 ms wake while
+  pending. Companion text is gated: buffered while a slow key
+  is pending, dropped after a sticky shortcut or bounce
+  suppression, uppercased after sticky Shift. Latched/locked
+  modifiers show as status-bar pills (outlined/filled) and are
+  announced on the live region.
+- **Settings**: Settings > Accessibility gained Sticky keys /
+  Slow keys / Bounce keys toggles (nine compact rows), persisted
+  as `accessibility.sticky_keys` / `slow_keys` /
+  `slow_keys_delay_ms` / `bounce_keys` /
+  `bounce_keys_window_ms` (delays clamped 50-5000 ms, config
+  only for now) and resolved into `a11y_settings()` instead of
+  the previous hardcoded off/default.
+- **Screenshots**: `screenshots/accessibility-i18n/
+  a11y-input-{light,dark,glass}.png`, live-state panel driven
+  by a real `InputAids` run (Ctrl latched, Shift locked).
+
+Honest limits: modifier presses arrive as backend-coded
+`Key::Unknown` (Windows VK, X11 keysym, Wayland evdev — all
+recognised); the macOS backend emits no modifier-only events
+yet, so sticky taps cannot be detected there until the
+platform layer sends them. Suite apps do not yet route keys
+through `InputAids` (Explorer only). Slow-key delivery
+granularity is the loop poll (~10 ms while pending). Mouse
+keys remain settings-only. Real-AT verification (issue #9)
+is still owed.
+
 ## Ranked gaps (2026-12-15, after bridges slice)
 
 1. **No real-AT verification anywhere.** Orca/Accerciser, Narrator,
@@ -365,6 +464,7 @@ with `A11yNode` directly and does not run `audit_tree` in CI;
 the focus registry is not yet the app's traversal engine;
 settings are not persisted by the shell or sampled from the
 host OS (`SystemPreferences` has no platform filler yet);
-sticky/slow/bounce keys are models without an input-path hook;
+sticky/slow/bounce keys were models without an input-path hook
+(since wired, see Input-path wiring above);
 and the top ranked gap is unchanged — no verification with
 Orca/Narrator/VoiceOver anywhere.

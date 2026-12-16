@@ -2,12 +2,20 @@
 # After the ISO builds, a QEMU boot test boots it headless with
 # crabby.smoke=1 and asserts CRABBY_BOOT_OK on the serial log
 # (packaging/distro/qemu-boot-test.sh). A red boot test fails
-# the run even though the ISO artifact still uploads.
+# the run even though the ISO artifact still uploads. The
+# three-boot persistence test (qemu-persistence-test.sh) runs
+# only when the dispatcher sets run_persistence: it triples
+# boot time and is a gate check, not an every-build check.
 # Build runs in a Debian trixie container: Ubuntu's live-build is too old
 # for trixie (security suite + Contents layout changed).
 name: Distro ISO (prototype)
 on:
   workflow_dispatch:
+    inputs:
+      run_persistence:
+        description: "Also run the QEMU persistence two-boot test"
+        type: boolean
+        default: false
 jobs:
   iso:
     runs-on: ubuntu-24.04
@@ -38,6 +46,20 @@ jobs:
           ISO=$(ls distro-build/*.iso | head -n1)
           echo "booting $ISO"
           sh packaging/distro/qemu-boot-test.sh "$ISO" qemu-serial.log
+      - name: QEMU persistence test (opt-in, three boots)
+        if: inputs.run_persistence
+        run: |
+          sudo apt-get install -y e2fsprogs
+          ISO=$(ls distro-build/*.iso | head -n1)
+          sh packaging/distro/qemu-persistence-test.sh "$ISO" qemu-persistence-logs
+      - name: Upload QEMU persistence logs
+        if: always() && inputs.run_persistence
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabby-linux-qemu-persistence-logs
+          path: qemu-persistence-logs
+          retention-days: 7
+          if-no-files-found: warn
       - name: Upload QEMU serial log
         if: always()
         uses: actions/upload-artifact@v4

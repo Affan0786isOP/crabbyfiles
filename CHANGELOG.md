@@ -7,6 +7,52 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (morning5 integration, 2026-12-16)
+- **CI portability fixes**: case-insensitive rename conflicts are
+  now detected honestly (no silent overwrite on case-insensitive
+  filesystems) and Windows-prefix compat tests are gated
+  `cfg(unix)` where the behavior is Unix-only.
+- **Vault Argon2id (format v2)**: new vaults derive keys with
+  Argon2id (`argon2` 0.6.0, pinned, pure Rust); PBKDF2 v1 vaults
+  migrate on unlock. No formal audit of the crate is claimed;
+  see `docs/DEPENDENCY_AUDIT.md` / `docs/SECURITY_CENTER.md`.
+- **Wayland layer taskbar (opt-in)**: the shell taskbar can run
+  as a layer-shell surface when explicitly enabled. Headless/
+  unit-verified only; no real-compositor proof yet.
+- **Agent facades**: 7 previously unavailable verbs wired to live
+  facades; registry stays 311 actions, available 269 -> 276,
+  unavailable 42 -> 35, still deny-by-default.
+- **Accessibility input wiring**: sticky/slow/bounce keys are
+  wired into the Explorer input path (not just modeled), with
+  Light/Dark/Glass screenshots. No Orca/screen-reader or
+  real-Windows/macOS verification yet.
+- **Visual OS round 5**: Firewall, Event Viewer, Services, Disk
+  Management and Task Manager share the navy OS header band +
+  wallpaper; 15 new Light/Dark/Glass screenshots.
+- Screenshots gallery: 725 -> 743 (3 a11y-input + 15 visual-os5),
+  recounted against disk, index updated, no exact duplicates.
+- Honest limits: VM/CI/headless evidence only for this round;
+  real Windows/macOS/compositor/Orca verification still owed.
+
+### Added (Crabby Mail OAuth/keychain/live-sync depth)
+- **Mail OAuth2 end to end**: loopback redirect listener, HTTPS
+  token exchange/refresh/revocation, XOAUTH2 wired into sync,
+  send, APPEND, draft upload and IDLE; proactive refresh with
+  sign-in-expired handling. Completes with a configured client
+  id (`CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`); no embedded
+  client id/secret.
+- **Mail OS keychain** (`crabby-mail/src/keychain.rs`): Secret
+  Service (Linux), Credential Manager (Windows), macOS Keychain
+  backends with no file fallback; opt-in password remembering
+  and OAuth refresh-token storage. Mock/unit-tested; live
+  desktop verification still owed.
+- **Mail incremental live sync**: CONDSTORE flag refresh
+  (batched-header fallback), expunge reconciliation,
+  UIDVALIDITY relabeling, persisted per-folder sync state;
+  persistent one-login IDLE session; pending-APPEND retry queue
+  with Message-ID dedupe and TRYCREATE recovery; draft upload
+  to server Drafts with replace semantics.
+
 ### Added (overnight2-6 staging queue, 24 branches)
 - **Explorer/search depth**: structured search filters + operator
   aliases, dual pane, columns view, batch rename, breadcrumb
@@ -123,7 +169,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`navigator.serviceWorker` absent).
 - **Distro installer prototype, persistence enable design,
   first-boot wizard** (`crates/crabby-installer`, catalog tools/
-  NoDisplay, suite 39 binaries): Calamares-style GUI steps and
+  NoDisplay, suite 40 binaries): Calamares-style GUI steps and
   job plan on the own UI engine, **dry-run only** (`execute_real`
   refuses, demo data labelled); opt-in home-only LUKS persistent
   boot entry derived by the boot-menu hook with the default entry
@@ -186,7 +232,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   get/set/reset over the UI row ids via `crabby-shell settings
   list|get|set|reset|--json`, gated by Privacy > Agent access.
 - **Suite installer / packaging selection**: one catalog
-  (`packaging/suite-apps.tsv`: core + 14 everyday apps + 15 system
+  (`packaging/suite-apps.tsv`: core + 15 everyday apps + 15 system
   tools + opt-in Crabby Shell layer) drives every platform.
   Windows Inno installer gains Full/Compact/Custom component
   selection (core fixed, shell unchecked and in no type), a Start

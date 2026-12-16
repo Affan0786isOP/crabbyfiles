@@ -1,7 +1,10 @@
 //! Crabby Notes core: note model, notebooks/tags/pin/archive/trash,
-//! a markdown-subset parser producing structured blocks, checklist
-//! state, attachment metadata, revision history (auto-snapshot per
-//! edit session, restore, line diff), full-text search, local persistence,
+//! a markdown-subset parser producing structured blocks (incl. GFM
+//! tables, images, autolinks), checklist state, attachment
+//! integrity/housekeeping (`attachments`), revision history
+//! (auto-snapshot per edit session, labelled/pinned revisions,
+//! restore, restore-as-new-note, line diff), full-text search,
+//! local persistence,
 //! markdown import/export, and a semantic agent facade (`agent`:
 //! permissions, confirmation, audit; bodies behind their own grant).
 //!
@@ -10,6 +13,7 @@
 //! (foundation/platform/render/text/ui path crates).
 
 pub mod agent;
+pub mod attachments;
 pub mod links;
 pub mod markdown;
 pub mod model;
@@ -22,12 +26,16 @@ pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     NoteSummary, SearchHit as AgentSearchHit,
 };
+pub use attachments::{
+    audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
+    verify as verify_attachment, AttachmentReport, Integrity,
+};
 pub use links::{
     backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
     parse_wiki_links, related_notes, resolve_title, Backlink, RelatedNote, Resolution,
     ResolvedLink, WikiLink,
 };
-pub use markdown::{parse_inline, parse_markdown, Block, Span};
+pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{
     demo_store, diff_bodies, Attachment, Id, Note, NoteRevision, Notebook, RevisionDiff, Store,
     View, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,

@@ -5,7 +5,9 @@ use crabby_compat::association::{decide_open, AssociationTable, OpenDecision};
 use crabby_compat::detection::{classify_windows_binary, detect_runtimes, ProbeRoots};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
+use crabby_compat::lifecycle::observed_state;
 use crabby_compat::prefix::inspect_prefix;
+use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{inspect_image, validate_backing_chain};
@@ -14,7 +16,8 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat classify <exit-code> <stderr text...>"
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -95,6 +98,10 @@ fn main() -> ExitCode {
                         println!("  why: {r}");
                     }
                     println!("argv (dry run, not executed): {:?}", plan.argv);
+                    match &plan.cwd {
+                        Some(cwd) => println!("cwd: {}", cwd.display()),
+                        None => println!("cwd: (undetermined; executor must choose)"),
+                    }
                     for (k, v) in &plan.env {
                         println!("  env {k}={v}");
                     }
@@ -114,6 +121,38 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             }
+        }
+        Some("probe-plan") => {
+            let needle = args.get(1).map(String::as_str).unwrap_or("");
+            let installs = detect_runtimes(&roots);
+            let mut shown = 0;
+            for install in installs.iter().filter(|i| i.id.contains(needle)) {
+                shown += 1;
+                match plan_version_probe(install) {
+                    Ok(plan) => {
+                        println!(
+                            "{}: argv (dry run, not executed): {:?}",
+                            install.name, plan.argv
+                        );
+                        for (k, v) in &plan.env {
+                            println!("  env {k}={v}");
+                        }
+                        println!("  timeout: {}s", plan.timeout_secs);
+                    }
+                    Err(unavailable) => {
+                        println!("{}: {unavailable}", install.name);
+                        match read_proton_version_file(install) {
+                            Some(v) => println!("  version file: {v}"),
+                            None => println!("  version file: (none found)"),
+                        }
+                    }
+                }
+            }
+            if shown == 0 {
+                println!("no detected runtime matches {needle:?}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
         }
         Some("vm-plan") => {
             let name = args.get(1).map(String::as_str).unwrap_or("windows-apps");
@@ -226,6 +265,10 @@ fn main() -> ExitCode {
             println!("path: {}", got.path.display());
             println!("kind: {}", got.kind.map(|k| k.label()).unwrap_or("unknown"));
             println!("health: {}", got.health.label());
+            println!(
+                "lifecycle state supported by inspection: {}",
+                observed_state(&got.health).label()
+            );
             if let Some(arch) = got.arch {
                 println!("arch (inferred): {}", arch.label());
             }

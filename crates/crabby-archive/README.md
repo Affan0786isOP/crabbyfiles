@@ -34,6 +34,16 @@ new dependencies). Container/codec work is reused read-only from
   level (stored/fastest/.../best), RAR 5.0/7.0, host OS, solid and
   split-across-volumes state, link targets and CRC-32. The status
   bar summarises the listing (`listing_summary`).
+- Structural probe (`src/probe.rs`, `probe_archive` / `ArchiveDoc::probe`,
+  agent `probe` action): ZIP64 end-of-directory records (real entry
+  counts/sizes past classic limits), multi-disk ZIP detection,
+  split-volume naming (`.zip.001`, `.partN.rar`, legacy `.r00`,
+  spanned `.z01`), TAR variant (v7/ustar/GNU/pax) with header
+  checksums verified and truncation/sparse entries flagged, gzip
+  member header (original name/comment/OS), and bounded
+  central-directory encryption/AES/strong-encryption counts
+  (unknown reported as unknown). Extraction refuses later split
+  volumes and multi-disk members before writing anything.
 - Password-protected entries are detected- Listing health (`src/analysis.rs`): duplicate destinations,
   case-insensitive collisions, unsafe names, link/split/encrypted
   counts, largest entries, real packed savings (unknown packed
@@ -65,9 +75,12 @@ clearly labeled sample archive is shown.
   `[workspace]` table) so parallel suite work does not touch the
   shared manifest. Integration step: add it to workspace members
   and drop that table.
-- 7z/RAR writing, archive passwords (encrypt or decrypt), split
-  archives, and streaming create/extract for very large files are
-  not implemented. Entries are held in memory.
+- 7z/RAR writing, archive passwords (encrypt or decrypt),
+  assembling/extracting split archives (volumes are detected and
+  refused honestly, not joined), ZIP64 listing/extraction in core
+  (probed and reported here, still refused by the lister), and
+  streaming create/extract for very large files are not
+  implemented. Entries are held in memory.
 - Verified: unit tests (ZIP/TAR/TAR.GZ round-trips, path-slip
   rejection with nothing written, encrypted-flag detection,
   corruption detection, drop-queue behavior) and headless

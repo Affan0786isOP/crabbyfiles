@@ -26,7 +26,8 @@
 //!   the bus rejects those keys outright.
 //! - Path-taking verbs are confined to host roots: editor
 //!   open / viewer gallery to read roots, editor save-as /
-//!   terminal cwd to write roots. With no root configured
+//!   terminal cwd / editor+viewer rename to write roots
+//!   (renames are basename-only within the file's directory). With no root configured
 //!   they are denied, so these facades cannot be used to
 //!   escape the files policy.
 //! - Plans and audit details are redacted: program basenames
@@ -268,6 +269,11 @@ impl SemanticApp for TerminalApp {
                 ("index", "integer", true),
                 ("max_lines", "integer", false),
             ]))),
+            "read_scrollback" => Some(sensitive_read(schema(&[
+                ("index", "integer", true),
+                ("offset", "integer", false),
+                ("max_lines", "integer", false),
+            ]))),
             "activate_tab" => Some(control(schema(&[("index", "integer", true)]))),
             "scroll_tab" => Some(control(schema(&[
                 ("index", "integer", true),
@@ -301,6 +307,10 @@ impl SemanticApp for TerminalApp {
             ),
             "read_output" => format!(
                 "Read visible screen text of tab {}",
+                arg_usize(args, "index")?
+            ),
+            "read_scrollback" => format!(
+                "Read a bounded page of scrollback history of tab {}",
                 arg_usize(args, "index")?
             ),
             other => format!("terminal.{other}"),
@@ -371,6 +381,23 @@ impl SemanticApp for TerminalApp {
                     "lines",
                     Json::Arr(lines.iter().map(Json::s).collect()),
                 )])))
+            }
+            "read_scrollback" => {
+                let offset = opt_usize(args, "offset").unwrap_or(0);
+                let (lines, total) = self
+                    .api
+                    .read_scrollback(
+                        arg_usize(args, "index")?,
+                        offset,
+                        opt_usize(args, "max_lines").unwrap_or(usize::MAX),
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("lines", Json::Arr(lines.iter().map(Json::s).collect())),
+                    ("offset", Json::Num(offset as f64)),
+                    ("total_lines", Json::Num(total as f64)),
+                ])))
             }
             "activate_tab" => {
                 let index = arg_usize(args, "index")?;
@@ -574,6 +601,10 @@ impl SemanticApp for TaskManagerApp {
                 ("expected_name", "string", true),
                 ("signal", "string", false),
             ]))),
+            "suspend_process" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+            ]))),
             _ => None,
         })
     }
@@ -585,6 +616,11 @@ impl SemanticApp for TaskManagerApp {
                     "kill" => "SIGKILL",
                     _ => "SIGTERM",
                 },
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?
+            ),
+            "suspend_process" => format!(
+                "Suspend pid {} ({:?}) with SIGSTOP; exact pid+name rechecked, undo resumes with SIGCONT",
                 arg_u64(args, "pid")?,
                 arg_str(args, "expected_name")?
             ),
@@ -712,13 +748,47 @@ impl SemanticApp for TaskManagerApp {
                     Some("a killed process cannot be restored".into()),
                 ))
             }
+            "suspend_process" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let msg = self
+                    .api
+                    .suspend_process(pid, &name, confirmed, now)
+                    .map_err(classify)?;
+                undoable(
+                    Json::obj(vec![
+                        ("pid", Json::Num(pid as f64)),
+                        ("message", Json::s(msg)),
+                    ]),
+                    format!("Resume pid {pid} ({name:?}) with SIGCONT"),
+                    Json::obj(vec![
+                        ("op", Json::s("resume_process")),
+                        ("pid", Json::Num(pid as f64)),
+                        ("expected_name", Json::s(name)),
+                    ]),
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("task_manager.{other}"),
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(no_undo("task_manager"))
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("resume_process") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let msg = self
+                    .api
+                    .resume_process(pid, name, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("message", Json::s(msg)),
+                ]))
+            }
+            _ => Err(no_undo("task_manager")),
+        }
     }
 }
 
@@ -822,6 +892,11 @@ impl SemanticApp for TextEditorApp {
                 ("tab", "integer", true),
                 ("path", "string", true),
             ]))),
+            "format_document" => Some(control(schema(&[("tab", "integer", true)]))),
+            "rename_file" => Some(destructive(schema(&[
+                ("tab", "integer", true),
+                ("new_name", "string", true),
+            ]))),
             _ => None,
         })
     }
@@ -845,6 +920,15 @@ impl SemanticApp for TextEditorApp {
                 "Save tab {} as {} (never overwrites another file)",
                 arg_usize(args, "tab")?,
                 basename(arg_str(args, "path")?)
+            ),
+            "format_document" => format!(
+                "Format whitespace in editor tab {} (in memory, undoable)",
+                arg_usize(args, "tab")?
+            ),
+            "rename_file" => format!(
+                "Rename editor tab {}'s file to {:?} (same directory, never overwrites)",
+                arg_usize(args, "tab")?,
+                arg_str(args, "new_name")?
             ),
             "close_tab" => format!(
                 "Close editor tab {} (discard_dirty={})",
@@ -1206,6 +1290,71 @@ impl SemanticApp for TextEditorApp {
                     )),
                 }
             }
+            "format_document" => {
+                let tab = arg_usize(args, "tab")?;
+                let changed = self
+                    .api
+                    .format_document(tab, confirmed, now)
+                    .map_err(classify)?;
+                if !changed {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("changed", Json::Bool(false)),
+                        ]),
+                        None,
+                        Some("already formatted; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
+                    Json::obj(vec![
+                        ("tab", Json::Num(tab as f64)),
+                        ("changed", Json::Bool(true)),
+                    ]),
+                    format!("Undo formatting in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "rename_file" => {
+                let tab = arg_usize(args, "tab")?;
+                let new_name = arg_str(args, "new_name")?.to_string();
+                // Confine the tab's current file to a host write
+                // root before the facade renames it (basename-only
+                // rename stays in that directory).
+                let current = self
+                    .tab_state(tab)
+                    .and_then(|(_, _, path)| path)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("editor tab {tab} has no file to rename"),
+                    })?;
+                confine_existing(Path::new(&current), &self.write_roots, "editor rename")?;
+                let (old, new) = self
+                    .api
+                    .rename_file(tab, &new_name, confirmed, now)
+                    .map_err(classify)?;
+                let old_name = old
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                undoable(
+                    Json::obj(vec![("path", Json::s(new.to_string_lossy()))]),
+                    format!("Rename {new_name:?} back to {old_name:?}"),
+                    Json::obj(vec![
+                        ("op", Json::s("rename_file")),
+                        ("tab", Json::Num(tab as f64)),
+                        ("expected_path", Json::s(new.to_string_lossy())),
+                        ("new_name", Json::s(old_name)),
+                    ]),
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("text_editor.{other}"),
             }),
@@ -1265,6 +1414,24 @@ impl SemanticApp for TextEditorApp {
                 let index = self.api.open_path(&path, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
             }
+            Some("rename_file") => {
+                let tab = arg_usize(&token.payload, "tab")?;
+                let expected = arg_str(&token.payload, "expected_path")?;
+                let current = self.tab_state(tab).and_then(|(_, _, path)| path);
+                if current.as_deref() != Some(expected) {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "editor tab {tab} no longer points at the renamed file; refusing to rename a different file"
+                        ),
+                    });
+                }
+                confine_existing(Path::new(expected), &self.write_roots, "editor rename undo")?;
+                let (_, new) = self
+                    .api
+                    .rename_file(tab, arg_str(&token.payload, "new_name")?, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("path", Json::s(new.to_string_lossy()))]))
+            }
             Some("restore_file") => {
                 let key = arg_usize(&token.payload, "key")? as u64;
                 let pos = self
@@ -1307,6 +1474,7 @@ impl SemanticApp for TextEditorApp {
 pub struct ImageViewerApp {
     api: crabby_image_viewer::AgentApi,
     read_roots: Vec<PathBuf>,
+    write_roots: Vec<PathBuf>,
     /// Gallery path currently open, for undo tokens.
     gallery: Option<PathBuf>,
 }
@@ -1322,6 +1490,7 @@ impl ImageViewerApp {
                 require_confirmation: true,
             }),
             read_roots: caps.read_roots.clone(),
+            write_roots: caps.write_roots.clone(),
             gallery: None,
         }
     }
@@ -1382,6 +1551,10 @@ impl SemanticApp for ImageViewerApp {
             "set_fit_mode" => Some(control(schema(&[("fit", "boolean", true)]))),
             "set_slideshow" => Some(control(schema(&[("on", "boolean", true)]))),
             "open_gallery" => Some(destructive(schema(&[("path", "string", true)]))),
+            "rename_image" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("new_name", "string", true),
+            ]))),
             _ => None,
         })
     }
@@ -1392,6 +1565,13 @@ impl SemanticApp for ImageViewerApp {
                 basename(arg_str(args, "path")?)
             ),
             "read_exif" => "Read EXIF fields (GPS withheld without the location grant)".into(),
+            "rename_image" => format!(
+                "Rename image {} to {:?} (same directory, never overwrites)",
+                opt_usize(args, "index")
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into()),
+                arg_str(args, "new_name")?
+            ),
             other => format!("image_viewer.{other}"),
         })
     }
@@ -1582,6 +1762,45 @@ impl SemanticApp for ImageViewerApp {
                     )),
                 }
             }
+            "rename_image" => {
+                let index = match opt_usize(args, "index") {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let new_name = arg_str(args, "new_name")?.to_string();
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                confine_existing(Path::new(&current), &self.write_roots, "viewer rename")?;
+                let (old, new) = self
+                    .api
+                    .rename_image(index, &new_name, confirmed, now)
+                    .map_err(classify)?;
+                let old_name = old
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(new.to_string_lossy())),
+                    ]),
+                    format!("Rename {new_name:?} back to {old_name:?}"),
+                    Json::obj(vec![
+                        ("op", Json::s("rename_image")),
+                        ("index", Json::Num(index as f64)),
+                        ("expected_path", Json::s(new.to_string_lossy())),
+                        ("new_name", Json::s(old_name)),
+                    ]),
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("image_viewer.{other}"),
             }),
@@ -1629,6 +1848,33 @@ impl SemanticApp for ImageViewerApp {
                 Ok(Json::obj(vec![
                     ("total", Json::Num(total as f64)),
                     ("index", Json::Num(index as f64)),
+                ]))
+            }
+            Some("rename_image") => {
+                let index = arg_usize(&token.payload, "index")?;
+                let expected = arg_str(&token.payload, "expected_path")?;
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path);
+                if current.as_deref() != Some(expected) {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "image {index} no longer points at the renamed file; refusing to rename a different file"
+                        ),
+                    });
+                }
+                confine_existing(Path::new(expected), &self.write_roots, "viewer rename undo")?;
+                let (_, new) = self
+                    .api
+                    .rename_image(index, arg_str(&token.payload, "new_name")?, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("index", Json::Num(index as f64)),
+                    ("path", Json::s(new.to_string_lossy())),
                 ]))
             }
             _ => Err(no_undo("image_viewer")),

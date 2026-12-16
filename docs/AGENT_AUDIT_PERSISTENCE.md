@@ -103,7 +103,10 @@ is anchored by the next segment's rotation entry).
   the trusted anchor. A torn final line (crash mid-append) is
   truncated on open only if the anchor does not cover it and it is
   no larger than one stored line could be, and the recovery is
-  surfaced via `recovered_torn_tail()`. An anchor
+  surfaced via `recovered_torn_tail()`. A torn tail *combined
+  with* an anchor-behind complete entry is refused: no single
+  crash produces both, and recovering would truncate one foreign
+  append while re-anchoring (legitimizing) the other. An anchor
   *ahead* of the log is truncation and is refused. Strict
   verification (`verify()` / `verify_file`) never discards bytes
   and requires the anchor to match the head exactly.
@@ -147,8 +150,9 @@ is anchored by the next segment's rotation entry).
   trail (e.g. `--root-rw $HOME` with the default per-user audit
   file) refuses startup instead of handing the agent its own
   audit log through `files.*`. A sink failure is sticky
-  (`Registry::audit_sink_error`) and gates `call`/`undo` (reading
-  `bus.audit` still works). Same in-memory ring.
+  (`Registry::audit_sink_error`) and gates `call`/`undo` (a granted `bus.audit` read of
+  the in-memory ring still works; it is a sensitive,
+  own-entries-only read, never a zero-grant one). Same in-memory ring.
 - MCP host (`crabby-agent-mcp`): persistent by default at the
   per-user location (`$XDG_DATA_HOME/crabby-agent/audit.jsonl`,
   `~/.local/share/crabby-agent/audit.jsonl`,

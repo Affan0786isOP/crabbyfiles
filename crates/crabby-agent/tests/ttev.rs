@@ -57,11 +57,17 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Base 35 (incl. bus) + terminal 12 + task_manager 12 +
-    // text_editor 19 + image_viewer 17 + P1 apps 94 +
-    // shell/settings/system/shell-adjacent 102 +
-    // auth/login/lock status 18.
-    assert_eq!(list.len(), 309);
+    // Full catalog is 311 host-side; bus.actions under `*`
+    // lists every granted (available) action and hides the
+    // unavailable honest stubs.
+    assert_eq!(reg.descriptors().len(), 311);
+    assert!(list.len() < 311);
+    assert!(list
+        .iter()
+        .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
+    assert!(!list
+        .iter()
+        .any(|a| a.get("id").and_then(Json::as_str) == Some("terminal.send_input")));
     let find = |id: &str| {
         list.iter()
             .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
@@ -70,7 +76,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
     for id in [
         "terminal.run_argv",
         "task_manager.kill_process",
+        "task_manager.suspend_process",
         "text_editor.save",
+        "text_editor.rename_file",
+        "image_viewer.rename_image",
         "image_viewer.read_exif",
     ] {
         assert_eq!(
@@ -79,7 +88,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
             "{id}"
         );
     }
-    // Unavailable verbs are listed but never allowed, even by *.
+    // Unavailable verbs are never allowed, even by `*`: they
+    // stay in the host-side catalog marked unavailable, are
+    // absent from the agent-facing listing, and calling one
+    // returns not_available.
     for id in [
         "terminal.execute_shell_string",
         "terminal.send_input",
@@ -90,17 +102,19 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "image_viewer.delete_image",
         "image_viewer.read_pixels",
     ] {
-        let a = find(id);
-        assert_eq!(
-            a.get("available").and_then(Json::as_bool),
-            Some(false),
-            "{id}"
+        assert!(
+            !list
+                .iter()
+                .any(|a| a.get("id").and_then(Json::as_str) == Some(id)),
+            "{id} must not be disclosed in bus.actions"
         );
-        assert_eq!(
-            a.get("allowed").and_then(Json::as_bool),
-            Some(false),
-            "{id}"
-        );
+        let (desc, allowed, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing host-side {id}"));
+        assert!(!desc.available, "{id}");
+        assert!(!allowed, "{id}");
         let err = reg
             .call("test", id, &args(vec![]), confirmed(), 101)
             .unwrap_err();
@@ -113,7 +127,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "terminal.open_tab",
         "terminal.close_tab",
         "task_manager.kill_process",
+        "task_manager.suspend_process",
         "text_editor.save",
+        "text_editor.rename_file",
+        "image_viewer.rename_image",
         "text_editor.save_as",
         "text_editor.open_path",
         "image_viewer.open_gallery",
@@ -135,6 +152,7 @@ fn registry_lists_all_four_apps_with_honest_availability() {
     }
     for id in [
         "terminal.read_output",
+        "terminal.read_scrollback",
         "task_manager.read_cmdline",
         "text_editor.read_document",
         "text_editor.search",
@@ -403,11 +421,11 @@ fn agent_args_cannot_carry_authority() {
 #[test]
 fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() {
     let base = temp_workspace("mcp");
-    let reg = registry(&base, &["readonly"]);
+    // Wide grants so destructive tools are listed; the
+    // granted-only listing is covered separately.
+    let reg = registry(&base, &["*"]);
     let mut host = Host::new(reg);
-    let session = host
-        .open_session("mcp", vec!["readonly".to_string()])
-        .unwrap();
+    let session = host.open_session("mcp", vec!["*".to_string()]).unwrap();
     let list = Json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
     let reply = mcp::handle_message(&mut host, &session, &list, 100).unwrap();
     let tools = reply
@@ -417,9 +435,13 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap()
         .as_arr()
         .unwrap();
-    // 1:1 with registry descriptors.
-    assert_eq!(tools.len(), host.registry().descriptors().len());
-    assert_eq!(tools.len(), 309);
+    // Granted tools only: unavailable stubs are not listed,
+    // even under `*`.
+    assert_eq!(host.registry().descriptors().len(), 311);
+    assert!(tools.len() < 311);
+    assert!(!tools
+        .iter()
+        .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
     let find = |name: &str| {
         tools
             .iter()
@@ -431,7 +453,6 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         "task_manager__kill_process",
         "text_editor__save",
         "image_viewer__read_exif",
-        "terminal__send_input",
     ] {
         find(name);
     }
@@ -448,17 +469,16 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
             .and_then(Json::as_bool),
         Some(true)
     );
-    let unavailable = find("terminal__send_input");
-    assert_eq!(
-        unavailable
-            .get("x-crabby-available")
-            .and_then(Json::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        unavailable.get("x-crabby-allowed").and_then(Json::as_bool),
-        Some(false)
-    );
+    // Unavailable stubs are not listed at all (asserted
+    // above); host-side they remain marked unavailable and
+    // unallowed even under `*`.
+    let (desc, allowed, _) = host
+        .registry()
+        .descriptors()
+        .into_iter()
+        .find(|(d, _, _)| d.id == "terminal.send_input")
+        .expect("host-side descriptor");
+    assert!(!desc.available && !allowed);
     // MCP call with _confirmed cannot approve a destructive
     // verb (and it is ungranted under readonly anyway).
     let call = Json::parse(
@@ -468,5 +488,243 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
     let reply = mcp::handle_message(&mut host, &session, &call, 101).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn newly_wired_verbs_flow_with_confirmation_and_undo() {
+    let base = temp_workspace("wired");
+    // Editor file with messy whitespace + a gallery image, both
+    // inside the granted write root.
+    std::fs::write(base.join("workspace/messy.txt"), "alpha  \n\n\n\nbeta\t\n").unwrap();
+    std::fs::write(base.join("workspace/pic.jpg"), b"jpeg-bytes").unwrap();
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec![
+            "text_editor.*".into(),
+            "image_viewer.*".into(),
+            "terminal.*".into(),
+            "task_manager.*".into(),
+            "bus.undo".into(),
+        ],
+        allow_editor_body: true,
+        allow_editor_save: true,
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    // Host prompt approves host-confirmation-only verbs.
+    reg.set_prompt(Box::new(|_| true));
+
+    // Scrollback is sensitive and capability-gated: explicit
+    // grant alone (allow_terminal_output off) is not enough.
+    let err = reg
+        .call(
+            "test",
+            "terminal.read_scrollback",
+            &args(vec![("index", Json::Num(0.0))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    // Suspend is host-confirmation-only: client confirmation
+    // (trusted here) must not approve it; the host prompt
+    // denying is what stops the call.
+    reg.set_prompt(Box::new(|_| false));
+    let err = reg
+        .call(
+            "test",
+            "task_manager.suspend_process",
+            &args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+            ]),
+            confirmed(),
+            101,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    reg.set_prompt(Box::new(|_| true));
+
+    // Editor: open, format (undoable), rename (undoable).
+    let opened = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![(
+                "path",
+                Json::s(base.join("workspace/messy.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap();
+    let tab = opened.get("index").unwrap().as_f64().unwrap();
+    let formatted = reg
+        .call(
+            "test",
+            "text_editor.format_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            confirmed(),
+            103,
+        )
+        .unwrap();
+    assert_eq!(formatted.get("changed").and_then(Json::as_bool), Some(true));
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            104,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("alpha\n\nbeta\n")
+    );
+    let undo_id = formatted
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        105,
+    )
+    .unwrap();
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            106,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("alpha  \n\n\n\nbeta\t\n")
+    );
+
+    // Save first: rename refuses a dirty tab.
+    reg.call(
+        "test",
+        "text_editor.save",
+        &args(vec![("tab", Json::Num(tab))]),
+        CallOptions::default(),
+        107,
+    )
+    .unwrap();
+    // Rename refuses path escapes, then succeeds and undoes.
+    let err = reg
+        .call(
+            "test",
+            "text_editor.rename_file",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("new_name", Json::s("../evil.txt")),
+            ]),
+            CallOptions::default(),
+            107,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    let renamed = reg
+        .call(
+            "test",
+            "text_editor.rename_file",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("new_name", Json::s("tidy.txt")),
+            ]),
+            CallOptions::default(),
+            108,
+        )
+        .unwrap();
+    assert!(base.join("workspace/tidy.txt").exists());
+    assert!(!base.join("workspace/messy.txt").exists());
+    let undo_id = renamed
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        109,
+    )
+    .unwrap();
+    assert!(base.join("workspace/messy.txt").exists());
+
+    // Viewer: open gallery on the workspace, rename, undo.
+    reg.call(
+        "test",
+        "image_viewer.open_gallery",
+        &args(vec![(
+            "path",
+            Json::s(base.join("workspace").to_string_lossy()),
+        )]),
+        CallOptions::default(),
+        110,
+    )
+    .unwrap();
+    let images = reg
+        .call(
+            "test",
+            "image_viewer.list_images",
+            &args(vec![]),
+            CallOptions::default(),
+            111,
+        )
+        .unwrap();
+    let index = images
+        .get("images")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|i| i.get("name").and_then(Json::as_str) == Some("pic.jpg"))
+        .and_then(|i| i.get("index").and_then(Json::as_f64))
+        .unwrap();
+    let renamed = reg
+        .call(
+            "test",
+            "image_viewer.rename_image",
+            &args(vec![
+                ("index", Json::Num(index)),
+                ("new_name", Json::s("photo.jpg")),
+            ]),
+            CallOptions::default(),
+            112,
+        )
+        .unwrap();
+    assert!(base.join("workspace/photo.jpg").exists());
+    let undo_id = renamed
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        113,
+    )
+    .unwrap();
+    assert!(base.join("workspace/pic.jpg").exists());
     let _ = std::fs::remove_dir_all(&base);
 }

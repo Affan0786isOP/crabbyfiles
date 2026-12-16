@@ -38,6 +38,19 @@
 //!   action, or argument that maps to approval. Presenting the
 //!   token early is rejected without consuming it, so an agent
 //!   can execute once the human has approved.
+//! - **Meta reads and undo are scoped to the session.**
+//!   `bus.actions` lists only actions this session may use
+//!   (zero grants, empty list); `bus.audit` is a sensitive
+//!   read needing an explicit session grant and returns only
+//!   this actor's entries unless both layers grant `*`;
+//!   `bus.undo` spends only undo ids this actor created
+//!   (session `*` is the operator override), checked before
+//!   any plan text is produced.
+//! - **Sessions are quota-bounded.** Each session carries a
+//!   [`SessionQuota`] (requests, mutations, optional expiry)
+//!   and a per-session cap on live confirmation prompts, so
+//!   one agent cannot loop forever, fatigue the approver, or
+//!   exhaust the global pending pool for other sessions.
 //! - **Execution consumes.** [`Host::execute`] re-checks the
 //!   session binding, expiry, approval state, and plan hash
 //!   against the presented action/arguments, then consumes the
@@ -48,8 +61,12 @@
 //! See `docs/AGENT_MCP_HOST.md` for the threat model and the
 //! remaining wiring (GUI approval prompt).
 
-use crate::bus::{ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry};
+use crate::bus::{
+    introspection_json, ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
+};
 use crate::json::Json;
+
+pub use crabby_agent_types::SessionQuota;
 
 /// Default lifetime of a confirmation token, in seconds.
 pub const DEFAULT_CONFIRMATION_TTL_SECS: i64 = 120;
@@ -60,6 +77,10 @@ pub const MAX_CONFIRMATION_TTL_SECS: i64 = 600;
 /// so a requesting agent cannot grow host memory without
 /// bound. Expired records are swept before this is enforced.
 pub const MAX_PENDING_CONFIRMATIONS: usize = 64;
+/// Cap on simultaneously live confirmation prompts *per
+/// session*: one agent cannot fatigue the approver or fill
+/// the global pool and starve other sessions.
+pub const MAX_PENDING_CONFIRMATIONS_PER_SESSION: usize = 8;
 
 /// Argument keys that assert identity, authority, or approval.
 /// Stripped from every agent request before planning, hashing,
@@ -219,10 +240,19 @@ fn escape_for_prompt(text: &str) -> String {
             }
             // Bidi overrides/isolates, zero-width and BOM:
             // invisible reordering of the displayed request.
-            '\u{061c}'
+            // Also line/paragraph separators and NEL (some
+            // renderers break lines on them, forging prompt
+            // lines), soft hyphen, and variation selectors
+            // (invisible glyph substitution).
+            '\u{0085}'
+            | '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}' => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
@@ -232,37 +262,54 @@ fn escape_for_prompt(text: &str) -> String {
     out
 }
 
+/// Bound one prompt field for display. Plan/actor/description
+/// are agent-influenced: an unbounded plan could flood the
+/// prompt and push the exact arguments (the thing actually
+/// being approved) off screen. Truncation is stated, never
+/// silent, and the arguments field is never displaced.
+fn truncate_for_prompt(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}... [truncated: {} bytes total, showing first {}]",
+        &text[..cut],
+        text.len(),
+        cut
+    )
+}
+
 /// Render an approval request for a human approver: actor,
 /// action, description, plan, the exact arguments (canonical
 /// JSON, escaped, truncated only past
 /// [`APPROVAL_ARGUMENTS_DISPLAY_LIMIT`] with the truncation
-/// stated), plan hash, and expiry. Approvers must show the
-/// arguments, not just the plan: many plans are generic
-/// (`settings.set`) while the arguments carry the value,
-/// path, or argv actually being approved.
+/// stated and a do-not-approve warning), plan hash, and
+/// expiry. Every agent-influenced field is display-bounded so
+/// none can flood the prompt or displace the arguments.
+/// Approvers must show the arguments, not just the plan: many
+/// plans are generic (`settings.set`) while the arguments
+/// carry the value, path, or argv actually being approved.
 pub fn approval_prompt_text(request: &ApprovalRequest) -> String {
     let arguments = escape_for_prompt(&request.arguments.to_string_compact());
-    let arguments = if arguments.len() > APPROVAL_ARGUMENTS_DISPLAY_LIMIT {
-        let mut cut = APPROVAL_ARGUMENTS_DISPLAY_LIMIT;
-        while !arguments.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        format!(
-            "{}... [truncated: {} bytes total, showing first {}]",
-            &arguments[..cut],
-            arguments.len(),
-            cut
-        )
+    let arguments_truncated = arguments.len() > APPROVAL_ARGUMENTS_DISPLAY_LIMIT;
+    let arguments = truncate_for_prompt(&arguments, APPROVAL_ARGUMENTS_DISPLAY_LIMIT);
+    let warning = if arguments_truncated {
+        "  WARNING: arguments truncated; do not approve what you cannot see in full\n"
     } else {
-        arguments
+        ""
     };
     format!(
-        "permission prompt: {} wants {}\n  description: {}\n  plan: {}\n  arguments: {}\n  plan_hash: {}  expires_at: {}\n",
-        escape_for_prompt(&request.actor),
-        escape_for_prompt(&request.action_id),
-        escape_for_prompt(&request.description),
-        escape_for_prompt(&request.plan),
+        "permission prompt: {} wants {}\n  description: {}\n  plan: {}\n  arguments: {}\n{}  plan_hash: {}  expires_at: {}\n",
+        truncate_for_prompt(&escape_for_prompt(&request.actor), 512),
+        truncate_for_prompt(&escape_for_prompt(&request.action_id), 512),
+        truncate_for_prompt(&escape_for_prompt(&request.description), 1024),
+        truncate_for_prompt(&escape_for_prompt(&request.plan), 4096),
         arguments,
+        warning,
         request.plan_hash,
         request.expires_at,
     )
@@ -436,9 +483,15 @@ pub enum HostError {
     ConfirmationExpired,
     ConfirmationPlanMismatch,
     ConfirmationWrongSession,
-    ConfirmationNotApproved { plan: String },
+    ConfirmationNotApproved {
+        plan: String,
+    },
     ConfirmationDenied,
     TooManyPending,
+    /// Per-session request/mutation quota or expiry reached.
+    QuotaExceeded {
+        reason: String,
+    },
     RandomnessUnavailable,
 }
 
@@ -456,6 +509,7 @@ impl HostError {
             HostError::ConfirmationNotApproved { .. } => "needs_confirmation",
             HostError::ConfirmationDenied => "confirmation_denied",
             HostError::TooManyPending => "too_many_pending_confirmations",
+            HostError::QuotaExceeded { .. } => "quota_exceeded",
             HostError::RandomnessUnavailable => "randomness_unavailable",
         }
     }
@@ -512,6 +566,7 @@ impl std::fmt::Display for HostError {
                 f,
                 "too many pending confirmations; approve, deny, or let some expire"
             ),
+            HostError::QuotaExceeded { reason } => write!(f, "quota exceeded: {reason}"),
             HostError::RandomnessUnavailable => {
                 write!(f, "OS randomness unavailable; refusing to issue a token")
             }
@@ -535,6 +590,9 @@ struct Session {
     actor: String,
     grants: Vec<String>,
     revoked: bool,
+    quota: SessionQuota,
+    requests_done: u64,
+    mutations_done: u64,
 }
 
 /// Stored confirmation. Only the token hash is kept; the
@@ -623,12 +681,26 @@ impl Host {
     /// Open a session with a host-chosen actor label and grant
     /// patterns (`files.list`, `clock.*`, `readonly`, `*`).
     /// Grants intersect with the registry's; an empty grant
-    /// list can only read the `bus.actions`/`bus.audit` meta
-    /// actions.
+    /// list can do nothing but list its (empty) granted-action
+    /// set via `bus.actions` and introspect itself via
+    /// `bus.session` (`bus.audit` needs an explicit grant).
+    /// The default [`SessionQuota`] bounds requests/mutations.
     pub fn open_session(
         &mut self,
         actor: impl Into<String>,
         grants: Vec<String>,
+    ) -> Result<SessionId, HostError> {
+        self.open_session_with_quota(actor, grants, SessionQuota::default())
+    }
+
+    /// Open a session with an explicit quota (request and
+    /// mutation caps, optional expiry). `0` caps mean
+    /// unlimited — a host opt-out, never agent-writable.
+    pub fn open_session_with_quota(
+        &mut self,
+        actor: impl Into<String>,
+        grants: Vec<String>,
+        quota: SessionQuota,
     ) -> Result<SessionId, HostError> {
         let id = SessionId(format!("sess_{}", random_hex(16)?));
         self.sessions.push(Session {
@@ -636,8 +708,56 @@ impl Host {
             actor: actor.into(),
             grants,
             revoked: false,
+            quota,
+            requests_done: 0,
+            mutations_done: 0,
         });
         Ok(id)
+    }
+
+    /// Charge one request (and, when `mutating`, one mutation)
+    /// against the session quota. Charged before dispatch so
+    /// denied/failed attempts also count: a hostile loop
+    /// cannot spin on denials for free. Confirmation-gated
+    /// mutations charge the mutation at execute time, not at
+    /// plan time, so an unapproved plan costs only a request.
+    fn charge_quota(
+        &mut self,
+        session: &SessionId,
+        count_request: bool,
+        mutating: bool,
+        now_unix: i64,
+    ) -> Result<(), HostError> {
+        let Some(found) = self.sessions.iter_mut().find(|s| &s.id == session) else {
+            return Err(HostError::UnknownSession);
+        };
+        // A mutation-only charge (execute path, request already
+        // counted) must not re-trip the request cap.
+        let requests_done = if count_request {
+            found.requests_done
+        } else {
+            0
+        };
+        let quota = if count_request {
+            found.quota
+        } else {
+            SessionQuota {
+                max_requests: 0,
+                ..found.quota
+            }
+        };
+        quota
+            .check(requests_done, found.mutations_done, mutating, now_unix)
+            .map_err(|e| HostError::QuotaExceeded {
+                reason: e.to_string(),
+            })?;
+        if count_request {
+            found.requests_done = found.requests_done.saturating_add(1);
+        }
+        if mutating {
+            found.mutations_done = found.mutations_done.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Revoke a session and drop its pending tokens. Later
@@ -669,11 +789,36 @@ impl Host {
             .find(|s| &s.id == session && !s.revoked)
             .map(|s| s.grants.clone())
             .unwrap_or_default();
-        self.registry
-            .descriptors()
+        let registry_descriptors = self.registry.descriptors();
+        // bus.undo is usable when any effectively-granted
+        // mutation could have produced an undo id.
+        let any_effective_mutation = registry_descriptors
+            .iter()
+            .any(|(d, reg, _)| *reg && d.mutates && grants_allow(&grants, d));
+        let any_effective = registry_descriptors
+            .iter()
+            .any(|(d, reg, _)| *reg && d.app != "bus" && grants_allow(&grants, d));
+        registry_descriptors
             .into_iter()
             .map(|(desc, registry_allowed, reason)| {
-                let session_allowed = is_meta_read(&desc.id) || grants_allow(&grants, &desc);
+                let session_allowed = match desc.id.as_str() {
+                    // Filtered discovery: listed only when the
+                    // session actually has granted actions.
+                    "bus.actions" => any_effective,
+                    // Own-session introspection: callable by any
+                    // live session, listed only when the session
+                    // holds an effective grant or an explicit
+                    // bus.session grant (zero-grant listings stay
+                    // empty). bus.audit falls through to
+                    // grants_allow: sensitive, `readonly` excludes.
+                    "bus.session" => any_effective || grants_allow(&grants, &desc),
+                    // Gated on the original action + ownership
+                    // at request time; listed when usable.
+                    "bus.undo" => {
+                        any_effective_mutation || grants.iter().any(|g| g == "*" || g == "bus.*")
+                    }
+                    _ => grants_allow(&grants, &desc),
+                };
                 let allowed = registry_allowed && session_allowed;
                 let reason = if allowed {
                     reason
@@ -685,6 +830,67 @@ impl Host {
                 (desc, allowed, reason)
             })
             .collect()
+    }
+
+    /// Capability introspection for one live session: the
+    /// agent-facing `bus.session` payload. Effective grants
+    /// are registry ∩ session (the same annotation
+    /// [`Host::descriptors`] returns), plus this session's
+    /// pending-confirmation counts and the confirmation TTL.
+    /// Only this session's own grant patterns are echoed —
+    /// never another session, a token, or the registry's
+    /// wider grant patterns. Unknown/revoked sessions are
+    /// refused, so introspection cannot probe dead sessions.
+    pub fn session_introspection(
+        &mut self,
+        session: &SessionId,
+        include_actions: bool,
+        now_unix: i64,
+    ) -> Result<Json, HostError> {
+        let (actor, grants) = {
+            let found = self.session(session)?;
+            (found.actor.clone(), found.grants.clone())
+        };
+        self.sweep_expired(now_unix);
+        let pending_count = |status: ApprovalStatus| {
+            self.pending
+                .iter()
+                .filter(|p| &p.session_id == session && !p.consumed && p.status == status)
+                .count()
+        };
+        let descriptors = self.descriptors(session);
+        Ok(introspection_json(
+            "host_session",
+            &actor,
+            &grants,
+            &descriptors,
+            include_actions,
+            vec![
+                ("session_id", Json::s(session.as_str())),
+                ("confirmation_ttl_secs", Json::Num(self.ttl_secs as f64)),
+                (
+                    "host_approver_installed",
+                    Json::Bool(self.approver.is_some()),
+                ),
+                (
+                    "pending_confirmations",
+                    Json::obj(vec![
+                        (
+                            "pending",
+                            Json::Num(pending_count(ApprovalStatus::Pending) as f64),
+                        ),
+                        (
+                            "approved",
+                            Json::Num(pending_count(ApprovalStatus::Approved) as f64),
+                        ),
+                        (
+                            "denied",
+                            Json::Num(pending_count(ApprovalStatus::Denied) as f64),
+                        ),
+                    ]),
+                ),
+            ],
+        ))
     }
 
     fn session(&self, session: &SessionId) -> Result<&Session, HostError> {
@@ -766,20 +972,6 @@ impl Host {
         };
         let arguments = strip_reserved_arguments(arguments);
 
-        // Meta reads are always available to a live session;
-        // they expose grant state and the audit trail, nothing
-        // else. A dry-run of them plans instead of reading.
-        if is_meta_read(action_id) && !dry_run {
-            let result = self.registry.call(
-                &actor,
-                action_id,
-                &arguments,
-                CallOptions::default(),
-                now_unix,
-            )?;
-            return Ok(RequestOutcome::Completed(result));
-        }
-
         // Descriptor first, so a session without the grant is
         // denied before any plan text is produced. `bus.undo`
         // has no static effective descriptor; its grant check
@@ -790,6 +982,131 @@ impl Host {
             .into_iter()
             .find(|(desc, _, _)| desc.id == action_id)
             .map(|(desc, _, _)| desc);
+
+        // Quota before dispatch (denials count too). Ungated
+        // mutations charge the mutation cap now; gated ones
+        // charge it at execute time.
+        let charge_mutation = !dry_run
+            && descriptor
+                .as_ref()
+                .is_some_and(|d| d.mutates && !d.requires_confirmation);
+        if let Err(e) = self.charge_quota(session, true, charge_mutation, now_unix) {
+            self.audit_denial(&actor, action_id, &e, now_unix);
+            return Err(e);
+        }
+
+        // Meta reads are served session-scoped, never straight
+        // from the registry (whose grants may be wider than
+        // this session's): `bus.actions` lists only actions
+        // this session may use; `bus.audit` needs an explicit
+        // effective grant and returns only this actor's
+        // entries unless both layers grant `*`; `bus.session`
+        // introspects only this session. Quota was charged
+        // above, so meta reads cannot loop for free. A dry-run
+        // of any of them plans instead of reading.
+        if is_meta_read(action_id) && !dry_run {
+            if action_id == "bus.actions" {
+                if let Some(reason) = self.registry.audit_sink_error() {
+                    let err = HostError::Bus(BusError::Failed {
+                        reason: format!(
+                            "audit sink failed earlier, refusing unaudited work: {reason}"
+                        ),
+                    });
+                    return Err(err);
+                }
+                let actions: Vec<Json> = self
+                    .descriptors(session)
+                    .iter()
+                    .filter(|(_, allowed, _)| *allowed)
+                    .map(|(d, allowed, reason)| d.to_json(*allowed, reason))
+                    .collect();
+                self.registry.record_host_event(
+                    &actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    format!("{} actions", actions.len()),
+                    now_unix,
+                );
+                return Ok(RequestOutcome::Completed(Json::obj(vec![(
+                    "actions",
+                    Json::Arr(actions),
+                )])));
+            }
+            if action_id == "bus.session" {
+                // Fail closed like bus.actions: no unaudited
+                // introspection (bus.audit read is the exception).
+                if let Some(reason) = self.registry.audit_sink_error() {
+                    return Err(HostError::Bus(BusError::Failed {
+                        reason: format!(
+                            "audit sink failed earlier, refusing unaudited work: {reason}"
+                        ),
+                    }));
+                }
+                let include_actions = arguments
+                    .get("include_actions")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                let result = self.session_introspection(session, include_actions, now_unix)?;
+                self.registry.record_host_event(
+                    &actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    "session introspection (host session scope)".to_string(),
+                    now_unix,
+                );
+                return Ok(RequestOutcome::Completed(result));
+            }
+            let audit_allowed = self
+                .descriptors(session)
+                .iter()
+                .any(|(d, allowed, _)| d.id == "bus.audit" && *allowed);
+            if !audit_allowed {
+                let err = HostError::Bus(BusError::PermissionDenied {
+                    reason: "bus.audit is not granted to this session".into(),
+                });
+                self.audit_denial(&actor, action_id, &err, now_unix);
+                return Err(err);
+            }
+            let see_all =
+                grants.iter().any(|g| g == "*") && self.registry.grants().iter().any(|g| g == "*");
+            let limit = arguments
+                .get("limit")
+                .and_then(Json::as_u64)
+                .unwrap_or(100)
+                .min(1000) as usize;
+            let entries: Vec<Json> = self
+                .registry
+                .audit_log()
+                .iter()
+                .rev()
+                .filter(|e| see_all || e.actor == actor)
+                .take(limit)
+                .map(|e| e.to_json())
+                .collect();
+            // Not self-audited, matching the registry read.
+            return Ok(RequestOutcome::Completed(Json::obj(vec![(
+                "entries",
+                Json::Arr(entries),
+            )])));
+        }
+
+        // Undo ownership before planning: a non-owner session
+        // gets no plan text for another actor's mutation, even
+        // with the original action's grant. Session `*` is the
+        // operator override.
+        if action_id == "bus.undo" {
+            if let Some(undo_id) = arguments.get("undo_id").and_then(Json::as_str) {
+                if let Some(owner) = self.registry.undo_owner(undo_id) {
+                    if owner != actor && !grants.iter().any(|g| g == "*") {
+                        let err = HostError::Bus(BusError::PermissionDenied {
+                            reason: "undo_id belongs to a different actor".into(),
+                        });
+                        self.audit_denial(&actor, action_id, &err, now_unix);
+                        return Err(err);
+                    }
+                }
+            }
+        }
         let Some(descriptor) = descriptor else {
             let err = HostError::Bus(BusError::UnknownAction {
                 id: action_id.to_string(),
@@ -806,7 +1123,8 @@ impl Host {
             return Err(err);
         }
         if action_id != "bus.undo"
-            && !is_meta_read(action_id)
+            && action_id != "bus.actions"
+            && action_id != "bus.session"
             && !grants_allow(&grants, &descriptor)
         {
             let err = HostError::Bus(BusError::PermissionDenied {
@@ -854,7 +1172,14 @@ impl Host {
         }
 
         self.sweep_expired(now_unix);
-        if self.pending.iter().filter(|p| !p.consumed).count() >= MAX_PENDING_CONFIRMATIONS {
+        if self
+            .pending
+            .iter()
+            .filter(|p| !p.consumed && &p.session_id == session)
+            .count()
+            >= MAX_PENDING_CONFIRMATIONS_PER_SESSION
+            || self.pending.iter().filter(|p| !p.consumed).count() >= MAX_PENDING_CONFIRMATIONS
+        {
             let err = HostError::TooManyPending;
             self.audit_denial(&actor, action_id, &err, now_unix);
             return Err(err);
@@ -940,6 +1265,10 @@ impl Host {
             }
         };
         let arguments = strip_reserved_arguments(arguments);
+        if let Err(e) = self.charge_quota(session, true, false, now_unix) {
+            self.audit_denial(&actor, action_id, &e, now_unix);
+            return Err(e);
+        }
         let presented_hash = token_hash(token);
         let Some(pos) = self
             .pending
@@ -1007,6 +1336,35 @@ impl Host {
             }
         }
 
+        // Undo ownership re-checked at execution (the record
+        // could not change owner, but approval must not become
+        // a laundering path if request-time checks evolve).
+        if action_id == "bus.undo" {
+            if let Some(undo_id) = self.pending[pos]
+                .arguments
+                .get("undo_id")
+                .and_then(Json::as_str)
+                .map(str::to_string)
+            {
+                if let Some(owner) = self.registry.undo_owner(&undo_id) {
+                    if owner != actor && !grants.iter().any(|g| g == "*") {
+                        let err = HostError::Bus(BusError::PermissionDenied {
+                            reason: "undo_id belongs to a different actor".into(),
+                        });
+                        self.audit_denial(&actor, action_id, &err, now_unix);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        // Mutation quota charged once binding checks pass,
+        // before the token is consumed: an over-quota execute
+        // leaves the token live for a later (still in-TTL)
+        // attempt under a raised quota, and never runs.
+        if let Err(e) = self.charge_quota(session, false, true, now_unix) {
+            self.audit_denial(&actor, action_id, &e, now_unix);
+            return Err(e);
+        }
         let pending = &mut self.pending[pos];
         pending.consumed = true;
         let stored_action = pending.action_id.clone();
@@ -1105,7 +1463,7 @@ impl Host {
 }
 
 fn is_meta_read(action_id: &str) -> bool {
-    matches!(action_id, "bus.actions" | "bus.audit")
+    matches!(action_id, "bus.actions" | "bus.audit" | "bus.session")
 }
 
 /// Session grant patterns, same grammar as registry grants.

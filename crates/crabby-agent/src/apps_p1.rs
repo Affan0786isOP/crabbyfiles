@@ -200,8 +200,8 @@ fn is_unavailable(app: &str, name: &str) -> bool {
                 "mail",
                 "send_message" | "delete_permanently" | "sync_account"
             )
-            | ("calendar", "import_ics" | "send_invitation")
-            | ("notes", "purge_note" | "export_notes")
+            | ("calendar", "send_invitation")
+            | ("notes", "purge_note")
     )
 }
 
@@ -213,7 +213,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         ("browser", "search_history" | "top_sites")
             | ("mail", "read_message" | "search_messages")
             | ("calendar", "get_event" | "export_ics" | "search_events")
-            | ("notes", "read_note" | "search_notes")
+            | ("notes", "read_note" | "search_notes" | "export_notes")
             | ("pdf", "page_text" | "search")
             | ("archive", "read_entry")
     )
@@ -1542,7 +1542,10 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 destructive("delete_event", &[("id", "string", true)]),
-                destructive("import_ics", &[("path", "string", false)]),
+                destructive(
+                    "import_ics",
+                    &[("calendar_id", "string", true), ("ics", "string", true)],
+                ),
                 destructive("send_invitation", &[("id", "string", false)]),
             ],
             vec![],
@@ -1737,11 +1740,32 @@ impl SemanticApp for CalendarApp {
                     None => ok_mutated(Json::obj(vec![]), "event was not found to snapshot"),
                 }
             }
-            "import_ics" => Err(unavailable(
-                "calendar",
-                action,
-                "bulk state replacement is user-only",
-            )),
+            "import_ics" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let (imported, skipped, warnings) = self
+                    .api
+                    .import_ics(&calendar_id, arg_str(args, "ics")?, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("calendar_id", Json::s(&calendar_id)),
+                    ("imported_ids", strs_json(&imported)),
+                    ("imported", Json::Num(imported.len() as f64)),
+                    ("skipped_duplicates", Json::Num(skipped as f64)),
+                    ("warnings", strs_json(&warnings)),
+                ]);
+                if imported.is_empty() {
+                    ok_mutated(result, "nothing imported; nothing to undo")
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Delete the {} imported event(s)", imported.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_imported")),
+                            ("ids", strs_json(&imported)),
+                        ]),
+                    )
+                }
+            }
             "send_invitation" => Err(unavailable(
                 "calendar",
                 action,
@@ -1770,6 +1794,16 @@ impl SemanticApp for CalendarApp {
                     .to_string();
                 self.api.delete_event(&id, true, now).map_err(classify)?;
                 Ok(Json::obj(vec![("deleted", Json::s(id))]))
+            }
+            Some("delete_imported") => {
+                let ids = str_arr(&token.payload, "ids")?;
+                let mut deleted = 0usize;
+                for id in &ids {
+                    if self.api.delete_event(id, true, now).is_ok() {
+                        deleted += 1;
+                    }
+                }
+                Ok(Json::obj(vec![("deleted", Json::Num(deleted as f64))]))
             }
             Some("restore_event") => {
                 let key = arg_u64(&token.payload, "key")?;
@@ -1924,7 +1958,14 @@ impl SemanticApp for NotesApp {
                     &[("id", "integer", true), ("name", "string", true)],
                 ),
                 destructive("purge_note", &[("id", "integer", true)]),
-                destructive("export_notes", &[]),
+                verb(
+                    "export_notes",
+                    false,
+                    &[
+                        ("notebook_id", "integer", false),
+                        ("include_trashed", "boolean", false),
+                    ],
+                ),
             ],
             vec![],
         )
@@ -2265,11 +2306,61 @@ impl SemanticApp for NotesApp {
                 action,
                 "trash only; permanent deletion is user-only",
             )),
-            "export_notes" => Err(unavailable(
-                "notes",
-                action,
-                "filesystem access is user-only",
-            )),
+            "export_notes" => {
+                let (notebooks, notes, truncated) = self
+                    .api
+                    .export_notes(
+                        opt_u64(args, "notebook_id"),
+                        opt_bool(args, "include_trashed", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "notebooks",
+                        Json::Arr(
+                            notebooks
+                                .iter()
+                                .map(|n| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(n.id as f64)),
+                                        ("name", Json::s(&n.name)),
+                                        ("color_rgb", Json::Num(n.color_rgb as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "notes",
+                        Json::Arr(
+                            notes
+                                .iter()
+                                .map(|n| {
+                                    Json::obj(vec![
+                                        ("id", Json::Num(n.id as f64)),
+                                        ("title", Json::s(&n.title)),
+                                        ("body", Json::s(&n.body)),
+                                        (
+                                            "notebook_id",
+                                            n.notebook_id
+                                                .map(|i| Json::Num(i as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("tags", strs_json(&n.tags)),
+                                        ("pinned", Json::Bool(n.pinned)),
+                                        ("archived", Json::Bool(n.archived)),
+                                        ("trashed", Json::Bool(n.trashed)),
+                                        ("created_at", Json::Num(n.created_at as f64)),
+                                        ("updated_at", Json::Num(n.updated_at as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("truncated", Json::Bool(truncated)),
+                ]))
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("notes.{other}"),
             }),
@@ -3102,6 +3193,7 @@ impl SemanticApp for ArchiveApp {
             self.catalog(),
             &[
                 verb("list", false, &[("query", "string", false)]),
+                verb("probe", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 destructive(
@@ -3168,6 +3260,20 @@ impl SemanticApp for ArchiveApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("entries", Json::Arr(items))]))
+            }
+            "probe" => {
+                let probe = self.api.probe().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(probe.notable_summary())),
+                    (
+                        "needs_other_volumes",
+                        Json::Bool(probe.needs_other_volumes()),
+                    ),
+                    (
+                        "warnings",
+                        Json::Arr(probe.warnings.iter().map(Json::s).collect()),
+                    ),
+                ]))
             }
             "test_integrity" => {
                 let report = self.api.test_integrity().map_err(classify)?;

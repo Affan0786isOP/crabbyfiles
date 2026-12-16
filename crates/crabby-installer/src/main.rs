@@ -1700,8 +1700,12 @@ fn draw_firstboot(
                     r.center().x,
                     r.bottom() - 18.0,
                     14.0,
+                    // Label sits on the preview card, not the
+                    // window: Light preview is pale in every
+                    // window theme, so its label is fixed dark
+                    // (pal.ink is white in Dark/Glass).
                     if *theme == ThemeChoice::Light {
-                        pal.ink
+                        chrome::hex(0x10243e)
                     } else {
                         Color::WHITE
                     },

@@ -50,8 +50,9 @@ pub use bus::{
 };
 pub use host::{
     approval_prompt_text, ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken,
-    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId,
-    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId, SessionQuota,
+    APPROVAL_ARGUMENTS_DISPLAY_LIMIT, MAX_PENDING_CONFIRMATIONS,
+    MAX_PENDING_CONFIRMATIONS_PER_SESSION,
 };
 pub use json::Json;
 pub use policy::{
@@ -218,6 +219,14 @@ impl HostOptions {
             if let Some(archive) = &self.p1.archive_root {
                 roots.push(archive.clone());
             }
+            // The agent trash is agent-reachable by construction
+            // (trash/undo move files through it): an audit file
+            // inside it, or a trash dir planted on an audit
+            // sidecar path, puts the trail in the agent's hands
+            // even when no file root covers it.
+            if let Some(trash) = &self.trash_dir {
+                roots.push(trash.clone());
+            }
             validate_audit_file_outside_roots(file, &roots).map_err(|e| BusError::Failed {
                 reason: format!(
                     "{e}; move the audit file outside the granted roots, \
@@ -292,6 +301,22 @@ impl HostOptions {
                 roots.push(export.clone());
             }
             for (app, store) in paths.stores() {
+                // And the audit sink must not collide with a live
+                // store either: facades persist stores on mutation,
+                // so an audit file at (or under) a store path would
+                // be overwritten by app data, and vice versa.
+                if let Some(file) = &self.audit_file {
+                    validate_audit_file_outside_roots(file, std::slice::from_ref(&store)).map_err(
+                        |e| BusError::Failed {
+                            reason: format!(
+                                "audit file {} collides with live {app} store {} ({e}); \
+                                 move the audit file or pass --live-dir elsewhere",
+                                file.display(),
+                                store.display()
+                            ),
+                        },
+                    )?;
+                }
                 validate_audit_file_outside_roots(&store, &roots).map_err(|e| {
                     BusError::Failed {
                         reason: format!(

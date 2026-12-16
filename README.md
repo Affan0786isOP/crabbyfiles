@@ -50,7 +50,7 @@ suite apps, the shell layer, and the agent API (the quarantined
 `crates/tls-rustls` prototype is excluded from the workspace) —
 plus 10 direct audited pure-Rust crypto crates (56 external crates
 with transitive deps, all pinned and CI-allowlisted), and
-**632 screenshots** in [`screenshots/`](screenshots/README.md)
+**743 screenshots** in [`screenshots/`](screenshots/README.md)
 organized by OS function. Counts measured on `main` 2026-12-16 and
 will drift as the suite grows; developed spec-first
 (`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
@@ -128,7 +128,7 @@ now also carries, in this repository:
   Panel surfaces, aimed at being identical on Windows, Linux,
   and Mac;
 - an **agent-native semantic API** — a deny-by-default action
-  registry (309 actions at last count) with host-owned sessions,
+  registry (311 actions at last count) with host-owned sessions,
   single-use confirmation tokens, audit, and undo
   (`docs/AGENT_API.md`, `docs/AGENT_API_MATRIX.md`);
 - **distro packaging and a spin prototype** (Debian live ISO,
@@ -218,7 +218,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 632 screenshots organized by OS function
+- `screenshots/README.md` — 743 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine

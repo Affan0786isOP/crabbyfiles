@@ -80,16 +80,47 @@ yet: parsers follow the tools' documented output shapes and plans
 are exact argv, unit-tested with fixtures/`MockRunner`, but
 first-run verification on those OSes is still owed.
 
+## System-plan rows (bound 2026-12-16)
+
+Eleven formerly stored-only rows now execute a confirmation-gated
+backend plan (`Effect::SystemPlan` -> `settings::system_plan_suffix`,
+shared by the GUI dialog path and the agent API; agents also need
+`apply_system_writes`, otherwise the status says stored). Every row
+asks first (`confirmation_for` + `id_requires_confirmation`), and
+the status suffix is the executor's honest `Applied`/`StoredOnly`
+outcome, never a bare "(stored)" claim in the base status:
+
+| Row | Linux | Windows | macOS |
+|---|---|---|---|
+| Sleep after | `gsettings` GNOME power plugin (type+timeout, AC+battery) | `powercfg standby-timeout-ac/dc` | `pmset -a sleep` |
+| Turn screen off | `gsettings idle-delay`, fallback `xset dpms` | `powercfg monitor-timeout-ac/dc` | `pmset -a displaysleep` |
+| Language | `localectl set-locale LANG=<tag>.UTF-8` (bare tags normalized, e.g. `hi` -> `hi-IN`) | `Set-Culture` | `defaults AppleLocale/AppleLanguages` |
+| Keyboard layout | `localectl set-x11-keymap` (`uk` -> `gb`) | stored (no stock exact CLI) | stored |
+| Night light | `gsettings` GNOME color plugin | stored | stored |
+| System sounds | `gsettings` GNOME sound schema | stored | stored |
+| Metered connection | `nmcli connection modify <active> connection.metered` (active connection discovered + validated) | stored | stored |
+| Battery saver | `powerprofilesctl set power-saver/balanced` | stored | `pmset -a lowpowermode` |
+| Bluetooth discoverable | `bluetoothctl discoverable` | stored | `blueutil --discoverable` when installed |
+| Two-sided / Color | `lpoptions -o sides=...` / `print-color-mode=...` (allowlisted) | stored | `lpoptions` (CUPS) |
+
+The Bluetooth radio toggle (`bluetooth.enabled`) also now carries
+`Effect::Bluetooth` in the GUI generic-toggle path (it previously
+returned `Effect::None` there; only the agent path applied it).
+
 ## Known gaps / next integration step
 
-- Display mode set and default-app xdg-mime set on Linux are
-  planned/gated/tested but not yet bound to a UI row action;
-  their rows remain stored/admin-applied and say so. Time-zone
-  set is bound (dynamic choice -> `plan_timezone_for`).
+- Display resolution/orientation apply via the direct xrandr path
+  (`apply_display_mode`/`dynamic_backend_status`), not yet through
+  `plan_display_mode`'s advertised-mode validation. Default apps
+  write `mimeapps.list` directly (real, per-user); `xdg-mime
+  default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
   reads use sysfs + tool text only.
-- Sleep-timeout and locale plans exist and are tested but are not
-  yet bound to Settings rows.
+- Still stored-only (labelled as such in-row): display scale,
+  lid action, lock-after, auto-login/require-password, privacy
+  sensor toggles, gaming toggles, update channel/auto, storage
+  sense/cleanup schedule, Bluetooth auto-connect, accessibility
+  toggles beyond Crabby-internal high contrast/text scale.
 
 ## Tests
 

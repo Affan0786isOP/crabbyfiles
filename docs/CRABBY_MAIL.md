@@ -2,63 +2,89 @@
 
 Local-first mail client core (`crates/crabby-mail`) on the Crabby
 UI engine: pure Rust, own UI, no frameworks or webview, no
-telemetry. Credentials are held only in memory for the session
-(session vault or the `CRABBY_MAIL_PASSWORD` environment variable),
-are refused on plaintext transports, and are never written to the
-local JSON store or logged. There is no OS keychain backend yet,
-and the UI labels the credential source honestly.
+telemetry, no new dependencies. Credentials are refused on
+plaintext transports and are never written to the local JSON
+store or logged. A password lives in the session vault, is read
+once from `CRABBY_MAIL_PASSWORD`, or — only on explicit opt-in —
+is stored in the OS keychain (`src/keychain.rs`: freedesktop
+Secret Service on Linux, Windows Credential Manager, macOS
+Keychain; no file fallback on other platforms). OAuth refresh
+tokens live in the OS keychain; access tokens stay in memory.
 
 ## Implemented
 
-- **Local model**: accounts, folders (Inbox/Outbox/Sent/Drafts/
-  Trash/Spam/Archive/custom), flags, labels, threading
-  (References/In-Reply-To with subject fallback), search, rules,
-  compose drafts with autosave state, JSON store on disk.
+- **Local model**: accounts (password or OAuth auth method),
+  folders (Inbox/Outbox/Sent/Drafts/Trash/Spam/Archive/custom),
+  flags, labels, threading (References/In-Reply-To with subject
+  fallback), search, rules, compose drafts with autosave state
+  and server-copy tracking, JSON store on disk (older stores
+  without the newer fields still load).
 - **MIME**: header unfolding, RFC 2047 encoded-words, address
   lists, multipart walking with text extraction and attachment
-  metadata, base64/quoted-printable, HTML-only mail shown as safe
-  extracted text (no scripts, images, or link following).
+  metadata, base64/quoted-printable, HTML-only mail shown as
+  safe extracted text (no scripts, images, or link following).
 - **IMAP** (RFC 3501 subset over the foundation TLS 1.3 client):
-  STARTTLS with downgrade refusal, LOGIN, LIST, SELECT/EXAMINE,
-  UID SEARCH, header/body FETCH (`BODY.PEEK`, so sync never marks
-  mail read), UID STORE flags, multi-folder sync de-duplicated by
-  UIDVALIDITY+UID label and Message-ID.
-- **IMAP push and filing** (`protocol.rs`, mock-server tested):
-  - IDLE (RFC 2177): blocking wait in the selected folder with a
-    per-event handler, `DONE` termination, events that race with
-    `DONE` kept, read timeout raised to the 29-minute re-issue
-    point and restored afterwards; a timeout is a clean re-issue
-    point, a server `* BYE` is an honest disconnect error.
-  - APPEND (RFC 3501) with synchronizing literal (the body is
-    sent only after the server continuation, so a `[TRYCREATE]`
-    or quota refusal never receives it), flags and INTERNALDATE,
-    UIDPLUS `[APPENDUID]` parsing, plus `append_outgoing` (Sent
-    copy) and `append_draft` (`\Draft`) helpers and CREATE for
-    TRYCREATE recovery.
-  - EXPUNGE and UID EXPUNGE (UIDPLUS), and untagged mailbox
-    events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED) collected
-    during any command (`take_events`) and applicable to the
-    local store by UID (`apply_mailbox_events`). Sequence-number
-    EXPUNGEs are never mapped to local messages; they set a
-    re-sync hint instead.
-  - CONDSTORE read side (RFC 4551): `SELECT (CONDSTORE)`,
-    HIGHESTMODSEQ, and `CHANGEDSINCE` flag fetch.
-- **SMTP submission**: EHLO, STARTTLS, AUTH PLAIN/LOGIN
-  (encrypted only), MAIL/RCPT with partial-rejection reporting,
-  DATA with dot-stuffing, Bcc envelope-only, persistent offline
-  outbox queue with retry/backoff that drains into Sent locally.
+  STARTTLS with downgrade refusal, LOGIN and SASL XOAUTH2, LIST
+  with special-use mapping, SELECT/EXAMINE, UID SEARCH (incl.
+  `HEADER Message-ID` and UID ranges), header/body FETCH
+  (`BODY.PEEK`, so sync never marks mail read), UID STORE flags,
+  EXPUNGE / UID EXPUNGE, CREATE, APPEND with UIDPLUS
+  `APPENDUID`, IDLE (RFC 2177), CONDSTORE (RFC 4551).
+- **Incremental live sync** (`src/wiring.rs` cycle): multi-folder
+  sync de-duplicated by UIDVALIDITY+UID label and Message-ID,
+  with per-folder persisted state (UIDVALIDITY, HIGHESTMODSEQ,
+  last UID). Flag changes come via CONDSTORE `CHANGEDSINCE`
+  when available, else one batched header FETCH per 50 known
+  UIDs. Messages another client expunged/moved are removed
+  locally (labelled UIDs only; locally filed copies are never
+  touched). A UIDVALIDITY change strips stale labels and
+  re-matches by Message-ID instead of duplicating or deleting.
+- **IDLE push**: one persistent connection per account (one
+  login, DONE + re-IDLE rounds) triggers resync on new mail,
+  with exponential-backoff reconnect and a labeled 5-minute
+  polling fallback when the server has no IDLE.
+- **APPEND wiring**: sent mail is filed to the server Sent
+  folder through a persisted pending-append queue — failures
+  back off and retry on later cycles, retries first search by
+  Message-ID so a crash after a successful APPEND cannot file a
+  duplicate, `[TRYCREATE]` creates the folder and retries, and
+  the APPENDUID is labelled onto the local Sent copy. Changed
+  compose drafts upload to server Drafts, replacing the
+  previous server copy (APPEND + UID EXPUNGE when UIDPLUS is
+  available).
+- **SMTP submission**: EHLO, STARTTLS, AUTH PLAIN/LOGIN and
+  AUTH XOAUTH2 (encrypted only), MAIL/RCPT with
+  partial-rejection reporting, DATA with dot-stuffing, Bcc
+  envelope-only, persistent offline outbox queue with
+  retry/backoff that drains into Sent locally.
+- **OAuth2** (`src/oauth.rs`, docs/CRABBY_MAIL_OAUTH.md):
+  provider presets (Google/Microsoft/Yahoo), PKCE S256,
+  loopback redirect listener, HTTPS token exchange/refresh/
+  revocation over the foundation TLS client, proactive refresh
+  before each cycle, `invalid_grant` -> sign-in-expired state.
+  The account dialog offers provider sign-in only when a client
+  id is configured (`CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`);
+  Crabby has no registered client id embedded yet.
 
 ## Honest gaps
 
-- The IDLE/APPEND/EXPUNGE/CONDSTORE APIs are protocol-layer only:
-  the sync cycle does not yet run a background IDLE loop or upload
-  Sent/Drafts via APPEND, so sent mail is still filed locally and
-  sync is on demand.
-- Password/app-password auth only: no OAuth2/XOAUTH2, no SASL-IR,
-  no CRAM-MD5. No OS keychain.
-- No QRESYNC (VANISHED is parsed/applied if sent, never
-  requested), no LITERAL+ (APPEND always synchronizes), no
-  IMAP MOVE/COPY, no Sieve (rules run locally), no PGP/S/MIME.
+- No registered OAuth client IDs yet (project-owner
+  registration task; Google also needs restricted-scope
+  verification). Until then OAuth sign-in completes only with a
+  user-supplied client id, and password/app-password auth is
+  the default path.
+- Keychain backends are mock/unit-tested (Secret Service value
+  shapes, in-memory store); live Secret Service / Credential
+  Manager / macOS Keychain round trips still need real-desktop
+  verification. A locked keyring that needs an interactive
+  unlock prompt surfaces as an honest error, not a prompt.
+- The IDLE watcher reuses the access token it started with; if
+  it expires mid-watch, reconnects fail with backoff until the
+  next sync cycle refreshes and respawns the watcher.
+- One configured account is shown; account switching is future
+  work. No QRESYNC (VANISHED is parsed/applied if sent, never
+  requested), no LITERAL+ (APPEND always synchronizes), no IMAP
+  MOVE/COPY, no Sieve (rules run locally), no PGP/S/MIME.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 fail the handshake. All protocol tests run against
   in-process loopback mock servers; no real-server interop has

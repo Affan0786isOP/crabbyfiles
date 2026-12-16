@@ -14,10 +14,14 @@
 //! `zwlr_layer_shell_v1` global when advertised (capped at
 //! [`MAX_VERSION`], absence recorded for honest fallback) and can
 //! create/configure/ack/destroy a real layer surface on a second
-//! `wl_surface` (`WaylandWindow::create_layer_surface`). What is
-//! **not** done yet: presenting buffers to, or routing input
-//! from, that surface, and driving it from the shell binary as
-//! the taskbar — see `docs/SHELL_WM_CONTROL.md`. Nothing in this
+//! `wl_surface` (`WaylandWindow::create_layer_surface`), present
+//! `wl_shm` buffers to it (`present_layer_surface`, planned by
+//! [`plan_presentation`] incl. fractional scaling) and route its
+//! pointer/keyboard input separately from the toplevel. The
+//! shell binary drives its taskbar through the generic
+//! [`crate::Window`] layer methods when explicitly opted in
+//! (`CRABBY_SHELL_LAYER_TASKBAR=1`, default off, toplevel
+//! fallback) — see `docs/SHELL_WM_CONTROL.md`. Nothing in this
 //! module opens a socket, so every byte stays unit-testable
 //! without a compositor — the same split as [`crate::wayland`].
 //!
@@ -57,6 +61,7 @@
 //!   missing global as "fall back to xdg_toplevel", never fatal.
 
 use crate::wayland::{ArgReader, ArgWriter, Message};
+use crate::Event;
 
 pub const INTERFACE: &str = "zwlr_layer_shell_v1";
 pub const SURFACE_INTERFACE: &str = "zwlr_layer_surface_v1";
@@ -519,6 +524,18 @@ impl LayerLifecycle {
         }
     }
 
+    /// Configured logical size, once a configure has arrived.
+    pub fn configured_size(&self) -> Option<(u32, u32)> {
+        match self.state {
+            LayerState::Configured { width, height } => Some((width, height)),
+            _ => None,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state == LayerState::Closed
+    }
+
     /// May the caller attach a buffer + commit now?
     pub fn may_commit_buffer(&self) -> Result<(), String> {
         match self.state {
@@ -535,6 +552,201 @@ impl LayerLifecycle {
             }
         }
     }
+}
+
+// ---------- buffer presentation planning (pure) ----------
+
+/// How one frame must be presented to a layer surface: the
+/// logical (configure) size, the device-pixel buffer size the
+/// caller rendered, and the double-buffered surface state to set
+/// before attach+damage+commit. Computed by [`plan_presentation`]
+/// so the live backend never guesses scale arithmetic inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentationPlan {
+    pub logical: (u32, u32),
+    pub device: (u32, u32),
+    /// `wp_viewport.set_destination(logical)` when a viewporter
+    /// is bound (true fractional scaling: buffer at device
+    /// pixels, destination at logical size). `None` without one.
+    pub viewport_destination: Option<(u32, u32)>,
+    /// `wl_surface.set_buffer_scale` value to apply (1 whenever
+    /// a viewport carries the scaling, else the integer factor).
+    pub buffer_scale: i32,
+    /// True when `wl_surface.damage_buffer` (compositor v4+)
+    /// should be used instead of surface-coordinate `damage`.
+    pub damage_buffer: bool,
+}
+
+/// Expected device-pixel size for a logical size at a
+/// `wp_fractional_scale_v1` numerator (120 = 1.0, 150 = 1.25).
+/// Rounds to nearest, at least 1 per axis — the same rounding
+/// `foundation::ScaleFactor::physical_size` uses for toplevels,
+/// so layer and toplevel frames agree at a given scale.
+pub fn expected_device_size(logical: (u32, u32), scale_120: u32) -> (u32, u32) {
+    let axis = |v: u32| -> u32 { (((v as u64 * scale_120 as u64) + 60) / 120).max(1) as u32 };
+    (axis(logical.0), axis(logical.1))
+}
+
+/// Plan presenting a `device`-pixel framebuffer to a layer
+/// surface configured at `logical` size.
+///
+/// `scale_120` is the surface's known scale in 120ths when the
+/// compositor has told us one (per-surface fractional-scale
+/// preferred scale, else preferred integer buffer scale x120,
+/// else entered-output scale x120); `None` means unknown yet.
+/// `has_viewporter` says a `wp_viewport` exists for the surface.
+///
+/// Rules, honestly enforced rather than silently rescaled:
+/// - With a viewporter, the viewport destination is the logical
+///   size and buffer scale is 1. A known scale pins the exact
+///   expected device size (mismatch is an error naming it, so a
+///   caller rendering at the toplevel's scale for a layer on a
+///   differently-scaled output finds out); an unknown scale
+///   accepts the caller's device size and lets the compositor
+///   scale it to the destination.
+/// - Without a viewporter only integer buffer scales exist: a
+///   known scale rounds to the nearest integer factor and pins
+///   `logical * factor`; an unknown scale accepts only an exact
+///   integer multiple of the logical size on both axes. A
+///   fractional-sized buffer without a viewporter is an error,
+///   never a quietly stretched frame.
+pub fn plan_presentation(
+    logical: (u32, u32),
+    device: (u32, u32),
+    scale_120: Option<u32>,
+    has_viewporter: bool,
+    compositor_version: u32,
+) -> Result<PresentationPlan, String> {
+    if logical.0 == 0 || logical.1 == 0 {
+        return Err("layer surface logical size is 0 (not configured?)".into());
+    }
+    if device.0 == 0 || device.1 == 0 {
+        return Err("framebuffer size is 0".into());
+    }
+    if logical.0 > 16384 || logical.1 > 16384 || device.0 > 32768 || device.1 > 32768 {
+        return Err("layer surface size is implausible".into());
+    }
+    if let Some(0) = scale_120 {
+        return Err("scale numerator 0 is invalid".into());
+    }
+    let damage_buffer = compositor_version >= 4;
+    if has_viewporter {
+        if let Some(scale_120) = scale_120 {
+            let expected = expected_device_size(logical, scale_120);
+            if device != expected {
+                return Err(format!(
+                    "framebuffer {}x{} does not match layer logical {}x{} at scale {}/120; expected {}x{}",
+                    device.0, device.1, logical.0, logical.1, scale_120, expected.0, expected.1
+                ));
+            }
+        }
+        return Ok(PresentationPlan {
+            logical,
+            device,
+            viewport_destination: Some(logical),
+            buffer_scale: 1,
+            damage_buffer,
+        });
+    }
+    let factor: i32 = match scale_120 {
+        Some(scale_120) => ((scale_120 as f32 / 120.0).round() as i32).max(1),
+        None => {
+            if !device.0.is_multiple_of(logical.0) || !device.1.is_multiple_of(logical.1) {
+                return Err(format!(
+                    "framebuffer {}x{} is not an integer multiple of layer logical {}x{} and no wp_viewporter is bound for fractional scaling",
+                    device.0, device.1, logical.0, logical.1
+                ));
+            }
+            let fx = device.0 / logical.0;
+            let fy = device.1 / logical.1;
+            if fx != fy || fx == 0 || fx > 4 {
+                return Err(format!(
+                    "framebuffer {}x{} has inconsistent integer scale vs layer logical {}x{}",
+                    device.0, device.1, logical.0, logical.1
+                ));
+            }
+            fx as i32
+        }
+    };
+    let expected = (logical.0 * factor as u32, logical.1 * factor as u32);
+    if device != expected {
+        return Err(format!(
+            "framebuffer {}x{} does not match layer logical {}x{} at integer buffer scale {}; expected {}x{} (no wp_viewporter for fractional scaling)",
+            device.0, device.1, logical.0, logical.1, factor, expected.0, expected.1
+        ));
+    }
+    Ok(PresentationPlan {
+        logical,
+        device,
+        viewport_destination: None,
+        buffer_scale: factor,
+        damage_buffer,
+    })
+}
+
+// ---------- shared presentation / event types ----------
+
+/// Outcome of presenting one frame to a layer surface (the
+/// `Window::present_layer_surface` contract, shared by every
+/// backend so shell code never names a concrete window type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPresentOutcome {
+    /// Buffer attached, damaged and committed.
+    Presented,
+    /// Stored as the pending frame; presented automatically
+    /// once the configure arrives and is acked.
+    DeferredAwaitingConfigure,
+    /// Stored as the pending frame; presented automatically
+    /// when the compositor releases a buffer.
+    DeferredBuffersBusy,
+}
+
+/// One event for a layer surface, kept apart from the toplevel
+/// [`Event`] queue: `layer_surface` is the
+/// `zwlr_layer_surface_v1` id from creation, and `event` uses
+/// the same unified model (Resize = configured logical size,
+/// ScaleChanged = per-surface scale, mouse/key/focus routed by
+/// entered surface, Close = compositor closed the surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerSurfaceEvent {
+    pub layer_surface: u32,
+    pub event: Event,
+}
+
+// ---------- input routing (pure) ----------
+
+/// Where input addressed to a `wl_surface` belongs. Pointer and
+/// keyboard events carry the surface only on enter/leave; the
+/// backend remembers the entered surface and routes the
+/// following motion/button/key stream by this decision, so a
+/// taskbar click can never land in the explorer toplevel (or
+/// vice versa).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRoute {
+    Toplevel,
+    /// The `zwlr_layer_surface_v1` object id owning the surface.
+    Layer(u32),
+    /// A surface we do not own (stale/destroyed): drop the input
+    /// instead of misrouting it to the toplevel.
+    Unknown,
+}
+
+/// `layers` pairs each live layer's `wl_surface` id with its
+/// `zwlr_layer_surface_v1` id.
+pub fn route_input_surface(
+    wl_surface: u32,
+    toplevel_wl_surface: u32,
+    layers: &[(u32, u32)],
+) -> InputRoute {
+    if wl_surface != 0 && wl_surface == toplevel_wl_surface {
+        return InputRoute::Toplevel;
+    }
+    for &(surface, layer_surface) in layers {
+        if wl_surface != 0 && wl_surface == surface {
+            return InputRoute::Layer(layer_surface);
+        }
+    }
+    InputRoute::Unknown
 }
 
 #[cfg(test)]
@@ -660,6 +872,55 @@ mod tests {
         assert!(lc.may_commit_buffer().is_ok());
         lc.on_event(LayerEvent::Closed);
         assert!(lc.may_commit_buffer().is_err());
+    }
+
+    #[test]
+    fn presentation_plan_fractional_with_viewporter() {
+        // 1920x48 taskbar at 125% (150/120): device 2400x60,
+        // viewport destination stays logical, buffer scale 1.
+        let plan = plan_presentation((1920, 48), (2400, 60), Some(150), true, 6).unwrap();
+        assert_eq!(plan.viewport_destination, Some((1920, 48)));
+        assert_eq!(plan.buffer_scale, 1);
+        assert!(plan.damage_buffer);
+        // Rendering at the toplevel's 150% for this surface is a
+        // named error, not a silently stretched panel.
+        let err = plan_presentation((1920, 48), (2880, 72), Some(150), true, 6).unwrap_err();
+        assert!(err.contains("expected 2400x60"), "{err}");
+        // Unknown scale + viewporter: caller's size, compositor scales.
+        let plan = plan_presentation((800, 48), (1000, 60), None, true, 3).unwrap();
+        assert_eq!(plan.viewport_destination, Some((800, 48)));
+        assert!(!plan.damage_buffer, "compositor v3: surface damage");
+        assert_eq!(expected_device_size((801, 47), 150), (1001, 59));
+    }
+
+    #[test]
+    fn presentation_plan_integer_without_viewporter() {
+        // Known 150% without viewporter rounds to buffer scale 2.
+        let plan = plan_presentation((800, 48), (1600, 96), Some(180), false, 4).unwrap();
+        assert_eq!(plan.buffer_scale, 2);
+        assert_eq!(plan.viewport_destination, None);
+        assert!(plan_presentation((800, 48), (1200, 72), Some(180), false, 4).is_err());
+        // Unknown scale: exact integer multiples only.
+        assert_eq!(
+            plan_presentation((800, 48), (800, 48), None, false, 4)
+                .unwrap()
+                .buffer_scale,
+            1
+        );
+        assert!(plan_presentation((800, 48), (1000, 60), None, false, 4).is_err());
+        assert!(plan_presentation((0, 48), (800, 48), None, true, 4).is_err());
+        assert!(plan_presentation((800, 48), (0, 48), None, true, 4).is_err());
+        assert!(plan_presentation((800, 48), (800, 48), Some(0), true, 4).is_err());
+    }
+
+    #[test]
+    fn input_routing_never_crosses_surfaces() {
+        let layers = [(20, 21), (30, 31)];
+        assert_eq!(route_input_surface(10, 10, &layers), InputRoute::Toplevel);
+        assert_eq!(route_input_surface(20, 10, &layers), InputRoute::Layer(21));
+        assert_eq!(route_input_surface(30, 10, &layers), InputRoute::Layer(31));
+        assert_eq!(route_input_surface(99, 10, &layers), InputRoute::Unknown);
+        assert_eq!(route_input_surface(0, 10, &layers), InputRoute::Unknown);
     }
 
     #[test]

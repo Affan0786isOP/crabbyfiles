@@ -22,6 +22,7 @@ use crabby_calculator::analysis::{breakdown_between, loan, parse_dataset, summar
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
 use crabby_calculator::engine::{evaluate_with_x, AngleMode};
+use crabby_calculator::graph::analysis_summary;
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -1500,6 +1501,13 @@ fn draw_graph_tab(
             pal.muted,
             false,
         );
+    }
+    // Numeric analysis (roots / extrema / integral) over the
+    // visible range; omitted parts are not computable there.
+    if any && !app.graph_expr.trim().is_empty() {
+        let summary = analysis_summary(&app.graph_expr, -range, range);
+        let shown = text.fit(&summary, 13.0, plot.width() - 28.0);
+        text.draw(p, &shown, plot.x() + 14.0, plot.y() + 24.0, 13.0, pal.muted);
     }
 }
 
