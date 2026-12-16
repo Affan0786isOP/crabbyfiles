@@ -188,6 +188,9 @@ pub fn map_page_4k<S: TableStore>(
         store.table_mut(pd)[i2] = pt | intermediate;
         pt
     } else {
+        if pd_entry & intermediate != intermediate {
+            store.table_mut(pd)[i2] = pd_entry | intermediate;
+        }
         entry_addr(pd_entry)
     };
     store.table_mut(pt)[i1] = pa | leaf_flags | flags::PRESENT;
@@ -204,6 +207,16 @@ fn ensure_table<S: TableStore>(
     if is_present(entry) {
         if entry & flags::HUGE != 0 {
             return Err(PagingError::HugePageInTheWay(entry));
+        }
+        // Upgrade intermediate permissions: a user leaf under
+        // supervisor-only intermediate entries is unreachable from
+        // ring 3 (the CPU ANDs U/S across levels). Setting USER on
+        // the path grants nothing by itself — every leaf below
+        // still decides — so identity huge pages sharing the PDPT
+        // stay supervisor-only. Without this, the first user
+        // mapping in an identity-rooted table faults.
+        if entry & entry_flags != entry_flags {
+            store.table_mut(parent_phys)[index] = entry | entry_flags;
         }
         return Ok(entry_addr(entry));
     }
@@ -260,6 +273,81 @@ pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Tr
         flags: e1 & !ADDR_MASK,
         page_size: PAGE_SIZE,
     })
+}
+
+/// May ring 3 access `va` with this intent? Walks every level:
+/// USER must be set on intermediates *and* the leaf, WRITABLE for
+/// writes, NX clear for instruction fetch. This is the check the
+/// syscall copy path runs before touching a user pointer — VMA
+/// validation says the range *should* be there, this says the
+/// tables agree.
+pub fn user_accessible<S: TableStore>(
+    store: &S,
+    root_phys: u64,
+    va: u64,
+    write: bool,
+    exec: bool,
+) -> bool {
+    if !is_canonical(va) || va >> 47 != 0 {
+        return false;
+    }
+    let (i4, i3, i2, i1) = indices(va);
+    let e4 = store.table(root_phys)[i4];
+    if !is_present(e4) || e4 & flags::USER == 0 {
+        return false;
+    }
+    let e3 = store.table(entry_addr(e4))[i3];
+    if !is_present(e3) || e3 & flags::USER == 0 {
+        return false;
+    }
+    if e3 & flags::HUGE != 0 {
+        return leaf_allows(e3, write, exec);
+    }
+    let e2 = store.table(entry_addr(e3))[i2];
+    if !is_present(e2) || e2 & flags::USER == 0 {
+        return false;
+    }
+    if e2 & flags::HUGE != 0 {
+        return leaf_allows(e2, write, exec);
+    }
+    let e1 = store.table(entry_addr(e2))[i1];
+    is_present(e1) && e1 & flags::USER != 0 && leaf_allows(e1, write, exec)
+}
+
+fn leaf_allows(entry: u64, write: bool, exec: bool) -> bool {
+    if write && entry & flags::WRITABLE == 0 {
+        return false;
+    }
+    if exec && entry & flags::NO_EXECUTE != 0 {
+        return false;
+    }
+    true
+}
+
+/// Clear one 4 KiB leaf (brk shrink / teardown). Returns the frame
+/// that was mapped, if any. Intermediate tables are left in place
+/// (reclaiming them needs reference counts — later rung).
+pub fn unmap_page_4k<S: TableStore>(store: &mut S, root_phys: u64, va: u64) -> Option<u64> {
+    let (i4, i3, i2, i1) = indices(va);
+    let e4 = store.table(root_phys)[i4];
+    if !is_present(e4) {
+        return None;
+    }
+    let e3 = store.table(entry_addr(e4))[i3];
+    if !is_present(e3) || e3 & flags::HUGE != 0 {
+        return None;
+    }
+    let e2 = store.table(entry_addr(e3))[i2];
+    if !is_present(e2) || e2 & flags::HUGE != 0 {
+        return None;
+    }
+    let pt = entry_addr(e2);
+    let e1 = store.table(pt)[i1];
+    if !is_present(e1) {
+        return None;
+    }
+    store.table_mut(pt)[i1] = 0;
+    Some(entry_addr(e1))
 }
 
 /// High-half virtual addresses for stacks. Each stack gets a slot
@@ -451,5 +539,94 @@ mod tests {
             map_page_4k(&mut store, stats.root_phys, 0x1001, 0x1000, 3),
             Err(PagingError::Misaligned(_))
         ));
+    }
+
+    #[test]
+    fn user_page_in_identity_root_is_ring3_reachable() {
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        // Text page RX user at 0x400000 (splits the identity huge
+        // page), data page RW+NX user next to it.
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x400000,
+            0x300000,
+            flags::PRESENT | flags::USER,
+        )
+        .unwrap();
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x401000,
+            0x301000,
+            flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        assert!(user_accessible(
+            &store,
+            stats.root_phys,
+            0x400078,
+            false,
+            true
+        ));
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x400078,
+            true,
+            false
+        ));
+        assert!(user_accessible(
+            &store,
+            stats.root_phys,
+            0x401000,
+            true,
+            false
+        ));
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x401000,
+            false,
+            true
+        ));
+        // Neighbouring identity page (split, supervisor) and a far
+        // identity huge page stay unreachable from ring 3, as does
+        // the high kernel stack.
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x402000,
+            false,
+            false
+        ));
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x800000,
+            false,
+            false
+        ));
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            kernel_stack_top_va() - 8,
+            false,
+            false
+        ));
+        // Unmap returns the frame and revokes access.
+        assert_eq!(
+            unmap_page_4k(&mut store, stats.root_phys, 0x401000),
+            Some(0x301000)
+        );
+        assert!(!user_accessible(
+            &store,
+            stats.root_phys,
+            0x401000,
+            false,
+            false
+        ));
+        assert_eq!(unmap_page_4k(&mut store, stats.root_phys, 0x401000), None);
     }
 }

@@ -6,7 +6,9 @@
 # NVMe devices attached), captures the serial log, and passes
 # only if the kernel reaches every marker: PCI-OK (enumeration),
 # VIRTIO-PROBE-OK, NVME-PROBE-OK, HEAP-OK, SCHED-OK (cooperative
-# tasks), CPU-IRQ-OK (own GDT/IDT/TSS, paging + guarded stack,
+# tasks), USER-OK/ELF-OK/SYSCALL-OK/PREEMPT-OK (ring-3 ELF
+# processes, int 0x80 syscalls, timer preemption, rogue kill),
+# CPU-IRQ-OK (own GDT/IDT/TSS, paging + guarded stack,
 # exception self-tests, APIC timer, PS/2 keyboard IRQ decoded),
 # and HELLO-OK. The virtio/NVMe devices are probe targets only;
 # the kernel does not operate them (no DMA policy grant).
@@ -154,12 +156,14 @@ cat "$LOG"
 MISSING=""
 for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
               CRABBY-KERNEL-NVME-PROBE-OK CRABBY-KERNEL-HEAP-OK \
-              CRABBY-KERNEL-SCHED-OK CRABBY-KERNEL-CPU-IRQ-OK \
+              CRABBY-KERNEL-SCHED-OK CRABBY-KERNEL-USER-OK \
+              CRABBY-KERNEL-ELF-OK CRABBY-KERNEL-SYSCALL-OK \
+              CRABBY-KERNEL-PREEMPT-OK CRABBY-KERNEL-CPU-IRQ-OK \
               CRABBY-KERNEL-HELLO-OK; do
     grep -q "$marker" "$LOG" || MISSING="$MISSING $marker"
 done
 if [ -z "$MISSING" ]; then
-    echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"
+    echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + userspace ELF/syscall/preempt + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"
     exit 0
 fi
 echo "FAIL: missing markers:$MISSING (injector status $INJECT_STATUS)" >&2

@@ -2,7 +2,9 @@
 
 **Status: subsets implemented and QEMU-verified; design for the
 full versions recorded here so the next rungs do not re-litigate
-it.** Code: `crates/crabby-kernel-core/src/sched.rs` +
+it.** Update: timer preemption now exists for ring-3 processes
+(`docs/USERSPACE.md`); kernel tasks remain cooperative and the
+kernel is not preemptible, for the reasons below. Code: `crates/crabby-kernel-core/src/sched.rs` +
 `src/heap.rs` (host-tested policy/logic), shell in
 `crates/crabby-boot-uefi/src/uefi/sched_hw.rs` + `heap_hw.rs`
 (stacks, switch asm, arena). If this doc and the code disagree,

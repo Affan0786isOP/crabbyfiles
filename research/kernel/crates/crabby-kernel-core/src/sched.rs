@@ -324,6 +324,25 @@ impl<const N: usize> Scheduler<N> {
         Ok(self.pick_next())
     }
 
+    /// Terminate a task that is not current (or is): used when a
+    /// user process faults — the faulting process is current, but
+    /// the shell may also reap a blocked one. If it was current,
+    /// pick the next task like `exit_current`.
+    pub fn kill(&mut self, id: TaskId) -> Result<Option<TaskId>, SchedError> {
+        let t = self
+            .tasks
+            .get_mut(id)
+            .and_then(|t| t.as_mut())
+            .ok_or(SchedError::InvalidTask)?;
+        let was_current = self.current == Some(id);
+        t.state = TaskState::Exited;
+        if was_current {
+            Ok(self.pick_next())
+        } else {
+            Ok(self.current)
+        }
+    }
+
     /// True when every spawned task except `except` (typically the
     /// idle task) has exited.
     pub fn all_exited_except(&self, except: TaskId) -> bool {
@@ -441,5 +460,37 @@ mod tests {
         assert_eq!(s.exit_current().unwrap(), Some(idle));
         assert!(s.all_exited_except(idle));
         assert_eq!(s.runnable_count(), 1);
+    }
+
+    #[test]
+    fn timer_preempts_busy_tasks_without_yield() {
+        // The preemption contract the IRQ path relies on: two busy
+        // equal-priority tasks that never yield alternate purely on
+        // tick() + need_resched() + pick_next().
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 0).unwrap(); // quantum 2 ticks
+        let b = s.spawn("b", 0).unwrap();
+        s.set_current(idle).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        let mut sequence = [0usize; 6];
+        for slot in sequence.iter_mut() {
+            *slot = s.current().unwrap();
+            // Busy-wait a full quantum; no yield anywhere.
+            while !s.need_resched() {
+                s.tick();
+            }
+            s.pick_next();
+        }
+        assert_eq!(sequence, [a, b, a, b, a, b]);
+        assert!(s.task(a).unwrap().runtime_ticks >= 6);
+        assert!(s.task(b).unwrap().runtime_ticks >= 6);
+        // Killing the current (faulting) task picks the survivor;
+        // killing the survivor falls back to idle.
+        let cur = s.current().unwrap();
+        let other = if cur == a { b } else { a };
+        assert_eq!(s.kill(cur).unwrap(), Some(other));
+        assert_eq!(s.kill(other).unwrap(), Some(idle));
+        assert!(s.all_exited_except(idle));
     }
 }
