@@ -30,10 +30,10 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (**288 total**:
+  actions `bus.actions`, `bus.audit`, `bus.undo` (**291 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
-  17, P1 apps 94, shell/settings/system-tools/shell-adjacent
+  17, P1 apps 97, shell/settings/system-tools/shell-adjacent
   99, bus 3 — including unavailable verbs, see below).
   MCP `tools/list` mirrors descriptors 1:1. Agent arguments
   never carry authority: `actor`/`permissions`/`confirmed` keys

@@ -4,7 +4,7 @@ Snapshot: branch `feat/agent-types` on main `15dc75b` (supersedes the
 2026-12-15 `49ff30b` snapshot: 34 crates, 12 facades, no bus/MCP),
 integrated on `integrate/agent-all` with audit persistence,
 host confirmation tokens, and the TTEV/P1/shell facade wiring:
-**288 registry actions** (see final update below). Per-crate
+**291 registry actions** (see final update below). Per-crate
 rows/test counts are the agent-types snapshot unless noted.
 Method: crate inventory + per-crate grep for agent facades,
 permissions, audit, undo, MCP, shared-types use, and `#[test]` counts
@@ -22,7 +22,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | Crates with a semantic agent facade | **34** (27 with `src/agent.rs` incl. `core` + 7 lib-embedded: devmgr, diskmgr, eventviewer, firewall, recovery, security, services) |
 | …with explicit permissions + audit | 34 / 34 (deny-by-default or read-only default; audit incl. refusals) |
 | …on shared `crabby-agent-types` | **4** (`core`, calculator, notes, devmgr) — rest still local redefinitions, migration recipe in the security model |
-| Agent bus | ● `crabby-agent`: registry (288 actions), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
+| Agent bus | ● `crabby-agent`: registry (291 actions), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
 | MCP | ● stdio JSON-RPC (`crabby-agent-mcp`) + authenticated local IPC; no network listener |
 | Apps registered on the bus | **33 adapters** (files/core, calculator, clock, clipboard, paint, terminal, task-manager, text-editor, image-viewer, browser, mail, calendar, notes, media, pdf, archive, backup, store, shell, settings, devmgr, diskmgr, eventviewer, services, firewall, security, recovery, notifications, search, quicksettings, launcher, widgets, wm) — lock/login deliberately NOT registered (no unlock/login verb) |
 | Real agent undo verb | `core` undo+redo, devmgr `undo_last`, bus `bus.undo` for registered mutations |
@@ -36,7 +36,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | --- | --- | --- | --- | --- |
 | `app` (CrabbyFiles GUI) | ◐ via `core`; GUI has no agent host wiring | — | ◐ GUI ops | 86 |
 | `core` (file engine) | ● typed `AgentRequest` ×11 + `plan()`; roots incl. `Deny` carve-outs, sensitive-name denial, Windows-unsafe name rejection, quota/expiry | ● | ● undo+redo | 244 |
-| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 288 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
+| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 291 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
 | `crabby-agent-types` | n/a shared vocabulary crate (zero deps) | ● | n/a | 5 |
 | `crabby-archive` | ● `src/agent.rs` | — | ◐ note | 15 |
 | `crabby-backup` | ● `src/agent.rs` | — | ◐ note | 15 |
@@ -83,7 +83,7 @@ The five historical shapes (typed core; `AgentApi`+permissions+
 variants; catalog-only security) still exist, but the vocabulary is
 now defined once in `crabby-agent-types` and 4 representative
 facades (core files, devmgr system tool, notes, calculator) are
-migrated. Registration is done (288 actions, lock/login
+migrated. Registration is done (291 actions, lock/login
 excluded by design); the remaining gap is migrating the
 remaining local type redefinitions (recipe in
 `docs/AGENT_SECURITY_MODEL.md`) and hosting the bus inside the
@@ -120,8 +120,8 @@ only. See `docs/AGENT_BUS.md`.
 
 All six agent branches merged in order (agent-types,
 audit-persistence, mcp-host-tokens, mcp-facades-ttev,
-mcp-facades-p1, mcp-facades-shell): **288 actions** = base 32
-+ terminal/task-manager/editor/viewer 60 + P1 apps 94 +
+mcp-facades-p1, mcp-facades-shell): **291 actions** = base 32
++ terminal/task-manager/editor/viewer 60 + P1 apps 97 (incl. 3 notifications focus-schedule) +
 shell/settings/system-tools/shell-adjacent 99 + bus meta 3.
 `register_suite` takes one `SuiteHostOptions` struct.
 Unavailable verbs are listed `available: false` and never
