@@ -21,8 +21,8 @@
 
 pub mod apps;
 pub mod apps_p1;
-pub mod auth_status;
 pub mod audit_export;
+pub mod auth_status;
 pub mod bus;
 pub mod host;
 pub mod ipc;
@@ -34,15 +34,15 @@ pub mod shell_apps;
 pub mod ttev;
 
 pub use apps::SuiteHostOptions;
+pub use audit_export::{
+    export_audit_file, export_entries, load_audit_file, redact_text, summarize, timeline,
+    AuditFilter, AuditSummary, ExportFormat, ExportOptions, TimelineBucket,
+};
 pub use auth_status::{
     register_auth_status, register_auth_status_unavailable, AuthApp, AuthBackendState,
     AuthCredentialKind, AuthStatus, AuthStatusProvider, LockApp, LockNetworkKind, LockStatus,
     LockoutPolicySnapshot, LoginApp, LoginSessionKind, LoginStatus, SharedAuthStatusProvider,
     UnavailableAuthStatusProvider,
-};
-pub use audit_export::{
-    export_audit_file, export_entries, load_audit_file, redact_text, summarize, timeline,
-    AuditFilter, AuditSummary, ExportFormat, ExportOptions, TimelineBucket,
 };
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
@@ -50,8 +50,9 @@ pub use bus::{
 };
 pub use host::{
     approval_prompt_text, ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken,
-    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId,
-    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId, SessionQuota,
+    APPROVAL_ARGUMENTS_DISPLAY_LIMIT, MAX_PENDING_CONFIRMATIONS,
+    MAX_PENDING_CONFIRMATIONS_PER_SESSION,
 };
 pub use json::Json;
 pub use policy::{
