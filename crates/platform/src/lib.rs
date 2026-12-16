@@ -365,6 +365,67 @@ pub trait Window {
     fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> bool {
         false
     }
+
+    // ---- Layer-shell (shell surfaces: taskbar/panel/banners) ----
+    // Default: unsupported. Only the native Wayland backend
+    // overrides these, and only when the compositor advertises
+    // `zwlr_layer_shell_v1`; callers (the shell binary) must
+    // treat `None`/`Err` as "fall back to an ordinary window
+    // and say so", never as a layer surface that silently is
+    // not one. This trait surface is what lets shell code drive
+    // layer surfaces without naming a concrete backend type.
+
+    /// Bound `zwlr_layer_shell_v1` version, if this backend +
+    /// compositor support layer surfaces at all.
+    fn layer_shell_version(&self) -> Option<u32> {
+        None
+    }
+    /// Create + configure a layer surface; returns its id for
+    /// presentation/events. The first configured size arrives
+    /// as a layer `Event::Resize`.
+    fn create_layer_surface(
+        &mut self,
+        _config: layer_shell::LayerSurfaceConfig,
+    ) -> Result<u32, String> {
+        Err("layer-shell is not available on this backend/compositor".into())
+    }
+    /// Re-send size/anchor/exclusive-zone/margin/keyboard (and
+    /// layer, when the bound version allows) for a live layer
+    /// surface, e.g. after a taskbar-height change. Namespace
+    /// is immutable and must match the created surface.
+    fn reconfigure_layer_surface(
+        &mut self,
+        _layer_surface: u32,
+        _config: layer_shell::LayerSurfaceConfig,
+    ) -> Result<(), String> {
+        Err("layer-shell is not available on this backend/compositor".into())
+    }
+    /// Present a device-pixel ARGB8888 framebuffer to a layer
+    /// surface. Size must match the configured logical size at
+    /// the surface's scale; mismatches error, never stretch.
+    fn present_layer_surface(
+        &mut self,
+        _layer_surface: u32,
+        _framebuffer: &[u32],
+        _width: u32,
+        _height: u32,
+    ) -> Result<layer_shell::LayerPresentOutcome, String> {
+        Err("layer-shell is not available on this backend/compositor".into())
+    }
+    /// Drain one queued layer-surface event without waiting.
+    /// Layer input is never delivered through `next_event`.
+    fn next_layer_event(&mut self) -> Option<layer_shell::LayerSurfaceEvent> {
+        None
+    }
+    /// Per-surface scale factor once known (render layer frames
+    /// at configured logical size x this).
+    fn layer_surface_scale(&self, _layer_surface: u32) -> Option<f32> {
+        None
+    }
+    /// Destroy a layer surface. `false` = unknown id / no-op.
+    fn destroy_layer_surface(&mut self, _layer_surface: u32) -> bool {
+        false
+    }
 }
 
 /// Opt into Per-Monitor-V2 DPI awareness on Windows. Call as the

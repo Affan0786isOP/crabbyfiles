@@ -17,9 +17,11 @@
 //! `wl_surface` (`WaylandWindow::create_layer_surface`), present
 //! `wl_shm` buffers to it (`present_layer_surface`, planned by
 //! [`plan_presentation`] incl. fractional scaling) and route its
-//! pointer/keyboard input separately from the toplevel. What is
-//! **not** done yet: driving it from the shell binary as the
-//! taskbar — see `docs/SHELL_WM_CONTROL.md`. Nothing in this
+//! pointer/keyboard input separately from the toplevel. The
+//! shell binary drives its taskbar through the generic
+//! [`crate::Window`] layer methods when explicitly opted in
+//! (`CRABBY_SHELL_LAYER_TASKBAR=1`, default off, toplevel
+//! fallback) — see `docs/SHELL_WM_CONTROL.md`. Nothing in this
 //! module opens a socket, so every byte stays unit-testable
 //! without a compositor — the same split as [`crate::wayland`].
 //!
@@ -59,6 +61,7 @@
 //!   missing global as "fall back to xdg_toplevel", never fatal.
 
 use crate::wayland::{ArgReader, ArgWriter, Message};
+use crate::Event;
 
 pub const INTERFACE: &str = "zwlr_layer_shell_v1";
 pub const SURFACE_INTERFACE: &str = "zwlr_layer_surface_v1";
@@ -679,6 +682,35 @@ pub fn plan_presentation(
         buffer_scale: factor,
         damage_buffer,
     })
+}
+
+// ---------- shared presentation / event types ----------
+
+/// Outcome of presenting one frame to a layer surface (the
+/// `Window::present_layer_surface` contract, shared by every
+/// backend so shell code never names a concrete window type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPresentOutcome {
+    /// Buffer attached, damaged and committed.
+    Presented,
+    /// Stored as the pending frame; presented automatically
+    /// once the configure arrives and is acked.
+    DeferredAwaitingConfigure,
+    /// Stored as the pending frame; presented automatically
+    /// when the compositor releases a buffer.
+    DeferredBuffersBusy,
+}
+
+/// One event for a layer surface, kept apart from the toplevel
+/// [`Event`] queue: `layer_surface` is the
+/// `zwlr_layer_surface_v1` id from creation, and `event` uses
+/// the same unified model (Resize = configured logical size,
+/// ScaleChanged = per-surface scale, mouse/key/focus routed by
+/// entered surface, Close = compositor closed the surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerSurfaceEvent {
+    pub layer_surface: u32,
+    pub event: Event,
 }
 
 // ---------- input routing (pure) ----------
