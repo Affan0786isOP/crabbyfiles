@@ -25,11 +25,12 @@
 //!
 //! Honest limits: password auth only (IMAP `LOGIN`, SMTP
 //! `AUTH PLAIN`/`LOGIN`; no OAuth2/XOAUTH2, no SASL-IR, no
-//! CRAM-MD5), no IDLE/CONDSTORE/QRESYNC, no APPEND, TLS is the
-//! foundation TLS 1.3-only client (servers requiring TLS 1.2 will
-//! fail the handshake), and there is no account-setup/credential
-//! -vault UI yet, so the shipped window still opens on the labeled
-//! demo mailbox until an account is configured programmatically.
+//! CRAM-MD5), no IDLE/CONDSTORE/QRESYNC, no APPEND (sent mail is
+//! filed locally, not uploaded), and TLS is the foundation TLS
+//! 1.3-only client (servers requiring TLS 1.2 will fail the
+//! handshake). Account setup and the session/env credential
+//! source live in `crate::wiring`; until an account is
+//! configured the window opens on the labeled demo mailbox.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -1715,6 +1716,11 @@ where
 pub struct SyncReport {
     pub folders_seen: usize,
     pub folders_created: usize,
+    /// Folders actually SELECTed and imported from.
+    pub folders_synced: usize,
+    /// Per-folder failures (secret-scrubbed); other folders
+    /// still sync. Login/LIST failures remain fatal.
+    pub folder_errors: Vec<String>,
     pub inbox_exists: u32,
     pub imported: usize,
     pub already_present: usize,
@@ -1722,9 +1728,13 @@ pub struct SyncReport {
 }
 
 /// Log in over an already-connected IMAP client, mirror the
-/// folder list, and import the newest `limit` Inbox messages
-/// (full body), de-duplicated by UIDVALIDITY+UID label and by
-/// Message-ID. Existing messages get their flags refreshed.
+/// folder list, and import the newest `limit` messages (full
+/// body) from every remote folder except a remote Outbox,
+/// de-duplicated per folder by UIDVALIDITY+UID label and by
+/// Message-ID. Existing messages get their flags refreshed. A
+/// folder that fails to SELECT/SEARCH/fetch is recorded in
+/// `folder_errors` and skipped; login and LIST failures are
+/// fatal for the cycle.
 pub fn sync_with_client<T: Transport>(
     store: &mut MailStore,
     account_id: &str,
@@ -1743,7 +1753,7 @@ pub fn sync_with_client<T: Transport>(
     let mut report = SyncReport::default();
     let result = (|| -> MailResult<()> {
         client.login(&config.username, secret)?;
-        let remote_folders = client.list_folders()?;
+        let mut remote_folders = client.list_folders()?;
         report.folders_seen = remote_folders.len();
         for remote in &remote_folders {
             let exists = store
@@ -1761,60 +1771,57 @@ pub fn sync_with_client<T: Transport>(
                 }
             }
         }
-        let inbox_name = remote_folders
-            .iter()
-            .find(|f| f.kind == FolderKind::Inbox)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "INBOX".to_string());
-        let info = client.select(&inbox_name)?;
-        report.inbox_exists = info.exists;
-        report.uid_validity = info.uid_validity;
-        let mut uids = client.search(&ImapSearch::default())?;
-        uids.sort_unstable();
-        let take_from = uids.len().saturating_sub(limit.max(1));
-        let inbox_id = store
-            .system_folder(account_id, FolderKind::Inbox)
-            .map(|f| f.id.clone())
-            .ok_or_else(|| MailError::Protocol("account has no local Inbox folder".into()))?;
-        for uid in &uids[take_from..] {
-            let label = format!(
-                "imap:{}:{}",
-                info.uid_validity.map(|v| v.to_string()).unwrap_or_default(),
-                uid
+        if !remote_folders.iter().any(|f| f.kind == FolderKind::Inbox) {
+            remote_folders.insert(
+                0,
+                RemoteFolder {
+                    name: "INBOX".to_string(),
+                    delimiter: None,
+                    attributes: Vec::new(),
+                    kind: FolderKind::Inbox,
+                },
             );
-            let existing = store
-                .messages
-                .iter()
-                .position(|m| m.account_id == account_id && m.labels.iter().any(|l| l == &label));
-            if let Some(pos) = existing {
-                report.already_present += 1;
-                // Refresh flags from a cheap header fetch.
-                if let Ok(headers) = client.fetch_headers(&uid.to_string()) {
-                    if let Some(h) = headers.first() {
-                        store.messages[pos].flags = h.flags;
-                    }
-                }
+        }
+        // Inbox first so a partial failure still lands new mail.
+        remote_folders.sort_by_key(|f| if f.kind == FolderKind::Inbox { 0 } else { 1 });
+        for remote in &remote_folders {
+            if remote.kind == FolderKind::Outbox {
                 continue;
             }
-            let Some(remote) = client.fetch_message(*uid)? else {
+            let local_id = if remote.kind != FolderKind::Custom {
+                store
+                    .system_folder(account_id, remote.kind)
+                    .map(|f| f.id.clone())
+            } else {
+                store
+                    .account_folders(account_id)
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&remote.name))
+                    .map(|f| f.id.clone())
+            };
+            let Some(local_id) = local_id else {
+                report
+                    .folder_errors
+                    .push(format!("{}: no local folder", remote.name));
                 continue;
             };
-            let mid = remote.parsed.message_id.clone();
-            if let Some(mid) = &mid {
-                if store.messages.iter().any(|m| {
-                    m.account_id == account_id
-                        && m.message_id_header.as_deref() == Some(mid.as_str())
-                }) {
-                    report.already_present += 1;
-                    continue;
-                }
+            match sync_one_folder(
+                store,
+                account_id,
+                client,
+                remote,
+                &local_id,
+                now_unix,
+                limit,
+                &mut report,
+            ) {
+                Ok(()) => report.folders_synced += 1,
+                Err(e) => report.folder_errors.push(format!(
+                    "{}: {}",
+                    remote.name,
+                    scrub(&e.to_string(), Some(secret))
+                )),
             }
-            let flags = remote.flags;
-            let mut msg = remote.parsed.into_message(account_id, &inbox_id, now_unix);
-            msg.flags = flags;
-            msg.labels.push(label);
-            store.add_message(msg);
-            report.imported += 1;
         }
         Ok(())
     })();
@@ -1837,9 +1844,85 @@ pub fn sync_with_client<T: Transport>(
     }
 }
 
+/// Import the newest `limit` messages of one selected folder.
+#[allow(clippy::too_many_arguments)]
+fn sync_one_folder<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    remote: &RemoteFolder,
+    local_id: &str,
+    now_unix: i64,
+    limit: usize,
+    report: &mut SyncReport,
+) -> MailResult<()> {
+    let info = client.select(&remote.name)?;
+    if remote.kind == FolderKind::Inbox {
+        report.inbox_exists = info.exists;
+        report.uid_validity = info.uid_validity;
+    }
+    let mut uids = client.search(&ImapSearch::default())?;
+    uids.sort_unstable();
+    let take_from = uids.len().saturating_sub(limit.max(1));
+    for uid in &uids[take_from..] {
+        // Inbox keeps the legacy label shape so stores synced by
+        // the Inbox-only code still de-duplicate.
+        let label = if remote.kind == FolderKind::Inbox {
+            format!(
+                "imap:{}:{}",
+                info.uid_validity.map(|v| v.to_string()).unwrap_or_default(),
+                uid
+            )
+        } else {
+            format!(
+                "imap:{}:{}:{}",
+                remote.name.to_ascii_lowercase(),
+                info.uid_validity.map(|v| v.to_string()).unwrap_or_default(),
+                uid
+            )
+        };
+        let existing = store.messages.iter().position(|m| {
+            m.account_id == account_id
+                && m.folder_id == local_id
+                && m.labels.iter().any(|l| l == &label)
+        });
+        if let Some(pos) = existing {
+            report.already_present += 1;
+            // Refresh flags from a cheap header fetch.
+            if let Ok(headers) = client.fetch_headers(&uid.to_string()) {
+                if let Some(h) = headers.first() {
+                    store.messages[pos].flags = h.flags;
+                }
+            }
+            continue;
+        }
+        let Some(message) = client.fetch_message(*uid)? else {
+            continue;
+        };
+        let mid = message.parsed.message_id.clone();
+        if let Some(mid) = &mid {
+            if store.messages.iter().any(|m| {
+                m.account_id == account_id
+                    && m.folder_id == local_id
+                    && m.message_id_header.as_deref() == Some(mid.as_str())
+            }) {
+                report.already_present += 1;
+                continue;
+            }
+        }
+        let flags = message.flags;
+        let mut msg = message.parsed.into_message(account_id, local_id, now_unix);
+        msg.flags = flags;
+        msg.labels.push(label);
+        store.add_message(msg);
+        report.imported += 1;
+    }
+    Ok(())
+}
+
 /// Production IMAP sync: connect (TLS per config), sync, log out.
-/// The secret is supplied by the caller from the OS credential
-/// vault at connect time and is never stored.
+/// The secret is supplied by the caller from the session/env
+/// credential source at connect time and is never stored.
 pub fn sync_account(
     store: &mut MailStore,
     account_id: &str,
@@ -2324,14 +2407,26 @@ mod tests {
         .unwrap();
         assert_eq!(report.folders_seen, 4);
         assert_eq!(report.folders_created, 1, "only Projects is new");
-        // SEARCH returns 41 and 42; the mock serves the same
-        // message for both, so Message-ID dedupe keeps one copy.
-        assert_eq!(report.imported, 1);
-        assert_eq!(report.already_present, 1);
+        assert_eq!(
+            report.folders_synced, 4,
+            "every folder syncs, not just Inbox"
+        );
+        assert!(
+            report.folder_errors.is_empty(),
+            "{:?}",
+            report.folder_errors
+        );
+        // SEARCH returns 41 and 42 per folder; the mock serves
+        // the same message for both, so per-folder Message-ID
+        // dedupe keeps one copy in each of the four folders.
+        assert_eq!(report.imported, 4);
+        assert_eq!(report.already_present, 4);
         assert_eq!(store.accounts[0].sync_state, SyncState::Connected);
         let inbox = store.system_folder(&acc, FolderKind::Inbox).unwrap();
         let msgs = store.folder_messages(&inbox.id);
         assert_eq!(msgs.len(), 1);
+        let sent = store.system_folder(&acc, FolderKind::Sent).unwrap();
+        assert_eq!(store.folder_messages(&sent.id).len(), 1);
         assert_eq!(msgs[0].subject, "Quarterly report");
         assert!(msgs[0].labels.iter().any(|l| l == "imap:777:41"));
         client.logout().unwrap();

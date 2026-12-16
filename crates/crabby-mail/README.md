@@ -14,6 +14,7 @@ reading pane and compose dialog stay opaque), drawn vector icons
 cargo run --manifest-path crates/crabby-mail/Cargo.toml
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --theme glass
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view compose
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view account
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --render out.png
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
 cargo test --manifest-path crates/crabby-mail/Cargo.toml
@@ -51,8 +52,11 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
   connection state, message list with avatars / unread dots / flag
   and attachment markers / thread badges, reading pane with
   actions, thread strip and attachment cards, compose dialog,
-  keyboard navigation (Up/Down, Delete, Tab in compose, Ctrl+N,
-  Ctrl+S).
+  account-setup dialog, Sync now button, keyboard navigation
+  (Up/Down, Delete, Tab in dialogs, Ctrl+N, Ctrl+S, Ctrl+R sync).
+- HTML-only mail renders as safe extracted text (script/style
+  dropped, tags stripped, links keep visible text only, images
+  and remote content never loaded), labelled in the reading pane.
 
 ## Network: IMAP / SMTP
 
@@ -81,6 +85,30 @@ client (implicit TLS and STARTTLS; no downgrade path):
   logged or persisted. All command/header interpolation is
   injection-checked; response sizes are capped.
 
+## Live wiring (account setup -> sync -> outbox)
+
+`src/wiring.rs` connects the pieces into one GUI state machine:
+
+- **Account dialog** (header Account button or account card):
+  display name, email, IMAP/SMTP host, port, STARTTLS/implicit-TLS
+  selector (plaintext is never offered), usernames, and a masked
+  password field. Validation errors show in the dialog; saving a
+  demo mailbox creates a fresh account instead of mixing demo
+  mail into a real one, and saving never claims Connected.
+- **Credentials**: the password is held in memory for the session
+  only, or read once from `CRABBY_MAIL_PASSWORD` at startup
+  (which also opts into a startup sync). It is never written to
+  `mailbox.json`, never logged, and the dialog labels the source.
+  There is no OS keychain backend yet.
+- **Sync now / Ctrl+R / queueing a message** runs one cycle on a
+  background thread: multi-folder IMAP sync, then SMTP drain of
+  due Outbox entries (manual sync also requeues failed entries).
+  Phase (ready/connecting/connected/offline/failed), queue status
+  (queued/due/next retry/failed), the cycle summary, and scrubbed
+  server errors surface in the sidebar card and footer. While a
+  cycle runs, mutating input is paused so the store swap on
+  completion cannot discard edits.
+
 Tests are mock-server only (loopback sockets scripted in-process,
 fake passwords, simulated STARTTLS upgrade): no real account is
 contacted. The real STARTTLS upgrade runs the foundation TLS
@@ -89,15 +117,17 @@ interop test.
 
 ## Honest limits
 
-- No account-setup or credential-vault UI yet: until an account
-  is configured programmatically the window opens on the labeled
-  demo mailbox (example/local addresses). Password auth only
-  (no OAuth2/XOAUTH2); no IMAP IDLE/CONDSTORE/APPEND.
+- Until an account is configured in the Account dialog the
+  window opens on the labeled demo mailbox. Password/app-password
+  auth only (no OAuth2/XOAUTH2); no IMAP IDLE/CONDSTORE/APPEND
+  (sent mail is filed locally, not uploaded to server Sent), and
+  no OS keychain backend (session/env credential only). One
+  configured account is shown; account switching is future work.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 will fail the handshake. No revocation checking (see
   `foundation::tls_client`).
-- HTML bodies are stored but not rendered; the reading pane shows
-  plain text only (no remote content).
+- HTML bodies are not rendered as HTML; HTML-only mail shows
+  safe extracted text (no remote content, links not actionable).
 - Charset handling is UTF-8 lossy (plus Latin-1 encoded-words);
   full transcoding is future work.
 - Date labels in the core are UTC; local-timezone rendering is a
@@ -112,8 +142,9 @@ and sensitive read. Message bodies need their own `can_read_body`
 grant (default off; snippets withheld and bodies unsearched
 without it, reads always audited). Queueing a draft needs the
 separate `can_send` grant and always explicit confirmation, and
-still only queues to the Outbox labelled not-sent; `send_message`
-always refuses until SMTP exists. There is no permanent-delete
+still only queues to the Outbox labelled not-sent (the GUI sync
+cycle is what sends it); `send_message` always refuses in this
+facade, which holds no credentials by design. There is no permanent-delete
 verb (trash only), no move into Sent/Outbox (that would fake a
 sent state), and no rules/account/sync verbs. Library facade
 only, not a network service or MCP endpoint, until a suite agent
