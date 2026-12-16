@@ -42,6 +42,11 @@ help, the JSON API (`"antivirus": false`) and this document.
 | Privacy toggles | Model with locked product promises (no telemetry, audit logging always on), opt-in crash reports, update checks, nearby discoverable, agent-API master switch; system settings are labeled "model only" and do not claim to apply |
 | Agent API | Semantic catalog (`security.status`, `security.checks.list`, `security.scan.file`, …), deny-by-default scopes, writes always require per-action human confirmation, permission-changing scope is never delegable, master switch in Privacy |
 | Audit log | Append-only, SHA-256 hash-chained entries (edit/delete breaks the chain and is detected), viewer in the Agent tab, tab-escaped persistence with verification on load |
+| SSH server | `sshd_config` global section: root/empty-password sign-in is At risk, password auth is Attention, key-only is Protected, unset defaults are Not verified; `Match` blocks are not evaluated |
+| SSH keys | `~/.ssh` and private-key permission bits; group/other access is At risk with a rotate recommendation |
+| Passwordless sudo | `NOPASSWD` grants in readable sudoers/sudoers.d; unreadable sudoers (the unprivileged norm) is Not verified |
+| Command search path | Relative, empty, current-directory, or world-writable PATH entries are At risk |
+| Durable state | Privacy toggles, agent grants, quarantine registry, and the audit log persist under the per-user state dir (`$CRABBY_SECURITY_HOME`, else XDG/APPDATA/Application Support), atomic `0600` writes; quarantined bytes live there, not in shared temp. A state file that fails verification (tampered audit chain, hand-edited non-delegable grant) puts the app in labeled session-only mode instead of being silently reset |
 
 ## CLI
 
@@ -103,10 +108,9 @@ crabby-text, ui).
   softwareupdate history) are implemented and parser-tested but
   **unverified on hardware** (see WINMAC_BACKENDS.md). Per-app
   privacy grants still return labeled "not verified".
-- No IPC transport for the agent API yet; no persistence wiring in
-  the GUI yet (quarantine/audit/privacy serialize/parse exist and
-  are tested; the GUI session is in-memory, quarantine files land
-  in the system temp dir).
+- No IPC transport for the agent API yet. GUI persistence is
+  wired (see Durable state above); the CLI `--once`/`--json`
+  paths remain read-only and do not load or write state.
 - Per-app permission enumeration (Flatpak portals, TCC, Windows
   privacy) and firewall ruleset reading behind an explicit
   elevation prompt.

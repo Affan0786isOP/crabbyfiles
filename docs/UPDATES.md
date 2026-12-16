@@ -93,9 +93,10 @@ trusted without the pinned key.
    re-executes. `<exe>.old` is removed on the following start.
    If the replace fails midway, the old binary is rolled back.
 
-Limits: whole-artifact download in memory (256 MiB cap), no delta
-updates, no resume, one artifact per platform (the raw executable,
-not an installer package).
+Limits: whole-artifact download in memory (256 MiB cap), no resume,
+one artifact per platform (the raw executable, not an installer
+package). Delta updates exist for the store manifest (below); the
+core self-update manifest does not carry deltas yet.
 
 ## Signing a release
 
@@ -146,7 +147,46 @@ Staging/install writes verified bytes under
 `<root>/<app-id>/<version>/artifact.bin` and never executes an
 installer. Key ceremony and the three kinds of signing
 (Ed25519 manifest vs Authenticode vs Developer ID) are in
-`docs/SIGNING.md`.
+`docs/SIGNING.md` / `docs/SIGNING_CEREMONY.md`.
+
+### Remote catalog, freshness, and the offline cache
+
+A verified manifest is merged into the local catalog
+(`merge_remote_catalog`): known apps take the manifest's
+version, exact size, and release note; unknown apps are listed
+with only what the manifest states (publisher/license "Not
+stated in manifest" — never invented). Freshness is checked
+separately from the signature, because a replayed old signed
+manifest verifies perfectly: manifests older than the last one
+accepted on the device (rollback) or dated more than an hour
+ahead of the device clock are refused; stale manifests (over
+30 days) load from the on-disk cache labeled stale for offline
+browsing. The cache stores the exact signed bytes and
+re-verifies on every load. `--check-remote --cache-dir <dir>`
+runs the anti-rollback gate and updates the cache.
+
+### Delta updates
+
+Manifest entries may carry signed `delta:` lines: a binary
+patch (`CRABDLT1`, rolling-hash block matching in
+`crates/crabby-store/src/delta.rs`) from a specific installed
+version+artifact-hash to the new artifact. The delta file's
+own size + SHA-256 are pinned in the signed manifest; applying
+re-verifies the base hash, bounds-checks every copy op, and
+verifies the reconstructed target against the signed entry
+before staging. Any mismatch falls back to the full verified
+download — never a partial install. Deltas at or above 90% of
+the full artifact are refused at manifest validation.
+
+```sh
+crabby-store --make-delta old.bin new.bin --out update.crabdlt \
+  --app-id com.crabbyfiles.files --from-version 0.1.3 \
+  --delta-url https://<host>/update.crabdlt   # prints manifest line
+crabby-store --download com.crabbyfiles.files \
+  --manifest-url https://<host>/manifest.txt --pubkey <64 hex> \
+  --stage-dir ./stage --base-file ./installed/artifact.bin \
+  --from-version 0.1.3
+```
 
 ## Crash logs and session restore
 

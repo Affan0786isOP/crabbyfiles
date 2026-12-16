@@ -300,25 +300,71 @@ impl App {
                     self.remote_rx = Some(rx);
                     let cancel = self.cancel_download.clone();
                     let id = app_id.to_string();
+                    let installed_version = state.installed_version().cloned();
                     std::thread::spawn(move || {
                         let client = crabby_core::net::HttpClient::default();
                         let home = store_home();
                         let tx_progress = tx.clone();
                         let progress_id = id.clone();
-                        let result = download_and_stage(
-                            &client,
+                        // Delta path when the installed artifact is
+                        // on disk and the signed manifest carries a
+                        // delta from exactly its version+hash;
+                        // otherwise the full verified download.
+                        let base_bytes = installed_version.as_ref().and_then(|v| {
+                            std::fs::read(
+                                home.join("install")
+                                    .join(&id)
+                                    .join(&v.raw)
+                                    .join("artifact.bin"),
+                            )
+                            .ok()
+                        });
+                        let base_sha = base_bytes
+                            .as_ref()
+                            .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+                        let plan = plan_download(
                             &manifest_entry,
-                            &home.join("stage"),
-                            None,
-                            &mut |p| {
-                                let _ = tx_progress.send(RemoteMsg::Progress(
-                                    progress_id.clone(),
-                                    p.downloaded,
-                                    p.total,
-                                ));
-                                !cancel.load(Ordering::SeqCst)
-                            },
-                        )
+                            installed_version.as_ref(),
+                            base_sha.as_deref(),
+                        );
+                        let mut progress = |p: DownloadProgress| {
+                            let _ = tx_progress.send(RemoteMsg::Progress(
+                                progress_id.clone(),
+                                p.downloaded,
+                                p.total,
+                            ));
+                            !cancel.load(Ordering::SeqCst)
+                        };
+                        let result = match (&plan, &base_bytes) {
+                            (DownloadPlan::Delta(d), Some(base)) => download_delta_and_stage(
+                                &client,
+                                &manifest_entry,
+                                d,
+                                base,
+                                &home.join("stage"),
+                                None,
+                                &mut progress,
+                            )
+                            .or_else(|_| {
+                                // Delta failed verification: one
+                                // full-download fallback, still
+                                // fully verified, never partial.
+                                download_and_stage(
+                                    &client,
+                                    &manifest_entry,
+                                    &home.join("stage"),
+                                    None,
+                                    &mut progress,
+                                )
+                            }),
+                            _ => download_and_stage(
+                                &client,
+                                &manifest_entry,
+                                &home.join("stage"),
+                                None,
+                                &mut progress,
+                            ),
+                        }
                         .and_then(|staged| {
                             install_staged(
                                 &home.join("stage"),
@@ -420,10 +466,11 @@ impl App {
                     let known: Vec<String> =
                         self.catalog.apps.iter().map(|a| a.id.clone()).collect();
                     apply_update_offers(&mut self.store, &offers, &known);
-                    self.catalog.source_label = format!(
-                        "Remote manifest channel={} generated-at={} (Ed25519 verified)",
-                        manifest.channel, manifest.generated_at
-                    );
+                    // Remote catalog: verified manifest versions,
+                    // sizes and notes replace the local preview
+                    // values; unknown apps appear honestly labeled.
+                    self.catalog =
+                        merge_remote_catalog(&self.catalog, &manifest, "Remote store catalog");
                     self.status = if offers.is_empty() {
                         "Up to date (remote manifest verified)".into()
                     } else {
@@ -1306,7 +1353,15 @@ Usage:
   crabby-store --write-test-manifest <path>          (test key only)
   crabby-store --generate-signing-key <seed-file>    (offline; refuses overwrite)
   crabby-store --pubkey-from-seed-file <seed-file>
+  crabby-store --key-fingerprint --pubkey <64 hex>   (ceremony read-back)
   crabby-store --sign-manifest <unsigned.txt> --seed-file <f> --out <signed.txt>
+  crabby-store --make-delta <base-file> <target-file> --out <delta.crabdlt>
+               [--app-id <id> --from-version <v> --delta-url <url>]
+  crabby-store --apply-delta <base-file> <delta.crabdlt> --out <target-file>
+  crabby-store --check-remote <url> --pubkey <hex> --cache-dir <dir>
+               (anti-rollback gate + offline catalog cache)
+  crabby-store --download <app-id> ... --base-file <installed-artifact>
+               (signed delta when the manifest carries one)
 
 Remote manifest/artifact URLs must be https (plain http is
 loopback-only for local fixtures). Manifests are Ed25519-verified
@@ -1332,6 +1387,7 @@ fn demo_manifest() -> Manifest {
             sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
             url: "artifacts/crabbyfiles-0.1.4-demo.zip".into(),
             release_notes: "Demo entry from the test manifest".into(),
+            deltas: Vec::new(),
         }],
     }
 }
@@ -1406,13 +1462,22 @@ fn print_offers(offers: &[UpdateOffer]) {
         println!("no updates for installed apps");
     }
     for o in offers {
+        let delta_note = match o.delta_size_bytes {
+            Some(n) => format!(
+                " [delta {} saves {}]",
+                format_bytes(n),
+                format_bytes(o.savings_bytes())
+            ),
+            None => String::new(),
+        };
         println!(
-            "update: {} v{} -> v{} ({}) {}",
+            "update: {} v{} -> v{} ({}) {}{}",
             o.app_id,
             o.installed,
             o.available,
-            format_bytes(o.size_bytes),
-            o.release_notes
+            format_bytes(o.download_size_bytes()),
+            o.release_notes,
+            delta_note
         );
     }
 }
@@ -1452,14 +1517,41 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let url = arg_value(args, "--check-remote").ok_or("--check-remote needs a URL")?;
             let key = cli_pubkey(args)?;
             let client = crabby_core::net::HttpClient::default();
-            let manifest = fetch_remote_manifest(&client, url, &key).map_err(|e| e.to_string())?;
+            let signed =
+                fetch_remote_signed_manifest(&client, url, &key).map_err(|e| e.to_string())?;
+            let manifest = &signed.manifest;
             println!(
                 "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified)",
                 manifest.channel,
                 manifest.generated_at,
                 manifest.entries.len()
             );
-            print_offers(&check_updates(&installed_set(args)?, &manifest));
+            if let Some(cache_dir) = arg_value(args, "--cache-dir") {
+                let cache_dir = std::path::Path::new(cache_dir);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let cached =
+                    load_cached_manifest(cache_dir, &key, now, None).map_err(|e| e.to_string())?;
+                accept_fetched_manifest(manifest, cached.as_ref().map(|c| &c.manifest), now)
+                    .map_err(|e| e.to_string())?;
+                save_cached_manifest(cache_dir, &signed).map_err(|e| e.to_string())?;
+                println!("cached verified manifest in {}", cache_dir.display());
+            }
+            // Show the merged remote catalog, not just offers.
+            let merged = merge_remote_catalog(&builtin_catalog(), manifest, "Remote catalog");
+            for app in &merged.apps {
+                if manifest.entry(&app.id).is_some() {
+                    println!(
+                        "catalog: {} {} ({})",
+                        app.id,
+                        app.version_label(),
+                        app.size_label()
+                    );
+                }
+            }
+            print_offers(&check_updates(&installed_set(args)?, manifest));
             return Ok(());
         }
         if has("--download") {
@@ -1489,6 +1581,61 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let client = crabby_core::net::HttpClient::default();
             let base_dir = arg_value(args, "--base-dir").map(std::path::Path::new);
             let mut last_percent = u32::MAX;
+            let base_bytes = match arg_value(args, "--base-file") {
+                Some(path) => Some(
+                    std::fs::read(path)
+                        .map_err(|e| format!("cannot read --base-file {path}: {e}"))?,
+                ),
+                None => None,
+            };
+            let base_sha = base_bytes
+                .as_ref()
+                .map(|b| hex_encode(&foundation::crypto::sha256(b)));
+            let installed_version = arg_value(args, "--from-version").and_then(Version::parse);
+            let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
+            if let (DownloadPlan::Delta(d), Some(base)) = (&plan, &base_bytes) {
+                println!(
+                    "delta update: {} instead of {} (saves {})",
+                    format_bytes(d.size_bytes),
+                    format_bytes(entry.size_bytes),
+                    format_bytes(entry.size_bytes - d.size_bytes)
+                );
+                let staged = download_delta_and_stage(
+                    &client,
+                    &entry,
+                    d,
+                    base,
+                    std::path::Path::new(stage_dir),
+                    base_dir,
+                    &mut |p| {
+                        if p.percent() != last_percent {
+                            last_percent = p.percent();
+                            println!("  {}%", p.percent());
+                        }
+                        true
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "staged verified artifact: {} (sha256 {})",
+                    staged.staged_path.display(),
+                    staged.sha256_hex
+                );
+                if let Some(install_dir) = arg_value(args, "--install-dir") {
+                    let installed = install_staged(
+                        std::path::Path::new(stage_dir),
+                        std::path::Path::new(install_dir),
+                        &staged.app_id,
+                        &staged.version,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    println!(
+                        "installed verified artifact: {}",
+                        installed.installed_path.display()
+                    );
+                }
+                return Ok(());
+            }
             let staged = download_and_stage(
                 &client,
                 &entry,
@@ -1574,6 +1721,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 "public key (pin this in the binary): {}",
                 hex_encode(&pubkey)
             );
+            println!(
+                "key fingerprint (ceremony read-back): {}",
+                key_fingerprint(&pubkey)
+            );
             println!("WARNING: anyone with the seed file can sign store manifests. Never commit or upload it.");
             return Ok(());
         }
@@ -1608,6 +1759,77 @@ fn run_cli(args: &[String]) -> Option<i32> {
             );
             return Ok(());
         }
+
+        if has("--key-fingerprint") {
+            let key = cli_pubkey(args)?;
+            println!("{}", key_fingerprint(&key));
+            return Ok(());
+        }
+        if has("--make-delta") {
+            let base_path = arg_value(args, "--make-delta")
+                .ok_or("--make-delta needs <base-file> <target-file>")?;
+            let idx = args.iter().position(|a| a == "--make-delta").unwrap();
+            let target_path = args
+                .get(idx + 2)
+                .ok_or("--make-delta needs <base-file> <target-file>")?;
+            let out = arg_value(args, "--out").ok_or("--out is required")?;
+            let base =
+                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
+            let target = std::fs::read(target_path)
+                .map_err(|e| format!("cannot read {target_path}: {e}"))?;
+            let delta_bytes = create_delta(&base, &target);
+            // Prove it reconstructs before writing anything.
+            let rebuilt = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
+            if rebuilt != target {
+                return Err("delta self-check failed; nothing written".into());
+            }
+            std::fs::write(out, &delta_bytes).map_err(|e| format!("cannot write {out}: {e}"))?;
+            let header = inspect_delta(&delta_bytes).map_err(|e| e.to_string())?;
+            println!(
+                "delta: {} -> {} ({} bytes, saves {}; worthwhile: {})",
+                format_bytes(header.base_len),
+                format_bytes(header.target_len),
+                delta_bytes.len(),
+                format_bytes(header.savings_bytes().max(0) as u64),
+                header.worthwhile()
+            );
+            if let (Some(app_id), Some(from)) = (
+                arg_value(args, "--app-id"),
+                arg_value(args, "--from-version"),
+            ) {
+                let url = arg_value(args, "--delta-url").unwrap_or("<delta-url>");
+                println!(
+                    "manifest line: delta: {}|{}|{}|{}|{}|{}",
+                    app_id,
+                    from,
+                    header.base_sha256_hex,
+                    delta_bytes.len(),
+                    hex_encode(&foundation::crypto::sha256(&delta_bytes)),
+                    url
+                );
+            }
+            return Ok(());
+        }
+        if has("--apply-delta") {
+            let base_path = arg_value(args, "--apply-delta")
+                .ok_or("--apply-delta needs <base-file> <delta-file>")?;
+            let idx = args.iter().position(|a| a == "--apply-delta").unwrap();
+            let delta_path = args
+                .get(idx + 2)
+                .ok_or("--apply-delta needs <base-file> <delta-file>")?;
+            let out = arg_value(args, "--out").ok_or("--out is required")?;
+            let base =
+                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
+            let delta_bytes =
+                std::fs::read(delta_path).map_err(|e| format!("cannot read {delta_path}: {e}"))?;
+            let target = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
+            std::fs::write(out, &target).map_err(|e| format!("cannot write {out}: {e}"))?;
+            println!(
+                "reconstructed {} (sha256 verified)",
+                format_bytes(target.len() as u64)
+            );
+            return Ok(());
+        }
         Ok(())
     })();
     let is_cli = [
@@ -1618,6 +1840,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--generate-signing-key",
         "--pubkey-from-seed-file",
         "--sign-manifest",
+        "--key-fingerprint",
+        "--make-delta",
+        "--apply-delta",
     ]
     .iter()
     .any(|f| has(f));

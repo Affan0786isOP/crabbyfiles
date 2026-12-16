@@ -177,32 +177,75 @@ struct App {
     hover: Point,
     status: String,
     dialog: Option<Dialog>,
+    /// Durable state dir; `None` = session-only (no home found, or
+    /// persisted state failed verification and must not be
+    /// overwritten until the user investigates).
+    state_dir: Option<std::path::PathBuf>,
 }
 
 impl App {
     fn new(theme: Theme) -> Self {
-        let policy = AgentPolicy::new();
         let engine = detect_scan_engine();
-        let report = probe_all(&policy, &engine);
-        let mut audit = AuditLog::new();
+        // Durable state: privacy toggles, agent grants, quarantine
+        // registry and the hash-chained audit log survive restarts.
+        // A verification failure keeps the app session-only and
+        // says so; it never silently resets the evidence.
+        let (state, state_dir, load_note) = match state_dir() {
+            Some(dir) => match PersistedState::load(&dir) {
+                Ok(state) => (state, Some(dir), None),
+                Err(e) => (
+                    PersistedState::default(),
+                    None,
+                    Some(format!(
+                        "Saved security state failed verification ({e}); running session-only, nothing overwritten."
+                    )),
+                ),
+            },
+            None => (
+                PersistedState::default(),
+                None,
+                Some("No state directory found; running session-only.".into()),
+            ),
+        };
+        let report = probe_all(&state.policy, &engine);
+        let mut audit = state.audit;
         audit.append_local(
             "security.center.opened",
             &report.hostname,
-            "session audit started; agent scopes deny-by-default",
+            "session audit started; agent scopes deny-by-default unless granted",
         );
         Self {
             theme,
             page: Page::Overview,
             report,
-            policy,
-            privacy: PrivacySettings::new(),
+            policy: state.policy,
+            privacy: state.privacy,
             engine,
-            quarantine: QuarantineStore::new(),
+            quarantine: state.quarantine,
             audit,
             last_scan: None,
             hover: Point::new(-100.0, -100.0),
-            status: "Probes are read-only. Nothing was changed on this system.".into(),
+            status: load_note.unwrap_or_else(|| {
+                "Probes are read-only. Nothing was changed on this system.".into()
+            }),
             dialog: None,
+            state_dir,
+        }
+    }
+    /// Persist privacy/policy/quarantine/audit after a mutation.
+    /// Failure is surfaced in the status line, never swallowed.
+    fn persist(&mut self) {
+        let Some(dir) = self.state_dir.clone() else {
+            return;
+        };
+        let state = PersistedState {
+            privacy: self.privacy.clone(),
+            policy: self.policy.clone(),
+            quarantine: self.quarantine.clone(),
+            audit: self.audit.clone(),
+        };
+        if let Err(e) = state.save(&dir) {
+            self.status = format!("Could not save security state: {e}");
         }
     }
     fn refresh(&mut self) {
@@ -248,6 +291,7 @@ impl App {
                 );
                 self.status = r.verdict.label();
                 self.last_scan = Some(r);
+                self.persist();
             }
             Err(e) => self.status = e,
         }
@@ -263,6 +307,7 @@ impl App {
                 );
                 self.status = r.verdict.label();
                 self.last_scan = Some(r);
+                self.persist();
             }
             Err(e) => self.status = e,
         }
@@ -292,6 +337,7 @@ impl App {
                 if id == "agent-api" {
                     self.report = probe_all(&self.policy, &self.engine);
                 }
+                self.persist();
             }
             Err(e) => {
                 self.dialog = Some(Dialog::Info {
@@ -308,6 +354,7 @@ impl App {
                 .append_local("security.permissions.revoke", scope.id(), "revoked by user");
             self.status = format!("Revoked agent scope {}.", scope.id());
             self.report = probe_all(&self.policy, &self.engine);
+            self.persist();
         } else if scope.is_write() {
             // Granting write access always goes through an opaque
             // confirmation dialog first.
@@ -325,6 +372,7 @@ impl App {
                         scope.id()
                     );
                     self.report = probe_all(&self.policy, &self.engine);
+                    self.persist();
                 }
                 Err(e) => {
                     self.dialog = Some(Dialog::Info {
@@ -349,6 +397,7 @@ impl App {
                         scope.id()
                     );
                     self.report = probe_all(&self.policy, &self.engine);
+                    self.persist();
                 }
                 Err(e) => self.status = e,
             }
@@ -997,9 +1046,12 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
-    // Check rows.
+    // Check rows. Row height compacts as checks are added so the
+    // full list always fits above the footer (11 checks on Linux).
     let list_y = top.bottom() + 16.0;
-    let row_h = 64.0;
+    let available = (l.footer.y() - 12.0 - list_y - 8.0).max(120.0);
+    let row_h = (available / app.report.checks.len().max(1) as f32).clamp(38.0, 64.0);
+    let compact = row_h < 52.0;
     let list = Rect::new(
         c.x(),
         list_y,
@@ -1020,7 +1072,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let cy = ry + row_h / 2.0;
         p.circle(
             Point::new(list.x() + 40.0, cy),
-            21.0,
+            if compact { 15.0 } else { 21.0 },
             status_color(check.status).with_alpha(30),
         );
         icon_category(
@@ -1031,14 +1083,19 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             status_color(check.status),
         );
         let tx = list.x() + 76.0;
-        text.draw(p, &check.title, tx, cy - 6.0, 15.0, t.text);
+        let (title_size, detail_size, title_dy, detail_dy) = if compact {
+            (13.5, 11.5, -4.0, 11.0)
+        } else {
+            (15.0, 12.5, -6.0, 14.0)
+        };
+        text.draw(p, &check.title, tx, cy + title_dy, title_size, t.text);
         let detail_w = list.width() - 76.0 - 190.0;
         text.draw(
             p,
-            &text.fit(&check.detail, 12.5, detail_w),
+            &text.fit(&check.detail, detail_size, detail_w),
             tx,
-            cy + 14.0,
-            12.5,
+            cy + detail_dy,
+            detail_size,
             t.text_muted,
         );
         icon_status(p, list.right() - 168.0, cy, check.status);
@@ -1640,7 +1697,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             } else if sl.quarantine_btn.contains(pt) {
                 if let Some(r) = &app.last_scan {
                     let path = r.hash.path.clone();
-                    let dir = std::env::temp_dir().join("crabby-quarantine");
+                    let dir = app
+                        .state_dir
+                        .as_deref()
+                        .map(PersistedState::quarantine_dir)
+                        .unwrap_or_else(|| std::env::temp_dir().join("crabby-quarantine"));
                     match app.quarantine.quarantine_file(
                         &path,
                         &dir,
@@ -1653,6 +1714,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                                 &format!("entry {id}"),
                             );
                             app.status = format!("Quarantined as entry {id} in {}.", dir.display());
+                            app.persist();
                         }
                         Err(e) => {
                             app.dialog = Some(Dialog::Info {
