@@ -61,6 +61,36 @@ and the catalog agree with each other; cataloguing Office
 `.desktop` + distro staging + count updates) is the fix, owned
 by whoever integrates the Office crate into packaging.
 
+## Rust app-install engine (executes files; not a Windows proof)
+
+`crates/crabby-installer/src/app_install.rs` is a pure-Rust
+app-install execution engine driven by the same
+`packaging/suite-apps.tsv` catalog the `.iss` is checked
+against, exposed as `crabby-installer --app-install --source
+PAYLOAD_DIR --dest DIR [/VERYSILENT] [/TYPE=compact]
+[/COMPONENTS=...] [/TASKS=...] [/DRYRUN]` and
+`--app-uninstall --dest DIR`. It really executes: preflight
+(missing/empty payload, source/dest overlap, traversal,
+space, downgrade), staged copy with SHA-256 verification, a
+rollback journal with backups (failure and crash recovery
+restore the prior tree), the deselect sweep on upgrade,
+uninstall-manifest generation, and manifest-exact uninstall
+(user-added/user-modified files kept unless `/FORCE`). On
+Linux it writes real `.desktop` shortcuts and removes them
+on uninstall.
+
+Honest limits: Windows registry entries and `.lnk`
+shortcuts are **plan-as-data only**
+(`PlannedNotApplied` in every report and in the uninstall
+manifest) — there is no registry or Shell-Link writer in
+the engine, on Windows or elsewhere, so the Inno
+`[Registry]`/`[Icons]` path remains the only Windows
+integration route. This engine does not compile the `.iss`,
+does not produce `setup.exe`, and proves nothing about
+ISCC, SmartScreen, or real Windows; rungs 2-3 below are
+unchanged. The distro installer's disk `execute_real`
+still always refuses.
+
 ## Rung 2 — Windows CI: ISCC compile + silent smoke (wired, unproven)
 
 `.github/workflows/packaging.yml` job `windows-installer` runs

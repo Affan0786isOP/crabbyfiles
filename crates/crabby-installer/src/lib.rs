@@ -11,11 +11,17 @@
 //! * [`firstboot`] — once-per-home OOBE wizard model
 //!   (appearance, defaults, privacy, updates).
 //!
-//! Safety contract: prototype, dry-run only. Nothing in this
-//! crate opens, partitions, formats or writes a disk;
-//! `execute_real` always refuses. Pure Rust, no new
-//! dependencies, no emojis (icons are drawn vector shapes).
+//! Safety contract: the distro installer is a dry-run
+//! prototype — nothing in this crate opens, partitions,
+//! formats or writes a disk, and its `execute_real` always
+//! refuses. [`app_install`] is separate: a real app-install
+//! execution engine (staged copy, rollback journal, uninstall
+//! manifest) for installing the Crabby suite into a directory,
+//! with registry/shortcut writes honestly plan-only. Pure
+//! Rust, no new dependencies, no emojis (icons are drawn
+//! vector shapes).
 
+pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
 pub mod model;
