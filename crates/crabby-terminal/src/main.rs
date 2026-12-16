@@ -10,7 +10,8 @@
 //! Keys: Ctrl+Shift+T new tab · Ctrl+Shift+W close tab ·
 //!       Ctrl+Tab / Ctrl+Shift+Tab cycle · Alt+1..9 jump ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
-//! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless
+//! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
+//! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
 //! tabs and runs a demo command in the active one.
 
@@ -152,7 +153,11 @@ struct App {
 impl App {
     fn new(cwd: PathBuf, initial: ProfileKind) -> Self {
         let mut app = Self {
-            theme: suite::theme_for(ThemeKind::Dark),
+            theme: suite::theme_for(match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
+                Ok("light") => ThemeKind::Light,
+                Ok("glass") => ThemeKind::Glass,
+                _ => ThemeKind::Dark,
+            }),
             tabs: TabSet::new(),
             cwd,
             hover: Point::new(-100.0, -100.0),
@@ -231,9 +236,18 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), BODY_BG);
-    // Tab bar.
-    p.fill_rect(Rect::new(0.0, 0.0, w, tab_bar_h()), t.surface);
-    p.fill_rect(Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0), t.border);
+    // Tab bar: navy chrome in every theme.
+    suite::panel_gradient(
+        &mut p,
+        Rect::new(0.0, 0.0, w, tab_bar_h()),
+        suite::palette(t.kind).chrome_top,
+        suite::palette(t.kind).chrome_bottom,
+        t.is_glass(),
+    );
+    p.fill_rect(
+        Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
+        suite::palette(t.kind).accent,
+    );
     let count = app.tabs.len();
     for (i, tab) in app.tabs.iter().enumerate() {
         let r = tab_rect(i, w, count);
@@ -242,10 +256,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         if active {
             p.rounded_rect(r, 8.0, BODY_BG);
         } else {
-            suite::list_row(&mut p, r, &suite::palette(t.kind), hov, false);
-            if !hov {
-                p.rounded_rect(r, 8.0, t.control);
-            }
+            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
         }
         if active {
             p.fill_rect(
@@ -275,7 +286,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             r.x() + 28.0,
             r.center().y + 5.0,
             13.5,
-            if active { t.text } else { t.text_muted },
+            if active {
+                Color::rgb(0xe6, 0xed, 0xf3)
+            } else {
+                Color::rgb(0xc9, 0xd6, 0xe6)
+            },
         );
         let cr = tab_close_rect(i, w, count);
         if cr.contains(app.hover) {
@@ -287,7 +302,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             cr.center().x - 4.0,
             cr.center().y + 5.0,
             15.0,
-            t.text_muted,
+            Color::rgb(0x9d, 0xb0, 0xc6),
         );
     }
     // New-tab (+ = default profile) and profile launchers.
@@ -331,7 +346,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             },
         );
         let label = format!("+ {}", kind.label());
-        let color = if installed { t.text } else { t.text_faint };
+        let color = if installed {
+            t.text
+        } else {
+            Color::rgb(0xb9, 0xc7, 0xda)
+        };
         text.draw(
             &mut p,
             &label,
@@ -428,18 +447,41 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 t.text,
             );
         }
-        // Status bar.
-        p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), t.surface);
-        p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), t.border);
+        // Status bar: navy chrome.
+        suite::panel_gradient(
+            &mut p,
+            Rect::new(0.0, h - status_h(), w, status_h()),
+            suite::palette(t.kind).chrome_top,
+            suite::palette(t.kind).chrome_bottom,
+            t.is_glass(),
+        );
+        p.fill_rect(
+            Rect::new(0.0, h - status_h(), w, 1.0),
+            suite::palette(t.kind).accent,
+        );
         let status = text.fit(&tab.status, 12.0, (w - 430.0).max(80.0));
-        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, t.text_muted);
+        text.draw(
+            &mut p,
+            &status,
+            12.0,
+            h - 9.0,
+            12.0,
+            Color::rgb(0xc9, 0xd6, 0xe6),
+        );
         let right = format!(
             "{}×{} · Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Tab cycle",
             tab.cols(),
             tab.rows()
         );
         let rw = text.width(&right, 12.0);
-        text.draw(&mut p, &right, w - rw - 18.0, h - 9.0, 12.0, t.text_faint);
+        text.draw(
+            &mut p,
+            &right,
+            w - rw - 18.0,
+            h - 9.0,
+            12.0,
+            Color::rgb(0x9d, 0xb0, 0xc6),
+        );
     }
 }
 

@@ -15,6 +15,7 @@
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
 //!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom
+//!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
 
 use std::cell::RefCell;
@@ -1190,6 +1191,7 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
 // ---------- main ----------
 struct Args {
     demo: bool,
+    theme: ThemeKind,
     render: Option<PathBuf>,
     view: String,
     size: (u32, u32),
@@ -1201,6 +1203,11 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         demo: std::env::var("CRABBY_IMAGE_DEMO").is_ok(),
+        theme: match std::env::var("CRABBY_IMAGE_THEME").as_deref() {
+            Ok("light") => ThemeKind::Light,
+            Ok("dark") => ThemeKind::Dark,
+            _ => ThemeKind::Glass,
+        },
         render: std::env::var("CRABBY_IMAGE_RENDER").ok().map(PathBuf::from),
         view: std::env::var("CRABBY_IMAGE_VIEW").unwrap_or_else(|_| "viewer".into()),
         size: (1280, 800),
@@ -1212,6 +1219,13 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--demo" => args.demo = true,
+            "--theme" => {
+                args.theme = match it.next().as_deref() {
+                    Some("light") => ThemeKind::Light,
+                    Some("dark") => ThemeKind::Dark,
+                    _ => ThemeKind::Glass,
+                }
+            }
             "--render" => args.render = it.next().map(PathBuf::from),
             "--view" => args.view = it.next().unwrap_or_else(|| "viewer".into()),
             "--size" => {
@@ -1274,7 +1288,7 @@ fn main() {
         return;
     }
 
-    let mut app = App::new(suite::theme_for(ThemeKind::Glass));
+    let mut app = App::new(suite::theme_for(args.theme));
     if args.demo {
         app.open_demo();
     } else if let Some(first) = args.paths.first() {

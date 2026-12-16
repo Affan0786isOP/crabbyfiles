@@ -549,8 +549,14 @@ fn draw(
     p.set_scale(scale);
     p.clear(t.background);
 
-    // ---- tab bar
-    p.fill_rect(Rect::new(0.0, 0.0, w, tab_h()), t.surface);
+    // ---- tab bar (navy chrome in every theme)
+    suite::panel_gradient(
+        &mut p,
+        Rect::new(0.0, 0.0, w, tab_h()),
+        suite::palette(t.kind).chrome_top,
+        suite::palette(t.kind).chrome_bottom,
+        t.is_glass(),
+    );
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
         let doc = &app.editor.tabs[i];
@@ -559,9 +565,9 @@ fn draw(
         let fill = if active {
             t.content
         } else if hovered {
-            t.surface_hover
+            Color::WHITE.with_alpha(46)
         } else {
-            t.control
+            Color::WHITE.with_alpha(24)
         };
         p.rounded_rect(*rect, 8.0, fill);
         if active {
@@ -591,7 +597,11 @@ fn draw(
             rect.x() + 28.0,
             rect.center().y + 4.5,
             13.0,
-            if active { t.text } else { t.text_muted },
+            if active {
+                t.text
+            } else {
+                Color::rgb(0xc9, 0xd6, 0xe6)
+            },
         );
         if doc.dirty {
             p.circle(
@@ -606,7 +616,11 @@ fn draw(
                 rect.right() - 21.0,
                 rect.center().y + 5.0,
                 15.0,
-                t.text_faint,
+                if active {
+                    t.text_faint
+                } else {
+                    Color::rgb(0x9d, 0xb0, 0xc6)
+                },
             );
         }
     }
@@ -625,7 +639,7 @@ fn draw(
             plus.center().x - 5.0,
             plus.center().y + 6.0,
             18.0,
-            t.text_muted,
+            Color::rgb(0xc9, 0xd6, 0xe6),
         );
     }
 
@@ -995,15 +1009,14 @@ fn draw(
 
     // ---- status bar
     let sy = h - status_h();
-    p.fill_rect(
+    suite::panel_gradient(
+        &mut p,
         Rect::new(0.0, sy, w, status_h()),
-        if app.dark {
-            hex(0x1e1e1e)
-        } else {
-            hex(0xe8e8e8)
-        },
+        suite::palette(t.kind).chrome_top,
+        suite::palette(t.kind).chrome_bottom,
+        t.is_glass(),
     );
-    p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, sy, w, 1.0), suite::palette(t.kind).accent);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
         "Ln {}, Col {}{}   ·   {}",
@@ -1022,7 +1035,7 @@ fn draw(
         12.0,
         sy + 17.5,
         12.0,
-        t.text_muted,
+        Color::rgb(0xc9, 0xd6, 0xe6),
     );
     let right = format!(
         "{}   ·   UTF-8   ·   LF   ·   Spaces: 4   ·   {} words   ·   {}",
@@ -1040,7 +1053,7 @@ fn draw(
         if doc.dirty {
             hex(0xf06423)
         } else {
-            t.text_muted
+            Color::rgb(0xc9, 0xd6, 0xe6)
         },
     );
 }

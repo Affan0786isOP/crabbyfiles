@@ -462,14 +462,6 @@ fn chip_color(app: &App) -> Color {
     }
 }
 
-fn selected_color(app: &App) -> Color {
-    if app.theme.is_glass() {
-        BRAND.with_alpha(58)
-    } else {
-        app.theme.surface_selected
-    }
-}
-
 fn status_color(app: &App, status: Status) -> Color {
     match status {
         Status::Working => Color::rgb(0x22, 0xc5, 0x5e),

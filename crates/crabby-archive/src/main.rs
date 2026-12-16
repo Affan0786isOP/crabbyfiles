@@ -411,12 +411,25 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
     }
 
-    // Title bar.
-    p.fill_rect(Rect::new(0.0, 0.0, w, title_h()), t.surface);
-    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), t.border);
-    p.rounded_rect(Rect::new(14.0, 10.0, 32.0, 32.0), 8.0, CRAB);
+    // Title bar: navy chrome in every theme (suite identity).
+    let pal = suite::palette(t.kind);
+    suite::panel_gradient(
+        &mut p,
+        Rect::new(0.0, 0.0, w, title_h()),
+        pal.chrome_top,
+        pal.chrome_bottom,
+        t.is_glass(),
+    );
+    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.accent);
+    suite::button_surface(
+        &mut p,
+        Rect::new(14.0, 10.0, 32.0, 32.0),
+        suite::Btn::Accent,
+        &pal,
+        suite::BtnState::default(),
+    );
     text.draw(&mut p, "C", 24.0, 33.0, 18.0, Color::WHITE);
-    text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, t.text);
+    text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, Color::WHITE);
     let sub = format!(
         "{}  ·  {}  ·  {} files  ·  {}{}",
         app.doc.display_name,
@@ -431,7 +444,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         56.0,
         43.0,
         12.0,
-        t.text_muted,
+        Color::rgb(0xb4, 0xc4, 0xd8),
     );
 
     // Command bar buttons.

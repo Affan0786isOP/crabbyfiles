@@ -490,7 +490,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let r = Rect::new(cx, y, cw, 32.0);
         let active = app.filter == *chip;
         if active {
-            chrome::button_surface(&mut p, r, chrome::Btn::Accent, &pal, chrome::BtnState::default());
+            chrome::button_surface(
+                &mut p,
+                r,
+                chrome::Btn::Accent,
+                &pal,
+                chrome::BtnState::default(),
+            );
         } else {
             p.rounded_rect(r, 16.0, pal.chip);
             p.border(r, 16.0, 1.0, pal.border);

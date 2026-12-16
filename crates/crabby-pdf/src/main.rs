@@ -617,6 +617,12 @@ fn button(
             ..Default::default()
         },
     );
+    // Disabled buttons sit on navy chrome: faint ink would vanish.
+    let color = if enabled {
+        color
+    } else {
+        Color::rgb(0xb9, 0xc7, 0xda)
+    };
     text.draw_centered(p, label, rect, 13.0, color);
 }
 
@@ -642,7 +648,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
         );
     } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, toolbar_h()), t.surface);
+        suite::panel_gradient(
+            &mut p,
+            Rect::new(0.0, 0.0, w, toolbar_h()),
+            suite::palette(t.kind).chrome_top,
+            suite::palette(t.kind).chrome_bottom,
+            t.is_glass(),
+        );
         p.fill_rect(
             Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h()),
             t.surface,
@@ -656,7 +668,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     // Brand mark: navy rounded square, crab-orange dot pair.
     let mark = Rect::new(14.0, 11.0, 32.0, 32.0);
-    p.rounded_rect(mark, 8.0, NAVY);
+    suite::button_surface(
+        &mut p,
+        mark,
+        suite::Btn::Accent,
+        &suite::palette(t.kind),
+        suite::BtnState::default(),
+    );
     p.circle(
         Point::new(mark.x() + 11.0, mark.center().y - 2.0),
         5.0,
@@ -672,9 +690,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         2.0,
         PAPER,
     );
-    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, t.text);
+    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, Color::WHITE);
     let subtitle = text.fit(&app.doc.title, 11.5, 132.0);
-    text.draw(&mut p, &subtitle, 54.0, 46.0, 11.5, t.text_muted);
+    text.draw(
+        &mut p,
+        &subtitle,
+        54.0,
+        46.0,
+        11.5,
+        Color::rgb(0xb4, 0xc4, 0xd8),
+    );
 
     for (rect, _action, label, enabled, active) in toolbar_buttons(w, app) {
         button(&mut p, text, t, rect, &label, enabled, active, app.hover);
@@ -684,7 +709,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &app.view.page_label(),
         page_label_rect(),
         13.0,
-        t.text,
+        Color::WHITE,
     );
     let canvas = canvas_rect(w, h);
     let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
@@ -696,7 +721,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &format!("{}%", (eff * 100.0).round() as i32),
         zoom_label_rect(),
         13.0,
-        t.text,
+        Color::WHITE,
     );
 
     draw_sidebar(app, text, &mut p, h);
