@@ -1,0 +1,27 @@
+//! Crabby Installer: Calamares-style distro installer
+//! prototype, live-persistence enable design, and the
+//! first-boot wizard for Crabby Linux.
+//!
+//! * [`model`] — installer steps/validation/layout/dry-run job
+//!   plan in the Calamares shape, implemented in pure Rust on
+//!   the Crabby UI engine (not Calamares/Qt).
+//! * [`persistence`] — the PERSISTENCE.md enable design as
+//!   code: opt-in, home-only, LUKS by default, typed-device
+//!   confirmation, conf checker twin of check-persistence.py.
+//! * [`firstboot`] — once-per-home OOBE wizard model
+//!   (appearance, defaults, privacy, updates).
+//!
+//! Safety contract: prototype, dry-run only. Nothing in this
+//! crate opens, partitions, formats or writes a disk;
+//! `execute_real` always refuses. Pure Rust, no new
+//! dependencies, no emojis (icons are drawn vector shapes).
+
+pub mod firstboot;
+pub mod model;
+pub mod persistence;
+pub use crabby_suite_ui::png;
+
+pub use firstboot::{FirstBootState, FirstBootStep, ThemeChoice, UpdateChannel};
+pub use model::{InstallPlan, InstallerState, Progress, Step};
+pub use persistence::{Encryption, PersistencePlan};
+pub use png::{encode_png_argb, encode_png_rgba};

@@ -93,7 +93,7 @@ jobs:
 
   windows-installer-full:
     name: Windows installer (full suite build)
-    # Manual only: building 36 release binaries is the slow path.
+    # Manual only: building 38 release binaries is the slow path.
     # Produces the real setup.exe artifact (unsigned; publishing
     # it as a release asset + SHA256SUMS line is a human step,
     # see packaging/windows/installer-notes.md).

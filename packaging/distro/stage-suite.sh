@@ -7,7 +7,7 @@
 # Used by build-iso.sh (real binaries) and validate-distro.sh
 # (stub binaries, dry-run staging test) so both stage identically.
 # The catalog is packaging/suite-apps.tsv, the single list every
-# installer reads (36 binaries, incl. the headless crabby-agent /
+# installer reads (38 binaries, incl. the headless crabby-agent /
 # crabby-agent-mcp NoDisplay/Terminal rows). There is no
 # distro-local manifest.
 set -eu
@@ -69,6 +69,8 @@ install -m644 "$INC/etc/skel/.config/mimeapps.list" \
         "$INC/usr/share/applications/mimeapps.list"
 [ -f "$INC/usr/local/bin/crabby-first-boot" ] && \
   chmod 755 "$INC/usr/local/bin/crabby-first-boot"
+[ -f "$INC/usr/local/bin/crabby-persistence-setup" ] && \
+  chmod 755 "$INC/usr/local/bin/crabby-persistence-setup"
 [ -f "$INC/etc/skel/.config/openbox/autostart" ] && \
   chmod 755 "$INC/etc/skel/.config/openbox/autostart"
 exit 0

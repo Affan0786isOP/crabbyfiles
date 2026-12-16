@@ -2,14 +2,15 @@
 
 Debian (trixie) live-build profile: the full Crabby suite in a minimal
 Openbox session with Crabby Shell as the desktop. Plan + gates:
-`docs/DISTRO.md`. **Prototype only — not a public distro, no installer
-yet (Calamares is step 2), no update channel.**
+`docs/DISTRO.md`. **Prototype only — not a public distro, installer is a
+dry-run Calamares-style prototype (see
+`docs/DISTRO_INSTALLER.md`), no update channel.**
 
 ## What is in the image
 
 - **Full suite** (`packaging/suite-apps.tsv` is the single source
-  of truth for every installer, 36 binaries): CrabbyFiles core,
-  the 14 everyday apps, the 12 system tools (including the
+  of truth for every installer, 38 binaries): CrabbyFiles core,
+  the 14 everyday apps, the 14 system tools (including the
   headless `crabby-agent`/`crabby-agent-mcp` CLI/MCP rows,
   `NoDisplay`/`Terminal=true`), and the 9-row shell
   layer (Crabby Shell plus launcher, notifications, quick
@@ -36,10 +37,16 @@ yet (Calamares is step 2), no update channel.**
   CrabbyFiles, text → Text Editor, images → Image Viewer, PDF → PDF,
   archives → Archive, audio/video → Media, calendar → Calendar,
   http/https/html → Browser, mailto → Mail.
+- **Installer prototype**: `crabby-installer` (catalog tools/
+  NoDisplay) with a visible live-session "Install Crabby Linux
+  (prototype)" entry. Calamares-style steps and job plan,
+  **dry-run only** — it never writes a disk; demo data labelled.
 - **First-boot wizard hook**: `crabby-first-boot` (Openbox autostart +
   `/etc/xdg/autostart` entry, idempotent via lock + done marker under
-  `~/.config/crabby/`) opens CrabbyFiles with its first-run
-  welcome/migration wizard (`CRABBY_WIZARD=1`) once per home.
+  `~/.config/crabby/`) opens the OS-level first-boot wizard
+  (`crabby-installer --first-boot`: appearance, defaults, privacy,
+  updates) once per home, falling back to the CrabbyFiles
+  migration wizard (`CRABBY_WIZARD=1`) if the installer is absent.
   Opt out: `CRABBY_FIRST_BOOT=0`. The non-persistent live session is
   a first boot every time, so the wizard shows on each live boot —
   intentional for the try-it demo.
@@ -60,9 +67,11 @@ yet (Calamares is step 2), no update channel.**
   (direct kernel boot, ISO as CD-ROM) and asserts the marker;
   `distro-iso.yml` runs it after every ISO build. It does not
   prove isolinux/GRUB menu rendering or LightDM graphical login.
-- **Persistence**: design only, not enabled — see
-  `PERSISTENCE.md` (opt-in boot entry, home-only union, LUKS by
-  default) and the read-only `check-persistence.py`.
+- **Persistence**: enable design implemented, destructive setup
+  refused — opt-in persistent boot entry (home-only, LUKS)
+  derived by the boot-menu hook, default entry unchanged;
+  `crabby-persistence-setup` prints the gated plan only. See
+  `PERSISTENCE.md` and `check-persistence.py`.
 
 ## Build / validate / test
 
@@ -84,8 +93,8 @@ qemu-system-x86_64 + xorriso).
 
 ## Honest gaps
 
-- No installer, no persistence setup, no Crabby update channel inside
-  the image. Login/lock/WM ship as NoDisplay previews only: live
+- Installer is dry-run only (no real install), persistence setup
+  is refused, no Crabby update channel inside the image. Login/lock/WM ship as NoDisplay previews only: live
   autologin via LightDM is still the only login path, there is no
   secure session lock, and Openbox is still the session WM.
 - Per-app icons do not exist yet: every desktop entry uses the shared

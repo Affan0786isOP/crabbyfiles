@@ -1,0 +1,2156 @@
+//! Crabby Installer GUI: Calamares-style installer prototype
+//! plus the first-boot wizard, on the Crabby UI engine.
+//!
+//!   crabby-installer [--theme light|dark|glass]
+//!                    [--step welcome|location|keyboard|partitions|
+//!                            users|summary|install|finished]
+//!                    [--render out.png]
+//!   crabby-installer --first-boot [--fb-step welcome|appearance|
+//!                    defaults|privacy|updates|done] [--render out.png]
+//!   crabby-installer --dry-run-plan [--json]
+//!   crabby-installer --persistence-plan
+//!   crabby-installer --check-persistence [persistence.conf]
+//!   crabby-installer --first-boot-plan
+//!
+//! PROTOTYPE, DRY-RUN ONLY: this program never opens, partitions,
+//! formats or writes a disk. Demo disks/requirements are labelled
+//! as demo data in the window.
+
+use crabby_suite_ui::chrome;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrome::{Btn, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_installer::firstboot::{FirstBootState, FirstBootStep, ThemeChoice, ACCENTS};
+use crabby_installer::model::{
+    derive_username, password_strength, InstallerState, PartitionMode, Progress, RootFs, Step,
+    KEYBOARDS, LANGUAGES, TIMEZONES,
+};
+use crabby_installer::persistence::{check_conf, Encryption, PersistencePlan, TEMPLATE_CONF};
+use crabby_installer::{encode_png_argb, UpdateChannel};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+#[derive(Clone, Copy, PartialEq)]
+enum GuiMode {
+    Installer,
+    FirstBoot,
+}
+
+struct App {
+    kind: ThemeKind,
+    mode: GuiMode,
+    state: InstallerState,
+    fb: FirstBootState,
+    hits: Hits,
+    hover: Point,
+    status: String,
+    focus: Option<String>,
+    progress: Option<Progress>,
+}
+
+impl App {
+    fn new(kind: ThemeKind, mode: GuiMode) -> Self {
+        Self {
+            kind,
+            mode,
+            state: InstallerState::demo(),
+            fb: FirstBootState::default(),
+            hits: Hits::default(),
+            hover: Point::new(-10.0, -10.0),
+            status: "Prototype: dry-run only, no disk writes".into(),
+            focus: None,
+            progress: None,
+        }
+    }
+
+    fn ensure_progress(&mut self, fraction: f32) {
+        if self.progress.is_none() {
+            self.state.erase_acknowledged = true;
+            if let Ok(plan) = self.state.build_plan() {
+                let mut p = Progress::new(plan);
+                let total = p.plan.total_weight() as f32;
+                p.advance(total * fraction);
+                self.progress = Some(p);
+            }
+        }
+    }
+
+    fn click(&mut self, pt: Point) {
+        let Some(id) = self.hits.hit(pt).map(|s| s.to_string()) else {
+            return;
+        };
+        self.activate(&id);
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(t) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(t) {
+                self.kind = k;
+                // Keep the first-boot appearance choice in sync.
+                self.fb.theme = match k {
+                    ThemeKind::Light => ThemeChoice::Light,
+                    ThemeKind::Dark => ThemeChoice::Dark,
+                    ThemeKind::Glass => ThemeChoice::Glass,
+                };
+            }
+            return;
+        }
+        match self.mode {
+            GuiMode::Installer => self.activate_installer(id),
+            GuiMode::FirstBoot => self.activate_firstboot(id),
+        }
+    }
+
+    fn activate_installer(&mut self, id: &str) {
+        let s = &mut self.state;
+        if let Some(v) = id.strip_prefix("lang:") {
+            s.language = v.parse().unwrap_or(0);
+        } else if let Some(v) = id.strip_prefix("tz:") {
+            s.timezone = v.parse().unwrap_or(0);
+        } else if let Some(v) = id.strip_prefix("kb:") {
+            s.keyboard = v.parse().unwrap_or(0);
+        } else if let Some(v) = id.strip_prefix("disk:") {
+            s.disk = v.parse().unwrap_or(0);
+            s.manual_root = None;
+            s.manual_esp = None;
+        } else if let Some(v) = id.strip_prefix("mode:") {
+            s.mode = match v {
+                "alongside" => PartitionMode::Alongside,
+                "manual" => PartitionMode::Manual,
+                _ => PartitionMode::EraseDisk,
+            };
+        } else if let Some(v) = id.strip_prefix("manual-root:") {
+            s.manual_root = v.parse().ok();
+        } else if let Some(v) = id.strip_prefix("manual-esp:") {
+            s.manual_esp = v.parse().ok();
+        } else if let Some(v) = id.strip_prefix("field:") {
+            self.focus = Some(v.to_string());
+            return;
+        } else {
+            match id {
+                "fs:ext4" => s.root_fs = RootFs::Ext4,
+                "fs:btrfs" => s.root_fs = RootFs::Btrfs,
+                "toggle:encrypt" => s.encrypt_root = !s.encrypt_root,
+                "toggle:home" => s.separate_home = !s.separate_home,
+                "toggle:swap" => s.swap = !s.swap,
+                "toggle:ack" => s.erase_acknowledged = !s.erase_acknowledged,
+                "toggle:autologin" => s.user.autologin = !s.user.autologin,
+                "toggle:admin" => s.user.admin = !s.user.admin,
+                "alongside:-" => s.alongside_gib = s.alongside_gib.saturating_sub(8).max(8),
+                "alongside:+" => s.alongside_gib = (s.alongside_gib + 8).min(400),
+                "toggle:persist" => {
+                    s.persistence = if s.persistence.is_some() {
+                        None
+                    } else {
+                        Some(PersistencePlan {
+                            device: "/dev/sda".into(),
+                            size_gib: 16,
+                            ..Default::default()
+                        })
+                    };
+                }
+                "persist-enc" => {
+                    if let Some(p) = &mut s.persistence {
+                        p.encryption = match p.encryption {
+                            Encryption::Luks => Encryption::None,
+                            Encryption::None => Encryption::Luks,
+                        };
+                    }
+                }
+                "persist:-" => {
+                    if let Some(p) = &mut s.persistence {
+                        p.size_gib = p.size_gib.saturating_sub(4).max(4);
+                    }
+                }
+                "persist:+" => {
+                    if let Some(p) = &mut s.persistence {
+                        p.size_gib = (p.size_gib + 4).min(128);
+                    }
+                }
+                "nav:back" => {
+                    s.back();
+                    self.focus = None;
+                }
+                "nav:next" => match s.advance() {
+                    Ok(()) => {
+                        self.focus = None;
+                        self.status = format!("Step: {}", s.step.title());
+                    }
+                    Err(errors) => {
+                        self.status = errors.join("; ");
+                    }
+                },
+                "nav:install" => match s.build_plan() {
+                    Ok(plan) => {
+                        self.progress = Some(Progress::new(plan));
+                        s.step = Step::Install;
+                        self.status = "Simulating install (dry run)".into();
+                    }
+                    Err(errors) => self.status = errors.join("; "),
+                },
+                "nav:restart" => {
+                    self.status = "Prototype: restart is not performed".into();
+                }
+                "nav:explore" => {
+                    self.status = "Prototype: staying in the live session".into();
+                }
+                _ => {}
+            }
+        }
+        if self.state.step == Step::Users && self.focus.is_none() {
+            // no-op: fields focus on click
+        }
+    }
+
+    fn activate_firstboot(&mut self, id: &str) {
+        match id {
+            "fb:back" => {
+                self.fb.back();
+            }
+            "fb:next" => {
+                self.fb.advance();
+                self.status = format!("First-boot: {}", self.fb.step.title());
+            }
+            "fb:finish" => {
+                self.fb.step = FirstBootStep::Done;
+                self.status = "Choices ready; done marker written by the hook".into();
+            }
+            "fb:browser" => self.fb.browser_default = !self.fb.browser_default,
+            "fb:mail" => self.fb.mail_default = !self.fb.mail_default,
+            "fb:open-files" => self.fb.open_files_on_finish = !self.fb.open_files_on_finish,
+            "fb:recent" => self.fb.recent_files = !self.fb.recent_files,
+            "fb:clipboard" => self.fb.clipboard_history = !self.fb.clipboard_history,
+            "fb:agent" => self.fb.agent_access = !self.fb.agent_access,
+            "fb:updates-stable" => self.fb.updates = UpdateChannel::Stable,
+            "fb:updates-manual" => self.fb.updates = UpdateChannel::Manual,
+            _ => {
+                if let Some(v) = id.strip_prefix("fb:theme:") {
+                    let (theme, kind) = match v {
+                        "dark" => (ThemeChoice::Dark, ThemeKind::Dark),
+                        "glass" => (ThemeChoice::Glass, ThemeKind::Glass),
+                        _ => (ThemeChoice::Light, ThemeKind::Light),
+                    };
+                    self.fb.theme = theme;
+                    self.kind = kind;
+                } else if let Some(v) = id.strip_prefix("fb:accent:") {
+                    self.fb.accent = v.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    fn text_input(&mut self, s: &str) {
+        let Some(focus) = self.focus.clone() else {
+            return;
+        };
+        let st = &mut self.state;
+        let field = match focus.as_str() {
+            "full_name" => &mut st.user.full_name,
+            "username" => &mut st.user.username,
+            "hostname" => &mut st.user.hostname,
+            "password" => &mut st.user.password,
+            "password_confirm" => &mut st.user.password_confirm,
+            "kb_test" => &mut st.keyboard_test,
+            _ => return,
+        };
+        for c in s.chars() {
+            if !c.is_control() && field.len() < 64 {
+                field.push(c);
+            }
+        }
+        if focus == "full_name" {
+            // Keep the login name derived until edited directly is
+            // out of scope; derive while it still matches the old
+            // derivation is complex, so always re-derive here and
+            // let the user edit username afterwards.
+            st.user.username = derive_username(&st.user.full_name.clone());
+        }
+    }
+
+    fn backspace(&mut self) {
+        let Some(focus) = self.focus.clone() else {
+            return;
+        };
+        let st = &mut self.state;
+        let field = match focus.as_str() {
+            "full_name" => &mut st.user.full_name,
+            "username" => &mut st.user.username,
+            "hostname" => &mut st.user.hostname,
+            "password" => &mut st.user.password,
+            "password_confirm" => &mut st.user.password_confirm,
+            "kb_test" => &mut st.keyboard_test,
+            _ => return,
+        };
+        field.pop();
+    }
+
+    fn tick(&mut self) {
+        if self.mode == GuiMode::Installer && self.state.step == Step::Install {
+            if let Some(p) = &mut self.progress {
+                if !p.is_done() {
+                    p.advance(0.55);
+                    if p.is_done() {
+                        self.state.step = Step::Finished;
+                        self.status = "Dry-run install simulation complete".into();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- drawing helpers ----------
+
+#[allow(clippy::too_many_arguments)]
+fn row(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    detail: &str,
+    selected: bool,
+    pal: &Pal,
+    hover: Point,
+    hits: &mut Hits,
+    id: &str,
+) {
+    let fill = if selected {
+        pal.card_sel
+    } else if r.contains(hover) {
+        pal.chip
+    } else {
+        pal.surface1
+    };
+    p.rounded_rect(r, 10.0, fill);
+    p.border(
+        r,
+        10.0,
+        if selected { 1.6 } else { 1.0 },
+        if selected { CRAB } else { pal.border },
+    );
+    // Radio dot.
+    let c = Point::new(r.x() + 20.0, r.center().y);
+    p.circle_border(c, 8.0, 1.6, if selected { CRAB } else { pal.faint });
+    if selected {
+        p.circle(c, 4.0, CRAB);
+    }
+    text.draw_bold(
+        p,
+        &text.fit(label, 13.5, r.width() - 190.0),
+        r.x() + 40.0,
+        r.center().y + 5.0,
+        13.5,
+        pal.ink,
+    );
+    if !detail.is_empty() {
+        text.draw_right(
+            p,
+            &text.fit(detail, 12.0, 170.0),
+            r.right() - 14.0,
+            r.center().y + 4.0,
+            12.0,
+            pal.muted,
+            false,
+        );
+    }
+    hits.push(r, id.to_string());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle(
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    label: &str,
+    on: bool,
+    pal: &Pal,
+    hits: &mut Hits,
+    id: &str,
+) -> f32 {
+    let w = text.width(label, 12.5) + 58.0;
+    let r = Rect::new(x, y, w, 36.0);
+    p.rounded_rect(r, 10.0, if on { pal.card_sel } else { pal.surface1 });
+    p.border(r, 10.0, 1.0, if on { CRAB } else { pal.border });
+    // Switch pill.
+    let pill = Rect::new(x + 10.0, y + 9.0, 34.0, 18.0);
+    p.rounded_rect(pill, 9.0, if on { CRAB } else { pal.chip });
+    p.circle(
+        Point::new(
+            if on {
+                pill.right() - 9.0
+            } else {
+                pill.x() + 9.0
+            },
+            pill.center().y,
+        ),
+        7.0,
+        Color::WHITE,
+    );
+    text.draw(p, label, x + 52.0, y + 23.0, 12.5, pal.ink);
+    hits.push(r, id.to_string());
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn field(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    value: &str,
+    masked: bool,
+    focused: bool,
+    pal: &Pal,
+    hits: &mut Hits,
+    id: &str,
+) {
+    text.draw(p, label, r.x(), r.y() - 6.0, 12.0, pal.muted);
+    p.rounded_rect(r, 10.0, pal.field);
+    p.border(
+        r,
+        10.0,
+        if focused { 1.8 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if masked {
+        "•".repeat(value.chars().count())
+    } else {
+        value.to_string()
+    };
+    let shown = if shown.is_empty() {
+        "Click and type".to_string()
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 14.0, r.width() - 24.0),
+        r.x() + 12.0,
+        r.center().y + 5.0,
+        14.0,
+        if value.is_empty() { pal.faint } else { pal.ink },
+    );
+    hits.push(r, format!("field:{id}"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    pal: &Pal,
+    titles: &[&str],
+    current: usize,
+    heading: &str,
+    sub: &str,
+) {
+    p.rounded_rect(r, 16.0, pal.sidebar);
+    p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(40));
+    chrome::crab_mark(p, Point::new(r.x() + 44.0, r.y() + 44.0), 20.0, CRAB);
+    text.draw_bold(p, heading, r.x() + 78.0, r.y() + 40.0, 16.0, pal.on_chrome);
+    text.draw(
+        p,
+        sub,
+        r.x() + 78.0,
+        r.y() + 60.0,
+        11.5,
+        pal.on_chrome_muted,
+    );
+    let mut y = r.y() + 96.0;
+    for (i, title) in titles.iter().enumerate() {
+        let row_r = Rect::new(r.x() + 14.0, y, r.width() - 28.0, 42.0);
+        if i == current {
+            p.rounded_rect(row_r, 10.0, CRAB.with_alpha(46));
+            p.fill_rect(Rect::new(row_r.x(), row_r.y() + 8.0, 4.0, 26.0), CRAB);
+        }
+        let c = Point::new(row_r.x() + 24.0, row_r.center().y);
+        if i < current {
+            p.circle(c, 11.0, CRAB);
+            // Check mark.
+            p.line(
+                Point::new(c.x - 5.0, c.y),
+                Point::new(c.x - 1.5, c.y + 4.0),
+                2.2,
+                Color::WHITE,
+            );
+            p.line(
+                Point::new(c.x - 1.5, c.y + 4.0),
+                Point::new(c.x + 5.5, c.y - 4.5),
+                2.2,
+                Color::WHITE,
+            );
+        } else {
+            p.circle_border(
+                c,
+                11.0,
+                1.6,
+                if i == current {
+                    CRAB
+                } else {
+                    pal.on_chrome_muted
+                },
+            );
+            text.draw_center(
+                p,
+                &format!("{}", i + 1),
+                c.x,
+                c.y + 4.0,
+                11.0,
+                if i == current {
+                    pal.on_chrome
+                } else {
+                    pal.on_chrome_muted
+                },
+                true,
+            );
+        }
+        text.draw(
+            p,
+            title,
+            row_r.x() + 48.0,
+            row_r.center().y + 5.0,
+            13.5,
+            if i == current {
+                pal.on_chrome
+            } else {
+                pal.on_chrome_muted
+            },
+        );
+        y += 48.0;
+    }
+    let note = "Prototype build.\nDry-run only:\nno disk writes.";
+    for (i, line) in note.lines().enumerate() {
+        text.draw(
+            p,
+            line,
+            r.x() + 22.0,
+            r.bottom() - 74.0 + i as f32 * 17.0,
+            11.5,
+            pal.on_chrome_muted,
+        );
+    }
+    let _ = app;
+}
+
+fn content_card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
+    // Glass rule: reading surface stays opaque.
+    if glass {
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(60),
+        );
+        p.rounded_rect(r, 16.0, pal.paper);
+        p.border(r, 16.0, 1.0, pal.border);
+    } else {
+        chrome::card(p, r, pal, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn footer(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    card: Rect,
+    pal: &Pal,
+    back: Option<&str>,
+    next_label: &str,
+    next_id: &str,
+    next_enabled: bool,
+) {
+    let y = card.bottom() - 66.0;
+    p.line(
+        Point::new(card.x() + 28.0, y - 14.0),
+        Point::new(card.right() - 28.0, y - 14.0),
+        1.0,
+        pal.border,
+    );
+    if let Some(back_id) = back {
+        let r = Rect::new(card.x() + 28.0, y, 130.0, 44.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            "Back",
+            Btn::Normal,
+            pal,
+            r.contains(app.hover),
+            14.0,
+        );
+        app.hits.push(r, back_id.to_string());
+    }
+    let r = Rect::new(card.right() - 28.0 - 190.0, y, 190.0, 44.0);
+    chrome::button(
+        text,
+        p,
+        r,
+        next_label,
+        if next_enabled {
+            Btn::Accent
+        } else {
+            Btn::Disabled
+        },
+        pal,
+        r.contains(app.hover),
+        14.0,
+    );
+    if next_enabled {
+        app.hits.push(r, next_id.to_string());
+    }
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let pal = chrome::palette(app.kind);
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    let (title, subtitle) = match app.mode {
+        GuiMode::Installer => (
+            "Install Crabby Linux",
+            "Calamares-style installer prototype (dry-run, demo data)",
+        ),
+        GuiMode::FirstBoot => (
+            "Welcome to Crabby Linux",
+            "First-boot setup (runs once per home)",
+        ),
+    };
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        title,
+        subtitle,
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+
+    let side = Rect::new(16.0, TITLE_H + 16.0, 232.0, h - TITLE_H - STATUS_H - 32.0);
+    let card = Rect::new(
+        side.right() + 16.0,
+        side.y(),
+        w - side.right() - 32.0,
+        side.height(),
+    );
+
+    match app.mode {
+        GuiMode::Installer => draw_installer(app, text, &mut p, side, card, &pal, glass),
+        GuiMode::FirstBoot => draw_firstboot(app, text, &mut p, side, card, &pal, glass),
+    }
+
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        "Crabby Linux prototype · based on Debian",
+        app.kind,
+        &pal,
+    );
+}
+
+fn draw_installer(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    side: Rect,
+    card: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    let titles: Vec<&str> = Step::ALL.iter().map(|s| s.title()).collect();
+    sidebar(
+        app,
+        text,
+        p,
+        side,
+        pal,
+        &titles,
+        app.state.step.index(),
+        "Crabby Linux",
+        "Installer prototype",
+    );
+    content_card(p, card, pal, glass);
+    let x = card.x() + 28.0;
+    let cw = card.width() - 56.0;
+    let mut y = card.y() + 30.0;
+    text.draw_bold(p, app.state.step.title(), x, y + 8.0, 22.0, pal.ink);
+    let _ = chrome::status_pill(
+        text,
+        p,
+        "PROTOTYPE - DRY RUN",
+        card.right() - 28.0 - text.width("PROTOTYPE - DRY RUN", 11.0) - 30.0,
+        y - 12.0,
+        pal,
+        PillTone::Accent,
+    );
+    y += 34.0;
+
+    match app.state.step {
+        Step::Welcome => {
+            text.draw(
+                p,
+                "Choose your language. Nothing is installed yet; this prototype only plans.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 26.0;
+            let col_w = (cw - 24.0) * 0.52;
+            for (i, (label, code)) in LANGUAGES.iter().enumerate() {
+                let r = Rect::new(x, y + i as f32 * 46.0, col_w, 40.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    label,
+                    code,
+                    app.state.language == i,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    &format!("lang:{i}"),
+                );
+            }
+            let rx = x + col_w + 24.0;
+            chrome::heading(text, p, "This computer (demo data)", rx, y + 14.0, pal);
+            let mut cy = y + 34.0;
+            for (label, ok, detail) in app.state.requirements.checks() {
+                let c = Point::new(rx + 10.0, cy + 8.0);
+                p.circle(c, 9.0, if ok { pal.good } else { pal.warn });
+                if ok {
+                    p.line(
+                        Point::new(c.x - 4.0, c.y),
+                        Point::new(c.x - 1.0, c.y + 3.5),
+                        2.0,
+                        Color::WHITE,
+                    );
+                    p.line(
+                        Point::new(c.x - 1.0, c.y + 3.5),
+                        Point::new(c.x + 4.5, c.y - 3.5),
+                        2.0,
+                        Color::WHITE,
+                    );
+                } else {
+                    text.draw_center(p, "!", c.x, c.y + 4.0, 11.0, Color::WHITE, true);
+                }
+                text.draw_bold(p, &label, rx + 28.0, cy + 12.0, 13.0, pal.ink);
+                for (i, line) in text
+                    .wrap(&detail, 12.0, cw - col_w - 60.0, 2)
+                    .iter()
+                    .enumerate()
+                {
+                    text.draw(
+                        p,
+                        line,
+                        rx + 28.0,
+                        cy + 30.0 + i as f32 * 16.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
+                cy += 62.0;
+            }
+        }
+        Step::Location => {
+            text.draw(
+                p,
+                "Where are you? This sets the time zone and clock.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 26.0;
+            for (i, (city, zone)) in TIMEZONES.iter().enumerate() {
+                let r = Rect::new(x, y + i as f32 * 52.0, cw, 44.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    city,
+                    zone,
+                    app.state.timezone == i,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    &format!("tz:{i}"),
+                );
+            }
+        }
+        Step::Keyboard => {
+            text.draw(
+                p,
+                "Choose a keyboard layout, then test it below.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 26.0;
+            for (i, (label, code)) in KEYBOARDS.iter().enumerate() {
+                let r = Rect::new(x, y + i as f32 * 50.0, cw, 42.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    label,
+                    code,
+                    app.state.keyboard == i,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    &format!("kb:{i}"),
+                );
+            }
+            let fy = y + KEYBOARDS.len() as f32 * 50.0 + 26.0;
+            field(
+                text,
+                p,
+                Rect::new(x, fy, cw, 44.0),
+                "Type here to test your keyboard",
+                &app.state.keyboard_test.clone(),
+                false,
+                app.focus.as_deref() == Some("kb_test"),
+                pal,
+                &mut app.hits,
+                "kb_test",
+            );
+        }
+        Step::Partitions => draw_partitions(app, text, p, x, y, cw, pal),
+        Step::Users => {
+            text.draw(
+                p,
+                "Create your account. The password never leaves this machine and is never shown in the plan.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 40.0;
+            let fw = (cw - 20.0) / 2.0;
+            let fields: [(&str, &str, String, bool); 5] = [
+                (
+                    "full_name",
+                    "Your name",
+                    app.state.user.full_name.clone(),
+                    false,
+                ),
+                (
+                    "username",
+                    "Username",
+                    app.state.user.username.clone(),
+                    false,
+                ),
+                (
+                    "hostname",
+                    "Computer name",
+                    app.state.user.hostname.clone(),
+                    false,
+                ),
+                (
+                    "password",
+                    "Password",
+                    app.state.user.password.clone(),
+                    true,
+                ),
+                (
+                    "password_confirm",
+                    "Confirm password",
+                    app.state.user.password_confirm.clone(),
+                    true,
+                ),
+            ];
+            for (i, (id, label, value, masked)) in fields.iter().enumerate() {
+                let fx = x + (i % 2) as f32 * (fw + 20.0);
+                let fy = y + (i / 2) as f32 * 86.0;
+                field(
+                    text,
+                    p,
+                    Rect::new(fx, fy + 18.0, fw, 44.0),
+                    label,
+                    value,
+                    *masked,
+                    app.focus.as_deref() == Some(*id),
+                    pal,
+                    &mut app.hits,
+                    id,
+                );
+            }
+            let sy = y + 3.0 * 86.0 + 6.0;
+            let strength = password_strength(&app.state.user.password);
+            text.draw(p, "Password strength", x, sy + 12.0, 12.0, pal.muted);
+            for i in 0..4 {
+                let r = Rect::new(x + 150.0 + i as f32 * 56.0, sy, 48.0, 10.0);
+                p.rounded_rect(
+                    r,
+                    5.0,
+                    if i < strength {
+                        if strength >= 3 {
+                            pal.good
+                        } else {
+                            pal.warn
+                        }
+                    } else {
+                        pal.chip
+                    },
+                );
+            }
+            text.draw(
+                p,
+                ["empty", "weak", "fair", "good", "strong"][strength as usize],
+                x + 150.0 + 4.0 * 56.0 + 8.0,
+                sy + 12.0,
+                12.0,
+                pal.muted,
+            );
+            let ty = sy + 34.0;
+            let w1 = toggle(
+                text,
+                p,
+                x,
+                ty,
+                "Administrator",
+                app.state.user.admin,
+                pal,
+                &mut app.hits,
+                "toggle:admin",
+            );
+            toggle(
+                text,
+                p,
+                x + w1 + 14.0,
+                ty,
+                "Log in automatically",
+                app.state.user.autologin,
+                pal,
+                &mut app.hits,
+                "toggle:autologin",
+            );
+            draw_errors(app, text, p, x, ty + 58.0, cw, pal);
+        }
+        Step::Summary => {
+            text.draw(
+                p,
+                "Review the plan. Installing is simulated in this prototype.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 24.0;
+            for (k, v) in app.state.summary_lines() {
+                text.draw_bold(p, &k, x, y + 16.0, 12.5, pal.muted);
+                let lines = text.wrap(&v, 12.5, cw - 170.0, 2);
+                for (i, line) in lines.iter().enumerate() {
+                    text.draw(
+                        p,
+                        line,
+                        x + 170.0,
+                        y + 16.0 + i as f32 * 16.0,
+                        12.5,
+                        pal.ink,
+                    );
+                }
+                y += 16.0 + lines.len() as f32 * 16.0;
+                p.line(
+                    Point::new(x, y + 2.0),
+                    Point::new(x + cw, y + 2.0),
+                    1.0,
+                    pal.border,
+                );
+                y += 8.0;
+            }
+            if app.state.mode == PartitionMode::EraseDisk {
+                let disk = app
+                    .state
+                    .selected_disk()
+                    .map(|d| d.device.clone())
+                    .unwrap_or_default();
+                toggle(
+                    text,
+                    p,
+                    x,
+                    y + 8.0,
+                    &format!("I understand everything on {disk} will be erased"),
+                    app.state.erase_acknowledged,
+                    pal,
+                    &mut app.hits,
+                    "toggle:ack",
+                );
+            }
+        }
+        Step::Install => {
+            app.ensure_progress(0.62);
+            if let Some(prog) = &app.progress {
+                let frac = prog.fraction();
+                text.draw(
+                    p,
+                    "Simulating the job plan. No disk is being written.",
+                    x,
+                    y + 6.0,
+                    13.0,
+                    pal.muted,
+                );
+                let bar = Rect::new(x, y + 30.0, cw, 22.0);
+                p.rounded_rect(bar, 11.0, pal.chip);
+                if frac > 0.0 {
+                    p.rounded_rect(
+                        Rect::new(bar.x(), bar.y(), bar.width() * frac, bar.height()),
+                        11.0,
+                        CRAB,
+                    );
+                }
+                text.draw_bold(
+                    p,
+                    &format!("{:.0}%", frac * 100.0),
+                    x,
+                    y + 82.0,
+                    20.0,
+                    pal.ink,
+                );
+                if let Some(job) = prog.current_job() {
+                    text.draw(
+                        p,
+                        &format!("{}: {}", job.module, job.title),
+                        x + 90.0,
+                        y + 82.0,
+                        13.5,
+                        pal.muted,
+                    );
+                }
+                let mut jy = y + 108.0;
+                let completed = prog.completed_jobs();
+                for (i, job) in prog.plan.jobs.iter().enumerate() {
+                    let (mark, color) = if i < completed {
+                        ("done", pal.good)
+                    } else if i == completed {
+                        ("running", CRAB)
+                    } else {
+                        ("waiting", pal.faint)
+                    };
+                    text.draw_bold(p, &job.module, x, jy + 14.0, 12.5, pal.ink);
+                    text.draw(
+                        p,
+                        &text.fit(&job.title, 12.5, cw - 260.0),
+                        x + 140.0,
+                        jy + 14.0,
+                        12.5,
+                        pal.muted,
+                    );
+                    text.draw_right(p, mark, x + cw, jy + 14.0, 12.0, color, true);
+                    jy += 30.0;
+                }
+            }
+        }
+        Step::Finished => {
+            let c = Point::new(card.center().x, card.y() + 190.0);
+            p.circle(c, 46.0, pal.good);
+            p.line(
+                Point::new(c.x - 20.0, c.y),
+                Point::new(c.x - 6.0, c.y + 15.0),
+                7.0,
+                Color::WHITE,
+            );
+            p.line(
+                Point::new(c.x - 6.0, c.y + 15.0),
+                Point::new(c.x + 22.0, c.y - 16.0),
+                7.0,
+                Color::WHITE,
+            );
+            text.draw_center(
+                p,
+                "Dry-run complete",
+                card.center().x,
+                c.y + 96.0,
+                24.0,
+                pal.ink,
+                true,
+            );
+            for (i, line) in text
+                .wrap(
+                    "The plan validated and the simulated install finished. Nothing was written to any disk. A real install needs the privileged helper and hardware gates in docs/DISTRO_INSTALLER.md.",
+                    13.5,
+                    cw - 160.0,
+                    4,
+                )
+                .iter()
+                .enumerate()
+            {
+                text.draw_center(
+                    p,
+                    line,
+                    card.center().x,
+                    c.y + 132.0 + i as f32 * 20.0,
+                    13.5,
+                    pal.muted,
+                    false,
+                );
+            }
+            let bw = 220.0;
+            let r1 = Rect::new(card.center().x - bw - 10.0, c.y + 240.0, bw, 46.0);
+            let r2 = Rect::new(card.center().x + 10.0, c.y + 240.0, bw, 46.0);
+            chrome::button(
+                text,
+                p,
+                r1,
+                "Keep exploring live",
+                Btn::Normal,
+                pal,
+                r1.contains(app.hover),
+                14.0,
+            );
+            chrome::button(
+                text,
+                p,
+                r2,
+                "Restart (not performed)",
+                Btn::Accent,
+                pal,
+                r2.contains(app.hover),
+                14.0,
+            );
+            app.hits.push(r1, "nav:explore".to_string());
+            app.hits.push(r2, "nav:restart".to_string());
+        }
+    }
+
+    // Footer per step.
+    match app.state.step {
+        Step::Welcome => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            None,
+            "Next",
+            "nav:next",
+            app.state.can_advance(),
+        ),
+        Step::Location | Step::Keyboard | Step::Partitions | Step::Users => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            Some("nav:back"),
+            "Next",
+            "nav:next",
+            app.state.can_advance(),
+        ),
+        Step::Summary => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            Some("nav:back"),
+            "Install (dry run)",
+            "nav:install",
+            app.state.can_advance(),
+        ),
+        Step::Install | Step::Finished => {}
+    }
+}
+
+fn draw_errors(app: &App, text: &Text, p: &mut Painter, x: f32, y: f32, cw: f32, pal: &Pal) {
+    let errors = app.state.step_errors(app.state.step);
+    for (i, e) in errors.iter().take(3).enumerate() {
+        text.draw(
+            p,
+            &text.fit(&format!("• {e}"), 12.5, cw),
+            x,
+            y + i as f32 * 19.0,
+            12.5,
+            pal.danger,
+        );
+    }
+}
+
+fn draw_partitions(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    mut y: f32,
+    cw: f32,
+    pal: &Pal,
+) {
+    text.draw(
+        p,
+        "Demo disks. The live USB stick is listed but refused as a target.",
+        x,
+        y + 6.0,
+        13.0,
+        pal.muted,
+    );
+    y += 24.0;
+    // Mode cards.
+    let mw = (cw - 24.0) / 3.0;
+    for (i, mode) in PartitionMode::ALL.iter().enumerate() {
+        let r = Rect::new(x + i as f32 * (mw + 12.0), y, mw, 76.0);
+        let selected = app.state.mode == *mode;
+        p.rounded_rect(r, 12.0, if selected { pal.card_sel } else { pal.surface1 });
+        p.border(
+            r,
+            12.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { CRAB } else { pal.border },
+        );
+        text.draw_bold(p, mode.title(), r.x() + 14.0, r.y() + 24.0, 13.5, pal.ink);
+        for (j, line) in text
+            .wrap(mode.blurb(), 11.5, mw - 28.0, 3)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                r.x() + 14.0,
+                r.y() + 44.0 + j as f32 * 15.0,
+                11.5,
+                pal.muted,
+            );
+        }
+        let id = match mode {
+            PartitionMode::EraseDisk => "mode:erase",
+            PartitionMode::Alongside => "mode:alongside",
+            PartitionMode::Manual => "mode:manual",
+        };
+        app.hits.push(r, id.to_string());
+    }
+    y += 92.0;
+    // Disk rows.
+    for (i, disk) in app.state.disks.clone().iter().enumerate() {
+        let r = Rect::new(x, y + i as f32 * 44.0, cw, 38.0);
+        let detail = format!(
+            "{} GiB{}",
+            disk.size_gib,
+            if disk.is_boot_medium {
+                " · live medium"
+            } else {
+                ""
+            }
+        );
+        row(
+            text,
+            p,
+            r,
+            &format!("{} — {}", disk.device, disk.model),
+            &detail,
+            app.state.disk == i,
+            pal,
+            app.hover,
+            &mut app.hits,
+            &format!("disk:{i}"),
+        );
+    }
+    y += app.state.disks.len() as f32 * 44.0 + 14.0;
+
+    if app.state.mode == PartitionMode::Alongside {
+        text.draw_bold(p, "Space for Crabby Linux", x, y + 22.0, 13.0, pal.ink);
+        let minus = Rect::new(x + 230.0, y, 44.0, 36.0);
+        let plus = Rect::new(x + 380.0, y, 44.0, 36.0);
+        chrome::button(
+            text,
+            p,
+            minus,
+            "-",
+            Btn::Normal,
+            pal,
+            minus.contains(app.hover),
+            16.0,
+        );
+        chrome::button(
+            text,
+            p,
+            plus,
+            "+",
+            Btn::Normal,
+            pal,
+            plus.contains(app.hover),
+            16.0,
+        );
+        app.hits.push(minus, "alongside:-".to_string());
+        app.hits.push(plus, "alongside:+".to_string());
+        text.draw_center(
+            p,
+            &format!("{} GiB", app.state.alongside_gib),
+            x + 327.0,
+            y + 24.0,
+            14.0,
+            pal.ink,
+            true,
+        );
+        y += 50.0;
+    }
+    if app.state.mode == PartitionMode::Manual {
+        if let Some(disk) = app.state.selected_disk().cloned() {
+            for (i, part) in disk.partitions.iter().enumerate() {
+                let ry = y + i as f32 * 40.0;
+                text.draw(
+                    p,
+                    &format!(
+                        "{}  {} GiB  {}  {}",
+                        part.name, part.size_gib, part.fs, part.label
+                    ),
+                    x,
+                    ry + 22.0,
+                    12.5,
+                    pal.ink,
+                );
+                let root_r = Rect::new(x + cw - 210.0, ry, 96.0, 34.0);
+                let esp_r = Rect::new(x + cw - 102.0, ry, 96.0, 34.0);
+                chrome::button(
+                    text,
+                    p,
+                    root_r,
+                    "Use as /",
+                    if app.state.manual_root == Some(i) {
+                        Btn::Selected
+                    } else {
+                        Btn::Normal
+                    },
+                    pal,
+                    root_r.contains(app.hover),
+                    12.5,
+                );
+                chrome::button(
+                    text,
+                    p,
+                    esp_r,
+                    "Use as EFI",
+                    if app.state.manual_esp == Some(i) {
+                        Btn::Selected
+                    } else {
+                        Btn::Normal
+                    },
+                    pal,
+                    esp_r.contains(app.hover),
+                    12.5,
+                );
+                app.hits.push(root_r, format!("manual-root:{i}"));
+                app.hits.push(esp_r, format!("manual-esp:{i}"));
+            }
+            y += disk.partitions.len() as f32 * 40.0 + 10.0;
+        }
+    }
+
+    // Layout bar.
+    let layout = app.state.layout();
+    let total: u32 = layout.iter().map(|p| p.size_gib).sum();
+    if total > 0 {
+        chrome::heading(text, p, "Planned layout", x, y + 14.0, pal);
+        let bar = Rect::new(x, y + 26.0, cw, 30.0);
+        let colors = [
+            CRAB,
+            chrome::hex(0x2563eb),
+            chrome::hex(0x1f7a4d),
+            chrome::hex(0x7c3aed),
+        ];
+        // Minimum visible segment (EFI/swap would be slivers at
+        // true proportion); the legend carries exact sizes.
+        let min_seg = 22.0f32;
+        let flex = (bar.width() - min_seg * layout.len() as f32).max(0.0);
+        let mut bx = bar.x();
+        for (i, part) in layout.iter().enumerate() {
+            let bw = min_seg + flex * part.size_gib as f32 / total as f32;
+            p.fill_rect(
+                Rect::new(bx, bar.y(), bw.max(2.0), bar.height()),
+                colors[i % colors.len()],
+            );
+            if bw > 90.0 {
+                text.draw_center(
+                    p,
+                    &format!("{} {} GiB", part.mount, part.size_gib),
+                    bx + bw / 2.0,
+                    bar.center().y + 4.0,
+                    11.5,
+                    Color::WHITE,
+                    true,
+                );
+            }
+            bx += bw;
+        }
+        p.border(bar, 6.0, 1.0, pal.border);
+        let legend = layout
+            .iter()
+            .map(|p| format!("{} {} GiB {} ({})", p.mount, p.size_gib, p.fs, p.note))
+            .collect::<Vec<_>>()
+            .join("   ·   ");
+        for (i, line) in text.wrap(&legend, 11.5, cw, 2).iter().enumerate() {
+            text.draw(p, line, x, y + 76.0 + i as f32 * 16.0, 11.5, pal.muted);
+        }
+        y += 112.0;
+    }
+
+    // Options row.
+    let mut tx = x;
+    tx += toggle(
+        text,
+        p,
+        tx,
+        y,
+        "Encrypt root (LUKS)",
+        app.state.encrypt_root,
+        pal,
+        &mut app.hits,
+        "toggle:encrypt",
+    ) + 12.0;
+    tx += toggle(
+        text,
+        p,
+        tx,
+        y,
+        "Separate /home",
+        app.state.separate_home,
+        pal,
+        &mut app.hits,
+        "toggle:home",
+    ) + 12.0;
+    tx += toggle(
+        text,
+        p,
+        tx,
+        y,
+        "Swap 4 GiB",
+        app.state.swap,
+        pal,
+        &mut app.hits,
+        "toggle:swap",
+    ) + 12.0;
+    for (label, fs, id) in [
+        ("ext4", RootFs::Ext4, "fs:ext4"),
+        ("btrfs", RootFs::Btrfs, "fs:btrfs"),
+    ] {
+        let r = Rect::new(tx, y, 76.0, 36.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            label,
+            if app.state.root_fs == fs {
+                Btn::Selected
+            } else {
+                Btn::Normal
+            },
+            pal,
+            r.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(r, id.to_string());
+        tx += 88.0;
+    }
+    y += 52.0;
+    // Persistence row.
+    let persist_on = app.state.persistence.is_some();
+    let mut tx = x;
+    tx += toggle(
+        text,
+        p,
+        tx,
+        y,
+        "Live persistence (home-only)",
+        persist_on,
+        pal,
+        &mut app.hits,
+        "toggle:persist",
+    ) + 12.0;
+    if let Some(plan) = app.state.persistence.clone() {
+        let enc_r = Rect::new(tx, y, 210.0, 36.0);
+        chrome::button(
+            text,
+            p,
+            enc_r,
+            match plan.encryption {
+                Encryption::Luks => "LUKS (default)",
+                Encryption::None => "Unencrypted (warned)",
+            },
+            Btn::Normal,
+            pal,
+            enc_r.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(enc_r, "persist-enc".to_string());
+        tx += 222.0;
+        let minus = Rect::new(tx, y, 40.0, 36.0);
+        let plus = Rect::new(tx + 128.0, y, 40.0, 36.0);
+        chrome::button(
+            text,
+            p,
+            minus,
+            "-",
+            Btn::Normal,
+            pal,
+            minus.contains(app.hover),
+            15.0,
+        );
+        chrome::button(
+            text,
+            p,
+            plus,
+            "+",
+            Btn::Normal,
+            pal,
+            plus.contains(app.hover),
+            15.0,
+        );
+        app.hits.push(minus, "persist:-".to_string());
+        app.hits.push(plus, "persist:+".to_string());
+        text.draw_center(
+            p,
+            &format!("{} GiB", plan.size_gib),
+            tx + 84.0,
+            y + 24.0,
+            13.0,
+            pal.ink,
+            true,
+        );
+    }
+    draw_errors(app, text, p, x, y + 54.0, cw, pal);
+}
+
+fn draw_firstboot(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    side: Rect,
+    card: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    let titles: Vec<&str> = FirstBootStep::ALL.iter().map(|s| s.title()).collect();
+    sidebar(
+        app,
+        text,
+        p,
+        side,
+        pal,
+        &titles,
+        app.fb.step.index(),
+        "Crabby Linux",
+        "First-boot setup",
+    );
+    content_card(p, card, pal, glass);
+    let x = card.x() + 28.0;
+    let cw = card.width() - 56.0;
+    let mut y = card.y() + 30.0;
+    text.draw_bold(p, app.fb.step.title(), x, y + 8.0, 22.0, pal.ink);
+    y += 40.0;
+    match app.fb.step {
+        FirstBootStep::Welcome => {
+            chrome::crab_mark(p, Point::new(card.center().x, y + 90.0), 54.0, CRAB);
+            text.draw_center(
+                p,
+                "Welcome to Crabby Linux",
+                card.center().x,
+                y + 190.0,
+                24.0,
+                pal.ink,
+                true,
+            );
+            for (i, line) in text
+                .wrap(
+                    "A few choices and you are done: appearance, default apps, privacy and updates. This runs once for your home folder; you can change everything later in Settings.",
+                    13.5,
+                    cw - 180.0,
+                    4,
+                )
+                .iter()
+                .enumerate()
+            {
+                text.draw_center(p, line, card.center().x, y + 226.0 + i as f32 * 20.0, 13.5, pal.muted, false);
+            }
+        }
+        FirstBootStep::Appearance => {
+            text.draw(
+                p,
+                "Pick a theme and accent. Applied live.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 30.0;
+            let tw = (cw - 24.0) / 3.0;
+            for (i, theme) in ThemeChoice::ALL.iter().enumerate() {
+                let r = Rect::new(x + i as f32 * (tw + 12.0), y, tw, 150.0);
+                let selected = app.fb.theme == *theme;
+                let preview = match theme {
+                    ThemeChoice::Light => chrome::hex(0xe9eef5),
+                    ThemeChoice::Dark => chrome::hex(0x141a23),
+                    ThemeChoice::Glass => chrome::hex(0x1a3456),
+                };
+                p.rounded_rect(r, 14.0, preview);
+                p.border(
+                    r,
+                    14.0,
+                    if selected { 2.2 } else { 1.0 },
+                    if selected { CRAB } else { pal.border },
+                );
+                p.rounded_rect(
+                    Rect::new(r.x() + 16.0, r.y() + 16.0, tw - 32.0, 26.0),
+                    8.0,
+                    chrome::hex(0x10243e),
+                );
+                p.rounded_rect(
+                    Rect::new(r.x() + 16.0, r.y() + 54.0, tw - 32.0, 52.0),
+                    8.0,
+                    if *theme == ThemeChoice::Light {
+                        Color::WHITE
+                    } else {
+                        chrome::hex(0x232e3d)
+                    },
+                );
+                text.draw_center(
+                    p,
+                    theme.label(),
+                    r.center().x,
+                    r.bottom() - 18.0,
+                    14.0,
+                    if *theme == ThemeChoice::Light {
+                        pal.ink
+                    } else {
+                        Color::WHITE
+                    },
+                    true,
+                );
+                let id = match theme {
+                    ThemeChoice::Light => "fb:theme:light",
+                    ThemeChoice::Dark => "fb:theme:dark",
+                    ThemeChoice::Glass => "fb:theme:glass",
+                };
+                app.hits.push(r, id.to_string());
+            }
+            y += 186.0;
+            chrome::heading(text, p, "Accent", x, y + 14.0, pal);
+            y += 34.0;
+            for (i, (name, hex)) in ACCENTS.iter().enumerate() {
+                let cx = x + 34.0 + i as f32 * 92.0;
+                let v = u32::from_str_radix(&hex[1..], 16).unwrap_or(0xe85d26);
+                p.circle(Point::new(cx, y + 28.0), 26.0, chrome::hex(v));
+                if app.fb.accent == i {
+                    p.circle_border(Point::new(cx, y + 28.0), 31.0, 2.4, CRAB);
+                }
+                text.draw_center(p, name, cx, y + 76.0, 11.0, pal.muted, false);
+                app.hits.push(
+                    Rect::new(cx - 34.0, y - 4.0, 68.0, 92.0),
+                    format!("fb:accent:{i}"),
+                );
+            }
+        }
+        FirstBootStep::Defaults => {
+            text.draw(
+                p,
+                "The Crabby suite handles files, text, images, PDF and archives. Browser and Mail are early shells; keep or drop them as defaults.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 52.0;
+            let rows: [(&str, &str, bool, &str); 3] = [
+                (
+                    "Crabby Browser for web links",
+                    "http / https / html",
+                    app.fb.browser_default,
+                    "fb:browser",
+                ),
+                (
+                    "Crabby Mail for email links",
+                    "mailto (sync is stubbed)",
+                    app.fb.mail_default,
+                    "fb:mail",
+                ),
+                (
+                    "Open CrabbyFiles when finished",
+                    "your home folder",
+                    app.fb.open_files_on_finish,
+                    "fb:open-files",
+                ),
+            ];
+            for (label, detail, on, id) in rows {
+                toggle(
+                    text,
+                    p,
+                    x,
+                    y,
+                    &format!("{label}  ·  {detail}"),
+                    on,
+                    pal,
+                    &mut app.hits,
+                    id,
+                );
+                y += 56.0;
+            }
+        }
+        FirstBootStep::Privacy => {
+            text.draw(
+                p,
+                "Crabby collects no telemetry. That toggle is locked off, not a choice we nudge you through.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 52.0;
+            toggle(
+                text,
+                p,
+                x,
+                y,
+                "Telemetry (locked off)",
+                false,
+                pal,
+                &mut app.hits,
+                "fb:telemetry-locked",
+            );
+            y += 56.0;
+            let rows: [(&str, bool, &str); 3] = [
+                (
+                    "Recent files in CrabbyFiles",
+                    app.fb.recent_files,
+                    "fb:recent",
+                ),
+                (
+                    "Clipboard history in the shell",
+                    app.fb.clipboard_history,
+                    "fb:clipboard",
+                ),
+                (
+                    "Agent access (deny-by-default, per-action confirm)",
+                    app.fb.agent_access,
+                    "fb:agent",
+                ),
+            ];
+            for (label, on, id) in rows {
+                toggle(text, p, x, y, label, on, pal, &mut app.hits, id);
+                y += 56.0;
+            }
+        }
+        FirstBootStep::Updates => {
+            text.draw(
+                p,
+                "System updates come from Debian; Crabby suite updates are announced, never silently installed.",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 40.0;
+            for (label, channel, id) in [
+                ("Stable", UpdateChannel::Stable, "fb:updates-stable"),
+                ("Manual only", UpdateChannel::Manual, "fb:updates-manual"),
+            ] {
+                let r = Rect::new(x, y, cw, 58.0);
+                row(
+                    text,
+                    p,
+                    r,
+                    label,
+                    channel.label(),
+                    app.fb.updates == channel,
+                    pal,
+                    app.hover,
+                    &mut app.hits,
+                    id,
+                );
+                y += 72.0;
+            }
+        }
+        FirstBootStep::Done => {
+            text.draw(
+                p,
+                "Here is what finishing applies:",
+                x,
+                y + 6.0,
+                13.0,
+                pal.muted,
+            );
+            y += 36.0;
+            for line in app.fb.apply_plan() {
+                text.draw(p, "•", x, y + 14.0, 13.0, CRAB);
+                for (i, wrapped) in text.wrap(&line, 13.0, cw - 30.0, 2).iter().enumerate() {
+                    text.draw(
+                        p,
+                        wrapped,
+                        x + 22.0,
+                        y + 14.0 + i as f32 * 18.0,
+                        13.0,
+                        pal.ink,
+                    );
+                }
+                y += 40.0;
+            }
+        }
+    }
+    match app.fb.step {
+        FirstBootStep::Welcome => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            None,
+            "Get started",
+            "fb:next",
+            true,
+        ),
+        FirstBootStep::Done => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            Some("fb:back"),
+            "Finish",
+            "fb:finish",
+            true,
+        ),
+        _ => footer(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            Some("fb:back"),
+            "Next",
+            "fb:next",
+            true,
+        ),
+    }
+}
+
+// ---------- CLI ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    step: Option<Step>,
+    fb_step: Option<FirstBootStep>,
+    first_boot: bool,
+    dry_run_plan: bool,
+    json: bool,
+    persistence_plan: bool,
+    check_persistence: Option<Option<String>>,
+    first_boot_plan: bool,
+    help: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        step: None,
+        fb_step: None,
+        first_boot: false,
+        dry_run_plan: false,
+        json: false,
+        persistence_plan: false,
+        check_persistence: None,
+        first_boot_plan: false,
+        help: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--first-boot" => a.first_boot = true,
+            "--dry-run-plan" => a.dry_run_plan = true,
+            "--json" => a.json = true,
+            "--persistence-plan" => a.persistence_plan = true,
+            "--first-boot-plan" => a.first_boot_plan = true,
+            "--check-persistence" => {
+                // Optional file argument: peek by trying to read
+                // the next arg only if it does not look like a flag.
+                a.check_persistence = Some(None);
+            }
+            "--theme" => {
+                let v = value("--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value("--render")?),
+            "--step" => {
+                let v = value("--step")?;
+                a.step = Some(Step::from_name(&v).ok_or_else(|| format!("unknown step {v:?}"))?);
+            }
+            "--fb-step" => {
+                let v = value("--fb-step")?;
+                a.first_boot = true;
+                a.fb_step = Some(
+                    FirstBootStep::from_name(&v)
+                        .ok_or_else(|| format!("unknown first-boot step {v:?}"))?,
+                );
+            }
+            other if a.check_persistence == Some(None) && !other.starts_with('-') => {
+                a.check_persistence = Some(Some(other.to_string()));
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Installer — Calamares-style installer prototype + first-boot wizard
+
+Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
+                        [--render out.png]
+       crabby-installer --first-boot [--fb-step <step>] [--render out.png]
+       crabby-installer --dry-run-plan [--json]
+       crabby-installer --persistence-plan
+       crabby-installer --check-persistence [persistence.conf]
+       crabby-installer --first-boot-plan
+
+Steps: welcome location keyboard partitions users summary install finished
+First-boot steps: welcome appearance defaults privacy updates done
+Env: CRABBY_INSTALLER_THEME / _RENDER / _STEP
+
+PROTOTYPE, DRY-RUN ONLY: never opens, partitions, formats or
+writes a disk. Demo disks/requirements are labelled in the UI.
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    if args.dry_run_plan {
+        let mut state = InstallerState::demo();
+        state.erase_acknowledged = true;
+        match state.build_plan() {
+            Ok(plan) => {
+                if args.json {
+                    print!("{}", plan.to_json(&state));
+                } else {
+                    for (k, v) in state.summary_lines() {
+                        println!("{k}: {v}");
+                    }
+                    println!();
+                    for line in plan.dry_run_log() {
+                        println!("{line}");
+                    }
+                }
+            }
+            Err(errors) => {
+                eprintln!("plan invalid: {}", errors.join("; "));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.persistence_plan {
+        let plan = PersistencePlan::default();
+        println!("Live persistence enable plan (dry run, design: packaging/distro/PERSISTENCE.md)");
+        println!(
+            "device: {}  size: {} GiB  encryption: {}",
+            plan.device,
+            plan.size_gib,
+            plan.encryption.label()
+        );
+        println!("persistence.conf: {:?}", plan.persistence_conf().trim());
+        println!("persistent boot params: {}", plan.boot_params());
+        println!(
+            "default boot params:    {}",
+            crabby_installer::persistence::default_boot_params()
+        );
+        for (i, step) in plan.setup_steps().iter().enumerate() {
+            println!("  {}. {step}", i + 1);
+        }
+        println!("execute: {}", plan.execute_real().unwrap_err());
+        return;
+    }
+    if let Some(file) = &args.check_persistence {
+        let (text, source) = match file {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(t) => (t, path.clone()),
+                Err(e) => {
+                    eprintln!("crabby-installer: cannot read {path}: {e}");
+                    std::process::exit(2);
+                }
+            },
+            None => (TEMPLATE_CONF.to_string(), "design template".to_string()),
+        };
+        let problems = check_conf(&text);
+        if problems.is_empty() {
+            println!("persistence.conf OK ({source}): home-only union");
+        } else {
+            for problem in &problems {
+                println!("FAIL: {problem}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first_boot_plan {
+        let fb = FirstBootState::default();
+        for line in fb.apply_plan() {
+            println!("- {line}");
+        }
+        println!("\n{}", fb.settings_toml());
+        return;
+    }
+
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_INSTALLER_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let mode = if args.first_boot {
+        GuiMode::FirstBoot
+    } else {
+        GuiMode::Installer
+    };
+    let mut app = App::new(kind, mode);
+    if let Some(step) = args.step.or_else(|| {
+        std::env::var("CRABBY_INSTALLER_STEP")
+            .ok()
+            .and_then(|v| Step::from_name(&v))
+    }) {
+        app.state.step = step;
+        if step == Step::Summary {
+            app.state.erase_acknowledged = true;
+        }
+        if step == Step::Install {
+            app.ensure_progress(0.62);
+        }
+    }
+    if let Some(step) = args.fb_step {
+        app.fb.step = step;
+    }
+    // Sync first-boot theme choice with the window theme.
+    app.fb.theme = match kind {
+        ThemeKind::Light => ThemeChoice::Light,
+        ThemeKind::Dark => ThemeChoice::Dark,
+        ThemeKind::Glass => ThemeChoice::Glass,
+    };
+    let text = Text::load();
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_INSTALLER_RENDER").ok());
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 820u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: match mode {
+            GuiMode::Installer => "Install Crabby Linux (prototype)".into(),
+            GuiMode::FirstBoot => "Welcome to Crabby Linux".into(),
+        },
+        width: 1180,
+        height: 780,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        let installing = app.mode == GuiMode::Installer && app.state.step == Step::Install;
+        match window.next_event(Duration::from_millis(if installing { 90 } else { 250 })) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                app.text_input(&s);
+                dirty = true;
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => {
+                match key {
+                    PKey::Backspace => app.backspace(),
+                    PKey::Enter => match app.mode {
+                        GuiMode::Installer => {
+                            if app.state.step == Step::Summary {
+                                app.activate("nav:install");
+                            } else {
+                                app.activate("nav:next");
+                            }
+                        }
+                        GuiMode::FirstBoot => app.activate("fb:next"),
+                    },
+                    PKey::Escape => match app.mode {
+                        GuiMode::Installer => app.activate("nav:back"),
+                        GuiMode::FirstBoot => app.activate("fb:back"),
+                    },
+                    _ => {}
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        app.tick();
+        if installing {
+            dirty = true;
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+}
