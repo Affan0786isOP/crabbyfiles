@@ -1,6 +1,8 @@
 //! Crabby Notifications core: notification model with grouping,
 //! urgency, actions, expiry, snooze, history, per-app
-//! permissions and focus / do-not-disturb modes; a semantic
+//! permissions and focus / do-not-disturb modes with named
+//! weekday schedules and next-transition computation
+//! (`schedule`); a semantic
 //! agent API (deny-by-default, confirmation-gated, audited);
 //! honest platform bridge stubs (Linux D-Bus, Windows toast,
 //! macOS) with real, tested payload conversion; and text-file
@@ -19,6 +21,7 @@ pub mod agent;
 pub mod model;
 pub mod persist;
 pub mod platform_bridge;
+pub mod schedule;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Summary};
@@ -30,6 +33,9 @@ pub use model::{
 pub use persist::{deserialize, load, save, serialize};
 pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use schedule::{
+    days_label, days_tag, parse_days, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
+};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {

@@ -13,6 +13,7 @@
 //! Library facade only, not a network service; see README.
 
 use crate::model::{Center, FocusMode, HistoryEntry, Notification};
+use crate::schedule::FocusSchedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentPermissions {
@@ -312,6 +313,58 @@ impl AgentApi {
         Ok(())
     }
 
+    /// List focus schedules (read-gated: names/times reveal
+    /// the user's routine, e.g. work hours).
+    pub fn list_schedules(&mut self, now: i64) -> Result<&[FocusSchedule], String> {
+        self.gate_read("list_schedules", now)?;
+        Ok(self.center.schedules.schedules())
+    }
+
+    /// Add or replace a focus schedule by name. Same gate as
+    /// `set_focus` (not destructive-class: it only silences
+    /// future banners and is trivially reversible), audited.
+    pub fn upsert_schedule(&mut self, schedule: FocusSchedule, now: i64) -> Result<(), String> {
+        self.gate(
+            "upsert_schedule",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            false,
+            false,
+            now,
+        )?;
+        let label = schedule.label();
+        match self.center.schedules.upsert(schedule) {
+            Ok(()) => {
+                self.log(now, "upsert_schedule", label, true, "remove the schedule");
+                Ok(())
+            }
+            Err(e) => {
+                self.log(now, "upsert_schedule", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn remove_schedule(&mut self, name: &str, now: i64) -> Result<bool, String> {
+        self.gate(
+            "remove_schedule",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            false,
+            false,
+            now,
+        )?;
+        let removed = self.center.schedules.remove(name);
+        self.log(
+            now,
+            "remove_schedule",
+            format!("{name}: {}", if removed { "removed" } else { "not found" }),
+            removed,
+            "re-add the schedule",
+        );
+        Ok(removed)
+    }
+
     /// Change one per-app permission field:
     /// `allowed`, `banners`, `allow_in_focus`, `keep_history`.
     pub fn set_app_permission(
@@ -437,6 +490,27 @@ impl AgentApi {
                 reason: reason(p.can_manage_focus, "change focus mode"),
             },
             ActionInfo {
+                name: "list_schedules",
+                description: "List named weekday focus schedules",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "upsert_schedule",
+                description: "Add/replace a weekday focus schedule (work hours, weeknights)",
+                allowed: p.can_manage_focus,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_focus, "change focus mode"),
+            },
+            ActionInfo {
+                name: "remove_schedule",
+                description: "Remove a focus schedule by name",
+                allowed: p.can_manage_focus,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_focus, "change focus mode"),
+            },
+            ActionInfo {
                 name: "set_app_permission",
                 description: "Toggle per-app allowed/banners/allow_in_focus/keep_history",
                 allowed: p.can_manage_permissions,
@@ -470,10 +544,15 @@ mod tests {
         assert!(api.invoke_action(1, "open", true, NOW).is_err());
         assert!(api.clear_all(true, true, NOW).is_err());
         assert!(api.set_focus(FocusMode::DoNotDisturb, NOW).is_err());
+        assert!(api.list_schedules(NOW).is_err());
+        assert!(api
+            .upsert_schedule(crate::schedule::FocusSchedule::work_focus(), NOW)
+            .is_err());
+        assert!(api.remove_schedule("Work", NOW).is_err());
         assert!(api
             .set_app_permission("mail", "Mail", "allowed", false, true, NOW)
             .is_err());
-        assert_eq!(api.audit().len(), 8);
+        assert_eq!(api.audit().len(), 11);
         assert!(api.audit().iter().all(|a| !a.ok));
         assert!(api.actions().iter().all(|a| !a.allowed));
         // Nothing changed.
@@ -525,6 +604,31 @@ mod tests {
         assert_eq!(api.invoke_action(id, "open", true, NOW).unwrap(), "Open");
         assert!(api.center.items().is_empty());
         assert!(api.audit().iter().any(|a| a.ok));
+    }
+
+    #[test]
+    fn schedule_management_gated_and_audited() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_manage_focus: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = seeded(perms);
+        assert!(api.list_schedules(NOW).unwrap().is_empty());
+        api.upsert_schedule(crate::schedule::FocusSchedule::work_focus(), NOW)
+            .unwrap();
+        assert_eq!(api.list_schedules(NOW).unwrap().len(), 1);
+        // Invalid schedule is refused and audited, state intact.
+        let mut bad = crate::schedule::FocusSchedule::work_focus();
+        bad.mode = FocusMode::Off;
+        assert!(api.upsert_schedule(bad, NOW).is_err());
+        assert_eq!(api.list_schedules(NOW).unwrap().len(), 1);
+        assert!(api.remove_schedule("work", NOW).unwrap());
+        assert!(api.list_schedules(NOW).unwrap().is_empty());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "upsert_schedule" && a.allowed));
     }
 
     #[test]
