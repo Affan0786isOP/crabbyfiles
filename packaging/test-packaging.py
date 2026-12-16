@@ -72,7 +72,7 @@ def stub_binaries(directory, rows):
 
 def test_checker(rows, tmp):
     proc = run([sys.executable, "packaging/check-suite-catalog.py"])
-    check(proc.returncode == 0 and "39 rows" in proc.stdout,
+    check(proc.returncode == 0 and "40 rows" in proc.stdout,
           f"catalog checker passes ({proc.stdout.strip()})")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
@@ -277,7 +277,7 @@ def test_workflow_wiring():
 
 def main():
     rows = catalog()
-    check(len(rows) == 39, f"catalog has 39 rows (got {len(rows)})")
+    check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
