@@ -54,6 +54,10 @@
 //!   CRABBY_SETTINGS_SCROLL=<n>    (seed Settings scroll offset)
 //!   CRABBY_SETTINGS_LINK=settings://<category>/<row-id> (deep-link)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
+//!   CRABBY_SHELL_LAYER_TASKBAR=1  (opt-in, default off: drive the
+//!                     taskbar as a zwlr_layer_shell_v1 surface;
+//!                     needs CRABBY_BACKEND=wayland, falls back to
+//!                     the ordinary window with a logged reason)
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
@@ -68,6 +72,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
+use crabby_shell::layer_taskbar::{
+    crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
+};
 use crabby_shell::quick;
 use crabby_shell::services::{ServiceCommand, ServiceEvent};
 use crabby_shell::settings::{
@@ -6616,6 +6623,8 @@ fn print_help() {
          \x20 crabby-shell --screenshot [full|window]\n\
          \x20 crabby-shell --serve-notifications   headless notification server\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
+         \x20    CRABBY_SHELL_LAYER_TASKBAR=1 (Wayland layer-shell taskbar,\n\
+         \x20    opt-in, needs CRABBY_BACKEND=wayland),\n\
          \x20    CRABBY_NOTIFICATIONS_SERVER=0, CRABBY_NOTIFICATIONS_REPLACE=1,\n\
          \x20    CRABBY_SCREENSHOT_BACKEND=portal|x11|auto, CRABBY_SCREENSHOT_DIR"
     );
@@ -6673,8 +6682,10 @@ fn main() {
         std::process::exit(settings_cli(&args[1..]));
     }
     let mut arg_view: Option<View> = None;
+    let mut layer_taskbar_flag = false;
     for arg in &args {
         match arg.as_str() {
+            "--layer-taskbar" => layer_taskbar_flag = true,
             "--list-suite" => {
                 print!("{}", suite_listing());
                 return;
@@ -6801,6 +6812,38 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Opt-in Wayland layer-shell taskbar (default off). Any
+    // failure is a logged fallback to the ordinary window,
+    // never fatal and never silently pretending to be a layer.
+    let mut layer_taskbar: Option<TaskbarLayer> = match layer_taskbar_requested(
+        layer_taskbar_flag,
+        std::env::var(crabby_shell::layer_taskbar::ENV_ENABLE)
+            .ok()
+            .as_deref(),
+        std::env::var("CRABBY_BACKEND").ok().as_deref(),
+    ) {
+        Ok(true) => match TaskbarLayer::start(window.as_mut(), bar_h(&shell).round() as u32) {
+            Ok(layer) => {
+                eprintln!(
+                    "crabby-shell: taskbar on layer surface {} (zwlr_layer_shell_v1 v{}); \
+                     desktop/panels remain in the shell window",
+                    layer.id,
+                    window.layer_shell_version().unwrap_or(0)
+                );
+                Some(layer)
+            }
+            Err(reason) => {
+                eprintln!("crabby-shell: layer taskbar unavailable: {reason}");
+                shell.status = "Layer taskbar unavailable; using shell window".into();
+                None
+            }
+        },
+        Ok(false) => None,
+        Err(reason) => {
+            eprintln!("crabby-shell: {reason}");
+            None
+        }
+    };
     loop {
         let mut dirty = true;
         match window.next_event(Duration::from_millis(500)) {
@@ -7158,12 +7201,101 @@ fn main() {
             shell.refresh_procs();
             dirty = true;
         }
+        // Layer-taskbar input, routed separately by the
+        // platform layer: pointer events arrive in layer
+        // coordinates and are translated into shell space so
+        // the same click/hover geometry applies.
+        if layer_taskbar.is_some() {
+            while let Some(ev) = window.next_layer_event() {
+                let Some(layer) = layer_taskbar.as_mut() else {
+                    break;
+                };
+                if ev.layer_surface != layer.id {
+                    continue;
+                }
+                match layer.on_event(ev.event, h as f32, bar_h(&shell)) {
+                    TaskbarAction::Redraw => dirty = true,
+                    TaskbarAction::Hover { x, y } => {
+                        shell.hover = Point::new(x, y);
+                        dirty = true;
+                    }
+                    TaskbarAction::Click { x, y, right } => {
+                        let lw = layer.render_width(w) as f32;
+                        if right {
+                            right_click(&mut shell, x, y, lw, h as f32);
+                        } else {
+                            click(&mut shell, x, y, lw, h as f32);
+                        }
+                        dirty = true;
+                    }
+                    TaskbarAction::Closed => {
+                        eprintln!(
+                            "crabby-shell: compositor closed the layer taskbar; \
+                             falling back to the shell window"
+                        );
+                        shell.status =
+                            "Layer taskbar closed by compositor; using shell window".into();
+                        if let Some(layer) = layer_taskbar.take() {
+                            window.destroy_layer_surface(layer.id);
+                        }
+                        dirty = true;
+                        break;
+                    }
+                    TaskbarAction::Ignored => {}
+                }
+            }
+            // Bar-height changes reconfigure the surface in place.
+            if let Some(layer) = layer_taskbar.as_mut() {
+                if let Err(reason) =
+                    layer.sync_bar_height(window.as_mut(), bar_h(&shell).round() as u32)
+                {
+                    eprintln!("crabby-shell: layer taskbar reconfigure failed: {reason}");
+                    shell.status = "Layer taskbar reconfigure failed; using shell window".into();
+                    if let Some(layer) = layer_taskbar.take() {
+                        window.destroy_layer_surface(layer.id);
+                    }
+                    dirty = true;
+                }
+            }
+        }
         if dirty {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
+            // Mirror the taskbar strip onto the layer surface
+            // at its own scale (panels/desktop stay in the
+            // toplevel until they get surfaces of their own).
+            if let Some(layer) = layer_taskbar.as_ref() {
+                if let Some((dw, dh)) = layer.device_size() {
+                    let lw = layer.render_width(w);
+                    let lscale = layer.scale;
+                    let ph2 = ((h as f32 * lscale).round() as u32).max(dh);
+                    let mut lfb = Framebuffer::new(dw.max(1), ph2.max(1));
+                    draw(&shell, &text, &mut lfb, lw as f32, h as f32, lscale);
+                    match crop_taskbar_strip(lfb.pixels(), dw, ph2, dh) {
+                        Some(strip) => {
+                            if let Err(reason) =
+                                window.present_layer_surface(layer.id, &strip, dw, dh)
+                            {
+                                eprintln!("crabby-shell: layer taskbar present failed: {reason}");
+                                shell.status =
+                                    "Layer taskbar present failed; using shell window".into();
+                                if let Some(layer) = layer_taskbar.take() {
+                                    window.destroy_layer_surface(layer.id);
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "crabby-shell: layer taskbar strip geometry impossible \
+                                 ({dw}x{dh} in {dw}x{ph2}); skipping layer present"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -3,7 +3,8 @@
 Status: isolated branch `feat/shell-wm-control-ewmh-layer-notify-portal`;
 layer-shell live bind added on `feat/shell-login-lock-greetd-layer-live`;
 buffer presentation + input routing added on
-`morning3/wayland-presentation`.
+`morning3/wayland-presentation`; shell-binary taskbar driving
+(opt-in) added on `morning5/wayland-presentation`.
 Pure Rust, no new dependencies. Everything below is labelled
 **wired**, **subset**, or **research**; nothing here claims a
 live compositor surface that does not exist.
@@ -11,7 +12,7 @@ live compositor surface that does not exist.
 | Piece | State | Where |
 |---|---|---|
 | X11/EWMH control writes, gated | **wired** (library + CLI; GUI not driving it yet) | `crates/crabby-wm/src/ewmh_control.rs` |
-| Wayland layer-shell | **subset, live-bound** (codec/lifecycle + global bind capped v5, create/configure/ack/destroy a real layer surface, `wl_shm` buffer presentation with per-surface fractional scaling, pointer/keyboard input routing to a separate layer queue, input regions; shell-binary driving + layer IME/popups not wired) + research below | `crates/platform/src/layer_shell.rs`, `crates/platform/src/wayland_client.rs` |
+| Wayland layer-shell | **subset, live-bound** (codec/lifecycle + global bind capped v5, create/configure/ack/destroy a real layer surface, `wl_shm` buffer presentation with per-surface fractional scaling, pointer/keyboard input routing to a separate layer queue, input regions, in-place reconfigure, per-output creation; shell taskbar driving opt-in/default-off with toplevel fallback; layer IME/popups not wired) + research below | `crates/platform/src/layer_shell.rs`, `crates/platform/src/wayland_client.rs`, `crates/crabby-shell/src/layer_taskbar.rs` |
 | Notifications D-Bus server + actions | **wired** headless (`--serve-dbus`); GUI/server centers not merged | `crates/crabby-notifications/src/dbus_server.rs` |
 | Screenshot portal | **wired earlier**, hardened here (response parser + image gate) | `crates/crabby-shell/src/capture.rs` |
 
@@ -183,13 +184,36 @@ pointer/keyboard events on the layer queue with none leaked
 to the toplevel queue; input region rects and
 viewport/fractional destroy observed.
 
+### Shell-binary taskbar driving (landed on `morning5/wayland-presentation`)
+
+Layer operations are exposed on the generic
+`platform::Window` trait (default: unsupported/`None`, so
+X11/Windows/macOS and layer-less compositors fall back
+honestly) and implemented by the Wayland backend, including
+in-place `reconfigure_layer_surface` (size/anchor/zone/
+margin/keyboard + version-gated `set_layer`; namespace
+change refused) and `create_layer_surface_on_output`
+(unknown output id errors instead of silently landing on
+another monitor). `crabby-shell` drives its taskbar as the
+`crabby-taskbar` layer surface only when explicitly opted
+in (`CRABBY_SHELL_LAYER_TASKBAR=1` or `--layer-taskbar`,
+plus `CRABBY_BACKEND=wayland`; default off): it presents
+the rendered taskbar strip at the surface's own scale,
+routes layer pointer input into the shell's click/hover
+handling with coordinates translated into shell space,
+reconfigures when the bar height changes, and drops back
+to toplevel-only (logged + status line) if the compositor
+closes the surface or a present/reconfigure fails.
+Desktop/panels still live in the ordinary shell window, so
+the strip is mirrored there until panels get their own
+surfaces; keyboard interactivity stays `none`.
+
 ### Next slice (not done)
 
-Drive the shell taskbar (and notification
-banners/launcher/greeter) as layer surfaces from the shell
-binary instead of toplevels, surfacing
-`layer_shell_status()` in shell settings; layer-surface
-text-input/IME, `get_popup`, and explicit output choice.
+Notification banners/launcher/greeter as layer surfaces,
+panels off the toplevel, surfacing `layer_shell_status()`
+in shell settings, shell-side output choice, layer-surface
+text-input/IME, and `get_popup`.
 No real compositor was available in the dev VM (no
 sway/weston), so all of the above is mock-verified, not
 live-compositor-verified — that check is still owed.

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub mod agent;
 pub mod capture;
 pub mod desktop;
+pub mod layer_taskbar;
 pub mod quick;
 pub mod services;
 pub mod settings;

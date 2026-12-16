@@ -40,9 +40,13 @@
 //! buffer release), and pointer/keyboard input is routed by
 //! entered surface into a separate layer event queue
 //! ([`WaylandWindow::poll_layer_event`]) so panel input never
-//! lands in the toplevel. Not wired yet: driving layer surfaces
-//! from the shell binary, text-input/IME on layer surfaces,
-//! popups, and per-output placement choice. Mock-compositor
+//! lands in the toplevel. The shell binary drives its taskbar
+//! through the generic [`Window`] layer methods behind an
+//! explicit opt-in (`CRABBY_SHELL_LAYER_TASKBAR=1`, default
+//! off, ordinary-window fallback). Not wired yet: text-input/
+//! IME on layer surfaces and popups; per-output placement is
+//! available via `create_layer_surface_on_output` but the
+//! shell does not choose an output yet. Mock-compositor
 //! verified only; no real-compositor claim.
 //!
 //! Known limitations, honestly: no cursor
@@ -59,6 +63,7 @@ use crate::layer_shell::{
     self, plan_presentation, route_input_surface, InputRoute, LayerLifecycle, LayerState,
     LayerSurfaceConfig,
 };
+pub use crate::layer_shell::{LayerPresentOutcome, LayerSurfaceEvent};
 use crate::wayland::{
     decode_handshake_event, decode_message, encode_bind, encode_get_registry, encode_sync,
     ArgReader, ArgWriter, Global, HandshakeEvent, IdAllocator, Message, WL_DISPLAY_ID,
@@ -842,32 +847,6 @@ struct PendingRead {
     finish_offer: Option<u32>,
 }
 
-/// Outcome of [`WaylandWindow::present_layer_surface`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerPresentOutcome {
-    /// Buffer attached, damaged and committed.
-    Presented,
-    /// Stored as the pending frame; presented automatically
-    /// once the configure arrives and is acked.
-    DeferredAwaitingConfigure,
-    /// Stored as the pending frame; presented automatically
-    /// when the compositor releases a buffer.
-    DeferredBuffersBusy,
-}
-
-/// One event for a layer surface, kept apart from the toplevel
-/// [`Event`] queue: `layer_surface` is the
-/// `zwlr_layer_surface_v1` id from `create_layer_surface`, and
-/// `event` uses the same unified model (Resize = configured
-/// logical size, ScaleChanged = per-surface scale, mouse/key/
-/// focus routed by entered surface, Close = compositor closed
-/// the layer surface).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerSurfaceEvent {
-    pub layer_surface: u32,
-    pub event: Event,
-}
-
 /// One live `zwlr_layer_surface_v1` on its own `wl_surface`,
 /// created by [`WaylandWindow::create_layer_surface`], with its
 /// own shm buffer pool and per-surface scale state (a panel on
@@ -1270,7 +1249,8 @@ impl WaylandWindow {
             Some(v) => format!(
                 "layer-shell available (zwlr_layer_shell_v1 v{v}); \
                  buffer presentation + input routing wired, \
-                 shell binary not driving it yet"
+                 shell taskbar driving is opt-in \
+                 (CRABBY_SHELL_LAYER_TASKBAR=1)"
             ),
             None => "layer-shell unavailable on this compositor \
                      (GNOME?); shell surfaces fall back to ordinary windows"
@@ -1290,12 +1270,32 @@ impl WaylandWindow {
         &mut self,
         config: LayerSurfaceConfig,
     ) -> Result<u32, PlatformError> {
+        self.create_layer_surface_on_output(config, None)
+    }
+
+    /// Like [`Self::create_layer_surface`], but pinned to one
+    /// bound `wl_output` (`None` = compositor chooses, usually
+    /// the most recently interacted output). An output id we
+    /// never bound is an error, not a silent compositor choice:
+    /// a panel landing on the wrong monitor must be visible.
+    pub fn create_layer_surface_on_output(
+        &mut self,
+        config: LayerSurfaceConfig,
+        output: Option<u32>,
+    ) -> Result<u32, PlatformError> {
         let shell = self.layer_shell.ok_or_else(|| {
             PlatformError::NoDisplay("compositor does not advertise zwlr_layer_shell_v1".into())
         })?;
         config
             .validate(self.layer_shell_version)
             .map_err(PlatformError::NoDisplay)?;
+        if let Some(output) = output {
+            if !self.outputs.contains_key(&output) {
+                return Err(PlatformError::NoDisplay(format!(
+                    "unknown wl_output {output} for layer surface"
+                )));
+            }
+        }
         let wl_surface = self.ids.alloc();
         let mut w = ArgWriter::new();
         w.new_id(wl_surface);
@@ -1338,7 +1338,7 @@ impl WaylandWindow {
             shell,
             layer_surface,
             wl_surface,
-            None,
+            output,
             config.layer,
             &config.namespace,
         ))?;
@@ -1365,6 +1365,68 @@ impl WaylandWindow {
             },
         );
         Ok(layer_surface)
+    }
+
+    /// Reconfigure a live layer surface in place (taskbar
+    /// height / anchor / exclusive-zone / margin / keyboard /
+    /// layer change): validates like creation, refuses a
+    /// namespace change (immutable in the protocol — destroy
+    /// and recreate instead), sends the ordered configure
+    /// requests plus `set_layer` when the layer actually
+    /// changed (version-gated; changing it on v1 errors rather
+    /// than protocol-erroring), then commits with no buffer
+    /// change. The compositor answers with a fresh configure,
+    /// acked by dispatch and queued as a layer `Resize`.
+    pub fn reconfigure_layer_surface(
+        &mut self,
+        layer_surface: u32,
+        config: LayerSurfaceConfig,
+    ) -> Result<(), String> {
+        if self.closed {
+            return Err("wayland connection is closed".into());
+        }
+        let (wl_surface, old_layer, old_namespace, closed) = {
+            let surface = self
+                .layer_surfaces
+                .get(&layer_surface)
+                .ok_or_else(|| format!("unknown layer surface {layer_surface}"))?;
+            (
+                surface.wl_surface,
+                surface.config.layer,
+                surface.config.namespace.clone(),
+                surface.lifecycle.is_closed(),
+            )
+        };
+        if closed {
+            return Err("layer surface is closed; destroy it".into());
+        }
+        if config.namespace != old_namespace {
+            return Err(format!(
+                "layer surface namespace is immutable ({old_namespace:?} -> {:?}); destroy and recreate",
+                config.namespace
+            ));
+        }
+        config.validate(self.layer_shell_version)?;
+        let set_layer = if config.layer != old_layer {
+            Some(layer_shell::encode_set_layer(
+                layer_surface,
+                config.layer,
+                self.layer_shell_version,
+            )?)
+        } else {
+            None
+        };
+        for req in layer_shell::encode_configure_requests(layer_surface, &config) {
+            self.send_best_effort(&req);
+        }
+        if let Some(msg) = set_layer {
+            self.send_best_effort(&msg);
+        }
+        self.send_best_effort(&Message::new(wl_surface, op::SURFACE_COMMIT, Vec::new()));
+        if let Some(surface) = self.layer_surfaces.get_mut(&layer_surface) {
+            surface.config = config;
+        }
+        Ok(())
     }
 
     /// Known scale for one layer surface in 120ths: its own
@@ -3465,6 +3527,37 @@ impl Window for WaylandWindow {
         self.request_offer_text(offer);
     }
 
+    fn layer_shell_version(&self) -> Option<u32> {
+        WaylandWindow::layer_shell_version(self)
+    }
+    fn create_layer_surface(&mut self, config: LayerSurfaceConfig) -> Result<u32, String> {
+        WaylandWindow::create_layer_surface(self, config).map_err(|e| e.to_string())
+    }
+    fn reconfigure_layer_surface(
+        &mut self,
+        layer_surface: u32,
+        config: LayerSurfaceConfig,
+    ) -> Result<(), String> {
+        WaylandWindow::reconfigure_layer_surface(self, layer_surface, config)
+    }
+    fn present_layer_surface(
+        &mut self,
+        layer_surface: u32,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+    ) -> Result<LayerPresentOutcome, String> {
+        WaylandWindow::present_layer_surface(self, layer_surface, framebuffer, width, height)
+    }
+    fn next_layer_event(&mut self) -> Option<LayerSurfaceEvent> {
+        WaylandWindow::next_layer_event(self)
+    }
+    fn layer_surface_scale(&self, layer_surface: u32) -> Option<f32> {
+        WaylandWindow::layer_surface_scale(self, layer_surface)
+    }
+    fn destroy_layer_surface(&mut self, layer_surface: u32) -> bool {
+        WaylandWindow::destroy_layer_surface(self, layer_surface)
+    }
     fn start_file_drag(&mut self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() {
             return false;
@@ -3659,6 +3752,9 @@ mod tests {
         layer_input_rects: Vec<(i32, i32, i32, i32)>,
         layer_viewport_destroyed: bool,
         layer_fractional_destroyed: bool,
+        layer_size: (u32, u32),
+        layer_output: u32,
+        layer_set_layer: Option<u32>,
     }
 
     struct Fake {
@@ -3827,13 +3923,21 @@ mod tests {
                 {
                     self.layer_surface = r.new_id().unwrap();
                     let _wl_surface = r.object().unwrap();
-                    let _output = r.object().unwrap();
+                    let output = r.object().unwrap();
+                    self.state.lock().unwrap().layer_output = output;
                     let _layer = r.uint().unwrap();
                     let namespace = r.string().unwrap().unwrap();
                     self.state.lock().unwrap().layer_namespace = namespace;
                 }
                 (id, layer_shell::SURFACE_SET_ANCHOR) if id == self.layer_surface && id != 0 => {
                     self.state.lock().unwrap().layer_anchor = r.uint().unwrap();
+                }
+                (id, layer_shell::SURFACE_SET_SIZE) if id == self.layer_surface && id != 0 => {
+                    let size = (r.uint().unwrap(), r.uint().unwrap());
+                    self.state.lock().unwrap().layer_size = size;
+                }
+                (id, layer_shell::SURFACE_SET_LAYER) if id == self.layer_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_set_layer = r.uint();
                 }
                 (id, layer_shell::SURFACE_SET_EXCLUSIVE_ZONE)
                     if id == self.layer_surface && id != 0 =>
@@ -4480,6 +4584,45 @@ mod tests {
             win.layer_surface_config(id).unwrap().namespace,
             "crabby-taskbar"
         );
+        // Shell-facing trait surface (what crabby-shell drives
+        // through Box<dyn Window>): version, present, events.
+        assert_eq!(
+            <WaylandWindow as Window>::layer_shell_version(&win),
+            Some(layer_shell::MAX_VERSION)
+        );
+        let frame = vec![0xFF010203u32; 2400 * 60];
+        assert_eq!(
+            <WaylandWindow as Window>::present_layer_surface(&mut win, id, &frame, 2400, 60),
+            Ok(LayerPresentOutcome::Presented)
+        );
+        let mut saw_resize = false;
+        while let Some(ev) = <WaylandWindow as Window>::next_layer_event(&mut win) {
+            assert_eq!(ev.layer_surface, id);
+            saw_resize |= ev.event
+                == Event::Resize {
+                    width: 1920,
+                    height: 48,
+                };
+        }
+        assert!(saw_resize, "configure Resize on the layer queue");
+        // Reconfigure in place: taller taskbar + layer change.
+        let mut taller = LayerSurfaceConfig::taskbar(56);
+        taller.layer = layer_shell::Layer::Overlay;
+        <WaylandWindow as Window>::reconfigure_layer_surface(&mut win, id, taller).unwrap();
+        assert_eq!(win.layer_surface_config(id).unwrap().height, 56);
+        // Namespace is immutable; unknown ids / outputs error.
+        let mut renamed = LayerSurfaceConfig::taskbar(56);
+        renamed.namespace = "crabby-other".into();
+        assert!(win
+            .reconfigure_layer_surface(id, renamed)
+            .unwrap_err()
+            .contains("immutable"));
+        assert!(win
+            .reconfigure_layer_surface(9999, LayerSurfaceConfig::taskbar(56))
+            .is_err());
+        assert!(win
+            .create_layer_surface_on_output(LayerSurfaceConfig::notifications(360, 600), Some(9999))
+            .is_err());
         assert!(win.destroy_layer_surface(id));
         assert!(!win.destroy_layer_surface(id), "second destroy is a no-op");
         // Let the mock observe ack + destroy before dropping.
@@ -4496,9 +4639,15 @@ mod tests {
             state.layer_anchor,
             layer_shell::Anchor::BOTTOM.bits() | 4 | 8
         );
-        assert_eq!(state.layer_exclusive_zone, 48);
         assert_eq!(state.layer_acked_serial, 77);
         assert!(state.layer_destroyed);
+        // Reconfigure reached the mock: new size, exclusive
+        // zone follows the taller bar, set_layer overlay (3),
+        // and the surface was compositor-placed (output null).
+        assert_eq!(state.layer_size, (0, 56));
+        assert_eq!(state.layer_exclusive_zone, 56);
+        assert_eq!(state.layer_set_layer, Some(3));
+        assert_eq!(state.layer_output, 0);
     }
 
     #[test]
