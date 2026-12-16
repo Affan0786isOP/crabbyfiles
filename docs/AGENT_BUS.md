@@ -99,11 +99,34 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Undo ids.** Undoable mutations return `undo_id`;
   `bus.undo {"undo_id": "undo-3"}` reverses exactly that
   mutation. Undo needs the original action's grant and, where
-  the original needed confirmation, confirmation again. Files
-  undo trashes copies instead of deleting; sensitive clipboard
-  entries are never retained for undo; a few actions are honestly
-  not undoable (`calculator.clear_history`, `clock.add_timer`,
-  `paint.export`) and say so in the result `note`.
+  the original needed confirmation, confirmation again. Tokens
+  are bound to the exact mutation: they capture the previous
+  value or a bounded snapshot (never assume the old value was
+  simply the negation), and undo refuses when the state has
+  moved on in a way that would revert the wrong object (a
+  different tab, a later search/quick-settings/device action,
+  an editor tab edited since). Coverage spans files,
+  calculator (memory, cleared history), clock (alarms,
+  timers), clipboard, paint, terminal/editor/viewer session
+  state (editor save restores captured prior contents up to
+  4 MiB), browser (tabs, navigation, bookmarks, history),
+  mail (read/flag/move/trash/draft/queue), calendar and notes
+  (full snapshot restore), media (queue/playlist/library),
+  pdf (page, annotations), archive (extract-skip and new
+  archives delete exactly what was written), backup (created
+  snapshot), store install, shell/notifications (dismissed or
+  cleared items restored from snapshot), launcher pins,
+  widgets, wm placement/focus/layout/state, search and
+  devmgr (newest-action-bound), diskmgr mount/unmount,
+  eventviewer view, and services start/stop/enable/disable.
+  Honestly not undoable, and saying so in the result `note`:
+  replaced archive files, pruned backup snapshots, cleared
+  browsing data, cancelled downloads, store uninstall (needs a
+  verified artifact), service restart, discarded dirty editor
+  tabs, killed processes, closed terminal sessions, plan-only
+  firewall/recovery requests, and cleared clipboard history
+  (possibly sensitive entries are never retained for undo).
+  Files undo trashes copies instead of deleting.
 
 Defense in depth: the per-app facades keep their own permission
 checks and audit; the core file policy (granted roots, no
@@ -192,7 +215,41 @@ adapter and the agent crate does not depend on the lock/login
 crates: no `lock.*`/`login.*` action, unlock, or credential
 verb exists in this registry.
 
-## Host options (both binaries)
+## Live app hosting and the GUI approval window
+
+By default the standalone binaries register demo/empty app
+facades. `--live` hosts the real suite stores instead: clock
+alarms, clipboard history (sensitive entries still withheld
+from the file), browser profile (history/bookmarks/downloads/
+privacy/session), mail, calendar, notes, and settings
+(merge-save to the shared settings file; system writes stay
+off) are loaded at startup and persisted after every
+successful mutation and undo, in the same formats/locations
+the GUI apps use (env overrides `CRABBY_CLOCK_STORE`,
+`CRABBY_CLIPBOARD_STORE`, `CRABBY_NOTES_STORE`,
+`CRABBY_CALENDAR_STORE`). `--live-dir DIR` puts every store
+under one directory (implies `--live`; portable installs and
+tests). A corrupt existing store refuses startup rather than
+being overwritten with empty state, and live stores must sit
+outside every granted file root so an agent cannot read or
+trash the host's own stores through `files.*`. Persistence
+failure after a mutation is a `persist_warning` on the
+result, not an error: the mutation already happened and its
+undo token stays valid. Apps with no store of their own stay
+session-only and are labelled as such at startup:
+calculator, paint, terminal, text editor, image viewer,
+media, pdf, archive, backup, store, shell, notifications,
+search, quicksettings, widgets, wm. Files always operate on
+the real filesystem under granted roots.
+
+`crabby-agent-host` is the GUI form: the same host options,
+live hosting on by default (`--no-live` opts out), MCP stdio
+on a side thread, and a native approval window (own UI
+engine; Light/Dark/Glass) where confirmation-gated mutations
+wait with their exact plan and arguments for a human
+Approve/Deny. See [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
+
+## Host options (all binaries)
 
 ```text
 --root-ro DIR / --root-rw DIR   file roots (repeatable)
@@ -217,6 +274,8 @@ verb exists in this registry.
 --trash-dir DIR                 agent trash directory
 --export-root DIR               confine paint.export (default: first --root-rw)
 --actor NAME                    audit actor name
+--live                          host the real suite app stores (load + persist)
+--live-dir DIR                  live stores under DIR (implies --live)
 --allow-history                 browser history reads (audited)
 --allow-mail-body               mail body reads (audited)
 --allow-mail-queue              queue drafts to Outbox (never sends)
@@ -353,16 +412,15 @@ registry with grant state; `crabby-agent call <action> '<json>'
 - Not an OS sandbox; it constrains callers whose only surface is
   these actions. Same-user processes that can read the IPC token
   file are trusted to *ask*; session grants and host approval
-  still decide. No GUI approval prompt is wired yet — the
-  approver hook exists; the stdio binary offers pending-expire
-  by default or explicit `--preapprove-confirmations`.
-- Suite app state in the standalone binaries is session-local
-  (empty clock/clipboard/terminal/editor/viewer, fresh canvas,
-  live process snapshot; empty P1 mail/calendar/notes/media/
-  backup state, sample PDF/archive documents, no store key):
-  the bus is ready to be hosted inside the running suite apps,
-  which own real state. Files actions operate on real granted
-  roots today.
+  still decide. The headless stdio binary offers pending-expire
+  by default or explicit `--preapprove-confirmations`;
+  `crabby-agent-host` is the GUI approval window.
+- Without `--live`, suite app state in the standalone binaries
+  is session-local demo/empty state. With `--live`, the stored
+  apps above are real and persisted; the session-only list in
+  the live-hosting section is exact, not aspirational. The bus
+  can still be hosted inside the running suite apps, which own
+  their in-memory state.
 - One registry, serialized calls: audit sequence and undo order
   are total. IPC handles one request per connection.
 - No MCP resources/prompts/sampling yet; tools only.

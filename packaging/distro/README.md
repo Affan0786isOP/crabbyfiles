@@ -9,8 +9,8 @@ dry-run Calamares-style prototype (see
 ## What is in the image
 
 - **Full suite** (`packaging/suite-apps.tsv` is the single source
-  of truth for every installer, 38 binaries): CrabbyFiles core,
-  the 14 everyday apps, the 14 system tools (including the
+  of truth for every installer, 39 binaries): CrabbyFiles core,
+  the 14 everyday apps, the 15 system tools (including the
   headless `crabby-agent`/`crabby-agent-mcp` CLI/MCP rows,
   `NoDisplay`/`Terminal=true`), and the 9-row shell
   layer (Crabby Shell plus launcher, notifications, quick

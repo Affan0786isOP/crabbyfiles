@@ -357,6 +357,28 @@ impl Player {
         self.order.push(qi);
     }
 
+    /// Restore a previously snapshotted queue (agent undo):
+    /// play order is the queue order starting at `current_id`
+    /// when present, playback paused so undo never surprises
+    /// the user with sound. Position resets to the track start.
+    pub fn restore_queue(&mut self, ids: Vec<u64>, current_id: Option<u64>) {
+        self.stop();
+        self.queue = ids;
+        let start = current_id
+            .and_then(|id| self.queue.iter().position(|q| *q == id))
+            .unwrap_or(0);
+        self.order = (0..self.queue.len()).collect();
+        if start > 0 && start < self.queue.len() {
+            self.order.rotate_left(start);
+        }
+        self.cursor = if self.order.is_empty() { None } else { Some(0) };
+        self.history.clear();
+        self.position_secs = 0.0;
+        if self.cursor.is_some() {
+            self.state = PlaybackState::Paused;
+        }
+    }
+
     pub fn clear_queue(&mut self) {
         self.stop();
         self.queue.clear();

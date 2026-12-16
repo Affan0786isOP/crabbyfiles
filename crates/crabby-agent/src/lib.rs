@@ -24,6 +24,7 @@ pub mod bus;
 pub mod host;
 pub mod ipc;
 pub mod json;
+pub mod live;
 pub mod mcp;
 pub mod shell_apps;
 pub mod ttev;
@@ -86,6 +87,12 @@ pub struct HostOptions {
     pub trash_dir: Option<PathBuf>,
     pub export_root: Option<PathBuf>,
     pub actor: String,
+    /// Live app hosting: load/persist the real suite app
+    /// stores instead of demo/empty facades (see `live`).
+    pub live: bool,
+    /// Put every live store under this directory (implies
+    /// `live`); otherwise env/GUI-default locations are used.
+    pub live_dir: Option<PathBuf>,
     /// Sensitive P1 facade surfaces (history, bodies, text,
     /// overwrite, prune, scan, store key). Default: all off.
     pub p1: apps_p1::P1Options,
@@ -138,6 +145,11 @@ impl HostOptions {
                 "--trash-dir" => opts.trash_dir = Some(value(&opts)?.into()),
                 "--export-root" => opts.export_root = Some(value(&opts)?.into()),
                 "--actor" => opts.actor = value(&opts)?,
+                "--live" => opts.live = true,
+                "--live-dir" => {
+                    opts.live = true;
+                    opts.live_dir = Some(value(&opts)?.into());
+                }
                 "--allow-history" => opts.p1.allow_history = true,
                 "--allow-mail-body" => opts.p1.allow_mail_body = true,
                 "--allow-mail-queue" => opts.p1.allow_mail_queue = true,
@@ -233,18 +245,48 @@ impl HostOptions {
         if p1.archive_root.is_none() {
             p1.archive_root = export_root.clone();
         }
-        apps::register_suite(
-            &mut registry,
-            apps::SuiteHostOptions {
-                actor: self.actor.clone(),
-                policy,
-                trash_dir,
-                export_root,
-                ttev: caps,
-                p1,
-                now_unix: now_unix(),
-            },
-        )?;
+        let suite_options = apps::SuiteHostOptions {
+            actor: self.actor.clone(),
+            policy,
+            trash_dir,
+            export_root,
+            ttev: caps,
+            p1,
+            now_unix: now_unix(),
+        };
+        if self.live {
+            let paths = live::LivePaths::resolve(self.live_dir.as_deref())
+                .map_err(|e| BusError::Failed { reason: e })?;
+            // Live stores are the user's real app data: never
+            // let a granted file root cover them, or the agent
+            // could read/trash its own host's stores through
+            // files.* (same rule as the audit file above).
+            let mut roots: Vec<PathBuf> = self
+                .read_only_roots
+                .iter()
+                .chain(self.read_write_roots.iter())
+                .cloned()
+                .collect();
+            if let Some(export) = &suite_options.export_root {
+                roots.push(export.clone());
+            }
+            for (app, store) in paths.stores() {
+                validate_audit_file_outside_roots(&store, &roots).map_err(|e| {
+                    BusError::Failed {
+                        reason: format!(
+                            "live {app} store {} is inside a granted root ({e});                              narrow the roots or pass --live-dir outside them",
+                            store.display()
+                        ),
+                    }
+                })?;
+            }
+            let report = live::register_live_suite(&mut registry, suite_options, &paths)?;
+            for line in report.summary_lines() {
+                eprintln!("crabby-agent live: {line}");
+            }
+        } else {
+            apps::register_suite(&mut registry, suite_options)?;
+        }
         for grant in &self.grants {
             registry.grant(grant.clone());
         }
@@ -304,6 +346,8 @@ pub fn usage() -> &'static str {
      \x20 --trash-dir DIR      agent trash directory\n\
      \x20 --export-root DIR    confine paint.export here (default: first --root-rw)\n\
      \x20 --actor NAME         actor name recorded in audit\n\
+     \x20 --live               host the real suite app stores (load + persist on mutation)\n\
+     \x20 --live-dir DIR       live stores under DIR (implies --live; portable/tests)\n\
      \x20 --allow-history      enable browser history reads (audited)\n\
      \x20 --allow-mail-body    enable mail body reads (audited)\n\
      \x20 --allow-mail-queue   enable queueing drafts to Outbox (never sends)\n\

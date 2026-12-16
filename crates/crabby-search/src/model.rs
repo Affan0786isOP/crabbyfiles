@@ -194,7 +194,7 @@ pub struct ScoredItem {
 
 // ---------- provider trait ----------
 
-pub trait Provider {
+pub trait Provider: Send {
     fn id(&self) -> &'static str;
     fn label(&self) -> &'static str;
     fn category(&self) -> Category;

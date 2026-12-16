@@ -835,8 +835,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         )
     } else {
         (
-            "WAV/FLAC decode in pure",
-            "Rust; MP3/Vorbis/Opus indexed only.",
+            "WAV/FLAC/Vorbis decode in",
+            "pure Rust; MP3/Opus indexed.",
             "Label shows output path.",
         )
     };

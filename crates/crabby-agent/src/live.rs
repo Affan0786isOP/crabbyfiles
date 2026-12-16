@@ -1,0 +1,852 @@
+//! Live app hosting: the MCP/approval host owns the *real*
+//! suite app state instead of the demo/empty facades
+//! [`crate::apps::register_suite`] registers.
+//!
+//! What "live" means here, app by app:
+//!
+//! - **Persisted stores, loaded at startup and saved after
+//!   every successful mutation/undo** (via
+//!   [`crate::bus::SemanticApp::persist`]): clock alarms,
+//!   clipboard history, calendar, notes, mail, and the browser
+//!   profile (history/bookmarks/downloads/privacy/session).
+//!   Each uses the GUI app's own file format and, where the GUI
+//!   app has one, its own default location / env override
+//!   (`CRABBY_CLOCK_STORE`, `CRABBY_CLIPBOARD_STORE`,
+//!   `CRABBY_NOTES_STORE`, `CRABBY_BROWSER_PROFILE`,
+//!   `CRABBY_MAIL_DATA_DIR`). Clock/clipboard/calendar/notes
+//!   GUI apps only persist when launched with `--store`, so the
+//!   host gives them a stable per-user home under
+//!   `crabby-agent/live/`; point the GUI app's `--store` (or
+//!   env var) at the same file to share state with it.
+//!   `--live-dir DIR` puts every store under one directory
+//!   (portable runs, tests) and ignores env/default locations.
+//! - **Settings** load from and merge-save to the shared
+//!   settings file (system writes stay off; the shell applies).
+//! - **Files** operate on the real filesystem under the host's
+//!   granted roots, as before. Devmgr/diskmgr/eventviewer/
+//!   services/firewall/security/recovery already had live
+//!   system adapters; launcher reads the real suite registry.
+//! - **Session-only** (no store exists to load): calculator,
+//!   paint canvas, terminal, task manager (live processes),
+//!   text editor, image viewer, media library, pdf document,
+//!   archive, backup, store, shell/notifications/search/
+//!   quicksettings/widgets/wm models. These start empty/sample
+//!   exactly as in the demo registry and are labelled as such
+//!   in the [`LiveReport`]; the host does not pretend otherwise.
+//!
+//! A store file that exists but does not parse refuses
+//! startup: the host must never silently replace the user's
+//! real data with an empty store and then save over it. A
+//! missing file is a fresh store, created on first mutation.
+//!
+//! [`SharedHost`] is the concurrency shape the GUI approval
+//! window uses: one [`Host`] behind a mutex, an approver that
+//! defers every confirmation into an inbox the GUI renders,
+//! and MCP served on another thread locking per message. The
+//! agent channel still cannot reach approval: the inbox and
+//! `approve`/`deny` are host-side only.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::apps::{CalculatorApp, ClipboardApp, ClockApp, FilesApp, PaintApp, SuiteHostOptions};
+use crate::apps_p1::{
+    ArchiveApp, BackupApp, BrowserApp, CalendarApp, MailApp, MediaApp, NotesApp, PdfApp, StoreApp,
+};
+use crate::bus::{BusError, Registry};
+use crate::host::{ApprovalDecision, ApprovalRequest, Host, HostError, SessionId};
+use crate::json::Json;
+
+/// Store locations for the persisted live apps.
+#[derive(Clone, Debug)]
+pub struct LivePaths {
+    pub clock: PathBuf,
+    pub clipboard: PathBuf,
+    pub calendar: PathBuf,
+    pub notes: PathBuf,
+    pub mail: PathBuf,
+    pub browser_profile: PathBuf,
+}
+
+impl LivePaths {
+    /// Every store under one directory (explicit `--live-dir`).
+    pub fn under(dir: &Path) -> LivePaths {
+        LivePaths {
+            clock: dir.join("clock-alarms.txt"),
+            clipboard: dir.join("clipboard-history.txt"),
+            calendar: dir.join("calendar.crabby"),
+            notes: dir.join("notes.crabby"),
+            mail: dir.join("mailbox.json"),
+            browser_profile: dir.join("browser-profile"),
+        }
+    }
+
+    /// Resolve store locations: explicit directory wins;
+    /// otherwise each app's env override / GUI default, with
+    /// clock/clipboard/calendar/notes under the per-user
+    /// `crabby-agent/live/` directory.
+    pub fn resolve(live_dir: Option<&Path>) -> Result<LivePaths, String> {
+        if let Some(dir) = live_dir {
+            return Ok(LivePaths::under(dir));
+        }
+        let base = default_live_dir().ok_or_else(|| {
+            "no per-user data directory for live stores; pass --live-dir".to_string()
+        })?;
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Ok(LivePaths {
+            clock: env_path("CRABBY_CLOCK_STORE").unwrap_or_else(|| base.join("clock-alarms.txt")),
+            clipboard: env_path("CRABBY_CLIPBOARD_STORE")
+                .unwrap_or_else(|| base.join("clipboard-history.txt")),
+            calendar: env_path("CRABBY_CALENDAR_STORE")
+                .unwrap_or_else(|| base.join("calendar.crabby")),
+            notes: env_path("CRABBY_NOTES_STORE").unwrap_or_else(|| base.join("notes.crabby")),
+            mail: crabby_mail::store_path_in(&crabby_mail::app_data_dir()),
+            browser_profile: crabby_browser::profile_dir()
+                .unwrap_or_else(|| base.join("browser-profile")),
+        })
+    }
+
+    /// `(app, path)` for every persisted store, for display
+    /// and for the granted-roots safety check.
+    pub fn stores(&self) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("clock", self.clock.clone()),
+            ("clipboard", self.clipboard.clone()),
+            ("calendar", self.calendar.clone()),
+            ("notes", self.notes.clone()),
+            ("mail", self.mail.clone()),
+            ("browser", self.browser_profile.clone()),
+        ]
+    }
+}
+
+/// Per-user live-store home: beside the default audit log
+/// (`$XDG_DATA_HOME/crabby-agent/live`, `%LOCALAPPDATA%\
+/// CrabbyAgent\live`, `~/Library/Application Support/
+/// CrabbyAgent/live`).
+pub fn default_live_dir() -> Option<PathBuf> {
+    crate::default_audit_file().and_then(|audit| audit.parent().map(|p| p.join("live")))
+}
+
+/// What the live host actually loaded, for the operator/GUI.
+/// Counts are real loaded records; `session_only` names the
+/// apps with no store to load, honestly.
+#[derive(Clone, Debug, Default)]
+pub struct LiveReport {
+    pub loaded: Vec<(String, String)>,
+    pub session_only: Vec<&'static str>,
+}
+
+impl LiveReport {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .loaded
+            .iter()
+            .map(|(app, what)| format!("{app}: {what}"))
+            .collect();
+        lines.push(format!(
+            "session-only (no store): {}",
+            self.session_only.join(", ")
+        ));
+        lines
+    }
+}
+
+fn load_or_fresh<T>(
+    path: &Path,
+    what: &str,
+    fresh: impl FnOnce() -> T,
+    load: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, BusError> {
+    if path.exists() {
+        load(path).map_err(|e| BusError::Failed {
+            reason: format!(
+                "live {what} store {} exists but cannot be loaded ({e}); \
+                 refusing to start rather than overwrite it with an empty store",
+                path.display()
+            ),
+        })
+    } else {
+        Ok(fresh())
+    }
+}
+
+/// Register the full suite with live state. Same action
+/// surface and grants model as
+/// [`crate::apps::register_suite`]; only the backing state
+/// differs.
+pub fn register_live_suite(
+    registry: &mut Registry,
+    options: SuiteHostOptions,
+    paths: &LivePaths,
+) -> Result<LiveReport, BusError> {
+    let mut report = LiveReport::default();
+
+    registry.register(Box::new(FilesApp::new(
+        &options.actor,
+        options.policy,
+        options.trash_dir,
+    )?));
+    registry.register(Box::new(CalculatorApp::new(
+        crabby_calculator::Calculator::new(),
+    )));
+
+    let alarms = load_or_fresh(&paths.clock, "clock", Vec::new, crabby_clock::load_alarms)?;
+    report.loaded.push((
+        "clock".into(),
+        format!("{} alarm(s) from {}", alarms.len(), paths.clock.display()),
+    ));
+    registry.register(Box::new(
+        ClockApp::new(alarms, Vec::new(), 0).with_store(paths.clock.clone()),
+    ));
+
+    let history = load_or_fresh(
+        &paths.clipboard,
+        "clipboard",
+        || crabby_clipboard::History::new(200),
+        crabby_clipboard::load_history,
+    )?;
+    report.loaded.push((
+        "clipboard".into(),
+        format!(
+            "{} entr(ies) from {}",
+            history.entries.len(),
+            paths.clipboard.display()
+        ),
+    ));
+    registry.register(Box::new(
+        ClipboardApp::new(history, false).with_store(paths.clipboard.clone()),
+    ));
+
+    registry.register(Box::new(PaintApp::new(
+        crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
+        options.export_root,
+    )));
+    crate::ttev::register_ttev(registry, &options.ttev);
+
+    // P1 apps: browser/mail/calendar/notes live, the rest as
+    // in register_p1 (no store exists for them yet).
+    let p1 = &options.p1;
+    let profile = if paths.browser_profile.exists() {
+        crabby_browser::Profile::load_from(&paths.browser_profile).map_err(|e| {
+            BusError::Failed {
+                reason: format!(
+                    "live browser profile {} cannot be loaded ({e}); refusing to start",
+                    paths.browser_profile.display()
+                ),
+            }
+        })?
+    } else {
+        crabby_browser::Profile::default()
+    };
+    report.loaded.push((
+        "browser".into(),
+        format!(
+            "{} history entr(ies), {} bookmark(s) from {}",
+            profile.history.len(),
+            profile.bookmarks.len(),
+            paths.browser_profile.display()
+        ),
+    ));
+    registry.register(Box::new(
+        BrowserApp::new(
+            profile.session.unwrap_or_default(),
+            profile.history,
+            profile.bookmarks,
+            profile.downloads,
+            profile.privacy,
+            p1.allow_history,
+        )
+        .with_profile_dir(paths.browser_profile.clone()),
+    ));
+
+    let mail = load_or_fresh(
+        &paths.mail,
+        "mail",
+        crabby_mail::MailStore::new,
+        crabby_mail::MailStore::load_from_path,
+    )?;
+    report.loaded.push((
+        "mail".into(),
+        format!(
+            "{} account(s), {} message(s) from {}",
+            mail.accounts.len(),
+            mail.messages.len(),
+            paths.mail.display()
+        ),
+    ));
+    registry.register(Box::new(
+        MailApp::new(mail, p1.allow_mail_body, p1.allow_mail_queue).with_store(paths.mail.clone()),
+    ));
+
+    let calendar = load_or_fresh(
+        &paths.calendar,
+        "calendar",
+        crabby_calendar::CalendarStore::new,
+        |p| crabby_calendar::load_store(p).map_err(|e| e.to_string()),
+    )?;
+    report.loaded.push((
+        "calendar".into(),
+        format!(
+            "{} calendar(s), {} event(s) from {}",
+            calendar.calendars.len(),
+            calendar.events.len(),
+            paths.calendar.display()
+        ),
+    ));
+    registry.register(Box::new(
+        CalendarApp::new(calendar, p1.allow_calendar_details).with_store(paths.calendar.clone()),
+    ));
+
+    let notes = load_or_fresh(&paths.notes, "notes", crabby_notes::Store::new, |p| {
+        crabby_notes::load_store(p).map_err(|e| e.to_string())
+    })?;
+    report.loaded.push((
+        "notes".into(),
+        format!(
+            "{} notebook(s), {} note(s) from {}",
+            notes.notebooks.len(),
+            notes.notes.len(),
+            paths.notes.display()
+        ),
+    ));
+    registry.register(Box::new(
+        NotesApp::new(notes, p1.allow_notes_body).with_store(paths.notes.clone()),
+    ));
+
+    registry.register(Box::new(MediaApp::new(
+        crabby_media::Library::new(),
+        p1.allow_media_scan,
+    )));
+    registry.register(Box::new(PdfApp::new(
+        crabby_pdf::Document::sample(),
+        crabby_pdf::AnnotationStore::new(),
+        None,
+        p1.allow_pdf_text,
+    )));
+    registry.register(Box::new(ArchiveApp::new(
+        crabby_archive::sample_archive(),
+        p1.archive_root.clone(),
+        p1.allow_archive_content,
+        p1.allow_overwrite,
+    )));
+    registry.register(Box::new(BackupApp::new(
+        Vec::new(),
+        p1.allow_overwrite,
+        p1.allow_backup_prune,
+    )));
+    registry.register(Box::new(StoreApp::new(
+        p1.store_pinned_key,
+        &p1.store_channel,
+    )));
+
+    crate::shell_apps::register_shell_suite_live(registry, &options.actor);
+    report.loaded.push((
+        "settings".into(),
+        format!(
+            "shared settings file {} (merge-save on mutation)",
+            crabby_shell::settings::Settings::file_path().display()
+        ),
+    ));
+    report.session_only = vec![
+        "calculator",
+        "paint",
+        "terminal",
+        "text_editor",
+        "image_viewer",
+        "media",
+        "pdf",
+        "archive",
+        "backup",
+        "store",
+        "shell",
+        "notifications",
+        "search",
+        "quicksettings",
+        "widgets",
+        "wm",
+    ];
+    Ok(report)
+}
+
+/// One [`Host`] shared between a transport thread (MCP stdio)
+/// and the GUI approval window. Confirmations defer into an
+/// inbox; the GUI lists them and calls [`SharedHost::approve`]
+/// / [`SharedHost::deny`]. Nothing agent-facing can reach
+/// those methods — they exist only on this host-side type.
+#[derive(Clone)]
+pub struct SharedHost {
+    host: Arc<Mutex<Host>>,
+    inbox: Arc<Mutex<Vec<ApprovalRequest>>>,
+}
+
+impl SharedHost {
+    /// Wrap a host, installing the deferring approver. Any
+    /// approver the host already had is replaced: with a GUI
+    /// attached, the human in the window is the approver.
+    pub fn new(mut host: Host) -> SharedHost {
+        let inbox: Arc<Mutex<Vec<ApprovalRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&inbox);
+        host.set_approver(Box::new(move |request| {
+            if let Ok(mut queue) = capture.lock() {
+                queue.push(request.clone());
+            }
+            ApprovalDecision::Defer
+        }));
+        SharedHost {
+            host: Arc::new(Mutex::new(host)),
+            inbox,
+        }
+    }
+
+    pub fn open_session(
+        &self,
+        actor: impl Into<String>,
+        grants: Vec<String>,
+    ) -> Result<SessionId, HostError> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .open_session(actor, grants)
+    }
+
+    /// Confirmations awaiting a GUI decision, oldest first.
+    /// Expired entries are pruned (their tokens can no longer
+    /// execute; the agent must re-request).
+    pub fn pending_requests(&self, now_unix: i64) -> Vec<ApprovalRequest> {
+        let mut queue = self.inbox.lock().expect("inbox mutex poisoned");
+        queue.retain(|r| now_unix <= r.expires_at);
+        queue.clone()
+    }
+
+    pub fn pending_count(&self, now_unix: i64) -> usize {
+        self.pending_requests(now_unix).len()
+    }
+
+    /// Approve one inbox entry by its token handle. The agent
+    /// still has to re-present the token to execute, exactly
+    /// once, before expiry.
+    pub fn approve(&self, token: &str, now_unix: i64) -> Result<(), HostError> {
+        let result = self
+            .host
+            .lock()
+            .expect("host mutex poisoned")
+            .approve(token, now_unix);
+        if result.is_ok() {
+            self.drop_from_inbox(token);
+        }
+        result
+    }
+
+    pub fn deny(&self, token: &str, now_unix: i64) -> Result<(), HostError> {
+        let result = self
+            .host
+            .lock()
+            .expect("host mutex poisoned")
+            .deny(token, now_unix);
+        if result.is_ok() {
+            self.drop_from_inbox(token);
+        }
+        result
+    }
+
+    fn drop_from_inbox(&self, token: &str) {
+        if let Ok(mut queue) = self.inbox.lock() {
+            queue.retain(|r| r.token.as_str() != token);
+        }
+    }
+
+    /// Handle one MCP JSON-RPC message, locking the host for
+    /// just that message so the GUI stays responsive between
+    /// agent calls (and can approve while the agent waits to
+    /// re-present its token).
+    pub fn handle_mcp_message(
+        &self,
+        session: &SessionId,
+        msg: &Json,
+        now_unix: i64,
+    ) -> Option<Json> {
+        let mut host = self.host.lock().expect("host mutex poisoned");
+        crate::mcp::handle_message(&mut host, session, msg, now_unix)
+    }
+
+    /// Serve MCP stdio until EOF. Intended for a dedicated
+    /// thread beside the GUI event loop; stdout is
+    /// protocol-only.
+    pub fn serve_mcp_stdio<R: BufRead, W: Write>(
+        &self,
+        session: &SessionId,
+        mut input: R,
+        mut output: W,
+        now: &dyn Fn() -> i64,
+    ) -> std::io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = match Json::parse(trimmed) {
+                Ok(msg) => self.handle_mcp_message(session, &msg, now()),
+                Err(e) => Some(Json::obj(vec![
+                    ("jsonrpc", Json::s("2.0")),
+                    ("id", Json::Null),
+                    (
+                        "error",
+                        Json::obj(vec![
+                            ("code", Json::Num(-32700.0)),
+                            ("message", Json::s(format!("parse error: {e}"))),
+                        ]),
+                    ),
+                ])),
+            };
+            if let Some(response) = response {
+                writeln!(output, "{}", response.to_string_compact())?;
+                output.flush()?;
+            }
+        }
+    }
+
+    /// Audit trail + descriptors for the GUI status pane.
+    pub fn audit_tail(&self, max: usize) -> Vec<String> {
+        let host = self.host.lock().expect("host mutex poisoned");
+        let log = host.registry().audit_log();
+        log.iter()
+            .rev()
+            .take(max)
+            .map(|e| {
+                format!(
+                    "{} {} {} {}",
+                    e.actor,
+                    e.action_id,
+                    e.outcome.label(),
+                    e.detail
+                )
+            })
+            .collect()
+    }
+
+    pub fn action_count(&self) -> usize {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .descriptors()
+            .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::CallOptions;
+    use crate::HostOptions;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-live-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn live_options(dir: &Path) -> HostOptions {
+        HostOptions {
+            actor: "agent".into(),
+            grants: vec!["*".into()],
+            live: true,
+            live_dir: Some(dir.to_path_buf()),
+            no_audit_file: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_notes_mutation_persists_and_reloads() {
+        let dir = temp_dir("notes");
+        let opts = live_options(&dir);
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        let created = registry
+            .call(
+                "agent",
+                "notes.create_note",
+                &Json::obj(vec![
+                    ("title", Json::s("Live note")),
+                    ("body", Json::s("persisted by the host")),
+                ]),
+                CallOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        assert!(created.get("id").is_some(), "{created:?}");
+        // The store file exists on disk with the note in it.
+        let store_path = dir.join("notes.crabby");
+        let text = std::fs::read_to_string(&store_path).unwrap();
+        assert!(text.contains("Live note"), "{text}");
+        // A fresh live registry (host restart) sees the note.
+        let mut registry2 = opts.build_registry().unwrap();
+        let listed = registry2
+            .call(
+                "agent",
+                "notes.list_notes",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1_700_000_100,
+            )
+            .unwrap();
+        assert!(
+            listed.to_string_compact().contains("Live note"),
+            "{listed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_clock_alarm_persists_and_undo_persists() {
+        let dir = temp_dir("clock");
+        let opts = live_options(&dir);
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        let added = registry
+            .call(
+                "agent",
+                "clock.add_alarm",
+                &Json::obj(vec![
+                    ("label", Json::s("Wake")),
+                    ("hour", Json::Num(7.0)),
+                    ("minute", Json::Num(30.0)),
+                ]),
+                CallOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        let undo_id = added
+            .get("undo_id")
+            .and_then(Json::as_str)
+            .expect("alarm add returns an undo token")
+            .to_string();
+        assert!(std::fs::read_to_string(dir.join("clock-alarms.txt"))
+            .unwrap()
+            .contains("Wake"));
+        registry
+            .call(
+                "agent",
+                "bus.undo",
+                &Json::obj(vec![("undo_id", Json::s(undo_id))]),
+                CallOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+                1_700_000_100,
+            )
+            .unwrap();
+        // Undo persisted too: a restarted host has no alarm.
+        let mut registry2 = opts.build_registry().unwrap();
+        let listed = registry2
+            .call(
+                "agent",
+                "clock.list_alarms",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1_700_000_200,
+            )
+            .unwrap();
+        assert!(!listed.to_string_compact().contains("Wake"), "{listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_live_store_refuses_startup() {
+        let dir = temp_dir("corrupt");
+        std::fs::write(dir.join("notes.crabby"), "not a notes store").unwrap();
+        let opts = live_options(&dir);
+        let err = match opts.build_registry() {
+            Ok(_) => panic!("corrupt store must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("refusing to start"), "{err}");
+        // The corrupt file is untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.crabby")).unwrap(),
+            "not a notes store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_host_defers_to_inbox_and_approves() {
+        let dir = temp_dir("shared");
+        let opts = live_options(&dir);
+        let host = opts.build_host().unwrap();
+        let shared = SharedHost::new(host);
+        let session = shared.open_session("agent", vec!["*".into()]).unwrap();
+        let now = 1_700_000_000;
+        // Confirmation-gated mutation via MCP: defers to inbox.
+        let msg = Json::parse(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notes__create_note","arguments":{"title":"Approved in GUI","body":"x"}}}"#,
+        )
+        .unwrap();
+        let resp = shared.handle_mcp_message(&session, &msg, now).unwrap();
+        let text = resp.to_string_compact();
+        assert!(text.contains("needs_confirmation"), "{text}");
+        let pending = shared.pending_requests(now);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action_id, "notes.create_note");
+        let token = pending[0].token.as_str().to_string();
+        // GUI approves; agent re-presents the token and it runs.
+        shared.approve(&token, now + 1).unwrap();
+        assert_eq!(shared.pending_count(now + 1), 0);
+        let msg2 = Json::parse(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"notes__create_note","arguments":{{"title":"Approved in GUI","body":"x","_confirmation_token":"{token}"}}}}}}"#
+        ))
+        .unwrap();
+        let resp2 = shared.handle_mcp_message(&session, &msg2, now + 2).unwrap();
+        let text2 = resp2.to_string_compact();
+        assert!(text2.contains("undo_id"), "{text2}");
+        assert!(std::fs::read_to_string(dir.join("notes.crabby"))
+            .unwrap()
+            .contains("Approved in GUI"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn demo_registry() -> crate::bus::Registry {
+        let opts = HostOptions {
+            actor: "agent".into(),
+            grants: vec!["*".into()],
+            no_audit_file: true,
+            ..Default::default()
+        };
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        registry
+    }
+
+    fn call(registry: &mut crate::bus::Registry, action: &str, args: Json) -> Json {
+        registry
+            .call(
+                "agent",
+                action,
+                &args,
+                CallOptions {
+                    confirmed: true,
+                    ..Default::default()
+                },
+                1_700_000_000,
+            )
+            .unwrap_or_else(|e| panic!("{action}: {e:?}"))
+    }
+
+    fn undo(registry: &mut crate::bus::Registry, result: &Json) -> Json {
+        let id = result
+            .get("undo_id")
+            .and_then(Json::as_str)
+            .unwrap_or_else(|| panic!("no undo_id in {result:?}"))
+            .to_string();
+        call(
+            registry,
+            "bus.undo",
+            Json::obj(vec![("undo_id", Json::s(id))]),
+        )
+    }
+
+    #[test]
+    fn undo_tokens_across_suite_facades() {
+        let mut r = demo_registry();
+        // Widgets: add -> undo removes; remove -> undo restores.
+        let added = call(
+            &mut r,
+            "widgets.add_widget",
+            Json::obj(vec![("kind", Json::s("clock"))]),
+        );
+        undo(&mut r, &added);
+        let listed = call(&mut r, "widgets.list_widgets", Json::obj(vec![]));
+        assert!(!listed.to_string_compact().contains("clock"), "{listed:?}");
+        // Quick settings: token restores the captured value even
+        // after a later change to a different toggle.
+        let toggled = call(
+            &mut r,
+            "quicksettings.set_toggle",
+            Json::obj(vec![("id", Json::s("wifi")), ("on", Json::Bool(false))]),
+        );
+        call(
+            &mut r,
+            "quicksettings.set_toggle",
+            Json::obj(vec![
+                ("id", Json::s("bluetooth")),
+                ("on", Json::Bool(false)),
+            ]),
+        );
+        undo(&mut r, &toggled);
+        let state = call(&mut r, "quicksettings.get_state", Json::obj(vec![]));
+        assert_eq!(state.get("wifi").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            state.get("bluetooth").and_then(Json::as_bool),
+            Some(false),
+            "undo must not revert the later bluetooth change"
+        );
+        // Launcher pin toggle restores previous state.
+        let pinned = call(
+            &mut r,
+            "launcher.set_pinned",
+            Json::obj(vec![
+                ("app_id", Json::s("suite:files")),
+                ("pinned", Json::Bool(false)),
+            ]),
+        );
+        undo(&mut r, &pinned);
+        let sections = call(&mut r, "launcher.pinned_recent_frequent", Json::obj(vec![]));
+        assert!(
+            sections.to_string_compact().contains("suite:files"),
+            "{sections:?}"
+        );
+        // Notes create -> undo trashes.
+        let note = call(
+            &mut r,
+            "notes.create_note",
+            Json::obj(vec![
+                ("title", Json::s("Undo note")),
+                ("body", Json::s("x")),
+            ]),
+        );
+        undo(&mut r, &note);
+        let notes = call(&mut r, "notes.list_notes", Json::obj(vec![]));
+        assert!(
+            !notes.to_string_compact().contains("Undo note"),
+            "{notes:?}"
+        );
+        // Browser bookmark add -> undo removes.
+        let bookmark = call(
+            &mut r,
+            "browser.add_bookmark",
+            Json::obj(vec![
+                ("url", Json::s("https://example.invalid/undo")),
+                ("title", Json::s("Undo bookmark")),
+            ]),
+        );
+        undo(&mut r, &bookmark);
+        // Calculator set_memory -> undo restores previous.
+        let memory = call(
+            &mut r,
+            "calculator.set_memory",
+            Json::obj(vec![("value", Json::Num(42.0))]),
+        );
+        undo(&mut r, &memory);
+        let value = call(&mut r, "calculator.memory", Json::obj(vec![]));
+        assert_eq!(value.get("value"), Some(&Json::Null), "{value:?}");
+    }
+}

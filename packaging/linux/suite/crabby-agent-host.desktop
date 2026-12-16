@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Agent Host
+GenericName=Agent Host
+Comment=GUI approval window and MCP host for the Crabby semantic action bus (live app state, deny by default)
+Exec=crabby-agent-host
+Icon=crabby-agent-host
+Terminal=false
+Categories=System;Utility;
+Keywords=agent;approval;mcp;automation;
+StartupNotify=true

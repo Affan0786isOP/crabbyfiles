@@ -1,11 +1,13 @@
-# Crabby kernel research prototype (UEFI bootloader + kernel hello)
+# Crabby kernel research prototype (UEFI boot + own CPU state)
 
 **Status: research prototype on an isolated branch
-(`research/kernel-uefi-prototype`). Not shipped, not in CI, not a
-kernel yet.** This is the P1 bare-metal bring-up *starting point*
+(`research/kernel-cpu-irq`, building on the merged
+`research/kernel-uefi-prototype` hello). Not shipped, not in CI,
+not an operating system yet.** This is the P1 bare-metal bring-up
 from the dual-personality OS research: prove the UEFI boot path in
-Rust, pin down the driver model as testable code, and be explicit
-about everything that does not exist.
+Rust, own the CPU state firmware used to lend us (GDT/IDT, paging,
+stack, interrupt routing), pin down the driver model as testable
+code, and be explicit about everything that does not exist.
 
 It is quarantined from the shipped product exactly like
 `crates/tls-rustls`: its own Cargo workspace, listed in the root
@@ -14,7 +16,7 @@ app depends on it, and the app's lockfile/binary are unchanged.
 
 ## What it does today
 
-One unified UEFI image (`BOOTX64.EFI`, ~42 KiB) that:
+One unified UEFI image (`BOOTX64.EFI`, ~75 KiB) that:
 
 1. Brings up COM1 serial (+ QEMU debugcon) logging first.
 2. Says hello via UEFI ConOut, disables the firmware watchdog.
@@ -23,11 +25,22 @@ One unified UEFI image (`BOOTX64.EFI`, ~42 KiB) that:
 4. Locates the ACPI RSDP in the UEFI configuration table.
 5. Fetches the memory map and calls `ExitBootServices` with the
    standard map-key retry loop.
-6. Enters `kernel_main`, which validates the boot-info struct,
-   sanitizes/classifies the memory map, initializes a bump frame
-   allocator, registers the built-in driver descriptors, renders
-   the hello + boot statistics to the framebuffer console and
-   serial, prints `CRABBY-KERNEL-HELLO-OK`, and halts.
+6. Enters `kernel_main` (stage 1, firmware stack): validates the
+   boot-info struct, sanitizes/classifies the memory map,
+   initializes a bump frame allocator, registers the built-in
+   driver descriptors, and walks ACPI RSDP → XSDT/RSDT → MADT.
+7. Builds its own page tables — identity map (2 MiB pages) over
+   RAM/framebuffer/MMIO, kernel + IST stacks mapped high with
+   guard pages, uncacheable LAPIC/IOAPIC pages — loads CR3, then
+   loads its own GDT/TSS/IDT and switches to its own stack.
+8. Stage 2 (own stack): exception self-tests (`int3`, guard-page
+   fault), legacy PICs masked, LAPIC timer calibrated against the
+   PIT and running periodic at a nominal 100 Hz, PS/2 keyboard on
+   IRQ1 via the IOAPIC, interrupts enabled. It waits for timer
+   ticks plus a decoded key press, renders the summary to the
+   framebuffer console and serial, prints
+   `CRABBY-KERNEL-CPU-IRQ-OK` and `CRABBY-KERNEL-HELLO-OK`, and
+   halts. Design detail: `docs/CPU.md`.
 
 The logic that can be tested without booting lives in
 `crates/crabby-kernel-core` (`no_std`, allocation-free,
@@ -35,20 +48,38 @@ The logic that can be tested without booting lives in
 memory-map sanitize/merge/overlap rejection, frame allocation,
 framebuffer console rendering/wrap/scroll, PCI ID/BAR/match-rule
 decoding, ACPI RSDP/XSDT parsing with checksums, ring log, and the
-driver registry (matching + deny-by-default capabilities).
-**27 unit tests, all passing** (`cargo test` in this directory).
+driver registry (matching + deny-by-default capabilities), GDT/IDT/
+TSS descriptor encoding, page-table construction (identity map,
+4 KiB mapping, huge-page splitting, software walk), MADT parsing,
+APIC/IOAPIC encodings and timer-calibration math, and PS/2
+scancode decoding. **49 unit tests, all passing** (`cargo test` in
+this directory).
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
 prototype. It is verified by booting, not by unit tests:
 `scripts/qemu-smoke.sh` builds the image, boots it under
-QEMU/OVMF, and passes only if the serial log reaches
-`CRABBY-KERNEL-HELLO-OK`. **Verified 2026-12-16** (QEMU 8.2.2,
-OVMF 2024.02, q35, 256 MiB): GOP 1280x800 BGRX, `ExitBootServices`
-succeeded, 30 sanitized regions / ~205 MiB usable, first free frame
-at 0x100000, hello reached; a QEMU screendump confirmed the
-framebuffer console actually drew the text (16,772 lit pixels),
-not just the serial log. Real hardware remains untested.
+QEMU/OVMF, injects a key press through the QEMU monitor after the
+kernel prints `CRABBY-KERNEL-IRQ-READY`, and passes only if the
+serial log reaches `CRABBY-KERNEL-CPU-IRQ-OK` (own tables/paging/
+stack verified, APIC timer ticking, keyboard IRQ decoded) plus
+`CRABBY-KERNEL-HELLO-OK`. The earlier hello rung was **verified
+2026-12-16** (QEMU 8.2.2, OVMF 2024.02, q35, 256 MiB): GOP
+1280x800 BGRX, `ExitBootServices` succeeded, ~205 MiB usable,
+hello reached, framebuffer console confirmed by screendump.
+This rung was **verified 2026-12-16** (QEMU 8.2.2, OVMF 2024.02,
+q35, 256 MiB, TCG): MADT found (LAPIC 0xFEE00000, 1 IOAPIC, 5
+overrides, 1 CPU), identity map 4 GiB / 6 tables, CR3 switch and
+high-stack write/read verified, GDT/IDT/TSS loaded (CS 0x08, SS
+0x10, TR 0x28), int3 and guard-page fault self-tests passed
+(CR2 in guard page), LAPIC timer calibrated at 625,319 ticks/10 ms
+(divide-16, min of 5 PIT measurements — a single measurement under
+host load overestimated and slowed the timer, which is why the
+minimum is taken), 50 timer ticks with 0 spurious/APIC-error/
+unexpected interrupts, PS/2 keyboard IRQ1 via IOAPIC GSI 1 decoded
+`a` make/break from monitor `sendkey`, and a screendump confirmed
+the framebuffer summary + markers actually drew (28,416 text
+pixels at 1280x800). Real hardware remains untested.
 
 ## Honest status matrix
 
@@ -59,15 +90,16 @@ not just the serial log. Real hardware remains untested.
 | Serial COM1 + debugcon logging, ring log | Implemented |
 | Memory map fetch + `ExitBootServices` retry loop | Implemented |
 | Memory-map sanitize + bump frame allocator | Implemented, host-tested |
-| ACPI RSDP discovery | Implemented (address only; tables not yet walked in the boot path) |
-| ACPI table parsing (RSDP/XSDT, checksums) | Implemented in core, host-tested; not yet wired to real tables |
+| ACPI RSDP discovery + MADT walk | Implemented in boot path (RSDP → XSDT/RSDT → MADT, checksum-verified; defaults + log if absent) |
+| ACPI table parsing (RSDP/XSDT/MADT, checksums) | Implemented in core, host-tested, wired to real tables |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
 | PCI enumeration (config-space access) | **Not implemented** — zero devices are discovered today |
 | Driver registry (match + capability policy) | Model implemented + tested; binds nothing yet (no enumeration) |
-| Own GDT/IDT, interrupt handling | **Not implemented** — firmware tables still in use |
-| Own paging / page tables | **Not implemented** — running on firmware identity map |
-| Own stack | **Not implemented** — firmware stack still in use |
-| Timer, scheduler, threads/processes | **Not implemented** |
+| Own GDT/TSS/IDT, exception handling | Implemented (all 256 vectors, IST stacks for DF/NMI, int3 + guard-fault self-tests) |
+| Own paging / page tables | Implemented (identity 2 MiB map + high guarded stacks + UC MMIO pages; **not W^X** — identity is RW) |
+| Own stack | Implemented (64 KiB kernel stack, guard page, firmware stack abandoned) |
+| APIC timer + PS/2 keyboard IRQ | Implemented (LAPIC periodic ~100 Hz PIT-calibrated; IRQ1 via IOAPIC, set-1 decode) |
+| Scheduler, threads/processes | **Not implemented** |
 | Heap allocator | **Not implemented** (no allocation anywhere yet) |
 | SMP / AP bring-up | **Not implemented** |
 | Storage, USB, network, GPU, audio drivers | **Design only** — see `docs/DRIVERS.md` |
@@ -78,10 +110,11 @@ not just the serial log. Real hardware remains untested.
 | CI wiring | **Not wired** — run the smoke script manually; proposing CI is a follow-up decision, not done here |
 
 In one sentence: this proves we can boot our own Rust code via UEFI,
-take the machine from firmware, and render/log from ring 0 — the
-first rung of P1. It does not yet own the CPU state (paging, IDT,
-stack), which is the next rung and the point where "kernel hello"
-starts becoming "kernel".
+take the machine from firmware, own the CPU state (paging, IDT,
+stack, interrupt routing), and field real timer/keyboard
+interrupts from ring 0. It is still not an operating system: one
+CPU, no scheduler, no heap, no userspace, no devices beyond
+serial/GOP/PS2 — see the matrix above and `docs/CPU.md`.
 
 ## Dependency decision
 
@@ -101,10 +134,10 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 27 host tests
+cargo test                                   # 49 host tests
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
-./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF
+./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
 ```
 
 Tested with rustc 1.100.1 (stable) on x86_64 Linux. The boot crate
@@ -113,24 +146,22 @@ so `cargo test` for the whole research workspace works anywhere.
 
 ## Roadmap (next rungs, in dependency order)
 
-1. **Own the CPU**: GDT/IDT + exception handlers (page fault, GP,
-   double fault with IST stack), own stack, then own 4-level paging
-   with a phys-to-virt map. Until this lands, every later subsystem
-   is built on firmware state we do not control.
-2. **Timer + interrupts**: APIC (x2APIC where available), IOAPIC,
-   HPET/TSC calibration; keyboard IRQ as the first real interrupt
-   consumer (PS/2), then MSI-X.
-3. **PCI enumeration** (ECAM via ACPI MCFG, legacy CF8/CFC
+1. ~~**Own the CPU**~~ + ~~**Timer + interrupts**~~: done in this
+   rung (GDT/IDT/TSS, paging, guarded stack, APIC timer, PS/2 IRQ;
+   `docs/CPU.md`). Remaining from those rungs: HPET/TSC calibration,
+   MSI-X, W^X / higher-half kernel.
+2. **PCI enumeration** (ECAM via ACPI MCFG, legacy CF8/CFC
    fallback), feeding the existing registry; first bound drivers:
    virtio-blk/net under QEMU, then NVMe.
-4. **ACPI walk**: RSDP → XSDT → MADT/MCFG/FADT in the boot path;
-   AML interpreter decision (port an existing one vs. write) is a
+3. **ACPI depth**: MCFG/FADT in the boot path (MADT done); AML
+   interpreter decision (port an existing one vs. write) is a
    major fork — see `docs/DRIVERS.md`.
-5. **Heap + buddy frame allocator**, then kernel threads and a
-   scheduler; userspace + ELF + syscall surface after that.
-6. **Bootloader/kernel split**: load a separate kernel ELF from the
+4. **Heap + buddy frame allocator**, then kernel threads and a
+   scheduler; SMP/AP bring-up; userspace + ELF + syscall surface
+   after that.
+5. **Bootloader/kernel split**: load a separate kernel ELF from the
    ESP, verify its signature, hand off the same `BootInfo`.
-7. **Secure Boot**: shim-style signing path is a third-party process
+6. **Secure Boot**: shim-style signing path is a third-party process
    dependency; start it early if this ever targets real hardware.
 
 Each rung is weeks-to-months for a small team; drivers (GPU, WiFi)

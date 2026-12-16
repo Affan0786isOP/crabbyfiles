@@ -44,6 +44,7 @@ members = [
     "crates/crabby-search",
     "crates/crabby-agent-types",
     "crates/crabby-agent",
+    "crates/crabby-agent-host",
     "crates/crabby-wm",
     "crates/crabby-login",
     "crates/crabby-widgets",

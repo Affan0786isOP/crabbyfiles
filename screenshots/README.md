@@ -2,11 +2,12 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**416 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**419 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
 - [accessibility-i18n](#accessibility-i18n) — 11 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
+- [apps/agent-host](#appsagent-host) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 3 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 3 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 17 shots. Crabby Browser engine, reader and JavaScript pages
@@ -101,6 +102,19 @@ Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portugues
 
 ### light.png
 <img src="accessibility-i18n/light.png" width="720" alt="light.png">
+
+## apps/agent-host
+
+Crabby Agent Host approval window (Light/Dark/Glass, demo data).
+
+### agent-host-approval-dark.png
+<img src="apps/agent-host/agent-host-approval-dark.png" width="720" alt="agent-host-approval-dark.png">
+
+### agent-host-approval-glass.png
+<img src="apps/agent-host/agent-host-approval-glass.png" width="720" alt="agent-host-approval-glass.png">
+
+### agent-host-approval-light.png
+<img src="apps/agent-host/agent-host-approval-light.png" width="720" alt="agent-host-approval-light.png">
 
 ## apps/archive
 

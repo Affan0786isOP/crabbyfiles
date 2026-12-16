@@ -56,6 +56,7 @@ task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;Utilit
 installer	crabby-installer	Crabby Installer	tools	System;Utility;	Calamares-style distro installer prototype and first-boot wizard (dry-run only)	true	Installer		installer;setup;first boot;persistence;		crabby-installer	false
 agent	crabby-agent	Crabby Agent	tools	System;Utility;	Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)	true	Agent CLI		agent;automation;actions;		crabby-agent	true
 agent-mcp	crabby-agent-mcp	Crabby Agent MCP	tools	System;Utility;	MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)	true	MCP Server		mcp;agent;automation;		crabby-agent	true
+agent-host	crabby-agent-host	Crabby Agent Host	tools	System;Utility;	GUI approval window and MCP host for the Crabby semantic action bus (live app state, deny by default)	false	Agent Host		agent;approval;mcp;automation;		crabby-agent-host	false
 compat	crabby-compat	Crabby Compat	tools	System;Utility;	Proton/Wine detection and dry-run launch/VM plans (plan-only CLI, executes nothing)	true	Compat CLI		compat;proton;wine;vm;		crabby-compat	true
 shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)	false	Desktop Shell		shell;taskbar;launcher;start menu;		crabby-shell	false
 launcher	crabby-launcher	Crabby Launcher	shell	System;Utility;	Suite app registry and customizable Start menu (Windows/Linux/Crabby)	true	App Launcher		launcher;start menu;apps;		crabby-launcher	false

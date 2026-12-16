@@ -134,6 +134,18 @@ fn mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
     Ok(CallOutcome::mutated(result, None, Some(note.to_string())))
 }
 
+/// Mutation with a real bus undo token.
+fn undoable(result: Json, description: String, payload: Json) -> Result<CallOutcome, BusError> {
+    Ok(CallOutcome::mutated(
+        result,
+        Some(UndoToken {
+            description,
+            payload,
+        }),
+        None,
+    ))
+}
+
 fn no_undo(app: &str) -> Result<Json, BusError> {
     Err(BusError::Failed {
         reason: format!("{app} mutations have no agent undo; see the action's undo note"),
@@ -185,11 +197,27 @@ fn strings(items: &[String]) -> Json {
 
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
+    undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
+    next_undo_key: u64,
 }
 
 impl ShellApp {
     pub fn new(api: crabby_shell::agent::AgentApi) -> ShellApp {
-        ShellApp { api }
+        ShellApp {
+            api,
+            undo_notifications: Vec::new(),
+            next_undo_key: 1,
+        }
+    }
+
+    fn stash_notifications(&mut self, items: Vec<crabby_shell::Notification>) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_notifications.push((key, items));
+        if self.undo_notifications.len() > 64 {
+            self.undo_notifications.remove(0);
+        }
+        key
     }
 
     /// Empty in-process shell state; sensitive clipboard reads
@@ -318,20 +346,58 @@ impl SemanticApp for ShellApp {
                         now,
                     )
                     .map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "dismiss the notification to undo",
+                    format!("Dismiss notification {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("dismiss_notification")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "dismiss_notification" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .notifications
+                    .items()
+                    .iter()
+                    .find(|n| n.id == id)
+                    .cloned()
+                    .map(|n| vec![n]);
                 self.api
-                    .dismiss_notification(arg_u64(args, "id")?, confirmed, now)
+                    .dismiss_notification(id, confirmed, now)
                     .map_err(err)?;
-                mutated(Json::obj(vec![("dismissed", Json::Bool(true))]), "no undo")
+                match snapshot {
+                    Some(items) => {
+                        let key = self.stash_notifications(items);
+                        undoable(
+                            Json::obj(vec![("dismissed", Json::Bool(true))]),
+                            format!("Restore dismissed notification {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_notifications")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => mutated(
+                        Json::obj(vec![("dismissed", Json::Bool(true))]),
+                        "notification was not found to snapshot",
+                    ),
+                }
             }
             "clear_notifications" => {
+                let snapshot = self.api.notifications.items().to_vec();
                 let n = self.api.clear_notifications(confirmed, now).map_err(err)?;
-                mutated(Json::obj(vec![("cleared", Json::Num(n as f64))]), "no undo")
+                let key = self.stash_notifications(snapshot);
+                undoable(
+                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    format!("Restore {n} cleared notification(s)"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_notifications")),
+                        ("key", Json::Num(key as f64)),
+                    ]),
+                )
             }
             "activate_notification_action" => {
                 let label = self
@@ -378,7 +444,10 @@ impl SemanticApp for ShellApp {
             }
             "clear_clipboard" => {
                 let n = self.api.clear_clipboard(confirmed, now).map_err(err)?;
-                mutated(Json::obj(vec![("cleared", Json::Num(n as f64))]), "no undo")
+                mutated(
+                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    "no undo: cleared clipboard entries (possibly sensitive) are not retained",
+                )
             }
             "list_apps" => {
                 let apps = self.api.list_apps().map_err(err)?;
@@ -434,8 +503,30 @@ impl SemanticApp for ShellApp {
         }
     }
 
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("shell")
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("dismiss_notification") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.dismiss_notification(id, true, now).map_err(err)?;
+                Ok(Json::obj(vec![("dismissed", Json::Num(id as f64))]))
+            }
+            Some("restore_notifications") => {
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_notifications
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "notification snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, items) = self.undo_notifications.remove(pos);
+                let restored = self.api.notifications.restore_items(items);
+                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown shell undo token".into(),
+            }),
+        }
     }
 }
 
@@ -443,6 +534,7 @@ impl SemanticApp for ShellApp {
 
 pub struct SettingsApp {
     api: crabby_shell::settings::AgentApi,
+    persist: bool,
 }
 
 impl SettingsApp {
@@ -451,7 +543,22 @@ impl SettingsApp {
         // mimeapps, autostart) or persist on the agent's behalf;
         // sets land in the adapter's settings model only.
         api.apply_system_writes = false;
-        SettingsApp { api }
+        SettingsApp {
+            api,
+            persist: false,
+        }
+    }
+
+    /// Live stored settings + system snapshot, persisted back
+    /// to the shared settings file after every mutation/undo
+    /// (merge-save: other writers' keys are preserved). System
+    /// writes (rfkill/mimeapps/autostart) stay off — the host
+    /// persists the model, the shell applies it. Writes still
+    /// refuse until the user enables Privacy > Agent access.
+    pub fn live_persisting() -> SettingsApp {
+        let mut app = SettingsApp::live();
+        app.persist = true;
+        app
     }
 
     /// Live stored settings + system snapshot. Writes still
@@ -494,7 +601,7 @@ impl SemanticApp for SettingsApp {
             desc("settings", "list", "List settings (16 categories) with sensitive classification; secret values are never returned", false, false, schema(&[("category", "string", false)])),
             desc("settings", "get", "Get one setting by id; unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
             desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
-            desc("settings", "set", "Set one setting in the adapter model (host persists/applies); refuses while Privacy > Agent access is off; sensitive keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "set", "Set one setting (live host persists to the shared settings file); refuses while Privacy > Agent access is off; sensitive keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
             desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
             desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
             desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
@@ -608,6 +715,15 @@ impl SemanticApp for SettingsApp {
         }
     }
 
+    fn persist(&mut self) -> Result<(), String> {
+        if !self.persist {
+            return Ok(());
+        }
+        self.api
+            .settings
+            .save()
+            .map_err(|e| format!("save settings: {e}"))
+    }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
         let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
         let previous = token
@@ -626,11 +742,30 @@ impl SemanticApp for SettingsApp {
 
 pub struct NotificationsApp {
     api: crabby_notifications::agent::AgentApi,
+    undo_notifications: Vec<(u64, Vec<crabby_notifications::model::Notification>)>,
+    next_undo_key: u64,
 }
 
 impl NotificationsApp {
     pub fn new(api: crabby_notifications::agent::AgentApi) -> NotificationsApp {
-        NotificationsApp { api }
+        NotificationsApp {
+            api,
+            undo_notifications: Vec::new(),
+            next_undo_key: 1,
+        }
+    }
+
+    fn stash_notifications(
+        &mut self,
+        items: Vec<crabby_notifications::model::Notification>,
+    ) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_notifications.push((key, items));
+        if self.undo_notifications.len() > 64 {
+            self.undo_notifications.remove(0);
+        }
+        key
     }
     pub fn empty() -> NotificationsApp {
         NotificationsApp::new(crabby_notifications::agent::AgentApi::new(
@@ -768,24 +903,48 @@ impl SemanticApp for NotificationsApp {
                 read(Json::obj(vec![("history_count", Json::Num(n as f64))]))
             }
             "dismiss" => {
-                let ok = self.api.dismiss(arg_u64(args, "id")?, now).map_err(err)?;
-                mutated(
-                    Json::obj(vec![("dismissed", Json::Bool(ok))]),
-                    "closed item is in history",
-                )
+                let id = arg_u64(args, "id")?;
+                let snapshot = self.api.center.get(id).cloned().map(|n| vec![n]);
+                let ok = self.api.dismiss(id, now).map_err(err)?;
+                match (ok, snapshot) {
+                    (true, Some(items)) => {
+                        let key = self.stash_notifications(items);
+                        undoable(
+                            Json::obj(vec![("dismissed", Json::Bool(true))]),
+                            format!("Restore dismissed notification {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_notifications")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    _ => mutated(
+                        Json::obj(vec![("dismissed", Json::Bool(ok))]),
+                        "closed item is in history",
+                    ),
+                }
             }
             "snooze" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.center.get(id).map(|n| n.snoozed_until_unix);
                 let until = self
                     .api
-                    .snooze(
-                        arg_u64(args, "id")?,
-                        opt_u64(args, "minutes").unwrap_or(15) as i64,
-                        now,
-                    )
+                    .snooze(id, opt_u64(args, "minutes").unwrap_or(15) as i64, now)
                     .map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("snoozed_until_unix", Json::Num(until as f64))]),
-                    "wakes automatically",
+                    format!("Unsnooze notification {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_snooze")),
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "snoozed_until_unix",
+                            previous
+                                .flatten()
+                                .map(|v| Json::Num(v as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
                 )
             }
             "invoke_action" => {
@@ -804,13 +963,22 @@ impl SemanticApp for NotificationsApp {
                 )
             }
             "clear_all" => {
+                let snapshot = self.api.center.items().to_vec();
                 let n = self
                     .api
                     .clear_all(opt_bool(args, "include_critical", false), confirmed, now)
                     .map_err(err)?;
-                mutated(
+                // Only the items actually cleared come back:
+                // critical items kept by clear_all are already
+                // live and restore_items skips live ids.
+                let key = self.stash_notifications(snapshot);
+                undoable(
                     Json::obj(vec![("cleared", Json::Num(n as f64))]),
-                    "closed items are in history",
+                    format!("Restore {n} cleared notification(s)"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_notifications")),
+                        ("key", Json::Num(key as f64)),
+                    ]),
                 )
             }
             "set_focus" => {
@@ -826,33 +994,138 @@ impl SemanticApp for NotificationsApp {
                         })
                     }
                 };
+                let previous = self.api.center.focus;
                 self.api.set_focus(mode, now).map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("focus", Json::s(mode.label()))]),
-                    "set focus back to off",
+                    format!("Restore focus mode {}", previous.label()),
+                    Json::obj(vec![
+                        ("op", Json::s("set_focus")),
+                        ("mode", Json::s(previous.tag())),
+                    ]),
                 )
             }
             "set_app_permission" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let field = arg_str(args, "field")?.to_string();
+                let previous = self
+                    .api
+                    .center
+                    .permission(&app_id)
+                    .map(|p| match field.as_str() {
+                        "allowed" => p.allowed,
+                        "banners" => p.banners,
+                        "allow_in_focus" => p.allow_in_focus,
+                        "keep_history" => p.keep_history,
+                        _ => true,
+                    });
                 self.api
                     .set_app_permission(
-                        arg_str(args, "app_id")?,
+                        &app_id,
                         opt_str(args, "app_name").unwrap_or(""),
-                        arg_str(args, "field")?,
+                        &field,
                         opt_bool(args, "value", false),
                         confirmed,
                         now,
                     )
                     .map_err(err)?;
-                mutated(
-                    Json::obj(vec![("updated", Json::Bool(true))]),
-                    "toggle the same field back",
-                )
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("updated", Json::Bool(true))]),
+                        format!("Restore {app_id} permission {field}={previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_app_permission")),
+                            ("app_id", Json::s(app_id)),
+                            ("field", Json::s(field)),
+                            ("value", Json::Bool(previous)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("updated", Json::Bool(true))]),
+                        "new app permission entry; no previous value to restore",
+                    ),
+                }
             }
             other => Err(unknown("notifications", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("notifications")
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_notifications") => {
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_notifications
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "notification snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, items) = self.undo_notifications.remove(pos);
+                let restored = self.api.center.restore_items(items);
+                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            Some("restore_snooze") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let until = token
+                    .payload
+                    .get("snoozed_until_unix")
+                    .and_then(Json::as_i64);
+                // Center has no unsnooze verb; restore the field
+                // directly on the live item.
+                let item = self
+                    .api
+                    .center
+                    .items()
+                    .iter()
+                    .position(|n| n.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("notification {id} is no longer live"),
+                    })?;
+                let _ = item;
+                // items() is a slice; use the center's snooze
+                // state via a fresh snapshot restore instead:
+                let snapshot = self.api.center.get(id).cloned().unwrap();
+                let mut restored = snapshot;
+                restored.snoozed_until_unix = until;
+                self.api.center.dismiss(id, now);
+                self.api.center.restore_items(vec![restored]);
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("set_focus") => {
+                let mode = token
+                    .payload
+                    .get("mode")
+                    .and_then(Json::as_str)
+                    .and_then(crabby_notifications::model::FocusMode::parse)
+                    .unwrap_or(crabby_notifications::model::FocusMode::Off);
+                self.api.set_focus(mode, now).map_err(err)?;
+                Ok(Json::obj(vec![("focus", Json::s(mode.label()))]))
+            }
+            Some("set_app_permission") => {
+                let app_id = token
+                    .payload
+                    .get("app_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let field = token
+                    .payload
+                    .get("field")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let value = token
+                    .payload
+                    .get("value")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                self.api
+                    .set_app_permission(app_id, "", field, value, true, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("updated", Json::Bool(true))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown notifications undo token".into(),
+            }),
+        }
     }
 }
 
@@ -860,11 +1133,18 @@ impl SemanticApp for NotificationsApp {
 
 pub struct SearchApp {
     api: crabby_search::agent::AgentApi,
+    /// Execution ids whose undo is still on the facade stack,
+    /// newest last. A bus token may only revert the newest one;
+    /// older tokens refuse rather than reverting a later action.
+    undoable_executions: Vec<String>,
 }
 
 impl SearchApp {
     pub fn new(api: crabby_search::agent::AgentApi) -> SearchApp {
-        SearchApp { api }
+        SearchApp {
+            api,
+            undoable_executions: Vec::new(),
+        }
     }
     /// No providers attached: query honestly returns nothing
     /// until the host constructs the adapter with live providers.
@@ -984,9 +1264,12 @@ impl SemanticApp for SearchApp {
                     .api
                     .execute(arg_str(args, "id")?, confirmed, now)
                     .map_err(err)?;
+                if exec.undoable {
+                    self.undoable_executions.push(exec.id.clone());
+                }
                 let undo = exec.undoable.then(|| UndoToken {
                     description: format!("undo search execution {}", exec.id),
-                    payload: Json::obj(vec![]),
+                    payload: Json::obj(vec![("id", Json::s(&exec.id))]),
                 });
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![
@@ -1008,13 +1291,23 @@ impl SemanticApp for SearchApp {
             }
             "undo" => {
                 let message = self.api.undo(now).map_err(err)?;
+                self.undoable_executions.pop();
                 mutated(Json::obj(vec![("message", Json::s(message))]), "no redo")
             }
             other => Err(unknown("search", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, now: i64) -> Result<Json, BusError> {
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+        if self.undoable_executions.last().map(String::as_str) != Some(id) {
+            return Err(BusError::Failed {
+                reason: format!(
+                    "search execution {id} is no longer the newest undoable action; refusing to revert a different action"
+                ),
+            });
+        }
         let message = self.api.undo(now).map_err(err)?;
+        self.undoable_executions.pop();
         Ok(Json::obj(vec![("message", Json::s(message))]))
     }
 }
@@ -1157,70 +1450,85 @@ impl SemanticApp for QuickSettingsApp {
                 })
             }
             "set_toggle" => {
+                let id = arg_str(args, "id")?.to_string();
+                let previous = match id.as_str() {
+                    "wifi" => self.api.state.wifi,
+                    "bluetooth" => self.api.state.bluetooth,
+                    "airplane" => self.api.state.airplane,
+                    "dnd" => self.api.state.dnd,
+                    "night_light" => self.api.state.night_light,
+                    "dark_mode" => self.api.state.dark_mode,
+                    _ => false,
+                };
                 let message = self
                     .api
-                    .set_toggle(
-                        now,
-                        arg_str(args, "id")?,
-                        opt_bool(args, "on", false),
-                        confirmed,
-                    )
+                    .set_toggle(now, &id, opt_bool(args, "on", false), confirmed)
                     .map_err(err)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("message", Json::s(message))]),
-                    Some(UndoToken {
-                        description: "undo quick settings change".into(),
-                        payload: Json::obj(vec![]),
-                    }),
-                    None,
-                ))
+                    format!("Restore toggle {id}={previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_toggle")),
+                        ("id", Json::s(id)),
+                        ("on", Json::Bool(previous)),
+                    ]),
+                )
             }
             "set_slider" => {
+                let id = arg_str(args, "id")?.to_string();
+                let previous = match id.as_str() {
+                    "brightness" => self.api.state.brightness,
+                    "volume" => self.api.state.volume,
+                    _ => 0,
+                };
                 let message = self
                     .api
                     .set_slider(
                         now,
-                        arg_str(args, "id")?,
+                        &id,
                         opt_u64(args, "value").unwrap_or(0) as i32,
                         confirmed,
                     )
                     .map_err(err)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("message", Json::s(message))]),
-                    Some(UndoToken {
-                        description: "undo quick settings change".into(),
-                        payload: Json::obj(vec![]),
-                    }),
-                    None,
-                ))
+                    format!("Restore slider {id}={previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_slider")),
+                        ("id", Json::s(id)),
+                        ("value", Json::Num(previous as f64)),
+                    ]),
+                )
             }
             "set_muted" => {
+                let previous = self.api.state.muted;
                 let message = self
                     .api
                     .set_muted(now, opt_bool(args, "muted", false), confirmed)
                     .map_err(err)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("message", Json::s(message))]),
-                    Some(UndoToken {
-                        description: "undo quick settings change".into(),
-                        payload: Json::obj(vec![]),
-                    }),
-                    None,
-                ))
+                    format!("Restore muted={previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_muted")),
+                        ("muted", Json::Bool(previous)),
+                    ]),
+                )
             }
             "set_power_profile" => {
+                let previous = self.api.state.power_profile.id().to_string();
                 let message = self
                     .api
                     .set_power_profile(now, arg_str(args, "id")?, confirmed)
                     .map_err(err)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("message", Json::s(message))]),
-                    Some(UndoToken {
-                        description: "undo quick settings change".into(),
-                        payload: Json::obj(vec![]),
-                    }),
-                    None,
-                ))
+                    format!("Restore power profile {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_power_profile")),
+                        ("id", Json::s(previous)),
+                    ]),
+                )
             }
             "tray_list" => {
                 let items = self.api.tray_list().map_err(err)?;
@@ -1247,8 +1555,51 @@ impl SemanticApp for QuickSettingsApp {
             other => Err(unknown("quicksettings", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        let message = self.api.undo(now).map_err(err)?;
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        // Restore the exact captured previous value, never the
+        // facade's undo-last (which could revert a later change).
+        let message = match token.payload.get("op").and_then(Json::as_str) {
+            Some("set_toggle") => self.api.set_toggle(
+                now,
+                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
+                token
+                    .payload
+                    .get("on")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                true,
+            ),
+            Some("set_slider") => self.api.set_slider(
+                now,
+                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
+                token
+                    .payload
+                    .get("value")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0) as i32,
+                true,
+            ),
+            Some("set_muted") => self.api.set_muted(
+                now,
+                token
+                    .payload
+                    .get("muted")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                true,
+            ),
+            Some("set_power_profile") => self.api.set_power_profile(
+                now,
+                token.payload.get("id").and_then(Json::as_str).unwrap_or(""),
+                true,
+            ),
+            _ => {
+                return Err(BusError::Failed {
+                    reason: "unknown quicksettings undo token".into(),
+                })
+            }
+        }
+        .map_err(err)?;
         Ok(Json::obj(vec![("message", Json::s(message))]))
     }
 }
@@ -1391,24 +1742,46 @@ impl SemanticApp for LauncherApp {
                 )
             }
             "set_pinned" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let previous = self.api.registry.is_pinned(&app_id);
                 self.api
-                    .set_pinned(
-                        arg_str(args, "app_id")?,
-                        opt_bool(args, "pinned", false),
-                        confirmed,
-                        now,
-                    )
+                    .set_pinned(&app_id, opt_bool(args, "pinned", false), confirmed, now)
                     .map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("updated", Json::Bool(true))]),
-                    "pin/unpin the same app to undo",
+                    format!("Restore pinned={previous} for {app_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_pinned")),
+                        ("app_id", Json::s(app_id)),
+                        ("pinned", Json::Bool(previous)),
+                    ]),
                 )
             }
             other => Err(unknown("launcher", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("launcher")
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("set_pinned") => {
+                let app_id = token
+                    .payload
+                    .get("app_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let pinned = token
+                    .payload
+                    .get("pinned")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                self.api
+                    .set_pinned(app_id, pinned, true, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("pinned", Json::Bool(pinned))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown launcher undo token".into(),
+            }),
+        }
     }
 }
 
@@ -1416,11 +1789,27 @@ impl SemanticApp for LauncherApp {
 
 pub struct WidgetsApp {
     api: crabby_widgets::agent::AgentApi,
+    undo_widgets: Vec<(u64, usize, crabby_widgets::model::WidgetInstance)>,
+    next_undo_key: u64,
 }
 
 impl WidgetsApp {
     pub fn new(api: crabby_widgets::agent::AgentApi) -> WidgetsApp {
-        WidgetsApp { api }
+        WidgetsApp {
+            api,
+            undo_widgets: Vec::new(),
+            next_undo_key: 1,
+        }
+    }
+
+    fn stash_widget(&mut self, index: usize, widget: crabby_widgets::model::WidgetInstance) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_widgets.push((key, index, widget));
+        if self.undo_widgets.len() > 64 {
+            self.undo_widgets.remove(0);
+        }
+        key
     }
     pub fn empty() -> WidgetsApp {
         WidgetsApp::new(crabby_widgets::agent::AgentApi::new(
@@ -1545,30 +1934,69 @@ impl SemanticApp for WidgetsApp {
                         reason: "unknown widget kind".into(),
                     })?;
                 let id = self.api.add_widget(kind, confirmed, now).map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "remove the widget to undo",
+                    format!("Remove widget {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_widget")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "remove_widget" => {
-                self.api
-                    .remove_widget(arg_u64(args, "id")?, confirmed, now)
-                    .map_err(err)?;
-                mutated(Json::obj(vec![("removed", Json::Bool(true))]), "no undo")
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .map(|i| (i, self.api.board.widgets[i].clone()));
+                self.api.remove_widget(id, confirmed, now).map_err(err)?;
+                match snapshot {
+                    Some((index, widget)) => {
+                        let key = self.stash_widget(index, widget);
+                        undoable(
+                            Json::obj(vec![("removed", Json::Bool(true))]),
+                            format!("Restore widget {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_widget")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => mutated(
+                        Json::obj(vec![("removed", Json::Bool(true))]),
+                        "widget was not found to snapshot",
+                    ),
+                }
             }
             "move_widget" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .unwrap_or(0);
                 let index = self
                     .api
                     .move_widget(
-                        arg_u64(args, "id")?,
+                        id,
                         opt_u64(args, "index").unwrap_or(0) as usize,
                         confirmed,
                         now,
                     )
                     .map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    "move it back to undo",
+                    format!("Move widget {id} back to index {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("move_widget")),
+                        ("id", Json::Num(id as f64)),
+                        ("index", Json::Num(previous as f64)),
+                    ]),
                 )
             }
             "resize_widget" => {
@@ -1576,13 +2004,32 @@ impl SemanticApp for WidgetsApp {
                     .ok_or_else(|| BusError::InvalidInput {
                         reason: "unknown widget size (small|medium|large|wide)".into(),
                     })?;
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.size.id().to_string());
                 self.api
-                    .resize_widget(arg_u64(args, "id")?, size, confirmed, now)
+                    .resize_widget(id, size, confirmed, now)
                     .map_err(err)?;
-                mutated(
-                    Json::obj(vec![("resized", Json::Bool(true))]),
-                    "resize back to undo",
-                )
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("resized", Json::Bool(true))]),
+                        format!("Resize widget {id} back to {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("resize_widget")),
+                            ("id", Json::Num(id as f64)),
+                            ("size", Json::s(previous)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("resized", Json::Bool(true))]),
+                        "widget was not found to snapshot",
+                    ),
+                }
             }
             "configure_widget" => {
                 let patch = crabby_widgets::agent::ConfigPatch {
@@ -1594,16 +2041,103 @@ impl SemanticApp for WidgetsApp {
                     note: opt_str(args, "note").map(str::to_string),
                     todos: None,
                 };
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .board
+                    .widgets
+                    .iter()
+                    .position(|w| w.id == id)
+                    .map(|i| (i, self.api.board.widgets[i].clone()));
                 self.api
-                    .configure_widget(arg_u64(args, "id")?, patch, confirmed, now)
+                    .configure_widget(id, patch, confirmed, now)
                     .map_err(err)?;
-                mutated(Json::obj(vec![("configured", Json::Bool(true))]), "no undo")
+                match snapshot {
+                    Some((index, widget)) => {
+                        let key = self.stash_widget(index, widget);
+                        undoable(
+                            Json::obj(vec![("configured", Json::Bool(true))]),
+                            format!("Restore widget {id} configuration"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_widget_config")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => mutated(
+                        Json::obj(vec![("configured", Json::Bool(true))]),
+                        "widget was not found to snapshot",
+                    ),
+                }
             }
             other => Err(unknown("widgets", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("widgets")
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("remove_widget") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.remove_widget(id, true, now).map_err(err)?;
+                Ok(Json::obj(vec![("removed", Json::Num(id as f64))]))
+            }
+            Some("move_widget") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let index = arg_u64(&token.payload, "index")? as usize;
+                self.api.move_widget(id, index, true, now).map_err(err)?;
+                Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
+            }
+            Some("resize_widget") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let size = token
+                    .payload
+                    .get("size")
+                    .and_then(Json::as_str)
+                    .and_then(crabby_widgets::model::WidgetSize::from_id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "unknown widget size in undo token".into(),
+                    })?;
+                self.api.resize_widget(id, size, true, now).map_err(err)?;
+                Ok(Json::obj(vec![("resized", Json::Bool(true))]))
+            }
+            Some("restore_widget") | Some("restore_widget_config") => {
+                let restore_config_only =
+                    token.payload.get("op").and_then(Json::as_str) == Some("restore_widget_config");
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_widgets
+                    .iter()
+                    .position(|(k, _, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "widget snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, index, widget) = self.undo_widgets.remove(pos);
+                if restore_config_only {
+                    let live = self
+                        .api
+                        .board
+                        .widgets
+                        .iter_mut()
+                        .find(|w| w.id == widget.id)
+                        .ok_or_else(|| BusError::Failed {
+                            reason: format!("widget {} no longer exists", widget.id),
+                        })?;
+                    live.config = widget.config;
+                } else {
+                    if self.api.board.widgets.iter().any(|w| w.id == widget.id) {
+                        return Err(BusError::Failed {
+                            reason: format!("widget {} already exists", widget.id),
+                        });
+                    }
+                    let at = index.min(self.api.board.widgets.len());
+                    self.api.board.next_id = self.api.board.next_id.max(widget.id + 1);
+                    self.api.board.widgets.insert(at, widget);
+                }
+                Ok(Json::obj(vec![("restored", Json::Bool(true))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown widgets undo token".into(),
+            }),
+        }
     }
 }
 
@@ -1756,42 +2290,133 @@ impl SemanticApp for WmApp {
                 )]))
             }
             "focus" => {
+                let previous = self.api.wm.focused;
                 self.api.focus(arg_u64(args, "id")?, now).map_err(err)?;
-                mutated(
+                undoable(
                     Json::obj(vec![("focused", Json::Bool(true))]),
-                    "focus another window",
+                    "Restore previous focus".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("focus")),
+                        (
+                            "id",
+                            previous.map(|i| Json::Num(i as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
                 )
             }
             "switch_workspace" => {
+                let monitor = arg_u64(args, "monitor")?;
+                let previous = self
+                    .api
+                    .wm
+                    .monitors
+                    .iter()
+                    .find(|m| m.id == monitor)
+                    .map(|m| m.workspace);
                 self.api
-                    .switch_workspace(arg_u64(args, "monitor")?, arg_u64(args, "workspace")?, now)
+                    .switch_workspace(monitor, arg_u64(args, "workspace")?, now)
                     .map_err(err)?;
-                mutated(
-                    Json::obj(vec![("switched", Json::Bool(true))]),
-                    "switch back",
-                )
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("switched", Json::Bool(true))]),
+                        format!("Switch monitor {monitor} back to workspace {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("switch_workspace")),
+                            ("monitor", Json::Num(monitor as f64)),
+                            ("workspace", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("switched", Json::Bool(true))]),
+                        "monitor was not found to snapshot",
+                    ),
+                }
             }
             "move_to_workspace" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .wm
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.workspace);
                 self.api
-                    .move_to_workspace(arg_u64(args, "id")?, arg_u64(args, "workspace")?, now)
+                    .move_to_workspace(id, arg_u64(args, "workspace")?, now)
                     .map_err(err)?;
-                mutated(Json::obj(vec![("moved", Json::Bool(true))]), "move it back")
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("moved", Json::Bool(true))]),
+                        format!("Move window {id} back to workspace {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("move_to_workspace")),
+                            ("id", Json::Num(id as f64)),
+                            ("workspace", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("moved", Json::Bool(true))]),
+                        "window was not found to snapshot",
+                    ),
+                }
             }
             "move_to_monitor" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .wm
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.monitor);
                 self.api
-                    .move_to_monitor(arg_u64(args, "id")?, arg_u64(args, "monitor")?, now)
+                    .move_to_monitor(id, arg_u64(args, "monitor")?, now)
                     .map_err(err)?;
-                mutated(Json::obj(vec![("moved", Json::Bool(true))]), "move it back")
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("moved", Json::Bool(true))]),
+                        format!("Move window {id} back to monitor {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("move_to_monitor")),
+                            ("id", Json::Num(id as f64)),
+                            ("monitor", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("moved", Json::Bool(true))]),
+                        "window was not found to snapshot",
+                    ),
+                }
             }
             "tile" => {
                 let layout = crabby_wm::model::LayoutKind::from_label(arg_str(args, "layout")?)
                     .ok_or_else(|| BusError::InvalidInput {
                         reason: "unknown layout (BSP|grid|master-stack|floating)".into(),
                     })?;
-                self.api
-                    .tile(arg_u64(args, "workspace")?, layout, now)
-                    .map_err(err)?;
-                mutated(Json::obj(vec![("tiled", Json::Bool(true))]), "tile back")
+                let workspace = arg_u64(args, "workspace")?;
+                let previous = self
+                    .api
+                    .wm
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == workspace)
+                    .map(|w| w.layout.label().to_string());
+                self.api.tile(workspace, layout, now).map_err(err)?;
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("tiled", Json::Bool(true))]),
+                        format!("Restore workspace {workspace} layout {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("tile")),
+                            ("workspace", Json::Num(workspace as f64)),
+                            ("layout", Json::s(previous)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("tiled", Json::Bool(true))]),
+                        "workspace was not found to snapshot",
+                    ),
+                }
             }
             "snap" => {
                 let zone_name = arg_str(args, "zone")?;
@@ -1804,10 +2429,39 @@ impl SemanticApp for WmApp {
                     .ok_or_else(|| BusError::InvalidInput {
                         reason: format!("unknown snap zone {zone_name:?}"),
                     })?;
-                self.api
-                    .snap(arg_u64(args, "id")?, zone, now)
-                    .map_err(err)?;
-                mutated(Json::obj(vec![("snapped", Json::Bool(true))]), "snap back")
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .wm
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| (w.rect, w.restore_rect, w.state, w.prev_state));
+                self.api.snap(id, zone, now).map_err(err)?;
+                match previous {
+                    Some((rect, restore_rect, state, prev_state)) => undoable(
+                        Json::obj(vec![("snapped", Json::Bool(true))]),
+                        format!("Restore window {id} placement before snap"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_placement")),
+                            ("id", Json::Num(id as f64)),
+                            ("x", Json::Num(rect.x as f64)),
+                            ("y", Json::Num(rect.y as f64)),
+                            ("w", Json::Num(rect.w as f64)),
+                            ("h", Json::Num(rect.h as f64)),
+                            ("rx", Json::Num(restore_rect.x as f64)),
+                            ("ry", Json::Num(restore_rect.y as f64)),
+                            ("rw", Json::Num(restore_rect.w as f64)),
+                            ("rh", Json::Num(restore_rect.h as f64)),
+                            ("state", Json::s(state.label())),
+                            ("prev_state", Json::s(prev_state.label())),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("snapped", Json::Bool(true))]),
+                        "window was not found to snapshot",
+                    ),
+                }
             }
             "set_state" => {
                 let state = match arg_str(args, "state")?.to_ascii_lowercase().as_str() {
@@ -1821,13 +2475,30 @@ impl SemanticApp for WmApp {
                         })
                     }
                 };
-                self.api
-                    .set_state(arg_u64(args, "id")?, state, now)
-                    .map_err(err)?;
-                mutated(
-                    Json::obj(vec![("state", Json::s(state.label()))]),
-                    "set state back",
-                )
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .wm
+                    .windows
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.state.label().to_string());
+                self.api.set_state(id, state, now).map_err(err)?;
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("state", Json::s(state.label()))]),
+                        format!("Restore window {id} state {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_state")),
+                            ("id", Json::Num(id as f64)),
+                            ("state", Json::s(previous)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("state", Json::s(state.label()))]),
+                        "window was not found to snapshot",
+                    ),
+                }
             }
             "close" => {
                 self.api
@@ -1841,8 +2512,113 @@ impl SemanticApp for WmApp {
             other => Err(unknown("wm", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("wm")
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let num = |key: &str| arg_u64(&token.payload, key);
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("focus") => {
+                match token.payload.get("id").and_then(Json::as_u64) {
+                    Some(id) => {
+                        self.api.focus(id, now).map_err(err)?;
+                    }
+                    None => {
+                        self.api.wm.focused = None;
+                    }
+                }
+                Ok(Json::obj(vec![("focused", Json::Bool(true))]))
+            }
+            Some("switch_workspace") => {
+                self.api
+                    .switch_workspace(num("monitor")?, num("workspace")?, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("switched", Json::Bool(true))]))
+            }
+            Some("move_to_workspace") => {
+                self.api
+                    .move_to_workspace(num("id")?, num("workspace")?, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("moved", Json::Bool(true))]))
+            }
+            Some("move_to_monitor") => {
+                self.api
+                    .move_to_monitor(num("id")?, num("monitor")?, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("moved", Json::Bool(true))]))
+            }
+            Some("tile") => {
+                let layout = token
+                    .payload
+                    .get("layout")
+                    .and_then(Json::as_str)
+                    .and_then(crabby_wm::model::LayoutKind::from_label)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "unknown layout in undo token".into(),
+                    })?;
+                self.api.tile(num("workspace")?, layout, now).map_err(err)?;
+                Ok(Json::obj(vec![("tiled", Json::Bool(true))]))
+            }
+            Some("set_state") => {
+                let state = match token
+                    .payload
+                    .get("state")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "minimized" => crabby_wm::model::WindowState::Minimized,
+                    "maximized" => crabby_wm::model::WindowState::Maximized,
+                    "fullscreen" => crabby_wm::model::WindowState::Fullscreen,
+                    _ => crabby_wm::model::WindowState::Normal,
+                };
+                self.api.set_state(num("id")?, state, now).map_err(err)?;
+                Ok(Json::obj(vec![("state", Json::s(state.label()))]))
+            }
+            Some("restore_placement") => {
+                let id = num("id")?;
+                let i32_arg =
+                    |key: &str| token.payload.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i32;
+                let parse_state = |key: &str| match token
+                    .payload
+                    .get(key)
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "minimized" => crabby_wm::model::WindowState::Minimized,
+                    "maximized" => crabby_wm::model::WindowState::Maximized,
+                    "fullscreen" => crabby_wm::model::WindowState::Fullscreen,
+                    _ => crabby_wm::model::WindowState::Normal,
+                };
+                let window = self
+                    .api
+                    .wm
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("window {id} no longer exists"),
+                    })?;
+                window.rect = crabby_wm::model::Geo {
+                    x: i32_arg("x"),
+                    y: i32_arg("y"),
+                    w: i32_arg("w"),
+                    h: i32_arg("h"),
+                };
+                window.restore_rect = crabby_wm::model::Geo {
+                    x: i32_arg("rx"),
+                    y: i32_arg("ry"),
+                    w: i32_arg("rw"),
+                    h: i32_arg("rh"),
+                };
+                window.state = parse_state("state");
+                window.prev_state = parse_state("prev_state");
+                Ok(Json::obj(vec![("restored", Json::Bool(true))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown wm undo token".into(),
+            }),
+        }
     }
 }
 
@@ -1851,6 +2627,9 @@ impl SemanticApp for WmApp {
 pub struct DevmgrApp {
     manager: crabby_devmgr::DeviceManager,
     actor: String,
+    /// Undoable (action, device) pairs, newest last; a bus token
+    /// may only revert the newest.
+    undoable_actions: Vec<(String, String)>,
 }
 
 impl DevmgrApp {
@@ -1858,6 +2637,7 @@ impl DevmgrApp {
         DevmgrApp {
             manager,
             actor: actor.to_string(),
+            undoable_actions: Vec::new(),
         }
     }
     pub fn system(actor: &str) -> DevmgrApp {
@@ -1971,9 +2751,18 @@ impl SemanticApp for DevmgrApp {
                         confirmed,
                     )
                     .map_err(|e| err(e.to_string()))?;
+                if outcome.undoable {
+                    self.undoable_actions.push((
+                        arg_str(args, "action")?.to_string(),
+                        opt_str(args, "id").unwrap_or("").to_string(),
+                    ));
+                }
                 let undo = outcome.undoable.then(|| UndoToken {
                     description: format!("undo {}", act.label()),
-                    payload: Json::obj(vec![]),
+                    payload: Json::obj(vec![
+                        ("action", Json::s(arg_str(args, "action").unwrap_or(""))),
+                        ("id", Json::s(opt_str(args, "id").unwrap_or(""))),
+                    ]),
                 });
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![
@@ -2015,11 +2804,34 @@ impl SemanticApp for DevmgrApp {
             other => Err(unknown("devmgr", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        let want = (
+            token
+                .payload
+                .get("action")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+            token
+                .payload
+                .get("id")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string(),
+        );
+        if self.undoable_actions.last() != Some(&want) {
+            return Err(BusError::Failed {
+                reason: format!(
+                    "device action {} on {:?} is no longer the newest undoable action; refusing to revert a different action",
+                    want.0, want.1
+                ),
+            });
+        }
         let outcome = self
             .manager
             .undo_last(&self.actor.clone(), crabby_devmgr::Permission::Admin)
             .map_err(|e| err(e.to_string()))?;
+        self.undoable_actions.pop();
         Ok(Json::obj(vec![("message", Json::s(&outcome.message))]))
     }
 }
@@ -2182,16 +2994,52 @@ impl SemanticApp for DiskmgrApp {
                 // from agent arguments, so destructive kinds keep
                 // refusing exactly as the facade intends.
                 let message = self.manager.execute(&req).map_err(|e| err(e.to_string()))?;
-                mutated(
-                    Json::obj(vec![("message", Json::s(message))]),
-                    "mount/unmount are each other's inverse",
-                )
+                match kind {
+                    crabby_diskmgr::ActionKind::Mount | crabby_diskmgr::ActionKind::Unmount => {
+                        let inverse = if kind == crabby_diskmgr::ActionKind::Mount {
+                            "unmount"
+                        } else {
+                            "mount"
+                        };
+                        undoable(
+                            Json::obj(vec![("message", Json::s(message))]),
+                            format!("{} {}", inverse, arg_str(args, "id")?),
+                            Json::obj(vec![
+                                ("op", Json::s("execute")),
+                                ("kind", Json::s(inverse)),
+                                ("id", Json::s(arg_str(args, "id")?)),
+                            ]),
+                        )
+                    }
+                    _ => mutated(
+                        Json::obj(vec![("message", Json::s(message))]),
+                        "refresh has nothing to undo",
+                    ),
+                }
             }
             other => Err(unknown("diskmgr", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("diskmgr")
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("execute") => {
+                let kind = diskmgr_kind(
+                    token
+                        .payload
+                        .get("kind")
+                        .and_then(Json::as_str)
+                        .unwrap_or(""),
+                )?;
+                let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+                let mut req = crabby_diskmgr::ActionRequest::new(kind, id, &self.actor);
+                req.confirmed = true;
+                let message = self.manager.execute(&req).map_err(|e| err(e.to_string()))?;
+                Ok(Json::obj(vec![("message", Json::s(message))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown diskmgr undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2199,11 +3047,13 @@ impl SemanticApp for DiskmgrApp {
 
 pub struct EventViewerApp {
     api: crabby_eventviewer::AgentApi,
+    /// (source_id, limit) currently loaded, for undo tokens.
+    loaded: Option<(String, usize)>,
 }
 
 impl EventViewerApp {
     pub fn new(api: crabby_eventviewer::AgentApi) -> EventViewerApp {
-        EventViewerApp { api }
+        EventViewerApp { api, loaded: None }
     }
     pub fn live() -> EventViewerApp {
         use crabby_eventviewer::Permission;
@@ -2306,16 +3156,28 @@ impl SemanticApp for EventViewerApp {
                 )]))
             }
             "load" => {
-                let n = self
-                    .api
-                    .load(
-                        arg_str(args, "source_id")?,
-                        opt_u64(args, "limit").unwrap_or(1000) as usize,
-                    )
-                    .map_err(err)?;
-                mutated(
+                let source_id = arg_str(args, "source_id")?.to_string();
+                let limit = opt_u64(args, "limit").unwrap_or(1000) as usize;
+                let previous = self.loaded.clone();
+                let n = self.api.load(&source_id, limit).map_err(err)?;
+                self.loaded = Some((source_id, limit));
+                undoable(
                     Json::obj(vec![("loaded", Json::Num(n as f64))]),
-                    "load another source or clear the view",
+                    "Restore previous event view".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_view")),
+                        (
+                            "source_id",
+                            previous
+                                .as_ref()
+                                .map(|(id, _)| Json::s(id))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "limit",
+                            Json::Num(previous.map(|(_, l)| l).unwrap_or(1000) as f64),
+                        ),
+                    ]),
                 )
             }
             "query" => {
@@ -2356,11 +3218,24 @@ impl SemanticApp for EventViewerApp {
                 read(Json::obj(vec![("export", Json::s(text))]))
             }
             "clear_view" => {
+                let previous = self.loaded.clone();
                 let n = self.api.clear_view(confirmed).map_err(err)?;
-                mutated(
-                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
-                    "reload the source",
-                )
+                self.loaded = None;
+                match previous {
+                    Some((source_id, limit)) => undoable(
+                        Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                        format!("Reload {source_id} into the view"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_view")),
+                            ("source_id", Json::s(source_id)),
+                            ("limit", Json::Num(limit as f64)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                        "view was empty; nothing to reload",
+                    ),
+                }
             }
             "clear_system_logs" => {
                 self.api
@@ -2371,8 +3246,29 @@ impl SemanticApp for EventViewerApp {
             other => Err(unknown("eventviewer", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("eventviewer")
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_view") => match token.payload.get("source_id").and_then(Json::as_str) {
+                Some(source_id) => {
+                    let limit = token
+                        .payload
+                        .get("limit")
+                        .and_then(Json::as_f64)
+                        .unwrap_or(1000.0) as usize;
+                    let n = self.api.load(source_id, limit).map_err(err)?;
+                    self.loaded = Some((source_id.to_string(), limit));
+                    Ok(Json::obj(vec![("loaded", Json::Num(n as f64))]))
+                }
+                None => {
+                    let n = self.api.clear_view(true).map_err(err)?;
+                    self.loaded = None;
+                    Ok(Json::obj(vec![("cleared", Json::Num(n as f64))]))
+                }
+            },
+            _ => Err(BusError::Failed {
+                reason: "unknown eventviewer undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2503,20 +3399,56 @@ impl SemanticApp for ServicesApp {
                     .ok_or_else(|| BusError::InvalidInput {
                         reason: format!("unknown service action {verb:?}"),
                     })?;
-                let message = self
-                    .api
-                    .request_action(arg_str(args, "id")?, act, confirmed)
-                    .map_err(err)?;
-                mutated(
-                    Json::obj(vec![("message", Json::s(message))]),
-                    act.undo_note(arg_str(args, "id")?).as_str(),
-                )
+                let id = arg_str(args, "id")?.to_string();
+                let message = self.api.request_action(&id, act, confirmed).map_err(err)?;
+                let inverse = match verb {
+                    "start" => Some("stop"),
+                    "stop" => Some("start"),
+                    "enable" => Some("disable"),
+                    "disable" => Some("enable"),
+                    _ => None,
+                };
+                match inverse {
+                    Some(inverse) => undoable(
+                        Json::obj(vec![("message", Json::s(message))]),
+                        format!("{inverse} service {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("request_action")),
+                            ("id", Json::s(id)),
+                            ("action", Json::s(inverse)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("message", Json::s(message))]),
+                        "restart replaces the process; no exact inverse",
+                    ),
+                }
             }
             other => Err(unknown("services", other)),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        no_undo("services")
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("request_action") => {
+                let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+                let verb = token
+                    .payload
+                    .get("action")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let act = crabby_services::Action::ALL
+                    .into_iter()
+                    .find(|a| a.verb() == verb)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("unknown service action {verb:?} in undo token"),
+                    })?;
+                let message = self.api.request_action(id, act, true).map_err(err)?;
+                Ok(Json::obj(vec![("message", Json::s(message))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown services undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2964,6 +3896,27 @@ impl SemanticApp for RecoveryApp {
 /// Register shell, settings, the seven system tools and the
 /// shell-adjacent apps. Grants are *not* added here: the
 /// registry stays deny-by-default until the host grants.
+/// Live variant: settings load from and persist to the real
+/// shared settings file; everything else matches
+/// [`register_shell_suite`].
+pub fn register_shell_suite_live(registry: &mut Registry, actor: &str) {
+    registry.register(Box::new(ShellApp::empty()));
+    registry.register(Box::new(SettingsApp::live_persisting()));
+    registry.register(Box::new(DevmgrApp::system(actor)));
+    registry.register(Box::new(DiskmgrApp::live(actor)));
+    registry.register(Box::new(EventViewerApp::live()));
+    registry.register(Box::new(ServicesApp::live()));
+    registry.register(Box::new(FirewallApp::live(actor)));
+    registry.register(Box::new(SecurityApp::live(actor)));
+    registry.register(Box::new(RecoveryApp::live()));
+    registry.register(Box::new(NotificationsApp::empty()));
+    registry.register(Box::new(SearchApp::empty()));
+    registry.register(Box::new(QuickSettingsApp::empty()));
+    registry.register(Box::new(LauncherApp::suite()));
+    registry.register(Box::new(WidgetsApp::empty()));
+    registry.register(Box::new(WmApp::empty()));
+}
+
 pub fn register_shell_suite(registry: &mut Registry, actor: &str) {
     registry.register(Box::new(ShellApp::empty()));
     registry.register(Box::new(SettingsApp::live()));

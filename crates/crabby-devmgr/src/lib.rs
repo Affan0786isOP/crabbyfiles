@@ -1224,7 +1224,7 @@ impl From<ActionError> for crabby_agent_types::AgentError {
 
 /// Executes an already-authorized, already-confirmed action. The real
 /// implementation is [`SystemExecutor`]; tests inject a fake.
-pub trait ActionExecutor {
+pub trait ActionExecutor: Send {
     fn execute(&mut self, device: Option<&Device>, action: Action) -> Result<String, ActionError>;
 }
 
