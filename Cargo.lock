@@ -129,6 +129,7 @@ dependencies = [
 name = "crabby-agent"
 version = "0.2.0"
 dependencies = [
+ "crabby-agent-types",
  "crabby-archive",
  "crabby-backup",
  "crabby-browser",

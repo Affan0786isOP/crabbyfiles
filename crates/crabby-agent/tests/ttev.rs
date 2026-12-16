@@ -57,11 +57,17 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Base 35 (incl. bus) + terminal 12 + task_manager 12 +
-    // text_editor 19 + image_viewer 17 + P1 apps 94 +
-    // shell/settings/system/shell-adjacent 102 +
-    // auth/login/lock status 18.
-    assert_eq!(list.len(), 309);
+    // Full catalog is 309 host-side; bus.actions under `*`
+    // lists every granted (available) action and hides the
+    // unavailable honest stubs.
+    assert_eq!(reg.descriptors().len(), 309);
+    assert!(list.len() < 309);
+    assert!(list
+        .iter()
+        .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
+    assert!(!list
+        .iter()
+        .any(|a| a.get("id").and_then(Json::as_str) == Some("terminal.send_input")));
     let find = |id: &str| {
         list.iter()
             .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
@@ -79,7 +85,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
             "{id}"
         );
     }
-    // Unavailable verbs are listed but never allowed, even by *.
+    // Unavailable verbs are never allowed, even by `*`: they
+    // stay in the host-side catalog marked unavailable, are
+    // absent from the agent-facing listing, and calling one
+    // returns not_available.
     for id in [
         "terminal.execute_shell_string",
         "terminal.send_input",
@@ -90,17 +99,19 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "image_viewer.delete_image",
         "image_viewer.read_pixels",
     ] {
-        let a = find(id);
-        assert_eq!(
-            a.get("available").and_then(Json::as_bool),
-            Some(false),
-            "{id}"
+        assert!(
+            !list
+                .iter()
+                .any(|a| a.get("id").and_then(Json::as_str) == Some(id)),
+            "{id} must not be disclosed in bus.actions"
         );
-        assert_eq!(
-            a.get("allowed").and_then(Json::as_bool),
-            Some(false),
-            "{id}"
-        );
+        let (desc, allowed, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing host-side {id}"));
+        assert!(!desc.available, "{id}");
+        assert!(!allowed, "{id}");
         let err = reg
             .call("test", id, &args(vec![]), confirmed(), 101)
             .unwrap_err();
@@ -403,11 +414,11 @@ fn agent_args_cannot_carry_authority() {
 #[test]
 fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() {
     let base = temp_workspace("mcp");
-    let reg = registry(&base, &["readonly"]);
+    // Wide grants so destructive tools are listed; the
+    // granted-only listing is covered separately.
+    let reg = registry(&base, &["*"]);
     let mut host = Host::new(reg);
-    let session = host
-        .open_session("mcp", vec!["readonly".to_string()])
-        .unwrap();
+    let session = host.open_session("mcp", vec!["*".to_string()]).unwrap();
     let list = Json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
     let reply = mcp::handle_message(&mut host, &session, &list, 100).unwrap();
     let tools = reply
@@ -417,9 +428,13 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap()
         .as_arr()
         .unwrap();
-    // 1:1 with registry descriptors.
-    assert_eq!(tools.len(), host.registry().descriptors().len());
-    assert_eq!(tools.len(), 309);
+    // Granted tools only: unavailable stubs are not listed,
+    // even under `*`.
+    assert_eq!(host.registry().descriptors().len(), 309);
+    assert!(tools.len() < 309);
+    assert!(!tools
+        .iter()
+        .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
     let find = |name: &str| {
         tools
             .iter()
@@ -431,7 +446,6 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         "task_manager__kill_process",
         "text_editor__save",
         "image_viewer__read_exif",
-        "terminal__send_input",
     ] {
         find(name);
     }
@@ -448,17 +462,16 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
             .and_then(Json::as_bool),
         Some(true)
     );
-    let unavailable = find("terminal__send_input");
-    assert_eq!(
-        unavailable
-            .get("x-crabby-available")
-            .and_then(Json::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        unavailable.get("x-crabby-allowed").and_then(Json::as_bool),
-        Some(false)
-    );
+    // Unavailable stubs are not listed at all (asserted
+    // above); host-side they remain marked unavailable and
+    // unallowed even under `*`.
+    let (desc, allowed, _) = host
+        .registry()
+        .descriptors()
+        .into_iter()
+        .find(|(d, _, _)| d.id == "terminal.send_input")
+        .expect("host-side descriptor");
+    assert!(!desc.available && !allowed);
     // MCP call with _confirmed cannot approve a destructive
     // verb (and it is ungranted under readonly anyway).
     let call = Json::parse(

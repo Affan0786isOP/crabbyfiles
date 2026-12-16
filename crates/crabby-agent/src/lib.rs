@@ -50,8 +50,9 @@ pub use bus::{
 };
 pub use host::{
     approval_prompt_text, ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken,
-    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId,
-    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId, SessionQuota,
+    APPROVAL_ARGUMENTS_DISPLAY_LIMIT, MAX_PENDING_CONFIRMATIONS,
+    MAX_PENDING_CONFIRMATIONS_PER_SESSION,
 };
 pub use json::Json;
 pub use policy::{
