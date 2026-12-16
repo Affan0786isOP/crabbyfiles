@@ -15,7 +15,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -478,6 +478,13 @@ struct App {
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
+    /// Interactive form-widget state for the loaded page.
+    form_state: FormState,
+    /// Control rects from the last page draw (click targets).
+    control_rects: Vec<(Rect, ControlHit)>,
+    /// Profile directory when persistence is enabled (real runs;
+    /// never for --render/--demo screenshot QA).
+    profile_dir: Option<std::path::PathBuf>,
 }
 
 struct LoadedPage {
@@ -492,6 +499,8 @@ struct LoadedPage {
 const DEMO_PAGE_HTML: &str = include_str!("../tests/fixtures/article.html");
 const DEMO_PAGE_URL: &str = "https://example.com/news/tide.html";
 const JS_DEMO_HTML: &str = include_str!("../tests/fixtures/js.html");
+const LAYOUT_DEMO_HTML: &str = include_str!("../tests/fixtures/layout.html");
+const LAYOUT_DEMO_URL: &str = "https://example.com/layout.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
 
 const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
@@ -544,6 +553,9 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
+            form_state: FormState::new(),
+            control_rects: Vec::new(),
+            profile_dir: None,
         }
     }
 
@@ -630,6 +642,8 @@ impl App {
             self.history.record(&entry.url, &entry.title, now_secs());
         }
         self.session.active_mut().navigate(entry);
+        self.form_state.clear();
+        self.control_rects.clear();
         self.reader_open = false;
         self.page_scroll = 0.0;
         self.menu_open = false;
@@ -654,9 +668,10 @@ impl App {
                 let mut script_navigation = None;
                 if fetched.is_html {
                     // External CSS first (document order), then
-                    // scripts against the styled DOM.
+                    // scripts against the styled DOM, then images.
                     doc.load_external_stylesheets();
                     let report = run_document_scripts(&mut doc);
+                    doc.load_images();
                     script_navigation = report.navigation;
                 }
                 let title = if doc.title.is_empty() {
@@ -704,12 +719,18 @@ impl App {
         self.load_fixture_page(JS_DEMO_HTML, JS_DEMO_URL);
     }
 
+    /// Flex/grid/images/widgets fixture for screenshot QA.
+    fn load_layout_demo_page(&mut self) {
+        self.load_fixture_page(LAYOUT_DEMO_HTML, LAYOUT_DEMO_URL);
+    }
+
     fn load_fixture_page(&mut self, html: &str, url: &str) {
         self.page_error = None;
         self.page_scroll = 0.0;
         let mut doc = parse_html(html, url);
         doc.load_external_stylesheets();
         run_document_scripts(&mut doc);
+        doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage {
             url: url.to_string(),
@@ -899,6 +920,207 @@ impl App {
         }
     }
 
+    /// Persist the profile (real runs only). Failures surface in
+    /// the status bar instead of being silently dropped.
+    fn save_profile(&mut self) {
+        let Some(dir) = self.profile_dir.clone() else {
+            return;
+        };
+        let profile = Profile {
+            history: self.history.clone(),
+            bookmarks: self.bookmarks.clone(),
+            downloads: self.downloads.clone(),
+            privacy: self.privacy.clone(),
+            session: Some(self.session.clone()),
+            theme: Some(
+                match self.theme.kind {
+                    ThemeKind::Light => "light",
+                    ThemeKind::Dark => "dark",
+                    ThemeKind::Glass => "glass",
+                }
+                .to_string(),
+            ),
+            skipped_lines: 0,
+        };
+        if let Err(e) = profile.save_to(&dir) {
+            self.status = format!("Profile could not be saved: {e}");
+        }
+    }
+
+    /// Load a saved profile into this app. Returns a status note.
+    fn load_profile(&mut self, dir: std::path::PathBuf) -> String {
+        self.profile_dir = Some(dir.clone());
+        match Profile::load_from(&dir) {
+            Ok(profile) => {
+                let restored = !profile.history.is_empty()
+                    || !profile.bookmarks.is_empty()
+                    || profile.session.is_some();
+                if !profile.history.is_empty() {
+                    self.history = profile.history;
+                }
+                if !profile.bookmarks.is_empty() {
+                    self.bookmarks = profile.bookmarks;
+                }
+                self.downloads = profile.downloads;
+                self.privacy = profile.privacy;
+                if let Some(session) = profile.session {
+                    self.session = session;
+                }
+                if let Some(theme) = &profile.theme {
+                    if let Some(kind) = parse_theme(theme) {
+                        self.theme = theme_for(kind);
+                    }
+                }
+                self.sync_address();
+                if profile.skipped_lines > 0 {
+                    format!(
+                        "Profile restored ({} corrupt line(s) skipped)",
+                        profile.skipped_lines
+                    )
+                } else if restored {
+                    "Profile restored".into()
+                } else {
+                    "Ready".into()
+                }
+            }
+            Err(e) => format!("Profile could not be loaded: {e}"),
+        }
+    }
+
+    /// Click on a form widget. `fraction` is the click x within
+    /// the control (range thumbs).
+    fn apply_control(&mut self, control: &ControlHit, fraction: f32) {
+        if control.disabled {
+            self.status = "That control is disabled".into();
+            return;
+        }
+        match &control.kind {
+            ControlKind::Checkbox => {
+                self.form_state.set_checked(&control.key, !control.checked);
+                self.form_state.focused = Some(control.key.clone());
+            }
+            ControlKind::Radio => {
+                for (rect, other) in self.control_rects.clone() {
+                    let _ = rect;
+                    if other.name == control.name && matches!(other.kind, ControlKind::Radio) {
+                        self.form_state.set_checked(&other.key, false);
+                    }
+                }
+                self.form_state.set_checked(&control.key, true);
+                self.form_state.focused = Some(control.key.clone());
+            }
+            ControlKind::Select { options, selected } => {
+                if !options.is_empty() {
+                    let next = (selected + 1) % options.len();
+                    self.form_state
+                        .set_value(&control.key, options[next].clone());
+                    self.status = format!("Selected: {}", options[next]);
+                }
+                self.form_state.focused = Some(control.key.clone());
+            }
+            ControlKind::Range { min, max, step } => {
+                let raw = min + fraction.clamp(0.0, 1.0) * (max - min);
+                let snapped = ((raw - min) / step).round() * step + min;
+                let snapped = snapped.clamp(*min, *max);
+                self.form_state
+                    .set_value(&control.key, format!("{snapped}"));
+                self.form_state.focused = Some(control.key.clone());
+            }
+            ControlKind::Text { .. } | ControlKind::TextArea { .. } => {
+                self.form_state.focused = Some(control.key.clone());
+                self.address_focused = false;
+            }
+            ControlKind::Button { submit, reset } => {
+                if *reset {
+                    self.reset_form(control);
+                } else if *submit {
+                    self.submit_form(control);
+                } else {
+                    self.status = "Button clicked (no script handler wired)".into();
+                }
+            }
+            ControlKind::File => {
+                self.status = "File picker is not wired yet; no file was chosen".into();
+            }
+            ControlKind::Color => {
+                self.status = format!("Color value {} (picker not wired yet)", control.value);
+            }
+            ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
+        }
+    }
+
+    fn form_controls(&self, control: &ControlHit) -> Vec<ControlHit> {
+        self.control_rects
+            .iter()
+            .map(|(_, c)| c.clone())
+            .filter(|c| c.form == control.form)
+            .collect()
+    }
+
+    fn reset_form(&mut self, control: &ControlHit) {
+        for c in self.form_controls(control) {
+            self.form_state.values.remove(&c.key);
+            self.form_state.checked.remove(&c.key);
+        }
+        self.status = "Form reset to its defaults".into();
+    }
+
+    /// GET forms navigate with a query string built from the
+    /// successful controls. POST is honestly not wired in this
+    /// branch (the deepen/browser-backend branch owns form
+    /// submission plumbing; see README).
+    fn submit_form(&mut self, control: &ControlHit) {
+        let Some(form) = &control.form else {
+            self.status = "Submit button is not inside a form".into();
+            return;
+        };
+        if form.method != "get" {
+            self.status = "POST form submission is not wired yet; nothing was sent".into();
+            return;
+        }
+        let action = form
+            .action
+            .clone()
+            .unwrap_or_else(|| self.session.active().current.url.clone());
+        let mut pairs: Vec<String> = Vec::new();
+        for c in self.form_controls(control) {
+            if c.name.is_empty() || c.disabled {
+                continue;
+            }
+            match &c.kind {
+                ControlKind::Checkbox | ControlKind::Radio => {
+                    if c.checked {
+                        pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value)));
+                    }
+                }
+                ControlKind::Button { .. } => {
+                    if c.key == control.key {
+                        pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value)));
+                    }
+                }
+                ControlKind::File | ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
+                _ => pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value))),
+            }
+        }
+        let base = action.split('#').next().unwrap_or(&action);
+        let base = base.split('?').next().unwrap_or(base);
+        let url = if pairs.is_empty() {
+            base.to_string()
+        } else {
+            format!("{}?{}", base, pairs.join("&"))
+        };
+        self.navigate_input(&url);
+    }
+
+    /// Current value of the focused text control, if any.
+    fn focused_control(&self) -> Option<ControlHit> {
+        let key = self.form_state.focused.as_ref()?;
+        self.control_rects
+            .iter()
+            .find(|(_, c)| &c.key == key)
+            .map(|(_, c)| c.clone())
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
             Action::Tab(i) => {
@@ -1086,6 +1308,20 @@ impl App {
     }
 }
 
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn theme_for(kind: ThemeKind) -> Theme {
     let base = match kind {
         ThemeKind::Light => Theme::light(),
@@ -1168,6 +1404,7 @@ fn button(
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     app.hits.clear();
+    app.control_rects.clear();
     let t = app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -2329,6 +2566,256 @@ fn draw_external(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     button(app, text, p, b3, "Go back", false, Action::Back);
 }
 
+/// Draw one form widget with Crabby chrome (navy/crab/paper,
+/// vector marks only). Page background is light in the engine
+/// slice, so controls use paper/white fills in every theme.
+#[allow(clippy::too_many_arguments)]
+fn draw_control(
+    text: &Text,
+    p: &mut Painter,
+    rect: Rect,
+    kind: &ControlKind,
+    label: &str,
+    value: &str,
+    checked: bool,
+    disabled: bool,
+    focused: bool,
+) {
+    let ink = if disabled {
+        Color::rgb(0x9a, 0x94, 0x88)
+    } else {
+        Color::rgb(0x22, 0x2a, 0x38)
+    };
+    let border = if focused {
+        CRAB
+    } else {
+        Color::rgb(0xb9, 0xb2, 0xa4)
+    };
+    let field = if disabled {
+        Color::rgb(0xee, 0xea, 0xe2)
+    } else {
+        Color::WHITE
+    };
+    match kind {
+        ControlKind::Checkbox | ControlKind::Radio => {
+            let radio = matches!(kind, ControlKind::Radio);
+            let radius = if radio { rect.width() / 2.0 } else { 5.0 };
+            p.rounded_rect(rect, radius, field);
+            p.border(rect, radius, if focused { 2.0 } else { 1.2 }, border);
+            if checked {
+                if radio {
+                    p.circle(rect.center(), rect.width() * 0.26, CRAB);
+                } else {
+                    let c = rect.center();
+                    let s = rect.width() * 0.30;
+                    p.line(
+                        Point::new(c.x - s, c.y),
+                        Point::new(c.x - s * 0.25, c.y + s * 0.8),
+                        2.4,
+                        CRAB,
+                    );
+                    p.line(
+                        Point::new(c.x - s * 0.25, c.y + s * 0.8),
+                        Point::new(c.x + s, c.y - s * 0.8),
+                        2.4,
+                        CRAB,
+                    );
+                }
+            }
+        }
+        ControlKind::Button { submit, .. } => {
+            let fill = if *submit && !disabled {
+                CRAB
+            } else if disabled {
+                Color::rgb(0xe4, 0xdf, 0xd4)
+            } else {
+                Color::rgb(0xf3, 0xef, 0xe6)
+            };
+            p.rounded_rect(rect, 8.0, fill);
+            p.border(rect, 8.0, 1.0, if *submit { CRAB } else { border });
+            let shown = text.fit(label, 14.0, rect.width() - 16.0);
+            text.draw_center(
+                p,
+                &shown,
+                rect.center().x,
+                rect.center().y + 5.0,
+                14.0,
+                if *submit && !disabled {
+                    Color::WHITE
+                } else {
+                    ink
+                },
+            );
+        }
+        ControlKind::Select { .. } => {
+            p.rounded_rect(rect, 8.0, field);
+            p.border(rect, 8.0, if focused { 2.0 } else { 1.2 }, border);
+            let shown = text.fit(value, 14.0, rect.width() - 44.0);
+            text.draw(p, &shown, rect.x() + 12.0, rect.center().y + 5.0, 14.0, ink);
+            // Chevron.
+            let cx = rect.right() - 18.0;
+            let cy = rect.center().y;
+            p.line(
+                Point::new(cx - 5.0, cy - 3.0),
+                Point::new(cx, cy + 3.0),
+                1.8,
+                ink,
+            );
+            p.line(
+                Point::new(cx, cy + 3.0),
+                Point::new(cx + 5.0, cy - 3.0),
+                1.8,
+                ink,
+            );
+        }
+        ControlKind::Range { min, max, .. } => {
+            let frac = value
+                .parse::<f32>()
+                .map(|v| ((v - min) / (max - min)).clamp(0.0, 1.0))
+                .unwrap_or(0.5);
+            let track = Rect::new(
+                rect.x() + 4.0,
+                rect.center().y - 3.0,
+                rect.width() - 8.0,
+                6.0,
+            );
+            p.rounded_rect(track, 3.0, Color::rgb(0xdd, 0xd6, 0xc8));
+            let filled = Rect::new(track.x(), track.y(), track.width() * frac, 6.0);
+            p.rounded_rect(filled, 3.0, CRAB);
+            let thumb = Point::new(track.x() + track.width() * frac, rect.center().y);
+            p.circle(thumb, 9.0, Color::WHITE);
+            p.circle_border(thumb, 9.0, 2.0, CRAB);
+        }
+        ControlKind::Progress { max } => {
+            let frac = value
+                .parse::<f32>()
+                .map(|v| (v / max).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            p.rounded_rect(rect, rect.height() / 2.0, Color::rgb(0xdd, 0xd6, 0xc8));
+            if frac > 0.0 {
+                p.rounded_rect(
+                    Rect::new(rect.x(), rect.y(), rect.width() * frac, rect.height()),
+                    rect.height() / 2.0,
+                    GREEN,
+                );
+            }
+        }
+        ControlKind::Meter { min, max } => {
+            let frac = value
+                .parse::<f32>()
+                .map(|v| ((v - min) / (max - min)).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            p.rounded_rect(rect, rect.height() / 2.0, Color::rgb(0xdd, 0xd6, 0xc8));
+            if frac > 0.0 {
+                p.rounded_rect(
+                    Rect::new(rect.x(), rect.y(), rect.width() * frac, rect.height()),
+                    rect.height() / 2.0,
+                    NAVY2,
+                );
+            }
+        }
+        ControlKind::Color => {
+            let swatch = CssColor::parse(value)
+                .map(css_color)
+                .unwrap_or(Color::BLACK);
+            p.rounded_rect(rect, 8.0, field);
+            p.border(rect, 8.0, 1.2, border);
+            let inner = Rect::new(
+                rect.x() + 5.0,
+                rect.y() + 5.0,
+                rect.width() - 10.0,
+                rect.height() - 10.0,
+            );
+            p.rounded_rect(inner, 5.0, swatch);
+        }
+        ControlKind::File => {
+            p.rounded_rect(rect, 8.0, field);
+            p.border(rect, 8.0, 1.2, border);
+            let btn = Rect::new(rect.x() + 4.0, rect.y() + 4.0, 104.0, rect.height() - 8.0);
+            p.rounded_rect(btn, 6.0, Color::rgb(0xf3, 0xef, 0xe6));
+            p.border(btn, 6.0, 1.0, border);
+            text.draw_center(p, label, btn.center().x, btn.center().y + 5.0, 13.0, ink);
+            let shown = if value.is_empty() {
+                "No file chosen".to_string()
+            } else {
+                value.to_string()
+            };
+            let shown = text.fit(&shown, 13.0, rect.width() - 124.0);
+            text.draw(
+                p,
+                &shown,
+                rect.x() + 118.0,
+                rect.center().y + 5.0,
+                13.0,
+                Color::rgb(0x6b, 0x65, 0x59),
+            );
+        }
+        ControlKind::Text {
+            password,
+            placeholder,
+        } => {
+            p.rounded_rect(rect, 8.0, field);
+            p.border(rect, 8.0, if focused { 2.0 } else { 1.2 }, border);
+            if value.is_empty() {
+                let shown = text.fit(placeholder, 14.0, rect.width() - 24.0);
+                text.draw(
+                    p,
+                    &shown,
+                    rect.x() + 12.0,
+                    rect.center().y + 5.0,
+                    14.0,
+                    Color::rgb(0x9a, 0x94, 0x88),
+                );
+            } else {
+                let shown_raw = if *password {
+                    "\u{2022}".repeat(value.chars().count().min(40))
+                } else {
+                    value.to_string()
+                };
+                let shown = text.fit(&shown_raw, 14.0, rect.width() - 24.0);
+                text.draw(p, &shown, rect.x() + 12.0, rect.center().y + 5.0, 14.0, ink);
+            }
+            if focused {
+                let shown_w = text.width(value, 14.0).min(rect.width() - 28.0);
+                let cx = rect.x() + 13.0 + shown_w;
+                p.fill_rect(
+                    Rect::new(cx, rect.y() + 7.0, 1.6, rect.height() - 14.0),
+                    CRAB,
+                );
+            }
+        }
+        ControlKind::TextArea { placeholder, .. } => {
+            p.rounded_rect(rect, 8.0, field);
+            p.border(rect, 8.0, if focused { 2.0 } else { 1.2 }, border);
+            let shown: &str = if value.is_empty() { placeholder } else { value };
+            let color = if value.is_empty() {
+                Color::rgb(0x9a, 0x94, 0x88)
+            } else {
+                ink
+            };
+            let mut ly = rect.y() + 22.0;
+            for line in shown.lines().take(12) {
+                if ly > rect.bottom() - 6.0 {
+                    break;
+                }
+                for wrapped in text.wrap(line, 14.0, rect.width() - 24.0) {
+                    if ly > rect.bottom() - 6.0 {
+                        break;
+                    }
+                    text.draw(p, &wrapped, rect.x() + 12.0, ly, 14.0, color);
+                    ly += 20.0;
+                }
+            }
+            if focused {
+                p.fill_rect(
+                    Rect::new(rect.x() + 13.0, rect.bottom() - 18.0, 1.6, 14.0),
+                    CRAB,
+                );
+            }
+        }
+    }
+}
+
 fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     // Opaque limits banner in every theme (dialog rule for Glass).
@@ -2349,7 +2836,8 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         let page = app.page_for_current().unwrap();
         (page.doc.notes.clone(), page.truncated)
     };
-    let mut label = "Engine slice: HTML/CSS + JS subset, external CSS/JS, gzip".to_string();
+    let mut label =
+        "Engine slice: HTML/CSS flex/grid + JS subset, images, form widgets".to_string();
     if truncated {
         label.push_str("  ·  page truncated at 2 MiB");
     } else if let Some(first) = notes.first() {
@@ -2385,9 +2873,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let zoom = app.session.active().zoom;
     let layout = {
         let page = app.page_for_current().unwrap();
-        layout_document(&page.doc, canvas.width(), zoom, &|s, size, bold| {
-            text.width(s, size) * if bold { 1.03 } else { 1.0 }
-        })
+        layout_document_with_state(
+            &page.doc,
+            canvas.width(),
+            zoom,
+            &|s, size, bold| text.width(s, size) * if bold { 1.03 } else { 1.0 },
+            &app.form_state,
+        )
     };
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
     p.fill_rect(canvas, bg);
@@ -2435,6 +2927,61 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                     );
                 }
             }
+            Paint::Image {
+                x,
+                y,
+                w,
+                h,
+                alt,
+                image,
+            } => {
+                if *y + *h < scroll || *y > scroll + canvas.height() {
+                    continue;
+                }
+                let rect = Rect::new(ox + x, oy + y, *w, *h);
+                match image {
+                    Some(img) => p.image_rect(img, rect),
+                    None => {
+                        // Honest placeholder: alt text on paper.
+                        p.rounded_rect(rect, 6.0, Color::rgb(0xee, 0xe9, 0xdd));
+                        p.border(rect, 6.0, 1.0, Color::rgb(0xc9, 0xc2, 0xb2));
+                        let label = if alt.is_empty() {
+                            "Image".to_string()
+                        } else {
+                            format!("Image: {alt}")
+                        };
+                        let shown = text.fit(&label, 13.0, rect.width() - 20.0);
+                        text.draw(
+                            p,
+                            &shown,
+                            rect.x() + 10.0,
+                            rect.center().y + 4.5,
+                            13.0,
+                            Color::rgb(0x5a, 0x54, 0x48),
+                        );
+                    }
+                }
+            }
+            Paint::Control {
+                x,
+                y,
+                w,
+                h,
+                kind,
+                label,
+                value,
+                checked,
+                disabled,
+                focused,
+            } => {
+                if *y + *h < scroll || *y > scroll + canvas.height() {
+                    continue;
+                }
+                let rect = Rect::new(ox + x, oy + y, *w, *h);
+                draw_control(
+                    text, p, rect, kind, label, value, *checked, *disabled, *focused,
+                );
+            }
         }
     }
     // Link hits + hover URL tooltip (opaque).
@@ -2448,6 +2995,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             hover_url = Some(link.url.clone());
         }
         hit(app, rect, Action::Link(link.url.clone()));
+    }
+    for control in &layout.controls {
+        let rect = Rect::new(ox + control.x, oy + control.y, control.w, control.h);
+        if rect.bottom() < canvas.y() || rect.y() > canvas.bottom() {
+            continue;
+        }
+        app.control_rects.push((rect, control.clone()));
     }
     if let Some(url) = hover_url {
         let label = text.fit(&url, 12.0, canvas.width() - 40.0);
@@ -2889,7 +3443,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -2948,6 +3502,7 @@ fn apply_page(app: &mut App, page: &str) {
         "about" => app.navigate_input(InternalPage::About.url()),
         "web" | "engine" => app.load_demo_page(),
         "js" => app.load_js_demo_page(),
+        "layout" => app.load_layout_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
@@ -2995,7 +3550,18 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_BROWSER_RENDER").ok());
     if args.demo || render_path.is_some() {
+        // Screenshot QA is deterministic and never touches the
+        // real profile.
         app.seed_demo();
+    } else if let Some(dir) = profile_dir() {
+        let note = app.load_profile(dir);
+        if note != "Ready" {
+            app.status = note;
+        }
+        // Explicit --theme wins over the saved theme.
+        if args.theme.is_some() {
+            app.theme = theme_for(kind);
+        }
     }
     if let Some(url) = &args.url {
         app.navigate_input(url);
@@ -3024,6 +3590,9 @@ fn main() {
             .or_else(|| std::env::var("CRABBY_BROWSER_PAGE").ok())
             .unwrap_or_else(|| "start".into());
         apply_page(&mut app, &page);
+        if let Ok(scroll) = std::env::var("CRABBY_BROWSER_SCROLL") {
+            app.page_scroll = scroll.parse::<f32>().unwrap_or(0.0).max(0.0);
+        }
         render_png(&mut app, &text, &path);
         return;
     }
@@ -3044,7 +3613,10 @@ fn main() {
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(200)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                app.save_profile();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -3067,35 +3639,60 @@ fn main() {
                 ..
             }) => {
                 let pt = Point::new(x as f32, y as f32);
-                // Topmost hit wins (hits are registered back-to-front).
-                let action = app
-                    .hits
+                // Form widgets sit above page links.
+                if let Some((rect, control)) = app
+                    .control_rects
                     .iter()
                     .rev()
                     .find(|(rect, _)| rect.contains(pt))
-                    .map(|(_, a)| a.clone());
-                match action {
-                    Some(action) => {
-                        let was_menu = matches!(action, Action::MenuToggle);
-                        app.apply(action);
-                        if !was_menu && app.menu_open {
-                            // Clicking elsewhere closes the menu.
+                    .cloned()
+                {
+                    let fraction = if rect.width() > 0.0 {
+                        (pt.x - rect.x()) / rect.width()
+                    } else {
+                        0.0
+                    };
+                    app.apply_control(&control, fraction);
+                    dirty = true;
+                    // fall through to redraw below
+                } else {
+                    // Topmost hit wins (hits are registered back-to-front).
+                    let action = app
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(rect, _)| rect.contains(pt))
+                        .map(|(_, a)| a.clone());
+                    match action {
+                        Some(action) => {
+                            let was_menu = matches!(action, Action::MenuToggle);
+                            app.apply(action);
+                            if !was_menu && app.menu_open {
+                                // Clicking elsewhere closes the menu.
+                                app.menu_open = false;
+                            }
+                        }
+                        None => {
                             app.menu_open = false;
+                            if app.address_focused {
+                                app.address_focused = false;
+                                app.sync_address();
+                            }
+                            app.form_state.focused = None;
                         }
                     }
-                    None => {
-                        app.menu_open = false;
-                        if app.address_focused {
-                            app.address_focused = false;
-                            app.sync_address();
-                        }
-                    }
+                    dirty = true;
                 }
-                dirty = true;
             }
             Some(Event::Text(s)) => {
                 if app.address_focused {
                     app.address.push_str(&s);
+                } else if let Some(control) = app.focused_control() {
+                    if control.kind.is_text_entry() && !control.disabled {
+                        let mut value = control.value.clone();
+                        value.push_str(&s);
+                        app.form_state.set_value(&control.key, value);
+                    }
                 } else if app.find_open {
                     let mut query = app.find.query.clone();
                     query.push_str(&s);
@@ -3130,6 +3727,14 @@ fn main() {
                         if app.address_focused {
                             let input = app.address.clone();
                             app.navigate_input(&input);
+                        } else if let Some(control) = app.focused_control() {
+                            if matches!(control.kind, ControlKind::Text { .. }) {
+                                app.submit_form(&control);
+                            } else if matches!(control.kind, ControlKind::TextArea { .. }) {
+                                let mut value = control.value.clone();
+                                value.push('\n');
+                                app.form_state.set_value(&control.key, value);
+                            }
                         } else if app.find_open {
                             app.find.next();
                         }
@@ -3137,6 +3742,12 @@ fn main() {
                     Key::Backspace => {
                         if app.address_focused {
                             app.address.pop();
+                        } else if let Some(control) = app.focused_control() {
+                            if control.kind.is_text_entry() {
+                                let mut value = control.value.clone();
+                                value.pop();
+                                app.form_state.set_value(&control.key, value);
+                            }
                         } else if app.find_open {
                             let mut query = app.find.query.clone();
                             query.pop();
@@ -3189,6 +3800,9 @@ fn main() {
             _ => {}
         }
         if dirty {
+            // Persist session/history/bookmarks/settings after
+            // interactions (atomic save; no-op without profile).
+            app.save_profile();
             let scale = window.scale_factor();
             let (pw, ph) = (
                 ((w as f32 * scale) as u32).max(1),

@@ -13,13 +13,18 @@
 //!
 //! JavaScript runs in the own subset interpreter in [`js`]
 //! (inline + external scripts, DOM hooks, timers/promises drained
-//! after load); external stylesheets load as subresources and
-//! gzip/deflate bodies decode via the own inflate in [`gzip`].
+//! after load); external stylesheets and images load as
+//! subresources (images decoded by the render crate's own
+//! decoders) and gzip/deflate bodies decode via the own inflate
+//! in [`gzip`]. Layout covers block/inline plus a flex/grid
+//! subset, and form controls are real interactive widgets with
+//! caller-held state. [`profile`] persists history, bookmarks,
+//! downloads, privacy settings, session and theme atomically.
 //!
 //! Honest limits (labeled in the UI): JS is a subset, not a full
-//! engine (see `js` module docs); images/fonts are not fetched,
-//! no flex/grid/positioning, no form submission, no
-//! cookies/cache, synchronous fetch.
+//! engine (see `js` module docs); fonts are not fetched, no
+//! floats/positioning, flex/grid are subsets, POST form
+//! submission is not wired, no cookies/cache, synchronous fetch.
 //! See README.md and `engine` module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
@@ -29,6 +34,7 @@ pub mod engine;
 pub mod gzip;
 pub mod js;
 pub mod library;
+pub mod profile;
 pub use crabby_suite_ui::png;
 pub mod session;
 pub mod tools;
@@ -39,9 +45,11 @@ pub use agent::{
     TabView,
 };
 pub use engine::{
-    approx_measure, decode_entities, fetch, fetch_subresource, is_blocked_link, layout_document,
-    parse_css, parse_html, resolve_url, CssColor, Document, FetchError, Fetched, Layout, LinkHit,
-    Paint,
+    approx_measure, decode_entities, fetch, fetch_binary, fetch_subresource, image_url_for,
+    is_blocked_link, layout_document, layout_document_with_state, parse_css, parse_html,
+    parse_tracks, pick_srcset, resolve_url, AlignItems, ControlHit, ControlKind, CssColor, Display,
+    Document, FetchError, Fetched, FlexDirection, FormInfo, FormState, Justify, Layout, LinkHit,
+    Paint, TrackSize,
 };
 pub use js::{run_document_scripts, ScriptReport};
 pub use library::{
@@ -49,6 +57,7 @@ pub use library::{
     DownloadState, Downloads, History, HistoryEntry,
 };
 pub use png::encode_png_argb;
+pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
 pub use session::{LoadState, NavEntry, Session, Tab};
 pub use tools::{
     apply_clear, extract_reader, suggestions, ClearReport, ClearSelection, DataStores, FindInPage,

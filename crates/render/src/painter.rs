@@ -662,10 +662,9 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Blend a glyph coverage bitmap at integer position. Ignores
-    /// the clip rectangle (legacy text-blit semantics; layout code
-    /// fits/clips text). In recording mode this becomes a
-    /// glyph-atlas quad.
+    /// Blend a glyph coverage bitmap at integer position,
+    /// clipped to the current clip rectangle. In recording mode
+    /// this becomes a glyph-atlas quad.
     pub fn glyph(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
         self.glyph_at(bmp, x as f32, y as f32, color);
     }
@@ -688,18 +687,23 @@ impl<'a> Painter<'a> {
         if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
             return;
         }
+        let clip = self.clip;
+        let cx0 = clip.x().floor() as i32;
+        let cy0 = clip.y().floor() as i32;
+        let cx1 = (clip.x() + clip.width()).ceil() as i32;
+        let cy1 = (clip.y() + clip.height()).ceil() as i32;
         let fb = self.fb();
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
-        let x0 = x.max(0);
-        let x1 = (x + bmp.width as i32).min(fw);
+        let x0 = x.max(0).max(cx0);
+        let x1 = (x + bmp.width as i32).min(fw).min(cx1);
         if x1 <= x0 {
             return;
         }
         let pixels = fb.pixels_mut();
         for row in 0..bmp.height as i32 {
             let fy = y + row;
-            if fy < 0 || fy >= fh {
+            if fy < 0 || fy >= fh || fy < cy0 || fy >= cy1 {
                 continue;
             }
             let src_row = (row as u32 * bmp.width) as usize;
@@ -735,6 +739,86 @@ impl<'a> Painter<'a> {
         // height is logical again for layout.
         let k = self.scale.get();
         self.image_scaled_phys(img, x * k, y * k, max_w * k, max_h * k) / k
+    }
+
+    /// Draw `img` stretched to exactly `rect` (logical pixels),
+    /// bilinear-sampled, alpha-blended, and clipped to the
+    /// current clip rectangle. Unlike [`Painter::image_scaled`]
+    /// this upscales and honors the clip, which page layout
+    /// (browser images inside a scrolled canvas) requires.
+    pub fn image_rect(&mut self, img: &Image, rect: Rect) {
+        if img.width == 0 || img.height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let k = self.scale.get();
+        if let Target::Scene(scene) = &mut self.target {
+            scene.image_scaled(
+                img,
+                rect.x() * k,
+                rect.y() * k,
+                rect.width() * k,
+                rect.height() * k,
+            );
+            return;
+        }
+        let clip = self.clip;
+        let x0 = (rect.x() * k).floor() as i32;
+        let y0 = (rect.y() * k).floor() as i32;
+        let x1 = ((rect.x() + rect.width()) * k).ceil() as i32;
+        let y1 = ((rect.y() + rect.height()) * k).ceil() as i32;
+        let cx0 = clip.x().floor() as i32;
+        let cy0 = clip.y().floor() as i32;
+        let cx1 = (clip.x() + clip.width()).ceil() as i32;
+        let cy1 = (clip.y() + clip.height()).ceil() as i32;
+        let fb = self.fb();
+        let fw = fb.width() as i32;
+        let fh = fb.height() as i32;
+        let pixels = fb.pixels_mut();
+        let dw = (x1 - x0).max(1) as f32;
+        let dh = (y1 - y0).max(1) as f32;
+        for fy in y0.max(cy0).max(0)..y1.min(cy1).min(fh) {
+            let v = (fy - y0) as f32;
+            let sy = ((v + 0.5) / dh) * img.height as f32 - 0.5;
+            let sy0 = sy.floor().max(0.0) as u32;
+            let sy1 = (sy0 + 1).min(img.height - 1);
+            let fy_frac = (sy - sy0 as f32).clamp(0.0, 1.0);
+            let row0 = (sy0 * img.width) as usize;
+            let row1 = (sy1 * img.width) as usize;
+            for fx in x0.max(cx0).max(0)..x1.min(cx1).min(fw) {
+                let u = (fx - x0) as f32;
+                let sx = ((u + 0.5) / dw) * img.width as f32 - 0.5;
+                let sx0 = sx.floor().max(0.0) as u32;
+                let sx1 = (sx0 + 1).min(img.width - 1);
+                let fx_frac = (sx - sx0 as f32).clamp(0.0, 1.0);
+                let c00 = img.pixels[row0 + sx0 as usize];
+                let c10 = img.pixels[row0 + sx1 as usize];
+                let c01 = img.pixels[row1 + sx0 as usize];
+                let c11 = img.pixels[row1 + sx1 as usize];
+                let mut px = 0u32;
+                for shift in [24, 16, 8, 0] {
+                    let v00 = ((c00 >> shift) & 0xff) as f32;
+                    let v10 = ((c10 >> shift) & 0xff) as f32;
+                    let v01 = ((c01 >> shift) & 0xff) as f32;
+                    let v11 = ((c11 >> shift) & 0xff) as f32;
+                    let top = v00 + (v10 - v00) * fx_frac;
+                    let bottom = v01 + (v11 - v01) * fx_frac;
+                    let val = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
+                    px |= val << shift;
+                }
+                let a = px >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let i = (fy * fw + fx) as usize;
+                pixels[i] = if a == 255 {
+                    px
+                } else {
+                    Color::from_argb_u32(px)
+                        .blend_over(Color::from_argb_u32(pixels[i]))
+                        .to_argb_u32()
+                };
+            }
+        }
     }
 
     fn image_scaled_phys(&mut self, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
