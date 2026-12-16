@@ -13,45 +13,10 @@ use crate::calc::{Calculator, HistoryEntry};
 use crate::convert::convert_named;
 use crate::engine::{evaluate, AngleMode};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AgentPermissions {
-    /// Evaluate expressions, convert units, read history/memory.
-    pub can_read: bool,
-    /// Change calculator state (clear history, set memory).
-    pub can_control: bool,
-    /// Control actions additionally need `confirmed: true`.
-    pub require_confirmation: bool,
-}
-
-impl Default for AgentPermissions {
-    /// Read-only by default; control must be granted explicitly.
-    fn default() -> Self {
-        Self {
-            can_read: true,
-            can_control: false,
-            require_confirmation: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AuditEntry {
-    pub at_unix: i64,
-    pub action: String,
-    pub detail: String,
-    pub ok: bool,
-    /// How a human would undo this, where that applies.
-    pub undo_note: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActionInfo {
-    pub name: &'static str,
-    pub description: &'static str,
-    pub allowed: bool,
-    pub requires_confirmation: bool,
-    pub reason: String,
-}
+/// Shared suite types (crabby-agent-types), re-exported under the
+/// historical names. `can_read_sensitive` is unused by the
+/// calculator (nothing here is sensitive) and stays false.
+pub use crabby_agent_types::{ActionInfo, AgentPermissions, AuditEntry};
 
 pub struct AgentApi {
     pub calc: Calculator,
@@ -69,13 +34,8 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        self.audit.push(AuditEntry {
-            at_unix: now,
-            action: action.to_string(),
-            detail,
-            ok,
-            undo_note: undo.to_string(),
-        });
+        self.audit
+            .push(AuditEntry::new(now, action, detail, ok, undo));
     }
 
     /// Evaluate an expression without touching the visible
@@ -183,42 +143,44 @@ impl AgentApi {
             "allowed".to_string()
         };
         vec![
-            ActionInfo {
-                name: "evaluate",
-                description: "Evaluate an expression (angle mode explicit)",
-                allowed: self.permissions.can_read,
-                requires_confirmation: false,
-                reason: if self.permissions.can_read {
+            ActionInfo::new(
+                "evaluate",
+                "Evaluate an expression (angle mode explicit)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
                     "allowed".into()
                 } else {
                     "permission denied: agent may not read".into()
                 },
-            },
-            ActionInfo {
-                name: "convert",
-                description: "Convert between units in a category",
-                allowed: self.permissions.can_read,
-                requires_confirmation: false,
-                reason: if self.permissions.can_read {
+            ),
+            ActionInfo::new(
+                "convert",
+                "Convert between units in a category",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
                     "allowed".into()
                 } else {
                     "permission denied: agent may not read".into()
                 },
-            },
-            ActionInfo {
-                name: "clear_history",
-                description: "Clear the calculation history tape",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason.clone(),
-            },
-            ActionInfo {
-                name: "set_memory",
-                description: "Set or clear the memory register",
-                allowed: self.permissions.can_control,
-                requires_confirmation: self.permissions.require_confirmation,
-                reason: control_reason,
-            },
+            ),
+            ActionInfo::new(
+                "clear_history",
+                "Clear the calculation history tape",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            )
+            .mutating(crabby_agent_types::PermissionLevel::ReadWrite),
+            ActionInfo::new(
+                "set_memory",
+                "Set or clear the memory register",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason,
+            )
+            .mutating(crabby_agent_types::PermissionLevel::ReadWrite),
         ]
     }
 
@@ -319,9 +281,8 @@ mod tests {
     #[test]
     fn control_needs_confirmation_then_works() {
         let perms = AgentPermissions {
-            can_read: true,
             can_control: true,
-            require_confirmation: true,
+            ..AgentPermissions::default()
         };
         let mut api = AgentApi::new(Calculator::demo(), perms);
         assert!(api.set_memory(Some(7.0), false, 200).is_err());
@@ -335,11 +296,7 @@ mod tests {
 
     #[test]
     fn no_read_permission_blocks_everything() {
-        let perms = AgentPermissions {
-            can_read: false,
-            can_control: false,
-            require_confirmation: true,
-        };
+        let perms = AgentPermissions::denied();
         let mut api = AgentApi::new(Calculator::new(), perms);
         assert!(api.evaluate("1+1", AngleMode::Deg, 1).is_err());
         assert!(api.history().is_err());

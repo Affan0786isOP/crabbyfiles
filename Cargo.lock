@@ -119,6 +119,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-agent-types"
+version = "0.1.3"
+
+[[package]]
 name = "crabby-archive"
 version = "0.1.3"
 dependencies = [
@@ -157,6 +161,7 @@ dependencies = [
 name = "crabby-calculator"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -205,6 +210,7 @@ dependencies = [
 name = "crabby-core"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "foundation",
 ]
 
@@ -212,6 +218,7 @@ dependencies = [
 name = "crabby-devmgr"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-text",
  "foundation",
  "platform",
@@ -323,6 +330,7 @@ dependencies = [
 name = "crabby-notes"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
