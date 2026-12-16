@@ -2272,6 +2272,17 @@ fn fetch_file(parsed: &crate::url::ParsedUrl) -> FetchResult<Fetched> {
         ));
     }
     let path = String::from_utf8_lossy(&percent_decode_bytes(&parsed.path)).into_owned();
+    // file:///C:/path parses to path "/C:/path"; the filesystem
+    // path is "C:/path".
+    let path = if path.len() >= 3
+        && path.as_bytes()[0] == b'/'
+        && path.as_bytes()[1].is_ascii_alphabetic()
+        && path.as_bytes()[2] == b':'
+    {
+        path[1..].to_string()
+    } else {
+        path
+    };
     let meta = std::fs::metadata(&path).map_err(io_err)?;
     if meta.is_dir() {
         // Directory listing as a simple link page (real, labeled).
