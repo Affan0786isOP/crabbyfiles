@@ -31,9 +31,12 @@
 //! named, not decoded.
 //! - **Matroska/WebM** (EBML, [`crate::matroska`]): probe-level
 //!   demux — container, track list (codec/language/flags/dims/
-//!   rate), chapters and duration are real; cluster payloads
-//!   are not extracted into frames/samples and no enclosed
-//!   codec decodes, which the info says plainly.
+//!   rate), chapters and duration are real, and embedded text
+//!   subtitle cues are extracted from Clusters
+//!   ([`crate::matroska::extract_subtitle_cues`]); video/audio
+//!   cluster payloads are not extracted into frames/samples
+//!   and no enclosed video/audio codec decodes, which the info
+//!   says plainly.
 //!
 //! Those are the remaining video gaps; see
 //! `docs/MEDIA_VIDEO.md`.
@@ -338,7 +341,8 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             .audio
             .map(|a| a.channels.min(u16::MAX as u64) as u16)
             .unwrap_or(0),
-        // Cluster payloads are not extracted, so even a codec
+        // Audio cluster payloads are not extracted (only
+        // embedded text subtitle cues are), so even a codec
         // the audio side decodes elsewhere is not decodable
         // from inside Matroska yet.
         decodable: false,
@@ -346,13 +350,14 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
     let reason = match video {
         Some(_) => format!(
             "{container} container demuxed at probe level ({} track(s)); \
-             {codec} video decoding is not implemented yet and \
-             Matroska cluster extraction is not implemented yet",
+             {codec} video decoding is not implemented yet \
+             (embedded text subtitle cues are extracted)",
             mkv.tracks.len()
         ),
         None => format!(
             "{container} container demuxed at probe level ({} track(s), no video track); \
-             Matroska cluster extraction is not implemented yet",
+             video decoding is not implemented yet \
+             (embedded text subtitle cues are extracted)",
             mkv.tracks.len()
         ),
     };

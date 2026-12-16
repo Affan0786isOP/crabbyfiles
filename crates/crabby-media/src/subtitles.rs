@@ -1,11 +1,14 @@
 //! Subtitle track model: sidecar discovery, SRT/WebVTT/ASS cue
-//! parsing, and track selection. Embedded Matroska/WebM
-//! subtitle tracks are listed from the container probe
-//! ([`crate::matroska`]) with language/forced/HI flags, but
-//! their cues are not extracted from clusters yet, so an
-//! embedded track has no cue sheet; only sidecar files are
-//! parsed into cues today. Embedded MP4 subtitle listing is
-//! not implemented yet.
+//! parsing, embedded Matroska/WebM cue extraction, and track
+//! selection. Embedded Matroska/WebM subtitle tracks are
+//! listed from the container probe ([`crate::matroska`]) with
+//! language/forced/HI flags, and text-codec cues
+//! (`S_TEXT/UTF8`, `S_TEXT/ASS`/`S_TEXT/SSA`, legacy
+//! `S_ASS`/`S_SSA`) are extracted from Clusters into a
+//! [`CueSheet`] by [`load_embedded_cues`]; unsupported embedded
+//! codecs (bitmap PGS/VobSub/DVB, WebVTT-in-Matroska) are
+//! labeled as not extracted and yield no cue sheet. Embedded
+//! MP4 subtitle listing is not implemented yet.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +40,10 @@ pub struct SubtitleTrack {
     pub format: SubtitleFormat,
     /// Sidecar file, or `None` for an embedded stream.
     pub path: Option<PathBuf>,
+    /// Matroska track number for an embedded stream, `None`
+    /// for a sidecar. Paired with the media file path at load
+    /// time ([`load_embedded_cues`]).
+    pub embedded_track: Option<u64>,
     pub forced: bool,
     pub hearing_impaired: bool,
 }
@@ -62,6 +69,7 @@ impl SubtitleTrack {
             label,
             format,
             path: Some(path),
+            embedded_track: None,
             forced,
             hearing_impaired: hi,
         })
@@ -168,9 +176,11 @@ pub fn discover_sidecars(media_path: &Path) -> Vec<SubtitleTrack> {
 }
 
 /// Embedded subtitle tracks declared by a Matroska/WebM
-/// container probe, in track order. Listing only: cue
-/// extraction from clusters is not implemented yet, so these
-/// tracks have `path: None` and yield no cue sheet.
+/// container probe, in track order. These tracks have
+/// `path: None` and carry their Matroska track number in
+/// `embedded_track`; [`load_embedded_cues`] extracts their
+/// cues from the media file. Tracks whose codec is not
+/// extracted say so in their label.
 pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<SubtitleTrack> {
     info.subtitle_tracks()
         .map(|track| {
@@ -184,11 +194,20 @@ pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<Subti
                 None if !language.is_empty() => language_name(&language),
                 None => "Subtitles".to_string(),
             };
+            let label = if crate::matroska::embedded_subtitle_codec_supported(&track.codec_id) {
+                format!("{base} (embedded, {})", track.codec_label())
+            } else {
+                format!(
+                    "{base} (embedded, {}, cues not extracted)",
+                    track.codec_label()
+                )
+            };
             SubtitleTrack {
                 language,
-                label: format!("{base} (embedded, {})", track.codec_label()),
+                label,
                 format: SubtitleFormat::Embedded,
                 path: None,
+                embedded_track: Some(track.number),
                 forced: track.forced,
                 hearing_impaired: track.hearing_impaired,
             }
@@ -218,6 +237,19 @@ pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
     }
 }
 
+/// Extract the cue sheet for an embedded Matroska/WebM
+/// subtitle track from its media file. Reads the whole file
+/// (cluster walk), like the video opener. `None` when the
+/// track is a sidecar, the file cannot be read/parsed, or the
+/// track's codec is not extracted.
+pub fn load_embedded_cues(media_path: &Path, track: &SubtitleTrack) -> Option<CueSheet> {
+    let track_number = track.embedded_track?;
+    let data = std::fs::read(media_path).ok()?;
+    let extraction = crate::matroska::extract_subtitle_cues(&data).ok()?;
+    let cues = extraction.track(track_number)?;
+    Some(CueSheet::from_matroska(cues, extraction.duration_secs))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub start_secs: f64,
@@ -236,9 +268,60 @@ impl CueSheet {
         let mut cues = match format {
             SubtitleFormat::Srt | SubtitleFormat::WebVtt => parse_timed_blocks(text),
             SubtitleFormat::Ass => parse_ass(text),
-            // Embedded streams are represented, not extracted yet.
+            // Embedded cues come from cluster extraction
+            // (from_matroska), not from text parsing.
             SubtitleFormat::Embedded => Vec::new(),
         };
+        cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        Self { cues }
+    }
+
+    /// Build a display cue sheet from extracted Matroska cues:
+    /// markup/override tags are cleaned for display, and cues
+    /// whose muxer stored no `BlockDuration` (end unknown) are
+    /// bounded by the track `DefaultDuration` when declared,
+    /// else by the next cue's start, else by the container
+    /// duration; a cue with no usable bound is dropped rather
+    /// than shown forever. Explicit ends are kept as stored.
+    pub fn from_matroska(
+        track: &crate::matroska::MatroskaSubtitleCues,
+        container_duration_secs: Option<f64>,
+    ) -> Self {
+        let is_ass = track.codec_id != "S_TEXT/UTF8";
+        let mut cues = Vec::new();
+        for (i, cue) in track.cues.iter().enumerate() {
+            let text = if is_ass {
+                clean_ass_text(&cue.text)
+            } else {
+                strip_markup(&cue.text)
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let end_secs = cue
+                .end_secs
+                .or_else(|| {
+                    track
+                        .default_duration_ns
+                        .filter(|ns| *ns > 0)
+                        .map(|ns| cue.start_secs + ns as f64 / 1_000_000_000.0)
+                })
+                .or_else(|| {
+                    track.cues[i + 1..]
+                        .iter()
+                        .map(|next| next.start_secs)
+                        .find(|start| *start > cue.start_secs)
+                })
+                .or_else(|| container_duration_secs.filter(|end| *end > cue.start_secs));
+            let Some(end_secs) = end_secs.filter(|end| *end > cue.start_secs) else {
+                continue;
+            };
+            cues.push(Cue {
+                start_secs: cue.start_secs,
+                end_secs,
+                text,
+            });
+        }
         cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
         Self { cues }
     }
@@ -589,7 +672,7 @@ mod tests {
         assert_eq!(sel.active, None);
     }
     #[test]
-    fn embedded_matroska_subtitles_are_listed_not_extracted() {
+    fn embedded_matroska_subtitles_are_listed_with_track_numbers() {
         let info =
             crate::matroska::parse_matroska(&crate::matroska::test_fixtures::sample_mkv()).unwrap();
         let tracks = embedded_from_matroska(&info);
@@ -604,9 +687,11 @@ mod tests {
             tracks[0].label
         );
         assert!(tracks[0].label.contains("embedded"), "{}", tracks[0].label);
+        assert_eq!(tracks[0].embedded_track, Some(4));
         assert_eq!(tracks[1].language, "ja");
         assert!(tracks[1].hearing_impaired);
-        // Listed, but no cue extraction yet.
+        assert_eq!(tracks[1].embedded_track, Some(5));
+        // No sidecar path to load; cues come from the media file.
         assert!(CueSheet::load(&tracks[0]).is_none());
 
         // discover_embedded reads the container head from disk.
@@ -616,9 +701,90 @@ mod tests {
         let movie = dir.join("harbor.mkv");
         std::fs::write(&movie, crate::matroska::test_fixtures::sample_mkv()).unwrap();
         assert_eq!(discover_embedded(&movie).len(), 2);
+        // The sample's subtitle tracks carry no blocks, so the
+        // extracted sheet is honestly empty, not missing.
+        let sheet = load_embedded_cues(&movie, &tracks[0]).unwrap();
+        assert!(sheet.cues.is_empty());
         let not_mkv = dir.join("song.mp3");
         std::fs::write(&not_mkv, b"ID3 not matroska").unwrap();
         assert!(discover_embedded(&not_mkv).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_ffmpeg_fixture_cues_clean_for_display() {
+        // Same ffmpeg-generated fixture as the matroska
+        // cross-check (SRT track 1, ASS track 2 in the file).
+        let data = include_bytes!("../tests/fixtures/subs-ffmpeg.mkv");
+        let extraction = crate::matroska::extract_subtitle_cues(data).unwrap();
+        let srt = CueSheet::from_matroska(&extraction.tracks[0], extraction.duration_secs);
+        assert_eq!(srt.cues.len(), 3);
+        assert_eq!(srt.cue_at(1.0).unwrap().text, "Hello harbor");
+        assert_eq!(srt.cue_at(3.5).unwrap().text, "Second line\ntwo rows");
+        assert!(srt.cue_at(2.5).is_none());
+        let ass = CueSheet::from_matroska(&extraction.tracks[1], extraction.duration_secs);
+        assert_eq!(ass.cues.len(), 2);
+        assert_eq!(
+            ass.cue_at(1.5).unwrap().text,
+            "ASS hello, world\nsecond row"
+        );
+        assert_eq!(ass.cue_at(4.5).unwrap().text, "ASS second");
+    }
+
+    #[test]
+    fn embedded_cues_without_duration_get_bounded_ends() {
+        use crate::matroska::test_fixtures::*;
+        // SimpleBlocks only: no BlockDuration anywhere.
+        let build = |duration_ticks: Option<f64>| {
+            mkv(&[
+                info_elem(1_000_000, duration_ticks),
+                tracks_elem(&[subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None)]),
+                cluster(
+                    0,
+                    &[
+                        simple_block(1, 1_000, 0, b"one"),
+                        simple_block(1, 3_000, 0, b"two"),
+                    ],
+                ),
+            ])
+        };
+        // With a container duration, the last cue ends there;
+        // the first is bounded by the next cue's start.
+        let extraction = crate::matroska::extract_subtitle_cues(&build(Some(6_000.0))).unwrap();
+        let sheet = CueSheet::from_matroska(&extraction.tracks[0], extraction.duration_secs);
+        assert_eq!(sheet.cues.len(), 2);
+        assert_eq!(sheet.cues[0].end_secs, 3.0);
+        assert_eq!(sheet.cues[1].end_secs, 6.0);
+        // Without any bound, the last cue is dropped rather
+        // than shown forever.
+        let extraction = crate::matroska::extract_subtitle_cues(&build(None)).unwrap();
+        let sheet = CueSheet::from_matroska(&extraction.tracks[0], extraction.duration_secs);
+        assert_eq!(sheet.cues.len(), 1);
+        assert_eq!(sheet.cues[0].text, "one");
+    }
+
+    #[test]
+    fn embedded_unsupported_codec_is_labeled_not_extracted() {
+        use crate::matroska::test_fixtures::*;
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            tracks_elem(&[subtitle_track_entry(1, "S_HDMV/PGS", "eng", None)]),
+            cluster(0, &[simple_block(1, 0, 0, &[0x16, 0x00])]),
+        ]);
+        let info = crate::matroska::parse_matroska(&file).unwrap();
+        let tracks = embedded_from_matroska(&info);
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            tracks[0].label.contains("cues not extracted"),
+            "{}",
+            tracks[0].label
+        );
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-pgs-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("pgs.mkv");
+        std::fs::write(&movie, &file).unwrap();
+        assert!(load_embedded_cues(&movie, &tracks[0]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

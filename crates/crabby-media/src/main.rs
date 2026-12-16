@@ -11,8 +11,10 @@
 //! while a decodable audio track plays through the engine, and
 //! inter-frame codecs (H.264 etc.) are labeled indexed-only.
 //! Matroska/WebM files demux at probe level: the video panel
-//! lists their real container/track/chapter/duration info and
-//! says plainly that decoding is not implemented yet.
+//! lists their real container/track/chapter/duration info,
+//! shows the active embedded text-subtitle cue (extracted
+//! from Clusters) at the transport position, and says plainly
+//! that video decoding is not implemented yet.
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
@@ -54,9 +56,9 @@ use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
 };
 use crabby_media::{
-    format_duration, open_decoder, open_video, AudioOutput, CueSheet, Library, MediaKind,
-    PlaybackState, Player, Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions, SortOrder,
-    Track, VideoDecoder,
+    format_duration, load_embedded_cues, open_decoder, open_video, AudioOutput, CueSheet, Library,
+    MediaKind, PlaybackState, Player, Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions,
+    SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -372,7 +374,7 @@ impl App {
             }
             if !restored && !queue.is_empty() {
                 let first = queue.first().copied();
-                app.player.restore_queue(queue, first);
+                app.player.restore_queue(&app.library, queue, first);
             }
             app.selected = app.player.current_id();
         }
@@ -682,18 +684,25 @@ impl App {
         dec.info().unsupported_reason.clone()
     }
 
-    /// Active subtitle cue text at the transport position.
+    /// Active subtitle cue text at the transport position,
+    /// from a sidecar file or an embedded Matroska track
+    /// (extracted from the media file's Clusters, cached).
     fn current_cue(&self) -> Option<String> {
         let track = self.player.current(&self.library)?;
         let active = self.player.subtitles.active?;
         let sub = track.subtitles.get(active)?;
-        let path = sub.path.clone()?;
         let key = (track.id, active);
         {
             let mut cache = self.cue_sheet.borrow_mut();
             if cache.as_ref().map(|(id, idx, _)| (*id, *idx)) != Some(key) {
-                let text = std::fs::read_to_string(&path).ok()?;
-                *cache = Some((key.0, key.1, CueSheet::parse(sub.format, &text)));
+                let sheet = match &sub.path {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(path).ok()?;
+                        CueSheet::parse(sub.format, &text)
+                    }
+                    None => load_embedded_cues(&track.path, sub)?,
+                };
+                *cache = Some((key.0, key.1, sheet));
             }
         }
         let cache = self.cue_sheet.borrow();
@@ -1642,25 +1651,7 @@ fn draw_video_panel(
                 Color::WHITE.with_alpha(220),
             );
             if let Some(cue) = app.current_cue() {
-                // Subtitle overlay: dark strip + centered text.
-                let cue_w = (text.width(&cue, 15.0) + 28.0).min(dest.width() - 16.0);
-                let strip = Rect::new(
-                    dest.x() + (dest.width() - cue_w) / 2.0,
-                    dest.bottom() - 40.0,
-                    cue_w,
-                    30.0,
-                );
-                p.rounded_rect(strip, 6.0, Color::BLACK.with_alpha(185));
-                let tw = text.width(&cue, 15.0).min(cue_w - 20.0);
-                text.draw_fit(
-                    p,
-                    &cue,
-                    strip.x() + (cue_w - tw) / 2.0,
-                    strip.y() + 21.0,
-                    15.0,
-                    cue_w - 20.0,
-                    Color::WHITE,
-                );
+                draw_cue_strip(p, text, &dest, &cue);
             }
         }
         None => {
@@ -1688,7 +1679,8 @@ fn draw_video_panel(
                 'lines: for line in gap.lines() {
                     let mut rest = line;
                     loop {
-                        if line_y > panel.bottom() - 14.0 {
+                        if line_y > panel.bottom() - 52.0 {
+                            // reserve cue strip
                             break 'lines;
                         }
                         if text.width(rest, 13.0) <= max_w {
@@ -1740,8 +1732,38 @@ fn draw_video_panel(
                     }
                 }
             }
+            // Embedded/sidecar cue at the transport position,
+            // even though no video frame decodes yet.
+            if let Some(cue) = app.current_cue() {
+                draw_cue_strip(p, text, &panel, &cue);
+            }
         }
     }
+}
+
+/// Subtitle overlay: dark strip + centered text along the
+/// bottom of `area`. Multi-line cues show their first line
+/// (the strip is one line tall).
+fn draw_cue_strip(p: &mut Painter, text: &Text, area: &Rect, cue: &str) {
+    let cue = cue.lines().next().unwrap_or(cue);
+    let cue_w = (text.width(cue, 15.0) + 28.0).min(area.width() - 16.0);
+    let strip = Rect::new(
+        area.x() + (area.width() - cue_w) / 2.0,
+        area.bottom() - 40.0,
+        cue_w,
+        30.0,
+    );
+    p.rounded_rect(strip, 6.0, Color::BLACK.with_alpha(185));
+    let tw = text.width(cue, 15.0).min(cue_w - 20.0);
+    text.draw_fit(
+        p,
+        cue,
+        strip.x() + (cue_w - tw) / 2.0,
+        strip.y() + 21.0,
+        15.0,
+        cue_w - 20.0,
+        Color::WHITE,
+    );
 }
 
 fn smart_card_rect(main: Rect, i: usize) -> Rect {
@@ -2679,6 +2701,46 @@ fn probe(
                     // chapter/duration info, no frame index.
                     for line in mkv.summary_lines() {
                         println!("{}: {line}", path.display());
+                    }
+                    // Embedded text-subtitle cues are extracted
+                    // from Clusters even though frames do not decode.
+                    match std::fs::read(path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|data| {
+                            crabby_media::extract_subtitle_cues(&data).map_err(|e| e.to_string())
+                        }) {
+                        Ok(extraction) => {
+                            for track in &extraction.tracks {
+                                println!(
+                                    "{}: embedded subtitles track {} ({}): {} cue(s)",
+                                    path.display(),
+                                    track.track_number,
+                                    track.codec_id,
+                                    track.cues.len()
+                                );
+                            }
+                            for skipped in &extraction.skipped_tracks {
+                                println!(
+                                    "{}: embedded subtitles track {} ({}): not extracted ({})",
+                                    path.display(),
+                                    skipped.track_number,
+                                    skipped.codec_id,
+                                    skipped.reason
+                                );
+                            }
+                            if extraction.truncated {
+                                println!(
+                                    "{}: embedded subtitle extraction truncated (buffer ended inside the container)",
+                                    path.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            println!(
+                                "{}: embedded subtitle extraction failed: {e}",
+                                path.display()
+                            );
+                        }
                     }
                     println!(
                         "indexed only: {}",

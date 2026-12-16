@@ -370,7 +370,7 @@ impl Player {
     /// play order is the queue order starting at `current_id`
     /// when present, playback paused so undo never surprises
     /// the user with sound. Position resets to the track start.
-    pub fn restore_queue(&mut self, ids: Vec<u64>, current_id: Option<u64>) {
+    pub fn restore_queue(&mut self, library: &Library, ids: Vec<u64>, current_id: Option<u64>) {
         self.stop();
         self.queue = ids;
         let start = current_id
@@ -386,6 +386,13 @@ impl Player {
         if self.cursor.is_some() {
             self.state = PlaybackState::Paused;
         }
+        // Same default subtitle pick as starting playback, so a
+        // restored/paused track shows its CC selection (and cue
+        // at the restored position) without pressing play.
+        self.subtitles = match self.current(library) {
+            Some(track) => SubtitleSelection::auto(&track.subtitles, "en"),
+            None => SubtitleSelection::off(),
+        };
     }
 
     pub fn clear_queue(&mut self) {

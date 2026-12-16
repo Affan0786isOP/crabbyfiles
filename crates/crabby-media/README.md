@@ -69,7 +69,9 @@ missing synthesis stage.
   ADPCM/MP3) plays through the same engine. Inter-frame
   codecs (H.264/HEVC/VP8/VP9/AV1/MPEG-4/...) and AAC audio
   are indexed only and named as such; Matroska/WebM demux is
-  not implemented yet.
+  probe-level (container/tracks/chapters/duration real,
+  embedded text subtitle cues extracted from Clusters) with
+  video/audio frame extraction not implemented yet.
 - **Output**: Linux ALSA direct via `/dev/snd` ioctls (no
   libasound), else a raw PCM pipe to aplay/paplay/pw-cat when
   installed, else honest decode-only (samples really decode,
@@ -79,15 +81,19 @@ missing synthesis stage.
   devices are retried at standard rates behind a
   windowed-sinc resampler.
 - **Subtitles**: sidecar SRT/WebVTT/ASS parsing and selection
-  are real. Embedded subtitle extraction (MKV/MP4 streams) is
-  represented in the model, not parsed yet.
+  are real. Embedded Matroska/WebM text subtitles
+  (S_TEXT/UTF8, S_TEXT/ASS/SSA, legacy S_ASS/S_SSA, incl.
+  Xiph/fixed/EBML lacing) are extracted from Clusters and
+  shown at the transport position; bitmap (PGS/VobSub/DVB)
+  and WebVTT-in-Matroska tracks are listed as not extracted.
+  Embedded MP4 subtitle listing is not implemented yet.
 - **Album art**: embedded ID3 APIC / FLAC PICTURE / Ogg
   METADATA_BLOCK_PICTURE and folder cover images
   (`cover.jpg`, `folder.png`, ...) decode and show in the
   now-playing tile; tracks without art get a generated
   gradient tile, never a fake cover.
-- **MKV/WebM duration**, MP4 `mvhd` past the head window:
-  unknown (`--:--`) rather than guessed.
+- **MP4 `mvhd` past the head window**: duration unknown
+  (`--:--`) rather than guessed.
 - **Demo catalog**: with no folder arguments the UI shows
   built-in demo data, labeled "Demo data" in the title bar,
   on a stub output that produces no audio.
