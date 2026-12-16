@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -535,6 +535,12 @@ enum Action {
     ManagerFocus,
     ZoomStep(i16),
     ZoomReset,
+    PickerOption(usize),
+    PickerColor(String),
+    PickerFileRow(usize),
+    PickerUp,
+    PickerConfirm,
+    PickerCancel,
 }
 
 struct App {
@@ -580,6 +586,11 @@ struct App {
     control_rects: Vec<(Rect, ControlHit)>,
     /// Profile directory when persistence is enabled (real runs;
     /// never for --render/--demo screenshot QA).
+    /// Open select/color/file picker overlay, if any.
+    picker: Option<Picker>,
+    /// Files chosen in the file picker, by control key:
+    /// (file name, bytes) for the next submission.
+    file_choices: HashMap<String, (String, Vec<u8>)>,
     profile_dir: Option<std::path::PathBuf>,
     last_profile_save: Option<std::time::Instant>,
 }
@@ -605,6 +616,23 @@ const CSSMEDIA_DEMO_HTML: &str = include_str!("../tests/fixtures/cssmedia.html")
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
+/// Form-controls fixture for picker screenshot QA
+/// (--page picker-select|picker-color|picker-file): the picker
+/// opens over this page exactly as a click would open it.
+const PICKER_DEMO_HTML: &str = r##"<!DOCTYPE html><html><head><title>Trip booking</title>
+<style>body{font-family:sans-serif;margin:40px}label{display:block;margin:18px 0 6px}</style></head>
+<body><h1>Book a tide-pool tour</h1>
+<form method="post" enctype="multipart/form-data" action="/book">
+<label>Destination</label>
+<select name="destination"><option value="north">North pools</option>
+<option value="south" selected>South pools</option>
+<option value="deep" disabled>Deep reef (sold out)</option>
+<option value="night">Night walk</option><option value="dawn">Dawn walk</option></select>
+<label>Tour color</label><input type="color" name="tour_color" value="#f06423">
+<label>Waiver (PDF or image)</label>
+<input type="file" name="waiver" accept=".pdf,image/*">
+<p><input type="submit" value="Book tour"></p></form></body></html>"##;
+const PICKER_DEMO_URL: &str = "https://example.com/book.html";
 
 const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
 <style>body{margin:0}</style></head><body>
@@ -670,6 +698,8 @@ impl App {
             hits: Vec::new(),
             form_state: FormState::new(),
             control_rects: Vec::new(),
+            picker: None,
+            file_choices: HashMap::new(),
             profile_dir: None,
             last_profile_save: None,
         }
@@ -1339,7 +1369,7 @@ impl App {
 
     /// Click on a form widget. `fraction` is the click x within
     /// the control (range thumbs).
-    fn apply_control(&mut self, control: &ControlHit, fraction: f32) {
+    fn apply_control(&mut self, control: &ControlHit, fraction: f32, anchor: Rect) {
         if control.disabled {
             self.status = "That control is disabled".into();
             return;
@@ -1359,64 +1389,7 @@ impl App {
                 self.form_state.set_checked(&control.key, true);
                 self.form_state.focused = Some(control.key.clone());
             }
-            ControlKind::Select {
-                options,
-                selected,
-                multiple,
-            } => {
-                let enabled: Vec<usize> = options
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| !o.disabled)
-                    .map(|(i, _)| i)
-                    .collect();
-                if !enabled.is_empty() {
-                    if *multiple {
-                        // Click cycles a cursor through enabled
-                        // options, toggling each in turn (no
-                        // dropdown in this slice; status names
-                        // the resulting selection).
-                        let cursor_key = format!("{}#cursor", control.key);
-                        let cursor: usize = self
-                            .form_state
-                            .values
-                            .get(&cursor_key)
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
-                        let idx = enabled[cursor % enabled.len()];
-                        self.form_state
-                            .set_value(&cursor_key, format!("{}", cursor + 1));
-                        let mut chosen: Vec<String> = options
-                            .iter()
-                            .filter(|o| o.selected)
-                            .map(|o| o.value.clone())
-                            .collect();
-                        if let Some(pos) = chosen.iter().position(|v| *v == options[idx].value) {
-                            chosen.remove(pos);
-                        } else {
-                            chosen.push(options[idx].value.clone());
-                        }
-                        self.form_state.set_value(&control.key, chosen.join("\n"));
-                        let labels: Vec<&str> = options
-                            .iter()
-                            .filter(|o| chosen.contains(&o.value))
-                            .map(|o| o.label.as_str())
-                            .collect();
-                        self.status = if labels.is_empty() {
-                            "Selected: (none)".into()
-                        } else {
-                            format!("Selected: {}", labels.join(", "))
-                        };
-                    } else {
-                        let pos = enabled.iter().position(|i| i == selected).unwrap_or(0);
-                        let next = enabled[(pos + 1) % enabled.len()];
-                        self.form_state
-                            .set_value(&control.key, options[next].value.clone());
-                        self.status = format!("Selected: {}", options[next].label);
-                    }
-                }
-                self.form_state.focused = Some(control.key.clone());
-            }
+            ControlKind::Select { .. } => self.open_select_picker(control, anchor),
             ControlKind::Range { min, max, step } => {
                 let raw = min + fraction.clamp(0.0, 1.0) * (max - min);
                 let snapped = ((raw - min) / step).round() * step + min;
@@ -1438,12 +1411,8 @@ impl App {
                     self.status = "Button clicked (no script handler wired)".into();
                 }
             }
-            ControlKind::File => {
-                self.status = "File picker is not wired yet; no file was chosen".into();
-            }
-            ControlKind::Color => {
-                self.status = format!("Color value {} (picker not wired yet)", control.value);
-            }
+            ControlKind::File { .. } => self.open_file_picker(control),
+            ControlKind::Color => self.open_color_picker(control),
             ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
         }
     }
@@ -1460,6 +1429,7 @@ impl App {
         for c in self.form_controls(control) {
             self.form_state.values.remove(&c.key);
             self.form_state.checked.remove(&c.key);
+            self.file_choices.remove(&c.key);
         }
         self.status = "Form reset to its defaults".into();
     }
@@ -1503,6 +1473,7 @@ impl App {
                 ControlKind::Text { .. } | ControlKind::Range { .. } | ControlKind::Color => {
                     Some(FormControlKind::Text)
                 }
+                ControlKind::File { .. } => Some(FormControlKind::File),
                 _ => None,
             };
             let Some(want_kind) = want_kind else { continue };
@@ -1531,6 +1502,10 @@ impl App {
                     if widget.key == control.key {
                         submitter = Some(idx);
                     }
+                }
+                ControlKind::File { .. } => {
+                    form.controls[idx].file = self.file_choices.get(&widget.key).cloned();
+                    form.controls[idx].value = widget.value.clone();
                 }
                 _ => {
                     form.controls[idx].value = widget.value.clone();
@@ -1829,6 +1804,26 @@ impl App {
                 self.manager_focused = true;
                 self.address_focused = false;
             }
+            Action::PickerOption(idx) => self.picker_choose_option(idx),
+            Action::PickerColor(color) => {
+                if let Some(Picker::Color { hex, .. }) = &mut self.picker {
+                    *hex = color;
+                }
+            }
+            Action::PickerFileRow(idx) => self.picker_file_row(idx),
+            Action::PickerUp => self.picker_file_up(),
+            Action::PickerConfirm => match &self.picker {
+                Some(Picker::Color { hex, .. }) => {
+                    let hex = hex.clone();
+                    self.picker_apply_color(&hex);
+                }
+                Some(Picker::File { .. }) => self.picker_file_confirm(),
+                _ => {}
+            },
+            Action::PickerCancel => {
+                self.picker = None;
+                self.status = "Ready".into();
+            }
             Action::ZoomStep(delta) => self.apply_zoom_step(delta),
             Action::ZoomReset => self.apply_zoom_step(0),
             Action::HistoryRemove(url) => {
@@ -1987,6 +1982,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.print_open {
         draw_print(app, text, &mut p, w, h);
+    }
+    if app.picker.is_some() {
+        draw_picker(app, text, &mut p, w, h);
     }
 }
 
@@ -3622,7 +3620,7 @@ fn draw_control(
             );
             p.rounded_rect(inner, 5.0, swatch);
         }
-        ControlKind::File => {
+        ControlKind::File { .. } => {
             p.rounded_rect(rect, 8.0, field);
             p.border(rect, 8.0, 1.2, border);
             let btn = Rect::new(rect.x() + 4.0, rect.y() + 4.0, 104.0, rect.height() - 8.0);
@@ -4502,6 +4500,726 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     button(app, text, p, done, "Done", true, Action::AutofillClose);
 }
 
+// ---------- form-control pickers (select / color / file) ----------
+
+/// Open picker overlay for one form control. Models live in
+/// `crabby_browser::pickers`; this is draw + hit-test + keys.
+/// Opaque dialog surface in every theme, Glass included.
+#[derive(Clone)]
+enum Picker {
+    Select {
+        key: String,
+        options: Vec<SelectOptionHit>,
+        multiple: bool,
+        highlight: usize,
+        scroll: usize,
+        anchor: Rect,
+    },
+    Color {
+        key: String,
+        current: String,
+        hex: String,
+    },
+    File {
+        key: String,
+        accept: String,
+        multiple: bool,
+        dir: std::path::PathBuf,
+        entries: Vec<PickerFileEntry>,
+        highlight: usize,
+        scroll: usize,
+        chosen: Option<std::path::PathBuf>,
+    },
+}
+
+const PICKER_ROW_H: f32 = 40.0;
+const PICKER_VISIBLE: usize = 10;
+
+impl App {
+    fn open_select_picker(&mut self, control: &ControlHit, anchor: Rect) {
+        let ControlKind::Select {
+            options,
+            selected,
+            multiple,
+        } = &control.kind
+        else {
+            return;
+        };
+        let disabled: Vec<bool> = options.iter().map(|o| o.disabled).collect();
+        let highlight = if options.get(*selected).is_some_and(|o| !o.disabled) {
+            *selected
+        } else {
+            first_enabled(&disabled).unwrap_or(0)
+        };
+        self.form_state.focused = Some(control.key.clone());
+        self.picker = Some(Picker::Select {
+            key: control.key.clone(),
+            options: options.clone(),
+            multiple: *multiple,
+            highlight,
+            scroll: dropdown_scroll(highlight, 0, PICKER_VISIBLE, options.len()),
+            anchor,
+        });
+        self.status = if *multiple {
+            "Choose options, then Done (Esc cancels)".into()
+        } else {
+            "Choose an option (arrow keys + Enter, Esc cancels)".into()
+        };
+    }
+
+    fn open_color_picker(&mut self, control: &ControlHit) {
+        let current = normalize_hex(&control.value).unwrap_or_else(|| "#000000".into());
+        self.form_state.focused = Some(control.key.clone());
+        self.picker = Some(Picker::Color {
+            key: control.key.clone(),
+            hex: current.clone(),
+            current,
+        });
+        self.status = "Pick a color or type a hex value, then Apply".into();
+    }
+
+    fn open_file_picker(&mut self, control: &ControlHit) {
+        let ControlKind::File { accept, multiple } = &control.kind else {
+            return;
+        };
+        let dir = picker_start_dir();
+        let entries = list_dir(&dir, accept);
+        self.form_state.focused = Some(control.key.clone());
+        self.picker = Some(Picker::File {
+            key: control.key.clone(),
+            accept: accept.clone(),
+            multiple: *multiple,
+            dir,
+            entries,
+            highlight: 0,
+            scroll: 0,
+            chosen: None,
+        });
+        self.status =
+            "Choose a file to upload (Esc cancels; nothing is sent until you submit)".into();
+    }
+
+    /// Apply one select option (single: set + close; multiple:
+    /// toggle and stay open). Disabled options never apply.
+    fn picker_choose_option(&mut self, idx: usize) {
+        let Some(Picker::Select {
+            key,
+            options,
+            multiple,
+            ..
+        }) = &mut self.picker
+        else {
+            return;
+        };
+        let Some(option) = options.get_mut(idx) else {
+            return;
+        };
+        if option.disabled {
+            self.status = format!("{} is disabled", option.label);
+            return;
+        }
+        let key = key.clone();
+        if *multiple {
+            option.selected = !option.selected;
+            let chosen: Vec<String> = options
+                .iter()
+                .filter(|o| o.selected)
+                .map(|o| o.value.clone())
+                .collect();
+            let labels: Vec<&str> = options
+                .iter()
+                .filter(|o| o.selected)
+                .map(|o| o.label.as_str())
+                .collect();
+            self.form_state.set_value(&key, chosen.join("\n"));
+            self.status = if labels.is_empty() {
+                "Selected: (none)".into()
+            } else {
+                format!("Selected: {}", labels.join(", "))
+            };
+        } else {
+            for o in options.iter_mut() {
+                o.selected = false;
+            }
+            options[idx].selected = true;
+            let (value, label) = (options[idx].value.clone(), options[idx].label.clone());
+            self.form_state.set_value(&key, value);
+            self.status = format!("Selected: {label}");
+            self.picker = None;
+        }
+    }
+
+    fn picker_apply_color(&mut self, value: &str) {
+        let Some(Picker::Color { key, .. }) = &self.picker else {
+            return;
+        };
+        let Some(normalized) = normalize_hex(value) else {
+            self.status = format!("{value} is not a hex color (try #f06423)");
+            return;
+        };
+        let key = key.clone();
+        self.form_state.set_value(&key, normalized.clone());
+        self.status = format!("Color set to {normalized}");
+        self.picker = None;
+    }
+
+    fn picker_file_row(&mut self, idx: usize) {
+        let Some(Picker::File {
+            accept,
+            dir,
+            entries,
+            highlight,
+            scroll,
+            chosen,
+            ..
+        }) = &mut self.picker
+        else {
+            return;
+        };
+        let Some(entry) = entries.get(idx).cloned() else {
+            return;
+        };
+        *highlight = idx;
+        if entry.is_dir {
+            *dir = entry.path.clone();
+            *entries = list_dir(dir, accept);
+            *highlight = 0;
+            *scroll = 0;
+            *chosen = None;
+            self.status = format!("Folder: {}", dir.display());
+        } else {
+            *chosen = Some(entry.path.clone());
+            self.status = format!(
+                "{} ({}) - Choose sends it with the form",
+                entry.name,
+                human_bytes(entry.size)
+            );
+        }
+    }
+
+    fn picker_file_up(&mut self) {
+        let Some(Picker::File {
+            accept,
+            dir,
+            entries,
+            highlight,
+            scroll,
+            chosen,
+            ..
+        }) = &mut self.picker
+        else {
+            return;
+        };
+        if let Some(parent) = dir.parent().map(|p| p.to_path_buf()) {
+            *dir = parent;
+            *entries = list_dir(dir, accept);
+            *highlight = 0;
+            *scroll = 0;
+            *chosen = None;
+        }
+    }
+
+    /// Confirm the file picker: read the chosen file (capped)
+    /// into memory for the next form submission. The page never
+    /// sees a path, only the file name and bytes at submit.
+    fn picker_file_confirm(&mut self) {
+        let Some(Picker::File { key, chosen, .. }) = &self.picker else {
+            return;
+        };
+        let Some(path) = chosen.clone() else {
+            self.status = "Select a file first".into();
+            return;
+        };
+        let key = key.clone();
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_UPLOAD_BYTES => {
+                self.status = format!(
+                    "{} is {} - uploads are capped at {}",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    human_bytes(meta.len()),
+                    human_bytes(MAX_UPLOAD_BYTES)
+                );
+            }
+            Ok(_) => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.status = format!(
+                        "{} ({}) ready to upload",
+                        name,
+                        human_bytes(bytes.len() as u64)
+                    );
+                    self.form_state.set_value(&key, name.clone());
+                    self.file_choices.insert(key, (name, bytes));
+                    self.picker = None;
+                }
+                Err(e) => self.status = format!("Could not read that file: {e}"),
+            },
+            Err(e) => self.status = format!("Could not read that file: {e}"),
+        }
+    }
+
+    /// Keyboard for an open picker. True = consumed.
+    fn picker_key(&mut self, key: Key) -> bool {
+        if self.picker.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => {
+                self.picker = None;
+                self.status = "Picker cancelled; nothing changed".into();
+            }
+            Key::Up | Key::Down => {
+                let delta = if key == Key::Up { -1 } else { 1 };
+                match &mut self.picker {
+                    Some(Picker::Select {
+                        options,
+                        highlight,
+                        scroll,
+                        ..
+                    }) => {
+                        let disabled: Vec<bool> = options.iter().map(|o| o.disabled).collect();
+                        if let Some(next) = next_enabled(&disabled, *highlight, delta) {
+                            *highlight = next;
+                            *scroll = dropdown_scroll(next, *scroll, PICKER_VISIBLE, options.len());
+                        }
+                    }
+                    Some(Picker::File {
+                        entries,
+                        highlight,
+                        scroll,
+                        ..
+                    }) => {
+                        if !entries.is_empty() {
+                            let next = (*highlight as isize + delta)
+                                .rem_euclid(entries.len() as isize)
+                                as usize;
+                            *highlight = next;
+                            *scroll = dropdown_scroll(next, *scroll, PICKER_VISIBLE, entries.len());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Key::Enter => match &self.picker {
+                Some(Picker::Select { highlight, .. }) => {
+                    let idx = *highlight;
+                    self.picker_choose_option(idx);
+                }
+                Some(Picker::Color { hex, .. }) => {
+                    let hex = hex.clone();
+                    self.picker_apply_color(&hex);
+                }
+                Some(Picker::File {
+                    entries,
+                    highlight,
+                    chosen,
+                    ..
+                }) => {
+                    if chosen.is_some() {
+                        self.picker_file_confirm();
+                    } else if entries.get(*highlight).is_some() {
+                        let idx = *highlight;
+                        self.picker_file_row(idx);
+                    }
+                }
+                None => {}
+            },
+            Key::Backspace => match &mut self.picker {
+                Some(Picker::Color { hex, .. }) => {
+                    hex.pop();
+                }
+                Some(Picker::File { .. }) => self.picker_file_up(),
+                _ => {}
+            },
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn picker_panel(app: &App, p: &mut Painter, rect: Rect) {
+    let t = app.theme;
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+}
+
+fn draw_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    // Clone the picker state so hit registration can borrow
+    // `app` mutably while drawing.
+    let picker = app.picker.clone();
+    match &picker {
+        None => {}
+        Some(Picker::Select {
+            options,
+            multiple,
+            highlight,
+            scroll,
+            anchor,
+            ..
+        }) => {
+            let (options, multiple, highlight, scroll, anchor) =
+                (options.clone(), *multiple, *highlight, *scroll, *anchor);
+            p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 90));
+            let visible = options.len().min(PICKER_VISIBLE).max(1);
+            let panel_w = anchor.width().clamp(300.0, 520.0).min(w - 32.0);
+            let footer = if multiple { 60.0 } else { 12.0 };
+            let panel_h = 52.0 + visible as f32 * PICKER_ROW_H + footer;
+            let x = anchor.x().clamp(16.0, (w - panel_w - 16.0).max(16.0));
+            let mut y = anchor.bottom() + 6.0;
+            if y + panel_h > h - 16.0 {
+                y = (anchor.y() - panel_h - 6.0).max(16.0);
+            }
+            let rect = Rect::new(x, y, panel_w, panel_h);
+            picker_panel(app, p, rect);
+            text.draw(
+                p,
+                if multiple {
+                    "Choose options"
+                } else {
+                    "Choose an option"
+                },
+                rect.x() + 20.0,
+                rect.y() + 34.0,
+                15.0,
+                t.text,
+            );
+            if options.len() > PICKER_VISIBLE {
+                let note = format!("{} options - arrow keys scroll", options.len());
+                text.draw_right(
+                    p,
+                    &note,
+                    rect.right() - 20.0,
+                    rect.y() + 34.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            if options.is_empty() {
+                text.draw(
+                    p,
+                    "No options",
+                    rect.x() + 20.0,
+                    rect.y() + 78.0,
+                    13.5,
+                    t.text_muted,
+                );
+            }
+            for (row, idx) in (scroll..(scroll + visible).min(options.len())).enumerate() {
+                let option = &options[idx];
+                let r = Rect::new(
+                    rect.x() + 10.0,
+                    rect.y() + 46.0 + row as f32 * PICKER_ROW_H,
+                    rect.width() - 20.0,
+                    PICKER_ROW_H - 4.0,
+                );
+                if idx == highlight && !option.disabled {
+                    p.rounded_rect(r, 9.0, t.surface_hover);
+                    p.border(r, 9.0, 1.0, t.accent.with_alpha(160));
+                } else if r.contains(app.hover) && !option.disabled {
+                    p.rounded_rect(r, 9.0, t.surface_hover);
+                }
+                // Check mark for selected options (drawn lines).
+                if option.selected {
+                    let c = Point::new(r.x() + 20.0, r.center().y);
+                    p.line(
+                        Point::new(c.x - 6.0, c.y),
+                        Point::new(c.x - 2.0, c.y + 5.0),
+                        2.4,
+                        CRAB,
+                    );
+                    p.line(
+                        Point::new(c.x - 2.0, c.y + 5.0),
+                        Point::new(c.x + 7.0, c.y - 6.0),
+                        2.4,
+                        CRAB,
+                    );
+                }
+                let ink = if option.disabled {
+                    t.text_faint
+                } else {
+                    t.text
+                };
+                let label = text.fit(&option.label, 14.0, r.width() - 96.0);
+                text.draw(p, &label, r.x() + 40.0, r.center().y + 5.0, 14.0, ink);
+                if option.disabled {
+                    text.draw_right(
+                        p,
+                        "disabled",
+                        r.right() - 14.0,
+                        r.center().y + 4.0,
+                        11.5,
+                        t.text_faint,
+                    );
+                }
+                hit(app, r, Action::PickerOption(idx));
+            }
+            if multiple {
+                let done = Rect::new(rect.right() - 132.0, rect.bottom() - 52.0, 112.0, 38.0);
+                button(app, text, p, done, "Done", true, Action::PickerCancel);
+            }
+        }
+        Some(Picker::Color { current, hex, .. }) => {
+            let (current, hex) = (current.clone(), hex.clone());
+            p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
+            let rect = Rect::new((w - 520.0) / 2.0, (h - 500.0) / 2.0, 520.0, 500.0);
+            picker_panel(app, p, rect);
+            text.draw(
+                p,
+                "Pick a color",
+                rect.x() + 28.0,
+                rect.y() + 42.0,
+                19.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                "Swatches or a hex value. The form receives #rrggbb.",
+                rect.x() + 28.0,
+                rect.y() + 66.0,
+                12.5,
+                t.text_muted,
+            );
+            // Current vs typed preview.
+            for (i, (label, value)) in [("Current", &current), ("New", &hex)].iter().enumerate() {
+                let x = rect.x() + 28.0 + i as f32 * 150.0;
+                let sw = Rect::new(x, rect.y() + 84.0, 56.0, 40.0);
+                let fill = normalize_hex(value)
+                    .and_then(|v| CssColor::parse(&v))
+                    .map(css_color)
+                    .unwrap_or(t.control);
+                p.rounded_rect(sw, 9.0, fill);
+                p.border(sw, 9.0, 1.0, t.border);
+                text.draw(p, label, x + 66.0, rect.y() + 102.0, 12.5, t.text_muted);
+                text.draw(p, value, x + 66.0, rect.y() + 120.0, 13.5, t.text);
+            }
+            // Palette grid, 8 columns of padded swatches.
+            let grid_x = rect.x() + 28.0;
+            let grid_y = rect.y() + 146.0;
+            let cell = 54.0;
+            for (i, color) in COLOR_PALETTE.iter().enumerate() {
+                let (col, row) = (i % 8, i / 8);
+                let r = Rect::new(
+                    grid_x + col as f32 * cell,
+                    grid_y + row as f32 * cell,
+                    cell - 8.0,
+                    cell - 8.0,
+                );
+                let fill = CssColor::parse(color)
+                    .map(css_color)
+                    .unwrap_or(Color::BLACK);
+                p.rounded_rect(r, 10.0, fill);
+                let chosen = normalize_hex(&hex).as_deref() == Some(*color);
+                p.border(
+                    r,
+                    10.0,
+                    if chosen { 2.5 } else { 1.0 },
+                    if chosen { CRAB } else { t.border },
+                );
+                hit(app, r, Action::PickerColor(color.to_string()));
+            }
+            // Hex entry.
+            let field = Rect::new(rect.x() + 28.0, rect.bottom() - 118.0, 240.0, 42.0);
+            p.rounded_rect(field, 10.0, card_fill(app));
+            p.border(field, 10.0, 1.5, t.accent.with_alpha(170));
+            text.draw(
+                p,
+                &hex,
+                field.x() + 14.0,
+                field.center().y + 5.0,
+                15.0,
+                t.text,
+            );
+            let caret_x = field.x() + 16.0 + text.width(&hex, 15.0);
+            p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 1.6, 24.0), CRAB);
+            text.draw(
+                p,
+                "Hex (#rgb / #rrggbb), Enter applies",
+                field.right() + 16.0,
+                field.center().y + 4.0,
+                12.0,
+                t.text_muted,
+            );
+            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
+            let apply = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            button(app, text, p, apply, "Apply", true, Action::PickerConfirm);
+        }
+        Some(Picker::File {
+            accept,
+            multiple,
+            dir,
+            entries,
+            highlight,
+            scroll,
+            chosen,
+            ..
+        }) => {
+            let (accept, multiple, dir, entries, highlight, scroll, chosen) = (
+                accept.clone(),
+                *multiple,
+                dir.clone(),
+                entries.clone(),
+                *highlight,
+                *scroll,
+                chosen.clone(),
+            );
+            p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
+            let rows = entries.len().clamp(3, PICKER_VISIBLE) as f32;
+            let panel_h = 134.0 + rows * PICKER_ROW_H + 84.0;
+            let rect = Rect::new((w - 680.0) / 2.0, (h - panel_h) / 2.0, 680.0, panel_h);
+            picker_panel(app, p, rect);
+            text.draw(
+                p,
+                "Choose a file",
+                rect.x() + 28.0,
+                rect.y() + 42.0,
+                19.0,
+                t.text,
+            );
+            let sub = if accept.is_empty() {
+                format!(
+                    "Uploads up to {}. Hidden files are not shown.",
+                    human_bytes(MAX_UPLOAD_BYTES)
+                )
+            } else {
+                format!(
+                    "Accepts: {accept} - uploads up to {}",
+                    human_bytes(MAX_UPLOAD_BYTES)
+                )
+            };
+            text.draw(
+                p,
+                &text.fit(&sub, 12.5, rect.width() - 56.0),
+                rect.x() + 28.0,
+                rect.y() + 66.0,
+                12.5,
+                t.text_muted,
+            );
+            if multiple {
+                text.draw_right(
+                    p,
+                    "One file per pick in this slice",
+                    rect.right() - 28.0,
+                    rect.y() + 42.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            // Path bar + Up.
+            let up = Rect::new(rect.x() + 28.0, rect.y() + 82.0, 76.0, 38.0);
+            button(app, text, p, up, "Up", false, Action::PickerUp);
+            let path_rect = Rect::new(
+                rect.x() + 116.0,
+                rect.y() + 82.0,
+                rect.width() - 144.0,
+                38.0,
+            );
+            p.rounded_rect(path_rect, 10.0, card_fill(app));
+            p.border(path_rect, 10.0, 1.0, t.border);
+            let shown = text.fit(&dir.display().to_string(), 13.0, path_rect.width() - 28.0);
+            text.draw(
+                p,
+                &shown,
+                path_rect.x() + 14.0,
+                path_rect.center().y + 4.0,
+                13.0,
+                t.text,
+            );
+            // Entries.
+            let list_y = rect.y() + 134.0;
+            if entries.is_empty() {
+                text.draw(
+                    p,
+                    "Nothing to choose here (empty folder, or no file matches the accept filter).",
+                    rect.x() + 28.0,
+                    list_y + 28.0,
+                    13.5,
+                    t.text_muted,
+                );
+            }
+            for (row, idx) in (scroll..(scroll + PICKER_VISIBLE).min(entries.len())).enumerate() {
+                let entry = &entries[idx];
+                let r = Rect::new(
+                    rect.x() + 18.0,
+                    list_y + row as f32 * PICKER_ROW_H,
+                    rect.width() - 36.0,
+                    PICKER_ROW_H - 4.0,
+                );
+                let is_chosen = chosen.as_deref() == Some(entry.path.as_path());
+                if idx == highlight || is_chosen {
+                    p.rounded_rect(r, 9.0, t.surface_hover);
+                    p.border(
+                        r,
+                        9.0,
+                        1.0,
+                        t.accent.with_alpha(if is_chosen { 220 } else { 130 }),
+                    );
+                } else if r.contains(app.hover) {
+                    p.rounded_rect(r, 9.0, t.surface_hover);
+                }
+                // Folder / file glyph, drawn geometry.
+                let gx = r.x() + 14.0;
+                let gy = r.center().y - 9.0;
+                if entry.is_dir {
+                    p.rounded_rect(
+                        Rect::new(gx, gy + 3.0, 24.0, 16.0),
+                        3.0,
+                        Color::rgb(0xf2, 0xb7, 0x05),
+                    );
+                    p.fill_rect(Rect::new(gx, gy, 11.0, 6.0), Color::rgb(0xf2, 0xb7, 0x05));
+                } else {
+                    p.rounded_rect(Rect::new(gx + 3.0, gy, 18.0, 22.0), 3.0, card_fill(app));
+                    p.border(Rect::new(gx + 3.0, gy, 18.0, 22.0), 3.0, 1.0, t.border);
+                    p.fill_rect(Rect::new(gx + 7.0, gy + 7.0, 10.0, 2.0), t.text_faint);
+                    p.fill_rect(Rect::new(gx + 7.0, gy + 12.0, 10.0, 2.0), t.text_faint);
+                }
+                let name = text.fit(&entry.name, 14.0, r.width() - 180.0);
+                text.draw(p, &name, r.x() + 52.0, r.center().y + 5.0, 14.0, t.text);
+                let meta = if entry.is_dir {
+                    "Folder".to_string()
+                } else {
+                    human_bytes(entry.size)
+                };
+                text.draw_right(
+                    p,
+                    &meta,
+                    r.right() - 16.0,
+                    r.center().y + 4.0,
+                    12.0,
+                    t.text_muted,
+                );
+                hit(app, r, Action::PickerFileRow(idx));
+            }
+            if entries.len() > PICKER_VISIBLE {
+                let note = format!("{} items - arrow keys scroll", entries.len());
+                text.draw(
+                    p,
+                    &note,
+                    rect.x() + 28.0,
+                    rect.bottom() - 78.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+            button(app, text, p, cancel, "Cancel", false, Action::PickerCancel);
+            let choose = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+            button(app, text, p, choose, "Choose", true, Action::PickerConfirm);
+        }
+    }
+}
+
 fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = app.theme;
     let sel = app.clear_dialog.unwrap_or_default();
@@ -4626,7 +5344,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -4710,6 +5428,146 @@ fn apply_page(app: &mut App, page: &str) {
         "print" => {
             app.load_demo_page();
             app.print_open = true;
+        }
+        "picker-select" | "picker-color" | "picker-file" => {
+            app.load_fixture_page(PICKER_DEMO_HTML, PICKER_DEMO_URL);
+            // Open the picker exactly as apply_control would,
+            // anchored where the control sits on the page.
+            let anchor = Rect::new(40.0, 366.0, 320.0, 38.0);
+            match page {
+                "picker-select" => {
+                    let control = ControlHit {
+                        x: anchor.x(),
+                        y: anchor.y(),
+                        w: anchor.width(),
+                        h: anchor.height(),
+                        key: "demo-destination".into(),
+                        name: "destination".into(),
+                        kind: ControlKind::Select {
+                            options: vec![
+                                SelectOptionHit {
+                                    value: "north".into(),
+                                    label: "North pools".into(),
+                                    disabled: false,
+                                    selected: false,
+                                },
+                                SelectOptionHit {
+                                    value: "south".into(),
+                                    label: "South pools".into(),
+                                    disabled: false,
+                                    selected: true,
+                                },
+                                SelectOptionHit {
+                                    value: "deep".into(),
+                                    label: "Deep reef (sold out)".into(),
+                                    disabled: true,
+                                    selected: false,
+                                },
+                                SelectOptionHit {
+                                    value: "night".into(),
+                                    label: "Night walk".into(),
+                                    disabled: false,
+                                    selected: false,
+                                },
+                                SelectOptionHit {
+                                    value: "dawn".into(),
+                                    label: "Dawn walk".into(),
+                                    disabled: false,
+                                    selected: false,
+                                },
+                            ],
+                            selected: 1,
+                            multiple: false,
+                        },
+                        value: "south".into(),
+                        checked: false,
+                        disabled: false,
+                        readonly: false,
+                        maxlength: None,
+                        form: None,
+                        z: 0,
+                    };
+                    app.open_select_picker(&control, anchor);
+                }
+                "picker-color" => {
+                    let control = ControlHit {
+                        x: anchor.x(),
+                        y: anchor.y(),
+                        w: 64.0,
+                        h: 34.0,
+                        key: "demo-color".into(),
+                        name: "tour_color".into(),
+                        kind: ControlKind::Color,
+                        value: "#f06423".into(),
+                        checked: false,
+                        disabled: false,
+                        readonly: false,
+                        maxlength: None,
+                        form: None,
+                        z: 0,
+                    };
+                    app.open_color_picker(&control);
+                }
+                _ => {
+                    let control = ControlHit {
+                        x: anchor.x(),
+                        y: anchor.y(),
+                        w: 280.0,
+                        h: 36.0,
+                        key: "demo-waiver".into(),
+                        name: "waiver".into(),
+                        kind: ControlKind::File {
+                            accept: ".pdf,image/*".into(),
+                            multiple: false,
+                        },
+                        value: String::new(),
+                        checked: false,
+                        disabled: false,
+                        readonly: false,
+                        maxlength: None,
+                        form: None,
+                        z: 0,
+                    };
+                    app.open_file_picker(&control);
+                    // Deterministic listing for screenshot QA:
+                    // seed entries instead of the real Downloads.
+                    if let Some(Picker::File { dir, entries, .. }) = &mut app.picker {
+                        *dir = std::path::PathBuf::from("/home/you/Downloads");
+                        *entries = vec![
+                            PickerFileEntry {
+                                name: "Documents".into(),
+                                path: "/home/you/Downloads/Documents".into(),
+                                is_dir: true,
+                                size: 0,
+                            },
+                            PickerFileEntry {
+                                name: "Pictures".into(),
+                                path: "/home/you/Downloads/Pictures".into(),
+                                is_dir: true,
+                                size: 0,
+                            },
+                            PickerFileEntry {
+                                name: "waiver-signed.pdf".into(),
+                                path: "/home/you/Downloads/waiver-signed.pdf".into(),
+                                is_dir: false,
+                                size: 184_320,
+                            },
+                            PickerFileEntry {
+                                name: "tide-chart.png".into(),
+                                path: "/home/you/Downloads/tide-chart.png".into(),
+                                is_dir: false,
+                                size: 96_204,
+                            },
+                            PickerFileEntry {
+                                name: "receipt.pdf".into(),
+                                path: "/home/you/Downloads/receipt.pdf".into(),
+                                is_dir: false,
+                                size: 41_008,
+                            },
+                        ];
+                    }
+                }
+            }
         }
         "historysearch" => {
             app.navigate_input(InternalPage::History.url());
@@ -4826,7 +5684,13 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                if app.reader_open {
+                if app.picker.is_some() {
+                    let step = if delta_y > 0.0 { 1isize } else { -1 };
+                    for _ in 0..3 {
+                        app.picker_key(if step > 0 { Key::Down } else { Key::Up });
+                    }
+                    dirty = true;
+                } else if app.reader_open {
                     app.reader_scroll = (app.reader_scroll + delta_y * 48.0).max(0.0);
                     dirty = true;
                 } else if app.page_for_current().is_some() {
@@ -4841,8 +5705,24 @@ fn main() {
                 ..
             }) => {
                 let pt = Point::new(x as f32, y as f32);
-                // Form widgets sit above page links.
-                if let Some((rect, control)) = app
+                if app.picker.is_some() {
+                    // Modal picker: only its own hits count;
+                    // clicking outside cancels.
+                    let action = app
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|(rect, _)| rect.contains(pt))
+                        .map(|(_, a)| a.clone());
+                    match action {
+                        Some(action) => app.apply(action),
+                        None => {
+                            app.picker = None;
+                            app.status = "Picker cancelled; nothing changed".into();
+                        }
+                    }
+                    dirty = true;
+                } else if let Some((rect, control)) = app
                     .control_rects
                     .iter()
                     .rev()
@@ -4854,7 +5734,7 @@ fn main() {
                     } else {
                         0.0
                     };
-                    app.apply_control(&control, fraction);
+                    app.apply_control(&control, fraction, rect);
                     dirty = true;
                     // fall through to redraw below
                 } else {
@@ -4890,7 +5770,17 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if app.print_open {
+                if matches!(app.picker, Some(Picker::Color { .. })) {
+                    if let Some(Picker::Color { hex, .. }) = &mut app.picker {
+                        for c in s.chars() {
+                            if c == '#' || c.is_ascii_hexdigit() {
+                                if hex.len() < 7 {
+                                    hex.push(c);
+                                }
+                            }
+                        }
+                    }
+                } else if app.print_open {
                     for c in s.chars() {
                         if c.is_ascii_digit() || matches!(c, '-' | ',' | ' ') {
                             app.print_settings.range_text.push(c);
@@ -4924,108 +5814,116 @@ fn main() {
             }) => {
                 dirty = true;
                 let primary = modifiers.primary();
-                match key {
-                    Key::Escape => {
-                        if app.autofill_open {
-                            app.autofill_open = false;
-                        } else if app.print_open {
-                            app.print_open = false;
-                        } else if app.manager_focused {
-                            app.manager_focused = false;
-                        } else if app.clear_dialog.is_some() {
-                            app.clear_dialog = None;
-                        } else if app.menu_open {
-                            app.menu_open = false;
-                        } else if app.reader_open {
-                            app.reader_open = false;
-                        } else if app.find_open {
-                            app.apply(Action::FindClose);
-                        } else if app.address_focused {
-                            app.address_focused = false;
-                            app.sync_address();
-                        }
-                    }
-                    Key::Enter => {
-                        if app.address_focused {
-                            let input = app.address.clone();
-                            app.navigate_input(&input);
-                        } else if let Some(control) = app.focused_control() {
-                            if matches!(control.kind, ControlKind::Text { .. }) {
-                                app.submit_form(&control);
-                            } else if matches!(control.kind, ControlKind::TextArea { .. }) {
-                                let mut value = control.value.clone();
-                                value.push('\n');
-                                app.form_state.set_value(&control.key, value);
+                if app.picker_key(key) {
+                    // consumed by the open picker
+                } else {
+                    match key {
+                        Key::Escape => {
+                            if app.autofill_open {
+                                app.autofill_open = false;
+                            } else if app.print_open {
+                                app.print_open = false;
+                            } else if app.manager_focused {
+                                app.manager_focused = false;
+                            } else if app.clear_dialog.is_some() {
+                                app.clear_dialog = None;
+                            } else if app.menu_open {
+                                app.menu_open = false;
+                            } else if app.reader_open {
+                                app.reader_open = false;
+                            } else if app.find_open {
+                                app.apply(Action::FindClose);
+                            } else if app.address_focused {
+                                app.address_focused = false;
+                                app.sync_address();
                             }
-                        } else if app.find_open {
-                            app.find.next();
                         }
-                    }
-                    Key::Backspace => {
-                        if app.print_open {
-                            app.print_settings.range_text.pop();
-                        } else if app.manager_focused {
-                            app.manager_query.pop();
-                        } else if app.address_focused {
-                            app.address.pop();
-                        } else if let Some(control) = app.focused_control() {
-                            if control.kind.is_text_entry() && !control.readonly {
-                                let mut value = control.value.clone();
-                                value.pop();
-                                app.form_state.set_value(&control.key, value);
+                        Key::Enter => {
+                            if app.address_focused {
+                                let input = app.address.clone();
+                                app.navigate_input(&input);
+                            } else if let Some(control) = app.focused_control() {
+                                if matches!(control.kind, ControlKind::Text { .. }) {
+                                    app.submit_form(&control);
+                                } else if matches!(control.kind, ControlKind::TextArea { .. }) {
+                                    let mut value = control.value.clone();
+                                    value.push('\n');
+                                    app.form_state.set_value(&control.key, value);
+                                }
+                            } else if app.find_open {
+                                app.find.next();
                             }
-                        } else if app.find_open {
-                            let mut query = app.find.query.clone();
-                            query.pop();
-                            let text_content = app.page_text();
-                            app.find.search(&text_content, &query);
                         }
-                    }
-                    Key::PageDown => app.page_scroll += 520.0,
-                    Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
-                    Key::Home if !app.address_focused => app.page_scroll = 0.0,
-                    Key::End if !app.address_focused => app.page_scroll = f32::MAX / 4.0,
-                    Key::Down if !app.address_focused && !app.find_open => app.page_scroll += 56.0,
-                    Key::Up if !app.address_focused && !app.find_open => {
-                        app.page_scroll = (app.page_scroll - 56.0).max(0.0)
-                    }
-                    Key::Tab if primary => {
-                        app.stash_scroll();
-                        app.session.cycle(if modifiers.shift { -1 } else { 1 });
-                        app.restore_scroll();
-                        app.sync_address();
-                    }
-                    Key::Left if modifiers.alt => app.go(-1),
-                    Key::Right if modifiers.alt => app.go(1),
-                    Key::F(5) => app.apply(Action::Reload),
-                    Key::Char(c) if primary && modifiers.shift && c.eq_ignore_ascii_case(&'t') => {
-                        app.apply(Action::MenuItem("restore"));
-                    }
-                    Key::Char(c) if primary => match c.to_ascii_lowercase() {
-                        't' => app.apply(Action::NewTab),
-                        'w' => {
-                            let idx = app.session.active_index();
-                            app.apply(Action::CloseTab(idx));
+                        Key::Backspace => {
+                            if app.print_open {
+                                app.print_settings.range_text.pop();
+                            } else if app.manager_focused {
+                                app.manager_query.pop();
+                            } else if app.address_focused {
+                                app.address.pop();
+                            } else if let Some(control) = app.focused_control() {
+                                if control.kind.is_text_entry() && !control.readonly {
+                                    let mut value = control.value.clone();
+                                    value.pop();
+                                    app.form_state.set_value(&control.key, value);
+                                }
+                            } else if app.find_open {
+                                let mut query = app.find.query.clone();
+                                query.pop();
+                                let text_content = app.page_text();
+                                app.find.search(&text_content, &query);
+                            }
                         }
-                        'l' => app.apply(Action::AddressFocus),
-                        'f' => app.apply(Action::FindToggle),
-                        'd' => app.apply(Action::Star),
-                        'h' => app.navigate_input(InternalPage::History.url()),
-                        'j' => app.navigate_input(InternalPage::Downloads.url()),
-                        'r' => app.apply(Action::Reload),
-                        'p' => app.apply(Action::PrintOpen),
-                        '=' | '+' => app.apply_zoom_step(1),
-                        '-' => app.apply_zoom_step(-1),
-                        '0' => app.apply_zoom_step(0),
-                        '1'..='9' => {
+                        Key::PageDown => app.page_scroll += 520.0,
+                        Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
+                        Key::Home if !app.address_focused => app.page_scroll = 0.0,
+                        Key::End if !app.address_focused => app.page_scroll = f32::MAX / 4.0,
+                        Key::Down if !app.address_focused && !app.find_open => {
+                            app.page_scroll += 56.0
+                        }
+                        Key::Up if !app.address_focused && !app.find_open => {
+                            app.page_scroll = (app.page_scroll - 56.0).max(0.0)
+                        }
+                        Key::Tab if primary => {
                             app.stash_scroll();
-                            app.session.activate(c as usize - '1' as usize);
+                            app.session.cycle(if modifiers.shift { -1 } else { 1 });
                             app.restore_scroll();
                             app.sync_address();
                         }
+                        Key::Left if modifiers.alt => app.go(-1),
+                        Key::Right if modifiers.alt => app.go(1),
+                        Key::F(5) => app.apply(Action::Reload),
+                        Key::Char(c)
+                            if primary && modifiers.shift && c.eq_ignore_ascii_case(&'t') =>
+                        {
+                            app.apply(Action::MenuItem("restore"));
+                        }
+                        Key::Char(c) if primary => match c.to_ascii_lowercase() {
+                            't' => app.apply(Action::NewTab),
+                            'w' => {
+                                let idx = app.session.active_index();
+                                app.apply(Action::CloseTab(idx));
+                            }
+                            'l' => app.apply(Action::AddressFocus),
+                            'f' => app.apply(Action::FindToggle),
+                            'd' => app.apply(Action::Star),
+                            'h' => app.navigate_input(InternalPage::History.url()),
+                            'j' => app.navigate_input(InternalPage::Downloads.url()),
+                            'r' => app.apply(Action::Reload),
+                            'p' => app.apply(Action::PrintOpen),
+                            '=' | '+' => app.apply_zoom_step(1),
+                            '-' => app.apply_zoom_step(-1),
+                            '0' => app.apply_zoom_step(0),
+                            '1'..='9' => {
+                                app.stash_scroll();
+                                app.session.activate(c as usize - '1' as usize);
+                                app.restore_scroll();
+                                app.sync_address();
+                            }
+                            _ => dirty = false,
+                        },
                         _ => dirty = false,
-                    },
-                    _ => dirty = false,
+                    }
                 }
             }
             _ => {}

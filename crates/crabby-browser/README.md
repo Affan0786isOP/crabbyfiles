@@ -154,9 +154,19 @@ Real today:
   through the engine fetch with cookies, cache invalidation,
   and redirect method rewriting (303 and 301/302 turn POST into
   GET, 307/308 keep the body). Select widgets submit option
-  values, not labels; hidden fields submit. File/image inputs
-  are labeled and not submitted; the file/color pickers are not
-  wired yet.
+  values, not labels; hidden fields submit. **Pickers**
+  (`src/pickers.rs` + shell): select opens a real dropdown
+  (every option visible, disabled ones unchoosable, keyboard
+  navigation, multiple-select toggles with Done), color opens
+  a palette + hex-entry picker normalizing to `#rrggbb`, and
+  file opens Crabby's own in-window file dialog (real
+  directory listing, `accept` filtering for extensions and
+  common media types, hidden files excluded, 16 MiB cap).
+  A chosen file submits as a real multipart file part (name,
+  content type, bytes); other enctypes send the file name,
+  and required-file validation is enforced. One file per pick
+  even for `multiple` (labeled in the dialog); image inputs
+  remain labeled and unsubmitted.
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -179,8 +189,8 @@ offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
 dynamic pseudo-classes like `:hover` never match a static
 render and pseudo-elements generate no boxes); `#fragment`
-links scroll to their anchor; the file/color pickers are not
-wired (labeled in the status bar, nothing is sent); form
+links scroll to their anchor; the file picker chooses one
+file per pick and hides dotfiles; form
 controls are interactive widgets and GET/POST (urlencoded)
 forms submit through the backend (cookies/cache apply);
 same-site checks use the last two host labels (no Public

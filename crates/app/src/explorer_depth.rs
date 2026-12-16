@@ -554,6 +554,174 @@ impl App {
     }
 }
 
+// ---------- type-ahead select ----------
+
+/// How long typed characters accumulate into one prefix before
+/// the next keystroke starts a fresh search (Explorer uses
+/// roughly a second).
+pub const TYPEAHEAD_WINDOW_MS: u128 = 900;
+
+/// Live type-ahead state: the typed prefix, when it was last
+/// extended, and whether it matched (the chip says so honestly
+/// instead of silently doing nothing).
+#[derive(Debug, Clone)]
+pub struct TypeAhead {
+    pub buffer: String,
+    pub updated: Instant,
+    pub matched: Option<String>,
+}
+
+/// Pure type-ahead matching over visible names (in display
+/// order). Returns the visible index to select.
+///
+/// Explorer semantics: a multi-character prefix selects the
+/// first name starting with it (case-insensitive); pressing the
+/// same single character repeatedly cycles through the names
+/// starting with it, starting after `current`. A prefix that
+/// matches nothing returns `None` and the caller keeps the
+/// previous selection.
+pub fn typeahead_match(names: &[&str], buffer: &str, current: Option<usize>) -> Option<usize> {
+    if buffer.is_empty() || names.is_empty() {
+        return None;
+    }
+    let needle = buffer.to_lowercase();
+    let single_repeated =
+        needle.chars().count() > 1 && needle.chars().all(|c| Some(c) == needle.chars().next());
+    if single_repeated || needle.chars().count() == 1 {
+        // Cycle: search after the current row, wrapping once.
+        let first = needle.chars().next().unwrap();
+        let start = current.map(|c| c + 1).unwrap_or(0);
+        for step in 0..names.len() {
+            let i = (start + step) % names.len();
+            if names[i].to_lowercase().starts_with(first) {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    names
+        .iter()
+        .position(|n| n.to_lowercase().starts_with(&needle))
+}
+
+impl App {
+    /// One text event while the file list owns the keyboard:
+    /// accumulate the prefix (resetting after the window) and
+    /// move the selection to the match, scrolling it into view.
+    pub(crate) fn typeahead_input(&mut self, s: &str) {
+        let typed: String = s.chars().filter(|c| !c.is_control()).collect();
+        if typed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut buffer = match &self.typeahead {
+            Some(ta) if now.duration_since(ta.updated).as_millis() <= TYPEAHEAD_WINDOW_MS => {
+                ta.buffer.clone()
+            }
+            _ => String::new(),
+        };
+        buffer.push_str(&typed);
+        // Cap the prefix so a held key cannot grow it forever.
+        if buffer.chars().count() > 64 {
+            buffer = buffer.chars().take(64).collect();
+        }
+        let names: Vec<String> = {
+            let tab = self.tab_ref();
+            tab.visible
+                .iter()
+                .filter_map(|&i| tab.entries.get(i))
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let current = self.tab_ref().anchor;
+        let hit = typeahead_match(&refs, &buffer, current);
+        let matched = hit.map(|vi| names[vi].clone());
+        if let Some(vi) = hit {
+            self.select_click(vi, Modifiers::NONE);
+            self.sync_kb_focus_row(vi);
+            self.scroll_row_into_view(vi, self.win_w.max(900.0), 820.0);
+            if let Some(name) = &matched {
+                self.announce(name.clone(), false);
+            }
+        }
+        self.typeahead = Some(TypeAhead {
+            buffer,
+            updated: now,
+            matched,
+        });
+    }
+
+    /// The type-ahead chip: an opaque pill above the status bar
+    /// showing the typed prefix and what it matched (or that
+    /// nothing did). Density-aware height/padding; drawn last so
+    /// it floats over the list in every theme, Glass included.
+    pub(crate) fn draw_typeahead(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(ta) = &self.typeahead else {
+            return;
+        };
+        if ta.updated.elapsed().as_millis() > TYPEAHEAD_WINDOW_MS + 2200 {
+            return;
+        }
+        let t = &self.theme;
+        let (label, sub) = match &ta.matched {
+            Some(name) => (format!("Find: {}", ta.buffer), name.clone()),
+            None => (
+                format!("Find: {}", ta.buffer),
+                "No name starts with that".to_string(),
+            ),
+        };
+        let scale = crabby_suite_ui::current_density().ui().max(0.75);
+        let chip_h = 52.0 * scale;
+        let chip_w = (text.width(&label, 14.0).max(text.width(&sub, 12.0)) + 72.0)
+            .clamp(240.0, (w - 48.0).max(240.0));
+        let r = Rect::new(
+            (w - chip_w) / 2.0,
+            h - STATUS_H - chip_h - 16.0,
+            chip_w,
+            chip_h,
+        );
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 6.0),
+            24.0,
+            Color::from_argb_u32(0x4400_0000),
+        );
+        p.rounded_rect(r, 14.0, t.dialog_surface());
+        p.border(r, 14.0, 1.0, t.border);
+        // Magnifier, drawn geometry (no emoji, no blank glyph).
+        let lens = Point::new(r.left() + 26.0, r.center().y - 3.0);
+        p.circle_border(lens, 8.0, 2.2, t.accent);
+        p.line(
+            Point::new(lens.x + 6.0, lens.y + 6.0),
+            Point::new(lens.x + 12.0, lens.y + 12.0),
+            2.6,
+            t.accent,
+        );
+        text.draw(
+            p,
+            &text.fit(&label, 14.0, r.width() - 64.0),
+            r.left() + 48.0,
+            r.top() + chip_h * 0.42,
+            14.0,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(&sub, 12.0, r.width() - 64.0),
+            r.left() + 48.0,
+            r.top() + chip_h * 0.42 + 18.0 * scale,
+            12.0,
+            if ta.matched.is_some() {
+                t.text_muted
+            } else {
+                t.accent
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +772,23 @@ mod tests {
         assert!(!filters.is_active());
         let (chips, _) = filter_bar_layout(r, &filters);
         assert!(!chips.iter().any(|c| c.action == FilterAction::Clear));
+    }
+
+    #[test]
+    fn typeahead_prefix_and_cycle() {
+        let names = ["Archive", "Budget.xlsx", "design", "Documents", "Downloads"];
+        // Multi-char prefix: first match, case-insensitive.
+        assert_eq!(typeahead_match(&names, "do", None), Some(3));
+        assert_eq!(typeahead_match(&names, "DOWN", Some(3)), Some(4));
+        // Single char cycles after current, wrapping.
+        assert_eq!(typeahead_match(&names, "d", Some(2)), Some(3));
+        assert_eq!(typeahead_match(&names, "d", Some(4)), Some(2));
+        // Repeated same char also cycles (Explorer behavior).
+        assert_eq!(typeahead_match(&names, "dd", Some(3)), Some(4));
+        // No match / empty: selection stays put.
+        assert_eq!(typeahead_match(&names, "zz", Some(0)), None);
+        assert_eq!(typeahead_match(&names, "", Some(0)), None);
+        assert_eq!(typeahead_match(&[], "a", None), None);
     }
 
     #[test]
@@ -792,6 +977,28 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 session,
                 crash_log: None,
             });
+        }
+
+        "type-ahead" => {
+            // Type-ahead select mid-flight: prefix typed, match
+            // selected, chip floating over the list.
+            app.preview_open = true;
+            let prefix = app
+                .tab_ref()
+                .visible
+                .iter()
+                .filter_map(|&i| app.visible_entry(i).cloned())
+                .find(|e| !e.is_dir && e.name.chars().count() > 3)
+                .map(|e| e.name.chars().take(3).collect::<String>().to_lowercase())
+                .unwrap_or_else(|| "doc".into());
+            app.typeahead_input(&prefix);
+            app.ensure_preview();
+            let started = Instant::now();
+            while app.preview_cache.borrow().is_none() && started.elapsed() < Duration::from_secs(5)
+            {
+                app.poll_thumbs();
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         "a11y-focus" => {
             // Keyboard focus on the search field via its Alt+E

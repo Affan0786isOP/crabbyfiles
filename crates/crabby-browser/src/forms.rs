@@ -26,9 +26,12 @@
 //! numeric and date/time types. Disabled, hidden, button and
 //! readonly controls are barred from validation, as in browsers.
 //!
-//! Honest limits: no file inputs (excluded, labeled in
-//! [`Form::notes`]), no image-button coordinates, charset is
-//! always UTF-8.
+//! File inputs submit for real: the shell's file picker sets
+//! [`FormControl::file`] (name + bytes, capped by the picker),
+//! multipart sends a proper file part, other enctypes send the
+//! file name (HTML rule), and a required file with nothing
+//! chosen fails validation. Image buttons stay excluded and
+//! labeled in [`Form::notes`]; charset is always UTF-8.
 
 use crate::engine::{resolve_url, Document, Element, Node};
 
@@ -58,8 +61,12 @@ pub enum ControlKind {
     Reset,
     Textarea,
     Select,
-    /// File/image inputs: present in the model, never submitted
-    /// by this slice (labeled).
+    /// File input: submits [`FormControl::file`] when the user
+    /// chose one, else an empty file part (multipart) / empty
+    /// name (other enctypes), per HTML.
+    File,
+    /// Image inputs: present in the model, never submitted
+    /// (no click coordinates in this slice; labeled).
     Unsupported,
 }
 
@@ -100,6 +107,11 @@ pub struct FormControl {
     /// Visible label text (button text / value / placeholder),
     /// for the shell to render. Never an emoji.
     pub label: String,
+    /// `accept` attribute (file inputs), verbatim.
+    pub accept: String,
+    /// Chosen file for a file input: (file name, bytes). Set by
+    /// the shell picker only; a page can never set it.
+    pub file: Option<(String, Vec<u8>)>,
 }
 
 impl FormControl {
@@ -127,6 +139,9 @@ pub struct Form {
 pub struct FormEntry {
     pub name: String,
     pub value: String,
+    /// File part for multipart: (file name, content type, bytes).
+    /// `value` then carries the file name for other enctypes.
+    pub file: Option<(String, String, Vec<u8>)>,
 }
 
 /// A ready-to-send submission.
@@ -221,7 +236,8 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         "submit" => ControlKind::Submit,
         "button" => ControlKind::Button,
         "reset" => ControlKind::Reset,
-        "file" | "image" => ControlKind::Unsupported,
+        "file" => ControlKind::File,
+        "image" => ControlKind::Unsupported,
         t if TEXT_LIKE.contains(&t) => ControlKind::Text,
         // Unknown types fall back to text, per HTML.
         _ => ControlKind::Text,
@@ -266,6 +282,8 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         form_enctype: cf.8,
         form_novalidate: cf.9,
         label,
+        accept: el.attr("accept").unwrap_or("").to_string(),
+        file: None,
     }
 }
 
@@ -362,6 +380,8 @@ fn collect_controls(
                         form_enctype: cf.8,
                         form_novalidate: cf.9,
                         label: child.attr("placeholder").unwrap_or("").to_string(),
+                        accept: String::new(),
+                        file: None,
                     },
                 });
             }
@@ -415,6 +435,8 @@ fn collect_controls(
                         form_enctype: cf.8,
                         form_novalidate: cf.9,
                         label: String::new(),
+                        accept: String::new(),
+                        file: None,
                     },
                 });
             }
@@ -456,6 +478,8 @@ fn collect_controls(
                         form_enctype: cf.8,
                         form_novalidate: cf.9,
                         label: crate::engine::collapse_ws(&child.text_content()),
+                        accept: String::new(),
+                        file: None,
                     },
                 });
             }
@@ -712,6 +736,7 @@ impl Form {
                     out.push(FormEntry {
                         name: c.name.clone(),
                         value: normalize_newlines(&sanitize_value(c)),
+                        file: None,
                     })
                 }
                 ControlKind::Checkbox | ControlKind::Radio => {
@@ -719,6 +744,7 @@ impl Form {
                         out.push(FormEntry {
                             name: c.name.clone(),
                             value: c.value.clone(),
+                            file: None,
                         });
                     }
                 }
@@ -728,6 +754,7 @@ impl Form {
                             out.push(FormEntry {
                                 name: c.name.clone(),
                                 value: o.value.clone(),
+                                file: None,
                             });
                         }
                     }
@@ -737,8 +764,24 @@ impl Form {
                         out.push(FormEntry {
                             name: c.name.clone(),
                             value: c.value.clone(),
+                            file: None,
                         });
                     }
+                }
+                ControlKind::File => {
+                    let (filename, bytes) = match &c.file {
+                        Some((name, bytes)) => (name.clone(), bytes.clone()),
+                        None => (String::new(), Vec::new()),
+                    };
+                    let ext = filename.rsplit('.').next().unwrap_or("");
+                    let content_type = crate::pickers::mime_for_ext(ext)
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    out.push(FormEntry {
+                        name: c.name.clone(),
+                        value: filename.clone(),
+                        file: Some((filename, content_type, bytes)),
+                    });
                 }
                 ControlKind::Button | ControlKind::Reset | ControlKind::Unsupported => {}
             }
@@ -796,6 +839,7 @@ impl Form {
                         !c.options.iter().any(|o| o.selected && !o.value.is_empty())
                     }
                     ControlKind::Text | ControlKind::Textarea => c.value.is_empty(),
+                    ControlKind::File => c.file.is_none(),
                     _ => false,
                 };
                 if empty {
@@ -1039,11 +1083,30 @@ pub fn encode_multipart(entries: &[FormEntry], boundary: &str) -> Vec<u8> {
             .replace('\r', "%0D")
             .replace('\n', "%0A")
             .replace('"', "%22");
-        out.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
-                .as_bytes(),
-        );
-        out.extend_from_slice(e.value.as_bytes());
+        match &e.file {
+            Some((filename, content_type, bytes)) => {
+                let filename = filename
+                    .replace('\r', "%0D")
+                    .replace('\n', "%0A")
+                    .replace('"', "%22");
+                out.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(bytes);
+            }
+            None => {
+                out.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(e.value.as_bytes());
+            }
+        }
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -1354,12 +1417,9 @@ line two</textarea>
         assert_eq!(search.id, "search");
         let login = &forms[1];
         assert_eq!(login.method, FormMethod::Post);
-        // File input labeled, button without type is submit.
-        assert!(
-            login.notes.iter().any(|n| n.contains("file input")),
-            "{:?}",
-            login.notes
-        );
+        // File input is a real control now; button without type
+        // is submit.
+        assert!(login.controls.iter().any(|c| c.kind == ControlKind::File));
         assert!(login
             .controls
             .iter()
@@ -1429,7 +1489,7 @@ line two</textarea>
         // ~ is percent-encoded by the urlencoded serializer.
         assert_eq!(
             String::from_utf8(sub.body).unwrap(),
-            "user=a%2Bb%40example.com&pass=p%40ss+word%7E"
+            "user=a%2Bb%40example.com&pass=p%40ss+word%7E&avatar="
         );
     }
 
@@ -1439,10 +1499,12 @@ line two</textarea>
             FormEntry {
                 name: "a".into(),
                 value: "1".into(),
+                file: None,
             },
             FormEntry {
                 name: "b\"x".into(),
                 value: "two\r\nlines".into(),
+                file: None,
             },
         ];
         let body = encode_multipart(&entries, "BOUNDARY");
@@ -1454,6 +1516,49 @@ line two</textarea>
         assert!(text.contains("name=\"b%22x\""), "{text}");
         assert!(text.ends_with("--BOUNDARY--\r\n"));
         assert_eq!(encode_text_plain(&entries), "a=1\r\nb\"x=two\r\nlines\r\n");
+    }
+
+    #[test]
+    fn file_input_submits_multipart_part() {
+        let doc = parse_html(
+            r#"<form method="post" enctype="multipart/form-data" action="/up">
+                 <input type="file" name="doc" accept=".png,image/*" required>
+                 <input type="submit" name="go" value="Send">
+               </form>"#,
+            "https://example.com/",
+        );
+        let mut form = doc.forms().remove(0);
+        let file = form
+            .controls
+            .iter_mut()
+            .find(|c| c.kind == ControlKind::File)
+            .unwrap();
+        assert_eq!(file.accept, ".png,image/*");
+        // Required with nothing chosen fails validation.
+        assert!(form
+            .validate()
+            .iter()
+            .any(|p| p.contains("doc is required")));
+        // Empty file part still submits (HTML rule).
+        let sub = form.build_submission(None, Some("B")).unwrap();
+        let body = String::from_utf8_lossy(&sub.body);
+        assert!(body.contains("name=\"doc\"; filename=\"\""), "{body}");
+        // Chosen file: real bytes + content type in the part.
+        let file = form
+            .controls
+            .iter_mut()
+            .find(|c| c.kind == ControlKind::File)
+            .unwrap();
+        file.file = Some(("photo.png".into(), vec![0x89, b'P', b'N', b'G']));
+        assert!(form.validate().is_empty());
+        let sub = form.build_submission(None, Some("B")).unwrap();
+        assert!(sub.body.windows(4).any(|w| w == [0x89, b'P', b'N', b'G']));
+        let body = String::from_utf8_lossy(&sub.body);
+        assert!(body.contains("filename=\"photo.png\""), "{body}");
+        assert!(body.contains("Content-Type: image/png"), "{body}");
+        // Urlencoded sends just the file name.
+        let entries = form.entries(None);
+        assert_eq!(encode_urlencoded(&entries), "doc=photo.png");
     }
 
     #[test]

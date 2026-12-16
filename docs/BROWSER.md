@@ -16,6 +16,11 @@ the shell-depth surfaces:
   import/export, search), downloads (state machine, search).
 - **Find-in-page** (`src/tools.rs`): match-case and whole-word
   chips, wrap-around, "n of m".
+- **Form pickers** (`src/pickers.rs`): select dropdown (all
+  options, disabled unchoosable, keyboard, multiple toggle),
+  color palette + hex entry (`#rrggbb`), and an in-window file
+  dialog (`accept` filter, 16 MiB cap) whose chosen file
+  submits as a real multipart part. One file per pick.
 - **Reader**: extraction plus persisted text-size/width/paper
   theme preferences and scrolling.
 - **Print / Save as PDF** (`src/print.rs`, Ctrl+P): preview with
@@ -25,4 +30,4 @@ the shell-depth surfaces:
 
 Pure Rust, own UI engine, no webview, no telemetry. Screenshot
 QA: `cargo run -p crabby-browser -- --render out.png --theme
-light|dark|glass --page print|find|reader|historysearch|menu`.
+light|dark|glass --page print|find|reader|historysearch|menu|picker-select|picker-color|picker-file`.

@@ -3992,7 +3992,11 @@ pub enum ControlKind {
         submit: bool,
         reset: bool,
     },
-    File,
+    File {
+        /// `accept` attribute, verbatim (picker filter).
+        accept: String,
+        multiple: bool,
+    },
     Color,
 }
 
@@ -7002,7 +7006,10 @@ impl Ctx<'_> {
                         )
                     }
                     "file" => (
-                        ControlKind::File,
+                        ControlKind::File {
+                            accept: el.attr("accept").unwrap_or("").to_string(),
+                            multiple: el.attr("multiple").is_some(),
+                        },
                         "Choose file".into(),
                         state_value.unwrap_or_default(),
                         style.width.unwrap_or(280.0),
