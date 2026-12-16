@@ -1,0 +1,80 @@
+<!doctype html>
+<html><head><title>Root and Inline Overflow Lab</title><style>
+/* html is visible in both axes, so body's overflow propagates
+   to the viewport: overflow-x:hidden locks horizontal page
+   scroll (the wide banner below is cut, no h-bar), and
+   overflow-y:scroll always shows the vertical bar even
+   though this page fits the viewport height. */
+body { background:#f7f3ec; color:#223; margin:0; font-size:15px;
+  overflow-x:hidden; overflow-y:scroll; }
+.wrap { max-width:1060px; margin:0 auto; padding:10px 24px; }
+h1 { font-size:25px; color:#122238; margin:0 0 2px 0; }
+.lede { color:#556; margin:0 0 10px 0; }
+.widebanner { width:1600px; height:30px; background:#c0392b; color:white;
+  font-weight:bold; padding:6px 12px; margin:0 0 12px 0; }
+.cards { display:flex; gap:12px; margin:0 0 12px 0; }
+.card { flex:1; background:white; border:1px solid #d8d2c4; padding:10px 14px; }
+.card h2 { font-size:16px; margin:0 0 4px 0; color:#122238; }
+.card p { margin:0 0 8px 0; color:#445; }
+.chip { display:inline-block; width:150px; height:96px; background:#fdf6e9;
+  border:1px solid #e3d5b8; padding:6px; }
+.chip-hidden { overflow:hidden; }
+.chip-auto { overflow:auto; }
+.chip-scroll { overflow:scroll; }
+.chip-clip { overflow:clip; }
+.stripe { width:300px; height:22px; margin:0 0 5px 0; padding:4px 10px;
+  color:white; font-weight:bold; }
+.s1 { background:#2e9e5b; } .s2 { background:#3a6ea5; }
+.s3 { background:#f06423; } .s4 { background:#7a4fa3; }
+.fit { display:inline-block; padding:4px 12px; background:#2e9e5b;
+  color:white; font-weight:bold; }
+.plain { overflow:hidden; width:40px; height:10px; color:#7a4fa3;
+  font-weight:bold; }
+.note { background:#e7f4ec; border:1px solid #b9dcc6; padding:10px 14px;
+  color:#1d4d33; margin:0; }
+@media (prefers-color-scheme: dark) {
+  body { background:#101826; color:#dbe4f0; }
+  h1 { color:#f2f6fc; }
+  .lede { color:#9fb0c4; }
+  .card { background:#1a2638; border-color:#2c3d57; }
+  .card h2 { color:#f2f6fc; }
+  .card p { color:#b8c6da; }
+  .chip { background:#141f30; border-color:#2c3d57; }
+  .note { background:#14301f; border-color:#245c3a; color:#bfe6cf; }
+}
+</style></head><body><div class="wrap">
+<h1>Root propagation and inline-box overflow</h1>
+<p class="lede">html is visible, so body overflow propagates to the viewport:
+overflow-x:hidden locks sideways scroll, overflow-y:scroll always shows
+the vertical bar (right edge) even though this page fits.</p>
+<div class="widebanner">Wide banner, 1600px: cut at the viewport edge by propagated overflow-x:hidden - no horizontal bar, sideways wheel does nothing</div>
+<div class="cards">
+  <div class="card"><h2>inline-block hidden</h2>
+    <p>Chip in the line; stripes cut.</p>
+    <p>Lead <span class="chip chip-hidden"><span class="stripe s1" style="display:block">Stripe one, wide</span><span class="stripe s2" style="display:block">Stripe two</span><span class="stripe s3" style="display:block">Stripe three</span><span class="stripe s4" style="display:block">Stripe four, cut</span></span> tail</p></div>
+  <div class="card"><h2>inline-block auto</h2>
+    <p>Scrolled partway; both bars.</p>
+    <p>Lead <span class="chip chip-auto"><span class="stripe s1" style="display:block">Line 01 - top</span><span class="stripe s2" style="display:block">Line 02</span><span class="stripe s3" style="display:block">Line 03</span><span class="stripe s4" style="display:block">Line 04</span><span class="stripe s1" style="display:block">Line 05 - in view</span><span class="stripe s2" style="display:block">Line 06</span><span class="stripe s3" style="display:block">Line 07</span><span class="stripe s4" style="display:block">Line 08 - bottom</span></span> tail</p></div>
+  <div class="card"><h2>inline-block scroll</h2>
+    <p>Bars always, same offsets.</p>
+    <p>Lead <span class="chip chip-scroll"><span class="stripe s2" style="display:block">Wide stripe one</span><span class="stripe s3" style="display:block">Wide stripe two</span><span class="stripe s4" style="display:block">Wide stripe three</span><span class="stripe s1" style="display:block">Wide stripe four</span><span class="stripe s2" style="display:block">Wide stripe five</span><span class="stripe s3" style="display:block">Wide stripe six</span></span> tail</p></div>
+  <div class="card"><h2>inline-block clip</h2>
+    <p>Clips, never scrolls, no bar.</p>
+    <p>Lead <span class="chip chip-clip"><span class="stripe s4" style="display:block">Stripe one, wide</span><span class="stripe s1" style="display:block">Stripe two</span><span class="stripe s2" style="display:block">Stripe three</span><span class="stripe s3" style="display:block">Stripe four, cut</span></span> tail</p></div>
+</div>
+<div class="cards">
+  <div class="card"><h2>Plain inline: overflow inapplicable</h2>
+    <p>A <span class="plain">plain inline span with overflow:hidden and a 40px width</span>
+    ignores all three per CSS - its words flow and wrap with the line,
+    no clip box is invented, and nothing paints past the card.</p></div>
+  <div class="card"><h2>Shrink-to-fit inline-block</h2>
+    <p>No width set: the <span class="fit">chip hugs its text</span> and the
+    sentence flows around it on the same line, bottom-aligned.</p></div>
+  <div class="card"><h2>Propagation rules</h2>
+    <p>html non-visible wins over body; the element propagated from
+    uses visible itself. On the viewport, visible reads as auto and
+    clip reads as hidden.</p></div>
+</div>
+<p class="note">Root hidden/clip locks that axis (wheel, keys, no bar, paint
+clipped at the viewport); auto bars only on overflow; scroll always bars.</p>
+</div></body></html>
