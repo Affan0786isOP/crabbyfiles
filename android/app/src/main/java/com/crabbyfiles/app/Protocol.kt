@@ -6,27 +6,23 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
- * STALE — protocol v2. The desktop core moved to v3 (SPAKE2-style
- * PAKE over ristretto255 before the Noise handshake; see
- * `crates/core/src/nearby.rs` module docs and `docs/ANDROID.md`)
- * and rejects v2 peers. This file cannot pair with current
- * desktop builds until the PAKE is ported with a vetted
- * ristretto255 implementation; do not hand-roll the group
- * arithmetic here.
- *
  * Wire constants and codecs mirroring `crates/core/src/nearby.rs`
- * (protocol v2). Keep this file in lockstep with the Rust core:
+ * (protocol v3). Keep this file in lockstep with the Rust core:
  * any change there must land here in the same commit.
  *
  * Frame: [version: u8][kind: u8][payload_len: u32 BE][payload].
- * Handshake payloads are Noise messages; after the handshake every
- * payload is ChaCha20-Poly1305 ciphertext||tag with the 6-byte
- * frame header (carrying the ciphertext length) as AAD.
+ * The SPAKE2-style PAKE runs first (kinds 0x0e/0x0f, via
+ * [NativePake] — the Rust state machines, not a Kotlin port);
+ * then Noise handshake payloads; after the handshake every payload
+ * is ChaCha20-Poly1305 ciphertext||tag with the 6-byte frame header
+ * (carrying the ciphertext length) as AAD. v1/v2 peers are rejected:
+ * v2 mixed the stretched PIN directly as the Noise PSK, which a
+ * passive capture could guess offline.
  */
 object Protocol {
     const val SERVICE_TYPE = "_crabby-share._tcp" // NSD form (no .local)
-    const val PROTOCOL_VERSION: Byte = 2
-    val MAGIC = "CRABY2".toByteArray(Charsets.US_ASCII)
+    const val PROTOCOL_VERSION: Byte = 3
+    val MAGIC = "CRABY3".toByteArray(Charsets.US_ASCII)
     const val CHUNK_SIZE = 64 * 1024
     const val MAX_FRAME = 64 * 1024 * 1024
 
@@ -36,6 +32,8 @@ object Protocol {
     const val FRAME_ACCEPT: Byte = 4
     const val FRAME_REJECT: Byte = 5
     const val FRAME_ACK: Byte = 6
+    const val FRAME_PAKE_1: Byte = 0x0e
+    const val FRAME_PAKE_2: Byte = 0x0f
     const val FRAME_HANDSHAKE_1: Byte = 0x10
     const val FRAME_HANDSHAKE_2: Byte = 0x11
     const val FRAME_HANDSHAKE_3: Byte = 0x12
@@ -75,12 +73,23 @@ object Protocol {
         out.flush()
     }
 
-    /** Returns (kind, payload). Rejects v1 plaintext peers. */
+    /** Pairing-secret kind byte declared in the first PAKE frame. */
+    fun secretKind(secret: String): Byte = if (secret.startsWith("ct1_")) 1 else 0
+
+    /** High-entropy QR pairing token: `ct1_` + 128 bits hex (core
+     *  `generate_pairing_token`). Runs through the same PAKE. */
+    fun generatePairingToken(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return "ct1_" + bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /** Returns (kind, payload). Rejects v1/v2 peers (no downgrade). */
     fun readRawFrame(input: DataInputStream): Pair<Byte, ByteArray> {
         val head = ByteArray(6)
         input.readFully(head)
         require(head[0] == PROTOCOL_VERSION) {
-            "unsupported protocol version (plaintext v1 is rejected)"
+            "unsupported protocol version (v1/v2 peers are rejected)"
         }
         val len = ((head[2].toInt() and 0xff) shl 24) or
             ((head[3].toInt() and 0xff) shl 16) or

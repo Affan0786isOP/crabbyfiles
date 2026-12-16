@@ -3099,10 +3099,10 @@ pub fn backend_capabilities(
             }
         }
         Platform::Windows => BackendCapabilities {
-            enumerate_devices: Support::NotImplemented(
-                "Windows audio backend not written yet (WASAPI/MMDevice)",
+            enumerate_devices: Support::StoredOnly(
+                "default endpoint only (CoreAudio via PowerShell); device list not enumerated",
             ),
-            master_volume: Support::NotImplemented("Windows audio backend not written yet"),
+            master_volume: Support::Available,
             per_app_volume: Support::NotImplemented("Windows audio backend not written yet"),
             input_volume: Support::NotImplemented("Windows audio backend not written yet"),
             sample_format: Support::NotImplemented("Windows audio backend not written yet"),
@@ -3113,10 +3113,10 @@ pub fn backend_capabilities(
             bluetooth_audio: BluetoothAudio::support(),
         },
         Platform::MacOs => BackendCapabilities {
-            enumerate_devices: Support::NotImplemented(
-                "macOS audio backend not written yet (CoreAudio)",
+            enumerate_devices: Support::StoredOnly(
+                "default output only (osascript volume settings); device list not enumerated",
             ),
-            master_volume: Support::NotImplemented("macOS audio backend not written yet"),
+            master_volume: Support::Available,
             per_app_volume: Support::NotImplemented("macOS audio backend not written yet"),
             input_volume: Support::NotImplemented("macOS audio backend not written yet"),
             sample_format: Support::NotImplemented("macOS audio backend not written yet"),
@@ -4888,7 +4888,7 @@ mod tests {
         assert!(!caps.master_volume.is_available());
         // Stored-only features stay labelled as such everywhere.
         assert!(matches!(
-            backend_capabilities(Platform::Windows, None).enumerate_devices,
+            backend_capabilities(Platform::Windows, None).per_app_volume,
             Support::NotImplemented(_)
         ));
     }

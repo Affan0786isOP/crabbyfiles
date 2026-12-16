@@ -1,9 +1,13 @@
 # Android companion (nearby sharing)
 
-Status: **source skeleton only — never compiled, never run.** There
-is no Android SDK/Gradle in the development VM, so nothing under
-`android/` has been built or tested. It exists so the protocol port
-is structured and reviewable, not as a working app.
+Status: **source-complete for protocol v3 — never compiled, never
+run.** There is no Android SDK/Gradle in the development VM, so
+nothing under `android/` has been built or tested on a device. The
+PAKE is no longer the blocker: it runs the desktop's Rust state
+machines through a JNI bridge (below), and that bridge is
+unit-tested on desktop. What remains unverified is everything
+Android-specific (Gradle build, JCA X25519/ChaCha availability, NSD
+interop, the `.so` packaging).
 
 ## What exists
 
@@ -20,13 +24,19 @@ no-dependencies-above-the-OS rule):
   advertises `_crabby-share._tcp` with the same TXT records as the
   desktop (`id`, `name`, `platform`, `fp`, `v`), multicast lock held.
 - `Protocol.kt` — wire constants and codecs mirroring
-  `crates/core/src/nearby.rs`: frame format, device identity
-  encoding, transfer header, chunk encoding, fingerprint, PIN
-  generation.
-- `Noise.kt` — the Noise XXpsk0 handshake ported 1:1 from the Rust
-  core v2 (see below), crypto via JCA. **Stale**: desktop is on
-  protocol v3 (PAKE-first) and rejects v2; this file needs the
-  PAKE port described below before it can pair again.
+  `crates/core/src/nearby.rs` (v3): frame format, PAKE frame kinds,
+  device identity encoding, transfer header, chunk encoding,
+  fingerprint, PIN + `ct1_` token generation, secret-kind byte.
+- `NativePake.kt` + `crates/crabby-nearby-jni` — the PAKE bridge.
+  Kotlin calls four JNI functions; Rust runs the exact
+  `PakeInitiator`/`PakeResponder` state machines from crabby-core
+  (ristretto255 via curve25519-dalek). No group arithmetic in
+  Kotlin, no new dependency (the four JNI array functions are
+  called through the stable `JNINativeInterface` vtable).
+- `Noise.kt` — PAKE-first (via NativePake), then the Noise XXpsk0
+  handshake with the PAKE output as PSK and the initiator tag `cA`
+  piggybacked on message 1, ported 1:1 from the Rust core v3;
+  X25519/ChaCha20-Poly1305/HMAC via JCA.
 - `Transfer.kt` — send/receive flows mirroring core `send_files` /
   `receive_once`: header → accept/reject → 64 KiB chunks → done →
   ACK after per-file SHA-256 verification; partial outputs deleted
@@ -46,9 +56,18 @@ no-dependencies-above-the-OS rule):
   Noise message 1); its output is the Noise PSK. Full definition
   (M/N derivation and pinned encodings, transcript, confirmation
   tags, `w` derivation) is in `crates/core/src/nearby.rs` module
-  docs. Android needs a vetted ristretto255 implementation for
-  this — hand-rolling the group arithmetic in Kotlin would be
-  exactly the unaudited crypto the desktop design avoids.
+  docs. **Android design (implemented)**: do not port the group
+  arithmetic to Kotlin and do not add a third-party ristretto
+  dependency — ship the desktop code. `crates/crabby-nearby-jni`
+  is a cdylib exposing the core PAKE state machines over JNI
+  (`nativeInitiatorStart/Finish`, `nativeResponderStart/Verify`,
+  `nativeClose`; opaque registry handles, single-use, `null` on
+  any failure so no error detail leaks). It is built per ABI into
+  `android/app/src/main/jniLibs/<abi>/libcrabby_nearby_jni.so`
+  (see that directory's README; no `.so` is checked in, so the
+  PAKE cannot drift from desktop). Desktop tests drive the JNI
+  exports through a fake vtable, including wrong-PIN and
+  single-use-handle cases.
 - Handshake: `Noise_XXpsk0_25519_ChaChaPoly_SHA256`, prologue
   `crabby-nearby-v3-spake2-ristretto255`, `-> psk, e` /
   `<- e, ee, s, es` / `-> s, se`, PSK = PAKE output. A wrong PIN
@@ -78,9 +97,11 @@ no-dependencies-above-the-OS rule):
    Gradle wrapper (`gradle wrapper`) — no wrapper is checked in.
 2. Pin AGP/Kotlin versions in `android/build.gradle.kts`
    (placeholders currently).
-3. `./gradlew :app:assembleDebug`, install on a device on the same
+3. Build the native PAKE library into jniLibs (NDK required; see
+   `android/app/src/main/jniLibs/README.md`).
+4. `./gradlew :app:assembleDebug`, install on a device on the same
    LAN as a desktop build with the nearby receiver on.
-4. Interop checklist: NSD discovery both ways, wrong-PIN
+5. Interop checklist: NSD discovery both ways, wrong-PIN
    rejection, send phone→desktop and desktop→phone, SHA-256
    verification, large file, cancel/decline paths.
 

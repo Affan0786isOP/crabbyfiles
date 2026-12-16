@@ -94,9 +94,22 @@ run on those OSes. Nothing in this document should be read as
   - `org.freedesktop.DBus.Properties` Get/GetAll (read-only except
     `Value.CurrentValue`),
     `Introspectable`, `Peer`.
-  - Focus signals: `Event.Focus:focus` and
-    `Event.Object:StateChanged` (focused) when the focused node
-    changes between snapshots.
+  - Snapshot-diff events (`atspi::diff_events`, emitted by the
+    server on every publish): `ChildrenChanged` add/remove,
+    `StateChanged` (focused/checked/selected/expanded/enabled/
+    sensitive), `PropertyChange` (accessible-name/-description/
+    -value), `TextChanged` insert/delete with character offsets,
+    `TextCaretMoved`/`TextSelectionChanged`, `SelectionChanged`
+    on containers, `BoundsChanged`, `Announcement` for
+    live-region nodes (`A11yNode.live`, polite/assertive), and
+    `Cache` AddAccessible (full cache-item struct) /
+    RemoveAccessible, plus `Cache.Ready` after embedding and the
+    legacy `Event.Focus:focus` when a node gains focus. Identity
+    for diffing is the stable `action_id` when present; a
+    renumbered node is remove+add so the cache never points at a
+    stale path. The first snapshot emits no diff events (clients
+    use `Cache.GetItems`). Capped at 2048 events per snapshot,
+    structural events first.
   - Reconnects with backoff if the bus drops; no bus / no registry /
     accessibility disabled all degrade quietly (the app never fails
     because assistive tech is absent). `CRABBY_A11Y_DISABLE=1` opts
@@ -160,10 +173,12 @@ run on those OSes. Nothing in this document should be read as
   return after queueing; if the app is busy or the node vanished,
   the command is dropped silently. There is no completion or error
   channel back to the AT client.
-- **Events are focus-only.** No children-added/removed, text,
-  selection, or property-change events, and no `Cache`
-  AddAccessible/RemoveAccessible signals. Clients must poll
-  `GetChildren`/`Cache.GetItems` to see structural changes.
+- **Events are diff-derived, not app-native.** Children/text/
+  selection/property/state/bounds/announcement and Cache
+  add/remove signals now fire from snapshot diffs, but a change
+  that happens and reverts between two publishes is invisible,
+  and the app does not yet mark any node as a live region, so
+  `Announcement` is bridge-ready but unused by the app.
 - **Node ids are only as stable as the tree shape.** The app's tree
   builder renumbers by position, so a structural change (tab opened,
   rows scrolled) can make an object path refer to a different node.
@@ -190,11 +205,10 @@ run on those OSes. Nothing in this document should be read as
    top gap: role/state/event choices follow GTK/UIA/AppKit
    conventions but are unproven, and the Windows/macOS code paths
    have never executed.
-2. **Events are focus-only** (AT-SPI focus/state, UIA focus-changed,
-   NSAccessibility layout/focus notifications). No children-added/
-   removed, text, selection, or property-change events, and no
-   `Cache` add/remove signals. Clients must poll to see structural
-   changes.
+2. **UIA/NSAccessibility events are still focus/layout-only**
+   (AT-SPI now emits the full diff event set above). Narrator/
+   VoiceOver clients must still poll for structural changes, and
+   no app node is marked live-region yet.
 3. **Tree coverage is partial.** Breadcrumbs, preview contents (empty
    group), shelf, operation progress, and most dialogs' inner
    controls are absent; dialogs are single leaf nodes (confirm-delete

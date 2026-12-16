@@ -17,8 +17,10 @@ version (currently 0.1.3, pre-release).
   PIN expiry/lockout. v1/v2 peers are rejected (no downgrade).
   The protocol composition is our own and unaudited; see
   `crates/core/src/nearby.rs` module docs for the honest limits.
-  The Android companion still speaks v2 and cannot pair until
-  its PAKE port lands.
+  The Android companion now speaks v3 in source: its PAKE runs
+  the same Rust state machines through the `crabby-nearby-jni`
+  bridge (no Kotlin group arithmetic); it has still never been
+  compiled or run on a device — see `docs/ANDROID.md`.
 - **Archive extraction TOCTOU closed on Linux/macOS**:
   fd-relative `openat`/`mkdirat` walk from `/` with
   `O_NOFOLLOW` at every component (destination included),
@@ -28,6 +30,24 @@ version (currently 0.1.3, pre-release).
   `crates/core/src/archive.rs`).
 
 ### Added
+- **Explorer depth: grid thumbnails, preview handlers, network
+  depth.** Grid view now renders real image/PDF thumbnails through
+  the existing async thumbnail workers (icon fallback while loading
+  or undecodable). A core preview-handler registry
+  (`preview_handler_for`/`preview_document`, magic bytes over
+  extension) powers the preview pane for images, PDF, audio
+  (incl. WAV), video (MP4/MOV boxes), archives (all formats),
+  Office/EPUB containers (core/app metadata), CSV/TSV tables,
+  JSON/XML structure, Markdown, text, and binary hex, with read
+  caps; the Windows COM handlers additionally register
+  .ppm/.pgm/.pnm. WebDAV gains OPTIONS/HEAD/stat, ranged GET,
+  conditional PUT, server-side MOVE/COPY, PROPPATCH, LOCK/UNLOCK,
+  bounded recursive listing, and propstat-aware 207 handling
+  (credentials never leak into Destination). SMB gains
+  QUERY_INFO/SET_INFO with stat, server-side rename, disposition
+  delete, mkdir, truncate, FLUSH, and ECHO; F2 renames in remote
+  listings (WebDAV/SMB/SFTP). SMB/WebDAV depth is mock-server
+  tested, not yet verified against real servers.
 - **Windows/macOS system-tool backends** (Services, Firewall, Device
   Manager, Disk Management, Event Viewer, Security Center, Recovery):
   real enumeration/control via pure-Rust FFI declarations (SCM

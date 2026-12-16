@@ -1,9 +1,16 @@
-# Settings backends (Linux apply layer)
+# Settings backends (Linux + Windows/macOS apply layer)
 
-Code: `crates/crabby-shell/src/settings_backends.rs`, wired from
-`settings.rs` (rows, `apply`, `confirmation_for`, `AgentApi`,
-`snapshot()` live readouts). Pure Rust, argv-only platform tools,
-no telemetry, no network access.
+Code: `crates/crabby-shell/src/settings_backends.rs` (Linux) and
+`settings_backends_platform.rs` (Windows/macOS + unified `*_for`
+entry points), wired from `settings.rs` (rows, `apply`,
+`confirmation_for`, `AgentApi`, `snapshot()` live readouts) and
+the shell GUI effect handlers in `main.rs`, which share the same
+plan/execute/suffix helpers as the agent API. Pure Rust, argv-only
+platform tools, no telemetry, no network access. The Windows
+volume/brightness/locale paths use fixed PowerShell templates;
+the only substituted values are clamped integers, bool literals,
+and strictly validated locale tags, so no user text reaches a
+script.
 
 ## Contract
 
@@ -51,19 +58,38 @@ no telemetry, no network access.
   steppers execute the backend plan (when `apply_system_writes`)
   and append the honest outcome suffix.
 
+## Windows / macOS slices (stock tools only)
+
+| Area | Windows | macOS | Stored-only (with reason) |
+|---|---|---|---|
+| Volume/mute | CoreAudio `IAudioEndpointVolume` via fixed PowerShell template (read+write) | `osascript` volume settings (read+write) | — |
+| Brightness | WMI `WmiMonitorBrightness(Methods)` via PowerShell (read+write, never 0) | — | macOS: no stock exact-brightness CLI |
+| Wi-Fi | `netsh wlan show interfaces` read; `netsh interface set interface name=<adapter>` write | `networksetup -listallhardwareports`/`-getairportpower`/`-setairportpower` | — |
+| Airplane | — | — | both: no stock documented CLI |
+| Bluetooth | — | `blueutil --power` when installed | Windows always; macOS without blueutil |
+| Battery | `Win32_Battery` CIM read | `pmset -g batt` read | — |
+| Display | `Win32_VideoController` CIM read | `system_profiler SPDisplaysDataType` read | mode set: no stock exact CLI on either |
+| Time zone | `tzutil /g` read, `tzutil /s` write via IANA->Windows map (unmapped zones refused) | `systemsetup -gettimezone`/`-settimezone` | — |
+| Locale | `Get-Culture` / `Set-Culture` | `defaults read/write NSGlobalDomain AppleLocale/AppleLanguages` | — |
+| Sleep timeout | `powercfg /change standby-timeout-ac/dc` | `pmset -a sleep` | — |
+| Default apps | opens `ms-settings:defaultapps` (UserChoice hash blocks direct writes) | `duti -s <bundle> http/https` when installed | direct set otherwise |
+| Default printer | — | `lpoptions -d` (CUPS) | Windows: no stock CLI |
+
+None of the Windows/macOS paths has run on a real Windows or Mac
+yet: parsers follow the tools' documented output shapes and plans
+are exact argv, unit-tested with fixtures/`MockRunner`, but
+first-run verification on those OSes is still owed.
+
 ## Known gaps / next integration step
 
-- The shell binary (`main.rs`, outside this slice's file scope)
-  still applies volume via its own wpctl/pactl helper without the
-  amixer fallback; switching it to `plan_volume` + `execute_plan`
-  is a small follow-up. Agent API already uses the plan.
-- Display mode set, default-app xdg-mime set, and time-zone set
-  are planned/gated/tested but not yet bound to a UI row action;
-  their rows remain stored/admin-applied and say so.
+- Display mode set and default-app xdg-mime set on Linux are
+  planned/gated/tested but not yet bound to a UI row action;
+  their rows remain stored/admin-applied and say so. Time-zone
+  set is bound (dynamic choice -> `plan_timezone_for`).
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
   reads use sysfs + tool text only.
-- Windows/macOS: no backends; rows keep the existing
-  "not available on <platform> yet" / stored labeling.
+- Sleep-timeout and locale plans exist and are tested but are not
+  yet bound to Settings rows.
 
 ## Tests
 
@@ -73,3 +99,8 @@ parsers for every tool above, fallback order, confirmation
 refusal executing nothing, brightness round-trip + floor,
 validation refusals (injection-shaped names, unadvertised modes,
 non-allowlisted MIME, bad zones), PATH tool detection.
+`settings_backends_platform` tests cover the Win/mac parsers
+(osascript, networksetup, netsh, pmset, system_profiler, WMI/CIM
+shapes), plan argv, the fixed-template guarantee (clamped ints
+only), IANA<->Windows zone mapping refusals, and the stored-only
+reasons.

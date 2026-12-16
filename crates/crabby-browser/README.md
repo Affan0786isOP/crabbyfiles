@@ -46,7 +46,7 @@ Real today:
   `repeat()`/`minmax()`, column/row spans. Images
   (`<img>`/`<picture>`/`srcset`) are fetched (32 cap, 8 MiB
   each) and decoded with the render crate's PNG/JPEG/GIF/WebP/
-  BMP/PPM decoders, aspect-preserved; failures keep an honest
+  BMP/PPM/SVG decoders, aspect-preserved; failures keep an honest
   alt placeholder. Form widgets (text/password/textarea/select/
   checkbox/radio/range/progress/meter/color/file/buttons) are
   real interactive controls: click to toggle/cycle/focus, type
@@ -65,8 +65,22 @@ Real today:
   `textContent`/`innerHTML`, `classList`, `style`,
   `createElement`/`appendChild`), `DOMContentLoaded`/`load`,
   timers and a minimal `Promise` drained after load, synchronous
-  `fetch()`. Bounded by step/depth/size caps. Architecture and
-  limits: `JS_ARCHITECTURE.md`.
+  `fetch()`. Second slice: **classes** (extends/super/statics/
+  fields/accessors), **ES modules** (`type=module`, import/
+  export, dynamic `import()`, top-level await), a real **regex**
+  engine (`src/regex.rs`; literals, `RegExp`, string
+  match/replace/split/search, ReDoS step cap), and
+  **async/await** over the synchronous drain. Bounded by
+  step/depth/size caps. Architecture and limits:
+  `JS_ARCHITECTURE.md`.
+- **SVG images** decode via the render crate's own rasterizer
+  (`crates/render/src/svg.rs`): shapes, paths (incl. arcs),
+  transforms, gradients, `<use>`, fill-rule, opacity,
+  supersampled; no text/filters/masks/script/external refs.
+- **Webfonts**: `@font-face` rules are parsed
+  (`src/webfonts.rs`) and `font-family` stacks reach paint, with
+  an honest banner note; fetching/decoding is designed in
+  `WEBFONTS.md`, not landed yet.
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
@@ -103,9 +117,10 @@ Real today:
   settings, about; menu, find bar, clear-data dialog, reader.
 
 **Engine limits, labeled in an in-page banner:** JavaScript is a
-subset, not a full engine (no classes/modules/regex/async; see
-`JS_ARCHITECTURE.md`); fonts are not fetched; SVG images are
-not decoded (alt placeholder); flex/grid are subsets (no
+subset, not a full engine (no generators/proxies/destructuring/
+private fields/import maps; see `JS_ARCHITECTURE.md`); webfonts
+are parsed but not fetched yet (`WEBFONTS.md`); SVG is a static
+subset (no text/filters); flex/grid are subsets (no
 baseline alignment, grid areas/named lines, or true min-content
 sizing -- shrink-to-fit is estimated); no floats/positioning/
 transforms or pseudo/attribute selectors (such rules are
@@ -139,10 +154,11 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
 # (--page js renders the JS fixture; its heading/list only exist after the script runs)
+# (--page js2 renders classes/modules/regex/async + an SVG image fixture)
 ```
 
 Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
@@ -155,6 +171,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/netstate.rs` -- cookie jar + HTTP cache.
 - `src/forms.rs` -- form model, encoding, submission.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
+- `src/regex.rs` -- own backtracking regex engine (step-capped).
+- `src/webfonts.rs` -- `@font-face` parsing/matching model.
+- `WEBFONTS.md` -- webfont fetch/decode/render design.
 - `src/gzip.rs` -- own DEFLATE inflate, gzip/zlib wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).
 - `src/url.rs` -- address parsing/normalization, internal pages.

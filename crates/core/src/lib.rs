@@ -30,7 +30,9 @@
 //!   TOFU store, pause/resume/cancel transfer control)
 //! - [`qr`]: QR Code generation from scratch (byte mode, ECC M, v1-10)
 //! - [`loader`]: background directory loading over a channel
-//! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
+//! - [`preview`]: preview-handler dispatch (image/PDF/audio/video/
+//!   archive/Office/table/structured/text/binary), EXIF/ID3/FLAC/PDF
+//!   metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
@@ -103,11 +105,12 @@ pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
     encode_header, generate_pairing_token, generate_pin, initiator_handshake, pairing_payload,
     parse_pairing_payload, receive_files, receive_once, receive_once_with_control,
-    responder_handshake, responder_handshake_guarded, responder_handshake_with_secrets, send_files,
-    send_files_with_control, verify_pin, DeviceIdentity, DnsPacket, FileMeta, LocalIdentity,
-    NearbyError, PairingInfo, PinGuard, SecureChannel, StaticKeypair, TransferControl,
-    TransferHeader, TransferProgress, TransferState, TrustAssessment, TrustStore, TrustedDevice,
-    PIN_LOCKOUT_SECS, PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
+    responder_handshake, responder_handshake_guarded, responder_handshake_with_secrets,
+    secret_kind, send_files, send_files_with_control, verify_pin, DeviceIdentity, DnsPacket,
+    FileMeta, LocalIdentity, NearbyError, PairingInfo, PakeInitiator, PakeResponder, PinGuard,
+    SecureChannel, StaticKeypair, TransferControl, TransferHeader, TransferProgress, TransferState,
+    TrustAssessment, TrustStore, TrustedDevice, PIN_LOCKOUT_SECS, PIN_MAX_ATTEMPTS, PIN_TTL_SECS,
+    PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
@@ -136,16 +139,19 @@ pub use xz::{decode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};
 
 pub use preview::{
-    detect_encoding, metadata_for, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2,
-    parse_pdf, preview_hex, preview_text, preview_text_file, Metadata, TextEncoding, TextPreview,
+    detect_encoding, image_metadata, metadata_for, metadata_from_bytes, mp4_metadata, parse_exif,
+    parse_flac, parse_id3v2, parse_pdf, preview_document, preview_document_file,
+    preview_handler_for, preview_hex, preview_text, preview_text_file, wav_metadata, Metadata,
+    PreviewDocument, PreviewHandlerKind, TextEncoding, TextPreview,
 };
 pub use trash::{Trash, TrashItem};
 pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
 
 pub use net::{
     base64_encode, build_http_request, decode_chunked, parse_list_line, parse_multistatus,
-    parse_pasv_response, percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry,
-    HttpClient, HttpResponse, NetError, Url,
+    parse_pasv_response, percent_decode, percent_encode, xml_escape, DavCapabilities, DavClient,
+    DavEntry, DavHead, DavLock, DavRange, FtpClient, FtpEntry, HttpClient, HttpResponse, NetError,
+    Url,
 };
 
 pub use library::{
@@ -161,8 +167,10 @@ pub use sftp::{
     HostKeyInfo, KnownHost, SftpAttrs, SftpAuth, SftpClient, SftpEntry, SftpError, SftpOptions,
 };
 pub use smb::{
-    Cipher as SmbCipher, DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo,
-    SigningAlgorithm as SmbSigningAlgorithm, SmbClient, SmbError, SmbOptions,
+    Cipher as SmbCipher, DirEntry as SmbDirEntry, FileBasicInfo as SmbFileBasicInfo,
+    FileStandardInfo as SmbFileStandardInfo, FileStat as SmbFileStat, NtlmCredentials,
+    ServerInfo as SmbServerInfo, SigningAlgorithm as SmbSigningAlgorithm, SmbClient, SmbError,
+    SmbOptions,
 };
 pub use update::{
     apply_staged_update, build_signed_manifest, check_for_update, cleanup_old_exe,

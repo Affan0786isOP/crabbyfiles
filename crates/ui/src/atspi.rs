@@ -573,6 +573,382 @@ pub fn get_extents_reply(node: &A11yNode) -> Value {
     ])
 }
 
+// ---------- snapshot diff -> AT-SPI events (Orca depth) ----------
+
+/// `any_data` payload of an AT-SPI event signal. The server wraps
+/// it in a variant; `Ref` becomes the `(so)` object reference.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventData {
+    None,
+    Int(i32),
+    Double(f64),
+    Text(String),
+    /// Object reference to the node with this numeric id.
+    Ref(u64),
+    /// `(iiii)` extents for BoundsChanged.
+    Bounds(i32, i32, i32, i32),
+}
+
+/// One event derived from a snapshot diff. Object events are
+/// emitted on the node's path with the standard AT-SPI event
+/// signature `(s detail, i detail1, i detail2, v any_data,
+/// (so) source)`; cache events are emitted on the root object
+/// (`AddAccessible` carries the full cache item, which the server
+/// builds from the new tree; `RemoveAccessible` carries the ref).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TreeEvent {
+    Object {
+        node_id: u64,
+        member: &'static str,
+        detail: String,
+        detail1: i32,
+        detail2: i32,
+        data: EventData,
+    },
+    CacheAdd {
+        node_id: u64,
+    },
+    CacheRemove {
+        node_id: u64,
+    },
+}
+
+impl TreeEvent {
+    fn object(
+        node_id: u64,
+        member: &'static str,
+        detail: impl Into<String>,
+        detail1: i32,
+        detail2: i32,
+        data: EventData,
+    ) -> Self {
+        TreeEvent::Object {
+            node_id,
+            member,
+            detail: detail.into(),
+            detail1,
+            detail2,
+            data,
+        }
+    }
+}
+
+/// Identity for diff matching: the stable semantic `action_id`
+/// when present, else the numeric id. A matched pair whose
+/// numeric id changed is a different AT-SPI object path, so it is
+/// reported as remove+add (cache correctness) rather than as
+/// property changes on a path clients no longer hold.
+fn identity(node: &A11yNode) -> String {
+    match &node.action_id {
+        Some(id) => format!("a:{id}"),
+        None => format!("n:{}", node.id),
+    }
+}
+
+struct Flat<'a> {
+    node: &'a A11yNode,
+    parent: Option<u64>,
+    index: i32,
+}
+
+fn flatten<'a>(root: &'a A11yNode) -> Vec<Flat<'a>> {
+    fn walk<'a>(node: &'a A11yNode, parent: Option<u64>, index: i32, out: &mut Vec<Flat<'a>>) {
+        out.push(Flat {
+            node,
+            parent,
+            index,
+        });
+        for (i, child) in node.children.iter().enumerate() {
+            walk(child, Some(node.id), i as i32, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, None, 0, &mut out);
+    out
+}
+
+/// Cap on events per snapshot: a wholesale tree replacement (tab
+/// switch over a huge folder) must not flood the a11y bus. When
+/// the cap is hit, structural events are kept and per-node
+/// property/text events are dropped first (clients re-read those
+/// on demand; a desynced cache is the worse failure).
+pub const MAX_DIFF_EVENTS: usize = 2048;
+
+/// Diff two snapshots into AT-SPI events: `ChildrenChanged`
+/// add/remove, `Cache` add/remove, `StateChanged`
+/// (focused/checked/selected/expanded/enabled/sensitive),
+/// `PropertyChange` (accessible-name/-description/-value),
+/// `TextChanged` insert/delete with character offsets,
+/// `TextCaretMoved` / `TextSelectionChanged`, `SelectionChanged`
+/// on selection containers, `BoundsChanged`, and `Announcement`
+/// for live-region nodes whose text changed.
+///
+/// Either snapshot missing (first publish / teardown) yields no
+/// events: clients discover the initial tree via `Cache.GetItems`,
+/// and a dying app has nothing useful to announce.
+pub fn diff_events(old: Option<&A11yNode>, new: Option<&A11yNode>) -> Vec<TreeEvent> {
+    let (Some(old), Some(new)) = (old, new) else {
+        return Vec::new();
+    };
+    use crate::accessibility::LiveRegion;
+    use std::collections::HashMap;
+
+    let old_flat = flatten(old);
+    let new_flat = flatten(new);
+    let old_by_id: HashMap<String, &Flat> =
+        old_flat.iter().map(|f| (identity(f.node), f)).collect();
+    let new_by_id: HashMap<String, &Flat> =
+        new_flat.iter().map(|f| (identity(f.node), f)).collect();
+
+    let mut structural: Vec<TreeEvent> = Vec::new();
+    let mut detail_events: Vec<TreeEvent> = Vec::new();
+
+    // Removed (or renumbered) nodes.
+    for f in &old_flat {
+        let gone = match new_by_id.get(&identity(f.node)) {
+            None => true,
+            Some(nf) => nf.node.id != f.node.id,
+        };
+        if gone {
+            structural.push(TreeEvent::CacheRemove { node_id: f.node.id });
+            if let Some(parent) = f.parent {
+                // Only notify a parent that itself survives at the
+                // same path; otherwise the parent's own removal
+                // already tells clients the subtree is gone.
+                let parent_survives = old_flat
+                    .iter()
+                    .find(|p| p.node.id == parent)
+                    .and_then(|p| new_by_id.get(&identity(p.node)))
+                    .map(|nf| nf.node.id == parent)
+                    .unwrap_or(false);
+                if parent_survives {
+                    structural.push(TreeEvent::object(
+                        parent,
+                        "ChildrenChanged",
+                        "remove",
+                        f.index,
+                        0,
+                        EventData::Ref(f.node.id),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Added (or renumbered) nodes, plus changes on surviving nodes.
+    for f in &new_flat {
+        let node = f.node;
+        let prev = old_by_id
+            .get(&identity(node))
+            .filter(|of| of.node.id == node.id);
+        let Some(prev) = prev else {
+            structural.push(TreeEvent::CacheAdd { node_id: node.id });
+            if let Some(parent) = f.parent {
+                let parent_existed = old_flat.iter().any(|p| p.node.id == parent);
+                if parent_existed {
+                    structural.push(TreeEvent::object(
+                        parent,
+                        "ChildrenChanged",
+                        "add",
+                        f.index,
+                        0,
+                        EventData::Ref(node.id),
+                    ));
+                }
+            }
+            continue;
+        };
+        let o = prev.node;
+
+        // State changes.
+        let state_changes: [(&str, bool, bool); 6] = [
+            ("focused", o.state.focused, node.state.focused),
+            ("checked", o.state.checked, node.state.checked),
+            ("selected", o.state.selected, node.state.selected),
+            ("expanded", o.state.expanded, node.state.expanded),
+            ("enabled", !o.state.disabled, !node.state.disabled),
+            ("sensitive", !o.state.disabled, !node.state.disabled),
+        ];
+        for (name, was, is) in state_changes {
+            if was != is {
+                detail_events.push(TreeEvent::object(
+                    node.id,
+                    "StateChanged",
+                    name,
+                    i32::from(is),
+                    0,
+                    EventData::None,
+                ));
+            }
+        }
+
+        // Property changes.
+        if o.name != node.name {
+            detail_events.push(TreeEvent::object(
+                node.id,
+                "PropertyChange",
+                "accessible-name",
+                0,
+                0,
+                EventData::Text(node.name.clone()),
+            ));
+        }
+        if o.value != node.value && node.role != Role::TextField {
+            detail_events.push(TreeEvent::object(
+                node.id,
+                "PropertyChange",
+                "accessible-description",
+                0,
+                0,
+                EventData::Text(node.value.clone().unwrap_or_default()),
+            ));
+        }
+        if o.range != node.range {
+            if let Some(range) = node.range {
+                detail_events.push(TreeEvent::object(
+                    node.id,
+                    "PropertyChange",
+                    "accessible-value",
+                    0,
+                    0,
+                    EventData::Double(range.clamped_value()),
+                ));
+            }
+        }
+
+        // Text changes (insert/delete by common prefix/suffix,
+        // character offsets as AT-SPI clients expect).
+        if node.role == Role::TextField {
+            let old_text = text_of(o);
+            let new_text = text_of(node);
+            if old_text != new_text {
+                let oc: Vec<char> = old_text.chars().collect();
+                let nc: Vec<char> = new_text.chars().collect();
+                let mut prefix = 0;
+                while prefix < oc.len().min(nc.len()) && oc[prefix] == nc[prefix] {
+                    prefix += 1;
+                }
+                let mut suffix = 0;
+                while suffix < (oc.len() - prefix).min(nc.len() - prefix)
+                    && oc[oc.len() - 1 - suffix] == nc[nc.len() - 1 - suffix]
+                {
+                    suffix += 1;
+                }
+                let deleted: String = oc[prefix..oc.len() - suffix].iter().collect();
+                let inserted: String = nc[prefix..nc.len() - suffix].iter().collect();
+                if !deleted.is_empty() {
+                    detail_events.push(TreeEvent::object(
+                        node.id,
+                        "TextChanged",
+                        "delete",
+                        prefix as i32,
+                        (prefix + deleted.chars().count()) as i32,
+                        EventData::Text(deleted),
+                    ));
+                }
+                if !inserted.is_empty() {
+                    detail_events.push(TreeEvent::object(
+                        node.id,
+                        "TextChanged",
+                        "insert",
+                        prefix as i32,
+                        (prefix + inserted.chars().count()) as i32,
+                        EventData::Text(inserted),
+                    ));
+                }
+            }
+            if o.text_selection != node.text_selection {
+                if let Some((start, end)) = node.text_selection {
+                    detail_events.push(TreeEvent::object(
+                        node.id,
+                        "TextCaretMoved",
+                        "",
+                        end as i32,
+                        0,
+                        EventData::None,
+                    ));
+                    if start != end {
+                        detail_events.push(TreeEvent::object(
+                            node.id,
+                            "TextSelectionChanged",
+                            "",
+                            start as i32,
+                            end as i32,
+                            EventData::None,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Selection container: selected-child identity set changed.
+        if matches!(node.role, Role::List | Role::Tree | Role::TabList) {
+            let selected = |n: &A11yNode| -> Vec<String> {
+                n.children
+                    .iter()
+                    .filter(|c| c.state.selected)
+                    .map(identity)
+                    .collect()
+            };
+            if selected(o) != selected(node) {
+                detail_events.push(TreeEvent::object(
+                    node.id,
+                    "SelectionChanged",
+                    "",
+                    0,
+                    0,
+                    EventData::None,
+                ));
+            }
+        }
+
+        // Bounds.
+        if o.bounds != node.bounds {
+            detail_events.push(TreeEvent::object(
+                node.id,
+                "BoundsChanged",
+                "",
+                0,
+                0,
+                EventData::Bounds(
+                    node.bounds.x().round() as i32,
+                    node.bounds.y().round() as i32,
+                    node.bounds.width().round() as i32,
+                    node.bounds.height().round() as i32,
+                ),
+            ));
+        }
+
+        // Live-region announcement.
+        if node.live != LiveRegion::None && (o.name != node.name || o.value != node.value) {
+            let text = if !node.name.is_empty() {
+                node.name.clone()
+            } else {
+                node.value.clone().unwrap_or_default()
+            };
+            if !text.is_empty() {
+                detail_events.push(TreeEvent::object(
+                    node.id,
+                    "Announcement",
+                    text.clone(),
+                    match node.live {
+                        LiveRegion::Assertive => 2,
+                        _ => 1,
+                    },
+                    0,
+                    EventData::Text(text),
+                ));
+            }
+        }
+    }
+
+    let mut events = structural;
+    let room = MAX_DIFF_EVENTS.saturating_sub(events.len());
+    events.extend(detail_events.into_iter().take(room));
+    events.truncate(MAX_DIFF_EVENTS);
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,5 +1306,104 @@ mod tests {
         assert!(served_interfaces_for(&list).contains(&IFACE_SELECTION));
         let list_no_id = A11yNode::new(10, Role::List, "Files", Rect::ZERO);
         assert!(!served_interfaces_for(&list_no_id).contains(&IFACE_SELECTION));
+    }
+    #[test]
+    fn diff_events_cover_structure_state_text_selection_and_live() {
+        use crate::accessibility::LiveRegion;
+        let r = Rect::new(0.0, 0.0, 100.0, 24.0);
+        let old = A11yNode::new(1, Role::Window, "CrabbyFiles", r).children(vec![
+            A11yNode::new(2, Role::List, "Files", r)
+                .action_id("list.files")
+                .children(vec![
+                    A11yNode::new(3, Role::ListItem, "a.txt", r)
+                        .action_id("row:a")
+                        .state(A11yState {
+                            selected: true,
+                            ..Default::default()
+                        }),
+                    A11yNode::new(4, Role::ListItem, "b.txt", r).action_id("row:b"),
+                ]),
+            A11yNode::new(5, Role::TextField, "Search", r)
+                .action_id("field.search")
+                .value("photo")
+                .text_selection(5, 5),
+            A11yNode::new(6, Role::StatusBar, "Ready", r)
+                .action_id("status")
+                .live(LiveRegion::Polite),
+            A11yNode::new(7, Role::CheckBox, "Hidden", r).action_id("toggle.hidden"),
+        ]);
+        let new = A11yNode::new(1, Role::Window, "CrabbyFiles", r).children(vec![
+            A11yNode::new(2, Role::List, "Files", r)
+                .action_id("list.files")
+                .children(vec![
+                    A11yNode::new(3, Role::ListItem, "a.txt", r).action_id("row:a"),
+                    A11yNode::new(4, Role::ListItem, "b.txt", r)
+                        .action_id("row:b")
+                        .state(A11yState {
+                            selected: true,
+                            focused: true,
+                            ..Default::default()
+                        }),
+                    A11yNode::new(8, Role::ListItem, "c.txt", r).action_id("row:c"),
+                ]),
+            A11yNode::new(5, Role::TextField, "Search", r)
+                .action_id("field.search")
+                .value("photos")
+                .text_selection(0, 6),
+            A11yNode::new(6, Role::StatusBar, "3 items copied", r)
+                .action_id("status")
+                .live(LiveRegion::Polite),
+        ]);
+        let events = diff_events(Some(&old), Some(&new));
+        let has = |member: &str, detail: &str| {
+            events.iter().any(|e| {
+                matches!(e,
+                TreeEvent::Object { member: m, detail: d, .. } if *m == member && d == detail)
+            })
+        };
+        // Added row + removed checkbox: cache + children-changed.
+        assert!(events.contains(&TreeEvent::CacheAdd { node_id: 8 }));
+        assert!(events.contains(&TreeEvent::CacheRemove { node_id: 7 }));
+        assert!(has("ChildrenChanged", "add"));
+        assert!(has("ChildrenChanged", "remove"));
+        // Selection moved a -> b.
+        assert!(has("StateChanged", "selected"));
+        assert!(has("StateChanged", "focused"));
+        assert!(has("SelectionChanged", ""));
+        // Text insert with offsets, caret + selection.
+        assert!(events.iter().any(|e| matches!(e,
+            TreeEvent::Object { member: "TextChanged", detail, detail1: 5, detail2: 6, data: EventData::Text(s), .. }
+            if detail == "insert" && s == "s")));
+        assert!(has("TextCaretMoved", ""));
+        assert!(has("TextSelectionChanged", ""));
+        // Live announcement + name property change.
+        assert!(has("Announcement", "3 items copied"));
+        assert!(has("PropertyChange", "accessible-name"));
+        // Identical snapshots and first publish are silent.
+        assert!(diff_events(Some(&new), Some(&new)).is_empty());
+        assert!(diff_events(None, Some(&new)).is_empty());
+        assert!(diff_events(Some(&old), None).is_empty());
+    }
+
+    #[test]
+    fn diff_renumbered_node_is_remove_plus_add() {
+        let r = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let old = A11yNode::new(1, Role::Window, "W", r).children(vec![A11yNode::new(
+            2,
+            Role::Button,
+            "Open",
+            r,
+        )
+        .action_id("nav.open")]);
+        let new = A11yNode::new(1, Role::Window, "W", r).children(vec![A11yNode::new(
+            9,
+            Role::Button,
+            "Open",
+            r,
+        )
+        .action_id("nav.open")]);
+        let events = diff_events(Some(&old), Some(&new));
+        assert!(events.contains(&TreeEvent::CacheRemove { node_id: 2 }));
+        assert!(events.contains(&TreeEvent::CacheAdd { node_id: 9 }));
     }
 }
