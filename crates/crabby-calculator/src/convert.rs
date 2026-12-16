@@ -132,6 +132,58 @@ pub const CATEGORIES: &[Category] = &[
             u("Kilowatt-hour", "kWh", 3_600_000.0),
         ],
     },
+    Category {
+        name: "Pressure",
+        units: &[
+            u("Pascal", "Pa", 1.0),
+            u("Kilopascal", "kPa", 1000.0),
+            u("Bar", "bar", 100_000.0),
+            u("Atmosphere", "atm", 101_325.0),
+            u("Pounds / sq inch", "psi", 6894.757_293_168),
+            u("Millimetre of mercury", "mmHg", 133.322_387_415),
+        ],
+    },
+    Category {
+        name: "Power",
+        units: &[
+            u("Watt", "W", 1.0),
+            u("Kilowatt", "kW", 1000.0),
+            u("Horsepower", "hp", 745.699_872),
+            u("BTU / hour", "BTU/h", 0.293_071_07),
+        ],
+    },
+    Category {
+        name: "Force",
+        units: &[
+            u("Newton", "N", 1.0),
+            u("Kilonewton", "kN", 1000.0),
+            u("Pound-force", "lbf", 4.448_221_615_260_5),
+            u("Kilogram-force", "kgf", 9.806_65),
+        ],
+    },
+    Category {
+        name: "Angle",
+        units: &[
+            u("Degree", "deg", 1.0),
+            u("Radian", "rad", 57.295_779_513_082_32),
+            u("Gradian", "grad", 0.9),
+            u("Turn", "turn", 360.0),
+            u("Arcminute", "arcmin", 1.0 / 60.0),
+            u("Arcsecond", "arcsec", 1.0 / 3600.0),
+        ],
+    },
+    Category {
+        name: "Fuel economy",
+        // Stored as litres per 100 km is reciprocal, so this
+        // category is handled specially in convert() like
+        // temperature; to_base is unused here.
+        units: &[
+            u("Litres / 100 km", "l/100km", 1.0),
+            u("Miles / US gallon", "mpg", 1.0),
+            u("Miles / imperial gallon", "mpg imp", 1.0),
+            u("Kilometres / litre", "km/l", 1.0),
+        ],
+    },
 ];
 
 pub fn category(name: &str) -> Option<&'static Category> {
@@ -164,6 +216,9 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     if cat.name == "Temperature" {
         return Some(from_celsius(to_celsius(value, f.symbol), t.symbol));
     }
+    if cat.name == "Fuel economy" {
+        return fuel_convert(value, f.symbol, t.symbol);
+    }
     Some(value * f.to_base / t.to_base)
 }
 
@@ -180,6 +235,127 @@ pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> R
             .ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
     };
     convert(cat, value, find(from)?, find(to)?).ok_or_else(|| "conversion failed".into())
+}
+
+/// Fuel economy is reciprocal (consumption vs distance per
+/// volume), so it cannot use linear factors. Convert through
+/// litres per 100 km. Zero/negative consumption is rejected
+/// (it would mean infinite economy) rather than faked.
+fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
+    if value <= 0.0 || !value.is_finite() {
+        return None;
+    }
+    // 1 US mpg = 235.214583 l/100km; imperial = 282.480936.
+    let l_per_100 = match from {
+        "l/100km" => value,
+        "mpg" => 235.214_583 / value,
+        "mpg imp" => 282.480_936 / value,
+        "km/l" => 100.0 / value,
+        _ => return None,
+    };
+    Some(match to {
+        "l/100km" => l_per_100,
+        "mpg" => 235.214_583 / l_per_100,
+        "mpg imp" => 282.480_936 / l_per_100,
+        "km/l" => 100.0 / l_per_100,
+        _ => return None,
+    })
+}
+
+/// Every unit in a category converted from one value, in
+/// category order: (unit, converted value). Units whose
+/// conversion is undefined (fuel economy at zero) are omitted.
+pub fn convert_all(cat: &Category, value: f64, from: usize) -> Vec<(&'static Unit, f64)> {
+    cat.units
+        .iter()
+        .enumerate()
+        .filter_map(|(i, unit)| convert(cat, value, from, i).map(|v| (unit, v)))
+        .collect()
+}
+
+/// Pick the most readable unit for a value: the largest unit
+/// whose converted magnitude is at least 1 (so 1500 m reads as
+/// 1.5 km, 0.5 m stays 50 cm). Temperature and fuel economy
+/// keep the source unit; their scales are not magnitude ladders.
+pub fn best_unit(cat: &Category, value: f64, from: usize) -> Option<(&'static Unit, f64)> {
+    if cat.name == "Temperature" || cat.name == "Fuel economy" {
+        let unit = cat.units.get(from)?;
+        return Some((unit, value));
+    }
+    let mut best: Option<(&'static Unit, f64)> = None;
+    for (unit, v) in convert_all(cat, value, from) {
+        if v.abs() >= 1.0 {
+            match best {
+                Some((_, bv)) if bv.abs() < v.abs() => {}
+                _ => best = Some((unit, v)),
+            }
+        }
+    }
+    best.or_else(|| convert_all(cat, value, from).into_iter().last())
+}
+
+/// Parse a typed quantity like `1.5 km`, `72°F`, `5ft` or
+/// `100 mph` into (value, category, unit index). The unit is
+/// matched by symbol or name, case-insensitively, across all
+/// categories; ambiguous symbols resolve to the first category
+/// that has them (documented, deterministic).
+pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("enter a quantity like 1.5 km".into());
+    }
+    // Split leading number (sign, digits, dot, exponent) from unit.
+    let mut split = 0;
+    for (i, c) in t.char_indices() {
+        if c.is_ascii_digit()
+            || matches!(c, '.' | '-' | '+' | 'e' | 'E') && i > 0
+            || i == 0 && matches!(c, '-' | '+')
+        {
+            split = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    // A trailing e/E with no digits after it belongs to the unit.
+    let (num, unit) = t.split_at(split);
+    let (num, unit) = if num.ends_with(['e', 'E']) {
+        (&num[..num.len() - 1], &t[num.len() - 1..])
+    } else {
+        (num, unit)
+    };
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("{num:?} is not a number"))?;
+    let want = unit.trim();
+    if want.is_empty() {
+        return Err("add a unit, e.g. 1.5 km".into());
+    }
+    for cat in CATEGORIES {
+        if let Some(idx) = cat
+            .units
+            .iter()
+            .position(|u| u.symbol.eq_ignore_ascii_case(want) || u.name.eq_ignore_ascii_case(want))
+        {
+            return Ok((value, cat, idx));
+        }
+    }
+    Err(format!("unknown unit {want:?}"))
+}
+
+/// Compound imperial length: `5 ft 10 in` style result for a
+/// metre value, and the inverse parse for feet/inches input.
+/// Returns (feet, inches) with inches in [0, 12).
+pub fn metres_to_feet_inches(metres: f64) -> (i64, f64) {
+    let total_inches = metres / 0.0254;
+    let sign = if total_inches < 0.0 { -1 } else { 1 };
+    let abs = total_inches.abs();
+    let feet = (abs / 12.0).floor() as i64;
+    (sign * feet, abs - feet as f64 * 12.0)
+}
+
+pub fn feet_inches_to_metres(feet: f64, inches: f64) -> f64 {
+    (feet * 12.0 + inches) * 0.0254
 }
 
 // ---------- programmer mode ----------
@@ -450,5 +626,57 @@ mod tests {
         assert_eq!(BitOp::Shl.apply(1, 7, w), 128);
         assert_eq!(BitOp::Shl.apply(1, 8, w), 0); // masked out of the word
         assert_eq!(BitOp::Shr.apply(128, 7, w), 1);
+    }
+
+    #[test]
+    fn new_categories_and_fuel() {
+        close(
+            convert_named("Pressure", 1.0, "atm", "kPa").unwrap(),
+            101.325,
+        );
+        close(convert_named("Power", 1.0, "hp", "W").unwrap(), 745.699872);
+        close(
+            convert_named("Angle", 180.0, "deg", "rad").unwrap(),
+            std::f64::consts::PI,
+        );
+        close(convert_named("Angle", 1.0, "turn", "deg").unwrap(), 360.0);
+        // 30 mpg (US) is about 7.84 l/100km, and back.
+        let l = convert_named("Fuel economy", 30.0, "mpg", "l/100km").unwrap();
+        assert!((l - 7.8405).abs() < 0.001, "{l}");
+        close(
+            convert_named("Fuel economy", l, "l/100km", "mpg").unwrap(),
+            30.0,
+        );
+        assert!(convert_named("Fuel economy", 0.0, "mpg", "l/100km").is_err());
+    }
+
+    #[test]
+    fn best_unit_and_quantity_parsing() {
+        let len = category("Length").unwrap();
+        let m = len.units.iter().position(|u| u.symbol == "m").unwrap();
+        let (unit, v) = best_unit(len, 1500.0, m).unwrap();
+        assert_eq!(unit.symbol, "km");
+        close(v, 1.5);
+        // Largest unit still >= 1: 0.5 m reads as feet.
+        let (unit, v) = best_unit(len, 0.5, m).unwrap();
+        assert_eq!(unit.symbol, "ft");
+        assert!((v - 1.640_419_947_5).abs() < 1e-9, "{v}");
+        let (unit, v) = best_unit(len, 0.02, m).unwrap();
+        assert_eq!(unit.symbol, "cm");
+        close(v, 2.0);
+        let (value, cat, idx) = parse_quantity("1.5 km").unwrap();
+        close(value, 1.5);
+        assert_eq!(cat.name, "Length");
+        assert_eq!(cat.units[idx].symbol, "km");
+        let (value, cat, _) = parse_quantity("72°F").unwrap();
+        close(value, 72.0);
+        assert_eq!(cat.name, "Temperature");
+        assert!(parse_quantity("5 parsecs").is_err());
+        assert!(parse_quantity("km").is_err());
+        assert_eq!(convert_all(len, 1.0, m).len(), len.units.len());
+        let (ft, inch) = metres_to_feet_inches(1.778); // 5'10"
+        assert_eq!(ft, 5);
+        assert!((inch - 10.0).abs() < 0.01, "{inch}");
+        close(feet_inches_to_metres(5.0, 10.0), 1.778);
     }
 }

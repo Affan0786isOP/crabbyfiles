@@ -935,7 +935,15 @@ fn draw_clock_tab(
             day_part(civil.hour),
             pal,
         );
-        text.draw_bold(p, city.name, r.x() + 48.0, r.y() + 26.0, 15.0, pal.ink);
+        let compact = chh < 58.0;
+        text.draw_bold(
+            p,
+            city.name,
+            r.x() + 48.0,
+            r.y() + if compact { chh / 2.0 - 2.0 } else { 26.0 },
+            if compact { 13.5 } else { 15.0 },
+            pal.ink,
+        );
         let country = match city.country {
             "New Zealand" => "NZ",
             "United Kingdom" => "UK",
@@ -952,7 +960,7 @@ fn draw_clock_tab(
             p,
             &text.fit(&sub, 11.5, cw - 162.0),
             r.x() + 48.0,
-            r.y() + 46.0,
+            r.y() + if compact { chh / 2.0 + 14.0 } else { 46.0 },
             11.5,
             pal.muted,
         );

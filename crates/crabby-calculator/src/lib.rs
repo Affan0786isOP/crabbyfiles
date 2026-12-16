@@ -20,14 +20,21 @@ pub mod analysis;
 pub mod calc;
 pub mod convert;
 pub mod engine;
+pub mod graph;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use calc::{Calculator, HistoryEntry, Key};
 pub use convert::{
-    convert_named, format_int, parse_int, Base, BitOp, Category, Unit, WordSize, CATEGORIES,
+    best_unit, convert_all, convert_named, feet_inches_to_metres, format_int,
+    metres_to_feet_inches, parse_int, parse_quantity, Base, BitOp, Category, Unit, WordSize,
+    CATEGORIES,
 };
 pub use engine::{evaluate, evaluate_with_x, format_number, gamma, AngleMode, CalcError};
+pub use graph::{
+    analysis_summary, derivative, find_extrema, find_roots, integrate, sample_series, value_table,
+    Extremum, ExtremumKind, Sample,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 
 /// Wall-clock Unix seconds for audit entries.

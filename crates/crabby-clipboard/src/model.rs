@@ -586,6 +586,262 @@ impl History {
     }
 }
 
+/// Retention policy for `History::prune_expired`. Ages in
+/// seconds; `None` means keep forever. Sensitive entries get
+/// their own (usually much shorter) limit because they are
+/// never persisted and should not linger in memory either.
+/// Pinned entries are exempt unless `expire_pinned` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub max_age_secs: Option<i64>,
+    pub sensitive_max_age_secs: Option<i64>,
+    pub expire_pinned: bool,
+}
+
+impl Default for RetentionPolicy {
+    /// 30 days for ordinary entries, 1 hour for sensitive.
+    fn default() -> Self {
+        Self {
+            max_age_secs: Some(30 * 86_400),
+            sensitive_max_age_secs: Some(3600),
+            expire_pinned: false,
+        }
+    }
+}
+
+/// History statistics for the detail/status area. Byte counts
+/// are of stored text; sensitive entries contribute counts
+/// only, never content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryStats {
+    pub total: usize,
+    pub pinned: usize,
+    pub sensitive: usize,
+    pub total_bytes: usize,
+    pub total_copies: u32,
+}
+
+impl History {
+    /// Remove entries older than the policy allows. Returns
+    /// how many were removed. Future-dated entries (clock
+    /// skew) are kept.
+    pub fn prune_expired(&mut self, now_unix: i64, policy: RetentionPolicy) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            if e.pinned && !policy.expire_pinned {
+                return true;
+            }
+            let limit = if e.sensitive {
+                policy.sensitive_max_age_secs
+            } else {
+                policy.max_age_secs
+            };
+            match limit {
+                Some(max_age) => now_unix - e.created_unix <= max_age,
+                None => true,
+            }
+        });
+        before - self.entries.len()
+    }
+
+    /// Explicit pin/unpin (vs toggle). Returns the new state.
+    pub fn set_pin(&mut self, id: u64, pinned: bool) -> Option<bool> {
+        let entry = self.entries.iter_mut().find(|e| e.id == id)?;
+        entry.pinned = pinned;
+        Some(entry.pinned)
+    }
+
+    /// Entries with pinned first, each group newest-first
+    /// (the stored order within a group is preserved).
+    pub fn pinned_first(&self) -> Vec<&Entry> {
+        let mut out: Vec<&Entry> = self.entries.iter().filter(|e| e.pinned).collect();
+        out.extend(self.entries.iter().filter(|e| !e.pinned));
+        out
+    }
+
+    /// Most-copied entries first (ties: newest first).
+    pub fn most_copied(&self, limit: usize) -> Vec<&Entry> {
+        let mut out: Vec<&Entry> = self.entries.iter().collect();
+        out.sort_by(|a, b| {
+            b.copy_count
+                .cmp(&a.copy_count)
+                .then(b.created_unix.cmp(&a.created_unix))
+        });
+        out.truncate(limit);
+        out
+    }
+
+    pub fn stats(&self) -> HistoryStats {
+        HistoryStats {
+            total: self.entries.len(),
+            pinned: self.pinned_count(),
+            sensitive: self.entries.iter().filter(|e| e.sensitive).count(),
+            total_bytes: self.entries.iter().map(|e| e.text.len()).sum(),
+            total_copies: self.entries.iter().map(|e| e.copy_count).sum(),
+        }
+    }
+
+    /// Merge another history into this one (import/sync):
+    /// duplicates by exact text keep the newer copy's pin and
+    /// copy count, new entries are added with fresh ids, cap
+    /// is enforced. Sensitive entries from the other history
+    /// are skipped, never imported. Returns (added, skipped).
+    pub fn merge(&mut self, other: &History) -> (usize, usize) {
+        let (mut added, mut skipped) = (0, 0);
+        // Oldest first so add() leaves newest at the front.
+        for entry in other.entries.iter().rev() {
+            if entry.sensitive {
+                skipped += 1;
+                continue;
+            }
+            match self.add(&entry.text, entry.source, entry.created_unix) {
+                AddOutcome::Added(id) => {
+                    if entry.pinned {
+                        self.set_pin(id, true);
+                    }
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        e.copy_count = entry.copy_count;
+                    }
+                    added += 1;
+                }
+                AddOutcome::Deduped(id) => {
+                    if entry.pinned {
+                        self.set_pin(id, true);
+                    }
+                    skipped += 1;
+                    let _ = id;
+                }
+                AddOutcome::Rejected(_) => skipped += 1,
+            }
+        }
+        (added, skipped)
+    }
+
+    /// Ranked search: like `search`, plus `"quoted phrases"`,
+    /// `-exclude` terms, `source:captured|manual|agent|demo`,
+    /// and fuzzy subsequence matching as a fallback. Results
+    /// are scored (exact substring > phrase > fuzzy, pinned
+    /// and recently copied boosted) and returned best-first.
+    /// Sensitive text is still never searched: a query cannot
+    /// probe secret contents, only kind/source/pin filters
+    /// match sensitive entries.
+    pub fn search_ranked(&self, query: &str) -> Vec<&Entry> {
+        let (phrases, terms) = parse_query(query);
+        let mut scored: Vec<(i64, &Entry)> = Vec::new();
+        for entry in &self.entries {
+            let mut score: i64 = 0;
+            let mut matched = true;
+            for term in &terms {
+                match term_score(entry, term) {
+                    Some(s) => score += s,
+                    None => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                for phrase in &phrases {
+                    if entry.sensitive || !entry.text.to_ascii_lowercase().contains(phrase) {
+                        matched = false;
+                        break;
+                    }
+                    score += 50;
+                }
+            }
+            if matched {
+                if entry.pinned {
+                    score += 10;
+                }
+                score += (entry.copy_count as i64).min(10);
+                scored.push((score, entry));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.created_unix.cmp(&a.1.created_unix)));
+        scored.into_iter().map(|(_, e)| e).collect()
+    }
+}
+
+/// Split a query into quoted phrases and bare terms.
+fn parse_query(query: &str) -> (Vec<String>, Vec<String>) {
+    let mut phrases = Vec::new();
+    let mut rest = String::new();
+    let mut chars = query.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let phrase: String = chars.by_ref().take_while(|c| *c != '"').collect();
+            if !phrase.trim().is_empty() {
+                phrases.push(phrase.to_ascii_lowercase());
+            }
+        } else {
+            rest.push(c);
+        }
+    }
+    let terms = rest
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    (phrases, terms)
+}
+
+/// Score one term against an entry; None = term does not match.
+fn term_score(entry: &Entry, term: &str) -> Option<i64> {
+    if let Some(excluded) = term.strip_prefix('-') {
+        if excluded.is_empty() {
+            return Some(0);
+        }
+        return match term_score(entry, excluded) {
+            Some(_) => None,
+            None => Some(0),
+        };
+    }
+    if term == "#pin" || term == "pinned" {
+        return if entry.pinned { Some(5) } else { None };
+    }
+    if let Some(kind) = term.strip_prefix("kind:") {
+        return if entry.kind.label().eq_ignore_ascii_case(kind) {
+            Some(5)
+        } else {
+            None
+        };
+    }
+    if let Some(source) = term.strip_prefix("source:") {
+        return if entry.source.label().eq_ignore_ascii_case(source) {
+            Some(5)
+        } else {
+            None
+        };
+    }
+    if entry.sensitive {
+        // Only the kind label is searchable, as in `search`.
+        return if entry.kind.label().to_ascii_lowercase().contains(term) {
+            Some(1)
+        } else {
+            None
+        };
+    }
+    let text = entry.text.to_ascii_lowercase();
+    if text.starts_with(term) {
+        Some(40)
+    } else if text.contains(term) {
+        Some(30)
+    } else if entry.kind.label().to_ascii_lowercase().contains(term) {
+        Some(10)
+    } else if is_subsequence(term, &text) {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// Fuzzy match: every char of `needle` appears in order.
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle
+        .chars()
+        .all(|want| chars.by_ref().any(|got| got == want))
+}
+
 /// `just now`, `5 min ago`, `3 h ago`, `2 d ago`, or a date.
 pub fn relative_time(now_unix: i64, then_unix: i64) -> String {
     let delta = now_unix - then_unix;
@@ -779,5 +1035,86 @@ mod tests {
         assert_eq!(h.pinned_count(), 2);
         assert_eq!(h.entries.iter().filter(|e| e.sensitive).count(), 1);
         assert_eq!(h.entries[0].kind, EntryKind::Url);
+    }
+
+    #[test]
+    fn expiry_policy_and_pinned_exemption() {
+        let mut h = History::new(50);
+        h.add("old note", Source::Manual, 0);
+        h.add("pinned old", Source::Manual, 0);
+        let pinned_id = h.entries[0].id;
+        h.set_pin(pinned_id, true);
+        h.add(&["ghp", "_1234567890abcdef"].concat(), Source::Captured, 0);
+        h.add("fresh note", Source::Manual, 100_000);
+        let policy = RetentionPolicy {
+            max_age_secs: Some(86_400),
+            sensitive_max_age_secs: Some(3600),
+            expire_pinned: false,
+        };
+        // At t=100_000: old note (age 100k > 1d) and the
+        // sensitive entry (age > 1h) expire; pinned survives.
+        assert_eq!(h.prune_expired(100_000, policy), 2);
+        assert_eq!(h.entries.len(), 2);
+        assert!(h.get(pinned_id).is_some());
+        // expire_pinned removes it too.
+        let strict = RetentionPolicy {
+            expire_pinned: true,
+            ..policy
+        };
+        assert_eq!(h.prune_expired(100_000, strict), 1);
+        assert_eq!(
+            RetentionPolicy::default().sensitive_max_age_secs,
+            Some(3600)
+        );
+    }
+
+    #[test]
+    fn ranked_search_phrases_exclude_fuzzy() {
+        let mut h = History::new(50);
+        h.add("release checklist for Friday", Source::Manual, 10);
+        h.add("release notes draft", Source::Captured, 20);
+        h.add("https://crabbyfiles.com/creators", Source::Captured, 30);
+        h.add(&["ghp", "_1234567890abcdef"].concat(), Source::Captured, 40);
+        // Phrase must match exactly.
+        assert_eq!(h.search_ranked("\"release checklist\"").len(), 1);
+        // Exclusion.
+        let r = h.search_ranked("release -checklist");
+        assert_eq!(r.len(), 1);
+        assert!(r[0].text.contains("notes"));
+        // Source filter.
+        assert_eq!(h.search_ranked("source:manual").len(), 1);
+        // Fuzzy subsequence fallback.
+        assert!(!h.search_ranked("rlschk").is_empty());
+        // Secrets cannot be probed, even fuzzily.
+        assert!(h.search_ranked("ghp_1234").is_empty());
+        assert!(h.search_ranked("ghp1234").is_empty());
+        // Prefix match outranks substring match.
+        h.add("checklist release", Source::Manual, 50);
+        let r = h.search_ranked("release");
+        assert!(r[0].text.starts_with("release"));
+    }
+
+    #[test]
+    fn stats_merge_and_ordering() {
+        let mut h = History::new(50);
+        h.add("one", Source::Manual, 10);
+        h.add("two", Source::Manual, 20);
+        h.record_copy(h.entries[1].id);
+        h.record_copy(h.entries[1].id);
+        let stats = h.stats();
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.total_copies, 2);
+        assert_eq!(h.most_copied(1)[0].text, "one");
+        h.set_pin(h.entries[1].id, true);
+        assert_eq!(h.pinned_first()[0].text, "one");
+        // Merge: duplicate skipped, new added, secret skipped.
+        let mut other = History::new(50);
+        other.add("two", Source::Manual, 25);
+        other.add("three", Source::Manual, 26);
+        other.add(&["sk", "-1234567890abcdef"].concat(), Source::Captured, 27);
+        let (added, skipped) = h.merge(&other);
+        assert_eq!((added, skipped), (1, 2));
+        assert!(h.entries.iter().all(|e| !e.sensitive));
+        assert!(h.search("three").len() == 1);
     }
 }
