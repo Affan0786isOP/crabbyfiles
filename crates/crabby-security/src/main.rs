@@ -791,22 +791,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.08), 170.0, BRAND.with_alpha(30));
-        p.circle(
-            Point::new(w * 0.05, h * 0.95),
-            150.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
-        );
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
     // Sidebar.
     if t.is_glass() {
@@ -816,23 +801,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         p.fill_rect(l.sidebar, t.surface);
         p.line(Point::new(236.0, 0.0), Point::new(236.0, h), 1.0, t.border);
     }
-    // Crab mark + wordmark.
-    let cy = 44.0;
-    p.circle(Point::new(44.0, cy), 17.0, BRAND);
-    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(
-        Point::new(38.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    p.circle(
-        Point::new(50.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    text.draw(&mut p, "Crabby", 72.0, 42.0, 19.0, t.text);
-    text.draw(&mut p, "Security Center", 72.0, 62.0, 14.0, t.text_muted);
+    // App identity lives in the navy OS header band (drawn below,
+    // over the sidebar top); the honest note stays under it.
     text.draw(&mut p, "Not an antivirus.", 28.0, 92.0, 12.5, t.text_faint);
     text.draw(
         &mut p,
@@ -914,8 +884,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         t.text_faint,
     );
 
-    // Header.
-    text.draw(&mut p, app.page.label(), l.content.x(), 40.0, 24.0, t.text);
+    // Navy OS header band (shared suite chrome) across the full
+    // width, over the sidebar top; click rects unchanged.
     let sub = match app.page {
         Page::Overview => "What read-only probes verified on this device, and what they could not.",
         Page::Scan => "Hash and quarantine files. Scanning happens only with a real engine.",
@@ -927,41 +897,25 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             "Encrypted password vault, authenticator codes and passkeys, honestly labeled."
         }
     };
-    text.draw(&mut p, sub, l.content.x() + 1.0, 62.0, 13.0, t.text_muted);
-
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 192.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == kind {
-            p.rounded_rect(
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
-            );
-        }
-        text.draw_center(
-            &mut p,
-            label,
-            r.center().x,
-            r.center().y + 5.0,
-            13.0,
-            if t.kind == kind {
-                Color::WHITE
-            } else {
-                t.text_muted
-            },
-        );
-    }
-    button(app, text, &mut p, l.refresh_btn, "Re-check", false, true);
+    let title = format!("Crabby Security Center · {}", app.page.label());
+    suite::draw_os_header_ex(
+        &mut p,
+        w,
+        &title,
+        sub,
+        t.kind,
+        &suite::palette(t.kind),
+        l.theme_btns,
+        l.theme_btns[0].x(),
+        Some((
+            "Re-check",
+            l.refresh_btn,
+            l.refresh_btn.contains(app.hover),
+            false,
+        )),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
+    );
 
     match app.page {
         Page::Overview => draw_overview(app, text, &mut p, &l),
