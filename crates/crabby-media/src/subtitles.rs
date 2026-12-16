@@ -1,7 +1,8 @@
-//! Subtitle track model: sidecar discovery, SRT/WebVTT cue parsing,
-//! and track selection. Embedded-stream extraction (MKV/MP4) is not
-//! in P1 — embedded tracks can be represented in the model, but only
-//! sidecar files are discovered and parsed today.
+//! Subtitle track model: sidecar discovery, SRT/WebVTT/ASS cue
+//! parsing, and track selection. Embedded-stream extraction
+//! (MKV/MP4) is not implemented yet — embedded tracks can be
+//! represented in the model, but only sidecar files are
+//! discovered and parsed today.
 
 use std::path::{Path, PathBuf};
 
@@ -180,8 +181,9 @@ impl CueSheet {
     pub fn parse(format: SubtitleFormat, text: &str) -> Self {
         let mut cues = match format {
             SubtitleFormat::Srt | SubtitleFormat::WebVtt => parse_timed_blocks(text),
-            // ASS dialogue parsing is post-P1; represent, don't fake.
-            SubtitleFormat::Ass | SubtitleFormat::Embedded => Vec::new(),
+            SubtitleFormat::Ass => parse_ass(text),
+            // Embedded streams are represented, not extracted yet.
+            SubtitleFormat::Embedded => Vec::new(),
         };
         cues.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
         Self { cues }
@@ -288,6 +290,132 @@ fn strip_markup(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// ASS/SSA `[Events]` parsing: the `Format:` line declares the
+/// field order (Text is last and may contain commas), Dialogue
+/// lines become cues, Comment lines are skipped, override tags
+/// `{...}` are stripped, `\N`/`\n` become line breaks and
+/// `\h` a space. Styling/positioning is not rendered.
+fn parse_ass(text: &str) -> Vec<Cue> {
+    let mut cues = Vec::new();
+    let mut in_events = false;
+    // Default SSA field order when no Format line precedes.
+    let mut fields: Vec<String> = [
+        "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
+    ]
+    .iter()
+    .map(|f| f.to_string())
+    .collect();
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(line, "format:") {
+            fields = rest
+                .split(',')
+                .map(|f| f.trim().to_ascii_lowercase())
+                .collect();
+            continue;
+        }
+        let Some(rest) = strip_prefix_ci(line, "dialogue:") else {
+            continue;
+        };
+        // Split into at most fields.len() parts; Text (wherever
+        // the Format puts it, conventionally last) keeps commas.
+        let text_idx = fields
+            .iter()
+            .position(|f| f == "text")
+            .unwrap_or(fields.len() - 1);
+        let mut parts: Vec<&str> = Vec::new();
+        let mut rest = rest.trim_start();
+        for i in 0..fields.len() {
+            if i == text_idx {
+                parts.push(rest);
+                break;
+            }
+            match rest.split_once(',') {
+                Some((head, tail)) => {
+                    parts.push(head.trim());
+                    rest = tail;
+                }
+                None => {
+                    parts.push(rest.trim());
+                    break;
+                }
+            }
+        }
+        let get = |name: &str| -> Option<&str> {
+            fields
+                .iter()
+                .position(|f| f == name)
+                .and_then(|i| parts.get(i).copied())
+        };
+        let (Some(start), Some(end), Some(text)) = (get("start"), get("end"), get("text")) else {
+            continue;
+        };
+        let (Some(start_secs), Some(end_secs)) =
+            (parse_ass_timestamp(start), parse_ass_timestamp(end))
+        else {
+            continue;
+        };
+        let text = clean_ass_text(text);
+        if text.is_empty() || end_secs <= start_secs {
+            continue;
+        }
+        cues.push(Cue {
+            start_secs,
+            end_secs,
+            text,
+        });
+    }
+    cues
+}
+
+fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&line[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// ASS timestamps are `H:MM:SS.cc` (centiseconds).
+fn parse_ass_timestamp(s: &str) -> Option<f64> {
+    parse_timestamp(s.trim())
+}
+
+fn clean_ass_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                // Override block: skip to closing brace.
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.next() {
+                Some('N') | Some('n') => out.push('\n'),
+                Some('h') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(ch),
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Which subtitle track (if any) is showing for the current item.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SubtitleSelection {
@@ -372,6 +500,20 @@ mod tests {
         let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
         assert_eq!(sheet.cues.len(), 1);
         assert_eq!(sheet.cue_at(1.5).unwrap().text, "Hi");
+    }
+
+    #[test]
+    fn ass_dialogue_parses_with_format_and_overrides() {
+        let ass = "[Script Info]\nTitle: Demo\n\n[Events]\n\
+                   Format: Layer, Start, End, Style, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:03.50,Default,{\\an8}Hello,\\Nworld\\h!\n\
+                   Comment: 0,0:00:04.00,0:00:05.00,Default,not a cue\n\
+                   Dialogue: 0,0:00:06.25,0:00:08.00,Default,Second {\\i1}line{\\i0}\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, ass);
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(2.0).unwrap().text, "Hello,\nworld !");
+        assert_eq!(sheet.cue_at(7.0).unwrap().text, "Second line");
+        assert!(sheet.cue_at(4.5).is_none());
     }
 
     #[test]

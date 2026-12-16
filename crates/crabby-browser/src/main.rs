@@ -581,6 +581,7 @@ struct App {
     /// Profile directory when persistence is enabled (real runs;
     /// never for --render/--demo screenshot QA).
     profile_dir: Option<std::path::PathBuf>,
+    last_profile_save: Option<std::time::Instant>,
 }
 
 struct LoadedPage {
@@ -670,6 +671,7 @@ impl App {
             form_state: FormState::new(),
             control_rects: Vec::new(),
             profile_dir: None,
+            last_profile_save: None,
         }
     }
 
@@ -1229,18 +1231,35 @@ impl App {
 
     /// Persist the profile (real runs only). Failures surface in
     /// the status bar instead of being silently dropped.
-    fn save_profile(&mut self) {
-        let Some(dir) = self.profile_dir.clone() else {
-            return;
-        };
-        if self.privacy.clear_on_exit {
-            // Privacy setting was previously stored but never
-            // applied: clear cookies/cache (persisted copies
-            // included) before saving the rest of the profile.
+    /// Throttled save for the event loop: mouse-move redraws
+    /// must not fsync the profile dozens of times a second.
+    fn save_profile_throttled(&mut self) {
+        let due = self
+            .last_profile_save
+            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if due {
+            self.save_profile();
+        }
+    }
+
+    /// Final save on window close: this is the only place
+    /// clear-on-exit applies (it used to clear cookies/cache on
+    /// every interaction save, defeating both).
+    fn save_profile_on_exit(&mut self) {
+        if self.profile_dir.is_some() && self.privacy.clear_on_exit {
             clear_cookies();
             clear_cache();
             self.sync_stores();
         }
+        self.save_profile();
+    }
+
+    fn save_profile(&mut self) {
+        let Some(dir) = self.profile_dir.clone() else {
+            return;
+        };
+        self.last_profile_save = Some(std::time::Instant::now());
         let profile = Profile {
             history: self.history.clone(),
             bookmarks: self.bookmarks.clone(),
@@ -1340,12 +1359,61 @@ impl App {
                 self.form_state.set_checked(&control.key, true);
                 self.form_state.focused = Some(control.key.clone());
             }
-            ControlKind::Select { options, selected } => {
-                if !options.is_empty() {
-                    let next = (selected + 1) % options.len();
-                    self.form_state
-                        .set_value(&control.key, options[next].clone());
-                    self.status = format!("Selected: {}", options[next]);
+            ControlKind::Select {
+                options,
+                selected,
+                multiple,
+            } => {
+                let enabled: Vec<usize> = options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| !o.disabled)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !enabled.is_empty() {
+                    if *multiple {
+                        // Click cycles a cursor through enabled
+                        // options, toggling each in turn (no
+                        // dropdown in this slice; status names
+                        // the resulting selection).
+                        let cursor_key = format!("{}#cursor", control.key);
+                        let cursor: usize = self
+                            .form_state
+                            .values
+                            .get(&cursor_key)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        let idx = enabled[cursor % enabled.len()];
+                        self.form_state
+                            .set_value(&cursor_key, format!("{}", cursor + 1));
+                        let mut chosen: Vec<String> = options
+                            .iter()
+                            .filter(|o| o.selected)
+                            .map(|o| o.value.clone())
+                            .collect();
+                        if let Some(pos) = chosen.iter().position(|v| *v == options[idx].value) {
+                            chosen.remove(pos);
+                        } else {
+                            chosen.push(options[idx].value.clone());
+                        }
+                        self.form_state.set_value(&control.key, chosen.join("\n"));
+                        let labels: Vec<&str> = options
+                            .iter()
+                            .filter(|o| chosen.contains(&o.value))
+                            .map(|o| o.label.as_str())
+                            .collect();
+                        self.status = if labels.is_empty() {
+                            "Selected: (none)".into()
+                        } else {
+                            format!("Selected: {}", labels.join(", "))
+                        };
+                    } else {
+                        let pos = enabled.iter().position(|i| i == selected).unwrap_or(0);
+                        let next = enabled[(pos + 1) % enabled.len()];
+                        self.form_state
+                            .set_value(&control.key, options[next].value.clone());
+                        self.status = format!("Selected: {}", options[next].label);
+                    }
                 }
                 self.form_state.focused = Some(control.key.clone());
             }
@@ -1396,65 +1464,128 @@ impl App {
         self.status = "Form reset to its defaults".into();
     }
 
-    /// GET forms navigate with a query string built from the
-    /// successful controls; POST forms send a urlencoded body
-    /// through the engine fetch (see README for the enctype
-    /// limit).
+    /// Submit through the forms backend (`Document::forms`):
+    /// widget state is overlaid onto the backend form so hidden
+    /// fields, select option *values* (not labels), `form=`
+    /// controls, enctype (urlencoded/text-plain/multipart),
+    /// submitter overrides and constraint validation all behave
+    /// as the backend specifies. The shell used to rebuild
+    /// entries itself and silently dropped hidden fields, sent
+    /// select labels, and downgraded multipart to urlencoded.
     fn submit_form(&mut self, control: &ControlHit) {
-        let Some(form) = &control.form else {
-            self.status = "Submit button is not inside a form".into();
+        let Some(info) = &control.form else {
+            self.status = "That control is not associated with a form; nothing was sent".into();
             return;
         };
-        if form.method == "dialog" {
-            self.status = "method=dialog forms do not submit; nothing was sent".into();
+        let Some(page) = &self.page else {
+            self.status = "No page loaded; nothing was sent".into();
+            return;
+        };
+        let mut forms = page.doc.forms();
+        if info.index >= forms.len() {
+            self.status = "Form could not be located in the page; nothing was sent".into();
             return;
         }
-        let action = form
-            .action
-            .clone()
-            .unwrap_or_else(|| self.session.active().current.url.clone());
-        let mut pairs: Vec<String> = Vec::new();
-        for c in self.form_controls(control) {
-            if c.name.is_empty() || c.disabled {
-                continue;
-            }
-            match &c.kind {
+        let mut form = forms.remove(info.index);
+        // Overlay widget state, matching backend controls by
+        // name + kind + occurrence (document order on both
+        // sides for controls the layout emitted).
+        let widgets = self.form_controls(control);
+        let mut consumed = vec![false; form.controls.len()];
+        let mut submitter: Option<usize> = None;
+        for widget in &widgets {
+            let want_kind = match &widget.kind {
+                ControlKind::Checkbox => Some(FormControlKind::Checkbox),
+                ControlKind::Radio => Some(FormControlKind::Radio),
+                ControlKind::Select { .. } => Some(FormControlKind::Select),
+                ControlKind::TextArea { .. } => Some(FormControlKind::Textarea),
+                ControlKind::Button { submit: true, .. } => Some(FormControlKind::Submit),
+                ControlKind::Text { .. } | ControlKind::Range { .. } | ControlKind::Color => {
+                    Some(FormControlKind::Text)
+                }
+                _ => None,
+            };
+            let Some(want_kind) = want_kind else { continue };
+            let idx = form.controls.iter().enumerate().position(|(i, c)| {
+                !consumed[i]
+                    && c.kind == want_kind
+                    && c.name == widget.name
+                    && (!matches!(
+                        want_kind,
+                        FormControlKind::Checkbox | FormControlKind::Radio
+                    ) || c.value == widget.value)
+            });
+            let Some(idx) = idx else { continue };
+            consumed[idx] = true;
+            match &widget.kind {
                 ControlKind::Checkbox | ControlKind::Radio => {
-                    if c.checked {
-                        pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value)));
+                    form.controls[idx].checked = widget.checked;
+                }
+                ControlKind::Select { options, .. } => {
+                    for opt in form.controls[idx].options.iter_mut() {
+                        opt.selected = options.iter().any(|o| o.value == opt.value && o.selected);
                     }
+                    form.controls[idx].value = widget.value.clone();
                 }
                 ControlKind::Button { .. } => {
-                    if c.key == control.key {
-                        pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value)));
+                    if widget.key == control.key {
+                        submitter = Some(idx);
                     }
                 }
-                ControlKind::File | ControlKind::Progress { .. } | ControlKind::Meter { .. } => {}
-                _ => pairs.push(format!("{}={}", url_encode(&c.name), url_encode(&c.value))),
+                _ => {
+                    form.controls[idx].value = widget.value.clone();
+                }
             }
         }
-        if form.method == "post" {
-            // Urlencoded POST through the engine fetch: cookies,
-            // cache invalidation and redirect method-rewriting
-            // apply as for any navigation. (The widget layer does
-            // not carry enctype yet, so multipart forms send
-            // urlencoded; labeled in README.)
-            let body = pairs.join("&").into_bytes();
-            let request = HttpRequest::post("application/x-www-form-urlencoded", body);
-            let fetched = fetch_request(&action, &request);
-            let (final_url, title) = self.load_fetched(fetched, &action, "Form submission");
-            self.navigate_entry(NavEntry::new(final_url, title));
-            self.finish_load();
+        // Implicit submission (Enter in a text field) activates
+        // the form's default button, as in browsers.
+        if submitter.is_none() && !matches!(control.kind, ControlKind::Button { submit: true, .. })
+        {
+            submitter = form
+                .controls
+                .iter()
+                .position(|c| c.kind == FormControlKind::Submit && !c.disabled);
+        }
+        let problems = form.validate_for_submitter(submitter);
+        if !problems.is_empty() {
+            self.status = format!("Form not submitted: {}", problems.join("; "));
             return;
         }
-        let base = action.split('#').next().unwrap_or(&action);
-        let base = base.split('?').next().unwrap_or(base);
-        let url = if pairs.is_empty() {
-            base.to_string()
-        } else {
-            format!("{}?{}", base, pairs.join("&"))
+        let notes = form.notes.clone();
+        let submission = match form.build_submission(submitter, None) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("Form not submitted: {e}");
+                return;
+            }
         };
-        self.navigate_input(&url);
+        match submission.method {
+            FormMethod::Get => {
+                self.navigate_input(&submission.url);
+            }
+            FormMethod::Post => {
+                let request = HttpRequest::post(
+                    submission
+                        .content_type
+                        .as_deref()
+                        .unwrap_or("application/x-www-form-urlencoded"),
+                    submission.body,
+                );
+                let fetched = fetch_request(&submission.url, &request);
+                let (final_url, title) =
+                    self.load_fetched(fetched, &submission.url, "Form submission");
+                self.navigate_entry(NavEntry::new(final_url, title));
+                self.finish_load();
+            }
+            FormMethod::Dialog => {
+                self.status = "method=dialog forms do not submit; nothing was sent".into();
+                return;
+            }
+        }
+        if let Some(note) = notes.first() {
+            self.status = format!("Submitted. Note: {note}");
+        }
+        self.save_profile();
     }
 
     /// Current value of the focused text control, if any.
@@ -1723,20 +1854,6 @@ impl App {
             Action::SettingsPage => self.navigate_input(InternalPage::Settings.url()),
         }
     }
-}
-
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 fn theme_for(kind: ThemeKind) -> Theme {
@@ -3427,7 +3544,7 @@ fn draw_control(
         ControlKind::Select { .. } => {
             p.rounded_rect(rect, 8.0, field);
             p.border(rect, 8.0, if focused { 2.0 } else { 1.2 }, border);
-            let shown = text.fit(value, 14.0, rect.width() - 44.0);
+            let shown = text.fit(label, 14.0, rect.width() - 44.0);
             text.draw(p, &shown, rect.x() + 12.0, rect.center().y + 5.0, 14.0, ink);
             // Chevron.
             let cx = rect.right() - 18.0;
@@ -4696,7 +4813,7 @@ fn main() {
     loop {
         match window.next_event(Duration::from_millis(200)) {
             Some(Event::Close) => {
-                app.save_profile();
+                app.save_profile_on_exit();
                 break;
             }
             Some(Event::Resize { width, height }) => {
@@ -4784,9 +4901,12 @@ fn main() {
                 } else if app.address_focused {
                     app.address.push_str(&s);
                 } else if let Some(control) = app.focused_control() {
-                    if control.kind.is_text_entry() && !control.disabled {
+                    if control.kind.is_text_entry() && !control.disabled && !control.readonly {
                         let mut value = control.value.clone();
                         value.push_str(&s);
+                        if let Some(max) = control.maxlength {
+                            value = value.chars().take(max).collect();
+                        }
                         app.form_state.set_value(&control.key, value);
                     }
                 } else if app.find_open {
@@ -4849,7 +4969,7 @@ fn main() {
                         } else if app.address_focused {
                             app.address.pop();
                         } else if let Some(control) = app.focused_control() {
-                            if control.kind.is_text_entry() {
+                            if control.kind.is_text_entry() && !control.readonly {
                                 let mut value = control.value.clone();
                                 value.pop();
                                 app.form_state.set_value(&control.key, value);
@@ -4912,8 +5032,9 @@ fn main() {
         }
         if dirty {
             // Persist session/history/bookmarks/settings after
-            // interactions (atomic save; no-op without profile).
-            app.save_profile();
+            // interactions (atomic, throttled; no-op without
+            // profile). Close always saves immediately.
+            app.save_profile_throttled();
             let scale = window.scale_factor();
             let (pw, ph) = (
                 ((w as f32 * scale) as u32).max(1),

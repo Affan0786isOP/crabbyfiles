@@ -11,7 +11,7 @@
 //! - [`playlist`]: playlists and recently-played history.
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
-//! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
+//! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
 //!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
@@ -102,7 +102,10 @@ pub use smart::{
     SmartPlaylist, SmartSort, StatsMap, TrackStats,
 };
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
-pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};
+pub use track::{
+    classify_extension, classify_path, extract_cover_art, format_duration, CoverArt, MediaKind,
+    Track,
+};
 pub use video::{
     looks_like_video_container, open_video, probe_video, VideoAudioInfo, VideoDecoder, VideoInfo,
 };
