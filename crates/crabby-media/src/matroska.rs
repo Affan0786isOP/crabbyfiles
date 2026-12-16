@@ -11,11 +11,19 @@
 //! pixel dimensions, audio sampling rate/channels/bit depth),
 //! Chapters (count, titles, start times), and the first
 //! Cluster's `Timestamp` when present.
+//! [`extract_subtitle_cues`] additionally walks every Cluster's
+//! `SimpleBlock`/`BlockGroup` children and extracts timed cues
+//! from embedded text subtitle tracks (`S_TEXT/UTF8`,
+//! `S_TEXT/ASS`/`S_TEXT/SSA` and the legacy `S_ASS`/`S_SSA`),
+//! including Xiph, fixed-size and EBML lacing. Other subtitle
+//! codecs (bitmap PGS/VobSub/DVB, WebVTT-in-Matroska, Kate...)
+//! are reported as skipped with a reason, never half-decoded.
 //!
-//! What is not: cluster payloads are not demuxed into frames
-//! or samples, and no codec inside the container is decoded.
-//! [`crate::video`] reports Matroska/WebM files as demuxed at
-//! probe level only, with frame decoding honestly unclaimed.
+//! What is not: video/audio cluster payloads are not demuxed
+//! into frames or samples, and no video/audio codec inside the
+//! container is decoded. [`crate::video`] reports
+//! Matroska/WebM files as demuxed at probe level only, with
+//! frame decoding honestly unclaimed.
 //!
 //! Robustness rules, same spirit as the rest of the crate:
 //! every read is bounds-checked, element sizes are capped,
@@ -45,6 +53,16 @@ const MAX_CHAPTER_DEPTH: usize = 4;
 /// Children scanned inside the first Cluster while looking for
 /// its Timestamp (writers put it first; blocks end the search).
 const MAX_CLUSTER_SCAN: usize = 128;
+/// Element budget for a full cluster walk (a feature film has
+/// hundreds of thousands of blocks; the probe budget above is
+/// for the metadata head only).
+const MAX_EXTRACTION_ELEMENTS: usize = 20_000_000;
+/// CodecPrivate retained only for subtitle tracks (the ASS/SSA
+/// script header); anything larger is not a subtitle header.
+const MAX_CODEC_PRIVATE_BYTES: usize = 1024 * 1024;
+/// One subtitle frame's text; ASS lines are far below this.
+const MAX_CUE_BYTES: usize = 64 * 1024;
+const MAX_CUES: usize = 200_000;
 
 // Element IDs (marker bits kept, as stored in the file).
 mod id {
@@ -97,6 +115,12 @@ mod id {
     pub const CLUSTER_TIMESTAMP: u32 = 0xE7;
     pub const SIMPLE_BLOCK: u32 = 0xA3;
     pub const BLOCK_GROUP: u32 = 0xA0;
+    pub const BLOCK: u32 = 0xA1;
+    pub const BLOCK_DURATION: u32 = 0x9B;
+    pub const CODEC_PRIVATE: u32 = 0x63A2;
+    pub const POSITION: u32 = 0xA7;
+    pub const PREV_SIZE: u32 = 0xAB;
+    pub const SILENT_TRACKS: u32 = 0x5854;
     pub const VOID: u32 = 0xEC;
     pub const CRC32: u32 = 0xBF;
 }
@@ -214,6 +238,11 @@ pub struct MatroskaTrack {
     pub hearing_impaired: bool,
     /// Nanoseconds per frame/sample when the writer stored it.
     pub default_duration_ns: Option<u64>,
+    /// Raw `CodecPrivate`, retained only for subtitle tracks
+    /// (for ASS/SSA it is the script header whose `[Events]`
+    /// `Format:` line declares the block field order). Dropped
+    /// for other tracks to keep the probe light.
+    pub codec_private: Option<Vec<u8>>,
     pub video: Option<VideoTrackInfo>,
     pub audio: Option<AudioTrackInfo>,
 }
@@ -458,12 +487,13 @@ struct Header {
 struct Parser<'a> {
     data: &'a [u8],
     elements_seen: usize,
+    max_elements: usize,
 }
 
 impl<'a> Parser<'a> {
     fn count_element(&mut self) -> Result<()> {
         self.elements_seen += 1;
-        if self.elements_seen > MAX_ELEMENTS {
+        if self.elements_seen > self.max_elements {
             return invalid("too many EBML elements");
         }
         Ok(())
@@ -640,6 +670,7 @@ pub fn parse_matroska(data: &[u8]) -> Result<MatroskaInfo> {
     let mut parser = Parser {
         data,
         elements_seen: 0,
+        max_elements: MAX_ELEMENTS,
     };
     let mut acc = Accum::default();
 
@@ -662,36 +693,8 @@ pub fn parse_matroska(data: &[u8]) -> Result<MatroskaInfo> {
         .doc_type
         .ok_or_else(|| MatroskaError::Invalid("EBML header has no DocType".into()))?;
 
-    // Segment: the next non-Void/CRC top-level element.
-    let mut pos = header_end;
-    let (segment_start, segment_end) = loop {
-        if pos >= data.len() {
-            return invalid("no Segment element after the EBML header");
-        }
-        let element = parser.header(pos, data.len())?;
-        match element.id {
-            id::SEGMENT => {
-                // Unknown size, or a size past the buffer (head
-                // window of a large file): clamp to the buffer.
-                let end = match element.size {
-                    Some(size) => element
-                        .body_start
-                        .saturating_add(size as usize)
-                        .min(data.len()),
-                    None => data.len(),
-                };
-                break (element.body_start, end);
-            }
-            id::VOID | id::CRC32 => {
-                pos = parser.body_end(&element, data.len())?;
-            }
-            other => {
-                return invalid(format!(
-                    "expected Segment after EBML header, found element {other:#x}"
-                ));
-            }
-        }
-    };
+    let (segment_start, segment_end, _segment_truncated, _segment_unknown) =
+        find_segment(&mut parser, header_end)?;
 
     scan_segment(&mut parser, segment_start, segment_end, &mut acc)?;
 
@@ -758,6 +761,46 @@ pub fn parse_matroska(data: &[u8]) -> Result<MatroskaInfo> {
         seek_head_present: acc.seek_head_present,
         first_cluster_timestamp_secs: acc.first_cluster_ticks.map(|t| ticks_to_secs(t as f64)),
     })
+}
+
+/// Locate the Segment after the EBML header at `pos` (skipping
+/// Void/CRC). Returns `(body_start, body_end, truncated)`:
+/// unknown size runs to the buffer end, and a known size past
+/// the buffer (head window of a large file) is clamped with
+/// `truncated` set. The fourth value reports an unknown-size
+/// Segment (which legitimately runs to the buffer end).
+fn find_segment(parser: &mut Parser, mut pos: usize) -> Result<(usize, usize, bool, bool)> {
+    let data_len = parser.data.len();
+    loop {
+        if pos >= data_len {
+            return invalid("no Segment element after the EBML header");
+        }
+        let element = parser.header(pos, data_len)?;
+        match element.id {
+            id::SEGMENT => {
+                return Ok(match element.size {
+                    Some(size) => {
+                        let claimed = element.body_start.saturating_add(size as usize);
+                        (
+                            element.body_start,
+                            claimed.min(data_len),
+                            claimed > data_len,
+                            false,
+                        )
+                    }
+                    None => (element.body_start, data_len, false, true),
+                });
+            }
+            id::VOID | id::CRC32 => {
+                pos = parser.body_end(&element, data_len)?;
+            }
+            other => {
+                return invalid(format!(
+                    "expected Segment after EBML header, found element {other:#x}"
+                ));
+            }
+        }
+    }
 }
 
 fn parse_ebml_header(parser: &mut Parser, start: usize, end: usize, acc: &mut Accum) -> Result<()> {
@@ -948,9 +991,14 @@ fn parse_track_entry(
         forced: false,
         hearing_impaired: false,
         default_duration_ns: None,
+        codec_private: None,
         video: None,
         audio: None,
     };
+    // Held aside until the track kind is known (element order
+    // inside a TrackEntry is not guaranteed).
+    let mut codec_private: Option<Vec<u8>> = None;
+    let mut codec_private_oversized = false;
     parser.children(start, end, |p, elem_id, s, e| {
         match elem_id {
             id::TRACK_NUMBER => track.number = p.uint(s, e)?,
@@ -966,6 +1014,14 @@ fn parse_track_entry(
             id::CODEC_ID => track.codec_id = p.string(s, e)?,
             id::CODEC_NAME => track.codec_name = Some(p.string(s, e)?),
             id::DEFAULT_DURATION => track.default_duration_ns = Some(p.uint(s, e)?),
+            id::CODEC_PRIVATE => {
+                if e - s > MAX_CODEC_PRIVATE_BYTES {
+                    codec_private_oversized = true;
+                    codec_private = None;
+                } else {
+                    codec_private = Some(p.data[s..e].to_vec());
+                }
+            }
             id::VIDEO => {
                 let mut video = VideoTrackInfo {
                     pixel_width: 0,
@@ -1011,6 +1067,14 @@ fn parse_track_entry(
         }
         Ok(())
     })?;
+    if track.kind == TrackKind::Subtitle {
+        if codec_private_oversized {
+            return invalid(format!(
+                "subtitle CodecPrivate exceeds {MAX_CODEC_PRIVATE_BYTES} bytes"
+            ));
+        }
+        track.codec_private = codec_private;
+    }
     Ok(track)
 }
 
@@ -1094,6 +1158,709 @@ fn cluster_timestamp(parser: &mut Parser, start: usize, end: usize) -> Option<u6
         }
     }
     None
+}
+
+// ------------------------------------------------------------------
+// Embedded subtitle cue extraction (Cluster walk)
+// ------------------------------------------------------------------
+
+/// One timed cue from an embedded text subtitle track.
+///
+/// `text` is the codec payload text: for `S_TEXT/UTF8` the raw
+/// UTF-8 block text (SRT-style markup such as `<i>` is kept),
+/// for ASS/SSA the event's `Text` field (override tags such as
+/// `{\an8}` and `\N` breaks are kept). Display cleaning lives
+/// in [`crate::subtitles::CueSheet::from_matroska`].
+/// `end_secs` is present only when the muxer stored a
+/// `BlockDuration`; a `SimpleBlock` carries no duration and
+/// none is invented here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatroskaSubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: Option<f64>,
+    pub text: String,
+}
+
+/// Extracted cues for one embedded subtitle track, sorted by
+/// start time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatroskaSubtitleCues {
+    pub track_number: u64,
+    pub codec_id: String,
+    /// Track `DefaultDuration` (ns), when declared; a display
+    /// layer may use it to bound cues that have no explicit end.
+    pub default_duration_ns: Option<u64>,
+    pub cues: Vec<MatroskaSubtitleCue>,
+}
+
+/// An embedded subtitle track whose cues were not extracted,
+/// with the reason (unsupported codec, duplicate track number).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedSubtitleTrack {
+    pub track_number: u64,
+    pub codec_id: String,
+    pub reason: String,
+}
+
+/// Result of [`extract_subtitle_cues`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatroskaSubtitleExtraction {
+    /// One entry per supported subtitle track (possibly with
+    /// zero cues), in track order.
+    pub tracks: Vec<MatroskaSubtitleCues>,
+    /// Subtitle tracks that were listed but not extracted.
+    pub skipped_tracks: Vec<SkippedSubtitleTrack>,
+    /// Blocks/frames dropped instead of shown: invisible-flag
+    /// blocks, empty text, ASS `Comment:` events, and payloads
+    /// that are not valid UTF-8 / do not carry enough ASS fields.
+    pub dropped_cues: usize,
+    /// The buffer ended inside the Segment/Cluster/element
+    /// structure (head window or truncated file); cues found
+    /// before that point are still returned. Structural
+    /// corruption inside a fully-present known-size element is
+    /// an error instead.
+    pub truncated: bool,
+    /// Container duration from the probe, when declared.
+    pub duration_secs: Option<f64>,
+}
+
+impl MatroskaSubtitleExtraction {
+    pub fn track(&self, track_number: u64) -> Option<&MatroskaSubtitleCues> {
+        self.tracks.iter().find(|t| t.track_number == track_number)
+    }
+    pub fn total_cues(&self) -> usize {
+        self.tracks.iter().map(|t| t.cues.len()).sum()
+    }
+}
+
+/// True for the embedded subtitle codecs whose cues
+/// [`extract_subtitle_cues`] extracts: `S_TEXT/UTF8`,
+/// `S_TEXT/ASS`, `S_TEXT/SSA`, and the legacy `S_ASS`/`S_SSA`.
+pub fn embedded_subtitle_codec_supported(codec_id: &str) -> bool {
+    matches!(
+        codec_id,
+        "S_TEXT/UTF8" | "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA"
+    )
+}
+
+fn skipped_reason(codec_id: &str) -> String {
+    match codec_id {
+        "" => "subtitle track declares no CodecID".to_string(),
+        "S_HDMV/PGS" | "S_VOBSUB" | "S_DVBSUB" | "S_BMP" => {
+            format!("{codec_id} is a bitmap subtitle codec; its images are not decoded")
+        }
+        "S_TEXT/WEBVTT" => {
+            "S_TEXT/WEBVTT cues are not extracted yet (sidecar WebVTT is supported)".to_string()
+        }
+        other => format!("{other} embedded subtitles are not extracted yet"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubCodec {
+    Utf8,
+    /// ASS/SSA: comma-field index of `Text` in a block payload
+    /// (`ReadOrder, Layer, Style, ...`) and in a legacy full
+    /// `Dialogue:` payload (`Layer, Start, End, Style, ...`).
+    Ass {
+        block_text_idx: usize,
+        dialogue_text_idx: usize,
+    },
+}
+
+struct TrackPlan {
+    /// Index into `MatroskaSubtitleExtraction::tracks`.
+    index: usize,
+    codec: SubCodec,
+}
+
+/// Derive the ASS/SSA `Text` field indices from the
+/// CodecPrivate script header's `[Events]` `Format:` line.
+/// Block payloads carry `ReadOrder` first, then the Format
+/// fields with `Start`/`End` removed (timing comes from the
+/// block). Without a usable Format line, the conventional
+/// field order is assumed.
+fn ass_text_indices(codec_private: Option<&[u8]>) -> (usize, usize) {
+    // Conventional: block = ReadOrder,Layer,Style,Name,MarginL,
+    // MarginR,MarginV,Effect,Text; dialogue = Layer,Start,End,
+    // Style,Name,MarginL,MarginR,MarginV,Effect,Text.
+    let default = (8, 9);
+    let Some(private) = codec_private else {
+        return default;
+    };
+    let text = String::from_utf8_lossy(private);
+    let mut in_events = false;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        let Some(rest) = line
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("format:"))
+            .map(|_| &line[7..])
+        else {
+            continue;
+        };
+        let fields: Vec<String> = rest
+            .split(',')
+            .map(|f| f.trim().to_ascii_lowercase())
+            .collect();
+        let Some(dialogue_text_idx) = fields.iter().position(|f| f == "text") else {
+            return default;
+        };
+        // Block fields: ReadOrder + Format fields minus Start/End.
+        let mut block_text_idx = 1usize;
+        for field in &fields[..dialogue_text_idx] {
+            if field != "start" && field != "end" {
+                block_text_idx += 1;
+            }
+        }
+        return (block_text_idx, dialogue_text_idx);
+    }
+    default
+}
+
+/// Extract timed cues from every embedded text subtitle track
+/// in a Matroska/WebM buffer, walking all Clusters'
+/// `SimpleBlock`/`BlockGroup` children. Video/audio blocks are
+/// skipped by size; only subtitle payloads are read.
+///
+/// Track metadata comes from [`parse_matroska`], so tracks must
+/// be discoverable by the probe (before the first Cluster, or
+/// via SeekHead) — the layout every real muxer writes.
+/// Unsupported subtitle codecs are reported in
+/// `skipped_tracks`, not treated as errors. Lacing (Xiph,
+/// fixed-size, EBML) is decoded; laced frames of one block
+/// share the block timestamp and duration.
+pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> {
+    let info = parse_matroska(data)?;
+    let mut extraction = MatroskaSubtitleExtraction {
+        tracks: Vec::new(),
+        skipped_tracks: Vec::new(),
+        dropped_cues: 0,
+        truncated: false,
+        duration_secs: info.duration_secs,
+    };
+    let mut plans: std::collections::HashMap<u64, TrackPlan> = std::collections::HashMap::new();
+    for track in info.subtitle_tracks() {
+        if plans.contains_key(&track.number)
+            || extraction
+                .skipped_tracks
+                .iter()
+                .any(|t| t.track_number == track.number)
+        {
+            extraction.skipped_tracks.push(SkippedSubtitleTrack {
+                track_number: track.number,
+                codec_id: track.codec_id.clone(),
+                reason: "duplicate subtitle track number; blocks are ambiguous".to_string(),
+            });
+            continue;
+        }
+        if !embedded_subtitle_codec_supported(&track.codec_id) {
+            extraction.skipped_tracks.push(SkippedSubtitleTrack {
+                track_number: track.number,
+                codec_id: track.codec_id.clone(),
+                reason: skipped_reason(&track.codec_id),
+            });
+            continue;
+        }
+        let codec = if track.codec_id == "S_TEXT/UTF8" {
+            SubCodec::Utf8
+        } else {
+            let (block_text_idx, dialogue_text_idx) =
+                ass_text_indices(track.codec_private.as_deref());
+            SubCodec::Ass {
+                block_text_idx,
+                dialogue_text_idx,
+            }
+        };
+        plans.insert(
+            track.number,
+            TrackPlan {
+                index: extraction.tracks.len(),
+                codec,
+            },
+        );
+        extraction.tracks.push(MatroskaSubtitleCues {
+            track_number: track.number,
+            codec_id: track.codec_id.clone(),
+            default_duration_ns: track.default_duration_ns,
+            cues: Vec::new(),
+        });
+    }
+    if plans.is_empty() {
+        return Ok(extraction);
+    }
+
+    let mut parser = Parser {
+        data,
+        elements_seen: 0,
+        max_elements: MAX_EXTRACTION_ELEMENTS,
+    };
+    // Re-locate the Segment (the probe already validated the
+    // EBML header and DocType).
+    let header = parser.header(0, data.len())?;
+    let header_end = parser.body_end(&header, data.len())?;
+    let (segment_start, segment_end, segment_truncated, segment_unknown) =
+        find_segment(&mut parser, header_end)?;
+    // A known-size Segment fully inside the buffer makes any
+    // structural overrun corruption; an unknown-size or clamped
+    // Segment may simply be a truncated buffer.
+    let may_truncate = segment_truncated || segment_unknown;
+    extraction.truncated = segment_truncated;
+
+    let scale = info.timestamp_scale_ns;
+    let mut pos = segment_start;
+    while pos < segment_end {
+        let element = match parser.header(pos, segment_end) {
+            Ok(element) => element,
+            Err(e) => {
+                if may_truncate {
+                    extraction.truncated = true;
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        if element.id == id::CLUSTER {
+            let (cluster_end, cluster_truncated) = match element.size {
+                Some(size) => {
+                    let claimed = element.body_start.saturating_add(size as usize);
+                    if claimed > segment_end && !may_truncate {
+                        return invalid(format!("Cluster size {size} extends past the Segment"));
+                    }
+                    (claimed.min(segment_end), claimed > segment_end)
+                }
+                None => (segment_end, false),
+            };
+            let (next, truncated) = extract_cluster(
+                &mut parser,
+                element.body_start,
+                cluster_end,
+                element.size.is_some(),
+                cluster_truncated || may_truncate,
+                scale,
+                &plans,
+                &mut extraction,
+            )?;
+            extraction.truncated |= truncated;
+            if truncated {
+                break;
+            }
+            // Unknown-size Cluster: `next` is the first
+            // non-Cluster element, handled by this loop.
+            pos = next;
+            continue;
+        }
+        // Any other Segment child (Info/Tracks/Cues/Tags/...):
+        // skip by size. Unknown size is legal only for
+        // Segment/Cluster.
+        let Some(size) = element.size else {
+            return invalid(format!(
+                "element {:#x} has unknown size (only Segment/Cluster may)",
+                element.id
+            ));
+        };
+        match element.body_start.checked_add(size as usize) {
+            Some(elem_end) if elem_end <= segment_end => pos = elem_end,
+            _ if may_truncate => {
+                extraction.truncated = true;
+                break;
+            }
+            _ => {
+                return invalid(format!(
+                    "element {:#x} size {size} extends past the Segment",
+                    element.id
+                ));
+            }
+        }
+    }
+    for track in &mut extraction.tracks {
+        track
+            .cues
+            .sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+    }
+    Ok(extraction)
+}
+
+/// A cue whose Cluster `Timestamp` has not been applied yet
+/// (the Timestamp element normally comes first, but the spec
+/// order inside a Cluster is not something to rely on).
+struct PendingCue {
+    track_index: usize,
+    rel_ticks: i64,
+    duration_ticks: Option<u64>,
+    text: String,
+}
+
+/// Walk one Cluster body `[start, end)`. For a known-size
+/// Cluster, children run to `end`; for unknown-size, the first
+/// element that is not a Cluster child ends the Cluster and is
+/// returned unconsumed. Returns `(next_pos, truncated)`.
+#[allow(clippy::too_many_arguments)]
+fn extract_cluster(
+    parser: &mut Parser,
+    start: usize,
+    end: usize,
+    known_size: bool,
+    may_truncate: bool,
+    scale_ns: u64,
+    plans: &std::collections::HashMap<u64, TrackPlan>,
+    extraction: &mut MatroskaSubtitleExtraction,
+) -> Result<(usize, bool)> {
+    let mut timestamp_ticks: u64 = 0;
+    let mut pending: Vec<PendingCue> = Vec::new();
+    let mut pos = start;
+    let mut truncated = false;
+    'children: while pos < end {
+        let element = match parser.header(pos, end) {
+            Ok(element) => element,
+            Err(e) => {
+                if may_truncate {
+                    truncated = true;
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        let is_cluster_child = matches!(
+            element.id,
+            id::CLUSTER_TIMESTAMP
+                | id::SIMPLE_BLOCK
+                | id::BLOCK_GROUP
+                | id::POSITION
+                | id::PREV_SIZE
+                | id::SILENT_TRACKS
+                | id::VOID
+                | id::CRC32
+        );
+        if !is_cluster_child {
+            if known_size {
+                // Forward compatibility: skip unknown children
+                // of a known-size Cluster by size (below).
+            } else {
+                // First non-Cluster element ends an
+                // unknown-size Cluster; do not consume it.
+                break 'children;
+            }
+        }
+        let Some(size) = element.size else {
+            return invalid(format!(
+                "element {:#x} inside a Cluster has unknown size",
+                element.id
+            ));
+        };
+        let elem_end = match element.body_start.checked_add(size as usize) {
+            Some(elem_end) if elem_end <= end => elem_end,
+            _ if may_truncate => {
+                truncated = true;
+                break 'children;
+            }
+            _ => {
+                return invalid(format!(
+                    "element {:#x} size {size} extends past its Cluster",
+                    element.id
+                ));
+            }
+        };
+        match element.id {
+            id::CLUSTER_TIMESTAMP => {
+                timestamp_ticks = parser.uint(element.body_start, elem_end)?;
+            }
+            id::SIMPLE_BLOCK => {
+                collect_block(
+                    parser.data,
+                    element.body_start,
+                    elem_end,
+                    None,
+                    plans,
+                    extraction,
+                    &mut pending,
+                )?;
+            }
+            id::BLOCK_GROUP => {
+                let mut blocks: Vec<(usize, usize)> = Vec::new();
+                let mut duration_ticks: Option<u64> = None;
+                parser.children(element.body_start, elem_end, |p, child_id, s, e| {
+                    match child_id {
+                        id::BLOCK => blocks.push((s, e)),
+                        id::BLOCK_DURATION => duration_ticks = Some(p.uint(s, e)?),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                for (s, e) in blocks {
+                    collect_block(
+                        parser.data,
+                        s,
+                        e,
+                        duration_ticks,
+                        plans,
+                        extraction,
+                        &mut pending,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        pos = elem_end;
+    }
+    // Flush pending cues with the Cluster timestamp (0 when the
+    // mandatory Timestamp element was absent, as players assume).
+    for cue in pending {
+        let start_ticks = timestamp_ticks as i128 + cue.rel_ticks as i128;
+        let start_secs = start_ticks as f64 * scale_ns as f64 / 1_000_000_000.0;
+        if !start_secs.is_finite() {
+            return invalid("subtitle cue timestamp is out of range");
+        }
+        let end_secs = match cue.duration_ticks {
+            Some(duration) => {
+                let end = start_secs + duration as f64 * scale_ns as f64 / 1_000_000_000.0;
+                if !end.is_finite() {
+                    return invalid("subtitle cue duration is out of range");
+                }
+                Some(end)
+            }
+            None => None,
+        };
+        if extraction.total_cues() >= MAX_CUES {
+            return invalid(format!("more than {MAX_CUES} embedded subtitle cues"));
+        }
+        extraction.tracks[cue.track_index]
+            .cues
+            .push(MatroskaSubtitleCue {
+                start_secs,
+                end_secs,
+                text: cue.text,
+            });
+    }
+    Ok((if known_size && !truncated { end } else { pos }, truncated))
+}
+
+/// Parse one SimpleBlock/Block payload. Blocks for tracks that
+/// are not supported subtitle tracks are skipped without
+/// reading their payload (video/audio frames, bitmap subs).
+fn collect_block(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    duration_ticks: Option<u64>,
+    plans: &std::collections::HashMap<u64, TrackPlan>,
+    extraction: &mut MatroskaSubtitleExtraction,
+    pending: &mut Vec<PendingCue>,
+) -> Result<()> {
+    let (track_number, mut pos) = read_vint(data, start, end)?;
+    if track_number == 0 {
+        return invalid("block track number is zero");
+    }
+    let Some(plan) = plans.get(&track_number) else {
+        return Ok(());
+    };
+    if end - pos < 3 {
+        return invalid("subtitle block is shorter than its 4-byte header");
+    }
+    let rel_ticks = i16::from_be_bytes([data[pos], data[pos + 1]]) as i64;
+    let flags = data[pos + 2];
+    pos += 3;
+    // Invisible frames must not be displayed.
+    if flags & 0x08 != 0 {
+        extraction.dropped_cues += 1;
+        return Ok(());
+    }
+    for (frame_start, frame_end) in lace_frames(data, pos, end, flags)? {
+        if frame_end - frame_start > MAX_CUE_BYTES {
+            return invalid(format!(
+                "subtitle frame is {} bytes (cap {MAX_CUE_BYTES})",
+                frame_end - frame_start
+            ));
+        }
+        match cue_text(plan.codec, &data[frame_start..frame_end]) {
+            Some(text) => {
+                if pending.len() + extraction.total_cues() >= MAX_CUES {
+                    return invalid(format!("more than {MAX_CUES} embedded subtitle cues"));
+                }
+                pending.push(PendingCue {
+                    track_index: plan.index,
+                    rel_ticks,
+                    duration_ticks,
+                    text,
+                })
+            }
+            None => extraction.dropped_cues += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Read an EBML variable-size integer (marker bit stripped),
+/// returning `(value, next_pos)`.
+fn read_vint(data: &[u8], pos: usize, end: usize) -> Result<(u64, usize)> {
+    let first = *data
+        .get(pos)
+        .filter(|_| pos < end)
+        .ok_or_else(|| MatroskaError::Invalid("truncated variable-size integer".into()))?;
+    if first == 0 {
+        return invalid("variable-size integer starts with a zero byte");
+    }
+    let width = first.leading_zeros() as usize + 1;
+    let next = pos
+        .checked_add(width)
+        .filter(|&n| n <= end && n <= data.len())
+        .ok_or_else(|| MatroskaError::Invalid("truncated variable-size integer".into()))?;
+    let mut value: u64 = (first as u64) & (0xFFu64 >> width);
+    for &b in &data[pos + 1..next] {
+        value = (value << 8) | b as u64;
+    }
+    Ok((value, next))
+}
+
+/// Signed EBML lacing size difference: the unsigned vint value
+/// minus the width's bias `2^(7*width - 1) - 1`.
+fn read_signed_vint(data: &[u8], pos: usize, end: usize) -> Result<(i64, usize)> {
+    let first = *data
+        .get(pos)
+        .filter(|_| pos < end)
+        .ok_or_else(|| MatroskaError::Invalid("truncated lacing size".into()))?;
+    if first == 0 {
+        return invalid("lacing size starts with a zero byte");
+    }
+    let width = first.leading_zeros() as usize + 1;
+    let (value, next) = read_vint(data, pos, end)?;
+    let bias = (1i64 << (7 * width - 1)) - 1;
+    Ok((value as i64 - bias, next))
+}
+
+/// Split a block payload into laced frame ranges. Lacing type
+/// is flags bits 1-2: 0 none, 1 Xiph, 2 fixed-size, 3 EBML.
+/// Malformed size tables are an error, never a guess.
+fn lace_frames(data: &[u8], start: usize, end: usize, flags: u8) -> Result<Vec<(usize, usize)>> {
+    let lacing = (flags >> 1) & 0x03;
+    if lacing == 0 {
+        return Ok(vec![(start, end)]);
+    }
+    if start >= end {
+        return invalid("laced block has no frame-count byte");
+    }
+    let frame_count = data[start] as usize + 1;
+    let mut pos = start + 1;
+    let mut sizes: Vec<usize> = Vec::with_capacity(frame_count);
+    match lacing {
+        1 => {
+            // Xiph: sizes of all but the last frame, each a run
+            // of 255 bytes terminated by a byte below 255.
+            for _ in 0..frame_count - 1 {
+                let mut size: usize = 0;
+                loop {
+                    let byte = *data.get(pos).filter(|_| pos < end).ok_or_else(|| {
+                        MatroskaError::Invalid("truncated Xiph lacing size".into())
+                    })?;
+                    pos += 1;
+                    size += byte as usize;
+                    if byte < 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        2 => {
+            // Fixed-size: the remaining payload splits evenly.
+            let remaining = end - pos;
+            if remaining % frame_count != 0 {
+                return invalid(format!(
+                    "fixed-size lacing: {remaining} payload bytes do not split into {frame_count} frames"
+                ));
+            }
+            let size = remaining / frame_count;
+            return Ok((0..frame_count)
+                .map(|i| (pos + i * size, pos + (i + 1) * size))
+                .collect());
+        }
+        _ => {
+            // EBML: first size unsigned, then signed differences
+            // for all but the first and last frames.
+            if frame_count > 1 {
+                let (first_size, next) = read_vint(data, pos, end)?;
+                pos = next;
+                let mut size = first_size as i128;
+                sizes.push(usize::try_from(size).map_err(|_| {
+                    MatroskaError::Invalid("EBML lacing size is out of range".into())
+                })?);
+                for _ in 0..frame_count - 2 {
+                    let (diff, next) = read_signed_vint(data, pos, end)?;
+                    pos = next;
+                    size += diff as i128;
+                    if size < 0 {
+                        return invalid("EBML lacing size goes negative");
+                    }
+                    sizes.push(usize::try_from(size).map_err(|_| {
+                        MatroskaError::Invalid("EBML lacing size is out of range".into())
+                    })?);
+                }
+            }
+        }
+    }
+    let sized: usize = sizes.iter().sum();
+    let remaining = end - pos;
+    if sized > remaining {
+        return invalid(format!(
+            "lacing sizes sum to {sized} bytes, past the {remaining}-byte block payload"
+        ));
+    }
+    sizes.push(remaining - sized);
+    let mut frames = Vec::with_capacity(frame_count);
+    let mut frame_start = pos;
+    for size in sizes {
+        frames.push((frame_start, frame_start + size));
+        frame_start += size;
+    }
+    Ok(frames)
+}
+
+/// Decode one subtitle frame to its payload text, or `None`
+/// when the frame carries no displayable cue (empty, ASS
+/// `Comment:`, invalid UTF-8, too few ASS fields).
+fn cue_text(codec: SubCodec, frame: &[u8]) -> Option<String> {
+    let raw = std::str::from_utf8(frame).ok()?;
+    let raw = raw.trim_end_matches('\0');
+    let text = match codec {
+        SubCodec::Utf8 => raw.replace("\r\n", "\n").trim().to_string(),
+        SubCodec::Ass {
+            block_text_idx,
+            dialogue_text_idx,
+        } => {
+            let line = raw.trim();
+            let (fields, text_idx) = if let Some(rest) = strip_prefix_ci(line, "dialogue:") {
+                (rest.trim_start(), dialogue_text_idx)
+            } else if strip_prefix_ci(line, "comment:").is_some() {
+                return None;
+            } else {
+                (line, block_text_idx)
+            };
+            // Text is the field at text_idx and keeps any commas.
+            let mut rest = fields;
+            for _ in 0..text_idx {
+                rest = rest.split_once(',')?.1;
+            }
+            rest.trim().to_string()
+        }
+    };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    line.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &line[prefix.len()..])
 }
 
 // ------------------------------------------------------------------
@@ -1184,6 +1951,85 @@ pub(crate) mod test_fixtures {
 
     pub fn track_entry(parts: &[Vec<u8>]) -> Vec<u8> {
         elem(id::TRACK_ENTRY, &concat(parts))
+    }
+
+    pub fn info_elem(scale_ns: u64, duration_ticks: Option<f64>) -> Vec<u8> {
+        let mut parts = vec![uint_elem(id::TIMESTAMP_SCALE, scale_ns)];
+        if let Some(duration) = duration_ticks {
+            parts.push(f64_elem(id::DURATION, duration));
+        }
+        elem(id::INFO, &concat(&parts))
+    }
+
+    pub fn subtitle_track_entry(
+        number: u64,
+        codec_id: &str,
+        language: &str,
+        codec_private: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut parts = vec![
+            uint_elem(id::TRACK_NUMBER, number),
+            uint_elem(id::TRACK_TYPE, 17),
+            str_elem(id::LANGUAGE, language),
+            str_elem(id::CODEC_ID, codec_id),
+        ];
+        if let Some(private) = codec_private {
+            parts.push(elem(id::CODEC_PRIVATE, private));
+        }
+        track_entry(&parts)
+    }
+
+    /// Block/SimpleBlock payload: track vint, int16 relative
+    /// timecode, flags, frame bytes.
+    pub fn block_payload(track: u64, rel_ticks: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(track < 127, "fixture tracks use a 1-byte vint");
+        let mut out = vec![0x80 | track as u8];
+        out.extend(rel_ticks.to_be_bytes());
+        out.push(flags);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub fn simple_block(track: u64, rel_ticks: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        elem(
+            id::SIMPLE_BLOCK,
+            &block_payload(track, rel_ticks, flags, payload),
+        )
+    }
+
+    pub fn block_group(
+        track: u64,
+        rel_ticks: i16,
+        flags: u8,
+        payload: &[u8],
+        duration_ticks: Option<u64>,
+    ) -> Vec<u8> {
+        let mut parts = vec![elem(
+            id::BLOCK,
+            &block_payload(track, rel_ticks, flags, payload),
+        )];
+        if let Some(duration) = duration_ticks {
+            parts.push(uint_elem(id::BLOCK_DURATION, duration));
+        }
+        elem(id::BLOCK_GROUP, &concat(&parts))
+    }
+
+    pub fn tracks_elem(entries: &[Vec<u8>]) -> Vec<u8> {
+        elem(id::TRACKS, &concat(entries))
+    }
+
+    pub fn cluster(timestamp_ticks: u64, children: &[Vec<u8>]) -> Vec<u8> {
+        let mut parts = vec![uint_elem(id::CLUSTER_TIMESTAMP, timestamp_ticks)];
+        parts.extend(children.iter().cloned());
+        elem(id::CLUSTER, &concat(&parts))
+    }
+
+    /// EBML header + Segment wrapping the given Segment children.
+    pub fn mkv(segment_children: &[Vec<u8>]) -> Vec<u8> {
+        concat(&[
+            ebml_header("matroska"),
+            elem(id::SEGMENT, &concat(segment_children)),
+        ])
     }
 
     /// Multi-track Matroska sample: H.264 video, AAC + AC-3
@@ -1624,6 +2470,340 @@ mod tests {
             let mut corrupted = file.clone();
             corrupted[pos] ^= 0xFF;
             let _ = parse_matroska(&corrupted);
+        }
+    }
+
+    #[test]
+    fn extract_utf8_cues_block_group_and_simple_block() {
+        let tracks = elem(
+            id::TRACKS,
+            &concat(&[
+                track_entry(&[
+                    uint_elem(id::TRACK_NUMBER, 1),
+                    uint_elem(id::TRACK_TYPE, 1),
+                    str_elem(id::CODEC_ID, "V_MPEG4/ISO/AVC"),
+                    // CodecPrivate on a video track is not retained.
+                    elem(id::CODEC_PRIVATE, &[1, 2, 3, 4]),
+                ]),
+                subtitle_track_entry(2, "S_TEXT/UTF8", "eng", None),
+            ]),
+        );
+        let file = mkv(&[
+            info_elem(1_000_000, Some(20_000.0)),
+            tracks,
+            cluster(
+                1_000,
+                &[
+                    // Video block: skipped by track, payload unread.
+                    simple_block(1, 0, 0x80, &[0xDE, 0xAD, 0xBE, 0xEF]),
+                    block_group(2, 500, 0, b"Hello <i>harbor</i>", Some(1_500)),
+                    simple_block(2, 3_000, 0, b"Second line\r\ntwo rows"),
+                ],
+            ),
+            cluster(
+                10_000,
+                &[block_group(2, -500, 0, "Third cue".as_bytes(), Some(1_000))],
+            ),
+        ]);
+        let info = parse_matroska(&file).unwrap();
+        assert!(info.tracks[0].codec_private.is_none());
+        let extraction = extract_subtitle_cues(&file).unwrap();
+        assert!(!extraction.truncated);
+        assert_eq!(extraction.dropped_cues, 0);
+        assert!(extraction.skipped_tracks.is_empty());
+        assert_eq!(extraction.duration_secs, Some(20.0));
+        let cues = &extraction.track(2).unwrap().cues;
+        assert_eq!(cues.len(), 3);
+        // Raw payload text: markup kept at this layer.
+        assert_eq!(cues[0].text, "Hello <i>harbor</i>");
+        assert_eq!(cues[0].start_secs, 1.5);
+        assert_eq!(cues[0].end_secs, Some(3.0));
+        assert_eq!(cues[1].text, "Second line\ntwo rows");
+        assert_eq!(cues[1].start_secs, 4.0);
+        // SimpleBlock carries no duration; none is invented.
+        assert_eq!(cues[1].end_secs, None);
+        // Negative relative timecode against the Cluster time.
+        assert_eq!(cues[2].start_secs, 9.5);
+        assert_eq!(cues[2].end_secs, Some(10.5));
+    }
+
+    #[test]
+    fn extract_ass_cues_use_codec_private_format() {
+        // Non-default Format order (no Name/Margins/Effect):
+        // block = ReadOrder,Layer,Style,Text.
+        let private = b"[Script Info]\nTitle: T\n\n[Events]\n\
+                        Format: Layer, Start, End, Style, Text\n";
+        let tracks = elem(
+            id::TRACKS,
+            &concat(&[
+                subtitle_track_entry(1, "S_TEXT/ASS", "jpn", Some(private)),
+                subtitle_track_entry(2, "S_ASS", "eng", None),
+            ]),
+        );
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            tracks,
+            cluster(
+                0,
+                &[
+                    block_group(
+                        1,
+                        1_000,
+                        0,
+                        b"0,0,Default,{\\an8}ASS hello, world\\Nsecond row",
+                        Some(1_500),
+                    ),
+                    // Legacy full Dialogue line (default field order).
+                    block_group(
+                        2,
+                        2_000,
+                        0,
+                        b"Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Legacy, line",
+                        Some(1_000),
+                    ),
+                    block_group(
+                        1,
+                        4_000,
+                        0,
+                        b"Comment: 0,0:00:04.00,0:00:05.00,Default,not shown",
+                        Some(1_000),
+                    ),
+                ],
+            ),
+        ]);
+        let info = parse_matroska(&file).unwrap();
+        assert_eq!(info.tracks[0].codec_private.as_deref(), Some(&private[..]));
+        let extraction = extract_subtitle_cues(&file).unwrap();
+        let ass = &extraction.track(1).unwrap().cues;
+        assert_eq!(ass.len(), 1, "Comment event dropped: {ass:?}");
+        assert_eq!(ass[0].text, "{\\an8}ASS hello, world\\Nsecond row");
+        assert_eq!(ass[0].start_secs, 1.0);
+        assert_eq!(ass[0].end_secs, Some(2.5));
+        let legacy = &extraction.track(2).unwrap().cues;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].text, "Legacy, line");
+        assert_eq!(extraction.dropped_cues, 1);
+    }
+
+    #[test]
+    fn extract_laced_subtitle_blocks() {
+        let tracks = elem(
+            id::TRACKS,
+            &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+        );
+        // Xiph lacing (flags 0x02): 2 frames, first size 3.
+        let xiph = [1u8, 3, b'a', b'b', b'c', b'd', b'e'];
+        // Fixed-size lacing (flags 0x04): 2 frames of 2 bytes.
+        let fixed = [1u8, b'f', b'g', b'h', b'i'];
+        // EBML lacing (flags 0x06): 3 frames sized 5, 3, rest;
+        // first size vint 0x85, diff -2 as signed vint 0xBD
+        // (bias 63: 0x80 | (63 - 2)).
+        let ebml = [
+            2u8, 0x85, 0xBD, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'0',
+        ];
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            tracks,
+            cluster(
+                0,
+                &[
+                    block_group(1, 1_000, 0x02, &xiph, Some(500)),
+                    block_group(1, 2_000, 0x04, &fixed, Some(500)),
+                    block_group(1, 3_000, 0x06, &ebml, Some(500)),
+                ],
+            ),
+        ]);
+        let extraction = extract_subtitle_cues(&file).unwrap();
+        let texts: Vec<&str> = extraction
+            .track(1)
+            .unwrap()
+            .cues
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(texts, ["abc", "de", "fg", "hi", "12345", "678", "90"]);
+        // Laced frames share the block timestamp and duration.
+        let cues = &extraction.track(1).unwrap().cues;
+        assert_eq!(cues[0].start_secs, cues[1].start_secs);
+        assert_eq!(cues[4].end_secs, Some(3.5));
+
+        // Lacing sizes past the payload are an error, not garbage.
+        let bad_tracks = elem(
+            id::TRACKS,
+            &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+        );
+        let bad = mkv(&[
+            info_elem(1_000_000, None),
+            bad_tracks,
+            cluster(0, &[simple_block(1, 0, 0x02, &[1, 200, b'x'])]),
+        ]);
+        assert!(extract_subtitle_cues(&bad).is_err());
+        // Fixed-size lacing that does not split evenly errors.
+        let bad2 = mkv(&[
+            info_elem(1_000_000, None),
+            elem(
+                id::TRACKS,
+                &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+            ),
+            cluster(0, &[simple_block(1, 0, 0x04, &[1, b'x', b'y', b'z'])]),
+        ]);
+        assert!(extract_subtitle_cues(&bad2).is_err());
+    }
+
+    #[test]
+    fn extract_skips_unsupported_codecs_and_drops_bad_cues() {
+        let tracks = elem(
+            id::TRACKS,
+            &concat(&[
+                subtitle_track_entry(1, "S_HDMV/PGS", "eng", None),
+                subtitle_track_entry(2, "S_TEXT/WEBVTT", "eng", None),
+                subtitle_track_entry(3, "S_TEXT/UTF8", "spa", None),
+            ]),
+        );
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            tracks,
+            cluster(
+                0,
+                &[
+                    simple_block(1, 0, 0, &[0x16, 0x00, 0xFF]),
+                    simple_block(2, 0, 0, b"WEBVTT cue payload"),
+                    block_group(3, 1_000, 0, "Hola".as_bytes(), Some(1_000)),
+                    // Invisible, empty, and invalid-UTF-8 cues drop.
+                    simple_block(3, 2_000, 0x08, b"hidden"),
+                    simple_block(3, 3_000, 0, b"   "),
+                    simple_block(3, 4_000, 0, &[0xFF, 0xFE, 0x41]),
+                ],
+            ),
+        ]);
+        let extraction = extract_subtitle_cues(&file).unwrap();
+        assert_eq!(extraction.tracks.len(), 1);
+        assert_eq!(extraction.track(3).unwrap().cues.len(), 1);
+        assert_eq!(extraction.dropped_cues, 3);
+        assert_eq!(extraction.skipped_tracks.len(), 2);
+        assert!(extraction.skipped_tracks[0].reason.contains("bitmap"));
+        assert!(extraction.skipped_tracks[1].reason.contains("WebVTT"));
+        assert!(embedded_subtitle_codec_supported("S_TEXT/SSA"));
+        assert!(!embedded_subtitle_codec_supported("S_VOBSUB"));
+    }
+
+    #[test]
+    fn extract_unknown_size_cluster_then_next_cluster() {
+        let tracks = elem(
+            id::TRACKS,
+            &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+        );
+        let unknown_cluster = elem_raw_size(
+            id::CLUSTER,
+            &[0xFF],
+            &concat(&[
+                uint_elem(id::CLUSTER_TIMESTAMP, 0),
+                block_group(1, 1_000, 0, b"first", Some(1_000)),
+            ]),
+        );
+        let segment = elem_raw_size(
+            id::SEGMENT,
+            &[0xFF],
+            &concat(&[
+                info_elem(1_000_000, None),
+                tracks,
+                unknown_cluster,
+                cluster(5_000, &[block_group(1, 0, 0, b"second", Some(1_000))]),
+            ]),
+        );
+        let file = concat(&[ebml_header("matroska"), segment]);
+        let extraction = extract_subtitle_cues(&file).unwrap();
+        assert!(!extraction.truncated);
+        let cues = &extraction.track(1).unwrap().cues;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "first");
+        assert_eq!(cues[1].text, "second");
+        assert_eq!(cues[1].start_secs, 5.0);
+    }
+
+    #[test]
+    fn extract_truncated_buffer_returns_partial_cues() {
+        let tracks = elem(
+            id::TRACKS,
+            &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+        );
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            tracks,
+            cluster(0, &[block_group(1, 1_000, 0, b"kept", Some(1_000))]),
+            cluster(
+                5_000,
+                &[block_group(1, 0, 0, b"cut off mid-block", Some(1_000))],
+            ),
+        ]);
+        let cut = &file[..file.len() - 5];
+        let extraction = extract_subtitle_cues(cut).unwrap();
+        assert!(extraction.truncated);
+        let cues = &extraction.track(1).unwrap().cues;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "kept");
+
+        // Corruption inside a fully-present known-size Cluster
+        // (block claiming past the Cluster) is an error.
+        let lying_block = elem_raw_size(
+            id::SIMPLE_BLOCK,
+            &size_bytes(500),
+            &block_payload(1, 0, 0, b"hi"),
+        );
+        let corrupt = mkv(&[
+            info_elem(1_000_000, None),
+            elem(
+                id::TRACKS,
+                &subtitle_track_entry(1, "S_TEXT/UTF8", "eng", None),
+            ),
+            elem(
+                id::CLUSTER,
+                &concat(&[uint_elem(id::CLUSTER_TIMESTAMP, 0), lying_block]),
+            ),
+        ]);
+        assert!(extract_subtitle_cues(&corrupt).is_err());
+    }
+
+    /// Real-muxer cross-check. Fixture provenance: generated
+    /// 2026-12-16 with ffmpeg 8.1.2 from a 3-cue SRT and a
+    /// 2-cue ASS (`ffmpeg -i subs.srt -i subs.ass -map 0:s
+    /// -map 1:s -c:s copy subs-ffmpeg.mkv`); expected times
+    /// below are ffprobe's packet pts/duration for that file.
+    #[test]
+    fn extract_ffmpeg_fixture_matches_ffprobe() {
+        let data = include_bytes!("../tests/fixtures/subs-ffmpeg.mkv");
+        let info = parse_matroska(data).unwrap();
+        let subs: Vec<_> = info.subtitle_tracks().collect();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].codec_id, "S_TEXT/UTF8");
+        assert_eq!(subs[1].codec_id, "S_TEXT/ASS");
+        assert!(subs[1].codec_private.is_some());
+
+        let extraction = extract_subtitle_cues(data).unwrap();
+        assert!(!extraction.truncated);
+        assert_eq!(extraction.dropped_cues, 0);
+        let srt = &extraction.track(subs[0].number).unwrap().cues;
+        assert_eq!(srt.len(), 3);
+        assert_eq!(
+            (srt[0].start_secs, srt[0].end_secs),
+            (0.5, Some(2.0)),
+            "ffprobe pts 0.500 duration 1.500"
+        );
+        assert_eq!(srt[0].text, "Hello <i>harbor</i>");
+        assert_eq!((srt[1].start_secs, srt[1].end_secs), (3.0, Some(4.25)));
+        assert_eq!(srt[1].text, "Second line\ntwo rows");
+        assert_eq!((srt[2].start_secs, srt[2].end_secs), (5.0, Some(6.0)));
+
+        let ass = &extraction.track(subs[1].number).unwrap().cues;
+        assert_eq!(ass.len(), 2);
+        assert_eq!((ass[0].start_secs, ass[0].end_secs), (1.0, Some(2.5)));
+        assert_eq!(ass[0].text, "{\\an8}ASS hello, world\\Nsecond row");
+        assert_eq!((ass[1].start_secs, ass[1].end_secs), (4.0, Some(5.0)));
+        assert_eq!(ass[1].text, "ASS second");
+
+        // Every prefix is safe (Ok partial or Err, never panic).
+        for cut in 0..=data.len() {
+            let _ = extract_subtitle_cues(&data[..cut]);
         }
     }
 

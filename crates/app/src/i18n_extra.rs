@@ -85,6 +85,7 @@ pub(crate) const EXTRA_STRINGS: &[(&str, [&str; 5])] = &[
     ("menu.extract_to", ["{name}/ में निकालें", "Extrair para {name}/", "解压到 {name}/", "{name}/에 압축 풀기", "Estrai in {name}/"]),
     ("menu.compress_zip", ["ZIP में संपीड़ित करें", "Comprimir para ZIP", "压缩为 ZIP", "ZIP으로 압축", "Comprimi in ZIP"]),
     ("menu.compress_targz", ["TAR.GZ में संपीड़ित करें", "Comprimir para TAR.GZ", "压缩为 TAR.GZ", "TAR.GZ로 압축", "Comprimi in TAR.GZ"]),
+    ("menu.compress_7z", ["7Z में संपीड़ित करें", "Comprimir para 7Z", "压缩为 7Z", "7Z로 압축", "Comprimi in 7Z"]),
     ("status.path_copied", ["पथ कॉपी हुआ", "Caminho copiado", "路径已复制", "경로 복사됨", "Percorso copiato"]),
     ("status.name_copied", ["नाम कॉपी हुआ", "Nome copiado", "名称已复制", "이름 복사됨", "Nome copiato"]),
     ("status.refreshed", ["ताज़ा हुआ", "Atualizado", "已刷新", "새로 고침됨", "Aggiornato"]),

@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 
 use crate::datetime::{DateTime, TimeZone, TzKind, Weekday};
 use crate::ics::{format_rrule, parse_rrule};
-use crate::model::{Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction};
+use crate::model::{
+    Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderTrigger,
+};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -263,12 +265,30 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             ));
         }
         for reminder in &event.reminders {
-            out.push_str(&format!(
-                "reminder\t{}\t{}\t{}\n",
-                escape(&event.id),
-                reminder.minutes_before,
-                reminder.action.ics_name(),
-            ));
+            match &reminder.trigger {
+                // Relative keeps the original v1 record shape.
+                ReminderTrigger::Relative { minutes_before } => {
+                    out.push_str(&format!(
+                        "reminder\t{}\t{}\t{}\n",
+                        escape(&event.id),
+                        minutes_before,
+                        reminder.action.ics_name(),
+                    ));
+                }
+                // Absolute: wall epoch seconds (in its own zone,
+                // stored alongside like event times) + zone + action.
+                ReminderTrigger::Absolute { at, timezone } => {
+                    out.push_str(&format!(
+                        "reminder-absolute\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                        escape(&event.id),
+                        at.epoch_seconds_as_utc(),
+                        tz_kind_name(timezone.kind),
+                        timezone.offset_minutes,
+                        escape(&timezone.id),
+                        reminder.action.ics_name(),
+                    ));
+                }
+            }
         }
         for attendee in &event.attendees {
             out.push_str(&format!(
@@ -464,7 +484,52 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .unwrap()
                     .reminders
                     .push(Reminder {
-                        minutes_before,
+                        trigger: ReminderTrigger::Relative { minutes_before },
+                        action,
+                    });
+            }
+            "reminder-absolute" if fields.len() == 7 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], "absolute reminder time").map_err(&at)?;
+                // Same legacy "named" re-resolution as event zones.
+                let kind = match fields[3] {
+                    "utc" => TzKind::Utc,
+                    "fixed" => TzKind::FixedOffset,
+                    "floating" => TzKind::Floating,
+                    "named-resolved" => TzKind::NamedResolved,
+                    "named" => TimeZone::named(unescape(fields[5]).map_err(&at)?).kind,
+                    other => {
+                        return Err(at(fmt_err(format!(
+                            "bad absolute reminder timezone kind {other:?}"
+                        ))))
+                    }
+                };
+                let offset_minutes =
+                    parse_i64(fields[4], "absolute reminder timezone offset").map_err(&at)?;
+                if !(-24 * 60..=24 * 60).contains(&offset_minutes) {
+                    return Err(at(fmt_err(format!(
+                        "absolute reminder timezone offset out of range: {offset_minutes}"
+                    ))));
+                }
+                let action = match fields[6] {
+                    "DISPLAY" | "EMAIL" | "AUDIO" => ReminderAction::from_ics_name(fields[6]),
+                    other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
+                };
+                store
+                    .events
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .reminders
+                    .push(Reminder {
+                        trigger: ReminderTrigger::Absolute {
+                            at: when,
+                            timezone: TimeZone {
+                                id: unescape(fields[5]).map_err(&at)?,
+                                offset_minutes: offset_minutes as i32,
+                                kind,
+                            },
+                        },
                         action,
                     });
             }
@@ -643,8 +708,17 @@ mod tests {
         event.reminders = vec![
             Reminder::display(15),
             Reminder {
-                minutes_before: -5,
+                trigger: ReminderTrigger::Relative { minutes_before: -5 },
                 action: ReminderAction::Email,
+            },
+            // Absolute trigger in its own zone (with seconds)
+            // survives the store round-trip exactly.
+            Reminder {
+                trigger: ReminderTrigger::Absolute {
+                    at: dt(2027, 1, 29, 9, 15).add_seconds(30),
+                    timezone: TimeZone::named("America/New_York"),
+                },
+                action: ReminderAction::Audio,
             },
         ];
         event.attendees = vec!["a@example.com".into(), "B\tC".into()];

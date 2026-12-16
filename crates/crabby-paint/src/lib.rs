@@ -10,12 +10,19 @@
 //!
 //! Layer masks, 12 blend modes, brush dynamics (pressure/velocity/
 //! taper/stabilizer) and gradient fills live in `document`/`paint_ops`;
-//! the text tool (`text_tool`) rasterizes typed text into the
-//! active layer with the suite text engine; the layered
-//! `.crabbypaint` project format lives in `project`
-//! (PNG/BMP export still flattens, honestly labelled in the GUI).
-//! Honest limits: committed text is pixels, not an editable
-//! text layer, adjustments are destructive (undoable), PNG
+//! the text tool (`text_tool`) commits typed text as retained,
+//! re-editable text objects on the active layer (content,
+//! position, family/size/bold/colour plus a glyph raster
+//! rendered from that model), in the family the font picker
+//! (`font_picker`) selected from the system catalog; flatten
+//! composites them over their layer, merge-down bakes them
+//! into pixels. The layered `.crabbypaint` project format
+//! (v2, v1 still readable) lives in `project` and persists
+//! text objects; PNG/BMP export still flattens, honestly
+//! labelled in the GUI.
+//! Honest limits: no IME composition, bold is synthetic,
+//! brush/eraser paint beneath text objects and adjustments
+//! do not affect them, adjustments are destructive (undoable), PNG
 //! export uses the shared suite-ui encoder (filtered,
 //! compressed), and the agent API is a library facade, not a
 //! network endpoint.
@@ -23,6 +30,7 @@
 pub mod agent;
 pub mod canvas;
 pub mod document;
+pub mod font_picker;
 pub mod paint_ops;
 pub mod project;
 pub mod text_tool;
@@ -33,7 +41,10 @@ pub use canvas::{
     blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
     rgb_to_hsv, Canvas, History,
 };
-pub use document::{blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection};
+pub use document::{
+    blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection, TextObject,
+};
+pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
 pub use paint_ops::{
     gradient_color, gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer,
     StrokePoint,
@@ -41,7 +52,8 @@ pub use paint_ops::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 pub use text_tool::{
-    clamp_text_size, commit_entry, measure_entry, rasterize_entry, TextEntry, TEXT_MAX_CHARS,
+    clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
+    make_text_object_ui_font, measure_entry, rasterize_entry, TextEntry, TEXT_MAX_CHARS,
     TEXT_SIZE_MAX, TEXT_SIZE_MIN,
 };
 

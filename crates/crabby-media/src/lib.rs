@@ -12,6 +12,7 @@
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
+//!   embedded Matroska text-subtitle cue extraction,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
 //!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
@@ -47,8 +48,10 @@
 //! decodable audio track (PCM/ADPCM/MP3) plays through the same
 //! engine. Inter-frame codecs (H.264 etc.) are indexed only and
 //! say so. Matroska/WebM ([`matroska`]) demux at probe level:
-//! container/track/chapter/duration metadata is real, cluster
-//! payloads are not extracted and no enclosed codec decodes. Session state (playlists, recent, queue/position, volume,
+//! container/track/chapter/duration metadata is real and
+//! embedded text subtitle cues are extracted from Clusters,
+//! but video/audio frames are not extracted and no enclosed
+//! video/audio codec decodes. Session state (playlists, recent, queue/position, volume,
 //! shuffle/repeat) persists locally via [`persist`]. The demo catalog keeps [`player::StubOutput`]; real
 //! folders use the engine. The binary (`src/main.rs`) renders the library +
 //! now-playing UI (with decoded waveform) over the demo catalog,
@@ -93,8 +96,10 @@ pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use matroska::{
-    codec_label as matroska_codec_label, looks_like_ebml, parse_matroska, Chapter, DocType,
-    MatroskaError, MatroskaInfo, MatroskaTrack, TrackKind as MatroskaTrackKind,
+    codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_subtitle_cues,
+    looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError, MatroskaInfo,
+    MatroskaSubtitleCue, MatroskaSubtitleCues, MatroskaSubtitleExtraction, MatroskaTrack,
+    SkippedSubtitleTrack, TrackKind as MatroskaTrackKind,
 };
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,
@@ -114,7 +119,9 @@ pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
     SmartPlaylist, SmartSort, StatsMap, TrackStats,
 };
-pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
+pub use subtitles::{
+    load_embedded_cues, Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack,
+};
 pub use track::{
     classify_extension, classify_path, extract_cover_art, format_duration, CoverArt, MediaKind,
     Track,

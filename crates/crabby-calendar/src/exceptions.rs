@@ -171,6 +171,12 @@ pub fn detach_occurrence(
     }
     if let Some(reminders) = edit.reminders {
         detached.reminders = reminders;
+    } else {
+        // Absolute triggers name one instant on the series
+        // component and fire once; copying one onto the detached
+        // occurrence would make it fire twice. They stay with the
+        // series (an explicit edit.reminders can still set one).
+        detached.reminders.retain(|r| !r.is_absolute());
     }
     let problems = detached.validate();
     if !problems.is_empty() {
@@ -248,6 +254,7 @@ pub fn excluded_occurrences(store: &CalendarStore, series_id: &str) -> Result<Ve
 mod tests {
     use super::*;
     use crate::datetime::Date;
+    use crate::datetime::TimeZone;
     use crate::model::{Calendar, Frequency, RecurrenceRule, Reminder};
 
     fn dt(day: u32, h: u32, min: u32) -> DateTime {
@@ -320,6 +327,39 @@ mod tests {
         let due = store.reminders_between(dt(21, 0, 0), dt(22, 0, 0));
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].trigger, dt(21, 10, 50));
+    }
+
+    #[test]
+    fn detach_keeps_absolute_reminder_on_series_only() {
+        // The absolute alarm names one instant on the series;
+        // detaching an occurrence must not copy it (that would
+        // fire it twice). Relative reminders follow the copy.
+        let mut store = standup_store();
+        let absolute = Reminder::display_at(dt(14, 9, 0), TimeZone::floating());
+        store.events[0].reminders.push(absolute.clone());
+        detach_occurrence(
+            &mut store,
+            "standup",
+            dt(21, 9, 30),
+            "standup-2026-12-21",
+            OccurrenceEdit::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.event("standup-2026-12-21").unwrap().reminders,
+            vec![Reminder::display(10)]
+        );
+        assert!(store
+            .event("standup")
+            .unwrap()
+            .reminders
+            .contains(&absolute));
+        // Across the whole series the absolute alarm fires once.
+        let due = store.reminders_between(
+            dt(1, 0, 0),
+            DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0),
+        );
+        assert_eq!(due.iter().filter(|r| r.absolute).count(), 1, "{due:?}");
     }
 
     #[test]

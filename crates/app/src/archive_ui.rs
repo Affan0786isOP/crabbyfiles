@@ -2,7 +2,7 @@
 //! single-file gzip/xz/bzip2/zstd to browse it as a virtual folder,
 //! extract selected items or everything (here, or into a named
 //! folder), open a file inside via a temp copy, and compress the
-//! current selection to ZIP or TAR.GZ from the context menu. All
+//! current selection to ZIP, TAR.GZ, or 7Z from the context menu. All
 //! codecs are our own core implementations (`crabby_core::archive` and
 //! friends); std-only, no dependencies above the OS.
 //!
@@ -21,6 +21,7 @@ use crabby_core::archive::{
     read_archive_entry, write_contained_file, ArchiveEntry, ArchiveFormat, ExtractionBudget,
     ZipWriter,
 };
+use crabby_core::sevenzip::SevenZipWriter;
 use crabby_core::tar::{gzip, TarWriter};
 
 /// Largest archive we will load into memory for browsing.
@@ -307,6 +308,43 @@ pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, S
     std::fs::write(dest, gzip(&writer.finish(), 0, None))
         .map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(count)
+}
+
+/// Compress `paths` into a new 7Z at `dest` (one solid folder,
+/// Deflate-coded when that shrinks it; see core's SevenZipWriter).
+pub(crate) fn compress_7z(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
+    let items = collect_for_compress(paths)?;
+    let mut writer = SevenZipWriter::new();
+    for (arc, src, is_dir) in &items {
+        if *is_dir {
+            writer.add_dir(arc);
+        } else {
+            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            writer.add_file(arc, &bytes);
+        }
+    }
+    let count = items.len();
+    std::fs::write(dest, writer.finish(true)).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(count)
+}
+
+/// Which container the context-menu / command-palette compress
+/// actions write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompressFormat {
+    Zip,
+    TarGz,
+    SevenZip,
+}
+
+impl CompressFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            CompressFormat::Zip => ".zip",
+            CompressFormat::TarGz => ".tar.gz",
+            CompressFormat::SevenZip => ".7z",
+        }
+    }
 }
 
 // ---- extract -------------------------------------------------------------
@@ -785,9 +823,9 @@ impl App {
         }
     }
 
-    /// Compress the current local selection to ZIP or TAR.GZ beside
-    /// the selection.
-    pub(crate) fn compress_selected(&mut self, tar_gz: bool) {
+    /// Compress the current local selection to ZIP, TAR.GZ, or 7Z
+    /// beside the selection.
+    pub(crate) fn compress_selected(&mut self, format: CompressFormat) {
         let selected = self.selected_entries();
         if selected.is_empty() {
             self.tab().status = crate::i18n::t("archive.select_compress");
@@ -800,11 +838,11 @@ impl App {
             crate::i18n::t("archive.default_name")
         };
         let dir = self.tab_ref().current.clone();
-        let dest = unique_path(&dir, &stem, if tar_gz { ".tar.gz" } else { ".zip" });
-        let result = if tar_gz {
-            compress_tar_gz(&paths, &dest)
-        } else {
-            compress_zip(&paths, &dest)
+        let dest = unique_path(&dir, &stem, format.extension());
+        let result = match format {
+            CompressFormat::Zip => compress_zip(&paths, &dest),
+            CompressFormat::TarGz => compress_tar_gz(&paths, &dest),
+            CompressFormat::SevenZip => compress_7z(&paths, &dest),
         };
         match result {
             Ok(count) => {
@@ -1316,12 +1354,13 @@ mod tests {
         let loose = dir.join("loose.md");
         std::fs::write(&loose, b"# hi").unwrap();
 
-        for tar_gz in [false, true] {
-            let dest = dir.join(if tar_gz { "out.tar.gz" } else { "out.zip" });
-            let count = if tar_gz {
-                compress_tar_gz(&[src.clone(), loose.clone()], &dest).unwrap()
-            } else {
-                compress_zip(&[src.clone(), loose.clone()], &dest).unwrap()
+        for (tag, ext) in [("zip", "out.zip"), ("tar", "out.tar.gz"), ("7z", "out.7z")] {
+            let dest = dir.join(ext);
+            let paths = [src.clone(), loose.clone()];
+            let count = match tag {
+                "tar" => compress_tar_gz(&paths, &dest).unwrap(),
+                "7z" => compress_7z(&paths, &dest).unwrap(),
+                _ => compress_zip(&paths, &dest).unwrap(),
             };
             assert_eq!(count, 5); // proj, proj/a.txt, proj/sub, proj/sub/b.txt, loose.md
             let data = std::fs::read(&dest).unwrap();
@@ -1332,7 +1371,7 @@ mod tests {
             assert_eq!(names, ["proj", "loose.md"]);
 
             // Extract just the proj subtree from the root.
-            let out = dir.join(if tar_gz { "sel-tar" } else { "sel-zip" });
+            let out = dir.join(format!("sel-{tag}"));
             let selected = HashSet::from(["proj".to_string()]);
             let written = extract_selected(&data, &entries, "", &selected, &out).unwrap();
             assert_eq!(written.len(), 2);
@@ -1343,7 +1382,7 @@ mod tests {
             assert!(!out.join("loose.md").exists());
 
             // Extract one file from inside proj/.
-            let out2 = dir.join(if tar_gz { "one-tar" } else { "one-zip" });
+            let out2 = dir.join(format!("one-{tag}"));
             let selected = HashSet::from(["proj/a.txt".to_string()]);
             let written = extract_selected(&data, &entries, "proj", &selected, &out2).unwrap();
             assert_eq!(written.len(), 1);
@@ -1353,7 +1392,7 @@ mod tests {
             );
 
             // Extract all.
-            let out3 = dir.join(if tar_gz { "all-tar" } else { "all-zip" });
+            let out3 = dir.join(format!("all-{tag}"));
             let written = extract_all(&data, &entries, &out3).unwrap();
             assert_eq!(written.len(), 3);
             assert!(out3.join("loose.md").exists());

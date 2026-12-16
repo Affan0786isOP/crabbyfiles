@@ -1,34 +1,42 @@
 <!doctype html>
-<html><head><title>Overflow Clipping Lab</title><style>
+<html><head><title>Overflow Scrolling Lab</title><style>
 body { background:#f7f3ec; color:#223; margin:0; font-size:15px; }
-.wrap { max-width:1020px; margin:0 auto; padding:14px 24px; }
+.wrap { max-width:1020px; margin:0 auto; padding:10px 24px; }
 h1 { font-size:25px; color:#122238; margin:0 0 2px 0; }
 .lede { color:#556; margin:0 0 10px 0; }
-.cards.spill-row { margin-bottom:30px; }
+.cards.spill-row { margin-bottom:16px; }
 .cards { display:flex; gap:12px; margin:0 0 12px 0; }
-.card { flex:1; background:white; border:1px solid #d8d2c4; padding:12px 14px; }
+.card { flex:1; background:white; border:1px solid #d8d2c4; padding:10px 14px; }
 .card h2 { font-size:16px; margin:0 0 4px 0; color:#122238; }
 .card p { margin:0 0 8px 0; color:#445; }
-.clipbox { height:124px; overflow:hidden; background:#fdf6e9; border:1px solid #e3d5b8; padding:8px; }
-.openbox { height:124px; overflow:visible; background:#fdf6e9; border:1px solid #e3d5b8; padding:8px; }
+.clipbox { height:106px; overflow:hidden; background:#fdf6e9; border:1px solid #e3d5b8; padding:8px; }
+.openbox { height:106px; overflow:visible; background:#fdf6e9; border:1px solid #e3d5b8; padding:8px; }
 .stripe { height:22px; margin:0 0 5px 0; padding:4px 10px; color:white; font-weight:bold; }
 .s1 { background:#2e9e5b; } .s2 { background:#3a6ea5; }
 .s3 { background:#f06423; } .s4 { background:#7a4fa3; }
 .widebar { position:relative; left:90px; width:280px; height:26px;
   background:#c0392b; color:white; font-weight:bold; padding:5px 10px; }
-.nested-outer { height:118px; overflow:hidden; background:#eef4fb;
+.nested-outer { height:100px; overflow:hidden; background:#eef4fb;
   border:1px solid #b9cfe6; padding:8px; }
-.nested-inner { width:220px; height:104px; margin:18px 0 0 120px;
+.nested-inner { width:220px; height:88px; margin:14px 0 0 120px;
   overflow:hidden; background:#dbe9f7; border:1px solid #8fb3d9; padding:8px; }
 .nested-kid { width:280px; height:170px; background:#3a6ea5; color:white;
   font-weight:bold; padding:8px 10px; }
-.badge-card { position:relative; height:96px; overflow:hidden;
+.badge-card { position:relative; height:82px; overflow:hidden;
   background:#fdf6e9; border:1px solid #e3d5b8; padding:10px; }
 .badge { position:absolute; right:-46px; top:26px; width:180px; height:42px;
   background:#f06423; color:white; font-weight:bold; padding:11px 12px; }
 .lines { height:96px; overflow:hidden; background:#fdf6e9;
   border:1px solid #e3d5b8; padding:10px; }
 .lines p { margin:0 0 6px 0; color:#334; }
+.scroller { height:114px; overflow:auto; background:#fdf6e9;
+  border:1px solid #e3d5b8; padding:8px; }
+.bothscroll { height:114px; overflow:scroll; background:#fdf6e9;
+  border:1px solid #e3d5b8; padding:8px; }
+.sline { height:22px; margin:0 0 5px 0; padding:5px 10px; color:white;
+  font-weight:bold; }
+.wide-stripe { position:relative; width:360px; height:22px;
+  margin:0 0 5px 0; padding:5px 10px; color:white; font-weight:bold; }
 .note { background:#e7f4ec; border:1px solid #b9dcc6; padding:10px 14px; color:#1d4d33; margin:0; }
 @media (prefers-color-scheme: dark) {
   body { background:#101826; color:#dbe4f0; }
@@ -37,16 +45,16 @@ h1 { font-size:25px; color:#122238; margin:0 0 2px 0; }
   .card { background:#1a2638; border-color:#2c3d57; }
   .card h2 { color:#f2f6fc; }
   .card p { color:#b8c6da; }
-  .clipbox, .openbox, .badge-card, .lines { background:#141f30; border-color:#2c3d57; }
+  .clipbox, .openbox, .badge-card, .lines, .scroller, .bothscroll { background:#141f30; border-color:#2c3d57; }
   .lines p { color:#c6d4e6; }
   .nested-outer { background:#12203a; border-color:#2c4a73; }
   .nested-inner { background:#1a3358; border-color:#3a6ea5; }
   .note { background:#14301f; border-color:#245c3a; color:#bfe6cf; }
 }
 </style></head><body><div class="wrap">
-<h1>Overflow clipping</h1>
-<p class="lede">overflow:hidden, auto, scroll and clip paint descendants
-only inside the padding box.</p>
+<h1>Overflow clipping and scrolling</h1>
+<p class="lede">hidden/clip cut descendants at the padding box; auto/scroll
+add overlay scrollbars and real scroll offsets (wheel, drag, track).</p>
 <div class="cards spill-row">
   <div class="card"><h2>overflow: hidden</h2>
     <p>Stripes stop at the box edge.</p>
@@ -71,32 +79,43 @@ only inside the padding box.</p>
     </div></div></div>
 </div>
 <div class="cards">
-  <div class="card"><h2>Text clipping</h2>
-    <p>Lines past the edge do not paint.</p>
-    <div class="lines">
-      <p>First line inside the box.</p>
-      <p>Second line inside the box.</p>
-      <p>Third line inside the box.</p>
-      <p>Fourth line inside the box.</p>
-      <p>Fifth line never paints.</p>
-      <p>Sixth line never paints.</p>
+  <div class="card"><h2>overflow: auto</h2>
+    <p>Scrolled partway; thumb shows position.</p>
+    <div class="scroller">
+      <div class="sline s1">Line 01 - top of the list</div>
+      <div class="sline s2">Line 02</div>
+      <div class="sline s3">Line 03</div>
+      <div class="sline s4">Line 04</div>
+      <div class="sline s1">Line 05 - scrolled into view</div>
+      <div class="sline s2">Line 06</div>
+      <div class="sline s3">Line 07</div>
+      <div class="sline s4">Line 08</div>
+      <div class="sline s1">Line 09</div>
+      <div class="sline s2">Line 10</div>
+      <div class="sline s3">Line 11</div>
+      <div class="sline s4">Line 12 - bottom of the list</div>
+    </div></div>
+  <div class="card"><h2>overflow: scroll</h2>
+    <p>Both bars always; wide stripes sideways.</p>
+    <div class="bothscroll">
+      <div class="wide-stripe s2">Wide stripe one, past the right edge</div>
+      <div class="wide-stripe s3" style="left:60px">Wide stripe two, shifted right</div>
+      <div class="wide-stripe s4" style="left:120px">Wide stripe three, further right</div>
+      <div class="wide-stripe s1">Wide stripe four</div>
+      <div class="wide-stripe s2" style="left:60px">Wide stripe five</div>
+      <div class="wide-stripe s3" style="left:120px">Wide stripe six</div>
+      <div class="wide-stripe s4">Wide stripe seven</div>
+      <div class="wide-stripe s1" style="left:60px">Wide stripe eight, bottom</div>
     </div></div>
   <div class="card"><h2>Abspos badge</h2>
     <p>Badge past the right edge is cut.</p>
     <div class="badge-card">
       <p>Card content stays inside.</p>
       <div class="badge">Badge cut at edge</div>
-    </div></div>
-  <div class="card"><h2>overflow: auto</h2>
-    <p>Clips too; no scrollbar invented.</p>
-    <div class="clipbox" style="overflow:auto;height:96px">
-      <div class="stripe s2">Auto stripe one</div>
-      <div class="stripe s3">Auto stripe two</div>
-      <div class="stripe s4">Auto stripe three</div>
-      <div class="stripe s1">Auto stripe four, clipped</div>
-      <div class="stripe s2">Auto stripe five, clipped</div>
-    </div></div>
+    </div>
+    <p style="margin-top:10px">hidden/clip never scroll and show no bar;
+    a visible axis beside a scrollable one computes to auto.</p></div>
 </div>
-<p class="note">Padding-box edge: nested clips intersect, and clipped
-links are not clickable where they do not paint.</p>
+<p class="note">Padding-box edge: nested clips intersect, clipped links are
+not clickable where they do not paint, and scrolled links move with content.</p>
 </div></body></html>

@@ -12,13 +12,17 @@
 //! Honest limits: operations run synchronously on the UI thread (a slow
 //! server will pause the window; core timeouts bound this), HTTP(S)
 //! listings are read-only autoindex parsing, and uploads/downloads
-//! are whole-file in memory. SMB signing (incl. 3.1.1 preauth
+//! are whole-file in memory. Folder paste-upload is FTP-only
+//! (recursive MKD + STOR with per-file errors); other protocols
+//! still refuse folders honestly. SMB signing (incl. 3.1.1 preauth
 //! integrity) and SMB 3.x encryption are implemented in core and
 //! used whenever the server enables/requires them; Settings →
 //! System can additionally require them for every share.
 
 use crate::*;
-use crabby_core::net::{percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry};
+use crabby_core::net::{
+    percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry, FtpUploadReport,
+};
 use crabby_core::sftp::{
     assess_known_host, format_known_host_line, parse_ed25519_private_key, parse_known_hosts,
     HostKeyAssessment, HostKeyInfo, KnownHost, SftpAuth, SftpClient, SftpEntry, SftpError,
@@ -642,6 +646,23 @@ impl RemoteSession {
                 .write_file(&full, data)
                 .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
+        }
+    }
+
+    /// Recursively upload a local folder tree. FTP only (MKD +
+    /// STOR in core); other protocols still report folder upload
+    /// as unsupported rather than pretending. The report carries
+    /// per-file errors for partial uploads.
+    fn upload_dir(&mut self, rel: &str, local: &Path) -> Result<FtpUploadReport, String> {
+        let full = self.full(rel);
+        match &mut self.client {
+            Client::Ftp(ftp) => ftp
+                .upload_dir(local, &format!("/{}", full))
+                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+            _ => Err(i18n::tf(
+                "net.folder_upload_unsupported",
+                &[("name", &local.display().to_string())],
+            )),
         }
     }
 
@@ -1579,10 +1600,24 @@ impl App {
                 continue;
             };
             if src.is_dir() {
-                errors.push(i18n::tf(
-                    "net.folder_upload_unsupported",
-                    &[("name", &name)],
-                ));
+                if session.protocol == Protocol::Ftp {
+                    // Recursive MKD + STOR upload; partial failures
+                    // come back as per-file errors, never as success.
+                    let rel = join_remote(&session.dir, &name);
+                    match session.upload_dir(&rel, &src) {
+                        Ok(report) => {
+                            done +=
+                                report.files_uploaded + report.dirs_created + report.dirs_existing;
+                            errors.extend(report.errors);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                } else {
+                    errors.push(i18n::tf(
+                        "net.folder_upload_unsupported",
+                        &[("name", &name)],
+                    ));
+                }
                 continue;
             }
             match std::fs::read(&src) {

@@ -584,6 +584,14 @@ struct App {
     form_state: FormState,
     /// Control rects from the last page draw (click targets).
     control_rects: Vec<(Rect, ControlHit)>,
+    /// Scroll offsets for overflow:auto/scroll boxes on the
+    /// loaded page, keyed by ScrollBox::key.
+    scroll_state: ScrollState,
+    /// Scroll boxes from the last page draw, in screen coords
+    /// (wheel routing + scrollbar drag/track hit-testing).
+    page_scroll_boxes: Vec<ScrollBox>,
+    /// Active scrollbar thumb drag, if any.
+    scroll_drag: Option<ScrollDrag>,
     /// Profile directory when persistence is enabled (real runs;
     /// never for --render/--demo screenshot QA).
     /// Open select/color/file picker overlay, if any.
@@ -593,6 +601,15 @@ struct App {
     file_choices: HashMap<String, (String, Vec<u8>)>,
     profile_dir: Option<std::path::PathBuf>,
     last_profile_save: Option<std::time::Instant>,
+}
+
+/// An in-progress scrollbar thumb drag: which box/axis, and
+/// where inside the thumb the pointer grabbed it (px from the
+/// thumb start), so the thumb does not jump to the pointer.
+struct ScrollDrag {
+    key: String,
+    vertical: bool,
+    grab: f32,
 }
 
 struct LoadedPage {
@@ -700,6 +717,9 @@ impl App {
             hits: Vec::new(),
             form_state: FormState::new(),
             control_rects: Vec::new(),
+            scroll_state: ScrollState::new(),
+            page_scroll_boxes: Vec::new(),
+            scroll_drag: None,
             picker: None,
             file_choices: HashMap::new(),
             profile_dir: None,
@@ -818,6 +838,9 @@ impl App {
         self.manager_focused = false;
         self.form_state.clear();
         self.control_rects.clear();
+        self.scroll_state.clear();
+        self.page_scroll_boxes.clear();
+        self.scroll_drag = None;
         self.reader_open = false;
         self.page_scroll = 0.0;
         self.menu_open = false;
@@ -847,6 +870,9 @@ impl App {
         self.page = None;
         self.page_error = None;
         self.page_scroll = 0.0;
+        self.scroll_state.clear();
+        self.page_scroll_boxes.clear();
+        self.scroll_drag = None;
         match fetched {
             Ok(fetched) => {
                 let mut doc = if fetched.is_html {
@@ -938,9 +964,26 @@ impl App {
         self.load_fixture_page(CSSMEDIA_DEMO_HTML, CSSMEDIA_DEMO_URL);
     }
 
-    /// Overflow-clipping fixture for screenshot QA.
+    /// Overflow fixture for screenshot QA. Seeds the auto/scroll
+    /// boxes partway scrolled (as a wheel/drag would leave them)
+    /// so the render shows translated content and mid-track
+    /// thumbs, not just top-anchored bars.
     fn load_overflow_demo_page(&mut self) {
         self.load_fixture_page(OVERFLOW_DEMO_HTML, OVERFLOW_DEMO_URL);
+        if let Some(page) = &self.page {
+            let layout = layout_document_viewport(
+                &page.doc,
+                1180.0,
+                640.0,
+                1.0,
+                &approx_measure,
+                &self.form_state,
+            );
+            for b in &layout.scroll_boxes {
+                self.scroll_state
+                    .set(&b.key, b.max_x() * 0.4, b.max_y() * 0.45);
+            }
+        }
     }
 
     /// Point a document's `@media`/`matchMedia` environment at
@@ -1182,6 +1225,120 @@ impl App {
     fn restore_scroll(&mut self) {
         self.page_scroll = self.session.active().scroll;
     }
+    /// Wheel over the page: the innermost overflow box under
+    /// the pointer that can still move in the wheel direction
+    /// consumes it (48px per line, same as page scroll);
+    /// otherwise the wheel bubbles to the page. Returns true
+    /// when a box consumed it.
+    fn wheel_over_page(&mut self, pt: Point, delta_x: f32, delta_y: f32) -> bool {
+        let (dx, dy) = (delta_x * 48.0, delta_y * 48.0);
+        let target = self
+            .page_scroll_boxes
+            .iter()
+            .rev()
+            .find(|b| {
+                b.contains(pt.x, pt.y)
+                    && ((dy > 0.0 && b.scroll_y < b.max_y() - 0.5)
+                        || (dy < 0.0 && b.scroll_y > 0.5)
+                        || (dx > 0.0 && b.scroll_x < b.max_x() - 0.5)
+                        || (dx < 0.0 && b.scroll_x > 0.5))
+            })
+            .cloned();
+        match target {
+            Some(b) => {
+                self.scroll_state.set(
+                    &b.key,
+                    (b.scroll_x + dx).clamp(0.0, b.max_x()),
+                    (b.scroll_y + dy).clamp(0.0, b.max_y()),
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Mouse-down on a scrollbar: thumb starts a drag, track
+    /// pages toward the click (one page per click; hold-to-
+    /// repeat is not modeled). Returns true when a bar was hit,
+    /// so links/controls under the bar do not also fire.
+    fn scrollbar_mouse_down(&mut self, pt: Point) -> bool {
+        let hit = self
+            .page_scroll_boxes
+            .iter()
+            .rev()
+            .find_map(|b| b.scrollbar_hit(pt.x, pt.y).map(|h| (b.clone(), h)));
+        let Some((b, hit)) = hit else {
+            return false;
+        };
+        match hit {
+            ScrollbarHit::VerticalThumb => {
+                let thumb = b.vbar_thumb().expect("thumb hit implies thumb");
+                self.scroll_drag = Some(ScrollDrag {
+                    key: b.key.clone(),
+                    vertical: true,
+                    grab: pt.y - thumb.y,
+                });
+            }
+            ScrollbarHit::HorizontalThumb => {
+                let thumb = b.hbar_thumb().expect("thumb hit implies thumb");
+                self.scroll_drag = Some(ScrollDrag {
+                    key: b.key.clone(),
+                    vertical: false,
+                    grab: pt.x - thumb.x,
+                });
+            }
+            ScrollbarHit::VerticalTrackBefore | ScrollbarHit::VerticalTrackAfter => {
+                let page = b.h * 0.9;
+                let dy = if hit == ScrollbarHit::VerticalTrackBefore {
+                    -page
+                } else {
+                    page
+                };
+                self.scroll_state
+                    .set(&b.key, b.scroll_x, (b.scroll_y + dy).clamp(0.0, b.max_y()));
+            }
+            ScrollbarHit::HorizontalTrackBefore | ScrollbarHit::HorizontalTrackAfter => {
+                let page = b.w * 0.9;
+                let dx = if hit == ScrollbarHit::HorizontalTrackBefore {
+                    -page
+                } else {
+                    page
+                };
+                self.scroll_state
+                    .set(&b.key, (b.scroll_x + dx).clamp(0.0, b.max_x()), b.scroll_y);
+            }
+        }
+        true
+    }
+
+    /// Pointer moved during a thumb drag: map the thumb start
+    /// back through the engine geometry to a scroll offset.
+    fn scrollbar_drag_to(&mut self, pt: Point) {
+        let Some(drag) = &self.scroll_drag else {
+            return;
+        };
+        let (key, vertical, grab) = (drag.key.clone(), drag.vertical, drag.grab);
+        let Some(b) = self
+            .page_scroll_boxes
+            .iter()
+            .find(|b| b.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        if vertical {
+            if let Some(track) = b.vbar_track() {
+                let offset =
+                    scrollbar_offset_for_thumb(track.h, b.h, b.content_h, pt.y - grab - track.y);
+                self.scroll_state.set(&b.key, b.scroll_x, offset);
+            }
+        } else if let Some(track) = b.hbar_track() {
+            let offset =
+                scrollbar_offset_for_thumb(track.w, b.w, b.content_w, pt.x - grab - track.x);
+            self.scroll_state.set(&b.key, offset, b.scroll_y);
+        }
+    }
+
     fn apply_zoom_step(&mut self, delta: i16) {
         if delta > 0 {
             self.session.active_mut().zoom_in();
@@ -1941,6 +2098,7 @@ fn button(
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     app.hits.clear();
     app.control_rects.clear();
+    app.page_scroll_boxes.clear();
     let t = app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -3781,7 +3939,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     }
     let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
-        let layout = layout_document_viewport(
+        let layout = layout_document_viewport_with_scroll(
             &page.doc,
             canvas.width(),
             canvas.height(),
@@ -3791,6 +3949,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 None => text.width(s, size) * if bold { 1.03 } else { 1.0 },
             },
             &app.form_state,
+            &app.scroll_state,
         );
         (layout, page.doc.webfonts.clone())
     };
@@ -3811,6 +3970,11 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let scroll = app.page_scroll;
     let ox = canvas.x();
     let oy = canvas.y() - scroll;
+    app.page_scroll_boxes = layout
+        .scroll_boxes
+        .iter()
+        .map(|b| b.translated(ox, oy))
+        .collect();
     p.push_clip(canvas);
     for item in &layout.items {
         // Viewport culling first (text baselines get slack),
@@ -3920,6 +4084,84 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             }
         }
         if item.clip().is_some() {
+            p.pop_clip();
+        }
+    }
+    // Overflow scrollbars (overlay bars over the padding-box
+    // edge, like Windows 11 / macOS): track strip + rounded
+    // thumb sized/positioned by the engine geometry, clipped
+    // to any ancestor overflow box. Painted above page content
+    // so the thumb is grabbable where it shows.
+    for b in &app.page_scroll_boxes {
+        if b.x + b.w < canvas.x()
+            || b.x > canvas.right()
+            || b.y + b.h < canvas.y()
+            || b.y > canvas.bottom()
+        {
+            continue;
+        }
+        if let Some(clip) = b.clip {
+            p.push_clip(Rect::new(clip.x, clip.y, clip.w, clip.h));
+        }
+        let dark_page = matches!(app.theme.kind, ThemeKind::Dark | ThemeKind::Glass);
+        let track_color = if dark_page {
+            Color::rgba(148, 163, 184, 62)
+        } else {
+            Color::rgba(100, 116, 139, 58)
+        };
+        let edge_color = if dark_page {
+            Color::rgba(148, 163, 184, 90)
+        } else {
+            Color::rgba(100, 116, 139, 84)
+        };
+        let dragging = app.scroll_drag.as_ref().is_some_and(|d| d.key == b.key);
+        let hovered = b.scrollbar_hit(app.hover.x, app.hover.y).is_some();
+        let thumb_color = if dragging {
+            CRAB
+        } else if hovered {
+            if dark_page {
+                Color::rgba(203, 213, 225, 242)
+            } else {
+                Color::rgba(51, 65, 85, 238)
+            }
+        } else if dark_page {
+            Color::rgba(148, 163, 184, 205)
+        } else {
+            Color::rgba(71, 85, 105, 198)
+        };
+        if let (Some(track), Some(thumb)) = (b.vbar_track(), b.vbar_thumb()) {
+            let track = Rect::new(track.x, track.y, track.w, track.h);
+            p.fill_rect(track, track_color);
+            p.fill_rect(
+                Rect::new(track.x(), track.y(), 1.0, track.height()),
+                edge_color,
+            );
+            let inset = 2.5;
+            let thumb = Rect::new(
+                thumb.x + inset,
+                thumb.y + 2.0,
+                (thumb.w - inset * 2.0).max(3.0),
+                (thumb.h - 4.0).max(6.0),
+            );
+            p.rounded_rect(thumb, thumb.width() / 2.0, thumb_color);
+        }
+        if let (Some(track), Some(thumb)) = (b.hbar_track(), b.hbar_thumb()) {
+            let track = Rect::new(track.x, track.y, track.w, track.h);
+            p.fill_rect(track, track_color);
+            p.fill_rect(
+                Rect::new(track.x(), track.y(), track.width(), 1.0),
+                edge_color,
+            );
+            let inset = 2.5;
+            let thumb = Rect::new(
+                thumb.x + 2.0,
+                thumb.y + inset,
+                (thumb.w - 4.0).max(6.0),
+                (thumb.h - inset * 2.0).max(3.0),
+            );
+            p.rounded_rect(thumb, thumb.height() / 2.0, thumb_color);
+        }
+        if b.clip.is_some() {
             p.pop_clip();
         }
     }
@@ -5697,9 +5939,26 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if app.scroll_drag.is_some() {
+                    app.scrollbar_drag_to(app.hover);
+                }
                 dirty = true;
             }
-            Some(Event::Wheel { delta_y, .. }) => {
+            Some(Event::MouseUp {
+                button: MouseButton::Left,
+                ..
+            }) => {
+                if app.scroll_drag.take().is_some() {
+                    dirty = true;
+                }
+            }
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            }) => {
                 if app.picker.is_some() {
                     let step = if delta_y > 0.0 { 1isize } else { -1 };
                     for _ in 0..3 {
@@ -5710,7 +5969,17 @@ fn main() {
                     app.reader_scroll = (app.reader_scroll + delta_y * 48.0).max(0.0);
                     dirty = true;
                 } else if app.page_for_current().is_some() {
-                    app.page_scroll = (app.page_scroll + delta_y * 48.0).max(0.0);
+                    // Shift+wheel scrolls horizontally, as in
+                    // desktop browsers without a tilt wheel.
+                    let (dx, dy) = if modifiers.shift && delta_x == 0.0 {
+                        (delta_y, 0.0)
+                    } else {
+                        (delta_x, delta_y)
+                    };
+                    let pt = Point::new(x as f32, y as f32);
+                    if !app.wheel_over_page(pt, dx, dy) {
+                        app.page_scroll = (app.page_scroll + dy * 48.0).max(0.0);
+                    }
                     dirty = true;
                 }
             }
@@ -5737,6 +6006,10 @@ fn main() {
                             app.status = "Picker cancelled; nothing changed".into();
                         }
                     }
+                    dirty = true;
+                } else if app.page_for_current().is_some() && app.scrollbar_mouse_down(pt) {
+                    // Scrollbar thumb/track wins over page
+                    // links and controls painted under the bar.
                     dirty = true;
                 } else if let Some((rect, control)) = app
                     .control_rects

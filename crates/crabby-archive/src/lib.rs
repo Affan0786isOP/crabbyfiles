@@ -1,6 +1,6 @@
 //! Crabby Archive — standalone archive manager model for the Crabby
 //! suite. All container/codec work is delegated to `crabby-core`
-//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip
+//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip/7z
 //! writers, zip-slip-safe extraction); this crate is the app layer:
 //! open/list model, selective extraction with preflight path-slip
 //! protection, create-archive spec (format + compression level),
@@ -11,15 +11,28 @@
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored entries (compressed RAR entries list only).
-//! - Writing: ZIP, TAR, TAR.GZ only. 7z/RAR writing is not
-//!   implemented in crabby-core and is not offered here.
+//! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, Copy or
+//!   Deflate coder — core has no LZMA encoder yet, so 7z output is
+//!   never claimed to be LZMA; empty files/dirs via the format's
+//!   empty-stream bits, per-file CRCs, no timestamps because the
+//!   create model carries none). RAR writing is not offered: the
+//!   format is proprietary and its compression is unpublished.
 //! - Compression levels map onto the one deflate encoder core has:
 //!   `Store` stores, every other level deflates (and stores when
 //!   deflate would grow the entry). The level is kept in the spec so
 //!   the UI contract is stable when core grows level support.
-//! - Passwords: detection only. Encrypted entries are flagged and
-//!   refused for extract/test; no decryption is attempted and no
-//!   password prompt is faked. ZIP detection reads the central
+//! - Passwords: ZIP password decryption (traditional ZipCrypto
+//!   and WinZip AES AE-1/AE-2, AES-128/192/256, stored/deflate)
+//!   is implemented in [`zipcrypto`] and exposed through the
+//!   `*_with_password` methods; without a password, encrypted
+//!   entries are flagged and refused for extract/test exactly
+//!   as before, and a wrong password fails honestly (check
+//!   byte / password-verification + HMAC + size + CRC), never
+//!   returning garbage. ZIP strong encryption and encrypted
+//!   7z/RAR entries are still detection-only and refused with
+//!   the reason. No encrypted-ZIP writer is offered:
+//!   decryption is compatibility for existing archives only.
+//!   ZIP detection reads the central
 //!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
 //!   flags and timestamps, so this crate parses those central-
 //!   directory fields itself — including the DOS date/time, so
@@ -40,16 +53,19 @@ use crabby_core::archive::{
     read_archive_entry, safe_join, write_contained_file, ArchiveError, ArchiveFormat,
     ExtractionBudget, ZipWriter,
 };
+use crabby_core::sevenzip::SevenZipWriter;
 
 pub mod agent;
 pub mod analysis;
 pub mod probe;
+pub mod zipcrypto;
 pub use analysis::{
     analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
     ListingHealth,
 };
 use crabby_core::tar::{gzip, TarWriter};
 pub use probe::{probe_archive, ArchiveProbe};
+pub use zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -429,15 +445,27 @@ impl ArchiveDoc {
     }
 
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
+        self.read_entry_with_password(index, None)
+    }
+
+    /// [`ArchiveDoc::read_entry`] with an optional password
+    /// (raw bytes; for a typed password, its UTF-8 encoding).
+    /// Traditional-ZipCrypto and WinZip AES ZIP entries
+    /// decrypt with the correct password and fail honestly
+    /// with a wrong one; strong-encryption / encrypted
+    /// 7z/RAR entries are refused with the specific reason
+    /// whether or not a password is supplied. Unencrypted
+    /// entries ignore the password, so one password can be
+    /// offered for a mixed archive.
+    pub fn read_entry_with_password(
+        &self,
+        index: usize,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let entry = self
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
-        if entry.encryption.is_encrypted() {
-            return Err(ArchiveError::Unsupported(
-                "password-protected entry (decryption not supported yet)",
-            ));
-        }
         if entry.is_link {
             return Err(ArchiveError::UnsafePath(format!(
                 "{} (link entry)",
@@ -445,10 +473,42 @@ impl ArchiveDoc {
             )));
         }
         // Decompression-bomb budget on the declared sizes before
-        // any bytes are inflated into memory. (Core's decoders
-        // additionally cap while inflating.)
+        // any bytes are decrypted or inflated into memory.
+        // (Core's decoders additionally cap while inflating.)
         ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
-        let bytes = read_archive_entry(&self.data, index)?;
+        let bytes = if entry.encryption.is_encrypted() {
+            if self.format != ArchiveFormat::Zip {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (decryption not supported for this format)",
+                ));
+            }
+            match password {
+                Some(password) => decrypt_zip_entry(&self.data, index, password)?,
+                None => {
+                    // Strong-encryption entries cannot be
+                    // opened even with a password; say that
+                    // instead of prompting for one that cannot
+                    // help.
+                    match zip_entry_encryption(&self.data, index) {
+                        Ok(kind) => match kind.refusal() {
+                            Some(refusal) => return Err(refusal),
+                            None => {
+                                return Err(ArchiveError::Unsupported(
+                                    "password-protected entry (password required)",
+                                ));
+                            }
+                        },
+                        Err(_) => {
+                            return Err(ArchiveError::Unsupported(
+                                "password-protected entry (password required)",
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            read_archive_entry(&self.data, index)?
+        };
         if bytes.len() as u64 != entry.size {
             return Err(ArchiveError::Invalid(
                 "decoded entry size does not match the listing",
@@ -463,6 +523,17 @@ impl ArchiveDoc {
     /// `max_bytes`. Binary entries are reported as binary with
     /// a hex head, never lossy-rendered as if they were text.
     pub fn preview_entry(&self, index: usize, max_bytes: usize) -> Result<EntryPreview> {
+        self.preview_entry_with_password(index, max_bytes, None)
+    }
+
+    /// [`ArchiveDoc::preview_entry`] with an optional password
+    /// for traditional-ZipCrypto / WinZip AES ZIP entries.
+    pub fn preview_entry_with_password(
+        &self,
+        index: usize,
+        max_bytes: usize,
+        password: Option<&[u8]>,
+    ) -> Result<EntryPreview> {
         let entry = self
             .entries
             .get(index)
@@ -470,7 +541,7 @@ impl ArchiveDoc {
         if entry.is_dir {
             return Ok(EntryPreview::Directory);
         }
-        let bytes = self.read_entry(index)?;
+        let bytes = self.read_entry_with_password(index, password)?;
         let head = &bytes[..bytes.len().min(max_bytes)];
         let truncated = bytes.len() > head.len();
         // Text = valid UTF-8 with no NUL/control bytes (tab and
@@ -510,6 +581,25 @@ impl ArchiveDoc {
     /// checks run inside core) and compare decoded length with the
     /// listed size. Encrypted entries are reported, not decoded.
     pub fn test_integrity(&self) -> IntegrityReport {
+        self.test_integrity_with_password(None)
+    }
+
+    /// [`ArchiveDoc::test_integrity`] with an optional password:
+    /// traditional-ZipCrypto / WinZip AES ZIP entries are
+    /// decrypted and verified (a wrong password reports
+    /// FAILED, never OK); encrypted entries that cannot be
+    /// decrypted (no password, strong, 7z/RAR) stay
+    /// `EncryptedSkipped`.
+    pub fn test_integrity_with_password(&self, password: Option<&[u8]>) -> IntegrityReport {
+        let decryptable = |entry: &EntryView| {
+            entry.encryption.is_encrypted()
+                && password.is_some()
+                && self.format == ArchiveFormat::Zip
+                && matches!(
+                    zip_entry_encryption(&self.data, entry.index),
+                    Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
+                )
+        };
         // Whole-archive bomb budget first: testing must never
         // inflate more than extraction would be allowed to
         // write. Entries past the budget are reported FAILED
@@ -517,7 +607,10 @@ impl ArchiveDoc {
         let mut budget = ExtractionBudget::default();
         let mut budget_error: Option<String> = None;
         for entry in &self.entries {
-            if entry.is_dir || entry.encryption.is_encrypted() || entry.is_link {
+            if entry.is_dir
+                || entry.is_link
+                || (entry.encryption.is_encrypted() && !decryptable(entry))
+            {
                 continue;
             }
             if let Err(e) = budget.check_entry(entry.size, entry.packed_size) {
@@ -529,14 +622,14 @@ impl ArchiveDoc {
         for entry in &self.entries {
             let status = if entry.is_dir {
                 EntryStatus::Directory
-            } else if entry.encryption.is_encrypted() {
+            } else if entry.encryption.is_encrypted() && !decryptable(entry) {
                 EntryStatus::EncryptedSkipped
             } else if entry.is_link {
                 EntryStatus::LinkSkipped
             } else if let Some(e) = &budget_error {
                 EntryStatus::Failed(format!("not tested: {e}"))
             } else {
-                match read_archive_entry(&self.data, entry.index) {
+                match self.read_entry_with_password(entry.index, password) {
                     Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
                     Ok(bytes) => EntryStatus::Failed(format!(
                         "size mismatch: listed {}, decoded {}",
@@ -567,6 +660,24 @@ impl ArchiveDoc {
         dest: &Path,
         overwrite: Overwrite,
     ) -> Result<ExtractReport> {
+        self.extract_with_password(indices, dest, overwrite, None)
+    }
+
+    /// [`ArchiveDoc::extract`] with an optional password for
+    /// traditional-ZipCrypto / WinZip AES ZIP entries. The
+    /// preflight contract is unchanged and stronger for
+    /// passwords: an encrypted entry that cannot be decrypted
+    /// (no password, strong, 7z/RAR) aborts before `dest` is
+    /// created, and the verify pass decrypts + CRC-checks
+    /// every entry before anything is written, so a wrong
+    /// password leaves the destination unwritten.
+    pub fn extract_with_password(
+        &self,
+        indices: &[usize],
+        dest: &Path,
+        overwrite: Overwrite,
+        password: Option<&[u8]>,
+    ) -> Result<ExtractReport> {
         // A later split volume / multi-disk member cannot extract
         // on its own, however clean its listing looked.
         if self.probe.needs_other_volumes() {
@@ -588,9 +699,28 @@ impl ArchiveDoc {
                 )));
             }
             if entry.encryption.is_encrypted() {
-                return Err(ArchiveError::Unsupported(
-                    "password-protected entry (decryption not supported yet)",
-                ));
+                if self.format != ArchiveFormat::Zip {
+                    return Err(ArchiveError::Unsupported(
+                        "password-protected entry (decryption not supported for this format)",
+                    ));
+                }
+                match zip_entry_encryption(&self.data, entry.index) {
+                    Ok(kind) => {
+                        if let Some(refusal) = kind.refusal() {
+                            return Err(refusal);
+                        }
+                    }
+                    Err(_) => {
+                        return Err(ArchiveError::Unsupported(
+                            "password-protected entry (password required)",
+                        ));
+                    }
+                }
+                if password.is_none() {
+                    return Err(ArchiveError::Unsupported(
+                        "password-protected entry (password required)",
+                    ));
+                }
             }
             safe_join(dest, &entry.name)?;
             entries.push(entry);
@@ -654,7 +784,7 @@ impl ArchiveDoc {
             if path.exists() && overwrite == Overwrite::Skip {
                 continue;
             }
-            let bytes = read_archive_entry(&self.data, entry.index)?;
+            let bytes = self.read_entry_with_password(entry.index, password)?;
             if bytes.len() as u64 != entry.size {
                 return Err(ArchiveError::Invalid(
                     "decoded entry size does not match the listing",
@@ -671,7 +801,7 @@ impl ArchiveDoc {
                 report.skipped.push(path);
                 continue;
             }
-            let bytes = read_archive_entry(&self.data, entry.index)?;
+            let bytes = self.read_entry_with_password(entry.index, password)?;
             if bytes.len() as u64 != entry.size {
                 return Err(ArchiveError::Invalid(
                     "decoded entry size does not match the listing",
@@ -685,8 +815,18 @@ impl ArchiveDoc {
     }
 
     pub fn extract_all(&self, dest: &Path, overwrite: Overwrite) -> Result<ExtractReport> {
+        self.extract_all_with_password(dest, overwrite, None)
+    }
+
+    /// [`ArchiveDoc::extract_all`] with an optional password.
+    pub fn extract_all_with_password(
+        &self,
+        dest: &Path,
+        overwrite: Overwrite,
+        password: Option<&[u8]>,
+    ) -> Result<ExtractReport> {
         let all: Vec<usize> = (0..self.entries.len()).collect();
-        self.extract(&all, dest, overwrite)
+        self.extract_with_password(&all, dest, overwrite, password)
     }
 }
 
@@ -949,6 +1089,7 @@ pub enum CreateFormat {
     Zip,
     Tar,
     TarGz,
+    SevenZip,
 }
 
 impl CreateFormat {
@@ -957,6 +1098,7 @@ impl CreateFormat {
             CreateFormat::Zip => "ZIP",
             CreateFormat::Tar => "TAR",
             CreateFormat::TarGz => "TAR.GZ",
+            CreateFormat::SevenZip => "7Z",
         }
     }
     pub fn extension(&self) -> &'static str {
@@ -964,19 +1106,27 @@ impl CreateFormat {
             CreateFormat::Zip => "zip",
             CreateFormat::Tar => "tar",
             CreateFormat::TarGz => "tar.gz",
+            CreateFormat::SevenZip => "7z",
         }
     }
     pub fn next(&self) -> Self {
         match self {
             CreateFormat::Zip => CreateFormat::Tar,
             CreateFormat::Tar => CreateFormat::TarGz,
-            CreateFormat::TarGz => CreateFormat::Zip,
+            CreateFormat::TarGz => CreateFormat::SevenZip,
+            CreateFormat::SevenZip => CreateFormat::Zip,
         }
     }
-    /// Only ZIP/TAR/TAR.GZ are writable in core today; 7z/RAR are
-    /// read-only and deliberately not offered for creation.
-    pub fn all() -> [CreateFormat; 3] {
-        [CreateFormat::Zip, CreateFormat::Tar, CreateFormat::TarGz]
+    /// ZIP/TAR/TAR.GZ/7z are writable in core today; RAR is
+    /// read-only (proprietary, unpublished compression) and is
+    /// deliberately not offered for creation.
+    pub fn all() -> [CreateFormat; 4] {
+        [
+            CreateFormat::Zip,
+            CreateFormat::Tar,
+            CreateFormat::TarGz,
+            CreateFormat::SevenZip,
+        ]
     }
 }
 
@@ -1070,6 +1220,20 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 }
             }
             Ok(w.finish())
+        }
+        CreateFormat::SevenZip => {
+            let mut w = SevenZipWriter::new();
+            for item in items {
+                if item.is_dir {
+                    w.add_dir(&item.archive_name);
+                } else {
+                    w.add_file(&item.archive_name, &item.data);
+                }
+            }
+            // Store level = Copy coder; other levels Deflate the
+            // solid folder (falling back to Copy when Deflate
+            // would grow it, inside the writer).
+            Ok(w.finish(spec.level.compresses()))
         }
         CreateFormat::Tar | CreateFormat::TarGz => {
             let mut w = TarWriter::new();
@@ -1511,6 +1675,71 @@ mod tests {
     }
 
     #[test]
+    fn sevenzip_round_trip_create_open_extract() {
+        for (level, method) in [
+            (CompressionLevel::Normal, "Deflate"),
+            (CompressionLevel::Store, "Copy"),
+        ] {
+            let spec = CreateSpec {
+                format: CreateFormat::SevenZip,
+                level,
+            };
+            let mut queue = items();
+            queue.push(CreateItem {
+                archive_name: "docs/empty.txt".into(),
+                data: vec![],
+                is_dir: false,
+            });
+            let bytes = create_archive(spec, &queue).unwrap();
+            assert!(crabby_core::sevenzip::is_7z(&bytes), "{level:?}");
+            let doc = ArchiveDoc::open_bytes("a.7z".into(), bytes).unwrap();
+            assert_eq!(doc.format, ArchiveFormat::SevenZip, "{level:?}");
+            assert_eq!(doc.file_count(), 3, "{level:?}");
+            assert!(!doc.has_encrypted());
+            let hello = doc
+                .entries
+                .iter()
+                .find(|e| e.name == "docs/hello.txt")
+                .unwrap();
+            assert_eq!(hello.method, method, "{level:?}");
+            assert_eq!(
+                doc.read_entry(hello.index).unwrap(),
+                b"hello crabby archive ".repeat(30)
+            );
+            let empty = doc
+                .entries
+                .iter()
+                .find(|e| e.name == "docs/empty.txt")
+                .unwrap();
+            assert_eq!(doc.read_entry(empty.index).unwrap(), b"");
+            assert!(doc.test_integrity().is_clean(), "{level:?}");
+            let dir = tempdir(&format!("7z-{method}"));
+            let report = doc.extract_all(&dir, Overwrite::Fail).unwrap();
+            assert_eq!(report.written.len(), 3);
+            assert_eq!(
+                fs::read(dir.join("docs/hello.txt")).unwrap(),
+                b"hello crabby archive ".repeat(30)
+            );
+            assert!(dir.join("docs/empty.txt").exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Format cycle visits every writable format exactly once.
+        let mut seen = Vec::new();
+        let mut format = CreateFormat::Zip;
+        for _ in 0..CreateFormat::all().len() {
+            seen.push(format);
+            format = format.next();
+        }
+        assert_eq!(format, CreateFormat::Zip);
+        assert_eq!(seen.len(), CreateFormat::all().len());
+        for format in CreateFormat::all() {
+            assert!(seen.contains(&format), "{format:?} unreachable in cycle");
+        }
+        assert_eq!(CreateFormat::SevenZip.label(), "7Z");
+        assert_eq!(CreateFormat::SevenZip.extension(), "7z");
+    }
+
+    #[test]
     fn store_level_does_not_compress() {
         let stored = create_archive(
             CreateSpec {
@@ -1586,6 +1815,158 @@ mod tests {
         let report = doc.test_integrity();
         assert_eq!(report.results[0].1, EntryStatus::EncryptedSkipped);
         assert!(report.summary().contains("password-protected"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zipcrypto_password_read_preview_test_extract() {
+        use crate::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        let secret = b"traditional password contents ".repeat(30);
+        let bytes = build_zip(&[
+            FixtureEntry {
+                password: None,
+                ..FixtureEntry::encrypted("open.txt", b"not secret", b"pw")
+            },
+            FixtureEntry {
+                compress: true,
+                ..FixtureEntry::encrypted("docs/secret.txt", &secret, b"correct horse")
+            },
+        ]);
+        let doc = ArchiveDoc::open_bytes("mixed.zip".into(), bytes).unwrap();
+        assert!(doc.has_encrypted());
+        assert_eq!(doc.encrypted_count(), 1);
+
+        // No password / wrong password: honest refusal.
+        let err = doc.read_entry(1).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(1, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        // Correct password; unencrypted entry ignores it.
+        assert_eq!(
+            doc.read_entry_with_password(1, Some(b"correct horse"))
+                .unwrap(),
+            secret
+        );
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"correct horse"))
+                .unwrap(),
+            b"not secret"
+        );
+        match doc
+            .preview_entry_with_password(1, 64, Some(b"correct horse"))
+            .unwrap()
+        {
+            EntryPreview::Text { text, .. } => {
+                assert!(text.starts_with("traditional password"), "{text}")
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+        assert!(doc.preview_entry(1, 64).is_err());
+
+        // Integrity: skipped without, OK with, FAILED with wrong.
+        let report = doc.test_integrity();
+        assert_eq!(report.results[1].1, EntryStatus::EncryptedSkipped);
+        let report = doc.test_integrity_with_password(Some(b"correct horse"));
+        assert!(report.is_clean(), "{:?}", report.results);
+        assert_eq!(report.ok_count(), 2);
+        let report = doc.test_integrity_with_password(Some(b"wrong"));
+        assert_eq!(report.failed().len(), 1);
+        assert!(
+            matches!(&report.failed()[0].1, EntryStatus::Failed(m) if m.contains("wrong password")),
+            "{:?}",
+            report.failed()
+        );
+
+        // Extract: no/wrong password writes nothing at all
+        // (preflight + verify pass), correct password extracts
+        // the whole mixed archive.
+        let dir = tempdir("zipcrypto");
+        let dest = dir.join("out");
+        assert!(doc.extract_all(&dest, Overwrite::Replace).is_err());
+        assert!(!dest.join("open.txt").exists());
+        let err = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"wrong"))
+            .unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert!(
+            !dest.join("open.txt").exists(),
+            "wrong password wrote files"
+        );
+        assert!(!dest.join("docs/secret.txt").exists());
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"correct horse"))
+            .unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(fs::read(dest.join("docs/secret.txt")).unwrap(), secret);
+        assert_eq!(fs::read(dest.join("open.txt")).unwrap(), b"not secret");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winzip_aes_password_read_preview_test_extract() {
+        use crate::zipcrypto::test_fixtures::{build_winzip_aes_zip, AesFixtureEntry};
+        let secret = b"winzip aes password contents ".repeat(30);
+        let bytes = build_winzip_aes_zip(&[AesFixtureEntry::new(
+            "docs/secret.txt",
+            &secret,
+            b"correct horse",
+        )]);
+        let doc = ArchiveDoc::open_bytes("aes.zip".into(), bytes).unwrap();
+        assert_eq!(doc.entries[0].method, "AES");
+        assert!(doc.has_encrypted());
+        // No password / wrong password: honest refusal.
+        let err = doc.read_entry_with_password(0, None).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        // Correct password: read + preview.
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"correct horse"))
+                .unwrap(),
+            secret
+        );
+        let preview = doc
+            .preview_entry_with_password(0, 64, Some(b"correct horse"))
+            .unwrap();
+        match preview {
+            EntryPreview::Text { text, .. } => {
+                assert!(text.starts_with("winzip aes password"), "{text}")
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+        // Integrity: OK with the password, FAILED (not
+        // skipped) with a wrong one, skipped without.
+        let report = doc.test_integrity_with_password(Some(b"correct horse"));
+        assert_eq!(report.results[0].1, EntryStatus::Ok);
+        let report = doc.test_integrity_with_password(Some(b"wrong"));
+        assert!(
+            matches!(&report.failed()[0].1, EntryStatus::Failed(m) if m.contains("wrong password")),
+            "{:?}",
+            report.results
+        );
+        let report = doc.test_integrity();
+        assert_eq!(report.results[0].1, EntryStatus::EncryptedSkipped);
+        // Extract: no/wrong password writes nothing, correct
+        // password extracts.
+        let dir = tempdir("winzip-aes");
+        let dest = dir.join("out");
+        let err = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"wrong"))
+            .unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        assert!(
+            !dest.join("docs/secret.txt").exists(),
+            "wrong password wrote files"
+        );
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"correct horse"))
+            .unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(fs::read(dest.join("docs/secret.txt")).unwrap(), secret);
         let _ = fs::remove_dir_all(&dir);
     }
 

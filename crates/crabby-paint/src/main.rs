@@ -9,18 +9,25 @@
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
-//! a text tool (click, type, Ctrl+Enter rasterizes into the
-//! active layer; Enter is a new line, Esc cancels),
+//! a text tool (click, type, Ctrl+Enter commits a retained,
+//! re-editable text object on the active layer; click text to
+//! select it, drag to move, double-click to re-edit, Delete
+//! removes it; Enter is a new line, Esc cancels) with a
+//! font picker over the system family catalog (search, live
+//! preview in the chosen face, synthetic bold),
 //! rectangular selection with copy/cut/paste/crop, spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
 //! velocity thinning, taper, stabilizer, spacing) plus fill
 //! tolerance and gradient angle into the live stroke path.
 //! Save Project writes a layered `.crabbypaint` file that
-//! reopens with layers/masks/blend intact.
-//! Honest limits, labelled in the window: committed text is
-//! pixels, not an editable text layer (single UI font,
-//! synthetic bold, no IME composition), adjustments are
+//! reopens with layers/masks/blend and editable text intact.
+//! Honest limits, labelled in the window: text bold is
+//! synthetic, there is no IME composition, colour-bitmap
+//! fonts are omitted from the picker because they rasterize
+//! empty, brush/eraser paint beneath text objects and
+//! adjustments do not affect them (merge-down bakes text
+//! into pixels), adjustments are
 //! destructive (undoable), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
@@ -34,14 +41,17 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas};
 use crabby_paint::document::{DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
+use crabby_paint::font_picker::{FontCatalog, FontPicker};
 use crabby_paint::paint_ops::{
     gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
 };
 use crabby_paint::png::encode_png_rgba;
 use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
-    clamp_text_size, commit_entry, TextEntry, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+    clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, TextEntry,
+    TEXT_SIZE_MAX, TEXT_SIZE_MIN,
 };
+use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -160,6 +170,26 @@ const SIZES: [(u32, u32); 5] = [
     (1024, 1024),
 ];
 const BACKGROUND: u32 = 0xffff_ffff;
+/// Family rows visible in the font picker list.
+const FONT_PICKER_ROWS: usize = 8;
+/// Rasterized glyphs keyed by (family index or `usize::MAX`
+/// for the chosen face, char, scaled size bucket), with the
+/// logical advance width.
+type GlyphCache = std::collections::HashMap<(usize, char, u32), (AlphaBitmap, f32)>;
+
+/// Drag-move state for a selected text object. The pre-drag
+/// document snapshot becomes the single undo step if the
+/// object actually moved.
+struct TextDrag {
+    layer: usize,
+    id: u64,
+    start_x: f32,
+    start_y: f32,
+    obj_x: f32,
+    obj_y: f32,
+    snapshot: Document,
+    moved: bool,
+}
 
 struct App {
     kind: ThemeKind,
@@ -220,6 +250,37 @@ struct App {
     text_bold: bool,
     text_entry: Option<TextEntry>,
     text_slider_rect: Option<Rect>,
+    /// Font picker: chosen family (`None` = suite UI font,
+    /// the pre-picker default) and its loaded face, cached so
+    /// preview/commit rasterize with exactly that face. The
+    /// choice persists for the session across entries and
+    /// tool switches; Paint has no on-disk settings yet.
+    text_family: Option<String>,
+    text_font: Option<Font>,
+    /// System family catalog, scanned lazily on first picker
+    /// open (probing thousands of faces takes seconds) and
+    /// cached for the session.
+    font_catalog: Option<FontCatalog>,
+    font_picker: FontPicker,
+    font_picker_open: bool,
+    /// Selected retained text object `(layer index, id)`:
+    /// click selects, drag moves, double-click / Edit
+    /// re-opens it, Delete removes it.
+    selected_text: Option<(usize, u64)>,
+    /// Text object currently being re-edited; it is excluded
+    /// from the composite while the entry preview is open.
+    editing_text: Option<(usize, u64)>,
+    /// In-progress drag-move of a selected text object.
+    text_drag: Option<TextDrag>,
+    /// Last click on a text object, for double-click-to-edit
+    /// (the platform layer reports no click count).
+    last_text_click: Option<(Instant, (usize, u64), f32, f32)>,
+    /// Embedded fallback face, loaded once for preview rows.
+    embedded_font: Option<Font>,
+    /// Rasterized glyphs for picker rows/sample/entry
+    /// preview, keyed by (family index or `usize::MAX` for
+    /// the chosen face, char, scaled size bucket).
+    glyph_cache: GlyphCache,
 }
 
 impl App {
@@ -277,6 +338,17 @@ impl App {
             text_bold: false,
             text_entry: None,
             text_slider_rect: None,
+            text_family: None,
+            text_font: None,
+            font_catalog: None,
+            font_picker: FontPicker::default(),
+            font_picker_open: false,
+            selected_text: None,
+            editing_text: None,
+            text_drag: None,
+            last_text_click: None,
+            embedded_font: None,
+            glyph_cache: std::collections::HashMap::new(),
         };
         if demo {
             app.doc = Document::from_canvas(demo_artwork(), "Background");
@@ -300,17 +372,23 @@ impl App {
             for (mx, my) in [(806.0, 262.0), (830.0, 248.0), (852.0, 262.0)] {
                 app.doc.layers[1].paint_mask_stamp(mx, my, 34.0, 0, 0.85);
             }
-            // Committed sample text, rasterized into Highlights
-            // by the same commit path the Text tool uses.
+            // Sample text as retained editable objects on
+            // Highlights, through the same make-object path
+            // the Text tool commits with: double-click the
+            // title to re-edit it.
             let mut title = TextEntry::new(34.0, 24.0, 54.0, true, 0xff10_243e);
             title.insert("Crabby Paint");
-            commit_entry(app.doc.active_canvas_mut(), &title);
+            if let Some(obj) = make_text_object_ui_font(&title, app.doc.width, app.doc.height) {
+                app.doc.add_text_object(obj);
+            }
             let mut subtitle = TextEntry::new(37.0, 92.0, 25.0, false, 0xff1d_4e89);
-            subtitle.insert("typed with the Text tool, committed to Highlights");
-            commit_entry(app.doc.active_canvas_mut(), &subtitle);
+            subtitle.insert("editable text: double-click to re-edit, drag to move");
+            if let Some(obj) = make_text_object_ui_font(&subtitle, app.doc.width, app.doc.height) {
+                app.doc.add_text_object(obj);
+            }
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.status =
-                "Demo: title text committed to Highlights (Text tool, T); the layer also carries a mask."
+                "Demo: title is editable text on Highlights (Text tool, T: double-click to re-edit); the layer also carries a mask."
                     .into();
         }
         app.refresh();
@@ -318,7 +396,10 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.canvas = self.doc.flatten();
+        // While a text object is being re-edited its old glyphs
+        // are hidden; the entry preview replaces them. Export
+        // uses plain flatten (see save_path).
+        self.canvas = self.doc.flatten_excluding(self.editing_text);
     }
 
     fn set_color(&mut self, color: u32) {
@@ -484,67 +565,217 @@ impl App {
         self.stroke_raw_last = None;
     }
 
-    /// Start (or restart) an in-canvas text entry at a canvas
-    /// point. Any previous entry is committed first, like
-    /// clicking away in classic Paint.
-    fn start_text_entry(&mut self, cx: f32, cy: f32) {
-        if self.text_entry.is_some() {
-            self.commit_text_entry();
+    /// Start a new in-canvas text entry at a canvas point.
+    /// Any previous entry is committed first, like clicking
+    /// away in classic Paint; false means that commit failed
+    /// and the old entry is still open.
+    fn start_text_entry(&mut self, cx: f32, cy: f32) -> bool {
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return false;
         }
         self.focus_path = false;
         self.focus_hex = false;
-        self.text_entry = Some(TextEntry::new(
-            cx,
-            cy,
-            self.text_size,
-            self.text_bold,
-            self.color,
-        ));
-        self.status = "Text: type, Enter = new line, Ctrl+Enter commits, Esc cancels.".into();
+        self.selected_text = None;
+        self.editing_text = None;
+        let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
+        entry.family = self.text_family.clone().unwrap_or_default();
+        self.text_entry = Some(entry);
+        self.status =
+            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        true
     }
 
-    /// Rasterize the in-progress entry into the active layer as
-    /// one undo step. Size/bold/colour are read live from the
-    /// controls, so adjusting them mid-entry applies. A blank
-    /// entry commits nothing and adds no undo step.
-    fn commit_text_entry(&mut self) -> bool {
-        let Some(mut entry) = self.text_entry.take() else {
+    /// Resolve `family` to a loaded face in `text_font`
+    /// (empty family = UI font). Returns `Some(fell_back)` on
+    /// success — true when the requested family could not be
+    /// loaded and a fallback face is in use, so the status
+    /// line can say so — or `None` when no font loads at all.
+    /// Scanning the catalog happens at most once per session.
+    fn resolve_text_family(&mut self, family: &str) -> Option<bool> {
+        if family.is_empty() {
+            self.text_family = None;
+            self.text_font = None;
+            return Some(false);
+        }
+        if self.text_family.as_deref() == Some(family) && self.text_font.is_some() {
+            return Some(false);
+        }
+        self.ensure_font_catalog();
+        let catalog = self.font_catalog.as_ref()?;
+        let resolved = catalog.resolve(Some(family))?;
+        let fell_back = resolved.fell_back;
+        self.text_family = Some(resolved.family);
+        self.text_font = Some(resolved.font);
+        self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
+        Some(fell_back)
+    }
+
+    /// Re-open an existing text object for editing
+    /// (double-click / Edit button / Enter on a selection):
+    /// the entry carries its content and style, the controls
+    /// adopt its size/bold/colour/family, and the object is
+    /// hidden from the composite until commit/cancel.
+    fn start_edit_text(&mut self, layer: usize, id: u64) -> bool {
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return false;
+        }
+        let Some(obj) = self.doc.text_object(layer, id).cloned() else {
             return false;
         };
-        if entry.is_blank() {
-            self.status = "Empty text discarded; nothing committed.".into();
+        self.doc.active = layer;
+        self.selected_text = Some((layer, id));
+        self.text_size = clamp_text_size(obj.size);
+        self.text_bold = obj.bold;
+        self.color = obj.color;
+        let fell_back = self.resolve_text_family(&obj.family);
+        self.editing_text = Some((layer, id));
+        self.text_entry = Some(entry_from_object(&obj));
+        self.focus_path = false;
+        self.focus_hex = false;
+        self.refresh();
+        self.status = match fell_back {
+            Some(true) => format!(
+                "Editing text on {}: {} is not installed here, preview uses {}; Ctrl+Enter commits, Esc cancels.",
+                self.doc.layers[layer].name,
+                obj.family,
+                self.text_family_label()
+            ),
+            _ => format!(
+                "Editing text on {}: Ctrl+Enter commits, Esc cancels, empty text deletes it.",
+                self.doc.layers[layer].name
+            ),
+        };
+        true
+    }
+
+    /// Commit the in-progress entry as a retained text object
+    /// (new, or replacing the object being re-edited) as one
+    /// undo step. Size/bold/colour/family are read live from
+    /// the controls. A blank new entry commits nothing and
+    /// adds no undo step; blanking an existing object deletes
+    /// it (undoable). A render failure keeps the entry open.
+    fn commit_text_entry(&mut self) -> bool {
+        let Some(mut entry) = self.text_entry.clone() else {
             return false;
+        };
+        let editing = self.editing_text;
+        if entry.is_blank() {
+            self.text_entry = None;
+            self.editing_text = None;
+            if let Some((layer, id)) = editing {
+                self.history.push(&self.doc);
+                self.doc.remove_text_object(layer, id);
+                self.selected_text = None;
+                self.refresh();
+                self.status = "Text deleted (undoable).".into();
+                return true;
+            }
+            self.refresh();
+            self.status = "Empty text discarded; nothing committed.".into();
+            return true;
         }
         entry.size = self.text_size;
         entry.bold = self.text_bold;
         entry.color = self.color;
-        self.history.push(&self.doc);
-        let touched = commit_entry(self.doc.active_canvas_mut(), &entry);
-        if touched == 0 {
-            // No font or fully off-canvas: revert the undo step
-            // rather than leaving a no-op in history.
-            self.history.undo(&mut self.doc);
-            self.refresh();
-            self.status = "Text could not be rendered; nothing committed.".into();
+        entry.family = self.text_family.clone().unwrap_or_default();
+        // Render from the model first: only a successful
+        // render earns an undo step.
+        let fell_back = match self.resolve_text_family(&entry.family.clone()) {
+            Some(f) => f,
+            None => {
+                self.status = "No font could be loaded; text entry kept open.".into();
+                return false;
+            }
+        };
+        entry.family = self.text_family.clone().unwrap_or_default();
+        let object = match &self.text_font {
+            Some(font) => make_text_object(&entry, font, self.doc.width, self.doc.height),
+            None => make_text_object_ui_font(&entry, self.doc.width, self.doc.height),
+        };
+        let Some(object) = object else {
+            self.status =
+                "Text could not be rendered (off-canvas?); entry kept open, Esc cancels.".into();
             return false;
-        }
+        };
+        self.history.push(&self.doc);
+        let (layer, id) = match editing {
+            Some((layer, id)) if self.doc.replace_text_object(layer, id, object.clone()) => {
+                (layer, id)
+            }
+            // New text, or the edited object vanished under us
+            // (layer deleted mid-edit): land on the active layer.
+            _ => {
+                let layer = self.doc.active;
+                match self.doc.add_text_object(object) {
+                    Some(id) => (layer, id),
+                    None => {
+                        self.history.undo(&mut self.doc);
+                        self.refresh();
+                        self.status = "Text could not be stored; entry kept open.".into();
+                        return false;
+                    }
+                }
+            }
+        };
+        self.text_entry = None;
+        self.editing_text = None;
+        self.selected_text = Some((layer, id));
         self.refresh();
-        self.status = format!(
-            "Text committed to {} (undoable). Click to add more.",
-            self.doc.active_layer().name
-        );
+        let layer_name = self.doc.layers[layer].name.clone();
+        self.status = if fell_back {
+            format!(
+                "Editable text saved on {layer_name} in {} (requested family unavailable). Double-click to re-edit, drag to move.",
+                self.text_family_label()
+            )
+        } else {
+            match &self.text_family {
+                Some(family) => format!(
+                    "Editable text saved on {layer_name} in {family}. Double-click to re-edit, drag to move, Delete removes."
+                ),
+                None => format!(
+                    "Editable text saved on {layer_name}. Double-click to re-edit, drag to move, Delete removes."
+                ),
+            }
+        };
         true
     }
 
-    /// Discard the in-progress entry. It was never rasterized,
-    /// so the canvas is untouched.
+    /// Discard the in-progress entry. A re-edited object
+    /// reappears unchanged; a new entry was never stored.
     fn cancel_text_entry(&mut self) -> bool {
         if self.text_entry.take().is_some() {
-            self.status = "Text entry cancelled; canvas unchanged.".into();
+            let was_editing = self.editing_text.take().is_some();
+            self.refresh();
+            self.status = if was_editing {
+                "Text edit cancelled; original text restored.".into()
+            } else {
+                "Text entry cancelled; canvas unchanged.".into()
+            };
             true
         } else {
             false
         }
+    }
+
+    /// Delete the selected text object (Delete key / panel
+    /// button), one undo step.
+    fn delete_selected_text(&mut self) -> bool {
+        if self.text_entry.is_some() {
+            return false;
+        }
+        let Some((layer, id)) = self.selected_text else {
+            return false;
+        };
+        self.history.push(&self.doc);
+        if self.doc.remove_text_object(layer, id).is_none() {
+            self.history.undo(&mut self.doc);
+            self.selected_text = None;
+            return false;
+        }
+        self.selected_text = None;
+        self.refresh();
+        self.status = "Text deleted (undoable).".into();
+        true
     }
 
     fn set_text_size_frac(&mut self, frac: f32) {
@@ -553,7 +784,93 @@ impl App {
         self.status = format!("Text size: {:.0} px", self.text_size);
     }
 
+    /// Label for the font button: the chosen family, or the
+    /// pre-picker default.
+    fn text_family_label(&self) -> &str {
+        self.text_family.as_deref().unwrap_or("UI font")
+    }
+
+    /// Scan the system catalog once, on first picker open.
+    fn ensure_font_catalog(&mut self) {
+        if self.font_catalog.is_none() {
+            let catalog = FontCatalog::system();
+            self.font_picker.selected = self
+                .text_family
+                .as_deref()
+                .and_then(|name| catalog.find(name))
+                .unwrap_or_else(|| catalog.default_family());
+            self.font_catalog = Some(catalog);
+        }
+    }
+
+    fn open_font_picker(&mut self) {
+        self.ensure_font_catalog();
+        if let Some(catalog) = &self.font_catalog {
+            self.font_picker.query.clear();
+            self.font_picker.selected = self
+                .text_family
+                .as_deref()
+                .and_then(|name| catalog.find(name))
+                .unwrap_or_else(|| catalog.default_family());
+            let families = catalog.families();
+            self.font_picker.ensure_visible(families, FONT_PICKER_ROWS);
+            self.status = format!(
+                "Font: {} families. Type to search, arrows to browse, Enter to use.",
+                families.len()
+            );
+        }
+        self.font_picker_open = true;
+    }
+
+    /// Confirm (`true`) or cancel the picker. Confirm loads
+    /// the chosen face and caches it for preview/commit; a
+    /// face that fails to load falls back to the UI font and
+    /// the status line says so rather than mislabelling.
+    fn close_font_picker(&mut self, confirm: bool) {
+        self.font_picker_open = false;
+        if !confirm {
+            self.status = format!("Font unchanged: {}.", self.text_family_label());
+            return;
+        }
+        let Some(catalog) = &self.font_catalog else {
+            return;
+        };
+        let Some(family) = catalog.families().get(self.font_picker.selected) else {
+            return;
+        };
+        let requested = family.name.clone();
+        match catalog.resolve(Some(&requested)) {
+            Some(resolved) => {
+                self.text_family = Some(resolved.family.clone());
+                self.text_font = Some(resolved.font);
+                self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
+                self.status = if resolved.fell_back {
+                    format!(
+                        "{requested} could not be loaded; using {} instead.",
+                        resolved.family
+                    )
+                } else {
+                    format!(
+                        "Font: {}. Preview and commit use this face; bold is synthetic.",
+                        resolved.family
+                    )
+                };
+            }
+            None => {
+                self.status = "No font could be loaded; keeping the UI font.".into();
+            }
+        }
+    }
+
     fn pointer_down(&mut self, pt: Point) {
+        // The font picker is modal: clicks land on its
+        // controls or nowhere (never through to the canvas).
+        if self.font_picker_open {
+            if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+                self.activate(&id);
+            }
+            return;
+        }
         // Brush panel sliders sit over the canvas: they win.
         if self.dynamics_open {
             for (rect, index) in self.dyn_slider_rects.clone() {
@@ -581,7 +898,53 @@ impl App {
             self.focus_hex = false;
             match self.tool {
                 Tool::Text => {
-                    self.start_text_entry(cx, cy);
+                    // Clicking existing text selects it (drag
+                    // moves it, a second click within 450 ms
+                    // re-edits it); clicking empty canvas
+                    // starts a new entry. An open entry commits
+                    // first either way.
+                    if self.text_entry.is_some() && !self.commit_text_entry() {
+                        return;
+                    }
+                    match self.doc.find_text_at(cx, cy) {
+                        Some((layer, id)) => {
+                            let now = Instant::now();
+                            let double = self.last_text_click.is_some_and(|(t, hit, lx, ly)| {
+                                hit == (layer, id)
+                                    && now.duration_since(t) < Duration::from_millis(450)
+                                    && (cx - lx).abs() < 8.0
+                                    && (cy - ly).abs() < 8.0
+                            });
+                            if double {
+                                self.last_text_click = None;
+                                self.start_edit_text(layer, id);
+                            } else {
+                                self.last_text_click = Some((now, (layer, id), cx, cy));
+                                self.selected_text = Some((layer, id));
+                                self.doc.active = layer;
+                                if let Some(obj) = self.doc.text_object(layer, id) {
+                                    self.text_drag = Some(TextDrag {
+                                        layer,
+                                        id,
+                                        start_x: cx,
+                                        start_y: cy,
+                                        obj_x: obj.x,
+                                        obj_y: obj.y,
+                                        snapshot: self.doc.clone(),
+                                        moved: false,
+                                    });
+                                }
+                                self.status = format!(
+                                    "Text selected on {}. Drag to move, double-click to re-edit, Delete removes.",
+                                    self.doc.layers[layer].name
+                                );
+                            }
+                        }
+                        None => {
+                            self.last_text_click = None;
+                            self.start_text_entry(cx, cy);
+                        }
+                    }
                 }
                 Tool::Picker => {
                     if let Some(px) = self.canvas.get(cx as i32, cy as i32) {
@@ -684,6 +1047,28 @@ impl App {
     fn pointer_move(&mut self, pt: Point) {
         self.hover = pt;
         self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
+        if self.text_drag.is_some() {
+            // Drag-move a selected text object (clamped like
+            // drawing, so it cannot be lost off-canvas).
+            let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
+                .clamp(0.0, self.doc.width as f32 - 1.0);
+            let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
+                .clamp(0.0, self.doc.height as f32 - 1.0);
+            let (layer, id, nx, ny, moved) = {
+                let drag = self.text_drag.as_mut().unwrap();
+                let nx = drag.obj_x + (cx - drag.start_x);
+                let ny = drag.obj_y + (cy - drag.start_y);
+                if (nx - drag.obj_x).abs() > 0.5 || (ny - drag.obj_y).abs() > 0.5 {
+                    drag.moved = true;
+                }
+                (drag.layer, drag.id, nx, ny, drag.moved)
+            };
+            if moved {
+                self.doc.move_text_object(layer, id, nx, ny);
+                self.refresh();
+            }
+            return;
+        }
         if !self.drawing {
             return;
         }
@@ -762,6 +1147,14 @@ impl App {
     }
 
     fn pointer_up(&mut self) {
+        if let Some(drag) = self.text_drag.take() {
+            if drag.moved {
+                // One undo step for the whole drag.
+                self.history.push(&drag.snapshot);
+                self.status = "Text moved (undoable). Double-click to re-edit.".into();
+            }
+            return;
+        }
         self.finish_dynamic_stroke();
         if self.drawing && self.tool.is_shape() {
             if let (Some((sx, sy)), Some((ex, ey))) = (self.shape_start, self.shape_end) {
@@ -869,7 +1262,7 @@ impl App {
                         Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
                         Tool::Picker => "Picker: click the canvas to sample a colour.".into(),
                         Tool::Text => {
-                            "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                            "Text: click and type, or click existing text to select/drag; double-click re-edits."
                                 .into()
                         }
                         _ => format!("{} tool.", tool.label()),
@@ -912,7 +1305,49 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("font:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self
+                    .font_catalog
+                    .as_ref()
+                    .is_some_and(|c| i < c.families().len())
+                {
+                    self.font_picker.selected = i;
+                    if let Some(family) =
+                        self.font_catalog.as_ref().and_then(|c| c.families().get(i))
+                    {
+                        self.status =
+                            format!("Previewing {}. Enter or Use font to apply.", family.name);
+                    }
+                }
+            }
+            return;
+        }
         match id {
+            "font-open" => {
+                self.open_font_picker();
+            }
+            "font-use" => {
+                self.close_font_picker(true);
+            }
+            "font-cancel" => {
+                self.close_font_picker(false);
+            }
+            "font-scroll-up" | "font-scroll-down" => {
+                if let Some(catalog) = &self.font_catalog {
+                    let delta = if id.ends_with("up") {
+                        -(FONT_PICKER_ROWS as i32)
+                    } else {
+                        FONT_PICKER_ROWS as i32
+                    };
+                    let families = catalog.families();
+                    self.font_picker
+                        .scroll_by(families, delta, FONT_PICKER_ROWS);
+                }
+            }
+            "font-search" => {
+                self.status = "Type to search families; Backspace edits.".into();
+            }
             "text-bold" => {
                 self.text_bold = !self.text_bold;
                 self.status = if self.text_bold {
@@ -934,6 +1369,14 @@ impl App {
             }
             "text-cancel" => {
                 self.cancel_text_entry();
+            }
+            "text-edit" => {
+                if let Some((layer, id)) = self.selected_text {
+                    self.start_edit_text(layer, id);
+                }
+            }
+            "text-delete" => {
+                self.delete_selected_text();
             }
             "gradient-kind" => {
                 self.gradient_radial = !self.gradient_radial;
@@ -960,19 +1403,29 @@ impl App {
                 };
             }
             "undo" => {
-                if self.history.undo(&mut self.doc) {
+                // Undo while typing cancels the entry first
+                // (restoring a re-edited object), rather than
+                // rewinding the document under the preview.
+                if self.text_entry.is_some() {
+                    self.cancel_text_entry();
+                } else if self.history.undo(&mut self.doc) {
+                    self.selected_text = None;
                     self.refresh();
                     self.status = "Undone.".into();
                 }
             }
             "redo" => {
-                if self.history.redo(&mut self.doc) {
+                if self.text_entry.is_some() {
+                    self.cancel_text_entry();
+                } else if self.history.redo(&mut self.doc) {
+                    self.selected_text = None;
                     self.refresh();
                     self.status = "Redone.".into();
                 }
             }
             "new" => {
                 self.cancel_text_entry();
+                self.selected_text = None;
                 self.size_index = (self.size_index + 1) % SIZES.len();
                 let (w, h) = SIZES[self.size_index];
                 self.history.push(&self.doc);
@@ -987,8 +1440,11 @@ impl App {
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                 self.doc.active_canvas_mut().clear(fill);
+                // Clearing a layer clears its text objects too.
+                self.doc.active_layer_mut().text_objects.clear();
+                self.selected_text = None;
                 self.refresh();
-                self.status = "Active layer cleared (undoable).".into();
+                self.status = "Active layer cleared, including its text (undoable).".into();
             }
             "flip-h" => self.doc_filter("Flipped horizontally", |d| d.flip_horizontal()),
             "flip-v" => self.doc_filter("Flipped vertically", |d| d.flip_vertical()),
@@ -1062,6 +1518,11 @@ impl App {
     }
 
     fn doc_filter(&mut self, done: &str, f: impl FnOnce(&mut Document)) {
+        // Commit typed text first so transforms reposition the
+        // stored object, not a stale entry preview.
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return;
+        }
         self.history.push(&self.doc);
         f(&mut self.doc);
         self.refresh();
@@ -1072,6 +1533,15 @@ impl App {
         let mut parts = rest.splitn(2, ':');
         let action = parts.next().unwrap_or("");
         let index: Option<usize> = parts.next().and_then(|v| v.parse().ok());
+        // Structural layer ops shift layer indices: commit any
+        // open entry and drop the text selection rather than
+        // letting it point at the wrong layer afterwards.
+        if matches!(action, "add" | "dup" | "del" | "up" | "down" | "merge") {
+            if self.text_entry.is_some() && !self.commit_text_entry() {
+                return;
+            }
+            self.selected_text = None;
+        }
         match action {
             "select" => {
                 if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
@@ -1082,6 +1552,11 @@ impl App {
             "eye" => {
                 if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
                     self.doc.layers[i].visible = !self.doc.layers[i].visible;
+                    if !self.doc.layers[i].visible
+                        && self.selected_text.is_some_and(|(l, _)| l == i)
+                    {
+                        self.selected_text = None;
+                    }
                     self.refresh();
                     self.status = format!(
                         "{} {}.",
@@ -1141,10 +1616,16 @@ impl App {
                 }
             }
             "merge" => {
+                let had_text = self.doc.text_object_count() > 0;
                 self.history.push(&self.doc);
                 if self.doc.merge_down() {
                     self.refresh();
-                    self.status = "Merged into the layer below (undoable).".into();
+                    self.status = if had_text {
+                        "Merged into the layer below; text on merged layers is now pixels (undoable)."
+                            .into()
+                    } else {
+                        "Merged into the layer below (undoable).".into()
+                    };
                 } else {
                     self.status = "Nothing below to merge into.".into();
                 }
@@ -1289,12 +1770,11 @@ impl App {
                     self.status = "Selection is outside the canvas.".into();
                     return;
                 };
-                self.history.push(&self.doc);
-                for layer in &mut self.doc.layers {
-                    layer.canvas.crop(clipped);
+                if self.text_entry.is_some() && !self.commit_text_entry() {
+                    return;
                 }
-                self.doc.width = clipped.width;
-                self.doc.height = clipped.height;
+                self.history.push(&self.doc);
+                self.doc.crop(clipped);
                 self.selection = None;
                 self.refresh();
                 self.status = format!(
@@ -1307,6 +1787,11 @@ impl App {
     }
 
     fn save_project(&mut self) {
+        // Typed-but-uncommitted text is part of what the user
+        // sees; commit it so the project contains it.
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return; // status already explains; do not save without the text
+        }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
         let bytes = encode_project(&self.doc);
@@ -1314,9 +1799,10 @@ impl App {
             Ok(()) => {
                 self.path = path.display().to_string();
                 self.status = format!(
-                    "Saved project {} ({} layers, masks/blend preserved, {} KB)",
+                    "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
                     self.doc.layers.len(),
+                    self.doc.text_object_count(),
                     bytes.len() / 1024
                 );
             }
@@ -1327,6 +1813,8 @@ impl App {
     }
 
     fn open_path(&mut self) {
+        self.cancel_text_entry();
+        self.selected_text = None;
         let path = PathBuf::from(self.path.trim());
         match std::fs::read(&path) {
             Ok(bytes) if is_project(&bytes) => match decode_project(&bytes) {
@@ -1368,7 +1856,12 @@ impl App {
     }
 
     fn save_path(&mut self, ext: &str) {
-        self.refresh(); // export is the flattened composite
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return; // status already explains; do not export without the text
+        }
+        // Export is the flattened composite (text objects
+        // baked in), never the edit-preview exclusion.
+        self.canvas = self.doc.flatten();
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(ext);
         let bytes = if ext == "png" {
@@ -1858,6 +2351,51 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 );
             }
         }
+        // Selected text object: dashed outline + corner
+        // handles (same language as the rectangular
+        // selection), only in the Text tool and not while
+        // that object is being re-edited (the entry box
+        // already frames it).
+        if app.tool == Tool::Text && app.text_entry.is_none() {
+            if let Some((layer, id)) = app.selected_text {
+                if let Some(obj) = app.doc.text_object(layer, id) {
+                    let cs = app.canvas_scale;
+                    let x0 = app.canvas_dest.x() + obj.x * cs - 6.0;
+                    let y0 = app.canvas_dest.y() + obj.y * cs - 6.0;
+                    let x1 = app.canvas_dest.x() + (obj.x + obj.width) * cs + 6.0;
+                    let y1 = app.canvas_dest.y() + (obj.y + obj.height) * cs + 6.0;
+                    let dash = |p: &mut Painter, a: Point, b: Point| {
+                        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                        let steps = (len / 7.0).ceil().max(1.0) as i32;
+                        for i in 0..steps {
+                            if i % 2 == 0 {
+                                let t0 = i as f32 / steps as f32;
+                                let t1 = ((i + 1) as f32 / steps as f32).min(1.0);
+                                p.line(
+                                    Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
+                                    Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
+                                    1.8,
+                                    CRAB,
+                                );
+                            }
+                        }
+                    };
+                    dash(&mut p, Point::new(x0, y0), Point::new(x1, y0));
+                    dash(&mut p, Point::new(x1, y0), Point::new(x1, y1));
+                    dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
+                    dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
+                    for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                        p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
+                        p.border(
+                            Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
+                            0.0,
+                            1.0,
+                            Color::WHITE,
+                        );
+                    }
+                }
+            }
+        }
         // In-progress text entry: dashed box, live preview in
         // the foreground colour, caret after the last line.
         // Preview size tracks canvas zoom; commit rasterizes at
@@ -1866,10 +2404,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let cs = app.canvas_scale;
             let disp_size = (app.text_size * cs).max(6.0);
             let lines: Vec<&str> = entry.text.split('\n').collect();
-            let text_w = lines
-                .iter()
-                .map(|l| text.width(l, disp_size))
-                .fold(0.0f32, f32::max);
+            // Live preview measures/draws in the chosen face
+            // when one is picked — the same glyphs commit
+            // will rasterize, not a UI-font stand-in.
+            let measure = |l: &str| match &app.text_font {
+                Some(font) => font.measure(l, disp_size),
+                None => text.width(l, disp_size),
+            };
+            let text_w = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
             let line_h = app.text_size * 1.25 * cs;
             let box_w = (text_w + 16.0).max(150.0 * cs).max(90.0);
             let box_h = line_h * lines.len() as f32 + 12.0;
@@ -1902,14 +2444,33 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let ink = Color::from_argb_u32(app.color);
             for (i, line) in lines.iter().enumerate() {
                 let baseline = by + 6.0 + disp_size * 0.92 + i as f32 * line_h;
-                if app.text_bold {
-                    text.draw_bold(&mut p, line, bx + 8.0, baseline, disp_size, ink);
-                } else {
-                    text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink);
+                match &app.text_font {
+                    Some(font) => {
+                        // Clone-free split borrow: cache and
+                        // chosen face are disjoint fields.
+                        let (cache, font) = (&mut app.glyph_cache, font);
+                        draw_face_text(
+                            &mut p,
+                            cache,
+                            usize::MAX,
+                            font,
+                            line,
+                            bx + 8.0,
+                            baseline,
+                            disp_size,
+                            ink,
+                            app.text_bold,
+                            f32::MAX,
+                        );
+                    }
+                    None if app.text_bold => {
+                        text.draw_bold(&mut p, line, bx + 8.0, baseline, disp_size, ink)
+                    }
+                    None => text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink),
                 }
             }
             // Caret at the end of the last line.
-            let last_w = text.width(lines.last().copied().unwrap_or(""), disp_size);
+            let last_w = measure(lines.last().copied().unwrap_or(""));
             let caret_x = bx + 8.0 + last_w + 2.0;
             let caret_top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
             p.line(
@@ -1992,6 +2553,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             cursor
         );
         draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, glass);
+        draw_font_picker(app, text, &mut p, w, h, &pal);
         chrome::draw_statusbar(
             text,
             &mut p,
@@ -2414,6 +2976,31 @@ fn draw_text_controls(
         false,
     );
     cy += 22.0;
+    // Font family button: opens the picker dialog. Shows the
+    // chosen family (or the UI-font default) with a chevron,
+    // Windows combo-box style.
+    let font_r = Rect::new(x + 14.0, cy, w - 28.0, 34.0);
+    chrome::field_surface(p, font_r, pal, app.font_picker_open);
+    text.draw(p, "Aa", font_r.x() + 10.0, font_r.y() + 23.0, 15.0, CRAB);
+    let label = text.fit(app.text_family_label(), 12.5, font_r.width() - 58.0);
+    text.draw(
+        p,
+        &label,
+        font_r.x() + 34.0,
+        font_r.y() + 22.0,
+        12.5,
+        pal.ink,
+    );
+    let chev = Point::new(font_r.right() - 14.0, font_r.y() + 13.0);
+    p.line(chev, Point::new(chev.x + 5.0, chev.y + 6.0), 1.8, pal.muted);
+    p.line(
+        Point::new(chev.x + 5.0, chev.y + 6.0),
+        Point::new(chev.x + 10.0, chev.y),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(font_r, "font-open");
+    cy += 42.0;
     // Size slider, same visual language as Brush dynamics.
     let track = Rect::new(x + 14.0, cy + 6.0, w - 28.0, 6.0);
     let frac = ((app.text_size - TEXT_SIZE_MIN) / (TEXT_SIZE_MAX - TEXT_SIZE_MIN)).clamp(0.0, 1.0);
@@ -2457,32 +3044,503 @@ fn draw_text_controls(
         app.hits.push(r, *id);
     }
     cy += 38.0;
-    // Commit / cancel while typing; honest hint otherwise.
-    if app.text_entry.is_some() {
-        let half = (w - 28.0 - 8.0) / 2.0;
-        for (i, (label, id, style)) in [
+    // Commit / cancel while typing; Edit / Delete for a
+    // selected object; honest hints otherwise.
+    let actions: Option<[(&str, &str, Btn); 2]> = if app.text_entry.is_some() {
+        Some([
             ("Commit", "text-commit", Btn::Accent),
             ("Cancel", "text-cancel", Btn::Normal),
-        ]
-        .iter()
-        .enumerate()
-        {
+        ])
+    } else if app.selected_text.is_some() {
+        Some([
+            ("Edit", "text-edit", Btn::Accent),
+            ("Delete", "text-delete", Btn::Normal),
+        ])
+    } else {
+        None
+    };
+    if let Some(actions) = actions {
+        let half = (w - 28.0 - 8.0) / 2.0;
+        for (i, (label, id, style)) in actions.iter().enumerate() {
             let r = Rect::new(x + 14.0 + i as f32 * (half + 8.0), cy, half, 30.0);
             small_button(text, p, r, label, *style, pal, r.contains(app.hover));
             app.hits.push(r, *id);
         }
         cy += 38.0;
     }
-    for line in [
-        "Click canvas, type.",
-        "Enter: new line.",
-        "Ctrl+Enter commits,",
-        "Esc cancels. Colour:",
-        "primary, right panel.",
-    ] {
+    let hints: [&str; 3] = if app.text_entry.is_some() {
+        ["Ctrl+Enter commits", "editable text,", "Esc cancels."]
+    } else if app.selected_text.is_some() {
+        [
+            "Drag to move.",
+            "Double-click re-edits.",
+            "Delete key removes.",
+        ]
+    } else {
+        [
+            "Click canvas, type.",
+            "Click text to select,",
+            "double-click to re-edit.",
+        ]
+    };
+    for line in hints {
         text.draw(p, line, x + 14.0, cy + 12.0, 11.0, pal.faint);
         cy += 15.0;
     }
+}
+
+/// Draw `s` in a specific face (picker rows, sample pane,
+/// live entry preview): glyphs rasterized from that face via
+/// the text engine, cached per family/char/size. Truncates
+/// with "..." to `max_w`. Returns (drawn width, any ink
+/// rasterized). This is
+/// the honest preview — the same rasterizer commit uses.
+#[allow(clippy::too_many_arguments)]
+fn draw_face_text(
+    p: &mut Painter,
+    cache: &mut GlyphCache,
+    key: usize,
+    font: &Font,
+    s: &str,
+    x: f32,
+    baseline: f32,
+    size: f32,
+    color: Color,
+    bold: bool,
+    max_w: f32,
+) -> (f32, bool) {
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    let mut shown = s.to_string();
+    if font.measure(&shown, size) > max_w {
+        while !shown.is_empty() && font.measure(&format!("{shown}..."), size) > max_w {
+            shown.pop();
+        }
+        shown.push_str("...");
+    }
+    let scale = p.scale();
+    let ds = size * scale;
+    let bucket = (ds * 16.0).round() as u32;
+    let mut pen = x;
+    let mut has_ink = false;
+    for ch in shown.chars() {
+        if ch == '\n' {
+            continue;
+        }
+        let entry = cache.entry((key, ch, bucket)).or_insert_with(|| {
+            let gid = font.glyph_id(ch);
+            (font.rasterize(gid, ds), font.advance_px(gid, size))
+        });
+        let (bmp, adv) = (&entry.0, entry.1);
+        has_ink |= bmp.data.iter().any(|&a| a > 0);
+        p.glyph_at(
+            bmp,
+            pen + bmp.left as f32 / scale,
+            baseline - bmp.top as f32 / scale,
+            color,
+        );
+        if bold {
+            let dx = (size * 0.035).round().max(1.0);
+            p.glyph_at(
+                bmp,
+                pen + dx + bmp.left as f32 / scale,
+                baseline - bmp.top as f32 / scale,
+                color,
+            );
+        }
+        pen += adv;
+    }
+    (pen - x, has_ink)
+}
+
+/// Font picker dialog: modal card over the window — search
+/// field, family list (each Latin-covering family named in
+/// its own face), true-raster sample pane, Use/Cancel.
+/// Selection previews live; only Use font applies it.
+fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    if !app.font_picker_open {
+        return;
+    }
+    let Some(catalog) = &app.font_catalog else {
+        return;
+    };
+    let families = catalog.families().to_vec();
+    let omitted = catalog.omitted_color_families;
+    let face_total = catalog.face_total;
+    let visible = app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+    let scroll = app.font_picker.scroll;
+    let selected = app.font_picker.selected;
+    let query = app.font_picker.query.clone();
+    let confirmed = app.text_family.clone();
+    let hover = app.hover;
+    let entry_sample = app
+        .text_entry
+        .as_ref()
+        .map(|e| e.text.split('\n').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Modal backdrop + opaque dialog panel (Glass rule:
+    // dialogs carry reading material, never translucent).
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(138));
+    let d = chrome::dialog_rect(w, h, 580.0, 624.0);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        26.0,
+        Color::BLACK.with_alpha(90),
+    );
+    let top = if pal.card_top.a < 255 {
+        pal.paper.lerp(Color::WHITE, 0.07)
+    } else {
+        pal.card_top
+    };
+    p.rounded_rect_gradient(d, 16.0, top, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border_strong);
+
+    let pad = 22.0;
+    let ix = d.x() + pad;
+    let iw = d.width() - pad * 2.0;
+    chrome::crab_mark(p, Point::new(ix + 13.0, d.y() + 30.0), 13.0, CRAB);
+    text.draw(p, "Font", ix + 36.0, d.y() + 38.0, 19.0, pal.ink);
+    text.draw(
+        p,
+        &format!(
+            "Text tool typeface · {} families from {} faces",
+            families.len(),
+            face_total
+        ),
+        ix + 36.0,
+        d.y() + 57.0,
+        11.5,
+        pal.muted,
+    );
+    // Close (cancel) button.
+    let close_r = Rect::new(d.right() - pad - 32.0, d.y() + 16.0, 32.0, 32.0);
+    if close_r.contains(hover) {
+        p.rounded_rect(close_r, 8.0, pal.card_sel);
+    }
+    let c = close_r.center();
+    p.line(
+        Point::new(c.x - 5.0, c.y - 5.0),
+        Point::new(c.x + 5.0, c.y + 5.0),
+        1.8,
+        pal.muted,
+    );
+    p.line(
+        Point::new(c.x + 5.0, c.y - 5.0),
+        Point::new(c.x - 5.0, c.y + 5.0),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(close_r, "font-cancel");
+
+    // Search field.
+    let search_r = Rect::new(ix, d.y() + 70.0, iw, 38.0);
+    chrome::search_bar(
+        text,
+        p,
+        search_r,
+        &query,
+        "Search families",
+        true,
+        pal,
+        38.0,
+    );
+    let mag = Point::new(search_r.x() + 18.0, search_r.center().y - 1.0);
+    p.circle_border(mag, 6.0, 1.8, pal.muted);
+    p.line(
+        Point::new(mag.x + 4.5, mag.y + 4.5),
+        Point::new(mag.x + 9.0, mag.y + 9.0),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(search_r, "font-search");
+
+    // Family list.
+    let list_y = d.y() + 122.0;
+    let row_h = 40.0;
+    let list_h = FONT_PICKER_ROWS as f32 * row_h + 12.0;
+    let list_r = Rect::new(ix, list_y, iw, list_h);
+    p.rounded_rect(list_r, 12.0, pal.field);
+    p.border(list_r, 12.0, 1.0, pal.border);
+    if app.embedded_font.is_none() {
+        app.embedded_font = crabby_text::embedded_fallback_font();
+    }
+    let rows_w = iw - 12.0 - 34.0;
+    if visible.is_empty() {
+        text.draw_center(
+            p,
+            &format!("No families match \"{}\"", query.trim()),
+            list_r.center().x,
+            list_r.center().y,
+            13.0,
+            pal.muted,
+            false,
+        );
+    }
+    for (slot, &fi) in visible
+        .iter()
+        .skip(scroll)
+        .take(FONT_PICKER_ROWS)
+        .enumerate()
+    {
+        let family = &families[fi];
+        let r = Rect::new(
+            ix + 6.0,
+            list_y + 6.0 + slot as f32 * row_h,
+            rows_w,
+            row_h - 2.0,
+        );
+        let is_selected = fi == selected;
+        if is_selected {
+            p.rounded_rect(r, 9.0, pal.card_sel);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 7.0, 4.0, r.height() - 14.0),
+                2.0,
+                CRAB,
+            );
+        } else if r.contains(hover) {
+            p.rounded_rect(r, 9.0, pal.hover);
+        }
+        // Dot marks the family currently in effect.
+        if confirmed.as_deref() == Some(family.name.as_str()) {
+            p.circle(Point::new(r.x() + 14.0, r.center().y), 4.0, CRAB);
+        }
+        let meta = if family.embedded {
+            "embedded".to_string()
+        } else if !family.covers_latin {
+            "no Latin".to_string()
+        } else if family.face_count > 1 {
+            format!("{} faces", family.face_count)
+        } else {
+            "1 face".to_string()
+        };
+        let meta_w = text.width(&meta, 11.0);
+        text.draw_right(
+            p,
+            &meta,
+            r.right() - 12.0,
+            r.center().y + 4.0,
+            11.0,
+            pal.faint,
+            false,
+        );
+        let name_x = r.x() + 26.0;
+        let name_max = r.width() - 26.0 - meta_w - 24.0;
+        let baseline = r.center().y + 6.0;
+        if family.covers_latin {
+            // Name in its own face — the Windows picker
+            // behaviour, and a real rasterization proof.
+            let (catalog, cache, embedded) = (
+                &mut app.font_catalog,
+                &mut app.glyph_cache,
+                &app.embedded_font,
+            );
+            let font = if family.embedded {
+                embedded.as_ref()
+            } else {
+                catalog.as_mut().and_then(|c| c.preview_face(fi))
+            };
+            match font {
+                Some(font) => {
+                    let (_, has_ink) = draw_face_text(
+                        p,
+                        cache,
+                        fi,
+                        font,
+                        &family.name,
+                        name_x,
+                        baseline,
+                        17.0,
+                        pal.ink,
+                        false,
+                        name_max,
+                    );
+                    if !has_ink {
+                        // Symbol/math faces can map the name
+                        // to blank glyphs; label it readably.
+                        let shown = text.fit(&family.name, 14.5, name_max);
+                        text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+                    }
+                }
+                None => {
+                    let shown = text.fit(&family.name, 14.5, name_max);
+                    text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+                }
+            }
+        } else {
+            // No Latin glyphs: the name itself is Latin, so
+            // the UI font labels it (flagged "no Latin").
+            let shown = text.fit(&family.name, 14.5, name_max);
+            text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+        }
+        app.hits.push(r, format!("font:{fi}"));
+    }
+    // Scroll buttons + scrollbar in the list's right rail.
+    let rail_x = ix + iw - 36.0;
+    for (id, ry, up) in [
+        ("font-scroll-up", list_y + 6.0, true),
+        ("font-scroll-down", list_y + list_h - 30.0, false),
+    ] {
+        let r = Rect::new(rail_x, ry, 24.0, 24.0);
+        if r.contains(hover) {
+            p.rounded_rect(r, 7.0, pal.card_sel);
+        }
+        let c = r.center();
+        let (a, b, cc) = if up {
+            (
+                Point::new(c.x - 5.0, c.y + 3.0),
+                Point::new(c.x, c.y - 3.0),
+                Point::new(c.x + 5.0, c.y + 3.0),
+            )
+        } else {
+            (
+                Point::new(c.x - 5.0, c.y - 3.0),
+                Point::new(c.x, c.y + 3.0),
+                Point::new(c.x + 5.0, c.y - 3.0),
+            )
+        };
+        p.line(a, b, 1.8, pal.muted);
+        p.line(b, cc, 1.8, pal.muted);
+        app.hits.push(r, id);
+    }
+    let track = Rect::new(rail_x + 8.0, list_y + 36.0, 8.0, list_h - 72.0);
+    let frac = if visible.is_empty() {
+        1.0
+    } else {
+        FONT_PICKER_ROWS as f32 / visible.len() as f32
+    };
+    let pos = if visible.len() > FONT_PICKER_ROWS {
+        scroll as f32 / (visible.len() - FONT_PICKER_ROWS) as f32
+    } else {
+        0.0
+    };
+    chrome::draw_scrollbar(p, track, pal, frac, pos, true);
+
+    // Sample pane: true rasterization of the highlighted
+    // family (entry text when typing, else a fixed sample).
+    let sample_y = list_y + list_h + 14.0;
+    let sample_r = Rect::new(ix, sample_y, iw, 94.0);
+    p.rounded_rect(sample_r, 12.0, pal.field);
+    p.border(sample_r, 12.0, 1.0, pal.border);
+    text.draw(p, "PREVIEW", ix + 14.0, sample_y + 20.0, 10.0, pal.faint);
+    if let Some(family) = families.get(selected) {
+        text.draw_right(
+            p,
+            &text.fit(&family.name, 11.5, iw * 0.55),
+            ix + iw - 14.0,
+            sample_y + 20.0,
+            11.5,
+            pal.muted,
+            false,
+        );
+        let (catalog, cache, embedded) = (
+            &mut app.font_catalog,
+            &mut app.glyph_cache,
+            &app.embedded_font,
+        );
+        let font = if family.embedded {
+            embedded.as_ref()
+        } else {
+            catalog.as_mut().and_then(|c| c.preview_face(selected))
+        };
+        match font {
+            Some(font) => {
+                draw_face_text(
+                    p,
+                    cache,
+                    selected,
+                    font,
+                    "AaBbCcDdEe 0123456789",
+                    ix + 14.0,
+                    sample_y + 58.0,
+                    30.0,
+                    pal.ink,
+                    false,
+                    iw - 28.0,
+                );
+                if family.covers_latin {
+                    let line2 = entry_sample
+                        .as_deref()
+                        .unwrap_or("Crabby Paint, fresh paint!");
+                    draw_face_text(
+                        p,
+                        cache,
+                        selected,
+                        font,
+                        line2,
+                        ix + 14.0,
+                        sample_y + 86.0,
+                        19.0,
+                        pal.muted,
+                        false,
+                        iw - 28.0,
+                    );
+                }
+            }
+            None => {
+                text.draw(
+                    p,
+                    "This face could not be loaded.",
+                    ix + 14.0,
+                    sample_y + 58.0,
+                    14.5,
+                    pal.warn,
+                );
+            }
+        }
+        if !family.covers_latin {
+            text.draw(
+                p,
+                "No Latin glyphs in this face: boxes above are what Latin text would paint.",
+                ix + 14.0,
+                sample_y + 86.0,
+                11.5,
+                pal.warn,
+            );
+        }
+    }
+
+    // Footer: honest notes + Cancel / Use font.
+    let foot_y = sample_y + 94.0 + 14.0;
+    text.draw(
+        p,
+        "Preview and commit use this face; bold is synthetic.",
+        ix,
+        foot_y + 14.0,
+        11.0,
+        pal.faint,
+    );
+    let note2 = if omitted > 0 {
+        format!("{omitted} colour-bitmap families omitted: they rasterize empty.")
+    } else {
+        "Applies to new text; committed text stays pixels.".to_string()
+    };
+    text.draw(p, &note2, ix, foot_y + 30.0, 11.0, pal.faint);
+    let use_r = Rect::new(d.right() - pad - 124.0, foot_y, 124.0, 38.0);
+    let cancel_r = Rect::new(use_r.x() - 104.0, foot_y, 96.0, 38.0);
+    small_button(
+        text,
+        p,
+        cancel_r,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel_r.contains(hover),
+    );
+    app.hits.push(cancel_r, "font-cancel");
+    small_button(
+        text,
+        p,
+        use_r,
+        "Use font",
+        Btn::Accent,
+        pal,
+        use_r.contains(hover),
+    );
+    app.hits.push(use_r, "font-use");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2879,7 +3937,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text] [--render out.png]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|font]
+                    [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
@@ -2893,18 +3952,24 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
 text (T: click canvas, type, Enter = new line, Ctrl+Enter
-commits into the active layer, Esc cancels; size 12-96 px
-and synthetic bold in the tools panel, primary colour).
+commits a retained editable text object on the active
+layer, Esc cancels; click text to select it, drag to move,
+double-click or Enter to re-edit, Delete removes it; font
+picker, size 12-96 px and synthetic bold in the tools
+panel, primary colour).
 Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop.
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
-Honest limits: committed text is pixels, not an editable
-text layer (single UI font, synthetic bold, no IME
-composition), adjustments are destructive (undoable),
-PNG/BMP export flattens layers, mouse pressure is 1.0.
+Honest limits: text bold is synthetic, no IME
+composition, colour-bitmap fonts omitted from the picker,
+brush/eraser paint beneath text objects and adjustments
+do not affect them (merge-down bakes text into pixels),
+adjustments are destructive (undoable),
+PNG/BMP export flattens layers (text included), mouse
+pressure is 1.0.
 ";
 
 fn main() {
@@ -2960,10 +4025,41 @@ fn main() {
         app.status =
             "Brush dynamics: Ink preset stroke (velocity thin + taper + stabilizer)".into();
     }
+    if args.view == "font" {
+        // Font picker open over the demo, a serif family
+        // highlighted so the sample pane shows a face that is
+        // visibly not the UI font. Falls back to the default
+        // family when no serif is installed.
+        app.tool = Tool::Text;
+        app.text_size = 44.0;
+        app.color = 0xfff7_c948;
+        app.start_text_entry(628.0, 540.0);
+        if let Some(entry) = &mut app.text_entry {
+            entry.insert("fresh paint");
+        }
+        app.open_font_picker();
+        if let Some(catalog) = &app.font_catalog {
+            let families = catalog.families().to_vec();
+            for name in [
+                "DejaVu Serif",
+                "Liberation Serif",
+                "Noto Serif",
+                "Georgia",
+                "Times New Roman",
+            ] {
+                if app.font_picker.select_name(&families, name) {
+                    break;
+                }
+            }
+            app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+        }
+        app.status =
+            "Font picker: search, browse, preview in the chosen face, Enter to use.".into();
+    }
     if args.view == "text" {
         // Text tool selected, controls visible, an entry in
         // progress over the grass; the title in the sky is the
-        // already-committed sample text from the demo seed.
+        // retained editable sample text from the demo seed.
         app.tool = Tool::Text;
         app.text_size = 44.0;
         app.text_bold = true;
@@ -2973,7 +4069,32 @@ fn main() {
             entry.insert("fresh paint");
         }
         app.status =
-            "Text tool: typing in progress (Ctrl+Enter commits to Highlights, Esc cancels).".into();
+            "Text tool: typing in progress (Ctrl+Enter commits editable text, Esc cancels).".into();
+    }
+    if args.view == "text-edit" {
+        // Re-editing the demo title object: entry box over the
+        // title with its content/style loaded, Edit/Delete
+        // controls replaced by Commit/Cancel, subtitle object
+        // still rendered beneath.
+        app.tool = Tool::Text;
+        if let Some((layer, id)) = app.doc.find_text_at(60.0, 50.0) {
+            app.start_edit_text(layer, id);
+        }
+        app.status =
+            "Editing text on Highlights: Ctrl+Enter commits, Esc cancels, empty text deletes it."
+                .into();
+    }
+    if args.view == "text-selected" {
+        // Demo title object selected (outline + handles,
+        // Edit/Delete panel controls), not being edited.
+        app.tool = Tool::Text;
+        app.selected_text = app.doc.find_text_at(60.0, 50.0);
+        if let Some((layer, _)) = app.selected_text {
+            app.doc.active = layer;
+        }
+        app.status =
+            "Text selected on Highlights. Drag to move, double-click to re-edit, Delete removes."
+                .into();
     }
     if let Some(open) = &args.open {
         app.path = open.clone();
@@ -3039,7 +4160,19 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if let Some(entry) = &mut app.text_entry {
+                if app.font_picker_open {
+                    // Typed text searches the family list.
+                    let mut query = app.font_picker.query.clone();
+                    for c in s.chars() {
+                        if !c.is_control() && query.chars().count() < 48 {
+                            query.push(c);
+                        }
+                    }
+                    if let Some(catalog) = &app.font_catalog {
+                        let families = catalog.families().to_vec();
+                        app.font_picker.set_query(&families, query);
+                    }
+                } else if let Some(entry) = &mut app.text_entry {
                     entry.insert(&s);
                 } else if app.focus_path {
                     for c in s.chars() {
@@ -3062,111 +4195,161 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
-                match key {
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
-                        app.activate("undo")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
-                        app.activate("redo")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
-                        app.activate("save-png")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
-                        app.activate("open")
-                    }
-                    PKey::Backspace if app.text_entry.is_some() => {
-                        if let Some(entry) = &mut app.text_entry {
-                            entry.backspace();
+                // Font picker keys win while the dialog is open.
+                if app.font_picker_open {
+                    match key {
+                        PKey::Escape => app.close_font_picker(false),
+                        PKey::Enter => app.close_font_picker(true),
+                        PKey::Backspace => {
+                            let mut query = app.font_picker.query.clone();
+                            query.pop();
+                            if let Some(catalog) = &app.font_catalog {
+                                let families = catalog.families().to_vec();
+                                app.font_picker.set_query(&families, query);
+                            }
                         }
-                    }
-                    PKey::Enter if app.text_entry.is_some() && primary => {
-                        app.commit_text_entry();
-                    }
-                    PKey::Enter if app.text_entry.is_some() => {
-                        if let Some(entry) = &mut app.text_entry {
-                            entry.newline();
+                        PKey::Up | PKey::Down | PKey::PageUp | PKey::PageDown => {
+                            let delta = match key {
+                                PKey::Up => -1,
+                                PKey::Down => 1,
+                                PKey::PageUp => -(FONT_PICKER_ROWS as i32),
+                                _ => FONT_PICKER_ROWS as i32,
+                            };
+                            if let Some(catalog) = &app.font_catalog {
+                                let families = catalog.families().to_vec();
+                                app.font_picker.move_selection(&families, delta);
+                                app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+                            }
                         }
+                        _ => {}
                     }
-                    PKey::Backspace if app.focus_path => {
-                        app.path.pop();
-                    }
-                    PKey::Backspace if app.focus_hex => {
-                        app.hex_text.pop();
-                    }
-                    PKey::Enter if app.focus_hex => {
-                        app.apply_hex();
-                        app.focus_hex = false;
-                    }
-                    PKey::Enter if app.focus_path => {
-                        app.focus_path = false;
-                        app.open_path();
-                    }
-                    PKey::Escape => {
-                        if !app.cancel_text_entry() {
-                            app.focus_path = false;
+                } else {
+                    match key {
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
+                            app.activate("undo")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
+                            app.activate("redo")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
+                            app.activate("save-png")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
+                            app.activate("open")
+                        }
+                        PKey::Delete
+                            if app.tool == Tool::Text
+                                && app.text_entry.is_none()
+                                && app.selected_text.is_some()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            app.delete_selected_text();
+                        }
+                        PKey::Enter
+                            if app.tool == Tool::Text
+                                && app.text_entry.is_none()
+                                && app.selected_text.is_some()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            if let Some((layer, id)) = app.selected_text {
+                                app.start_edit_text(layer, id);
+                            }
+                        }
+                        PKey::Backspace if app.text_entry.is_some() => {
+                            if let Some(entry) = &mut app.text_entry {
+                                entry.backspace();
+                            }
+                        }
+                        PKey::Enter if app.text_entry.is_some() && primary => {
+                            app.commit_text_entry();
+                        }
+                        PKey::Enter if app.text_entry.is_some() => {
+                            if let Some(entry) = &mut app.text_entry {
+                                entry.newline();
+                            }
+                        }
+                        PKey::Backspace if app.focus_path => {
+                            app.path.pop();
+                        }
+                        PKey::Backspace if app.focus_hex => {
+                            app.hex_text.pop();
+                        }
+                        PKey::Enter if app.focus_hex => {
+                            app.apply_hex();
                             app.focus_hex = false;
                         }
-                    }
-                    PKey::Char('[')
-                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
-                    {
-                        if app.tool == Tool::Text {
-                            app.text_size = clamp_text_size(app.text_size - 4.0);
-                            app.status = format!("Text size: {:.0} px", app.text_size);
-                        } else {
-                            app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                        PKey::Enter if app.focus_path => {
+                            app.focus_path = false;
+                            app.open_path();
                         }
-                    }
-                    PKey::Char(']')
-                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
-                    {
-                        if app.tool == Tool::Text {
-                            app.text_size = clamp_text_size(app.text_size + 4.0);
-                            app.status = format!("Text size: {:.0} px", app.text_size);
-                        } else {
-                            app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                        PKey::Escape => {
+                            if !app.cancel_text_entry() {
+                                app.focus_path = false;
+                                app.focus_hex = false;
+                            }
                         }
-                    }
-                    PKey::Char(c)
-                        if !app.focus_path
-                            && !app.focus_hex
-                            && app.text_entry.is_none()
-                            && !primary =>
-                    {
-                        let tool = match c.to_ascii_lowercase() {
-                            'p' => Some(Tool::Pencil),
-                            'b' => Some(Tool::Brush),
-                            'e' => Some(Tool::Eraser),
-                            'g' => Some(Tool::Fill),
-                            's' => Some(Tool::Select),
-                            'a' => Some(Tool::Spray),
-                            'l' => Some(Tool::Line),
-                            'r' => Some(Tool::Rect),
-                            'o' => Some(Tool::Ellipse),
-                            'i' => Some(Tool::Picker),
-                            't' => Some(Tool::Text),
-                            'm' => {
-                                app.activate("layer:mask-paint");
-                                None
-                            }
-                            'd' => {
-                                app.activate("dynamics");
-                                None
-                            }
-                            _ => None,
-                        };
-                        if let Some(tool) = tool {
-                            app.tool = tool;
-                            app.status = if tool == Tool::Text {
-                                "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
-                                    .into()
+                        PKey::Char('[')
+                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                        {
+                            if app.tool == Tool::Text {
+                                app.text_size = clamp_text_size(app.text_size - 4.0);
+                                app.status = format!("Text size: {:.0} px", app.text_size);
                             } else {
-                                format!("{} tool.", tool.label())
-                            };
+                                app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                            }
                         }
+                        PKey::Char(']')
+                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                        {
+                            if app.tool == Tool::Text {
+                                app.text_size = clamp_text_size(app.text_size + 4.0);
+                                app.status = format!("Text size: {:.0} px", app.text_size);
+                            } else {
+                                app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                            }
+                        }
+                        PKey::Char(c)
+                            if !app.focus_path
+                                && !app.focus_hex
+                                && app.text_entry.is_none()
+                                && !primary =>
+                        {
+                            let tool = match c.to_ascii_lowercase() {
+                                'p' => Some(Tool::Pencil),
+                                'b' => Some(Tool::Brush),
+                                'e' => Some(Tool::Eraser),
+                                'g' => Some(Tool::Fill),
+                                's' => Some(Tool::Select),
+                                'a' => Some(Tool::Spray),
+                                'l' => Some(Tool::Line),
+                                'r' => Some(Tool::Rect),
+                                'o' => Some(Tool::Ellipse),
+                                'i' => Some(Tool::Picker),
+                                't' => Some(Tool::Text),
+                                'm' => {
+                                    app.activate("layer:mask-paint");
+                                    None
+                                }
+                                'd' => {
+                                    app.activate("dynamics");
+                                    None
+                                }
+                                _ => None,
+                            };
+                            if let Some(tool) = tool {
+                                app.tool = tool;
+                                app.status = if tool == Tool::Text {
+                                    "Text: click and type, or click existing text to select/drag; double-click re-edits."
+                                    .into()
+                                } else {
+                                    format!("{} tool.", tool.label())
+                                };
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 dirty = true;
             }
@@ -3271,7 +4454,11 @@ mod gui_wiring_tests {
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
         app.activate(&format!("tool:{text_idx}"));
         assert_eq!(app.tool, Tool::Text);
-        assert!(app.status.contains("Ctrl+Enter"), "{}", app.status);
+        assert!(
+            app.status.contains("double-click re-edits"),
+            "{}",
+            app.status
+        );
         // Click places an entry; typing + Enter + more typing.
         app.pointer_down(Point::new(60.0, 60.0));
         assert!(app.text_entry.is_some());
@@ -3295,7 +4482,7 @@ mod gui_wiring_tests {
         app.activate("undo");
         assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
         app.activate("redo");
-        assert!(app.canvas.pixels.iter().any(|px| *px == 0xff10_243e));
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
 
         // Esc-cancel leaves the canvas byte-identical.
         let before = app.canvas.pixels.clone();
@@ -3307,7 +4494,7 @@ mod gui_wiring_tests {
         // Empty commit: no pixels, no undo step.
         let depth = app.history.undo_depth();
         app.pointer_down(Point::new(300.0, 300.0));
-        assert!(!app.commit_text_entry());
+        assert!(app.commit_text_entry(), "blank entry discarded cleanly");
         assert_eq!(app.history.undo_depth(), depth);
         assert_eq!(app.canvas.pixels, before);
 
@@ -3325,6 +4512,66 @@ mod gui_wiring_tests {
         assert_eq!(app.text_size, TEXT_SIZE_MAX);
         app.activate("text-bold");
         assert!(app.text_bold);
+    }
+
+    #[test]
+    fn font_picker_select_confirm_cancel_and_commit() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        // Inject an embedded-only catalog so the test never
+        // scans the host's font directories.
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        assert_eq!(app.text_family_label(), "UI font");
+
+        // Open via the same hit id the font button pushes,
+        // select the only family, confirm with Use font.
+        app.activate("font-open");
+        assert!(app.font_picker_open);
+        assert!(app.status.contains("1 families"), "{}", app.status);
+        app.activate("font:0");
+        assert_eq!(app.font_picker.selected, 0);
+        app.activate("font-use");
+        assert!(!app.font_picker_open);
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_some(), "chosen face cached for commit");
+        assert!(app.status.contains(&embedded), "{}", app.status);
+
+        // The choice persists across entries/tool switches
+        // and commit rasterizes in the chosen face.
+        app.tool = Tool::Text;
+        app.pointer_down(Point::new(60.0, 60.0));
+        app.text_entry.as_mut().unwrap().insert("Crabby");
+        assert_eq!(
+            app.text_entry.as_ref().unwrap().family,
+            embedded,
+            "entry carries the chosen family"
+        );
+        app.text_size = 48.0;
+        app.color = 0xff10_243e;
+        assert!(app.commit_text_entry());
+        assert!(app.status.contains(&embedded), "{}", app.status);
+        let ink = app
+            .canvas
+            .pixels
+            .iter()
+            .filter(|px| **px == 0xff10_243e)
+            .count();
+        assert!(ink > 200, "committed ink in chosen face: {ink}");
+
+        // Cancel leaves the confirmed choice untouched, and
+        // the modal picker swallows canvas clicks.
+        app.activate("font-open");
+        assert!(app.font_picker_open);
+        app.pointer_down(Point::new(200.0, 200.0));
+        assert!(app.text_entry.is_none(), "modal click must not start entry");
+        app.activate("font-cancel");
+        assert!(!app.font_picker_open);
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.status.contains("unchanged"), "{}", app.status);
     }
 
     #[test]
@@ -3360,7 +4607,104 @@ mod gui_wiring_tests {
         app.open_path();
         assert_eq!(app.doc.layers.len(), layers_before);
         assert!(app.doc.layers[1].has_mask());
+        // Demo title + subtitle survive as editable objects.
+        assert_eq!(app.doc.text_object_count(), 2);
         assert!(app.status.contains("Opened project"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn editable_text_select_drag_double_click_edit_and_delete() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        app.tool = Tool::Text;
+        // Commit creates a retained object, not layer pixels.
+        app.pointer_down(Point::new(60.0, 60.0));
+        app.text_entry.as_mut().unwrap().insert("Crabby");
+        app.text_size = 48.0;
+        app.color = 0xff10_243e;
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object_count(), 1);
+        assert!(app.doc.layers[0]
+            .canvas
+            .pixels
+            .iter()
+            .all(|px| *px == BACKGROUND));
+        let (layer, id) = app.selected_text.expect("committed text is selected");
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
+
+        // Click selects (no new entry); drag moves as one
+        // undo step.
+        app.selected_text = None;
+        app.pointer_down(Point::new(80.0, 80.0));
+        assert_eq!(app.selected_text, Some((layer, id)));
+        assert!(
+            app.text_entry.is_none(),
+            "click on text must not start an entry"
+        );
+        app.pointer_move(Point::new(180.0, 160.0));
+        app.pointer_up();
+        let obj = app.doc.text_object(layer, id).unwrap();
+        assert!(
+            (obj.x - 160.0).abs() < 1.0 && (obj.y - 140.0).abs() < 1.0,
+            "moved to {},{}",
+            obj.x,
+            obj.y
+        );
+        app.activate("undo");
+        let obj = app.doc.text_object(layer, id).unwrap();
+        assert!((obj.x - 60.0).abs() < 1.0, "undo un-moves");
+        app.activate("redo");
+        assert!((app.doc.text_object(layer, id).unwrap().x - 160.0).abs() < 1.0);
+
+        // Double-click re-opens the object: old glyphs hidden
+        // while editing, content/style loaded.
+        app.pointer_down(Point::new(200.0, 170.0));
+        app.pointer_up();
+        app.pointer_down(Point::new(200.0, 170.0));
+        assert_eq!(app.editing_text, Some((layer, id)));
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "Crabby");
+        assert!(
+            app.canvas.pixels.iter().all(|px| *px == BACKGROUND),
+            "old glyphs hidden under the edit preview"
+        );
+        // Cancel restores the original exactly.
+        assert!(app.cancel_text_entry());
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
+
+        // Edit via the panel action, change text + colour,
+        // commit: export pixels change, no old ink remains.
+        app.selected_text = Some((layer, id));
+        app.activate("text-edit");
+        assert_eq!(app.editing_text, Some((layer, id)));
+        app.text_entry.as_mut().unwrap().text = "Hi".into();
+        app.color = 0xffc0_392b;
+        let before = app.doc.flatten().pixels;
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Hi");
+        assert_ne!(app.doc.flatten().pixels, before);
+        assert!(app.canvas.pixels.iter().all(|px| *px != 0xff10_243e));
+        assert!(app.canvas.pixels.contains(&0xffc0_392b));
+        // Undo restores the pre-edit object.
+        app.activate("undo");
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Crabby");
+        app.activate("redo");
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Hi");
+
+        // Delete via panel action, undoable.
+        app.selected_text = Some((layer, id));
+        app.activate("text-delete");
+        assert_eq!(app.doc.text_object_count(), 0);
+        assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
+        app.activate("undo");
+        assert_eq!(app.doc.text_object_count(), 1);
+
+        // Blanking an object in the editor deletes it.
+        app.selected_text = Some((layer, id));
+        app.activate("text-edit");
+        app.text_entry.as_mut().unwrap().text = "   ".into();
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object_count(), 0);
+        assert!(app.status.contains("deleted"), "{}", app.status);
     }
 }

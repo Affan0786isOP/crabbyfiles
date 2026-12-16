@@ -9,6 +9,7 @@
 //!   permissions, audit log, undo; no delete/overwrite verbs)
 //! - [`entry`]: directory enumeration, metadata, sorting, places, folder size
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
+//! - [`permissions`]: Unix mode (chmod) read/write with validation + readback
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
 //! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
@@ -22,7 +23,7 @@
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate)
 //! - [`rar`]: RAR5 reader (stored entries; compressed entries list
 //!   only, RAR4/encrypted/split are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
@@ -61,6 +62,7 @@ pub mod nearby;
 pub mod net;
 pub mod opqueue;
 pub mod ops;
+pub mod permissions;
 pub mod preview;
 pub mod qr;
 pub mod rar;
@@ -126,6 +128,10 @@ pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoAction,
     UndoStack,
 };
+pub use permissions::{
+    parse_octal_mode, set_unix_mode, symbolic_mode, unix_mode, validate_mode, PermissionsError,
+    PermissionsResult, MODE_MASK,
+};
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};
 pub use rename::{
@@ -136,7 +142,7 @@ pub use search::{
     make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
     SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
 };
-pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
+pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry, SevenZipWriter};
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
     fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,

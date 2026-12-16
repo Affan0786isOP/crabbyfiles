@@ -142,13 +142,13 @@ parse/build, 6–8 digits, configurable period, constant-time
 verification with ±window drift tolerance and a replay guard
 (an accepted counter is never accepted twice).
 
-**SHA-1 TOTP is not supported**: most consumer services still
-issue SHA-1 secrets, but no audited SHA-1 exists in the
-dependency tree and hand-rolling one would break crypto policy.
-`algorithm=SHA1` URIs are refused with a clear error. The path
-to compatibility is adding RustCrypto `sha1` through the normal
-dependency-audit/allowlist process (HMAC is not broken by SHA-1
-collisions; this is a policy gate, not a security claim).
+**SHA-1 TOTP is not supported yet**: most consumer services
+still issue SHA-1 secrets. `algorithm=SHA1` URIs are refused
+with a clear error. RustCrypto `sha1` entered the tree on
+2026-12-16 for WinZip AES decryption, so wiring SHA-1 TOTP
+over `foundation::crypto::hmac_sha1` is now a small follow-up
+(HMAC is not broken by SHA-1 collisions; this is unfinished
+work, not a security claim).
 
 ### Passkeys (`crates/crabby-auth/src/passkey.rs`)
 

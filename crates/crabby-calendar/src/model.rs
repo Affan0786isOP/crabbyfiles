@@ -10,7 +10,7 @@
 //! are skipped, not clamped, per the RFC. DTSTART is always the first
 //! occurrence even if it does not match the rule pattern.
 
-use crate::datetime::{days_in_month, Date, DateTime, TimeZone, Weekday};
+use crate::datetime::{days_in_month, Date, DateTime, TimeZone, TzKind, Weekday};
 use std::collections::BTreeSet;
 
 /// A named, coloured calendar (Personal, Work, ...). Colours are
@@ -67,30 +67,105 @@ impl ReminderAction {
     }
 }
 
-/// A reminder relative to the occurrence start. Positive
-/// `minutes_before` fires before the event (the usual case); negative
-/// fires after start (ICS allows it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// When a reminder fires (RFC 5545 §3.8.6.3 `TRIGGER`).
+///
+/// `Relative` is a DURATION trigger: defined against the start of
+/// *each* occurrence, so it repeats with the series. `Absolute` is
+/// a DATE-TIME trigger: it names one instant, so it fires exactly
+/// once at that instant even on a recurring event — nothing in the
+/// RFC re-anchors an absolute instant to later occurrences, and
+/// copying the first occurrence's offset onto the rest would invent
+/// alarms the source never specified. (Repeated alarms are what
+/// VALARM `REPEAT`/`DURATION` are for; those are not modelled yet.)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReminderTrigger {
+    /// Minutes before the occurrence start; negative fires after
+    /// start (ICS allows it).
+    Relative { minutes_before: i64 },
+    /// One instant: wall time `at` in `timezone` (UTC for the
+    /// RFC's `...Z` form; a `TZID=`/floating form is preserved as
+    /// imported so export round-trips it verbatim).
+    Absolute { at: DateTime, timezone: TimeZone },
+}
+
+/// One VALARM-style reminder on an event.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Reminder {
-    pub minutes_before: i64,
+    pub trigger: ReminderTrigger,
     pub action: ReminderAction,
 }
 
 impl Reminder {
+    /// Relative display reminder, `minutes_before` the start of
+    /// every occurrence.
     pub fn display(minutes_before: i64) -> Reminder {
         Reminder {
-            minutes_before,
+            trigger: ReminderTrigger::Relative { minutes_before },
             action: ReminderAction::Display,
         }
     }
 
-    pub fn trigger_for(&self, occurrence_start: DateTime) -> DateTime {
-        occurrence_start.add_minutes(-self.minutes_before)
+    /// Absolute display reminder firing once at wall time `at`
+    /// in `timezone`.
+    pub fn display_at(at: DateTime, timezone: TimeZone) -> Reminder {
+        Reminder {
+            trigger: ReminderTrigger::Absolute { at, timezone },
+            action: ReminderAction::Display,
+        }
     }
 
-    /// `15 minutes before`, `1 hour before`, `1 day before`, `at start`.
+    pub fn is_absolute(&self) -> bool {
+        matches!(self.trigger, ReminderTrigger::Absolute { .. })
+    }
+
+    /// Start-relative offset for relative triggers; `None` for
+    /// absolute ones (they have no per-occurrence offset).
+    pub fn minutes_before(&self) -> Option<i64> {
+        match self.trigger {
+            ReminderTrigger::Relative { minutes_before } => Some(minutes_before),
+            ReminderTrigger::Absolute { .. } => None,
+        }
+    }
+
+    /// Trigger wall time in the event's frame for one occurrence.
+    /// Relative: offset from `occurrence_start`. Absolute: the
+    /// stored instant converted into `event_timezone`'s wall time
+    /// (the same value for every occurrence — callers expanding a
+    /// series must emit it once, see
+    /// [`CalendarStore::reminders_between`]). `None` when an
+    /// absolute instant cannot be related to the event's frame
+    /// (e.g. a UTC instant against a floating event, or an
+    /// unresolved trigger zone differing from the event zone):
+    /// such a reminder is never guessed into a firing time.
+    pub fn trigger_for(
+        &self,
+        occurrence_start: DateTime,
+        event_timezone: &TimeZone,
+    ) -> Option<DateTime> {
+        match &self.trigger {
+            ReminderTrigger::Relative { minutes_before } => {
+                Some(occurrence_start.add_minutes(-minutes_before))
+            }
+            ReminderTrigger::Absolute { at, timezone } => {
+                absolute_trigger_wall(*at, timezone, event_timezone)
+            }
+        }
+    }
+
+    /// `15 minutes before`, `1 hour before`, `At start`, or for an
+    /// absolute trigger `At 16 Dec 2026 2:30 PM UTC` — never a
+    /// relative phrasing that would imply it repeats per occurrence.
     pub fn label(&self) -> String {
-        let m = self.minutes_before;
+        let m = match &self.trigger {
+            ReminderTrigger::Relative { minutes_before } => *minutes_before,
+            ReminderTrigger::Absolute { at, timezone } => {
+                let zone = match timezone.kind {
+                    TzKind::Floating => "local time".to_string(),
+                    _ => timezone.id.clone(),
+                };
+                return format!("At {} {} {}", at.date.pretty(), at.time.pretty12(), zone);
+            }
+        };
         if m == 0 {
             return "At start".into();
         }
@@ -110,6 +185,29 @@ impl Reminder {
             format!("{} {unit}{plural} after start", -n)
         }
     }
+}
+
+/// Absolute trigger instant `at` (wall time in `trigger_timezone`)
+/// expressed as wall time in the event's frame, or `None` when the
+/// two frames cannot be related honestly:
+///
+/// - a floating trigger is read as wall time in the event's zone
+///   (the long-standing import convention);
+/// - a trigger in the event's own unresolved zone is already in
+///   the event's frame (both share the unknown offset);
+/// - otherwise both sides must resolve to a UTC instant (UTC,
+///   fixed-offset, or embedded-rule named zones) and convert
+///   through it, DST included.
+pub fn absolute_trigger_wall(
+    at: DateTime,
+    trigger_timezone: &TimeZone,
+    event_timezone: &TimeZone,
+) -> Option<DateTime> {
+    if trigger_timezone.kind == TzKind::Floating || trigger_timezone.id == event_timezone.id {
+        return Some(at);
+    }
+    let utc = trigger_timezone.wall_to_utc(at)?;
+    event_timezone.utc_to_wall(utc)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -387,6 +485,18 @@ impl Event {
             }
             if r.count == Some(0) {
                 problems.push("recurrence count must be >= 1".into());
+            }
+        }
+        for reminder in &self.reminders {
+            if let ReminderTrigger::Absolute { at, timezone } = &reminder.trigger {
+                if absolute_trigger_wall(*at, timezone, &self.timezone).is_none() {
+                    problems.push(format!(
+                        "absolute reminder at {} {} cannot be related to the event timezone {} and will not fire",
+                        at.iso(),
+                        timezone.id,
+                        self.timezone.id
+                    ));
+                }
             }
         }
         problems
@@ -756,14 +866,44 @@ impl Occurrence {
 }
 
 /// A reminder that will fire (or fired) for a concrete occurrence.
+/// For an absolute trigger there is exactly one of these per
+/// reminder (not one per occurrence); `occurrence_start` is the
+/// occurrence it is associated with for display/dismissal — the
+/// first live occurrence not yet ended at the trigger instant, or
+/// DTSTART when the series has none at/after it (see
+/// [`CalendarStore::reminders_between`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReminderDue {
     pub event_id: String,
     pub title: String,
     pub occurrence_start: DateTime,
+    /// Trigger wall time in the event's frame.
     pub trigger: DateTime,
+    /// Offset of `trigger` from `occurrence_start` in whole
+    /// minutes (exact for relative triggers; derived for absolute
+    /// ones, truncating any seconds remainder toward zero).
     pub minutes_before: i64,
+    /// True when this firing came from an absolute (DATE-TIME)
+    /// trigger: it fires once at `trigger`, not per occurrence.
+    pub absolute: bool,
     pub action: ReminderAction,
+}
+
+impl ReminderDue {
+    /// `15 minutes before` for relative firings; `once, at
+    /// 16 Dec 2026 2:30 PM` for absolute ones, so no surface
+    /// implies an absolute reminder repeats with the series.
+    pub fn label(&self) -> String {
+        if self.absolute {
+            format!(
+                "once, at {} {}",
+                self.trigger.date.pretty(),
+                self.trigger.time.pretty12()
+            )
+        } else {
+            Reminder::display(self.minutes_before).label()
+        }
+    }
 }
 
 /// In-memory collection of calendars and events.
@@ -868,21 +1008,30 @@ impl CalendarStore {
     }
 
     /// Reminders whose trigger falls in `[from, to)`, sorted by
-    /// trigger. Occurrences are expanded over a window widened by
-    /// the largest reminder lead so a reminder for an event just
-    /// after `to` is not missed when its trigger is inside.
+    /// trigger. Relative triggers fire once per occurrence
+    /// (occurrences are expanded over a window widened by the
+    /// largest relative lead so a reminder for an event just after
+    /// `to` is not missed when its trigger is inside). Absolute
+    /// triggers fire exactly once at their instant, however many
+    /// occurrences the series has; the firing is associated with
+    /// the first live occurrence not yet ended at that instant
+    /// (EXDATEs honoured), falling back to DTSTART when the series
+    /// has no such occurrence within ten years after the trigger
+    /// (e.g. the instant is past the end of a finite series).
+    /// Cancelled events and absolute instants that cannot be
+    /// related to the event's timezone never fire.
     pub fn reminders_between(&self, from: DateTime, to: DateTime) -> Vec<ReminderDue> {
         let max_lead = self
             .events
             .iter()
-            .flat_map(|e| e.reminders.iter().map(|r| r.minutes_before))
+            .flat_map(|e| e.reminders.iter().filter_map(|r| r.minutes_before()))
             .max()
             .unwrap_or(0)
             .max(0);
         let occ_end = to.add_minutes(max_lead + 1);
         let mut out = Vec::new();
         for event in &self.events {
-            if event.reminders.is_empty() {
+            if event.reminders.is_empty() || event.status == EventStatus::Cancelled {
                 continue;
             }
             if !self
@@ -892,16 +1041,47 @@ impl CalendarStore {
             {
                 continue;
             }
+            // Absolute triggers: one firing each, independent of
+            // occurrence expansion.
+            for r in &event.reminders {
+                if !r.is_absolute() {
+                    continue;
+                }
+                let Some(trigger) = r.trigger_for(event.start, &event.timezone) else {
+                    continue; // unrelatable frame; validate() reports it
+                };
+                if trigger < from || trigger >= to {
+                    continue;
+                }
+                let occurrence_start = associated_occurrence_start(event, trigger);
+                out.push(ReminderDue {
+                    event_id: event.id.clone(),
+                    title: event.title.clone(),
+                    occurrence_start,
+                    trigger,
+                    minutes_before: trigger.seconds_until(occurrence_start) / 60,
+                    absolute: true,
+                    action: r.action,
+                });
+            }
+            // Relative triggers: one firing per occurrence.
+            if event.reminders.iter().all(|r| r.is_absolute()) {
+                continue;
+            }
             for occ in event.occurrences_between(from.add_days(-1), occ_end) {
                 for r in &event.reminders {
-                    let trigger = r.trigger_for(occ.start);
+                    let Some(minutes_before) = r.minutes_before() else {
+                        continue;
+                    };
+                    let trigger = occ.start.add_minutes(-minutes_before);
                     if trigger >= from && trigger < to {
                         out.push(ReminderDue {
                             event_id: event.id.clone(),
                             title: event.title.clone(),
                             occurrence_start: occ.start,
                             trigger,
-                            minutes_before: r.minutes_before,
+                            minutes_before,
+                            absolute: false,
                             action: r.action,
                         });
                     }
@@ -941,6 +1121,25 @@ impl CalendarStore {
         }
         pairs
     }
+}
+
+/// Occurrence an absolute firing is associated with: the first
+/// live occurrence not yet ended at `trigger`, searched over
+/// widening horizons so the common daily/weekly case never expands
+/// years of series on every poll. Falls back to DTSTART when no
+/// such occurrence exists within ten years after the trigger.
+fn associated_occurrence_start(event: &Event, trigger: DateTime) -> DateTime {
+    let window_start = trigger.add_seconds(-event.duration_seconds());
+    for horizon_days in [2, 9, 40, 400, 3653] {
+        if let Some(occ) = event
+            .occurrences_between(window_start, trigger.add_days(horizon_days))
+            .into_iter()
+            .find(|o| o.end > trigger)
+        {
+            return occ.start;
+        }
+    }
+    event.start
 }
 
 pub fn sort_occurrences(occs: &mut [Occurrence]) {
@@ -1199,12 +1398,126 @@ mod tests {
             .is_empty());
     }
 
+    fn weekly_store(reminders: Vec<Reminder>) -> CalendarStore {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
+        let mut e = Event::new(
+            "standup",
+            "work",
+            "Standup",
+            dt(2026, 12, 14, 15, 0),
+            dt(2026, 12, 14, 16, 0),
+        );
+        e.timezone = TimeZone::utc();
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        e.reminders = reminders;
+        store.add_event(e);
+        store
+    }
+
+    #[test]
+    fn absolute_reminder_fires_once_on_recurring_series() {
+        // Absolute 30 min before the *third* occurrence plus a
+        // relative 10-minute reminder: over the whole series the
+        // absolute fires once (associated with the third
+        // occurrence), the relative fires four times.
+        let store = weekly_store(vec![
+            Reminder::display_at(dt(2026, 12, 28, 14, 30), TimeZone::utc()),
+            Reminder::display(10),
+        ]);
+        let due = store.reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0));
+        let absolute: Vec<_> = due.iter().filter(|r| r.absolute).collect();
+        assert_eq!(absolute.len(), 1, "{due:?}");
+        assert_eq!(absolute[0].trigger.iso(), "2026-12-28 14:30");
+        assert_eq!(absolute[0].occurrence_start.iso(), "2026-12-28 15:00");
+        assert_eq!(absolute[0].minutes_before, 30);
+        assert!(
+            absolute[0].label().starts_with("once, at "),
+            "{}",
+            absolute[0].label()
+        );
+        assert_eq!(due.iter().filter(|r| !r.absolute).count(), 4);
+        // Window boundaries: [from, to) on the trigger instant.
+        assert_eq!(
+            store
+                .reminders_between(dt(2026, 12, 28, 14, 30), dt(2026, 12, 28, 14, 31))
+                .len(),
+            1
+        );
+        assert!(store
+            .reminders_between(dt(2026, 12, 28, 14, 31), dt(2026, 12, 29, 0, 0))
+            .iter()
+            .all(|r| !r.absolute));
+    }
+
+    #[test]
+    fn absolute_reminder_association_edges() {
+        // Trigger during an occurrence associates with that
+        // occurrence; an EXDATE on the would-be associated
+        // occurrence moves association to the next live one; a
+        // trigger past the end of the finite series still fires
+        // once, associated with DTSTART.
+        let mut store = weekly_store(vec![Reminder::display_at(
+            dt(2026, 12, 21, 15, 30),
+            TimeZone::utc(),
+        )]);
+        let due = store.reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].occurrence_start.iso(), "2026-12-21 15:00");
+        store.events[0].exdates = vec![dt(2026, 12, 21, 15, 0)];
+        let due = store.reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0));
+        assert_eq!(due.len(), 1, "still fires once: {due:?}");
+        assert_eq!(due[0].occurrence_start.iso(), "2026-12-28 15:00");
+
+        let store = weekly_store(vec![Reminder::display_at(
+            dt(2027, 3, 1, 9, 0),
+            TimeZone::utc(),
+        )]);
+        let due = store.reminders_between(dt(2027, 2, 1, 0, 0), dt(2027, 4, 1, 0, 0));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].trigger.iso(), "2027-03-01 09:00");
+        assert_eq!(due[0].occurrence_start.iso(), "2026-12-14 15:00");
+    }
+
+    #[test]
+    fn absolute_reminder_cancelled_or_unrelatable_never_fires() {
+        // Cancelled series: no firing at all.
+        let mut store = weekly_store(vec![Reminder::display_at(
+            dt(2026, 12, 14, 14, 30),
+            TimeZone::utc(),
+        )]);
+        store.events[0].status = EventStatus::Cancelled;
+        assert!(store
+            .reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0))
+            .is_empty());
+        // UTC instant against a floating event cannot be placed in
+        // the event frame: validate() reports it, nothing fires.
+        let mut store = weekly_store(vec![Reminder::display_at(
+            dt(2026, 12, 14, 14, 30),
+            TimeZone::utc(),
+        )]);
+        store.events[0].timezone = TimeZone::floating();
+        assert!(store.events[0]
+            .validate()
+            .iter()
+            .any(|p| p.contains("absolute reminder")));
+        assert!(store
+            .reminders_between(dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0))
+            .is_empty());
+    }
+
     #[test]
     fn reminder_labels_and_rule_describe() {
         assert_eq!(Reminder::display(15).label(), "15 minutes before");
         assert_eq!(Reminder::display(60).label(), "1 hour before");
         assert_eq!(Reminder::display(1440).label(), "1 day before");
         assert_eq!(Reminder::display(0).label(), "At start");
+        assert_eq!(
+            Reminder::display_at(dt(2026, 12, 16, 14, 30), TimeZone::utc()).label(),
+            "At Wed 16 Dec 2026 2:30 PM UTC"
+        );
         let mut r = RecurrenceRule::every(Frequency::Weekly, 2);
         r.by_weekday = vec![
             WeekdayRule::every(Weekday::Mon),

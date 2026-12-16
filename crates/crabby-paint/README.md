@@ -31,19 +31,40 @@ Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
 and `.crabbypaint` projects (detected by magic) with layers,
 masks, opacity and blend modes intact. The path field in the
 toolbar is used by Open / Save PNG / Save BMP / Save Project.
+Text tool: click the canvas and type (Enter = new line,
+Ctrl+Enter commits a retained editable text object on the
+active layer, Esc cancels); click existing text to select
+it, drag to move, double-click (or Enter / Edit) to
+re-edit, Delete removes it, blanking it in the editor
+deletes it — all undoable. The font button opens a picker
+over the system family catalog (search, arrow keys, live
+preview rasterized in the chosen face, Use font to apply).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
 
 ## Honest limits
 
-- No text tool; adjustments apply destructively to the active
-  layer (undoable). Mouse pressure is 1.0 (the platform layer
+- Text objects are editable (content/position/family/
+  size/bold/colour retained per layer, persisted in
+  `.crabbypaint` v2 with their glyph raster so projects
+  display identically without the font; re-editing on a
+  machine without the family falls back and says so).
+  Bold is synthetic, there is no IME composition, and
+  colour-bitmap families are omitted from the font picker
+  (they rasterize empty). Brush/eraser paint beneath text
+  objects and adjustments do not affect them; merge-down
+  and apply-mask bake text into pixels, as does PNG/BMP
+  export flattening. Document flip/rotate reposition text
+  objects but keep glyphs upright. The chosen family for
+  new text persists for the session only. Adjustments
+  apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
-- PNG/BMP export flattens layers; use Save Project
-  (`.crabbypaint`, uncompressed v1 with checksum) to keep
-  layers/masks/blend across save/reopen.
+- PNG/BMP export flattens layers (text included); use
+  Save Project (`.crabbypaint`, uncompressed v2 with
+  checksum; v1 files still open) to keep layers/masks/
+  blend/editable text across save/reopen.
 - PNG export uses the shared crabby-suite-ui encoder
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
@@ -59,9 +80,12 @@ tool shortcuts.
   colour math, BMP encoder, engine decoder import, seeded
   demo artwork drawn with the same primitives.
 - `document` — layered document: named layers with
-  visibility, opacity, 12 blend modes and paintable masks,
-  merge-down, flatten, selection geometry, and bounded
-  whole-document undo history (byte-capped).
+  visibility, opacity, 12 blend modes, paintable masks and
+  retained editable text objects, merge-down (bakes text),
+  flatten, selection geometry, and bounded whole-document
+  undo history (byte-capped).
+- `text_tool` / `font_picker` — text entry + object
+  rendering from the model, and the system family catalog.
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
   spacing/stabilizer) and multi-stop gradient fills.
 - `project` — layered `.crabbypaint` format (defensive decode:

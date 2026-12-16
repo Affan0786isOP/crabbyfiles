@@ -12,9 +12,21 @@
 //! Overlay, Darken, Lighten, Difference, Exclusion, Hard/Soft Light,
 //! Color Dodge/Burn). Layers may carry a grayscale mask (255 = fully
 //! shown, 0 = hidden) honoured by flatten/merge and transformed with
-//! the layer. Honest limits: no text layers (the text tool rasterizes
-//! into the active layer) and no adjustment layers;
-//! adjustments apply destructively to the active layer (undoable).
+//! the layer.
+//!
+//! Editable text: a layer also carries retained [`TextObject`]s
+//! (content, position, family/size/bold/colour). Each object keeps a
+//! cropped raster rendered from that model by `text_tool`; flatten
+//! composites the raster over its layer's pixels (so layer opacity,
+//! blend and mask apply to text exactly as they did when text was
+//! rasterized into the layer), and the raster is baked into pixels
+//! only on merge-down / mask-apply / export flattening. Re-editing
+//! replaces the model + raster, so old glyphs never linger. Honest
+//! limits: no adjustment layers (adjustments apply destructively to
+//! the active layer's pixels, undoable, and do not affect retained
+//! text objects on it); document flip/rotate reposition text objects
+//! but keep glyphs upright/readable rather than mirroring/rotating
+//! them; brush/eraser paint the layer beneath text objects.
 
 use crate::canvas::{blend_over, Canvas};
 
@@ -155,6 +167,76 @@ pub fn blend_layer_pixel(dst: u32, src: u32, opacity: f32, mode: BlendMode) -> u
     (out_a.min(255) << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
 }
 
+/// One retained, re-editable text object on a layer.
+///
+/// `(x, y)` is the top-left of the text box in canvas coordinates
+/// and `(width, height)` its measured bounds (the hit box). The
+/// `raster` is the glyph coverage rendered from the model fields
+/// by `text_tool`, cropped to its ink bounding box and placed at
+/// `(raster_origin_x, raster_origin_y)`; it is a cache, not the
+/// source of truth — editing any model field re-renders it. The
+/// cache is persisted in the project format so a project still
+/// displays/exports identically on a machine without the font;
+/// re-editing there re-renders in the resolved (fallback) face.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextObject {
+    /// Unique within the document (assigned by
+    /// [`Document::add_text_object`]; 0 = unassigned).
+    pub id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    /// Em size in canvas pixels.
+    pub size: f32,
+    /// Synthetic bold (offset second strike), as in chrome text.
+    pub bold: bool,
+    /// ARGB fill colour.
+    pub color: u32,
+    /// Font family; empty means the suite UI font.
+    pub family: String,
+    /// Measured bounds in canvas pixels.
+    pub width: f32,
+    pub height: f32,
+    pub raster_origin_x: i32,
+    pub raster_origin_y: i32,
+    /// Cropped glyph raster (transparent elsewhere).
+    pub raster: Canvas,
+}
+
+impl TextObject {
+    /// Hit test against the measured bounds, expanded by `pad`
+    /// canvas pixels on each side.
+    pub fn contains(&self, x: f32, y: f32, pad: f32) -> bool {
+        x >= self.x - pad
+            && y >= self.y - pad
+            && x < self.x + self.width.max(1.0) + pad
+            && y < self.y + self.height.max(1.0) + pad
+    }
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+    /// Composite the cached raster over `canvas` (source-over,
+    /// clipped). Returns pixels touched.
+    pub fn composite_over(&self, canvas: &mut Canvas) -> usize {
+        let mut touched = 0;
+        for ry in 0..self.raster.height as i32 {
+            for rx in 0..self.raster.width as i32 {
+                let px = self.raster.pixels[(ry as u32 * self.raster.width + rx as u32) as usize];
+                if (px >> 24) == 0 {
+                    continue;
+                }
+                let (cx, cy) = (self.raster_origin_x + rx, self.raster_origin_y + ry);
+                if cx < 0 || cy < 0 || cx >= canvas.width as i32 || cy >= canvas.height as i32 {
+                    continue;
+                }
+                canvas.set(cx, cy, px);
+                touched += 1;
+            }
+        }
+        touched
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub name: String,
@@ -168,6 +250,9 @@ pub struct Layer {
     /// A mask whose length no longer matches the canvas (should not
     /// happen through Document transforms) is ignored, not panicked on.
     pub mask: Option<Vec<u8>>,
+    /// Retained editable text objects, bottom-to-top within the
+    /// layer (composited over `canvas` at flatten time).
+    pub text_objects: Vec<TextObject>,
 }
 
 impl Layer {
@@ -179,6 +264,7 @@ impl Layer {
             opacity: 1.0,
             blend: BlendMode::Normal,
             mask: None,
+            text_objects: Vec::new(),
         }
     }
     pub fn has_mask(&self) -> bool {
@@ -254,6 +340,31 @@ impl Layer {
         }
         touched
     }
+    /// The layer's pixels with its text objects composited over
+    /// them (optionally excluding one object, e.g. the one being
+    /// re-edited in the GUI so its old glyphs do not show under
+    /// the edit preview). Fast path clones only when needed.
+    pub fn combined_canvas(&self, exclude: Option<u64>) -> Canvas {
+        let mut out = self.canvas.clone();
+        for obj in &self.text_objects {
+            if Some(obj.id) != exclude {
+                obj.composite_over(&mut out);
+            }
+        }
+        out
+    }
+    /// Bake every text object into the layer pixels and drop the
+    /// objects (merge-down / apply-mask: after this the text is
+    /// pixels, honestly no longer editable). Returns how many
+    /// objects were baked.
+    pub fn bake_text_objects(&mut self) -> usize {
+        let objects = std::mem::take(&mut self.text_objects);
+        let n = objects.len();
+        for obj in &objects {
+            obj.composite_over(&mut self.canvas);
+        }
+        n
+    }
     /// Effective opacity of one pixel: layer opacity x mask.
     fn effective_opacity(&self, index: usize) -> f32 {
         if self.has_mask() {
@@ -322,6 +433,10 @@ pub struct Document {
     /// Bottom layer first.
     pub layers: Vec<Layer>,
     pub active: usize,
+    /// Next text-object id to assign (monotonic; ids are never
+    /// reused within a document, so a stale selection cannot
+    /// silently point at a different object).
+    pub next_text_id: u64,
 }
 
 impl Document {
@@ -331,6 +446,7 @@ impl Document {
             height: canvas.height,
             layers: vec![Layer::new(layer_name, canvas)],
             active: 0,
+            next_text_id: 1,
         }
     }
 
@@ -374,6 +490,13 @@ impl Document {
         }
         let mut copy = self.active_layer().clone();
         copy.name = format!("{} copy", copy.name);
+        // Copied text objects get fresh ids: ids are unique
+        // document-wide, so selecting/editing one copy can never
+        // address the other.
+        for obj in &mut copy.text_objects {
+            obj.id = self.next_text_id;
+            self.next_text_id += 1;
+        }
         self.active += 1;
         self.layers.insert(self.active, copy);
         true
@@ -411,6 +534,12 @@ impl Document {
 
     /// Merge the active layer into the one below it (respecting
     /// visibility/opacity/blend), removing the active layer.
+    /// Text objects on both layers are baked into pixels: the
+    /// merged result is a plain raster layer (the top layer's
+    /// text must end up under nothing it was not under before,
+    /// and the below layer's text must not resurface on top of
+    /// the merged pixels). An invisible top layer merges
+    /// nothing, so the below layer's text stays editable.
     pub fn merge_down(&mut self) -> bool {
         if self.active == 0 {
             return false;
@@ -418,12 +547,14 @@ impl Document {
         let top = self.layers.remove(self.active);
         self.active -= 1;
         if top.visible {
+            let top_pixels = top.combined_canvas(None);
             let below = &mut self.layers[self.active];
+            below.bake_text_objects();
             for (i, (dst, src)) in below
                 .canvas
                 .pixels
                 .iter_mut()
-                .zip(top.canvas.pixels.iter())
+                .zip(top_pixels.pixels.iter())
                 .enumerate()
             {
                 *dst = blend_layer_pixel(*dst, *src, top.effective_opacity(i), top.blend);
@@ -439,6 +570,10 @@ impl Document {
         if !layer.has_mask() {
             return false;
         }
+        // The mask gated the text objects too; bake them first
+        // so applying the mask scales their alpha with the rest
+        // of the layer instead of unmasking them.
+        layer.bake_text_objects();
         let mask = layer.mask.take().unwrap();
         for (px, m) in layer.canvas.pixels.iter_mut().zip(mask.iter()) {
             let a = ((*px >> 24) & 0xff) * *m as u32 / 255;
@@ -447,23 +582,130 @@ impl Document {
         true
     }
 
-    /// Composite all visible layers into one canvas.
+    /// Composite all visible layers (pixels + retained text
+    /// objects) into one canvas. This is the export image.
     pub fn flatten(&self) -> Canvas {
+        self.flatten_excluding(None)
+    }
+
+    /// Like [`Document::flatten`], but one text object
+    /// `(layer index, id)` is left out — the GUI uses this while
+    /// that object is being re-edited, so the edit preview is
+    /// the only copy on screen and deleting characters really
+    /// removes glyphs. Export always uses plain `flatten`.
+    pub fn flatten_excluding(&self, exclude: Option<(usize, u64)>) -> Canvas {
         let mut out = Canvas::new(self.width, self.height, 0x0000_0000);
-        for layer in &self.layers {
+        for (li, layer) in self.layers.iter().enumerate() {
             if !layer.visible {
                 continue;
             }
-            for (i, (dst, src)) in out
-                .pixels
-                .iter_mut()
-                .zip(layer.canvas.pixels.iter())
-                .enumerate()
-            {
+            let combined;
+            let pixels: &[u32] = if layer.text_objects.is_empty() {
+                &layer.canvas.pixels
+            } else {
+                let ex = exclude.filter(|(l, _)| *l == li).map(|(_, id)| id);
+                combined = layer.combined_canvas(ex);
+                // SAFETY of lifetimes: `combined` outlives the loop below.
+                &combined.pixels
+            };
+            for (i, (dst, src)) in out.pixels.iter_mut().zip(pixels.iter()).enumerate() {
                 *dst = blend_layer_pixel(*dst, *src, layer.effective_opacity(i), layer.blend);
             }
         }
         out
+    }
+
+    /// Add a text object to a layer, assigning it a fresh
+    /// document-unique id. Returns the id, or `None` for a bad
+    /// layer index / blank text (blank objects are never kept).
+    pub fn add_text_object_to(&mut self, layer: usize, mut obj: TextObject) -> Option<u64> {
+        if layer >= self.layers.len() || obj.is_blank() {
+            return None;
+        }
+        obj.id = self.next_text_id;
+        self.next_text_id += 1;
+        let id = obj.id;
+        self.layers[layer].text_objects.push(obj);
+        Some(id)
+    }
+
+    /// Add a text object to the active layer.
+    pub fn add_text_object(&mut self, obj: TextObject) -> Option<u64> {
+        self.add_text_object_to(self.active, obj)
+    }
+
+    pub fn text_object(&self, layer: usize, id: u64) -> Option<&TextObject> {
+        self.layers
+            .get(layer)?
+            .text_objects
+            .iter()
+            .find(|o| o.id == id)
+    }
+
+    /// Replace an object's model + raster in place (re-edit
+    /// commit), keeping its id and stacking position.
+    pub fn replace_text_object(&mut self, layer: usize, id: u64, mut obj: TextObject) -> bool {
+        if obj.is_blank() {
+            return false;
+        }
+        let Some(slot) = self
+            .layers
+            .get_mut(layer)
+            .and_then(|l| l.text_objects.iter_mut().find(|o| o.id == id))
+        else {
+            return false;
+        };
+        obj.id = id;
+        *slot = obj;
+        true
+    }
+
+    pub fn remove_text_object(&mut self, layer: usize, id: u64) -> Option<TextObject> {
+        let objects = &mut self.layers.get_mut(layer)?.text_objects;
+        let pos = objects.iter().position(|o| o.id == id)?;
+        Some(objects.remove(pos))
+    }
+
+    /// Move an object to a new top-left; the cached raster
+    /// follows by the same delta (no re-render needed).
+    pub fn move_text_object(&mut self, layer: usize, id: u64, x: f32, y: f32) -> bool {
+        let Some(obj) = self
+            .layers
+            .get_mut(layer)
+            .and_then(|l| l.text_objects.iter_mut().find(|o| o.id == id))
+        else {
+            return false;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        obj.raster_origin_x = (x + (obj.raster_origin_x as f32 - obj.x)).round() as i32;
+        obj.raster_origin_y = (y + (obj.raster_origin_y as f32 - obj.y)).round() as i32;
+        obj.x = x;
+        obj.y = y;
+        true
+    }
+
+    /// Topmost text object at a canvas point: visible layers
+    /// top-to-bottom, objects top-to-bottom within a layer.
+    /// Returns `(layer index, id)`.
+    pub fn find_text_at(&self, x: f32, y: f32) -> Option<(usize, u64)> {
+        for (li, layer) in self.layers.iter().enumerate().rev() {
+            if !layer.visible {
+                continue;
+            }
+            for obj in layer.text_objects.iter().rev() {
+                if obj.contains(x, y, 3.0) {
+                    return Some((li, obj.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Total retained text objects across all layers.
+    pub fn text_object_count(&self) -> usize {
+        self.layers.iter().map(|l| l.text_objects.len()).sum()
     }
 
     /// Resize every layer (top-left anchored, like Canvas::resize).
@@ -488,7 +730,13 @@ impl Document {
     }
 
     pub fn flip_horizontal(&mut self) {
+        let w = self.width as f32;
         for layer in &mut self.layers {
+            for obj in &mut layer.text_objects {
+                obj.x = w - obj.x - obj.width;
+                obj.raster_origin_x =
+                    self.width as i32 - obj.raster_origin_x - obj.raster.width as i32;
+            }
             layer.canvas.flip_horizontal();
             if layer.has_mask() {
                 let w = layer.canvas.width as usize;
@@ -499,7 +747,13 @@ impl Document {
         }
     }
     pub fn flip_vertical(&mut self) {
+        let h = self.height as f32;
         for layer in &mut self.layers {
+            for obj in &mut layer.text_objects {
+                obj.y = h - obj.y - obj.height;
+                obj.raster_origin_y =
+                    self.height as i32 - obj.raster_origin_y - obj.raster.height as i32;
+            }
             layer.canvas.flip_vertical();
             if layer.has_mask() {
                 let w = layer.canvas.width as usize;
@@ -510,7 +764,18 @@ impl Document {
         }
     }
     pub fn rotate_90_cw(&mut self) {
+        let old_h = self.height;
         for layer in &mut self.layers {
+            // Text objects move to the rotated position but keep
+            // horizontal, readable glyphs (documented limit).
+            for obj in &mut layer.text_objects {
+                let (x, y) = (obj.x, obj.y);
+                obj.x = old_h as f32 - y - obj.height;
+                obj.y = x;
+                let (ox, oy) = (obj.raster_origin_x, obj.raster_origin_y);
+                obj.raster_origin_x = old_h as i32 - oy - obj.raster.height as i32;
+                obj.raster_origin_y = ox;
+            }
             if layer.has_mask() {
                 let (w, h) = (layer.canvas.width, layer.canvas.height);
                 let old = layer.mask.take().unwrap();
@@ -528,10 +793,52 @@ impl Document {
         std::mem::swap(&mut self.width, &mut self.height);
     }
 
+    /// Crop every layer (pixels, masks and text-object
+    /// positions) to `sel` clipped to the canvas. False when
+    /// the selection does not intersect the canvas.
+    pub fn crop(&mut self, sel: Selection) -> bool {
+        let Some(clipped) = sel.clipped(self.width, self.height) else {
+            return false;
+        };
+        for layer in &mut self.layers {
+            if layer.has_mask() {
+                let (ow, _) = (layer.canvas.width, layer.canvas.height);
+                let old = layer.mask.take().unwrap();
+                let mut mask = vec![255u8; (clipped.width * clipped.height) as usize];
+                for y in 0..clipped.height {
+                    for x in 0..clipped.width {
+                        mask[(y * clipped.width + x) as usize] = old[((y as i32 + clipped.y) as u32
+                            * ow
+                            + (x as i32 + clipped.x) as u32)
+                            as usize];
+                    }
+                }
+                layer.mask = Some(mask);
+            }
+            layer.canvas.crop(clipped);
+            for obj in &mut layer.text_objects {
+                obj.x -= clipped.x as f32;
+                obj.y -= clipped.y as f32;
+                obj.raster_origin_x -= clipped.x;
+                obj.raster_origin_y -= clipped.y;
+            }
+        }
+        self.width = clipped.width;
+        self.height = clipped.height;
+        true
+    }
+
     fn byte_size(&self) -> usize {
         self.layers
             .iter()
-            .map(|l| l.canvas.pixels.len() * 4 + l.mask.as_ref().map_or(0, |m| m.len()))
+            .map(|l| {
+                l.canvas.pixels.len() * 4
+                    + l.mask.as_ref().map_or(0, |m| m.len())
+                    + l.text_objects
+                        .iter()
+                        .map(|o| o.raster.pixels.len() * 4 + o.text.len() + o.family.len())
+                        .sum::<usize>()
+            })
             .sum::<usize>()
             .max(1)
     }

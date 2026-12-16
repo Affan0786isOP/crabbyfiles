@@ -1,6 +1,11 @@
-//! Text tool: an in-canvas text entry that rasterizes into the
-//! active layer on commit (like classic Paint — the result is
-//! pixels, not an editable text layer; see `document`).
+//! Text tool: an in-canvas text entry that commits as a
+//! retained, re-editable [`TextObject`] on the active layer
+//! (see `document`). The object keeps the typed content,
+//! position, family/size/bold/colour plus a cropped glyph
+//! raster rendered from that model; flatten/export composite
+//! the raster over the layer, merge-down bakes it into pixels,
+//! and double-clicking the text re-opens the entry with the
+//! old glyphs hidden until the edit commits or cancels.
 //!
 //! Glyphs come from the suite text engine (`crabby-text`): the
 //! same UI font the chrome draws with, rasterized to alpha
@@ -10,14 +15,19 @@
 //! bold (a second strike offset by a fraction of the size),
 //! labelled as such in the GUI — there is no bold face lookup.
 //!
-//! Honest limits: single font (the UI font), no IME/composition
-//! handling beyond the platform's committed text events, no
-//! kerning/shaping beyond per-glyph advances (matching chrome
-//! text), and committed text cannot be re-edited as text.
+//! The family comes from the font picker (`font_picker`):
+//! any installed family the text engine can rasterize, with
+//! the UI font as the default and the embedded face as the
+//! floor. Honest limits: no IME/composition handling beyond
+//! the platform's committed text events, no kerning/shaping
+//! beyond per-glyph advances (matching chrome text), bold is
+//! synthetic (no bold-face lookup), and committed text cannot
+//! be re-edited as text.
 
 use crabby_text::Font;
 
 use crate::canvas::Canvas;
+use crate::document::TextObject;
 
 /// Font-size range the GUI slider offers, in canvas pixels.
 pub const TEXT_SIZE_MIN: f32 = 12.0;
@@ -48,6 +58,10 @@ pub struct TextEntry {
     /// ARGB fill colour (the foreground colour at commit time
     /// is copied in by the GUI before rasterizing).
     pub color: u32,
+    /// Chosen font family (font picker), copied in by the GUI
+    /// at commit time. Empty means the suite UI font — the
+    /// pre-picker behaviour, kept as the default.
+    pub family: String,
 }
 
 impl TextEntry {
@@ -59,6 +73,7 @@ impl TextEntry {
             size: clamp_text_size(size),
             bold,
             color,
+            family: String::new(),
         }
     }
 
@@ -196,10 +211,111 @@ pub fn rasterize_entry(canvas: &mut Canvas, font: &Font, entry: &TextEntry) -> u
     touched
 }
 
-/// Commit an entry using the suite UI font (system font with
-/// the embedded fallback, exactly what chrome text uses).
-/// Returns pixels touched; 0 for a blank entry or if no font
-/// could be loaded at all.
+/// Render an entry into a retained [`TextObject`] for a
+/// `width` x `height` document: glyphs are rasterized on a
+/// transparent canvas (clipped to the document, exactly as
+/// the old rasterize-into-layer commit clipped) and cropped
+/// to their ink bounding box. `None` for a blank entry or
+/// one that touches no pixels (fully off-canvas / no ink),
+/// so callers never store an invisible object or an undo
+/// step for it. The returned id is 0 (unassigned);
+/// `Document::add_text_object` assigns the real one.
+pub fn make_text_object(
+    entry: &TextEntry,
+    font: &Font,
+    width: u32,
+    height: u32,
+) -> Option<TextObject> {
+    if entry.is_blank() || width == 0 || height == 0 {
+        return None;
+    }
+    if !entry.x.is_finite() || !entry.y.is_finite() {
+        return None;
+    }
+    // Normalise to what the model/persistence guarantees:
+    // size in the GUI range, content within the entry cap,
+    // so a hand-built entry cannot create an object its own
+    // project file would refuse to load back.
+    let mut owned = entry.clone();
+    owned.size = clamp_text_size(owned.size);
+    if owned.text.chars().count() > TEXT_MAX_CHARS {
+        owned.text = owned.text.chars().take(TEXT_MAX_CHARS).collect();
+    }
+    let entry = &owned;
+    let mut full = Canvas::new(width, height, 0x0000_0000);
+    if rasterize_entry(&mut full, font, entry) == 0 {
+        return None;
+    }
+    // Ink bounding box (alpha > 0).
+    let (mut x0, mut y0) = (width as i32, height as i32);
+    let (mut x1, mut y1) = (-1i32, -1i32);
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            if (full.pixels[(y as u32 * width + x as u32) as usize] >> 24) != 0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x1 < x0 || y1 < y0 {
+        return None;
+    }
+    let (rw, rh) = ((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
+    let mut pixels = vec![0u32; (rw * rh) as usize];
+    for y in 0..rh as i32 {
+        for x in 0..rw as i32 {
+            pixels[(y as u32 * rw + x as u32) as usize] =
+                full.pixels[((y0 + y) as u32 * width + (x0 + x) as u32) as usize];
+        }
+    }
+    let (mw, mh) = measure_entry(font, entry);
+    Some(TextObject {
+        id: 0,
+        x: entry.x,
+        y: entry.y,
+        text: entry.text.clone(),
+        size: entry.size,
+        bold: entry.bold,
+        color: entry.color,
+        family: entry.family.clone(),
+        // Hit bounds cover the measured box and any ink that
+        // overhangs it (italic-ish bearings, descenders).
+        width: mw.max((x1 as f32 + 1.0 - entry.x).max(0.0)),
+        height: mh.max((y1 as f32 + 1.0 - entry.y).max(0.0)),
+        raster_origin_x: x0,
+        raster_origin_y: y0,
+        raster: Canvas::from_pixels(rw, rh, pixels)?,
+    })
+}
+
+/// Like [`make_text_object`], resolving the suite UI font.
+/// `None` when blank/off-canvas or no font loads at all.
+pub fn make_text_object_ui_font(entry: &TextEntry, width: u32, height: u32) -> Option<TextObject> {
+    let font = crabby_text::load_ui_font()?;
+    make_text_object(entry, &font, width, height)
+}
+
+/// The editable entry for re-opening an object (double-click):
+/// every model field round-trips into the entry.
+pub fn entry_from_object(obj: &TextObject) -> TextEntry {
+    TextEntry {
+        x: obj.x,
+        y: obj.y,
+        text: obj.text.clone(),
+        size: clamp_text_size(obj.size),
+        bold: obj.bold,
+        color: obj.color,
+        family: obj.family.clone(),
+    }
+}
+
+/// Rasterize an entry straight into a canvas using the suite
+/// UI font (the pre-editable-text commit). Kept for callers
+/// that explicitly want pixels; the GUI now commits retained
+/// objects via [`make_text_object`]. Returns pixels touched;
+/// 0 for a blank entry or if no font could be loaded.
 pub fn commit_entry(canvas: &mut Canvas, entry: &TextEntry) -> usize {
     if entry.is_blank() {
         return 0;
@@ -208,6 +324,14 @@ pub fn commit_entry(canvas: &mut Canvas, entry: &TextEntry) -> usize {
         Some(font) => rasterize_entry(canvas, &font, entry),
         None => 0,
     }
+}
+
+/// Commit an entry in a specific face — the font picker's
+/// chosen family, already resolved to a loadable font by
+/// `font_picker::FontCatalog::resolve`. Same rasterizer,
+/// same blending; only the glyphs change.
+pub fn commit_entry_with_font(canvas: &mut Canvas, entry: &TextEntry, font: &Font) -> usize {
+    rasterize_entry(canvas, font, entry)
 }
 
 #[cfg(test)]
@@ -381,6 +505,43 @@ mod tests {
     }
 
     #[test]
+    fn chosen_family_changes_committed_glyphs() {
+        // The font picker's promise: committing in a chosen
+        // family paints that family's glyphs, not the UI
+        // font's. Serif vs sans DejaVu must differ visibly.
+        use crate::font_picker::FontCatalog;
+        let mut db = crabby_text::FontDatabase::new();
+        let mut added = 0;
+        for path in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ] {
+            added += db.add_file(std::path::Path::new(path));
+        }
+        if added < 2 {
+            return; // DejaVu not installed in this environment
+        }
+        let catalog = FontCatalog::from_database(db);
+        let paint_in = |family: &str| {
+            let resolved = catalog.resolve(Some(family)).expect("family resolves");
+            assert!(!resolved.fell_back, "{family} must not fall back");
+            let mut canvas = Canvas::new(480, 160, WHITE);
+            let mut e = entry("Crabby Paint", 56.0, INK);
+            e.family = family.to_string();
+            let touched = commit_entry_with_font(&mut canvas, &e, &resolved.font);
+            assert!(touched > 500, "{family} touched {touched}");
+            canvas.pixels
+        };
+        let sans = paint_in("DejaVu Sans");
+        let serif = paint_in("DejaVu Serif");
+        let differing = sans.iter().zip(&serif).filter(|(a, b)| a != b).count();
+        assert!(
+            differing > 1000,
+            "serif vs sans glyphs differ in {differing} px"
+        );
+    }
+
+    #[test]
     fn off_canvas_text_clips_without_panicking() {
         let f = font();
         let mut canvas = Canvas::new(80, 60, WHITE);
@@ -391,5 +552,184 @@ mod tests {
         e.x = -500.0;
         e.y = -500.0;
         assert_eq!(rasterize_entry(&mut canvas, &f, &e), 0);
+    }
+    #[test]
+    fn editable_text_object_lifecycle_create_edit_move_delete_undo() {
+        let f = font();
+        let mut doc = Document::new(480, 240, WHITE);
+        assert!(doc.add_layer()); // text lives on layer 1
+        let mut history = DocHistory::default();
+
+        // Create: retained on the layer, layer pixels untouched,
+        // flatten (the export image) shows the ink.
+        history.push(&doc);
+        let mut e = entry("Crabby", 48.0, INK);
+        e.family = "DejaVu Sans".into();
+        let obj = make_text_object(&e, &f, doc.width, doc.height).expect("object renders");
+        assert!(
+            obj.width > 80.0 && obj.height > 40.0,
+            "bounds {}x{}",
+            obj.width,
+            obj.height
+        );
+        let id = doc.add_text_object(obj).expect("added");
+        assert_eq!(doc.text_object_count(), 1);
+        assert!(
+            doc.layers[1].canvas.pixels.iter().all(|px| *px == 0),
+            "commit must not rasterize into the layer"
+        );
+        let created = doc.flatten();
+        assert!(created.pixels.iter().filter(|px| **px == INK).count() > 200);
+        // Hit test finds it; empty canvas does not.
+        assert_eq!(doc.find_text_at(30.0, 30.0), Some((1, id)));
+        assert_eq!(doc.find_text_at(470.0, 230.0), None);
+        let stored = doc.text_object(1, id).unwrap();
+        assert_eq!(
+            (
+                stored.text.as_str(),
+                stored.family.as_str(),
+                stored.size,
+                stored.color
+            ),
+            ("Crabby", "DejaVu Sans", 48.0, INK)
+        );
+        // While re-editing, the object is hidden from the
+        // composite so the preview is the only copy.
+        assert!(doc
+            .flatten_excluding(Some((1, id)))
+            .pixels
+            .iter()
+            .all(|px| *px == WHITE));
+
+        // Edit: replace content + colour; old glyphs are gone
+        // cleanly (no residue where the longer word was), and
+        // the export pixels change.
+        history.push(&doc);
+        let mut edited = entry_from_object(doc.text_object(1, id).unwrap());
+        edited.text = "Hi".into();
+        edited.color = 0xffc0_392b;
+        let replacement = make_text_object(&edited, &f, doc.width, doc.height).unwrap();
+        assert!(doc.replace_text_object(1, id, replacement));
+        let after_edit = doc.flatten();
+        assert_ne!(
+            after_edit.pixels, created.pixels,
+            "export pixels change after edit"
+        );
+        assert_ne!(
+            crate::encode_png_rgba(&after_edit.pixels, after_edit.width, after_edit.height),
+            crate::encode_png_rgba(&created.pixels, created.width, created.height),
+            "exported PNG bytes change after edit"
+        );
+        assert!(
+            after_edit.pixels.iter().all(|px| *px != INK),
+            "old ink colour must not linger after re-edit"
+        );
+        assert!(after_edit.pixels.contains(&0xffc0_392b));
+        // Right side of the old word's box is clean again.
+        for y in 20..80 {
+            for x in 220..420 {
+                assert_eq!(after_edit.get(x, y), Some(WHITE), "residue at {x},{y}");
+            }
+        }
+
+        // Move: ink follows, origin is clean.
+        history.push(&doc);
+        assert!(doc.move_text_object(1, id, 300.0, 150.0));
+        let moved = doc.flatten();
+        assert_eq!(doc.find_text_at(310.0, 160.0), Some((1, id)));
+        assert_eq!(doc.find_text_at(30.0, 30.0), None);
+        for y in 20..90 {
+            for x in 20..160 {
+                assert_eq!(moved.get(x, y), Some(WHITE), "move residue at {x},{y}");
+            }
+        }
+        assert!(moved.pixels.contains(&0xffc0_392b));
+
+        // Delete, then walk the whole history back and forth:
+        // delete -> move -> edit -> create, each one undo step.
+        history.push(&doc);
+        assert!(doc.remove_text_object(1, id).is_some());
+        assert!(doc.flatten().pixels.iter().all(|px| *px == WHITE));
+        assert!(history.undo(&mut doc)); // un-delete
+        assert_eq!(doc.text_object(1, id).unwrap().text, "Hi");
+        assert!(history.undo(&mut doc)); // un-move
+        assert_eq!(doc.text_object(1, id).unwrap().x, 20.0);
+        assert!(history.undo(&mut doc)); // un-edit
+        assert_eq!(doc.text_object(1, id).unwrap().text, "Crabby");
+        assert_eq!(doc.flatten().pixels, created.pixels);
+        assert!(history.undo(&mut doc)); // un-create
+        assert_eq!(doc.text_object_count(), 0);
+        assert!(history.redo(&mut doc));
+        assert_eq!(doc.text_object(1, id).unwrap().text, "Crabby");
+        assert_eq!(doc.flatten().pixels, created.pixels);
+    }
+
+    #[test]
+    fn merge_down_and_duplicate_handle_text_objects() {
+        let f = font();
+        let mut doc = Document::new(320, 160, WHITE);
+        // Text on the background, then a translucent layer with
+        // its own text merged over it.
+        let below = make_text_object(&entry("below", 40.0, INK), &f, 320, 160).unwrap();
+        let below_id = doc.add_text_object(below).unwrap();
+        assert!(doc.add_layer());
+        doc.active_canvas_mut().clear(0x8040_80c0);
+        let top = make_text_object(&entry("top", 40.0, 0xffc0_392b), &f, 320, 160).unwrap();
+        let top_id = doc.add_text_object(top).unwrap();
+        doc.layers[1].opacity = 0.5;
+        let before = doc.flatten().pixels;
+        assert!(doc.merge_down());
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.text_object_count(), 0, "merge bakes text to pixels");
+        assert_eq!(
+            doc.flatten().pixels,
+            before,
+            "merged export matches pre-merge"
+        );
+        assert!(doc.text_object(0, below_id).is_none());
+        assert!(doc.text_object(0, top_id).is_none());
+
+        // Duplicate: copies are independent objects with fresh ids.
+        let mut doc = Document::new(320, 160, WHITE);
+        doc.add_layer();
+        let obj = make_text_object(&entry("copy me", 40.0, INK), &f, 320, 160).unwrap();
+        let id = doc.add_text_object(obj).unwrap();
+        assert!(doc.duplicate_active());
+        assert_eq!(doc.text_object_count(), 2);
+        let copy_id = doc.layers[2].text_objects[0].id;
+        assert_ne!(copy_id, id);
+        assert!(doc.remove_text_object(2, copy_id).is_some());
+        assert!(
+            doc.text_object(1, id).is_some(),
+            "original survives copy delete"
+        );
+        // Deleting a layer deletes its text with it.
+        doc.active = 1;
+        assert!(doc.delete_active());
+        assert_eq!(doc.text_object_count(), 0);
+    }
+
+    #[test]
+    fn blank_and_off_canvas_entries_make_no_object() {
+        let f = font();
+        assert!(make_text_object(&entry("   ", 40.0, INK), &f, 320, 160).is_none());
+        let mut off = entry("Crabby", 40.0, INK);
+        off.x = -500.0;
+        off.y = -500.0;
+        assert!(make_text_object(&off, &f, 320, 160).is_none());
+        // Layer opacity/mask gate text exactly like pixels.
+        let mut doc = Document::new(320, 160, WHITE);
+        doc.add_layer();
+        let obj = make_text_object(&entry("Crabby", 48.0, INK), &f, 320, 160).unwrap();
+        doc.add_text_object(obj).unwrap();
+        doc.layers[1].add_mask(0);
+        assert!(
+            doc.flatten().pixels.iter().all(|px| *px == WHITE),
+            "mask hides text"
+        );
+        // Applying the (hide-all) mask bakes text away with it.
+        assert!(doc.apply_active_mask());
+        assert_eq!(doc.text_object_count(), 0);
+        assert!(doc.flatten().pixels.iter().all(|px| *px == WHITE));
     }
 }

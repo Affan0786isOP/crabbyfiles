@@ -139,6 +139,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("collections", "cmd.collections", ""),
     ("compress-zip", "cmd.compress_zip", ""),
     ("compress-targz", "cmd.compress_targz", ""),
+    ("compress-7z", "cmd.compress_7z", ""),
     ("open-archive", "cmd.open_archive", ""),
     ("extract-here", "cmd.extract_here", ""),
     ("extract-folder", "cmd.extract_folder", ""),
@@ -1413,8 +1414,9 @@ impl App {
                 let status = self.reload_plugins();
                 self.tab().status = status;
             }
-            "compress-zip" => self.compress_selected(false),
-            "compress-targz" => self.compress_selected(true),
+            "compress-zip" => self.compress_selected(crate::archive_ui::CompressFormat::Zip),
+            "compress-targz" => self.compress_selected(crate::archive_ui::CompressFormat::TarGz),
+            "compress-7z" => self.compress_selected(crate::archive_ui::CompressFormat::SevenZip),
             "open-archive" => {
                 if let Some(e) = self.selected_entries().into_iter().next() {
                     self.try_open_archive(&e.path.clone());
