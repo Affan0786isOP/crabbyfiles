@@ -148,7 +148,7 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 Workspace: **50 crates, ~528k lines of Rust, 2,544 tests
 green** (measured on `main` 2026-12-16; latest published release
-is still v0.1.3, v0.2.0 in packaging prep), 632 screenshots in
+is still v0.1.3, v0.2.0 in packaging prep), 725 screenshots in
 `screenshots/`, agent registry at 311 actions. The vision these
 counts serve is itemized as 296 components / 53,280 planning
 sub-tasks — a scope denominator, not a completion claim.
