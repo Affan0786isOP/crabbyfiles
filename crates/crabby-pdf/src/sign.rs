@@ -45,9 +45,11 @@
 //!   signature as unknown/unsupported. That is a reader-support
 //!   limit, not a fake signature: the bytes are a real CMS
 //!   signature, independently verifiable (see the dump test).
-//! - Encrypted PDFs, page objects in object streams, an
-//!   existing `/AcroForm` whose `/Fields` is an indirect
-//!   reference, and duplicate field names are refused.
+//! - Encrypted PDFs, an existing `/AcroForm` whose `/Fields`
+//!   is an indirect reference, and duplicate field names are
+//!   refused. Catalog/page/AcroForm dictionaries inside object
+//!   streams are supported (they resolve through the scan
+//!   layer; the update appends plain replacements).
 //! - The appearance stream uses the standard Helvetica fonts,
 //!   so non-ASCII signer names render with `?` substitutions
 //!   there (the certificate CN and `/Name` keep the real name).
@@ -577,7 +579,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     let objects = parse_objects(data);
     let scanned = scan(data);
     if scanned.page_objects.is_empty() {
-        return err("no visible page objects (object streams?) — cannot sign");
+        return err("no page objects found — cannot sign");
     }
     let page_obj = *scanned.page_objects.get(req.page).ok_or_else(|| {
         SignError(format!(
@@ -588,7 +590,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     })?;
     let catalog = objects
         .get(&root)
-        .ok_or_else(|| SignError("catalog object not visible (object stream?)".into()))?
+        .ok_or_else(|| SignError("catalog object not found".into()))?
         .clone();
     let page_dict = objects
         .get(&page_obj)
@@ -725,7 +727,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         } else if let Some(acro_obj) = parse_ref(after) {
             let acro_dict = objects
                 .get(&acro_obj)
-                .ok_or_else(|| SignError("AcroForm object not visible (object stream?)".into()))?
+                .ok_or_else(|| SignError("AcroForm object not found".into()))?
                 .clone();
             let merged = merge_acroform_dict(&acro_dict, widget_obj)?;
             write_obj(&mut out, acro_obj, merged.as_bytes());
@@ -1328,6 +1330,23 @@ mod tests {
         assert_eq!(&signed[off1 + len1..off1 + len1 + 1], b"<");
         assert_eq!(&signed[off2 - 1..off2], b">");
         assert_eq!(off2 + len2, signed.len());
+    }
+
+    #[test]
+    fn sign_object_stream_pdf_and_verify() {
+        let pdf = crate::sample::compressed_sample_pdf();
+        let signed = sign_pdf(&pdf, &request()).unwrap();
+        assert!(signed.starts_with(&pdf));
+        let scanned = scan(&signed);
+        assert_eq!(scanned.error, None);
+        assert_eq!(scanned.page_objects, vec![3, 4]);
+        let form = crate::forms::parse_form(&signed).unwrap();
+        assert!(form.field("full_name").is_some(), "original field kept");
+        assert!(form.field("Signature1").is_some(), "signature field added");
+        let reports = verify_pdf_signatures(&signed).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].valid(), "{:?}", reports[0]);
+        assert!(reports[0].covers_whole_file);
     }
 
     #[test]

@@ -118,6 +118,25 @@ nothing here claims real-Windows/Mac proof.
   integrity/extract over many entries in one solid encrypted
   folder repeats the KDF per entry.
 - PDF: signature creation + verification (Ed25519 detached CMS).
+- PDF: compressed object streams + xref streams in the scan
+  layer (previously render-only): `/W` widths, entry types
+  0/1/2, `/Index`, `/Prev` chains, hybrid `/XRefStm`,
+  FlateDecode object streams with PNG/TIFF predictors,
+  newest-revision-wins over incremental updates. Catalog,
+  pages, outline, Info, fonts/ToUnicode and AcroForm fields
+  inside object streams are now visible to outline, search,
+  forms, annotation bake/import and signing (plain replacement
+  dictionaries appended on write). Encrypted or corrupt
+  xref/object streams report an honest scan error instead of
+  a fake empty outline/form. The synthetic fixture
+  (`sample::compressed_sample_pdf`, predictor-encoded xref
+  stream) is validated by poppler (`pdfinfo`/`pdftotext`:
+  title, AcroForm, text) and Ghostscript rendering on the VM;
+  no third-party producer binary (qpdf/pikepdf) exists here to
+  generate an independent compressed file, so producer-side
+  interop beyond that is still open under remaining #3.
+  Light/Dark/Glass shots in `screenshots/apps/pdf/pdf-objstm-*`
+  (gallery 937 PNGs).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
   one solid folder (Copy, or Deflate when that shrinks it —
   there is no LZMA encoder in the tree, so output is never
@@ -192,6 +211,13 @@ nothing here claims real-Windows/Mac proof.
 3. PDF: real-document fidelity checks beyond synthetic
    fixtures.
 4. Browser: border-radius clip shaping, zlib preset
+   fixtures (object-stream/xref-stream support landed and its
+   fixture is poppler/Ghostscript-validated; a corpus of
+   producer-generated compressed/encrypted/linearized files
+   and third-party-reader checks of Crabby-written updates
+   are still owed).
+4. Browser: overflow on inline boxes, root overflow
+   propagation, border-radius clip shaping, zlib preset
    dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
@@ -202,7 +228,7 @@ nothing here claims real-Windows/Mac proof.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 10 after this round; gallery 943 PNGs,
+   Explorer properties 10 after this round; gallery 946 PNGs,
    coverage as those apps deepen. (Archive 19, Paint 18,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
