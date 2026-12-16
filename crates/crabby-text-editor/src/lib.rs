@@ -20,13 +20,21 @@
 //!   parser: fast, predictable, and honest about being lexical.
 
 pub mod agent;
+pub mod encoding;
+pub mod folding;
+pub mod multicursor;
 pub mod outline;
+pub mod snippets;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     SearchMatch as AgentSearchMatch, TabSummary,
 };
+pub use encoding::{Decoded, Encoding, LineEnding};
+pub use folding::{compute_folds, FoldKind, FoldRange, FoldState};
+pub use multicursor::{MultiCursor, Selection};
 pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};
+pub use snippets::{Snippet, TabStop, TabStopSession};
 
 use std::path::{Path, PathBuf};
 
@@ -669,7 +677,20 @@ pub struct Document {
     /// Byte offset of the selection anchor (== cursor: no selection).
     pub anchor: usize,
     pub dirty: bool,
+    /// Encoding detected on open; preserved on save (see
+    /// `encoding.rs`). Untitled documents are UTF-8.
+    pub encoding: Encoding,
+    /// Dominant line ending detected on open; `text` is always
+    /// LF-normalised in memory and this is written back on save.
+    pub line_ending: LineEnding,
+    /// True when decoding had to repair invalid bytes on open.
+    pub decode_had_errors: bool,
+    /// Concrete ending written on save (majority kind when the
+    /// file was `Mixed`, whose label is kept for the status bar).
+    save_line_ending: LineEnding,
     /// First visible line (scroll), owned by the view but kept per tab.
+    /// Multi-cursor selection set (primary mirrors cursor/anchor).
+    pub multi: MultiCursor,
     pub scroll_line: usize,
     pub scroll_col: usize,
     undo: Vec<Snapshot>,
@@ -688,6 +709,11 @@ impl Document {
             cursor: 0,
             anchor: 0,
             dirty: false,
+            encoding: Encoding::Utf8,
+            line_ending: LineEnding::Lf,
+            decode_had_errors: false,
+            save_line_ending: LineEnding::Lf,
+            multi: MultiCursor::single(0, 0),
             scroll_line: 0,
             scroll_col: 0,
             undo: Vec::new(),
@@ -698,8 +724,10 @@ impl Document {
     }
 
     pub fn from_path(path: PathBuf, text: String) -> Document {
-        // Normalise CRLF/CR to LF in memory; save writes LF. The
-        // status bar says so, and it keeps offsets sane everywhere.
+        // Normalise CRLF/CR to LF in memory (offsets stay sane);
+        // the detected ending is written back on save.
+        let line_ending = encoding::detect_line_ending(&text);
+        let save_line_ending = encoding::majority_line_ending(&text);
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         Document {
             path: Some(path),
@@ -708,6 +736,11 @@ impl Document {
             cursor: 0,
             anchor: 0,
             dirty: false,
+            encoding: Encoding::Utf8,
+            line_ending,
+            decode_had_errors: false,
+            save_line_ending,
+            multi: MultiCursor::single(0, 0),
             scroll_line: 0,
             scroll_col: 0,
             undo: Vec::new(),
@@ -715,6 +748,29 @@ impl Document {
             last_edit: EditKind::Other,
             goal_col: None,
         }
+    }
+
+    /// Document from raw file bytes: encoding + line-ending
+    /// detection (UTF-16 PowerShell files, legacy Windows-1252,
+    /// BOMs). Returns Err for content that decodes to binary.
+    pub fn from_bytes(path: PathBuf, bytes: &[u8]) -> Result<Document, String> {
+        let decoded = encoding::decode(bytes);
+        if encoding::looks_binary(&decoded.text) {
+            return Err(format!("{} looks like a binary file", path.display()));
+        }
+        let mut doc = Document::from_path(path, decoded.text);
+        doc.encoding = decoded.encoding;
+        doc.line_ending = decoded.line_ending;
+        doc.decode_had_errors = decoded.had_errors;
+        Ok(doc)
+    }
+
+    /// Bytes to write on save: the detected encoding (BOM kept)
+    /// and line ending are preserved. Second value counts
+    /// characters unrepresentable in the encoding (replaced by
+    /// `?`; only possible for Windows-1252) so the UI can warn.
+    pub fn to_bytes(&self) -> (Vec<u8>, usize) {
+        encoding::encode(&self.text, self.encoding, self.save_line_ending)
     }
 
     pub fn title(&self) -> String {
@@ -1479,21 +1535,20 @@ impl Editor {
         }
         let bytes =
             std::fs::read(&path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        if bytes.contains(&0) {
-            return Err(format!("{} looks like a binary file", path.display()));
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // Encoding-aware decode: UTF-16 files contain NUL bytes
+        // legitimately, so the binary check runs on decoded text.
+        let doc = Document::from_bytes(path.clone(), &bytes)?;
         // Reuse a pristine untitled tab instead of piling up empties.
         if self.tabs.len() == 1
             && self.tabs[0].path.is_none()
             && self.tabs[0].text.is_empty()
             && !self.tabs[0].dirty
         {
-            self.tabs[0] = Document::from_path(path, text);
+            self.tabs[0] = doc;
             self.active = 0;
             return Ok(0);
         }
-        self.tabs.push(Document::from_path(path, text));
+        self.tabs.push(doc);
         self.active = self.tabs.len() - 1;
         Ok(self.active)
     }
@@ -1801,6 +1856,16 @@ mod tests {
         let bin = dir.join("b.bin");
         std::fs::write(&bin, [1u8, 0, 2]).unwrap();
         assert!(e.open_path(bin).is_err());
+        // UTF-16LE + CRLF (PowerShell Out-File) opens and saves
+        // back byte-identical in encoding + line ending.
+        let ps = dir.join("script.ps1");
+        let (bytes, _) = encoding::encode("Get-ChildItem\n", Encoding::Utf16Le, LineEnding::CrLf);
+        std::fs::write(&ps, &bytes).unwrap();
+        e.open_path(ps).unwrap();
+        assert_eq!(e.doc().text, "Get-ChildItem\n");
+        assert_eq!(e.doc().encoding, Encoding::Utf16Le);
+        assert_eq!(e.doc().line_ending, LineEnding::CrLf);
+        assert_eq!(e.doc().to_bytes().0, bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

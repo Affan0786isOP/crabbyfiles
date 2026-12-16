@@ -37,6 +37,29 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   streams without yanking the view
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal)
+- **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
+  e-mail addresses and file paths with `:line:col` (compiler
+  errors, Windows drive paths) are underlined in the pane; the
+  status bar counts visible links. OSC 8 explicit hyperlinks are
+  parsed, and only http/https/mailto/file URIs are considered
+  openable. Single-line links only (wrapped URLs are not joined).
+- **Shell integration** (`src/shell_integration.rs`): OSC 133
+  prompt/command/output/exit marks and OSC 7 cwd are scanned from
+  PTY output per pane — gutter dots (green/red/accent) on prompt
+  lines, last exit code in the status bar, Ctrl+Up/Down jumps
+  between prompts, and the reported cwd follows the shell for
+  session restore. Shells without integration simply show none
+  of this.
+- **Profile import** (`src/profile_import.rs`):
+  `crabby-terminal --import-profiles <file>` reads Windows
+  Terminal `settings.json` (JSONC), `alacritty.toml` or
+  `kitty.conf` and prints importable profiles plus what was
+  skipped and why (hidden/generated profiles, unset shell).
+- **Session persistence** (`src/persistence.rs`): with
+  `CRABBY_TERMINAL_SESSION=<path>`, tabs/profiles/cwds, the active
+  tab and the split layout are restored on start and saved on
+  close. Layout and directories only — running processes and
+  scrollback cannot survive a restart and are not claimed to.
 - **Split panes** (two panes max, honest scope): `Split right` /
   `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
   pane is its own PTY session in the active tab's profile. Click a
@@ -64,8 +87,9 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: text selection/copy-paste, split panes, settings,
-  packaging/installer entry.
+- Not yet: text selection/copy-paste, settings UI,
+  packaging/installer entry. Link clicking (open in browser/
+  editor) is not wired yet — detection/underline/count only.
 
 ## Agent API
 

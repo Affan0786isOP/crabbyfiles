@@ -6,8 +6,10 @@
 
 use crate::core::TermGrid;
 use crate::profiles::{ProfileKind, ResolvedProfile};
+use crate::shell_integration::ShellIntegration;
 use platform::{Key, Modifiers};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub struct CellView {
@@ -26,6 +28,13 @@ pub struct TabSession {
     pub status: String,
     pub exited: bool,
     last_size: (usize, usize),
+    /// OSC 133/7 shell-integration state, fed by scanning PTY
+    /// output before the grid consumes it (the grid itself only
+    /// handles OSC titles).
+    pub shell: ShellIntegration,
+    /// Partial OSC sequence carried across PTY read chunks.
+    osc_carry: Vec<u8>,
+    started: Instant,
 }
 
 impl TabSession {
@@ -84,6 +93,9 @@ impl TabSession {
             status,
             exited,
             last_size: (0, 0),
+            shell: ShellIntegration::new(),
+            osc_carry: Vec::new(),
+            started: Instant::now(),
         }
     }
 
@@ -136,30 +148,109 @@ impl TabSession {
             }
             dirty = true;
         }
+        // Drain first (borrow rules), then feed.
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut eof = false;
+        let mut exited_poll = false;
         if let Some(pty) = &mut self.pty {
             loop {
                 match pty.rx.try_recv() {
                     Ok(bytes) if bytes.is_empty() => {
-                        if !self.exited {
-                            self.exited = true;
-                            self.status = format!("{} exited", self.kind.label());
-                            dirty = true;
-                        }
+                        eof = true;
                         break;
                     }
-                    Ok(bytes) => {
-                        self.grid.feed(&bytes);
-                        dirty = true;
-                    }
+                    Ok(bytes) => chunks.push(bytes),
                     Err(_) => break,
                 }
             }
-            if pty.poll_exited() && !self.exited {
-                // Output may still be draining; EOF marks status.
-                dirty = true;
-            }
+            exited_poll = pty.poll_exited();
+        }
+        for bytes in &chunks {
+            self.feed_output(bytes);
+            dirty = true;
+        }
+        if eof && !self.exited {
+            self.exited = true;
+            self.status = format!("{} exited", self.kind.label());
+            dirty = true;
+        }
+        if exited_poll && !self.exited {
+            // Output may still be draining; EOF marks status.
+            dirty = true;
         }
         dirty
+    }
+
+    /// Feed raw PTY output: scan for OSC 133/7/8 first (shell
+    /// integration marks + cwd), then hand the bytes to the grid.
+    /// Mark lines are absolute (scrollback + cursor row) at the
+    /// start of the chunk, advanced by newlines preceding each
+    /// sequence inside the chunk — exact for the common case of a
+    /// prompt emitted at a line start, approximate mid-chunk when
+    /// output scrolls (documented in shell_integration.rs).
+    pub fn feed_output(&mut self, bytes: &[u8]) {
+        let mut buf = std::mem::take(&mut self.osc_carry);
+        buf.extend_from_slice(bytes);
+        let base_line = self.grid.scrollback_len() + self.grid.cursor_y;
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let mut i = 0usize;
+        let mut newlines = 0usize;
+        let mut carry_from: Option<usize> = None;
+        while i < buf.len() {
+            if buf[i] == b'\n' {
+                newlines += 1;
+                i += 1;
+                continue;
+            }
+            if buf[i] == 0x1b && buf.get(i + 1) == Some(&b']') {
+                // Find terminator: BEL or ESC \\
+                let mut j = i + 2;
+                let mut term: Option<usize> = None;
+                while j < buf.len() {
+                    if buf[j] == 0x07 {
+                        term = Some(j);
+                        break;
+                    }
+                    if buf[j] == 0x1b && buf.get(j + 1) == Some(&b'\\') {
+                        term = Some(j);
+                        break;
+                    }
+                    if j - i > 4096 {
+                        break;
+                    }
+                    j += 1;
+                }
+                match term {
+                    Some(end) => {
+                        let payload = String::from_utf8_lossy(&buf[i + 2..end]).into_owned();
+                        self.shell.on_osc(&payload, base_line + newlines, now_ms);
+                        // Skip past terminator.
+                        i = if buf[end] == 0x07 { end + 1 } else { end + 2 };
+                        continue;
+                    }
+                    None => {
+                        if buf.len() - i <= 4096 {
+                            carry_from = Some(i);
+                        }
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if let Some(from) = carry_from {
+            self.osc_carry = buf[from..].to_vec();
+        }
+        self.grid.feed(bytes);
+        if let Some(cwd) = &self.shell.cwd {
+            let cwd = PathBuf::from(cwd);
+            if cwd != self.cwd {
+                self.cwd = cwd;
+                if !self.exited {
+                    self.status = format!("{} \u{b7} {}", self.kind.label(), self.cwd.display());
+                }
+            }
+        }
     }
 
     pub fn send_text(&mut self, text: &str) {
