@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**644 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**671 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
 
 ## Index
 
@@ -11,7 +11,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 6 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 6 shots. Crabby Backup
-- [apps/browser](#appsbrowser) — 38 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 41 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 9 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 6 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 9 shots. Crabby Clipboard history
@@ -63,7 +63,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/views-themes](#fileexplorerviewsthemes) — 16 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qacontactsheets) — 4 shots. QA contact sheets grouping many screens
-- [settings](#settings) — 54 shots. Settings / Control Center categories and confirmations
+- [settings](#settings) — 78 shots. Settings / Control Center categories and confirmations
 - [shell/calendar](#shellcalendar) — 3 shots. Shell calendar flyout (Light/Dark/Glass)
 - [shell/desktop-taskbar](#shelldesktoptaskbar) — 29 shots. Desktop entries, widget stack, context menus, taskbar, tray, utilities and toasts
 - [shell/launcher](#shelllauncher) — 16 shots. Start/launcher (Windows, Linux and Crabby styles) and suite tiles
@@ -208,6 +208,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ## apps/browser
 
 Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `browser-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh browser`.
+
+### browser-cssmedia-dark.png
+<img src="apps/browser/browser-cssmedia-dark.png" width="720" alt="browser-cssmedia-dark.png">
+
+### browser-cssmedia-glass.png
+<img src="apps/browser/browser-cssmedia-glass.png" width="720" alt="browser-cssmedia-glass.png">
+
+### browser-cssmedia-light.png
+<img src="apps/browser/browser-cssmedia-light.png" width="720" alt="browser-cssmedia-light.png">
 
 ### browser-dark.png
 <img src="apps/browser/browser-dark.png" width="720" alt="browser-dark.png">
@@ -1532,6 +1541,78 @@ QA contact sheets grouping many screens
 ## settings
 
 Settings / Control Center categories and confirmations
+
+### apply-bluetooth-dark.png
+<img src="settings/apply-bluetooth-dark.png" width="720" alt="apply-bluetooth-dark.png">
+
+### apply-bluetooth-glass.png
+<img src="settings/apply-bluetooth-glass.png" width="720" alt="apply-bluetooth-glass.png">
+
+### apply-bluetooth-light.png
+<img src="settings/apply-bluetooth-light.png" width="720" alt="apply-bluetooth-light.png">
+
+### apply-confirm-sleep-dark.png
+<img src="settings/apply-confirm-sleep-dark.png" width="720" alt="apply-confirm-sleep-dark.png">
+
+### apply-confirm-sleep-glass.png
+<img src="settings/apply-confirm-sleep-glass.png" width="720" alt="apply-confirm-sleep-glass.png">
+
+### apply-confirm-sleep-light.png
+<img src="settings/apply-confirm-sleep-light.png" width="720" alt="apply-confirm-sleep-light.png">
+
+### apply-display-dark.png
+<img src="settings/apply-display-dark.png" width="720" alt="apply-display-dark.png">
+
+### apply-display-glass.png
+<img src="settings/apply-display-glass.png" width="720" alt="apply-display-glass.png">
+
+### apply-display-light.png
+<img src="settings/apply-display-light.png" width="720" alt="apply-display-light.png">
+
+### apply-network-dark.png
+<img src="settings/apply-network-dark.png" width="720" alt="apply-network-dark.png">
+
+### apply-network-glass.png
+<img src="settings/apply-network-glass.png" width="720" alt="apply-network-glass.png">
+
+### apply-network-light.png
+<img src="settings/apply-network-light.png" width="720" alt="apply-network-light.png">
+
+### apply-power-dark.png
+<img src="settings/apply-power-dark.png" width="720" alt="apply-power-dark.png">
+
+### apply-power-glass.png
+<img src="settings/apply-power-glass.png" width="720" alt="apply-power-glass.png">
+
+### apply-power-light.png
+<img src="settings/apply-power-light.png" width="720" alt="apply-power-light.png">
+
+### apply-printers-dark.png
+<img src="settings/apply-printers-dark.png" width="720" alt="apply-printers-dark.png">
+
+### apply-printers-glass.png
+<img src="settings/apply-printers-glass.png" width="720" alt="apply-printers-glass.png">
+
+### apply-printers-light.png
+<img src="settings/apply-printers-light.png" width="720" alt="apply-printers-light.png">
+
+### apply-sound-dark.png
+<img src="settings/apply-sound-dark.png" width="720" alt="apply-sound-dark.png">
+
+### apply-sound-glass.png
+<img src="settings/apply-sound-glass.png" width="720" alt="apply-sound-glass.png">
+
+### apply-sound-light.png
+<img src="settings/apply-sound-light.png" width="720" alt="apply-sound-light.png">
+
+### apply-time-dark.png
+<img src="settings/apply-time-dark.png" width="720" alt="apply-time-dark.png">
+
+### apply-time-glass.png
+<img src="settings/apply-time-glass.png" width="720" alt="apply-time-glass.png">
+
+### apply-time-light.png
+<img src="settings/apply-time-light.png" width="720" alt="apply-time-light.png">
 
 ### all-accessibility.png
 <img src="settings/all-accessibility.png" width="720" alt="all-accessibility.png">

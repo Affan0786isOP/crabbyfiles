@@ -49,9 +49,14 @@ Real today:
   foundation TLS 1.3 client (system roots, hostname checks, no
   downgrade; `HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY` env proxies
   honored via CONNECT / absolute-form). Own HTML tokenizer/DOM (entities, void/raw-text,
-  implied end tags, malformed-markup recovery), basic CSS
-  (`<style>` + inline; tag/class/id/descendant selectors,
-  specificity cascade, inherited text styles, box model),
+  implied end tags, malformed-markup recovery), CSS
+  (`<style>` + inline + external + `@import`; descendant/child/
+  adjacent/general-sibling combinators, attribute operators,
+  structural pseudo-classes incl. `:nth-child` and
+  `:not`/`:is`/`:where`, specificity cascade, inherited text
+  styles, box model; `@media`/`@supports`/`@layer` evaluated
+  against the canvas size and shell theme, `@container`
+  approximated against the viewport),
   block + inline-flow layout with word wrap, lists, tables,
   `pre`, headings, hit-testable links with hover URL, scrolling
   (wheel/PageUp/PageDown), zoom. Flex/grid subset: row/column
@@ -129,8 +134,10 @@ Real today:
   Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
   cap). Persistence is opt-in: `open_net_state(dir)` stores
   `cookies.txt` plus hash-named cache entries under that
-  directory with containment checks; the default state is
-  in-memory only and nothing is written to disk silently.
+  directory with containment checks. The shell opens it under
+  the profile directory on real runs (never for `--render`/
+  `--demo`), applies the third-party-cookie privacy setting to
+  the jar, and clear-on-exit empties cookies/cache at close.
 - **Forms** (`src/forms.rs`): forms and controls collected from
   the DOM in document order (text-like/hidden/checkbox/radio/
   submit/textarea/select/button), HTML successful-controls rules
@@ -150,8 +157,9 @@ Real today:
   settings, about; menu, find bar, clear-data dialog, reader.
 
 **Engine limits, labeled in an in-page banner:** JavaScript is a
-subset, not a full engine (no generators/proxies/destructuring/
-private fields/import maps; see `JS_ARCHITECTURE.md`); WOFF2
+subset, not a full engine (no generators/proxies/private
+fields/import maps; destructuring, spread and rest/default
+parameters are in; see `JS_ARCHITECTURE.md`); WOFF2
 webfonts need Brotli and `local()` faces are unresolved
 (`WEBFONTS.md`); service workers are designed but not wired
 (`SERVICE_WORKER.md`); SVG is a static subset (no
@@ -160,9 +168,10 @@ grid areas/named lines, or true min-content sizing --
 shrink-to-fit is estimated); floats/positioning are subsets
 (floats as block-container children, sticky without a scroll
 offset, fixed boxes scroll with the document, percentage
-relative top/bottom against container width, no transforms
-or pseudo/attribute selectors -- such rules are dropped,
-content still flows); the file/color pickers are not
+relative top/bottom against container width, no transforms;
+dynamic pseudo-classes like `:hover` never match a static
+render and pseudo-elements generate no boxes); `#fragment`
+links scroll to their anchor; the file/color pickers are not
 wired (labeled in the status bar, nothing is sent); form
 controls are interactive widgets and GET/POST (urlencoded)
 forms submit through the backend (cookies/cache apply);
@@ -192,12 +201,14 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|print|historysearch
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|print|historysearch
 # (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
 # (--page js renders the JS fixture; its heading/list only exist after the script runs)
 # (--page js2 renders classes/modules/regex/async + an SVG image fixture)
+# (--page cssmedia renders selectors/@media/destructuring; dark/glass
+#  themes flip it via prefers-color-scheme)
 ```
 
 Keys: Ctrl+T/W/L/F/D/H/J/P, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
