@@ -7,8 +7,8 @@ description = "Crabby Media: music/video player and library for the Crabby suite
 
 # Scope: library scan + metadata + playlist/queue + playback state
 # machine + subtitle model + pure-Rust audio decoding (WAV/PCM, FLAC,
-# Ogg FLAC and MPEG Layers I/II decode; MP3 Layer III and Ogg
-# Vorbis/Opus indexed only, Layer III core in mp3_synth.rs) with
+# Ogg FLAC, Ogg Vorbis and MPEG Layers I/II/III decode; Ogg
+# Opus indexed only) with
 # ALSA-direct / player-pipe / decode-only output and windowed-sinc
 # resampling for devices that reject the track rate
 # (src/decoder.rs, src/flac.rs, src/mp3.rs, src/ogg.rs,
