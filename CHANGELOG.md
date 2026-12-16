@@ -7,6 +7,34 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (visual QA + v0.2 release prep, 2026-12-16)
+- **Shared-chrome truncation fixes** (`crabby-suite-ui`):
+  `Text::fit` could overflow its box by one glyph and returned an
+  ellipsis wider than tiny boxes; `wrap` let single long words
+  (paths/URLs/hashes) overflow and dropped lines unmarked; the
+  titlebar reserved a fixed 220px instead of the real
+  Light/Dark/Glass switcher width (density sliders could slide
+  titles underneath it); the status bar never fitted its right
+  message; OS-header fitting forced an 80px minimum that could
+  overlap the switcher; dialog titles are now fitted. +2 tests.
+- **Version consistency**: `crabby-office` was still 0.1.3 while
+  every other crate was 0.2.0; bumped (manifest + `Cargo.lock`)
+  and `packaging/check-suite-catalog.py` now checks every crate
+  manifest, not just packaging strings.
+- **Screenshots**: audited all 773 (sha256: no exact duplicates;
+  one all-black shell capture removed); Office was missing from
+  `tools/render-suite-screenshots.sh`, now added (36 apps) with
+  canonical `apps/office/office-{light,dark,glass}.png` rendered;
+  archive/calculator/notes recaptured after the chrome fixes
+  (the three `morning6-archive-*.png` shots that became exact
+  duplicates of the canonical archive shots were removed).
+  Gallery 773 -> 772, index recounted against disk.
+- **Release docs**: draft v0.2.0 notes refreshed (stale
+  mail-stubbed / branch / count claims corrected, honest
+  unsigned/pre-release/real-hardware-owed limits kept);
+  `docs/RELEASE_CHECKLIST.md` gained a v0.2.0 status snapshot.
+  Nothing tagged, published or spent.
+
 ### Added / Fixed (morning6 integration, 2026-12-16)
 - **App-install execution engine** (`crabby-installer --app-install` /
   `--app-uninstall`): staged copy with rollback journal and uninstall

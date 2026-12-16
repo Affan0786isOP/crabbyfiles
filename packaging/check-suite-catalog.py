@@ -244,6 +244,17 @@ def main() -> int:
                 err(f"{label}: not found")
             elif found.group(1) != version:
                 err(f"{label} is {found.group(1)}, crates/app is {version}")
+        # Every crate manifest too: crabby-office sat at 0.1.3
+        # while the rest of the suite was 0.2.0 (v0.2 visual /
+        # release QA) because only packaging strings were checked.
+        for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+            found = re.search(r'^version\s*=\s*"([^"]+)"',
+                              manifest.read_text(), re.M)
+            if not found:
+                err(f"{manifest.relative_to(root)}: no version found")
+            elif found.group(1) != version:
+                err(f"{manifest.relative_to(root)} is {found.group(1)}, "
+                    f"crates/app is {version}")
 
     # No second catalog may reappear; every consumer reads the TSV.
     if (root / "packaging/distro/suite-apps.tsv").exists():

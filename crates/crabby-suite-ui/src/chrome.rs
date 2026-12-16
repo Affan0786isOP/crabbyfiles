@@ -210,9 +210,20 @@ impl Text {
         if self.width(s, size) <= max {
             return s.into();
         }
+        // The ellipsis itself must fit; a box narrower than it
+        // gets no text rather than an overflowing glyph.
+        if self.width("…", size) > max {
+            return String::new();
+        }
         let mut out = String::new();
         for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+            // Account for the candidate char too: checking only
+            // `out + ellipsis` let the fitted string overflow its
+            // box by one glyph (visual QA, v0.2 prep).
+            let mut trial = out.clone();
+            trial.push(ch);
+            trial.push('…');
+            if self.width(&trial, size) > max {
                 break;
             }
             out.push(ch);
@@ -222,10 +233,45 @@ impl Text {
     }
     /// Word-wrap plain text to at most `max_lines` lines.
     pub fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        // One sentinel line past the cap proves content was
+        // dropped, so the kept last line can be ellipsis-marked.
         let mut lines: Vec<String> = Vec::new();
         for para in s.split('\n') {
             let mut cur = String::new();
             for word in para.split_whitespace() {
+                // A single word wider than the box (paths, URLs,
+                // hashes) is hard-broken across lines instead of
+                // overflowing the card/dialog (visual QA, v0.2).
+                let mut word = word;
+                while self.width(word, size) > max_w && max_w > 0.0 {
+                    if !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                        if lines.len() > max_lines {
+                            break;
+                        }
+                    }
+                    let mut head = String::new();
+                    for ch in word.chars() {
+                        let mut trial = head.clone();
+                        trial.push(ch);
+                        if self.width(&trial, size) > max_w {
+                            break;
+                        }
+                        head.push(ch);
+                    }
+                    if head.is_empty() {
+                        break;
+                    }
+                    let rest = &word[head.len()..];
+                    lines.push(head);
+                    word = rest;
+                    if lines.len() > max_lines {
+                        break;
+                    }
+                }
+                if lines.len() > max_lines {
+                    break;
+                }
                 let trial = if cur.is_empty() {
                     word.to_string()
                 } else {
@@ -236,22 +282,33 @@ impl Text {
                 } else {
                     lines.push(std::mem::take(&mut cur));
                     cur = word.to_string();
-                    if lines.len() >= max_lines {
+                    if lines.len() > max_lines {
                         break;
                     }
                 }
             }
-            if lines.len() < max_lines {
+            if lines.len() <= max_lines {
                 lines.push(cur);
             }
-            if lines.len() >= max_lines {
+            if lines.len() > max_lines {
                 break;
             }
         }
+        let truncated = lines.len() > max_lines;
         lines.truncate(max_lines);
         if lines.len() == max_lines {
             if let Some(last) = lines.last_mut() {
                 *last = self.fit(last, size, max_w);
+                // Content was dropped: say so with an ellipsis
+                // even when the last kept line fits on its own.
+                if truncated && !last.ends_with('…') {
+                    let marked = format!("{last}…");
+                    *last = if self.width(&marked, size) <= max_w {
+                        marked
+                    } else {
+                        self.fit(&marked, size, max_w)
+                    };
+                }
             }
         }
         lines
@@ -991,7 +1048,12 @@ pub fn draw_titlebar(
         Color::WHITE,
     );
     let tx = tile.right() + m.space_md;
-    let title_max = (w - tx - 220.0 * crate::density::current().ui()).max(80.0);
+    // Reserve the switcher's real width (it grows with the UI /
+    // text density sliders), not a fixed 220px, so a long title
+    // can never slide under the Light/Dark/Glass track.
+    let seg_bw = (62.0 * crate::density::current().ui())
+        .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
+    let title_max = (w - tx - (seg_bw * 3.0 + 8.0) - m.space_lg - m.space_md).max(0.0);
     let title_fit = text.fit(title, type_scale::TITLE, title_max);
     text.draw_bold(
         p,
@@ -1016,8 +1078,7 @@ pub fn draw_titlebar(
         ("Dark", ThemeKind::Dark),
         ("Glass", ThemeKind::Glass),
     ];
-    let bw = (62.0 * crate::density::current().ui())
-        .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
+    let bw = seg_bw;
     let bh = m.control_h * 0.86;
     let track = Rect::new(
         w - m.space_lg - bw * 3.0 - m.space_sm,
@@ -1084,12 +1145,11 @@ pub fn draw_statusbar(
     p.rounded_rect_gradient(Rect::new(0.0, h - sh, w, sh), 0.0, top, bottom);
     p.fill_rect(Rect::new(0.0, h - sh, w, 1.0), CRAB.with_alpha(160));
     p.circle(Point::new(m.space_lg + 3.0, h - sh / 2.0), 3.5, CRAB);
-    let right_w = text.width(right, 12.0);
-    let left_fit = text.fit(
-        left,
-        12.0,
-        (w - right_w - m.space_xl * 2.0 - 14.0).max(60.0),
-    );
+    // Fit the right message too (capped at 45% of the bar): an
+    // unfitted long right string used to overlap the left one.
+    let right_fit = text.fit(right, 12.0, (w * 0.45).max(0.0));
+    let right_w = text.width(&right_fit, 12.0);
+    let left_fit = text.fit(left, 12.0, (w - right_w - m.space_xl * 2.0 - 14.0).max(0.0));
     let baseline = h - sh / 2.0 + text.scaled(12.0) * 0.36;
     text.draw(
         p,
@@ -1101,7 +1161,7 @@ pub fn draw_statusbar(
     );
     text.draw_right(
         p,
-        right,
+        &right_fit,
         w - m.space_lg,
         baseline,
         12.0,
@@ -1207,6 +1267,9 @@ pub fn draw_os_header_ex(
     );
     // Title + subtitle, fitted clear of the switcher.
     let fit = |s: &str, size: f32, max: f32| -> String {
+        if max <= 0.0 || text_width("…", size) > max {
+            return String::new();
+        }
         if text_width(s, size) <= max {
             return s.to_string();
         }
@@ -1219,7 +1282,7 @@ pub fn draw_os_header_ex(
         }
         format!("{out}…")
     };
-    let max_w = (title_limit_x - 88.0).max(80.0);
+    let max_w = (title_limit_x - 88.0).max(0.0);
     draw_text(p, &fit(title, 20.0, max_w), 76.0, 34.0, 20.0, pal.on_chrome);
     draw_text(
         p,
@@ -1844,10 +1907,15 @@ pub fn draw_dialog(
         ),
         Color::WHITE.with_alpha(100),
     );
+    let title_fit = text.fit(
+        title,
+        type_scale::HEADING,
+        (d.width() - m.card_pad * 2.0 - m.space_md).max(0.0),
+    );
     heading(
         text,
         p,
-        title,
+        &title_fit,
         d.x() + m.card_pad,
         d.y() + m.card_pad + text.scaled(13.5),
         pal,
@@ -1886,6 +1954,40 @@ mod tests {
             assert_eq!(theme_name(k), name);
         }
         assert_eq!(theme_from_str("sepia"), None);
+    }
+
+    #[test]
+    fn fit_never_overflows_its_box() {
+        let text = Text::load();
+        for max in [0.0, 1.0, 5.0, 12.0, 30.0, 64.0, 120.0] {
+            let fitted = text.fit("A very long suite window title here", 14.0, max);
+            assert!(
+                text.width(&fitted, 14.0) <= max + 0.01,
+                "fit overflow: {fitted:?} at max {max}"
+            );
+        }
+        assert_eq!(text.fit("short", 14.0, 500.0), "short");
+    }
+
+    #[test]
+    fn wrap_breaks_long_words_and_marks_truncation() {
+        let text = Text::load();
+        let lines = text.wrap(
+            "/home/user/a/very/long/path/that/keeps/going/file.txt and more words here",
+            13.0,
+            90.0,
+            8,
+        );
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(text.width(line, 13.0) <= 90.01, "wrap overflow: {line:?}");
+        }
+        let capped = text.wrap("one two three four five six seven eight", 13.0, 60.0, 2);
+        assert_eq!(capped.len(), 2);
+        assert!(
+            capped[1].ends_with('…'),
+            "dropped content unmarked: {capped:?}"
+        );
     }
 
     #[test]
