@@ -3,7 +3,9 @@
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> | open <program> |
 prefix inspect <dir> | assoc decide <file> | image inspect <disk> |
-profile templates | vm-plan [name] | classify <code> <stderr...>`.
+profile templates | vm-plan [name] | classify <code> <stderr...> |
+tools | run <program> [--execute] | vm-run [name] [--execute]`.
+`run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
 
@@ -101,12 +103,40 @@ profile templates | vm-plan [name] | classify <code> <stderr...>`.
   refused, overlay deletion with children is refused, and
   shrinking an image is refused outright.
 
+- **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
+  sniffing from file bytes (ELF class/endianness/`e_machine`
+  parsed, invalid headers rejected), honest tool probing
+  (`wine`/`wine64`/`wine-staging`, `qemu-system-*`,
+  `qemu-<arch>` user mode, `qemu-img` — absent or
+  non-executable means unavailable with searched dirs named,
+  probing executes nothing), and routing (PE -> Wine/Proton or
+  seamless VM, native ELF -> native, foreign ELF -> qemu-user,
+  ARM64 PE -> VM only, unknown -> rejected). Validated command
+  plans are argv vectors end to end (no shell ever runs; POSIX
+  and Windows command-line renderings are display-only and
+  escaped), with absolute program/prefix/disk paths, argv[0]
+  pinned to the validated program, loader-injection env denied,
+  preflight-`Block` launches refused, and a disk image that must
+  already exist (never created implicitly). Execution is
+  dry-run by default; explicit Execute re-validates at spawn
+  time, creates the prefix directory only when the plan opted
+  in, filters inherited `LD_*`/`DYLD_*`/`WINELOADER`-style env,
+  captures stdout/stderr up to a cap with truncation flagged
+  (grandchildren holding the pipe, e.g. wineserver, cannot hang
+  capture), enforces the timeout by killing the direct child,
+  and reports the real exit code/signal. Tests drive fake
+  wine/qemu fixture scripts: that proves argv/env/timeout/
+  exit-code plumbing, not real Wine/QEMU guest behavior.
+
 ## What is not done (honest limits)
 
-- Nothing executes Wine, Proton, QEMU, or `qemu-img`. Plans are
-  dry runs; a future backend may execute one after explicit user
-  confirmation. Prefix deletion has no implementation at all in
-  this crate (recursive delete needs confirmation at execution).
+- No real Wine/Proton/QEMU run has been verified: this VM has
+  none of them installed (`crabby-compat tools` reports every
+  tool unavailable), so execution evidence is fixture scripts
+  plus native ELF/script launches only. `qemu-img` operations
+  (create/snapshot/clone) remain argv plans, not executed.
+  Prefix deletion has no implementation at all in this crate
+  (recursive delete needs confirmation at execution).
 - No disk-image creation, ISO download, Windows licensing, or
   guest-agent communication. Snapshot plans assume the registry
   matches the image; reconciling against `qemu-img snapshot -l`

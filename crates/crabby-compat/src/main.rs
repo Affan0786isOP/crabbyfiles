@@ -1,8 +1,13 @@
-//! crabby-compat CLI: detection and dry-run plans only.
-//! Nothing here launches Wine, Proton, or QEMU.
+//! crabby-compat CLI: detection, dry-run plans, and the exec
+//! harness. `run` / `vm-run` are dry-run by default; only an
+//! explicit `--execute` spawns Wine/Proton/QEMU/native code.
 
 use crabby_compat::association::{decide_open, AssociationTable, OpenDecision};
 use crabby_compat::detection::{classify_windows_binary, detect_runtimes, ProbeRoots};
+use crabby_compat::exec::{
+    decide_route, execute, host_elf_arch, plan_native_launch, plan_qemu_user_launch,
+    plan_vm_launch, plan_wine_launch, probe_tools, sniff_file, ExecMode, Route, Sniffed,
+};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
@@ -13,13 +18,79 @@ use crabby_compat::vm::{build_vm_plan, detect_qemu, HostCaps, SeamlessVmSpec};
 use crabby_compat::vmimage::{inspect_image, validate_backing_chain};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat profile templates\n  crabby-compat vm-plan [name]\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
+}
+
+fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
+    use crabby_compat::exec::ExecOutcome;
+    println!("{}", outcome.describe());
+    match outcome {
+        ExecOutcome::NotRun { notes, .. } => {
+            for n in notes {
+                println!("  note: {n}");
+            }
+        }
+        ExecOutcome::Completed {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            notes,
+            ..
+        }
+        | ExecOutcome::TimedOut {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            notes,
+            ..
+        } => {
+            for n in notes {
+                println!("  note: {n}");
+            }
+            if !stdout.is_empty() {
+                println!(
+                    "--- stdout{} ---\n{stdout}",
+                    if *stdout_truncated {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if !stderr.is_empty() {
+                eprintln!(
+                    "--- stderr{} ---\n{stderr}",
+                    if *stderr_truncated {
+                        " (truncated)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+}
+
+fn outcome_exit_code(outcome: &crabby_compat::exec::ExecOutcome) -> ExitCode {
+    use crabby_compat::exec::ExecOutcome;
+    match outcome {
+        ExecOutcome::NotRun { .. } => ExitCode::SUCCESS,
+        ExecOutcome::Completed { exit_code, .. } => match exit_code {
+            Some(0) => ExitCode::SUCCESS,
+            Some(code) => ExitCode::from(u8::try_from(*code).unwrap_or(1)),
+            None => ExitCode::from(1),
+        },
+        ExecOutcome::TimedOut { .. } => ExitCode::from(124),
+    }
 }
 
 fn main() -> ExitCode {
@@ -180,6 +251,222 @@ fn main() -> ExitCode {
                     for e in &v.errors {
                         eprintln!("error: {e}");
                     }
+                    ExitCode::from(1)
+                }
+            }
+        }
+
+        Some("tools") => {
+            let tools = probe_tools(&roots.path_dirs);
+            for line in tools.describe_lines() {
+                println!("{line}");
+            }
+            println!("(probing only; no candidate binary was executed)");
+            ExitCode::SUCCESS
+        }
+        Some("run") => {
+            let Some(program) = args.get(1) else {
+                return usage();
+            };
+            let program = PathBuf::from(program);
+            let program = match std::fs::canonicalize(&program) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("cannot read {}: {e}", program.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let mut mode = ExecMode::DryRun;
+            let mut prefix = roots.home.join(".local/share/crabby/compat/default");
+            let mut timeout: Option<Duration> = None;
+            let mut prog_args: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--execute" => mode = ExecMode::Execute,
+                    "--dry-run" => mode = ExecMode::DryRun,
+                    "--prefix" => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(p) => prefix = PathBuf::from(p),
+                            None => return usage(),
+                        }
+                    }
+                    "--timeout-secs" => {
+                        i += 1;
+                        match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(n) => timeout = Some(Duration::from_secs(n)),
+                            None => return usage(),
+                        }
+                    }
+                    "--" => {
+                        prog_args.extend(args[i + 1..].iter().cloned());
+                        break;
+                    }
+                    other => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                }
+                i += 1;
+            }
+            let sniffed = match sniff_file(&program) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("cannot sniff {}: {e}", program.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let installs = detect_runtimes(&roots);
+            let tools = probe_tools(&roots.path_dirs);
+            let decision = decide_route(sniffed.clone(), &installs, &tools, host_elf_arch());
+            println!("{}: {}", program.display(), sniffed.label());
+            println!("route: {}", decision.route.label());
+            for r in &decision.reasons {
+                println!("  {r}");
+            }
+            let cwd = program.parent().map(|p| p.to_path_buf());
+            let cmd = match decision.route {
+                Route::WineOrProton => {
+                    let (kind, arch) = match &sniffed {
+                        Sniffed::Pe { arch } => {
+                            (crabby_compat::detection::BinaryKind::PeExecutable, *arch)
+                        }
+                        Sniffed::MsiInstaller => {
+                            (crabby_compat::detection::BinaryKind::MsiInstaller, None)
+                        }
+                        _ => (crabby_compat::detection::BinaryKind::BatchScript, None),
+                    };
+                    let mut req = LaunchRequest::new(program.clone(), kind, prefix);
+                    req.program_arch = arch;
+                    req.args = prog_args;
+                    match build_launch_plan(&req, &installs, None) {
+                        Ok(plan) => plan_wine_launch(&plan, timeout, true),
+                        Err(e) => {
+                            eprintln!("cannot plan launch: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                Route::Native => plan_native_launch(program.clone(), &prog_args, cwd, timeout),
+                Route::QemuUser => {
+                    let arch = match &sniffed {
+                        Sniffed::Elf { arch, .. } => *arch,
+                        _ => unreachable!("qemu-user route only for ELF"),
+                    };
+                    match tools.qemu_user_for(arch) {
+                        Some(tool) => {
+                            plan_qemu_user_launch(tool, program.clone(), &prog_args, timeout)
+                        }
+                        None => {
+                            eprintln!("unavailable: qemu user-mode binary vanished");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                Route::SeamlessVm => {
+                    println!(
+                        "use `crabby-compat vm-run` with a prepared disk image for this route"
+                    );
+                    return ExitCode::from(1);
+                }
+                Route::Unavailable | Route::Reject => {
+                    eprintln!("not running: route is {}", decision.route.label());
+                    return ExitCode::from(1);
+                }
+            };
+            let cmd = match cmd {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match execute(&cmd, mode) {
+                Ok(outcome) => {
+                    print_outcome(&outcome);
+                    outcome_exit_code(&outcome)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("vm-run") => {
+            let mut name = "windows-apps".to_string();
+            let mut mode = ExecMode::DryRun;
+            let mut disk: Option<PathBuf> = None;
+            let mut timeout: Option<Duration> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--execute" => mode = ExecMode::Execute,
+                    "--dry-run" => mode = ExecMode::DryRun,
+                    "--disk" => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(p) => disk = Some(PathBuf::from(p)),
+                            None => return usage(),
+                        }
+                    }
+                    "--timeout-secs" => {
+                        i += 1;
+                        match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                            Some(n) => timeout = Some(Duration::from_secs(n)),
+                            None => return usage(),
+                        }
+                    }
+                    other if !other.starts_with("--") => name = other.to_string(),
+                    other => {
+                        eprintln!("unknown flag {other}");
+                        return usage();
+                    }
+                }
+                i += 1;
+            }
+            let disk = disk.unwrap_or_else(|| {
+                roots
+                    .home
+                    .join(format!(".local/share/crabby/vm/{name}.qcow2"))
+            });
+            let disk = if disk.is_absolute() {
+                disk
+            } else {
+                std::env::current_dir().unwrap_or_default().join(disk)
+            };
+            let spec = SeamlessVmSpec::windows_default(&name, disk.clone());
+            let host = HostCaps::probe(&roots.path_dirs);
+            let Some(qemu) = detect_qemu(&roots.path_dirs) else {
+                eprintln!("unavailable: qemu-system-* not found on PATH; not faking a VM launch");
+                return ExitCode::from(1);
+            };
+            let plan = match build_vm_plan(&spec, &host, &qemu.to_string_lossy()) {
+                Ok(p) => p,
+                Err(v) => {
+                    for e in &v.errors {
+                        eprintln!("error: {e}");
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            for w in &plan.warnings {
+                println!("  warning: {w}");
+            }
+            let cmd = match plan_vm_launch(&plan, disk, timeout) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match execute(&cmd, mode) {
+                Ok(outcome) => {
+                    print_outcome(&outcome);
+                    outcome_exit_code(&outcome)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
                     ExitCode::from(1)
                 }
             }
