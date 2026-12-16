@@ -1162,9 +1162,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         ));
     }
     if root.count_tag("form") > 0 {
-        notes.push(
-            "form controls are interactive widgets; GET and POST (urlencoded) forms submit".into(),
-        );
+        notes.push("form controls are interactive widgets; GET/POST forms submit".into());
     }
     Document {
         root,
@@ -2306,6 +2304,15 @@ fn supports_condition(cond: &str) -> bool {
         "grid-area",
         "grid-column-end",
         "grid-row-end",
+        "grid-column-start",
+        "grid-row-start",
+        "grid-template-areas",
+        "grid-auto-flow",
+        "justify-items",
+        "justify-self",
+        "place-items",
+        "place-content",
+        "place-self",
         "border-top",
         "border-bottom",
     ];
@@ -2787,6 +2794,10 @@ pub enum FlexDirection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Justify {
+    /// `normal`/`stretch`: for align-content, lines/tracks
+    /// stretch to fill; for justify-content it behaves as Start
+    /// in this subset (auto tracks are not stretched).
+    Stretch,
     Start,
     Center,
     End,
@@ -2888,8 +2899,15 @@ pub struct ComputedStyle {
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
     pub justify: Justify,
+    /// Cross-axis line/track distribution (flex wrap lines,
+    /// grid rows). Distinct from `justify` (main axis); mapping
+    /// align-content onto justify was a bug.
+    pub align_content: Justify,
     pub align_items: AlignItems,
     pub align_self: Option<AlignItems>,
+    /// Grid inline-axis item alignment (ignored by flex).
+    pub justify_items: AlignItems,
+    pub justify_self: Option<AlignItems>,
     pub gap_row: f32,
     pub gap_col: f32,
     pub flex_grow: f32,
@@ -2902,6 +2920,17 @@ pub struct ComputedStyle {
     pub grid_rows: Vec<TrackSize>,
     pub grid_col_span: usize,
     pub grid_row_span: usize,
+    /// Explicit grid lines (1-based; negative counts from the
+    /// explicit grid's end). None = auto placement.
+    pub grid_col_start: Option<i32>,
+    pub grid_col_end: Option<i32>,
+    pub grid_row_start: Option<i32>,
+    pub grid_row_end: Option<i32>,
+    /// `grid-area: <name>` / `grid-template-areas` on container.
+    pub grid_area: Option<String>,
+    pub grid_areas: Vec<Vec<String>>,
+    pub grid_auto_flow_column: bool,
+    pub grid_auto_flow_dense: bool,
     // Positioning / floats (subset; see layout_children).
     pub position: Position,
     pub float: FloatSide,
@@ -2944,8 +2973,11 @@ impl Default for ComputedStyle {
             flex_direction: FlexDirection::Row,
             flex_wrap: false,
             justify: Justify::Start,
+            align_content: Justify::Stretch,
             align_items: AlignItems::Stretch,
             align_self: None,
+            justify_items: AlignItems::Stretch,
+            justify_self: None,
             gap_row: 0.0,
             gap_col: 0.0,
             flex_grow: 0.0,
@@ -2957,6 +2989,14 @@ impl Default for ComputedStyle {
             grid_rows: Vec::new(),
             grid_col_span: 1,
             grid_row_span: 1,
+            grid_col_start: None,
+            grid_col_end: None,
+            grid_row_start: None,
+            grid_row_end: None,
+            grid_area: None,
+            grid_areas: Vec::new(),
+            grid_auto_flow_column: false,
+            grid_auto_flow_dense: false,
             position: Position::Static,
             float: FloatSide::None,
             clear: Clear::None,
@@ -3378,10 +3418,50 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 };
             }
             "align-content" => {
-                // Multi-line cross distribution maps onto justify
-                // for the subset (single-axis approximation).
                 if let Some(j) = parse_justify(v) {
+                    style.align_content = j;
+                }
+            }
+            "justify-items" => {
+                if let Some(a) = parse_align_items(v) {
+                    style.justify_items = a;
+                }
+            }
+            "justify-self" => {
+                style.justify_self = if v.trim().eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    parse_align_items(v)
+                };
+            }
+            "place-items" => {
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                if let Some(a) = parts.first().and_then(|p| parse_align_items(p)) {
+                    style.align_items = a;
+                    style.justify_items = a;
+                }
+                if let Some(a) = parts.get(1).and_then(|p| parse_align_items(p)) {
+                    style.justify_items = a;
+                }
+            }
+            "place-content" => {
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                if let Some(j) = parts.first().and_then(|p| parse_justify(p)) {
+                    style.align_content = j;
                     style.justify = j;
+                }
+                if let Some(j) = parts.get(1).and_then(|p| parse_justify(p)) {
+                    style.justify = j;
+                }
+            }
+            "place-self" => {
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                if let Some(a) = parts.first().and_then(|p| parse_align_items(p)) {
+                    style.align_self = Some(a);
+                    style.justify_self = Some(a);
+                }
+                if let Some(a) = parts.get(1).and_then(|p| parse_align_items(p)) {
+                    style.justify_self = Some(a);
                 }
             }
             "gap" => {
@@ -3471,20 +3551,92 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
             "grid-template-rows" => {
                 style.grid_rows = parse_tracks(v, style.font_size);
             }
-            "grid-column" | "grid-column-end" => {
-                if let Some(span) = parse_grid_span(v) {
+            "grid-column" => {
+                let (start, end, span) = parse_grid_line_pair(v);
+                style.grid_col_start = start;
+                style.grid_col_end = end;
+                if let Some(span) = span {
                     style.grid_col_span = span;
                 }
             }
-            "grid-row" | "grid-row-end" => {
-                if let Some(span) = parse_grid_span(v) {
+            "grid-column-start" => {
+                let (start, _, span) = parse_grid_line_pair(v);
+                style.grid_col_start = start;
+                if let Some(span) = span {
+                    style.grid_col_span = span;
+                }
+            }
+            "grid-column-end" => {
+                let (end, _, span) = parse_grid_line_pair(v);
+                style.grid_col_end = end;
+                if let Some(span) = span {
+                    style.grid_col_span = span;
+                }
+            }
+            "grid-row" => {
+                let (start, end, span) = parse_grid_line_pair(v);
+                style.grid_row_start = start;
+                style.grid_row_end = end;
+                if let Some(span) = span {
+                    style.grid_row_span = span;
+                }
+            }
+            "grid-row-start" => {
+                let (start, _, span) = parse_grid_line_pair(v);
+                style.grid_row_start = start;
+                if let Some(span) = span {
+                    style.grid_row_span = span;
+                }
+            }
+            "grid-row-end" => {
+                let (end, _, span) = parse_grid_line_pair(v);
+                style.grid_row_end = end;
+                if let Some(span) = span {
                     style.grid_row_span = span;
                 }
             }
             "grid-area" => {
-                // Only the span forms are honored in the subset.
-                if let Some(span) = parse_grid_span(v) {
-                    style.grid_col_span = span;
+                // `<name>` or row-start / col-start / row-end /
+                // col-end line forms.
+                let t = v.trim();
+                if t.contains('/') {
+                    let parts: Vec<&str> = t.split('/').collect();
+                    let get = |i: usize| {
+                        parts
+                            .get(i)
+                            .map(|p| parse_grid_line_pair(p))
+                            .unwrap_or((None, None, None))
+                    };
+                    let (rs, _, rspan) = get(0);
+                    let (cs, _, cspan) = get(1);
+                    let (re, _, _) = get(2);
+                    let (ce, _, _) = get(3);
+                    style.grid_row_start = rs;
+                    style.grid_col_start = cs;
+                    style.grid_row_end = re;
+                    style.grid_col_end = ce;
+                    if let Some(span) = rspan {
+                        style.grid_row_span = span;
+                    }
+                    if let Some(span) = cspan {
+                        style.grid_col_span = span;
+                    }
+                    style.grid_area = None;
+                } else if is_css_ident(t) {
+                    style.grid_area = Some(t.to_string());
+                }
+            }
+            "grid-template-areas" => {
+                style.grid_areas = parse_grid_areas(v);
+            }
+            "grid-auto-flow" => {
+                for token in v.split_whitespace() {
+                    match token.to_ascii_lowercase().as_str() {
+                        "column" => style.grid_auto_flow_column = true,
+                        "row" => style.grid_auto_flow_column = false,
+                        "dense" => style.grid_auto_flow_dense = true,
+                        _ => {}
+                    }
                 }
             }
             "position" => {
@@ -3558,7 +3710,8 @@ fn parse_justify(v: &str) -> Option<Justify> {
         "space-between" => Justify::SpaceBetween,
         "space-around" => Justify::SpaceAround,
         "space-evenly" => Justify::SpaceEvenly,
-        "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
+        "flex-start" | "start" | "left" => Justify::Start,
+        "normal" | "stretch" => Justify::Stretch,
         _ => return None,
     })
 }
@@ -3566,8 +3719,8 @@ fn parse_justify(v: &str) -> Option<Justify> {
 fn parse_align_items(v: &str) -> Option<AlignItems> {
     Some(match v.trim().to_ascii_lowercase().as_str() {
         "center" => AlignItems::Center,
-        "flex-end" | "end" | "self-end" => AlignItems::End,
-        "flex-start" | "start" | "self-start" | "baseline" => AlignItems::Start,
+        "flex-end" | "end" | "self-end" | "right" => AlignItems::End,
+        "flex-start" | "start" | "self-start" | "left" | "baseline" => AlignItems::Start,
         "stretch" | "normal" => AlignItems::Stretch,
         _ => return None,
     })
@@ -3637,6 +3790,79 @@ pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
     out
 }
 
+/// Parse one side of a grid line pair: `2`, `-1`, `span 3`,
+/// `auto`, or a named line (ignored in this subset).
+/// Returns (line, span).
+fn parse_grid_line_side(v: &str) -> (Option<i32>, Option<usize>) {
+    let t = v.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "auto" {
+        return (None, None);
+    }
+    if let Some(rest) = t.strip_prefix("span") {
+        let n: String = rest
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        return (None, n.parse::<usize>().ok().map(|n| n.clamp(1, 24)));
+    }
+    // A bare integer line; named lines (`main-start`) are not
+    // resolved yet and degrade to auto placement.
+    match t.parse::<i32>() {
+        Ok(n) if n != 0 => (Some(n.clamp(-24, 48)), None),
+        _ => (None, None),
+    }
+}
+
+/// `2 / 4`, `2 / span 3`, `span 2`, `-3 / -1` ->
+/// (start line, end line, span).
+fn parse_grid_line_pair(v: &str) -> (Option<i32>, Option<i32>, Option<usize>) {
+    let mut parts = v.split('/');
+    let (start, span_a) = parse_grid_line_side(parts.next().unwrap_or(""));
+    let (end, span_b) = match parts.next() {
+        Some(p) => parse_grid_line_side(p),
+        None => (None, None),
+    };
+    (start, end, span_b.or(span_a))
+}
+
+fn is_css_ident(t: &str) -> bool {
+    !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !t
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+}
+
+/// `grid-template-areas: "head head" "side main"` -> rows of
+/// cell names (`.` = empty cell).
+fn parse_grid_areas(v: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut rest = v.trim();
+    while let Some(open) = rest.find(['"', '\'']) {
+        let quote = rest.as_bytes()[open] as char;
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(quote) else {
+            break;
+        };
+        let row: Vec<String> = after[..close]
+            .split_whitespace()
+            .map(|c| c.to_string())
+            .collect();
+        if !row.is_empty() {
+            rows.push(row);
+        }
+        rest = &after[close + 1..];
+        if rows.len() >= 24 {
+            break;
+        }
+    }
+    rows
+}
+
 fn matching_paren(s: &str) -> Option<usize> {
     let mut depth = 1i32;
     for (i, c) in s.char_indices() {
@@ -3669,27 +3895,6 @@ fn parse_track(token: &str, font_size: f32) -> TrackSize {
         Some(px) => TrackSize::Px(px.max(0.0)),
         None => TrackSize::Auto,
     }
-}
-
-/// `span 2`, `2 / span 3`, `1 / 4` -> span count.
-fn parse_grid_span(v: &str) -> Option<usize> {
-    let t = v.trim().to_ascii_lowercase();
-    if let Some(i) = t.find("span") {
-        let n: String = t[i + 4..]
-            .chars()
-            .skip_while(|c| c.is_whitespace())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        return n.parse::<usize>().ok().map(|n| n.clamp(1, 24));
-    }
-    if let Some((a, b)) = t.split_once('/') {
-        let a = a.trim().parse::<i32>().ok()?;
-        let b = b.trim().parse::<i32>().ok()?;
-        if b > a {
-            return Some(((b - a) as usize).clamp(1, 24));
-        }
-    }
-    None
 }
 
 fn set_side(side: &mut f32, v: &str, font_size: f32) {
@@ -3764,8 +3969,10 @@ pub enum ControlKind {
         rows: usize,
     },
     Select {
-        options: Vec<String>,
+        options: Vec<SelectOptionHit>,
+        /// Index of the first selected option.
         selected: usize,
+        multiple: bool,
     },
     Checkbox,
     Radio,
@@ -3798,11 +4005,29 @@ impl ControlKind {
     }
 }
 
-/// Enclosing `<form>` for a control (GET submission target).
+/// One `<option>` as the shell needs it: submission value is
+/// distinct from the visible label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectOptionHit {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+    pub selected: bool,
+}
+
+/// Form owner for a control: the ancestor `<form>`, or the form
+/// named by `form=` wherever the control sits. `index` is the
+/// form's position in `Document::forms()` order, so the shell
+/// can submit through the forms backend (hidden fields,
+/// enctype, validation) instead of rebuilding entries itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormInfo {
+    pub index: usize,
+    pub id: String,
     pub action: Option<String>,
     pub method: String,
+    pub enctype: String,
+    pub novalidate: bool,
 }
 
 /// Hit box + identity for one laid-out form control.
@@ -3819,6 +4044,8 @@ pub struct ControlHit {
     pub value: String,
     pub checked: bool,
     pub disabled: bool,
+    pub readonly: bool,
+    pub maxlength: Option<usize>,
     pub form: Option<FormInfo>,
     /// Stacking key (see Paint::z); hit tests run topmost first.
     pub z: i32,
@@ -4090,6 +4317,13 @@ struct Ctx<'a> {
     elements: Vec<&'a Element>,
     /// Enclosing forms, innermost last.
     form_stack: Vec<FormInfo>,
+    /// Element ptr -> form owner (ancestor or `form=`).
+    form_owners: HashMap<usize, FormInfo>,
+    /// Form element ptr -> its FormInfo.
+    form_infos: HashMap<usize, FormInfo>,
+    /// Element ptrs disabled via fieldset[disabled] (first
+    /// legend excepted) or their own disabled attribute.
+    disabled_controls: std::collections::HashSet<usize>,
     floats: Vec<FloatBox>,
     cb_stack: Vec<CbFrame>,
     /// Stacking-key stack: each block pushes parent + delta
@@ -4157,6 +4391,199 @@ pub fn layout_document_viewport(
     let mut element_index = HashMap::new();
     let mut elements = Vec::new();
     index_elements(&doc.root, &mut element_index, &mut elements);
+    // Form owners + fieldset-disabled state, computed over the
+    // whole document so `form=` controls outside their form and
+    // fieldset[disabled] descendants behave as in browsers.
+    let (form_owners, form_infos, disabled_controls) = {
+        fn walk_forms<'a>(el: &'a Element, out: &mut Vec<&'a Element>) {
+            for child in &el.children {
+                if let Node::Element(child) = child {
+                    if child.tag == "form" {
+                        out.push(child);
+                        continue;
+                    }
+                    walk_forms(child, out);
+                }
+            }
+        }
+        let mut form_els: Vec<&Element> = Vec::new();
+        if doc.root.tag == "form" {
+            form_els.push(&doc.root);
+        } else {
+            walk_forms(&doc.root, &mut form_els);
+        }
+        let infos: Vec<FormInfo> = form_els
+            .iter()
+            .enumerate()
+            .map(|(index, el)| FormInfo {
+                index,
+                id: el.attr("id").unwrap_or("").to_string(),
+                action: el
+                    .attr("action")
+                    .and_then(|a| resolve_url(&doc.base_url, a)),
+                method: el.attr("method").unwrap_or("get").to_ascii_lowercase(),
+                enctype: el
+                    .attr("enctype")
+                    .unwrap_or("application/x-www-form-urlencoded")
+                    .to_ascii_lowercase(),
+                novalidate: el.attr("novalidate").is_some(),
+            })
+            .collect();
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for (i, el) in form_els.iter().enumerate() {
+            if let Some(id) = el.attr("id") {
+                by_id.entry(id.to_string()).or_insert(i);
+            }
+        }
+        let form_ptrs: Vec<usize> = form_els
+            .iter()
+            .map(|el| *el as *const Element as usize)
+            .collect();
+        let mut owners: HashMap<usize, FormInfo> = HashMap::new();
+        let mut disabled: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        fn walk(
+            el: &Element,
+            infos: &[FormInfo],
+            by_id: &HashMap<String, usize>,
+            form_ptrs: &[usize],
+            ancestor: Option<usize>,
+            fieldset_disabled: bool,
+            owners: &mut HashMap<usize, FormInfo>,
+            disabled: &mut std::collections::HashSet<usize>,
+        ) {
+            for child in &el.children {
+                let Node::Element(child) = child else {
+                    continue;
+                };
+                let ptr = child as *const Element as usize;
+                if matches!(
+                    child.tag.as_str(),
+                    "input" | "button" | "select" | "textarea" | "fieldset" | "output"
+                ) {
+                    let owner = match child.attr("form") {
+                        Some(id) => by_id.get(id).copied(),
+                        None => ancestor,
+                    };
+                    if let Some(i) = owner {
+                        owners.insert(ptr, infos[i].clone());
+                    }
+                    if fieldset_disabled || child.attr("disabled").is_some() {
+                        disabled.insert(ptr);
+                    }
+                }
+                match child.tag.as_str() {
+                    "form" => {
+                        let idx = form_ptrs.iter().position(|p| *p == ptr);
+                        walk(
+                            child,
+                            infos,
+                            by_id,
+                            form_ptrs,
+                            idx.or(ancestor),
+                            fieldset_disabled,
+                            owners,
+                            disabled,
+                        );
+                    }
+                    "fieldset" if child.attr("disabled").is_some() => {
+                        let mut legend_seen = false;
+                        for grand in &child.children {
+                            if let Node::Element(grand) = grand {
+                                if grand.tag == "legend" && !legend_seen {
+                                    legend_seen = true;
+                                    // Wrap: walk legend's children
+                                    // with the outer disabled state.
+                                    let holder = grand;
+                                    walk(
+                                        holder,
+                                        infos,
+                                        by_id,
+                                        form_ptrs,
+                                        ancestor,
+                                        fieldset_disabled,
+                                        owners,
+                                        disabled,
+                                    );
+                                } else {
+                                    // Treat grand as a container:
+                                    // recurse via a synthetic step
+                                    // by walking its parent shape.
+                                    walk_one(
+                                        grand, infos, by_id, form_ptrs, ancestor, true, owners,
+                                        disabled,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => walk(
+                        child,
+                        infos,
+                        by_id,
+                        form_ptrs,
+                        ancestor,
+                        fieldset_disabled,
+                        owners,
+                        disabled,
+                    ),
+                }
+            }
+        }
+        fn walk_one(
+            el: &Element,
+            infos: &[FormInfo],
+            by_id: &HashMap<String, usize>,
+            form_ptrs: &[usize],
+            ancestor: Option<usize>,
+            fieldset_disabled: bool,
+            owners: &mut HashMap<usize, FormInfo>,
+            disabled: &mut std::collections::HashSet<usize>,
+        ) {
+            // Record el itself, then its children.
+            let ptr = el as *const Element as usize;
+            if matches!(
+                el.tag.as_str(),
+                "input" | "button" | "select" | "textarea" | "fieldset" | "output"
+            ) {
+                let owner = match el.attr("form") {
+                    Some(id) => by_id.get(id).copied(),
+                    None => ancestor,
+                };
+                if let Some(i) = owner {
+                    owners.insert(ptr, infos[i].clone());
+                }
+                if fieldset_disabled || el.attr("disabled").is_some() {
+                    disabled.insert(ptr);
+                }
+            }
+            walk(
+                el,
+                infos,
+                by_id,
+                form_ptrs,
+                ancestor,
+                fieldset_disabled,
+                owners,
+                disabled,
+            );
+        }
+        walk(
+            &doc.root,
+            &infos,
+            &by_id,
+            &form_ptrs,
+            None,
+            false,
+            &mut owners,
+            &mut disabled,
+        );
+        let form_infos: HashMap<usize, FormInfo> = form_ptrs
+            .iter()
+            .copied()
+            .zip(infos.iter().cloned())
+            .collect();
+        (owners, form_infos, disabled)
+    };
     let width = (viewport_width / zoom).max(80.0);
     let height_vp = (viewport_height / zoom).max(80.0);
     let mut ctx = Ctx {
@@ -4170,6 +4597,9 @@ pub fn layout_document_viewport(
         element_index,
         elements,
         form_stack: Vec::new(),
+        form_owners,
+        form_infos,
+        disabled_controls,
         floats: Vec::new(),
         // Initial containing block: viewport-sized, origin 0,0.
         cb_stack: vec![CbFrame {
@@ -4670,12 +5100,10 @@ impl Ctx<'_> {
         }
         let floats_before = self.floats.len();
         if el.tag == "form" {
-            self.form_stack.push(FormInfo {
-                action: el
-                    .attr("action")
-                    .and_then(|a| resolve_url(&self.doc.base_url, a)),
-                method: el.attr("method").unwrap_or("get").to_ascii_lowercase(),
-            });
+            let ptr = el as *const Element as usize;
+            if let Some(info) = self.form_infos.get(&ptr).cloned() {
+                self.form_stack.push(info);
+            }
         }
         let content_h = if el.tag == "img" || el.tag == "picture" {
             let img_el = if el.tag == "picture" {
@@ -4728,7 +5156,11 @@ impl Ctx<'_> {
                 style.height,
             )
         };
-        if el.tag == "form" {
+        if el.tag == "form"
+            && self
+                .form_infos
+                .contains_key(&(el as *const Element as usize))
+        {
             self.form_stack.pop();
         }
         let content_h = forced_h
@@ -5353,6 +5785,39 @@ impl Ctx<'_> {
                     }
                     return container_h.max(natural);
                 }
+                // justify-content distributes leftover main-axis
+                // space when nothing grows.
+                let leftover = container_h - natural;
+                if leftover > 0.0 && !placed.is_empty() {
+                    let n = placed.len() as f32;
+                    let (start_off, extra) = match style.justify {
+                        Justify::Center => (leftover / 2.0, 0.0),
+                        Justify::End => (leftover, 0.0),
+                        Justify::SpaceBetween if placed.len() > 1 => (0.0, leftover / (n - 1.0)),
+                        Justify::SpaceAround => {
+                            let unit = leftover / n;
+                            (unit / 2.0, unit)
+                        }
+                        Justify::SpaceEvenly => {
+                            let unit = leftover / (n + 1.0);
+                            (unit, unit)
+                        }
+                        _ => (0.0, 0.0),
+                    };
+                    if start_off != 0.0 || extra != 0.0 {
+                        for (i, &(ia, la, ca, _iy, _ih)) in placed.iter().enumerate() {
+                            let dy = start_off + extra * i as f32;
+                            if dy != 0.0 {
+                                let end = placed
+                                    .get(i + 1)
+                                    .map(|p| (p.0, p.1, p.2))
+                                    .unwrap_or_else(|| self.marks());
+                                self.shift_slices((ia, la, ca), end, 0.0, dy);
+                            }
+                        }
+                    }
+                    return container_h.max(natural);
+                }
             }
             let _ = total_gap;
             return natural;
@@ -5411,7 +5876,19 @@ impl Ctx<'_> {
             lines.push(line);
         }
         let mut cursor_y = y;
-        for line in &lines {
+        // (line start marks, line end marks, line height) and
+        // per-item slices, for the align-content post-pass.
+        let mut line_ranges: Vec<((usize, usize, usize), (usize, usize, usize), f32)> = Vec::new();
+        let mut flex_items: Vec<(
+            usize,
+            (usize, usize, usize),
+            (usize, usize, usize),
+            f32,
+            AlignItems,
+            bool,
+        )> = Vec::new();
+        for (line_idx, line) in lines.iter().enumerate() {
+            let line_start_marks = self.marks();
             let gaps = style.gap_col * (line.len().saturating_sub(1)) as f32;
             let outer_sum: f32 = line
                 .iter()
@@ -5478,7 +5955,7 @@ impl Ctx<'_> {
                 + gaps;
             let leftover = (w - used).max(0.0);
             let (mut cursor_x, extra_gap) = match style.justify {
-                Justify::Start => (x, 0.0),
+                Justify::Start | Justify::Stretch => (x, 0.0),
                 Justify::Center => (x + leftover / 2.0, 0.0),
                 Justify::End => (x + leftover, 0.0),
                 Justify::SpaceBetween => (
@@ -5552,14 +6029,71 @@ impl Ctx<'_> {
                     self.shift_slices(marks, end, dx, dy);
                 }
             }
+            for (pi, (i, marks, _ix, _iw, ih)) in placed.iter().enumerate() {
+                let end = placed.get(pi + 1).map(|p| p.1).unwrap_or(placed_end);
+                let align = items[*i].style.align_self.unwrap_or(style.align_items);
+                flex_items.push((
+                    line_idx,
+                    *marks,
+                    end,
+                    *ih,
+                    align,
+                    items[*i].style.height.is_some(),
+                ));
+            }
+            line_ranges.push((line_start_marks, self.marks(), line_h));
             cursor_y += line_h + style.gap_row;
         }
-        (cursor_y - style.gap_row - y).max(0.0)
+        let natural = (cursor_y - style.gap_row - y).max(0.0);
+        // align-content: distribute leftover cross-axis space
+        // between wrap lines when the container height is
+        // definite. Single-line containers are unaffected (spec).
+        if let Some(container_h) = style.height {
+            let leftover = container_h - natural;
+            if leftover > 0.0 && line_ranges.len() > 1 {
+                let n = line_ranges.len() as f32;
+                let (start_off, extra, stretch_each) = match style.align_content {
+                    Justify::Center => (leftover / 2.0, 0.0, 0.0),
+                    Justify::End => (leftover, 0.0, 0.0),
+                    Justify::SpaceBetween => (0.0, leftover / (n - 1.0), 0.0),
+                    Justify::SpaceAround => {
+                        let unit = leftover / n;
+                        (unit / 2.0, unit, 0.0)
+                    }
+                    Justify::SpaceEvenly => {
+                        let unit = leftover / (n + 1.0);
+                        (unit, unit, 0.0)
+                    }
+                    Justify::Stretch => (0.0, leftover / n, leftover / n),
+                    Justify::Start => (0.0, 0.0, 0.0),
+                };
+                for (idx, (start, end, line_h)) in line_ranges.iter().enumerate() {
+                    let dy = start_off + extra * idx as f32;
+                    if dy != 0.0 {
+                        self.shift_slices(*start, *end, 0.0, dy);
+                    }
+                    if stretch_each > 0.0 {
+                        for (li, marks, iend, ih, align, has_height) in &flex_items {
+                            if *li == idx
+                                && *align == AlignItems::Stretch
+                                && !has_height
+                                && *ih <= *line_h
+                            {
+                                self.stretch_slice(*marks, *iend, *ih, line_h + stretch_each);
+                            }
+                        }
+                    }
+                }
+                return container_h.max(natural);
+            }
+        }
+        natural
     }
-
-    /// Grid container layout (subset: explicit px/%/fr/auto
-    /// columns, auto rows + explicit row tracks, column/row
-    /// spans, gap, justify/align).
+    /// Grid container layout: explicit px/%/fr/auto tracks,
+    /// `grid-template-areas` + `grid-area` names, explicit line
+    /// placement (`grid-column: 2 / span 2`, negative lines),
+    /// auto-placement (row/column flow, dense), spans, gap,
+    /// justify/align content + items/self.
     fn layout_grid(
         &mut self,
         el: &Element,
@@ -5575,21 +6109,28 @@ impl Ctx<'_> {
             style: ComputedStyle,
             col: usize,
             row: usize,
+            col_span: usize,
+            row_span: usize,
         }
-        let cols = if style.grid_cols.is_empty() {
-            vec![TrackSize::Fr(1.0)]
-        } else {
-            style.grid_cols.clone()
-        };
-        let ncols = cols.len();
-        let mut items: Vec<Item> = Vec::new();
-        // Placement with occupancy for spans.
-        let mut occupied: Vec<Vec<bool>> = Vec::new();
-        let ensure_row = |occupied: &mut Vec<Vec<bool>>, row: usize| {
-            while occupied.len() <= row {
-                occupied.push(vec![false; ncols]);
+        // Named areas: name -> (col, row, col_span, row_span).
+        let area_cols = style.grid_areas.iter().map(|r| r.len()).max().unwrap_or(0);
+        let mut areas: std::collections::HashMap<String, (usize, usize, usize, usize)> =
+            std::collections::HashMap::new();
+        for (r, row) in style.grid_areas.iter().enumerate() {
+            for (c, name) in row.iter().enumerate() {
+                if name == "." || name.is_empty() {
+                    continue;
+                }
+                let e = areas.entry(name.clone()).or_insert((c, r, 1, 1));
+                e.2 = e.2.max(c + 1 - e.0);
+                e.3 = e.3.max(r + 1 - e.1);
             }
-        };
+        }
+        let known_cols = style.grid_cols.len().max(area_cols).max(1);
+        let known_rows = style.grid_rows.len().max(style.grid_areas.len());
+
+        // Collect items (order-modified document order).
+        let mut raw: Vec<(&Element, Vec<&Element>, ComputedStyle)> = Vec::new();
         for child in &el.children {
             let Node::Element(child_el) = child else {
                 continue;
@@ -5609,46 +6150,236 @@ impl Ctx<'_> {
                 self.defer(child_el, &child_path, style, &child_style, x, y, w);
                 continue;
             }
-            let col_span = child_style.grid_col_span.min(ncols).max(1);
-            let row_span = child_style.grid_row_span.max(1);
-            let mut placed_at = None;
-            let mut row = 0usize;
-            'search: loop {
-                ensure_row(&mut occupied, row + row_span - 1);
-                for col in 0..=(ncols - col_span) {
-                    let free = (0..row_span)
-                        .all(|dr| (0..col_span).all(|dc| !occupied[row + dr][col + dc]));
-                    if free {
-                        placed_at = Some((col, row));
-                        break 'search;
+            raw.push((child_el, child_path, child_style));
+        }
+        if raw.is_empty() {
+            return 0.0;
+        }
+        raw.sort_by_key(|(_, _, s)| s.order);
+
+        // Resolve each item's definite position/spans.
+        fn resolve_axis(
+            start: Option<i32>,
+            end: Option<i32>,
+            span: usize,
+            known: usize,
+        ) -> (Option<usize>, usize) {
+            let line_pos = |line: i32| -> i32 {
+                if line > 0 {
+                    line - 1
+                } else {
+                    known as i32 + 1 + line
+                }
+            };
+            let span = span.clamp(1, 24);
+            match (start, end) {
+                (Some(a), Some(b)) => {
+                    let (mut pa, mut pb) = (line_pos(a), line_pos(b));
+                    if pb < pa {
+                        std::mem::swap(&mut pa, &mut pb);
+                    }
+                    let span = if pb > pa { (pb - pa) as usize } else { 1 };
+                    (Some(pa.max(0) as usize), span.clamp(1, 24))
+                }
+                (Some(a), None) => (Some(line_pos(a).max(0) as usize), span),
+                (None, Some(b)) => {
+                    let pb = line_pos(b);
+                    (Some((pb - span as i32).max(0) as usize), span)
+                }
+                (None, None) => (None, span),
+            }
+        }
+        struct Pending<'a> {
+            el: &'a Element,
+            path: Vec<&'a Element>,
+            style: ComputedStyle,
+            col: Option<usize>,
+            row: Option<usize>,
+            col_span: usize,
+            row_span: usize,
+        }
+        let mut pending: Vec<Pending> = raw
+            .into_iter()
+            .map(|(el, path, st)| {
+                if let Some((c, r, cs, rs)) =
+                    st.grid_area.as_ref().and_then(|n| areas.get(n).copied())
+                {
+                    return Pending {
+                        el,
+                        path,
+                        style: st,
+                        col: Some(c),
+                        row: Some(r),
+                        col_span: cs,
+                        row_span: rs,
+                    };
+                }
+                let (col, col_span) = resolve_axis(
+                    st.grid_col_start,
+                    st.grid_col_end,
+                    st.grid_col_span,
+                    known_cols,
+                );
+                let (row, row_span) = resolve_axis(
+                    st.grid_row_start,
+                    st.grid_row_end,
+                    st.grid_row_span,
+                    known_rows,
+                );
+                Pending {
+                    el,
+                    path,
+                    style: st,
+                    col,
+                    row,
+                    col_span,
+                    row_span,
+                }
+            })
+            .collect();
+
+        // Placement with occupancy. Definite items first, then
+        // axis-locked, then auto (cursor unless dense).
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let ensure = |occupied: &mut Vec<Vec<bool>>, row: usize, col: usize| {
+            while occupied.len() <= row {
+                occupied.push(Vec::new());
+            }
+            for r in occupied.iter_mut() {
+                if r.len() <= col {
+                    r.resize(col + 1, false);
+                }
+            }
+        };
+        let fits = |occupied: &Vec<Vec<bool>>, row: usize, col: usize, rs: usize, cs: usize| {
+            (0..rs).all(|dr| {
+                (0..cs).all(|dc| {
+                    !occupied
+                        .get(row + dr)
+                        .and_then(|r| r.get(col + dc))
+                        .copied()
+                        .unwrap_or(false)
+                })
+            })
+        };
+        let mut items: Vec<Item> = Vec::new();
+        macro_rules! place {
+            ($p:expr, $col:expr, $row:expr) => {{
+                let p = $p;
+                let (col, row) = ($col, $row);
+                ensure(&mut occupied, row + p.row_span - 1, col + p.col_span - 1);
+                for dr in 0..p.row_span {
+                    for dc in 0..p.col_span {
+                        occupied[row + dr][col + dc] = true;
                     }
                 }
-                row += 1;
-                if row > 512 {
-                    break;
-                }
+                items.push(Item {
+                    el: p.el,
+                    path: p.path,
+                    style: p.style,
+                    col,
+                    row,
+                    col_span: p.col_span,
+                    row_span: p.row_span,
+                });
+            }};
+        }
+        // Pass 1: definite both axes (overlap allowed, as in CSS).
+        let mut rest: Vec<Pending> = Vec::new();
+        for p in pending.drain(..) {
+            match (p.col, p.row) {
+                (Some(c), Some(r)) => place!(p, c, r),
+                _ => rest.push(p),
             }
-            let Some((col, row)) = placed_at else {
-                continue;
+        }
+        // Pass 2: locked to one axis.
+        let mut auto: Vec<Pending> = Vec::new();
+        for p in rest {
+            match (p.col, p.row) {
+                (Some(c), None) => {
+                    let mut row = 0usize;
+                    while !fits(&occupied, row, c, p.row_span, p.col_span) && row < 512 {
+                        row += 1;
+                    }
+                    place!(p, c, row);
+                }
+                (None, Some(r)) => {
+                    let mut col = 0usize;
+                    while !fits(&occupied, r, col, p.row_span, p.col_span) && col < 512 {
+                        col += 1;
+                    }
+                    place!(p, col, r);
+                }
+                _ => auto.push(p),
+            }
+        }
+        // Pass 3: auto-placement.
+        let row_limit = known_rows.max(1);
+        let (mut cur_row, mut cur_col) = (0usize, 0usize);
+        for p in auto {
+            let cs = if style.grid_auto_flow_column {
+                p.col_span
+            } else {
+                p.col_span.min(known_cols).max(1)
             };
-            ensure_row(&mut occupied, row + row_span - 1);
-            for dr in 0..row_span {
-                for dc in 0..col_span {
-                    occupied[row + dr][col + dc] = true;
+            let p = Pending { col_span: cs, ..p };
+            let (mut row, mut col) = if style.grid_auto_flow_dense {
+                (0, 0)
+            } else {
+                (cur_row, cur_col)
+            };
+            loop {
+                if style.grid_auto_flow_column {
+                    if row + p.row_span > row_limit {
+                        row = 0;
+                        col += 1;
+                    }
+                    if fits(&occupied, row, col, p.row_span, p.col_span) {
+                        break;
+                    }
+                    row += 1;
+                    if col > 512 {
+                        break;
+                    }
+                } else {
+                    if col + p.col_span > known_cols {
+                        col = 0;
+                        row += 1;
+                    }
+                    if fits(&occupied, row, col, p.row_span, p.col_span) {
+                        break;
+                    }
+                    col += 1;
+                    if row > 512 {
+                        break;
+                    }
                 }
             }
-            items.push(Item {
-                el: child_el,
-                path: child_path,
-                style: child_style,
-                col,
-                row,
-            });
+            cur_row = row;
+            cur_col = col;
+            place!(p, col, row);
         }
         if items.is_empty() {
             return 0.0;
         }
-        let nrows = occupied.len();
+        let ncols = items
+            .iter()
+            .map(|i| i.col + i.col_span)
+            .max()
+            .unwrap_or(known_cols)
+            .max(known_cols);
+        let nrows = occupied.len().max(known_rows).max(1);
+        let mut cols: Vec<TrackSize> = style.grid_cols.clone();
+        while cols.len() < ncols {
+            // Implicit columns (areas / explicit placement /
+            // column flow) size as auto; a bare grid with no
+            // template gets one flexible column.
+            cols.push(if style.grid_cols.is_empty() && area_cols == 0 {
+                TrackSize::Fr(1.0)
+            } else {
+                TrackSize::Auto
+            });
+        }
         // Resolve column widths.
         let gaps_w = style.gap_col * (ncols.saturating_sub(1)) as f32;
         let mut col_w = vec![0.0f32; ncols];
@@ -5666,7 +6397,7 @@ impl Ctx<'_> {
                 }
                 TrackSize::Auto => {
                     let mut widest = 60.0f32;
-                    for item in items.iter().filter(|it| it.col == i) {
+                    for item in items.iter().filter(|it| it.col == i && it.col_span == 1) {
                         widest = widest.max(self.intrinsic_width(item.el, &item.path, style, w));
                     }
                     col_w[i] = widest.min(w);
@@ -5710,19 +6441,22 @@ impl Ctx<'_> {
             }
             xs
         };
-        // Layout items at provisional row y=0 offsets per row:
-        // first pass measures natural heights per row.
+        // Explicit row tracks; auto rows grow to content below.
         let mut row_h = vec![0.0f32; nrows];
-        // Explicit row tracks.
+        let mut row_explicit = vec![false; nrows];
         for (i, track) in style.grid_rows.iter().enumerate() {
             if i >= nrows {
                 break;
             }
             match track {
-                TrackSize::Px(px) => row_h[i] = *px,
+                TrackSize::Px(px) => {
+                    row_h[i] = *px;
+                    row_explicit[i] = true;
+                }
                 TrackSize::Pct(pct) => {
                     if let Some(h) = style.height {
                         row_h[i] = h * pct / 100.0;
+                        row_explicit[i] = true;
                     }
                 }
                 TrackSize::Fr(fr) => {
@@ -5737,6 +6471,7 @@ impl Ctx<'_> {
                             .sum();
                         if fr_sum > 0.0 {
                             row_h[i] = h * fr / fr_sum;
+                            row_explicit[i] = true;
                         }
                     }
                 }
@@ -5749,16 +6484,41 @@ impl Ctx<'_> {
             h: f32,
         }
         let mut placed: Vec<Placed> = Vec::new();
-        // Provisional y per row is cumulative; unknown until row
-        // heights settle, so lay out at y and shift afterwards.
         for (idx, item) in items.iter().enumerate() {
-            let span = item.style.grid_col_span.min(ncols - item.col).max(1);
-            let iw: f32 = col_w[item.col..item.col + span].iter().sum::<f32>()
+            let span = item.col_span.min(ncols - item.col).max(1);
+            let cell_w: f32 = col_w[item.col..item.col + span].iter().sum::<f32>()
                 + style.gap_col * (span - 1) as f32
                 + extra_gap * (span - 1) as f32;
+            // justify-items/self: shrink-to-fit + offset unless
+            // stretch with no definite width.
+            let justify = item.style.justify_self.unwrap_or(style.justify_items);
+            let (iw, dx) = if justify == AlignItems::Stretch && item.style.width.is_none() {
+                (cell_w, 0.0)
+            } else {
+                let iw = item
+                    .style
+                    .width
+                    .unwrap_or_else(|| self.intrinsic_width(item.el, &item.path, style, cell_w))
+                    .min(cell_w)
+                    .max(1.0);
+                let dx = match justify {
+                    AlignItems::Center => (cell_w - iw) / 2.0,
+                    AlignItems::End => cell_w - iw,
+                    _ => 0.0,
+                };
+                (iw, dx)
+            };
             let marks = self.marks();
-            let h = self.layout_block(item.el, &item.path, style, col_x[item.col], y, iw, None);
-            if item.style.grid_row_span <= 1 {
+            let h = self.layout_block(
+                item.el,
+                &item.path,
+                style,
+                col_x[item.col] + dx,
+                y,
+                iw,
+                None,
+            );
+            if item.row_span <= 1 {
                 row_h[item.row] = row_h[item.row].max(h);
             }
             placed.push(Placed { idx, marks, h });
@@ -5766,7 +6526,7 @@ impl Ctx<'_> {
         // Multi-row spans: distribute deficit over spanned rows.
         for p in &placed {
             let item = &items[p.idx];
-            let span = item.style.grid_row_span.max(1);
+            let span = item.row_span.max(1);
             if span > 1 {
                 let have: f32 = row_h[item.row..(item.row + span).min(nrows)]
                     .iter()
@@ -5780,12 +6540,48 @@ impl Ctx<'_> {
                 }
             }
         }
+        // align-content: distribute leftover container height.
+        let natural_h: f32 =
+            row_h.iter().sum::<f32>() + style.gap_row * (nrows.saturating_sub(1)) as f32;
+        let (start_dy, extra_gap_y) = match style.height {
+            Some(container_h) if container_h > natural_h => {
+                let leftover = container_h - natural_h;
+                match style.align_content {
+                    Justify::Center => (leftover / 2.0, 0.0),
+                    Justify::End => (leftover, 0.0),
+                    Justify::SpaceBetween if nrows > 1 => (0.0, leftover / (nrows - 1) as f32),
+                    Justify::SpaceAround => {
+                        let unit = leftover / nrows.max(1) as f32;
+                        (unit / 2.0, unit)
+                    }
+                    Justify::SpaceEvenly => {
+                        let unit = leftover / (nrows + 1) as f32;
+                        (unit, unit)
+                    }
+                    Justify::Stretch => {
+                        // Auto rows stretch; explicit tracks keep
+                        // their size.
+                        let auto_rows: Vec<usize> =
+                            (0..nrows).filter(|i| !row_explicit[*i]).collect();
+                        if !auto_rows.is_empty() {
+                            let each = leftover / auto_rows.len() as f32;
+                            for i in auto_rows {
+                                row_h[i] += each;
+                            }
+                        }
+                        (0.0, 0.0)
+                    }
+                    _ => (0.0, 0.0),
+                }
+            }
+            _ => (0.0, 0.0),
+        };
         let row_y: Vec<f32> = {
             let mut ys = Vec::new();
-            let mut cy = y;
+            let mut cy = y + start_dy;
             for rh in &row_h {
                 ys.push(cy);
-                cy += rh + style.gap_row;
+                cy += rh + style.gap_row + extra_gap_y;
             }
             ys
         };
@@ -5796,11 +6592,11 @@ impl Ctx<'_> {
                 .map(|next| next.marks)
                 .unwrap_or(placed_end);
             let item = &items[p.idx];
-            let span = item.style.grid_row_span.max(1);
+            let span = item.row_span.max(1);
             let cell_h: f32 = row_h[item.row..(item.row + span).min(nrows)]
                 .iter()
                 .sum::<f32>()
-                + style.gap_row * (span - 1) as f32;
+                + (style.gap_row + extra_gap_y) * (span - 1) as f32;
             let align = item.style.align_self.unwrap_or(style.align_items);
             let dy = match align {
                 AlignItems::Center => (cell_h - p.h) / 2.0,
@@ -5816,8 +6612,9 @@ impl Ctx<'_> {
                 self.stretch_slice(p.marks, end, p.h, cell_h);
             }
         }
-        let total_h: f32 =
-            row_h.iter().sum::<f32>() + style.gap_row * (nrows.saturating_sub(1)) as f32;
+        let total_h: f32 = row_h.iter().sum::<f32>()
+            + (style.gap_row + extra_gap_y) * (nrows.saturating_sub(1)) as f32
+            + start_dy;
         total_h
     }
 
@@ -5958,7 +6755,10 @@ impl Ctx<'_> {
     fn control_atomic(&self, el: &Element, style: &ComputedStyle) -> Option<Atomic> {
         let key = self.control_key(el);
         let name = el.attr("name").unwrap_or("").to_string();
-        let disabled = el.attr("disabled").is_some();
+        let disabled = self
+            .disabled_controls
+            .contains(&(el as *const Element as usize))
+            || el.attr("disabled").is_some();
         let input_type = el
             .attr("type")
             .unwrap_or(if el.tag == "button" { "submit" } else { "text" })
@@ -5978,7 +6778,13 @@ impl Ctx<'_> {
                     .attr("cols")
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(40.0);
-                let value = state_value.unwrap_or_else(|| el.text_content());
+                let value = state_value.unwrap_or_else(|| {
+                    let raw = el.text_content();
+                    raw.strip_prefix("\r\n")
+                        .or_else(|| raw.strip_prefix('\n'))
+                        .unwrap_or(&raw)
+                        .to_string()
+                });
                 (
                     ControlKind::TextArea {
                         placeholder: el.attr("placeholder").unwrap_or("").to_string(),
@@ -5993,39 +6799,81 @@ impl Ctx<'_> {
                 )
             }
             "select" => {
-                let mut options = Vec::new();
-                let mut selected = 0usize;
-                fn walk(el: &Element, options: &mut Vec<String>, selected: &mut usize) {
+                let multiple = el.attr("multiple").is_some();
+                let mut options: Vec<SelectOptionHit> = Vec::new();
+                fn walk(el: &Element, group_disabled: bool, options: &mut Vec<SelectOptionHit>) {
                     for child in &el.children {
                         if let Node::Element(e) = child {
-                            if e.tag == "option" {
-                                if e.attr("selected").is_some() {
-                                    *selected = options.len();
+                            match e.tag.as_str() {
+                                "option" => {
+                                    let label = collapse_ws(&e.text_content());
+                                    options.push(SelectOptionHit {
+                                        value: e
+                                            .attr("value")
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| label.clone()),
+                                        label,
+                                        disabled: group_disabled || e.attr("disabled").is_some(),
+                                        selected: e.attr("selected").is_some(),
+                                    });
                                 }
-                                options.push(collapse_ws(&e.text_content()));
-                            } else {
-                                walk(e, options, selected);
+                                "optgroup" => {
+                                    walk(e, group_disabled || e.attr("disabled").is_some(), options)
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
-                walk(el, &mut options, &mut selected);
+                walk(el, el.attr("disabled").is_some(), &mut options);
                 if options.is_empty() {
-                    options.push(String::new());
+                    options.push(SelectOptionHit {
+                        value: String::new(),
+                        label: String::new(),
+                        disabled: false,
+                        selected: true,
+                    });
                 }
                 if let Some(v) = &state_value {
-                    if let Some(pos) = options.iter().position(|o| o == v) {
-                        selected = pos;
+                    // Shell state: single value, or newline-joined
+                    // values for multiple selects.
+                    let chosen: Vec<&str> = v.split('\n').collect();
+                    for o in options.iter_mut() {
+                        o.selected = chosen.contains(&o.value.as_str());
+                    }
+                } else if !multiple {
+                    if let Some(last) = options.iter().rposition(|o| o.selected) {
+                        for (i, o) in options.iter_mut().enumerate() {
+                            o.selected = i == last;
+                        }
+                    } else if let Some(first) = options.iter_mut().find(|o| !o.disabled) {
+                        first.selected = true;
                     }
                 }
+                let selected = options.iter().position(|o| o.selected).unwrap_or(0);
+                let value = options
+                    .iter()
+                    .filter(|o| o.selected)
+                    .map(|o| o.value.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let label = options
+                    .iter()
+                    .filter(|o| o.selected)
+                    .map(|o| o.label.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let longest = options
                     .iter()
-                    .map(|o| self.measure_plain(o, style.font_size, false))
+                    .map(|o| self.measure_plain(&o.label, style.font_size, false))
                     .fold(0.0f32, f32::max);
-                let value = options.get(selected).cloned().unwrap_or_default();
                 (
-                    ControlKind::Select { options, selected },
-                    String::new(),
+                    ControlKind::Select {
+                        options,
+                        selected,
+                        multiple,
+                    },
+                    label,
                     value,
                     style.width.unwrap_or((longest + 44.0).clamp(120.0, 420.0)),
                     style.height.unwrap_or(34.0),
@@ -6047,7 +6895,7 @@ impl Ctx<'_> {
                         reset: input_type == "reset",
                     },
                     label.clone(),
-                    el.attr("value").unwrap_or(&label).to_string(),
+                    el.attr("value").unwrap_or("").to_string(),
                     style.width.unwrap_or((text_w + 32.0).clamp(64.0, 420.0)),
                     style.height.unwrap_or(36.0),
                 )
@@ -6148,7 +6996,7 @@ impl Ctx<'_> {
                                 reset: input_type == "reset",
                             },
                             label.clone(),
-                            el.attr("value").unwrap_or(&label).to_string(),
+                            el.attr("value").unwrap_or("").to_string(),
                             style.width.unwrap_or((text_w + 32.0).clamp(64.0, 420.0)),
                             style.height.unwrap_or(36.0),
                         )
@@ -6213,7 +7061,15 @@ impl Ctx<'_> {
                     value,
                     checked,
                     disabled,
-                    form: self.form_stack.last().cloned(),
+                    readonly: el.attr("readonly").is_some(),
+                    maxlength: el
+                        .attr("maxlength")
+                        .and_then(|v| v.trim().parse::<usize>().ok()),
+                    form: self
+                        .form_owners
+                        .get(&(el as *const Element as usize))
+                        .cloned()
+                        .or_else(|| self.form_stack.last().cloned()),
                     z: 0,
                 },
                 label,
@@ -8396,6 +9252,104 @@ mod tests {
     }
 
     #[test]
+    fn grid_areas_explicit_lines_and_justify_items() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .g{display:grid;grid-template-columns:200px 200px 200px;gap:10px;
+               grid-template-areas:"head head side" "main main side";}
+            .head{grid-area:head}.side{grid-area:side}.main{grid-area:main}
+            .h{display:grid;grid-template-columns:100px 100px 100px;justify-items:center}
+            .pin{grid-column:3;grid-row:1;width:40px}
+            .neg{grid-column:-2/-1;grid-row:2;width:40px}
+            </style></head><body>
+            <div class="g"><div class="main">MainCell</div><div class="side">SideCell</div><div class="head">HeadCell</div></div>
+            <div class="h"><div class="pin">Pin</div><div class="neg">Neg</div></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (hx, hy) = text_pos(&layout, "HeadCell");
+        let (sx, sy) = text_pos(&layout, "SideCell");
+        let (mx, my) = text_pos(&layout, "MainCell");
+        assert!(hx < 10.0 && sx > 400.0, "areas head {hx} side {sx}");
+        assert!(
+            my > hy + 10.0 && (sy - hy).abs() < 2.0,
+            "area rows {hy} {sy} {my}"
+        );
+        assert!(mx < 10.0);
+        // Explicit column 3 + justify-items:center in a 100px
+        // track: 40px item starts at 200 + 30 = 230.
+        let (px, _) = text_pos(&layout, "Pin");
+        assert!((px - 230.0).abs() < 3.0, "pin x {px}");
+        // Negative lines -2/-1 = last track, centered the same.
+        let (nx, _) = text_pos(&layout, "Neg");
+        assert!((nx - 230.0).abs() < 3.0, "neg x {nx}");
+    }
+
+    #[test]
+    fn align_content_is_not_justify_content() {
+        // Regression: align-content used to overwrite
+        // justify-content, shifting items horizontally.
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .wrap{display:flex;flex-wrap:wrap;height:200px;align-content:space-between;width:300px}
+            .cell{width:140px;height:40px}
+            .grid{display:grid;grid-template-columns:100px;height:200px;align-content:end}
+            </style></head><body>
+            <div class="wrap"><div class="cell">One</div><div class="cell">Two</div><div class="cell">Three</div></div>
+            <div class="grid"><div>GridEnd</div></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (ox, oy) = text_pos(&layout, "One");
+        let (tx, ty) = text_pos(&layout, "Three");
+        assert!(ox < 10.0 && tx < 10.0, "no horizontal shift {ox} {tx}");
+        // Two 40px lines in 200px: space-between puts line 2
+        // at y=160 (text baseline ~ +16).
+        assert!(ty - oy > 140.0, "lines spread {oy} -> {ty}");
+        let (_, gy) = text_pos(&layout, "GridEnd");
+        assert!(gy > 360.0, "grid align-content:end {gy}");
+    }
+
+    #[test]
+    fn widget_owner_fieldset_and_select_value() {
+        let html = r#"<html><body>
+            <input name="outside" value="1" form="f">
+            <form id="f" action="/go" method="post" enctype="multipart/form-data">
+              <fieldset disabled><legend><input name="legend_in" value="a"></legend>
+              <input name="field_off" value="b"></fieldset>
+              <select name="lang"><option value="en">English</option>
+              <option value="de" selected>Deutsch</option></select>
+              <button name="go">Go</button>
+            </form></body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let outside = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "outside")
+            .unwrap();
+        assert_eq!(outside.form.as_ref().map(|f| f.index), Some(0));
+        assert_eq!(
+            outside.form.as_ref().map(|f| f.enctype.as_str()),
+            Some("multipart/form-data")
+        );
+        let legend = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "legend_in")
+            .unwrap();
+        assert!(!legend.disabled, "first legend stays enabled");
+        let off = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "field_off")
+            .unwrap();
+        assert!(off.disabled, "fieldset[disabled] disables widgets");
+        let select = layout.controls.iter().find(|c| c.name == "lang").unwrap();
+        // Submission value, not the label.
+        assert_eq!(select.value, "de");
+        let go = layout.controls.iter().find(|c| c.name == "go").unwrap();
+        assert_eq!(go.value, "", "button without value attr submits empty");
+    }
+
+    #[test]
     fn flex_column_wrap_order_and_align() {
         let html = r#"<html><head><style>
             body{margin:0}
@@ -8569,7 +9523,8 @@ mod tests {
             .iter()
             .find(|c| c.name == "sort")
             .expect("select");
-        assert_eq!(select.value, "Newest first");
+        // Widget value is the option value, not its label.
+        assert_eq!(select.value, "new");
         let checkbox = layout
             .controls
             .iter()

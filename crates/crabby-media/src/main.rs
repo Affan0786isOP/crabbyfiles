@@ -202,6 +202,9 @@ struct App {
     video_frame: RefCell<Option<(u64, usize, render::image::Image, String)>>,
     /// Parsed subtitle cue sheet for the current track.
     cue_sheet: RefCell<Option<(u64, usize, CueSheet)>>,
+    /// Decoded cover art for the current track, cached by id
+    /// (None image = track has no decodable art).
+    cover_img: RefCell<Option<(u64, Option<render::image::Image>)>>,
 }
 
 fn now_secs() -> u64 {
@@ -256,6 +259,7 @@ impl App {
             video_dec: RefCell::new(None),
             video_frame: RefCell::new(None),
             cue_sheet: RefCell::new(None),
+            cover_img: RefCell::new(None),
         };
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
@@ -1044,7 +1048,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     pill(
         p,
         text,
-        "P1 PREVIEW",
+        "PURE RUST",
         card.x() + 12.0,
         card.y() + 12.0,
         CRAB,
@@ -1690,7 +1694,7 @@ fn draw_smart(
     } else {
         text.draw(
             p,
-            "Play a decodable track (WAV/FLAC/Vorbis) to analyze its PCM.",
+            "Play a decodable track (WAV/FLAC/Vorbis/MP3) to analyze its PCM.",
             plot.x(),
             plot.center().y,
             12.5,
@@ -1893,12 +1897,45 @@ fn draw_nowbar(
     };
 
     let current = app.player.current(&app.library).cloned();
-    // Album art tile (generated gradient + glyph; no fake cover art)
+    // Album art tile: real embedded/folder cover when the
+    // track has one (decoded, center-cropped square), else a
+    // generated gradient + glyph (never a fake cover).
     let art = Rect::new(20.0, h - NOW_H + 17.0, 84.0, 84.0);
-    p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
-    match current.as_ref().map(|t| t.kind) {
-        Some(MediaKind::Video) => icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
-        _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+    let cover = current.as_ref().and_then(|t| {
+        let mut cache = app.cover_img.borrow_mut();
+        if cache.as_ref().map(|(id, _)| *id) != Some(t.id) {
+            let img = t.cover.as_ref().and_then(|art| {
+                render::decode_image(&art.bytes).ok().map(|img| {
+                    let side = img.width.min(img.height).max(1);
+                    let x0 = (img.width - side) / 2;
+                    let y0 = (img.height - side) / 2;
+                    let mut pixels = Vec::with_capacity((side * side) as usize);
+                    for yy in 0..side {
+                        for xx in 0..side {
+                            pixels.push(img.pixel(x0 + xx, y0 + yy));
+                        }
+                    }
+                    render::image::Image::new(side, side, pixels).thumbnail(168, 168)
+                })
+            });
+            *cache = Some((t.id, img));
+        }
+        cache.as_ref().and_then(|(_, img)| img.clone())
+    });
+    match cover {
+        Some(img) => {
+            p.rounded_rect(art, 10.0, NAVY);
+            p.image_rect(&img, art);
+        }
+        None => {
+            p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
+            match current.as_ref().map(|t| t.kind) {
+                Some(MediaKind::Video) => {
+                    icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE)
+                }
+                _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+            }
+        }
     }
     let (title, artist) = match &current {
         Some(t) => (t.title.clone(), t.display_artist().to_string()),
@@ -2209,7 +2246,14 @@ fn probe(
     // Video containers probe as video first (frames + audio
     // track), so an AVI/MP4 reports its codec honestly instead
     // of only its sound.
-    if let Ok(head) = std::fs::read(path).map(|b| b.into_iter().take(16).collect::<Vec<u8>>()) {
+    let head = std::fs::File::open(path).and_then(|mut f| {
+        use std::io::Read;
+        let mut buf = vec![0u8; 16];
+        let n = f.read(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    });
+    if let Ok(head) = head {
         if crabby_media::looks_like_video_container(&head) {
             if let Ok(dec) = open_video(path) {
                 let info = dec.info();
@@ -2246,6 +2290,10 @@ fn probe(
                             .as_deref()
                             .unwrap_or("frame decoding not implemented")
                     );
+                    return 0;
+                }
+                if info.frame_count == 0 {
+                    println!("indexed only: container has no video frames");
                     return 0;
                 }
                 // Decode first/middle/last frames as a sanity check.

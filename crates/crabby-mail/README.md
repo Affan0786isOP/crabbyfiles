@@ -97,13 +97,16 @@ client (implicit TLS and STARTTLS; no downgrade path):
   mail into a real one, and saving never claims Connected.
 - **Credentials**: the password is held in memory for the
   session, read once from `CRABBY_MAIL_PASSWORD` at startup, or
-  stored in the OS keychain when the user opts in with
+  stored in the OS keychain only when the user opts in with
   "Remember in OS keychain" (`src/keychain.rs`: Secret Service /
   Windows Credential Manager / macOS Keychain, no file
-  fallback). It is never written to `mailbox.json` or logged,
-  and the dialog labels the source. OAuth accounts keep the
-  refresh token in the keychain and the access token in memory,
-  refreshed before each cycle.
+  fallback). Opting out, changing the account email, or
+  switching auth method deletes previously stored entries, so a
+  stale credential is never silently loaded next launch. It is
+  never written to `mailbox.json` or logged, and the dialog
+  labels the source. OAuth refresh tokens follow the same
+  opt-in; access tokens stay in memory, refreshed before each
+  cycle.
 - **Sync now / Ctrl+R / queueing a message** runs one cycle on a
   background thread: multi-folder IMAP sync, then SMTP drain of
   due Outbox entries (manual sync also requeues failed entries).

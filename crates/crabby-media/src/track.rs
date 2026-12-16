@@ -63,6 +63,15 @@ pub fn is_media_path(path: &Path) -> bool {
     classify_path(path).is_some()
 }
 
+/// Embedded or folder cover art, as encoded image bytes
+/// (JPEG/PNG/...). Decoded by the UI with the render crate;
+/// `None` means no art was found, never a fabricated cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverArt {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 /// One library item. `id` is stable within a `Library` (assigned at
 /// scan/insert time, never reused), so playlists and the queue can
 /// reference tracks without holding paths.
@@ -83,6 +92,9 @@ pub struct Track {
     pub size_bytes: u64,
     /// Sidecar/embedded subtitle tracks discovered for this item.
     pub subtitles: Vec<SubtitleTrack>,
+    /// Cover art from tags (ID3 APIC, FLAC PICTURE, Ogg
+    /// METADATA_BLOCK_PICTURE) or a folder cover image.
+    pub cover: Option<CoverArt>,
 }
 
 impl Track {
@@ -103,6 +115,7 @@ impl Track {
             duration_secs: None,
             size_bytes,
             subtitles: Vec::new(),
+            cover: None,
         })
     }
 
@@ -113,6 +126,25 @@ impl Track {
         let head = read_head(&track.path, 4 * 1024 * 1024).unwrap_or_default();
         track.apply_tags(&head);
         track.duration_secs = duration_from_bytes(&head, &track.path);
+        if track.duration_secs.is_none()
+            && size_bytes > 0
+            && size_bytes as usize <= head.len()
+            && matches!(
+                track.path.extension().and_then(|e| e.to_str()),
+                Some(e) if e.eq_ignore_ascii_case("mp3")
+            )
+        {
+            // No TLEN: exact duration from the MPEG frame index
+            // (only when the head window is the whole file, so
+            // the index cannot under-report).
+            use crate::decoder::Decoder;
+            if let Ok(index) = crate::mp3::Mp3Index::new(head.clone()) {
+                track.duration_secs = index.duration_secs();
+            }
+        }
+        if track.cover.is_none() {
+            track.cover = folder_cover(&track.path);
+        }
         Some(track)
     }
 
@@ -121,6 +153,9 @@ impl Track {
     /// [`crate::ogg`]) onto filename-derived defaults. Empty tag
     /// fields never clobber a filename value.
     pub fn apply_tags(&mut self, head: &[u8]) {
+        if self.cover.is_none() {
+            self.cover = extract_cover_art(head);
+        }
         if head.starts_with(b"OggS") {
             if let Some(info) = crate::ogg::probe_ogg_head(head) {
                 let set = |slot: &mut String, keys: &[&str]| {
@@ -202,6 +237,176 @@ impl Track {
     pub fn duration_label(&self) -> String {
         format_duration(self.duration_secs)
     }
+}
+
+const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
+
+fn cover_from(mime: &str, bytes: &[u8]) -> Option<CoverArt> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    let mime = mime.trim().to_ascii_lowercase();
+    // ID3 sometimes stores "-->" (linked image) or a bare
+    // format name; only real embedded image data counts.
+    let mime = match mime.as_str() {
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "png" => "image/png".to_string(),
+        m if m.starts_with("image/") => m.to_string(),
+        _ => return None,
+    };
+    Some(CoverArt {
+        mime,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// FLAC PICTURE block body (also the payload of Ogg
+/// METADATA_BLOCK_PICTURE after base64 decoding).
+fn parse_flac_picture(data: &[u8]) -> Option<(u32, CoverArt)> {
+    let mut at = 0usize;
+    let u32be = |data: &[u8], at: &mut usize| -> Option<u32> {
+        let v = u32::from_be_bytes(data.get(*at..*at + 4)?.try_into().ok()?);
+        *at += 4;
+        Some(v)
+    };
+    let pic_type = u32be(data, &mut at)?;
+    let mime_len = u32be(data, &mut at)? as usize;
+    let mime = std::str::from_utf8(data.get(at..at + mime_len)?).ok()?;
+    at += mime_len;
+    let desc_len = u32be(data, &mut at)? as usize;
+    at += desc_len;
+    at += 16; // width, height, depth, colors
+    let data_len = u32be(data, &mut at)? as usize;
+    let bytes = data.get(at..at + data_len)?;
+    Some((pic_type, cover_from(mime, bytes)?))
+}
+
+/// Extract embedded cover art from a file head: ID3v2 APIC,
+/// FLAC PICTURE metadata block, or Ogg METADATA_BLOCK_PICTURE.
+/// Front cover (picture type 3) wins over other pictures.
+pub fn extract_cover_art(head: &[u8]) -> Option<CoverArt> {
+    if head.starts_with(b"ID3") && head.len() >= 10 {
+        let version = head[3];
+        let tag_size = ((head[6] as usize & 0x7f) << 21)
+            | ((head[7] as usize & 0x7f) << 14)
+            | ((head[8] as usize & 0x7f) << 7)
+            | (head[9] as usize & 0x7f);
+        let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+        let mut at = 0usize;
+        let mut fallback: Option<CoverArt> = None;
+        while at + 10 <= tag.len() {
+            let id = &tag[at..at + 4];
+            if id[0] == 0 {
+                break;
+            }
+            let size = if version >= 4 {
+                ((tag[at + 4] as usize & 0x7f) << 21)
+                    | ((tag[at + 5] as usize & 0x7f) << 14)
+                    | ((tag[at + 6] as usize & 0x7f) << 7)
+                    | (tag[at + 7] as usize & 0x7f)
+            } else {
+                u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
+            };
+            let body = tag.get(at + 10..at + 10 + size)?;
+            if id == b"APIC" && body.len() > 4 {
+                let encoding = body[0];
+                if let Some(mime_end) = body[1..].iter().position(|b| *b == 0) {
+                    let mime = String::from_utf8_lossy(&body[1..1 + mime_end]).into_owned();
+                    let pic_type = body.get(2 + mime_end).copied().unwrap_or(0);
+                    let desc_start = 3 + mime_end;
+                    // Description is NUL-terminated (double NUL
+                    // for UTF-16 encodings 1/2).
+                    let data_start = if encoding == 1 || encoding == 2 {
+                        body[desc_start..]
+                            .windows(2)
+                            .position(|w| w == [0, 0])
+                            .map(|i| desc_start + i + 2)
+                    } else {
+                        body[desc_start..]
+                            .iter()
+                            .position(|b| *b == 0)
+                            .map(|i| desc_start + i + 1)
+                    };
+                    if let Some(start) = data_start {
+                        if let Some(art) = cover_from(&mime, &body[start..]) {
+                            if pic_type == 3 {
+                                return Some(art);
+                            }
+                            fallback.get_or_insert(art);
+                        }
+                    }
+                }
+            }
+            at += 10 + size;
+        }
+        return fallback;
+    }
+    if head.starts_with(b"fLaC") {
+        let mut at = 4usize;
+        let mut fallback: Option<CoverArt> = None;
+        while at + 4 <= head.len() {
+            let last = head[at] & 0x80 != 0;
+            let block_type = head[at] & 0x7f;
+            let len = ((head[at + 1] as usize) << 16)
+                | ((head[at + 2] as usize) << 8)
+                | head[at + 3] as usize;
+            let body = head.get(at + 4..at + 4 + len)?;
+            if block_type == 6 {
+                if let Some((pic_type, art)) = parse_flac_picture(body) {
+                    if pic_type == 3 {
+                        return Some(art);
+                    }
+                    fallback.get_or_insert(art);
+                }
+            }
+            at += 4 + len;
+            if last {
+                break;
+            }
+        }
+        return fallback;
+    }
+    if head.starts_with(b"OggS") {
+        if let Some(info) = crate::ogg::probe_ogg_head(head) {
+            if let Some(encoded) = info.tag("METADATA_BLOCK_PICTURE") {
+                if let Some(raw) = crabby_core::base64_decode(encoded.trim()) {
+                    return parse_flac_picture(&raw).map(|(_, art)| art);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Folder cover image next to the track (`cover.jpg`,
+/// `folder.png`, `front.jpg`, `albumart.jpg`, ...).
+fn folder_cover(path: &Path) -> Option<CoverArt> {
+    let dir = path.parent()?;
+    for stem in ["cover", "folder", "front", "albumart", "album"] {
+        for (ext, mime) in [
+            ("jpg", "image/jpeg"),
+            ("jpeg", "image/jpeg"),
+            ("png", "image/png"),
+            ("webp", "image/webp"),
+            ("gif", "image/gif"),
+            ("bmp", "image/bmp"),
+        ] {
+            let candidate = dir.join(format!("{stem}.{ext}"));
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                if let Some(art) = cover_from(mime, &bytes) {
+                    return Some(art);
+                }
+            }
+            // Case variants common on Windows rips.
+            let candidate = dir.join(format!("{}.{ext}", stem.to_ascii_uppercase()));
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                if let Some(art) = cover_from(mime, &bytes) {
+                    return Some(art);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `3:07`, `1:02:03`, or `--:--` when unknown.
@@ -475,6 +680,62 @@ mod tests {
             Some(MediaKind::Audio)
         );
         assert_eq!(classify_path(Path::new("/music/noext")), None);
+    }
+
+    #[test]
+    fn cover_art_id3_apic_and_flac_picture() {
+        // ID3v2.3 with one APIC (front cover, PNG bytes).
+        let png: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-body";
+        let mut apic = vec![0u8]; // latin1 encoding
+        apic.extend_from_slice(b"image/png\0");
+        apic.push(3); // front cover
+        apic.extend_from_slice(b"cover\0");
+        apic.extend_from_slice(png);
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"APIC");
+        tag.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+        tag.extend_from_slice(&[0, 0]);
+        tag.extend_from_slice(&apic);
+        let mut head = Vec::new();
+        head.extend_from_slice(b"ID3");
+        head.extend_from_slice(&[3, 0, 0]);
+        let size = tag.len();
+        head.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        head.extend_from_slice(&tag);
+        let art = extract_cover_art(&head).expect("APIC art");
+        assert_eq!(art.mime, "image/png");
+        assert_eq!(art.bytes, png);
+
+        // FLAC with a PICTURE block (type 3, JPEG).
+        let jpeg: &[u8] = b"\xff\xd8\xff\xe0fake-jpeg";
+        let mut pic = Vec::new();
+        pic.extend_from_slice(&3u32.to_be_bytes());
+        pic.extend_from_slice(&10u32.to_be_bytes());
+        pic.extend_from_slice(b"image/jpeg");
+        pic.extend_from_slice(&0u32.to_be_bytes()); // desc
+        pic.extend_from_slice(&[0; 16]); // w/h/depth/colors
+        pic.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        pic.extend_from_slice(jpeg);
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.push(0x86); // last block, type 6
+        flac.extend_from_slice(&[
+            ((pic.len() >> 16) & 0xff) as u8,
+            ((pic.len() >> 8) & 0xff) as u8,
+            (pic.len() & 0xff) as u8,
+        ]);
+        flac.extend_from_slice(&pic);
+        let art = extract_cover_art(&flac).expect("FLAC art");
+        assert_eq!(art.mime, "image/jpeg");
+        assert_eq!(art.bytes, jpeg);
+
+        // No art in plain data; linked APIC ("-->") rejected.
+        assert!(extract_cover_art(b"not audio at all").is_none());
     }
 
     #[test]

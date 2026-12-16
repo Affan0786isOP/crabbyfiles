@@ -109,8 +109,21 @@ pub fn provider_for_email(email: &str) -> Option<OAuthProvider> {
     match domain.as_str() {
         "gmail.com" | "googlemail.com" => Some(GOOGLE),
         "outlook.com" | "hotmail.com" | "live.com" | "msn.com" => Some(MICROSOFT),
-        d if d == "yahoo.com" || d.starts_with("yahoo.") || d == "ymail.com" => Some(YAHOO),
+        // yahoo.<tld> / yahoo.co.<tld> only: yahoo.evil.com and
+        // yahoo.com.evil.com are not Yahoo.
+        d if d == "ymail.com" || is_yahoo_domain(d) => Some(YAHOO),
         _ => None,
+    }
+}
+
+fn is_yahoo_domain(domain: &str) -> bool {
+    let labels: Vec<&str> = domain.split('.').collect();
+    match labels.as_slice() {
+        ["yahoo", tld] => tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()),
+        ["yahoo", "co", tld] | ["yahoo", "com", tld] => {
+            tld.len() == 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+        }
+        _ => false,
     }
 }
 
@@ -917,6 +930,9 @@ mod tests {
         assert_eq!(provider_for_email("a@outlook.com"), Some(MICROSOFT));
         assert_eq!(provider_for_email("a@yahoo.co.uk"), Some(YAHOO));
         assert_eq!(provider_for_email("a@example.com"), None);
+        assert_eq!(provider_for_email("a@yahoo.evil.com"), None);
+        assert_eq!(provider_for_email("a@yahoo.com.evil.com"), None);
+        assert_eq!(provider_for_email("a@notyahoo.com"), None);
         let initial = xoauth2_initial_response("demo@gmail.com", "token-1");
         let decoded = crate::base64_decode(&initial).unwrap();
         assert_eq!(

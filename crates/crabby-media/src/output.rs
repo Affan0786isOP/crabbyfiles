@@ -70,8 +70,21 @@ pub struct NullSink {
 
 impl Default for NullSink {
     fn default() -> Self {
+        // Name the actual missing piece per OS instead of
+        // implying a device search happened everywhere: only
+        // Linux has a native sink (ALSA direct) today; other
+        // platforms fall through the player-pipe detection.
+        let label = if cfg!(target_os = "linux") {
+            "Decode only - no audio device/pipe found"
+        } else if cfg!(target_os = "windows") {
+            "Decode only - WASAPI backend not implemented yet"
+        } else if cfg!(target_os = "macos") {
+            "Decode only - CoreAudio backend not implemented yet"
+        } else {
+            "Decode only - no audio backend for this platform yet"
+        };
         Self {
-            label: "Decode only - no audio device found".into(),
+            label: label.into(),
         }
     }
 }

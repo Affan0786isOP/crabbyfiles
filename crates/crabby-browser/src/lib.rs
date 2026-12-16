@@ -85,8 +85,8 @@ pub use engine::{
     set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, Combinator, ControlHit,
     ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FloatSide,
     FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
-    MediaQueryList, Offset, Paint, Position, PseudoClass, Selector, SimpleSelector, StyleRule,
-    StyleSheet, TrackSize, MAX_IMAGE_BYTES,
+    MediaQueryList, Offset, Paint, Position, PseudoClass, SelectOptionHit, Selector,
+    SimpleSelector, StyleRule, StyleSheet, TrackSize, MAX_IMAGE_BYTES,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,

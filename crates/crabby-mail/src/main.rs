@@ -343,7 +343,10 @@ impl App {
         self.setup = Some(SetupState {
             form,
             field: 1,
-            remember_keychain: self.vault.kind() == CredentialSourceKind::Keychain,
+            remember_keychain: matches!(
+                self.vault.kind(),
+                CredentialSourceKind::Keychain | CredentialSourceKind::OAuth
+            ),
         });
         self.search_focused = false;
     }
@@ -363,10 +366,11 @@ impl App {
     /// password never reaches the JSON store; saving alone does
     /// not claim Connected.
     fn save_setup(&mut self, sync_after: bool) {
+        let existing = self.account_id.clone();
+        let previous_email = self.account().map(|a| a.email.clone());
         let Some(state) = &mut self.setup else {
             return;
         };
-        let existing = self.account_id.clone();
         let remember_keychain = state.remember_keychain;
         match state.form.apply(
             &mut self.store,
@@ -381,17 +385,38 @@ impl App {
                     self.vault.set_session(password);
                 }
                 let mut keychain_note = String::new();
-                if remember_keychain && self.persist && self.vault.has_credential() {
+                if self.persist {
                     let email = self.account().map(|a| a.email.clone()).unwrap_or_default();
-                    match self
-                        .vault
-                        .remember_in_keychain(&SystemSecretStore::new(), &email)
-                    {
-                        Ok(()) => {
-                            keychain_note = " - remembered in OS keychain".into();
+                    // Email changed: the old address's stored
+                    // credential must not linger.
+                    if let Some(prev) = &previous_email {
+                        if !prev.eq_ignore_ascii_case(&email) {
+                            let _ = SessionVault::forget_all_in_keychain(
+                                &SystemSecretStore::new(),
+                                prev,
+                            );
                         }
-                        Err(e) => {
-                            keychain_note = format!(" - keychain unavailable, session only ({e})");
+                    }
+                    if remember_keychain && !self.vault.has_credential() {
+                        keychain_note =
+                            " - nothing to remember yet (enter a password first)".into();
+                    } else {
+                        // Opting out deletes previously stored
+                        // entries; it used to leave them for the
+                        // next launch to silently load.
+                        match self.vault.apply_keychain_choice(
+                            &SystemSecretStore::new(),
+                            &email,
+                            remember_keychain,
+                        ) {
+                            Ok(note) => keychain_note = note,
+                            Err(e) => {
+                                keychain_note = if remember_keychain {
+                                    format!(" - keychain unavailable, session only ({e})")
+                                } else {
+                                    format!(" - could not remove keychain entry ({e})")
+                                };
+                            }
                         }
                     }
                 }
@@ -668,6 +693,12 @@ impl App {
                 self.oauth_rx = None;
                 self.oauth_cancel = None;
                 let existing = self.account_id.clone();
+                let previous_email = self.account().map(|a| a.email.clone());
+                let remember_keychain = self
+                    .setup
+                    .as_ref()
+                    .map(|state| state.remember_keychain)
+                    .unwrap_or(false);
                 match apply_oauth_account(
                     &mut self.store,
                     Some(&existing),
@@ -678,18 +709,32 @@ impl App {
                     Ok(account_id) => {
                         self.account_id = account_id;
                         self.vault.set_oauth(provider, client_id, tokens, false);
-                        let note;
-                        match self
-                            .vault
-                            .remember_in_keychain(&SystemSecretStore::new(), &email)
-                        {
-                            Ok(()) => note = " - refresh token in OS keychain".into(),
-                            Err(e) => {
-                                note = format!(
-                                    " - keychain unavailable, sign-in held for this session ({e})"
-                                )
+                        // Only store the refresh token when the
+                        // user opted in; this used to always
+                        // write it to the keychain.
+                        let note = if self.persist {
+                            if let Some(prev) = &previous_email {
+                                if !prev.eq_ignore_ascii_case(&email) {
+                                    let _ = SessionVault::forget_all_in_keychain(
+                                        &SystemSecretStore::new(),
+                                        prev,
+                                    );
+                                }
                             }
-                        }
+                            match self.vault.apply_keychain_choice(
+                                &SystemSecretStore::new(),
+                                &email,
+                                remember_keychain,
+                            ) {
+                                Ok(note) if !note.is_empty() => note,
+                                Ok(_) => " - sign-in held for this session only".to_string(),
+                                Err(e) => format!(
+                                    " - keychain unavailable, sign-in held for this session ({e})"
+                                ),
+                            }
+                        } else {
+                            String::new()
+                        };
                         self.setup = None;
                         self.folder_id = self
                             .store
@@ -2936,23 +2981,6 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
         }
     }
-    // Section captions above the server rows.
-    text.draw_bold(
-        p,
-        "Incoming (IMAP)",
-        fields[2].x() + 2.0,
-        fields[2].y() - 30.0,
-        12.5,
-        t.text,
-    );
-    text.draw_bold(
-        p,
-        "Outgoing (SMTP)",
-        fields[5].x() + 2.0,
-        fields[5].y() - 30.0,
-        12.5,
-        t.text,
-    );
     for (i, r) in tls_btns.iter().enumerate() {
         let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
         button(
