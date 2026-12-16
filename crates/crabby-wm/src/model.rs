@@ -1611,6 +1611,28 @@ mod tests {
     }
 
     #[test]
+    fn snap_layout_previews_tile_without_overlap() {
+        // Snap Assist thumbnails draw these rects: every layout
+        // must partition the work area, never overlap, and stay
+        // inside it, at desktop and small-laptop sizes alike.
+        for area in [Geo::new(0, 0, 1920, 1040), Geo::new(0, 0, 1280, 720)] {
+            for layout in SnapLayout::ALL {
+                let rects = layout.rects(area, 12);
+                assert_eq!(rects.len(), layout.zones().len(), "{}", layout.label());
+                assert!(!overlaps(&rects), "{} overlaps", layout.label());
+                for r in &rects {
+                    assert!(r.x >= area.x && r.y >= area.y, "{} escapes", layout.label());
+                    assert!(r.right() <= area.right() && r.bottom() <= area.bottom());
+                    assert!(r.w > 100 && r.h > 100, "{} zone too small", layout.label());
+                }
+            }
+        }
+        // Main + side is asymmetric: main zone wider than side.
+        let rects = SnapLayout::MainAndSide.rects(area(), 10);
+        assert!(rects[0].w > rects[1].w * 3 / 2);
+    }
+
+    #[test]
     fn state_machine_transitions_and_restore() {
         let mut wm = Wm::new();
         let ws = wm.workspaces[0].id;

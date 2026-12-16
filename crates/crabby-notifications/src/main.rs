@@ -58,6 +58,7 @@ struct App {
     toast: Option<u64>,
     scroll: f32,
     test_counter: usize,
+    collapsed_groups: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -129,6 +130,7 @@ impl App {
             toast,
             scroll: 0.0,
             test_counter: 0,
+            collapsed_groups: std::collections::HashSet::new(),
         }
     }
 
@@ -248,6 +250,12 @@ impl App {
         if let Some(t) = id.strip_prefix("theme:") {
             if let Some(kind) = chrome::theme_from_str(t) {
                 self.kind = kind;
+            }
+            return;
+        }
+        if let Some(app_id) = id.strip_prefix("toggle-group:") {
+            if !self.collapsed_groups.remove(app_id) {
+                self.collapsed_groups.insert(app_id.to_string());
             }
             return;
         }
@@ -572,7 +580,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.demo {
         let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 18.0;
+        let cw = text.width(label, 11.0) + 42.0;
         let unread_w = if unread > 0 {
             text.width(&format!("{unread} unread"), 11.5) + 28.0
         } else {
@@ -864,7 +872,19 @@ fn draw_inbox(
     let group_h = 34.0;
     let total: f32 = groups
         .iter()
-        .map(|g| group_h + g.notification_ids.len() as f32 * (card_h + 8.0) + 10.0)
+        .map(|g| {
+            let shown = g
+                .visible_ids(app.collapsed_groups.contains(&g.app_id))
+                .len();
+            group_h
+                + shown as f32 * (card_h + 8.0)
+                + if shown < g.notification_ids.len() {
+                    24.0
+                } else {
+                    0.0
+                }
+                + 10.0
+        })
         .sum();
     app.scroll = app.scroll.clamp(0.0, (total - h).max(0.0));
     p.push_clip(Rect::new(lx - 4.0, y - 4.0, lw + 8.0, h + 8.0));
@@ -899,6 +919,42 @@ fn draw_inbox(
                     CRAB,
                 );
             }
+            // Collapse/expand chevron on the group header.
+            let collapsed = app.collapsed_groups.contains(&group.app_id);
+            if group.notification_ids.len() > 1 {
+                let chev = Rect::new(lx + lw - 112.0, cy + 2.0, 28.0, 26.0);
+                let c = chev.center();
+                let ink = pal.muted;
+                if collapsed {
+                    p.line(
+                        Point::new(c.x - 3.0, c.y - 5.0),
+                        Point::new(c.x + 4.0, c.y),
+                        1.8,
+                        ink,
+                    );
+                    p.line(
+                        Point::new(c.x + 4.0, c.y),
+                        Point::new(c.x - 3.0, c.y + 5.0),
+                        1.8,
+                        ink,
+                    );
+                } else {
+                    p.line(
+                        Point::new(c.x - 5.0, c.y - 3.0),
+                        Point::new(c.x, c.y + 4.0),
+                        1.8,
+                        ink,
+                    );
+                    p.line(
+                        Point::new(c.x, c.y + 4.0),
+                        Point::new(c.x + 5.0, c.y - 3.0),
+                        1.8,
+                        ink,
+                    );
+                }
+                app.hits
+                    .push(chev, format!("toggle-group:{}", group.app_id));
+            }
             let clear_r = Rect::new(lx + lw - 76.0, cy + 2.0, 76.0, 26.0);
             chrome::button(
                 text,
@@ -916,7 +972,9 @@ fn draw_inbox(
             }
         }
         cy += group_h;
-        for nid in &group.notification_ids {
+        let collapsed = app.collapsed_groups.contains(&group.app_id);
+        let shown_ids: &[u64] = group.visible_ids(collapsed);
+        for nid in shown_ids {
             let Some(n) = app.center.get(*nid).cloned() else {
                 continue;
             };
@@ -924,6 +982,27 @@ fn draw_inbox(
                 draw_notification_card(app, text, p, &n, lx, cy, lw, card_h, pal, glass, now);
             }
             cy += card_h + 8.0;
+        }
+        if collapsed && group.notification_ids.len() > 1 {
+            let label = format!("+{} more from {}", group.hidden_count(true), group.app_name);
+            let pill_w = text.width(&label, 11.5) + 28.0;
+            let pill = Rect::new(lx + 18.0, cy - 4.0, pill_w, 22.0);
+            if pill.y() < y + h {
+                p.rounded_rect(pill, 11.0, pal.chip);
+                p.border(pill, 11.0, 1.0, pal.border);
+                text.draw_center(
+                    p,
+                    &label,
+                    pill.center().x,
+                    pill.y() + 15.5,
+                    11.5,
+                    pal.muted,
+                    false,
+                );
+                app.hits
+                    .push(pill, format!("toggle-group:{}", group.app_id));
+            }
+            cy += 24.0;
         }
         cy += 10.0;
     }
@@ -1019,7 +1098,7 @@ fn draw_notification_card(
     let fy = y + h - 34.0;
     let mut bx = tx;
     for action in n.actions.iter().take(2) {
-        let bw = (text.width(&action.label, 12.0) + 24.0).min(190.0);
+        let bw = (text.width(&action.label, 12.0) + 40.0).min(210.0);
         let br = Rect::new(bx, fy, bw, 26.0);
         chrome::button(
             text,
@@ -1050,7 +1129,7 @@ fn draw_notification_card(
         ("Snooze 15m", format!("snooze:{}", n.id)),
         ("Details", format!("details:{}", n.id)),
     ] {
-        let bw = text.width(label, 12.0) + 22.0;
+        let bw = text.width(label, 12.0) + 40.0;
         rx -= bw;
         let br = Rect::new(rx, fy, bw, 26.0);
         let style = if label == "Dismiss" {
@@ -1423,7 +1502,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     let fy = y + th - 32.0;
     let mut bx = x + 16.0;
     if let Some(action) = n.actions.first() {
-        let bw = text.width(&action.label, 12.0) + 24.0;
+        let bw = text.width(&action.label, 12.0) + 40.0;
         let br = Rect::new(bx, fy, bw, 24.0);
         chrome::button(
             text,
@@ -1438,7 +1517,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
         app.hits.push(br, format!("action:{}:{}", n.id, action.id));
         bx += bw + 8.0;
     }
-    let open = Rect::new(bx, fy, 74.0, 24.0);
+    let open = Rect::new(bx, fy, text.width("Open", 12.0) + 40.0, 24.0);
     chrome::button(
         text,
         p,
@@ -1451,7 +1530,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     );
     app.hits.push(open, format!("toast-open:{}", n.id));
     let snooze_label = "Snooze";
-    let sw = text.width(snooze_label, 12.0) + 24.0;
+    let sw = text.width(snooze_label, 12.0) + 40.0;
     let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 24.0);
     chrome::button(
         text,
@@ -1547,7 +1626,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let ay = y + dh - 104.0;
             let mut bx = x + 28.0;
             for action in n.actions.iter().take(3) {
-                let bw = (text.width(&action.label, 12.5) + 28.0).min(210.0);
+                let bw = (text.width(&action.label, 12.5) + 42.0).min(230.0);
                 let br = Rect::new(bx, ay, bw, 34.0);
                 chrome::button(
                     text,
@@ -1579,7 +1658,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
                 ("Snooze 15m", "dialog-snooze:15"),
                 ("Snooze 1h", "dialog-snooze:60"),
             ] {
-                let bw = text.width(label, 12.5) + 24.0;
+                let bw = text.width(label, 12.5) + 42.0;
                 let br = Rect::new(bx, by, bw, 36.0);
                 chrome::button(
                     text,
@@ -1710,7 +1789,7 @@ fn confirm_dialog(
     let by = y + dh - 58.0;
     let mut bx = x + dw - 28.0;
     for (label, id, style) in buttons.iter().rev() {
-        let bw = text.width(label, 12.5) + 28.0;
+        let bw = text.width(label, 12.5) + 42.0;
         bx -= bw;
         let br = Rect::new(bx, by, bw, 38.0);
         chrome::button(
