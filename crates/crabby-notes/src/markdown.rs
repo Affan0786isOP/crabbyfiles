@@ -4,7 +4,8 @@
 //! bullet / ordered / checkbox list items (with indent depth),
 //! fenced code, block quotes and horizontal rules. Supported
 //! inline spans: `**bold**`, `*italic*` / `_italic_`, `` `code` ``,
-//! `~~strike~~` and `[label](url)`. Anything unrecognised degrades
+//! `~~strike~~`, `[label](url)` and wiki links `[[Title]]` /
+//! `[[Title|alias]]` (link target `note:Title`). Anything unrecognised degrades
 //! to literal paragraph text, so no user content is ever dropped.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,6 +151,36 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
                     }
                     i = end + 1;
                     continue;
+                }
+            }
+        }
+        // [[Title]] / [[Title|alias]] / [[Title#Heading]]
+        if c == '[' && chars.get(i + 1) == Some(&'[') {
+            if let Some(end) = find(i + 2, &[']', ']']) {
+                if end > i + 2 {
+                    let inner = slice(i + 2, end);
+                    let (target_part, alias) = match inner.split_once('|') {
+                        Some((t, a)) => (t, Some(a.trim().to_string())),
+                        None => (inner.as_str(), None),
+                    };
+                    let target = target_part
+                        .split('#')
+                        .next()
+                        .unwrap_or(target_part)
+                        .trim()
+                        .to_string();
+                    if !target.is_empty() {
+                        flush(&mut spans, &mut buf);
+                        spans.push(Span {
+                            text: alias
+                                .filter(|a| !a.is_empty())
+                                .unwrap_or_else(|| target.clone()),
+                            link: Some(format!("note:{target}")),
+                            ..Span::default()
+                        });
+                        i = end + 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -410,6 +441,26 @@ pub fn excerpt(src: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_links_render_as_note_links() {
+        let spans = parse_inline("See [[Beta]] and [[Beta|the beta note]] plus [[Beta#Setup]].");
+        let links: Vec<(&str, &str)> = spans
+            .iter()
+            .filter_map(|s| s.link.as_deref().map(|l| (s.text.as_str(), l)))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                ("Beta", "note:Beta"),
+                ("the beta note", "note:Beta"),
+                ("Beta", "note:Beta"),
+            ]
+        );
+        // Unterminated stays literal; code span stays code.
+        assert!(parse_inline("[[open").iter().all(|s| s.link.is_none()));
+        assert!(parse_inline("`[[Beta]]`")[0].code);
+    }
 
     #[test]
     fn headings_lists_and_checkboxes() {

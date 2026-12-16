@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use crabby_notes::markdown::Block;
 use crabby_notes::{
-    demo_store, encode_png_argb, export_note_markdown, load_store, now_unix, parse_markdown,
-    relative_date, save_store, slugify, Id, SearchIndex, Span, Store, View,
+    demo_store, encode_png_argb, export_note_markdown, link_summary, load_store, now_unix,
+    parse_markdown, related_notes, relative_date, save_store, slugify, Id, SearchIndex, Span,
+    Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -1588,11 +1589,14 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     } else {
         44.0
     };
+    // Link-graph strip (wiki links / backlinks / related) is
+    // always reserved so the body never jumps when it appears.
+    let link_h = 38.0;
     let body_rect = Rect::new(
         l.editor.x(),
         body_top,
         l.editor.width(),
-        (l.editor.bottom() - body_top - attach_h).max(40.0),
+        (l.editor.bottom() - body_top - attach_h - link_h).max(40.0),
     );
     p.push_clip(body_rect);
     let mut y = body_top + 8.0 - app.editor_scroll;
@@ -1615,6 +1619,19 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         );
     }
     p.pop_clip();
+
+    // Link strip: outgoing/backlink counts + top related note.
+    {
+        let strip = Rect::new(x, l.editor.bottom() - attach_h - link_h + 4.0, content_w, 30.0);
+        p.rounded_rect(strip, 8.0, pal.chip);
+        p.fill_rect(Rect::new(strip.x(), strip.y() + 6.0, 3.0, 18.0), CRAB);
+        let mut label = link_summary(&app.store, note.id);
+        if let Some(rel) = related_notes(&app.store, note.id, 1).first() {
+            label += &format!("  ·  Related: {}", rel.title);
+        }
+        let label = text.fit(&label, 12.0, strip.width() - 28.0);
+        text.draw(p, &label, strip.x() + 14.0, strip.center().y + 4.0, 12.0, pal.ink);
+    }
 
     // Attachments footer (metadata model; files live beside the store).
     if !note.attachments.is_empty() {

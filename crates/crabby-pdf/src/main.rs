@@ -23,8 +23,9 @@ use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    bake_annotations, AnnotationStore, BakeMode, Document, HighlightColor, PageRect, PrintSettings,
-    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode,
+    bake_annotations, breadcrumb, outline_rows, section_progress, AnnotationStore, BakeMode,
+    Document, HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions, SearchSession,
+    ViewState, ZoomMode,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -739,8 +740,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         app.status.clone()
     };
-    let left = text.fit(&left, 12.0, (w - 460.0).max(80.0));
+    let left = text.fit(&left, 12.0, (w - 700.0).max(80.0));
     text.draw(&mut p, &left, 12.0, h - 9.0, 12.0, t.text_muted);
+    // Outline breadcrumb for the current page (section path +
+    // progress inside the section), centred in the status bar.
+    {
+        let rows = outline_rows(app.doc.outline(), app.doc.page_count());
+        if let Some(crumb) = breadcrumb(&rows, app.view.page) {
+            let mut label = crumb;
+            if let Some((at, total)) = section_progress(&rows, app.view.page) {
+                if total > 1 {
+                    label += &format!("  ·  {at} of {total} in section");
+                }
+            }
+            let label = text.fit(&label, 12.0, 340.0);
+            let lw = text.width(&label, 12.0);
+            let cx = (w - lw) / 2.0;
+            p.circle(Point::new(cx - 12.0, h - status_h() / 2.0), 3.5, CRAB);
+            text.draw(&mut p, &label, cx, h - 9.0, 12.0, t.text);
+        }
+    }
     let right = format!(
         "{} - {} annotation(s){} - {}",
         app.view.zoom.label(),

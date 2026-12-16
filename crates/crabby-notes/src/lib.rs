@@ -10,6 +10,7 @@
 //! (foundation/platform/render/text/ui path crates).
 
 pub mod agent;
+pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod persist;
@@ -20,6 +21,11 @@ pub mod sync;
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     NoteSummary, SearchHit as AgentSearchHit,
+};
+pub use links::{
+    backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
+    parse_wiki_links, related_notes, resolve_title, Backlink, RelatedNote, Resolution,
+    ResolvedLink, WikiLink,
 };
 pub use markdown::{parse_inline, parse_markdown, Block, Span};
 pub use model::{
