@@ -9,7 +9,7 @@
 //! tamper-evident audit log.
 //!
 //!   crabby-security [--theme light|dark|glass]
-//!   crabby-security --render out.png [--page overview|scan|privacy|agent]
+//!   crabby-security --render out.png [--page overview|scan|privacy|agent|vault]
 //!   crabby-security --once | --json | --hash FILE | --scan FILE
 //! Env equivalents: CRABBY_SEC_THEME, CRABBY_SEC_RENDER.
 
@@ -147,15 +147,23 @@ enum Page {
     Scan,
     Privacy,
     Agent,
+    Vault,
 }
 impl Page {
-    const ALL: [Page; 4] = [Page::Overview, Page::Scan, Page::Privacy, Page::Agent];
+    const ALL: [Page; 5] = [
+        Page::Overview,
+        Page::Scan,
+        Page::Privacy,
+        Page::Agent,
+        Page::Vault,
+    ];
     fn label(self) -> &'static str {
         match self {
             Page::Overview => "Overview",
             Page::Scan => "Scan & quarantine",
             Page::Privacy => "Privacy",
             Page::Agent => "Agent API & audit",
+            Page::Vault => "Vault & sign-in",
         }
     }
     fn from_id(s: &str) -> Page {
@@ -163,6 +171,7 @@ impl Page {
             "scan" => Page::Scan,
             "privacy" => Page::Privacy,
             "agent" => Page::Agent,
+            "vault" => Page::Vault,
             _ => Page::Overview,
         }
     }
@@ -190,6 +199,13 @@ struct App {
     /// persisted state failed verification and must not be
     /// overwritten until the user investigates).
     state_dir: Option<std::path::PathBuf>,
+    /// Locked-vault header read from the state dir, if a vault
+    /// file exists there. Header only: no password is asked for
+    /// and nothing is decrypted to show this page.
+    vault_header: Option<Result<vault::VaultHeader, String>>,
+    /// Last password from the generator card (in memory only,
+    /// never persisted).
+    generated_password: Option<String>,
 }
 
 impl App {
@@ -223,6 +239,17 @@ impl App {
             &report.hostname,
             "session audit started; agent scopes deny-by-default unless granted",
         );
+        let vault_header = state_dir.as_ref().and_then(|dir| {
+            let path = dir.join("vault.crabvault");
+            if !path.exists() {
+                return None;
+            }
+            Some(
+                vault::load_sealed(&path)
+                    .and_then(|bytes| vault::parse_header(&bytes))
+                    .map_err(|e| e.to_string()),
+            )
+        });
         Self {
             theme,
             page: Page::Overview,
@@ -239,6 +266,8 @@ impl App {
             }),
             dialog: None,
             state_dir,
+            vault_header,
+            generated_password: None,
         }
     }
     /// Persist privacy/policy/quarantine/audit after a mutation.
@@ -419,7 +448,7 @@ impl App {
 // ---------- layout ----------
 struct Layout {
     sidebar: Rect,
-    nav: [Rect; 4],
+    nav: [Rect; 5],
     content: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
@@ -434,6 +463,7 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(16.0, 168.0, 204.0, 44.0),
         Rect::new(16.0, 218.0, 204.0, 44.0),
         Rect::new(16.0, 268.0, 204.0, 44.0),
+        Rect::new(16.0, 318.0, 204.0, 44.0),
     ];
     let content = Rect::new(260.0, 0.0, w - 260.0 - 24.0, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
@@ -621,6 +651,38 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
                 Color::WHITE,
             );
         }
+        Category::KernelHardening => {
+            // CPU chip: body + pins + core.
+            for i in -1..=1 {
+                let o = i as f32 * 7.0;
+                p.line(
+                    Point::new(cx + o, cy - 14.0),
+                    Point::new(cx + o, cy - 10.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx + o, cy + 10.0),
+                    Point::new(cx + o, cy + 14.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx - 14.0, cy + o),
+                    Point::new(cx - 10.0, cy + o),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx + 10.0, cy + o),
+                    Point::new(cx + 14.0, cy + o),
+                    2.2,
+                    color,
+                );
+            }
+            p.rounded_rect(Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), 3.0, color);
+            p.rounded_rect(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 2.0, Color::WHITE);
+        }
         Category::MalwareScan => {
             icon_shield(p, cx, cy, 13.0, color);
             p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
@@ -639,6 +701,7 @@ fn icon_nav(p: &mut Painter, page: Page, cx: f32, cy: f32, color: Color) {
         Page::Scan => icon_category(p, Category::MalwareScan, cx, cy, color),
         Page::Privacy => icon_category(p, Category::DiskEncryption, cx, cy, color),
         Page::Agent => icon_category(p, Category::AgentApi, cx, cy, color),
+        Page::Vault => icon_category(p, Category::DiskEncryption, cx, cy, color),
     }
 }
 
@@ -860,6 +923,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             "Crabby privacy promises and toggles. System settings are labeled as models."
         }
         Page::Agent => "Deny-by-default agent scopes. Every decision lands in the audit log.",
+        Page::Vault => {
+            "Encrypted password vault, authenticator codes and passkeys, honestly labeled."
+        }
     };
     text.draw(&mut p, sub, l.content.x() + 1.0, 62.0, 13.0, t.text_muted);
 
@@ -902,6 +968,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         Page::Scan => draw_scan(app, text, &mut p, &l),
         Page::Privacy => draw_privacy(app, text, &mut p, &l),
         Page::Agent => draw_agent(app, text, &mut p, &l),
+        Page::Vault => draw_vault(app, text, &mut p, &l),
     }
 
     // Footer status.
@@ -1577,6 +1644,336 @@ fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
     )
 }
 
+// ---------- vault & sign-in page ----------
+
+struct VaultLayout {
+    vault_card: Rect,
+    create_btn: Rect,
+    unlock_btn: Rect,
+    totp_card: Rect,
+    passkey_card: Rect,
+    passkey_btn: Rect,
+    generator_card: Rect,
+    generate_btn: Rect,
+}
+
+fn vault_layout(l: &Layout) -> VaultLayout {
+    let c = l.content;
+    let vault_card = Rect::new(c.x(), 84.0, c.width(), 196.0);
+    let half = (c.width() - 16.0) / 2.0;
+    let totp_card = Rect::new(c.x(), 296.0, half, 232.0);
+    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, 232.0);
+    let generator_card = Rect::new(c.x(), 544.0, c.width(), 168.0);
+    VaultLayout {
+        create_btn: Rect::new(
+            vault_card.x() + 24.0,
+            vault_card.bottom() - 64.0,
+            196.0,
+            44.0,
+        ),
+        unlock_btn: Rect::new(
+            vault_card.x() + 236.0,
+            vault_card.bottom() - 64.0,
+            196.0,
+            44.0,
+        ),
+        passkey_btn: Rect::new(
+            passkey_card.x() + 24.0,
+            passkey_card.bottom() - 64.0,
+            196.0,
+            44.0,
+        ),
+        generate_btn: Rect::new(
+            generator_card.right() - 24.0 - 220.0,
+            generator_card.bottom() - 64.0,
+            220.0,
+            44.0,
+        ),
+        vault_card,
+        totp_card,
+        passkey_card,
+        generator_card,
+    }
+}
+
+fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let vl = vault_layout(l);
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+
+    // ---- password vault card ----
+    let card = vl.vault_card;
+    panel(app, p, card, t.radius_lg);
+    icon_category(
+        p,
+        Category::DiskEncryption,
+        card.x() + 40.0,
+        card.y() + 40.0,
+        accent,
+    );
+    text.draw(
+        p,
+        "Password vault",
+        card.x() + 72.0,
+        card.y() + 36.0,
+        18.0,
+        t.text,
+    );
+    let (pill_label, pill_color) = match &app.vault_header {
+        Some(Ok(_)) => ("Locked", AMBER),
+        Some(Err(_)) => ("Unreadable file", RED),
+        None => ("No vault yet", GREY),
+    };
+    pill(
+        text,
+        p,
+        pill_label,
+        card.right() - 24.0,
+        card.y() + 32.0,
+        pill_color,
+    );
+    let body = match &app.vault_header {
+        Some(Ok(header)) => format!(
+            "A sealed vault file exists in the Security Center state folder ({}). It stays locked: this page read only the header, asked for no password and decrypted nothing. Key derivation: {}.{}",
+            human_bytes(header.file_len as u64),
+            header.kdf_label(),
+            if header.needs_rehash() {
+                " Its work factor is below today's default and will be upgraded after the next unlock."
+            } else {
+                ""
+            }
+        ),
+        Some(Err(e)) => format!(
+            "A vault file exists but its header could not be read ({e}). It was left untouched; investigate before creating a new vault over it."
+        ),
+        None => "No vault file exists yet. When created, entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
+    };
+    for (i, line) in text
+        .wrap(&body, 13.0, card.width() - 96.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            card.x() + 72.0,
+            card.y() + 60.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    text.draw(
+        p,
+        &text.fit(
+            "ChaCha20-Poly1305 AEAD  ·  PBKDF2-HMAC-SHA256, 600,000 iterations  ·  128-bit salt  ·  fresh nonce per save  ·  auto-lock 5 min",
+            12.5,
+            card.width() - 48.0,
+        ),
+        card.x() + 24.0,
+        card.bottom() - 76.0,
+        12.5,
+        t.text_faint,
+    );
+    button(app, text, p, vl.create_btn, "Create vault", true, true);
+    button(app, text, p, vl.unlock_btn, "Unlock vault", false, true);
+    text.draw(
+        p,
+        &text.fit(
+            "Password entry in this window is not wired yet.",
+            12.5,
+            card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
+        ),
+        vl.unlock_btn.right() + 20.0,
+        vl.unlock_btn.center().y + 4.5,
+        12.5,
+        t.text_faint,
+    );
+
+    // ---- TOTP card (live RFC 6238 test vector, labeled) ----
+    let card = vl.totp_card;
+    panel(app, p, card, t.radius_lg);
+    text.draw(
+        p,
+        "Authenticator codes",
+        card.x() + 24.0,
+        card.y() + 36.0,
+        17.0,
+        t.text,
+    );
+    pill(
+        text,
+        p,
+        "TOTP · RFC 6238",
+        card.right() - 24.0,
+        card.y() + 32.0,
+        BLUE,
+    );
+    // The RFC 6238 Appendix B SHA-256 test secret, computed live.
+    // It is a published test vector, not anyone's account.
+    let now = now_unix();
+    let code = totp::totp_at(
+        b"12345678901234567890123456789012",
+        now,
+        30,
+        8,
+        totp::TotpAlgorithm::Sha256,
+    )
+    .unwrap_or_else(|_| "--------".into());
+    let grouped = format!("{} {}", &code[..4], &code[4..]);
+    text.draw(p, &grouped, card.x() + 24.0, card.y() + 92.0, 38.0, t.text);
+    let remaining = totp::seconds_remaining(now, 30);
+    let bar = Rect::new(card.x() + 24.0, card.y() + 108.0, card.width() - 48.0, 8.0);
+    p.rounded_rect(bar, 4.0, t.control);
+    let frac = remaining as f32 / 30.0;
+    p.rounded_rect(
+        Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(8.0), 8.0),
+        4.0,
+        accent,
+    );
+    text.draw(
+        p,
+        &format!("New code in {remaining}s · SHA-256, 8 digits, 30s period"),
+        card.x() + 24.0,
+        card.y() + 140.0,
+        12.5,
+        t.text_muted,
+    );
+    for (i, line) in text
+        .wrap(
+            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-256/SHA-512 supported; SHA-1 not yet (no audited SHA-1 in tree).",
+            12.5,
+            card.width() - 48.0,
+            4,
+        )
+        .iter()
+        .enumerate()
+    {
+        text.draw(p, line, card.x() + 24.0, card.y() + 164.0 + i as f32 * 18.0, 12.5, t.text_faint);
+    }
+
+    // ---- passkeys card (honest stub) ----
+    let card = vl.passkey_card;
+    panel(app, p, card, t.radius_lg);
+    icon_category(
+        p,
+        Category::Account,
+        card.x() + 40.0,
+        card.y() + 36.0,
+        accent,
+    );
+    text.draw(
+        p,
+        "Passkeys",
+        card.x() + 72.0,
+        card.y() + 36.0,
+        17.0,
+        t.text,
+    );
+    pill(
+        text,
+        p,
+        "Not available yet",
+        card.right() - 24.0,
+        card.y() + 32.0,
+        GREY,
+    );
+    for (i, line) in text
+        .wrap(
+            "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. There is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android) and assertion signature verification is not implemented, so passkey sign-in cannot succeed or be faked here.",
+            12.5,
+            card.width() - 48.0,
+            5,
+        )
+        .iter()
+        .enumerate()
+    {
+        text.draw(p, line, card.x() + 24.0, card.y() + 66.0 + i as f32 * 18.0, 12.5, t.text_muted);
+    }
+    text.draw(
+        p,
+        &text.fit(
+            "Planned: ES256 / EdDSA · discoverable · user verification",
+            12.5,
+            card.width() - 48.0,
+        ),
+        card.x() + 24.0,
+        card.bottom() - 76.0,
+        12.5,
+        t.text_faint,
+    );
+    button(app, text, p, vl.passkey_btn, "Add a passkey", false, true);
+
+    // ---- generator card (real, OS RNG) ----
+    let card = vl.generator_card;
+    panel(app, p, card, t.radius_lg);
+    text.draw(
+        p,
+        "Password generator",
+        card.x() + 24.0,
+        card.y() + 36.0,
+        17.0,
+        t.text,
+    );
+    let opts = vault::GeneratorOptions::default();
+    pill(
+        text,
+        p,
+        &format!(
+            "~{:.0} bits of entropy",
+            vault::generator_entropy_bits(&opts)
+        ),
+        card.right() - 24.0,
+        card.y() + 32.0,
+        GREEN,
+    );
+    let field = Rect::new(card.x() + 24.0, card.y() + 52.0, card.width() - 48.0, 48.0);
+    p.rounded_rect(field, 10.0, t.control);
+    p.border(field, 10.0, 1.0, t.border);
+    match &app.generated_password {
+        Some(password) => {
+            text.draw(
+                p,
+                &text.fit(password, 19.0, field.width() - 32.0),
+                field.x() + 16.0,
+                field.center().y + 7.0,
+                19.0,
+                t.text,
+            );
+        }
+        None => {
+            text.draw(
+                p,
+                "Generate a 20-character password (lower, upper, digits, symbols).",
+                field.x() + 16.0,
+                field.center().y + 5.0,
+                14.0,
+                t.text_faint,
+            );
+        }
+    }
+    text.draw(
+        p,
+        &text.fit(
+            "Drawn from the OS random source with rejection sampling. Generated locally, never stored or sent.",
+            12.5,
+            vl.generate_btn.x() - 20.0 - (card.x() + 24.0),
+        ),
+        card.x() + 24.0,
+        vl.generate_btn.center().y + 4.5,
+        12.5,
+        t.text_faint,
+    );
+    button(
+        app,
+        text,
+        p,
+        vl.generate_btn,
+        "Generate password",
+        true,
+        true,
+    );
+}
+
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     // Scrim + fully opaque dialog (never glass-translucent: text
@@ -1741,6 +2138,38 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     app.toggle_scope(scope);
                     return;
                 }
+            }
+        }
+        Page::Vault => {
+            let vl = vault_layout(&l);
+            if vl.generate_btn.contains(pt) {
+                let opts = vault::GeneratorOptions::default();
+                match vault::generate_password(&opts, &mut vault::OsRandom) {
+                    Ok(password) => {
+                        app.generated_password = Some(password);
+                        app.status =
+                            "Generated locally from the OS random source. Not stored anywhere."
+                                .into();
+                    }
+                    Err(e) => {
+                        app.dialog = Some(Dialog::Info {
+                            title: "Generator unavailable".into(),
+                            body: format!(
+                                "The OS random source could not be read ({e}), so no password was generated. Crabby will not fall back to a predictable generator."
+                            ),
+                        });
+                    }
+                }
+            } else if vl.create_btn.contains(pt) || vl.unlock_btn.contains(pt) {
+                app.dialog = Some(Dialog::Info {
+                    title: "Vault password entry not wired yet".into(),
+                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, PBKDF2-HMAC-SHA256 at 600,000 iterations, fresh salt and nonce, auto-lock, health checks). What is missing is the master-password entry UI in this window, so creating or unlocking a vault from here is not offered yet rather than simulated.".into(),
+                });
+            } else if vl.passkey_btn.contains(pt) {
+                app.dialog = Some(Dialog::Info {
+                    title: "Passkeys not available yet".into(),
+                    body: "The WebAuthn ceremony model, credential registry and clone detection are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) and assertion signature verification is not implemented. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
+                });
             }
         }
     }
@@ -1923,6 +2352,7 @@ fn main() {
                 Key::Char('2') => app.page = Page::Scan,
                 Key::Char('3') => app.page = Page::Privacy,
                 Key::Char('4') => app.page = Page::Agent,
+                Key::Char('5') => app.page = Page::Vault,
                 Key::Char('r') | Key::F(5) => app.refresh(),
                 _ => dirty = false,
             },

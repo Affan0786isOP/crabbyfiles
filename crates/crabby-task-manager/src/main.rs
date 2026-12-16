@@ -4,7 +4,7 @@
 //! and swap, and a sortable/searchable process table with guarded
 //! End task (SIGTERM) / Force kill (SIGKILL).
 //!
-//!   crabby-task-manager [--theme light|dark|glass]
+//!   crabby-task-manager [--theme light|dark|glass] [--tab processes|performance|resource]
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
@@ -137,10 +137,13 @@ struct App {
     status: String,
     confirm: Option<(u32, KillSignal)>,
     last_refresh: Instant,
+    tab: TabChoice,
+    resources: ResourceTracker,
+    res_snap: ResourceSnapshot,
 }
 
 impl App {
-    fn new(theme: Theme) -> Self {
+    fn new(theme: Theme, tab: TabChoice) -> Self {
         let mut app = Self {
             theme,
             snap: SystemSnapshot::default(),
@@ -155,6 +158,9 @@ impl App {
             status: String::new(),
             confirm: None,
             last_refresh: Instant::now(),
+            tab,
+            resources: ResourceTracker::new(),
+            res_snap: ResourceSnapshot::default(),
         };
         app.refresh(1.0);
         app
@@ -162,6 +168,8 @@ impl App {
 
     fn refresh(&mut self, dt_secs: f32) {
         self.snap = sample_system();
+        self.res_snap = sample_resources();
+        self.resources.update(&self.res_snap, dt_secs);
         self.rows = self.tracker.update(&self.snap, dt_secs);
         sort_rows(&mut self.rows, self.sort, self.descending);
         self.last_refresh = Instant::now();
@@ -261,6 +269,7 @@ struct Layout {
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     cards: [Rect; 4],
+    tabs: [Rect; 3],
     search: Rect,
     table: Rect,
     header: Rect,
@@ -289,7 +298,13 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
         Rect::new(pad + (card_w + 12.0) * 3.0, card_y, card_w, card_h),
     ];
-    let search = Rect::new(pad, card_y + card_h + 16.0, 360.0, 38.0);
+    let tab_y = card_y + card_h + 14.0;
+    let tabs = [
+        Rect::new(pad, tab_y, 150.0, 38.0),
+        Rect::new(pad + 158.0, tab_y, 150.0, 38.0),
+        Rect::new(pad + 316.0, tab_y, 190.0, 38.0),
+    ];
+    let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
     let footer_h = 84.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
@@ -312,6 +327,7 @@ fn layout(w: f32, h: f32) -> Layout {
         theme_btns,
         refresh_btn,
         cards,
+        tabs,
         search,
         table,
         header,
@@ -536,6 +552,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
 
     draw_cards(app, text, &mut p, &l);
+    draw_tabs(app, text, &mut p, &l);
 
     // Search + result count.
     let s = l.search;
@@ -555,7 +572,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.query.is_empty() {
         text.draw(
             &mut p,
-            "Search name, command, user or pid…",
+            match app.tab {
+                TabChoice::Resource => "Filter interface or disk…",
+                _ => "Search name, command, user or pid…",
+            },
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
@@ -572,10 +592,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         );
     }
     let vis = app.visible();
-    let count_label = if app.query.is_empty() {
-        format!("{} processes · sorted by {}", vis.len(), app.sort.label())
-    } else {
-        format!("{} of {} processes match", vis.len(), app.rows.len())
+    let count_label = match app.tab {
+        TabChoice::Processes if app.query.is_empty() => {
+            format!("{} processes · sorted by {}", vis.len(), app.sort.label())
+        }
+        TabChoice::Processes => format!("{} of {} processes match", vis.len(), app.rows.len()),
+        TabChoice::Performance => format!(
+            "CPU {:.0}% · memory {:.0}% · {} cores",
+            app.tracker.cpu_pct,
+            app.snap.mem.used_pct(),
+            app.snap.cores.len()
+        ),
+        TabChoice::Resource => format!(
+            "net down {} · up {} · disk read {} · write {}",
+            human_rate(app.resources.total_rx_bps()),
+            human_rate(app.resources.total_tx_bps()),
+            human_rate(app.resources.total_read_bps()),
+            human_rate(app.resources.total_write_bps())
+        ),
     };
     text.draw_right(
         &mut p,
@@ -586,7 +620,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         t.text_muted,
     );
 
-    draw_table(app, text, &mut p, &l, &vis);
+    match app.tab {
+        TabChoice::Processes => draw_table(app, text, &mut p, &l, &vis),
+        TabChoice::Performance => draw_performance(app, text, &mut p, &l),
+        TabChoice::Resource => draw_resource(app, text, &mut p, &l),
+    }
     draw_footer(app, text, &mut p, &l);
 }
 
@@ -752,12 +790,440 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
         ),
         ("Threads", app.snap.thread_count().to_string()),
+        (
+            "Stall (PSI)",
+            if app.snap.pressure.any() {
+                let f =
+                    |v: Option<f32>| v.map(|x| format!("{x:.0}%")).unwrap_or_else(|| "-".into());
+                format!(
+                    "cpu {} mem {} io {}",
+                    f(app.snap.pressure.cpu_some_avg10),
+                    f(app.snap.pressure.memory_some_avg10),
+                    f(app.snap.pressure.io_some_avg10)
+                )
+            } else {
+                "unavailable".to_string()
+            },
+        ),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        let y = r.y() + 50.0 + i as f32 * 19.0;
+        let y = r.y() + 46.0 + i as f32 * 16.5;
         text.draw(p, k, r.x() + 16.0, y, 13.0, t.text_muted);
         text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text);
     }
+}
+
+// ---------- tabs / Performance / Resource Monitor ----------
+fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    for (i, tab) in [
+        TabChoice::Processes,
+        TabChoice::Performance,
+        TabChoice::Resource,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.tabs[i];
+        let on = app.tab == *tab;
+        if on {
+            suite::button_surface(
+                p,
+                r,
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
+        } else {
+            p.rounded_rect(r, 10.0, t.control);
+            p.border(r, 10.0, 1.0, t.border);
+        }
+        text.draw_center(
+            p,
+            tab.label(),
+            r.center().x,
+            r.center().y + 5.0,
+            14.0,
+            if on { Color::WHITE } else { t.text_muted },
+        );
+    }
+    // Live mini-readout right of the tabs (Windows 11 sidebar style).
+    let info = format!(
+        "CPU {:.0}%   MEM {:.0}%   NET {} / {}   DISK {} / {}",
+        app.tracker.cpu_pct,
+        app.snap.mem.used_pct(),
+        human_rate(app.resources.total_rx_bps()),
+        human_rate(app.resources.total_tx_bps()),
+        human_rate(app.resources.total_read_bps()),
+        human_rate(app.resources.total_write_bps())
+    );
+    text.draw_right(
+        p,
+        &text.fit(&info, 13.0, l.table.right() - l.tabs[2].right() - 20.0),
+        l.table.right(),
+        l.tabs[0].center().y + 5.0,
+        13.0,
+        t.text_muted,
+    );
+}
+
+/// Multi-series area graph over 0..=100 scaled values.
+fn area_graph(p: &mut Painter, r: Rect, series: &[(Vec<f32>, Color)], grid: Color) {
+    for i in 1..=3 {
+        let y = r.y() + r.height() * i as f32 / 4.0;
+        p.line(Point::new(r.x(), y), Point::new(r.right(), y), 1.0, grid);
+    }
+    p.border(r, 6.0, 1.0, grid);
+    for (hist, color) in series {
+        if hist.len() < 2 {
+            continue;
+        }
+        let n = hist.len();
+        let pt = |i: usize| {
+            Point::new(
+                r.x() + r.width() * i as f32 / (n - 1).max(1) as f32,
+                r.bottom() - (hist[i].clamp(0.0, 100.0) / 100.0) * r.height(),
+            )
+        };
+        // Area fill as one polygon (thick vertical strokes blob).
+        let mut poly: Vec<Point> = (0..n).map(&pt).collect();
+        poly.push(Point::new(r.right(), r.bottom()));
+        poly.push(Point::new(r.x(), r.bottom()));
+        p.polygon(&poly, color.with_alpha(30));
+        for i in 1..n {
+            p.line(pt(i - 1), pt(i), 2.0, *color);
+        }
+        p.circle(pt(n - 1), 3.0, *color);
+    }
+}
+
+fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let area = l.table;
+    panel(app, p, area, t.radius_lg);
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    let blue = Color::rgb(0x4c, 0xc2, 0xff);
+    let purple = Color::rgb(0xa7, 0x8b, 0xfa);
+    let left_w = area.width() * 0.62;
+    // CPU big graph.
+    text.draw(
+        p,
+        &format!(
+            "CPU  {:.0}%  ·  {} cores  ·  load {:.2} {:.2} {:.2}",
+            app.tracker.cpu_pct,
+            app.snap.cores.len(),
+            app.snap.load.0,
+            app.snap.load.1,
+            app.snap.load.2
+        ),
+        area.x() + 18.0,
+        area.y() + 30.0,
+        15.0,
+        t.text,
+    );
+    let cpu_g = Rect::new(
+        area.x() + 18.0,
+        area.y() + 42.0,
+        left_w - 36.0,
+        area.height() * 0.34,
+    );
+    area_graph(
+        p,
+        cpu_g,
+        &[(app.tracker.cpu_history.clone(), accent)],
+        t.border.with_alpha(90),
+    );
+    // Per-core mini bars under CPU graph.
+    let cores = &app.tracker.core_pct;
+    if !cores.is_empty() {
+        let cols = cores.len().min(8);
+        let rows = cores.len().div_ceil(cols);
+        let bw = (left_w - 36.0) / cols as f32;
+        for (i, pct) in cores.iter().enumerate() {
+            let bx = area.x() + 18.0 + (i % cols) as f32 * bw;
+            let by = cpu_g.bottom() + 12.0 + (i / cols) as f32 * 26.0;
+            text.draw(p, &format!("C{i}"), bx, by + 11.0, 11.0, t.text_faint);
+            meter(
+                p,
+                Rect::new(bx + 30.0, by, (bw - 74.0).max(16.0), 10.0),
+                *pct,
+                blue,
+                t.control_hover,
+            );
+            text.draw_right(
+                p,
+                &format!("{pct:.0}%"),
+                bx + bw - 6.0,
+                by + 11.0,
+                11.0,
+                t.text_muted,
+            );
+        }
+        let _ = rows;
+    }
+    // Memory graph below cores.
+    let mem_y = cpu_g.bottom() + 12.0 + 54.0;
+    text.draw(
+        p,
+        &format!(
+            "Memory  {:.0}%  ·  {} of {}  ·  cache {}  ·  swap {}",
+            app.snap.mem.used_pct(),
+            human_kb(app.snap.mem.used_kb()),
+            human_kb(app.snap.mem.total_kb),
+            human_kb(app.snap.mem.cached_kb),
+            human_kb(app.snap.mem.swap_used_kb())
+        ),
+        area.x() + 18.0,
+        mem_y,
+        15.0,
+        t.text,
+    );
+    let mem_g = Rect::new(
+        area.x() + 18.0,
+        mem_y + 12.0,
+        left_w - 36.0,
+        (area.bottom() - 18.0 - (mem_y + 12.0)).max(30.0),
+    );
+    area_graph(
+        p,
+        mem_g,
+        &[(app.tracker.mem_history.clone(), blue)],
+        t.border.with_alpha(90),
+    );
+    // Right column: pressure + top app groups.
+    let rx = area.x() + left_w + 6.0;
+    let rw = area.right() - rx - 18.0;
+    text.draw(
+        p,
+        "PRESSURE (PSI, 10s avg)",
+        rx,
+        area.y() + 30.0,
+        12.0,
+        t.text_muted,
+    );
+    let psi = [
+        ("CPU stall", app.res_snap.cpu_pressure.some_avg10, accent),
+        ("Memory stall", app.res_snap.mem_pressure.some_avg10, blue),
+        ("I/O stall", app.res_snap.io_pressure.some_avg10, purple),
+    ];
+    for (i, (label, v, color)) in psi.iter().enumerate() {
+        let y = area.y() + 52.0 + i as f32 * 34.0;
+        text.draw(p, label, rx, y, 13.0, t.text);
+        text.draw_right(p, &format!("{v:.1}%"), rx + rw, y, 13.0, t.text_muted);
+        meter(
+            p,
+            Rect::new(rx, y + 6.0, rw, 8.0),
+            *v,
+            *color,
+            t.control_hover,
+        );
+    }
+    if !app.res_snap.available {
+        text.draw(
+            p,
+            &text.fit("PSI unavailable on this platform", 12.0, rw),
+            rx,
+            area.y() + 52.0 + 3.0 * 34.0,
+            12.0,
+            t.text_faint,
+        );
+    }
+    let gy = area.y() + 52.0 + 3.0 * 34.0 + 26.0;
+    text.draw(p, "TOP APPS (grouped by name)", rx, gy, 12.0, t.text_muted);
+    for (i, (name, count, cpu, rss)) in group_by_name(&app.rows).into_iter().take(7).enumerate() {
+        let y = gy + 24.0 + i as f32 * 24.0;
+        if y > area.bottom() - 14.0 {
+            break;
+        }
+        let label = if count > 1 {
+            format!("{name} ×{count}")
+        } else {
+            name
+        };
+        text.draw(p, &text.fit(&label, 13.0, rw * 0.52), rx, y, 13.0, t.text);
+        text.draw_right(
+            p,
+            &format!("{cpu:.1}% · {}", human_kb(rss)),
+            rx + rw,
+            y,
+            12.5,
+            t.text_muted,
+        );
+    }
+}
+
+fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let area = l.table;
+    panel(app, p, area, t.radius_lg);
+    let blue = Color::rgb(0x4c, 0xc2, 0xff);
+    let green = Color::rgb(0x22, 0xc5, 0x5e);
+    let orange = if t.is_glass() { BRAND } else { t.accent };
+    let purple = Color::rgb(0xa7, 0x8b, 0xfa);
+    if !app.resources.available {
+        text.draw_center(
+            p,
+            "Network / disk I/O counters are not available on this platform yet.",
+            area.center().x,
+            area.y() + 64.0,
+            15.0,
+            t.text_muted,
+        );
+        text.draw_center(
+            p,
+            "Linux reads /proc/net/dev and /proc/diskstats; nothing is invented here.",
+            area.center().x,
+            area.y() + 90.0,
+            13.0,
+            t.text_faint,
+        );
+        return;
+    }
+    let half_w = (area.width() - 48.0) / 2.0;
+    let graph_h = (area.height() * 0.36).max(70.0);
+    // Network graph (rx green, tx blue), scaled to peak.
+    let nx = area.x() + 18.0;
+    text.draw(
+        p,
+        &format!(
+            "Network  down {}   up {}   (peak down {})",
+            human_rate(app.resources.total_rx_bps()),
+            human_rate(app.resources.total_tx_bps()),
+            human_rate(app.resources.rx_history.peak())
+        ),
+        nx,
+        area.y() + 30.0,
+        15.0,
+        t.text,
+    );
+    area_graph(
+        p,
+        Rect::new(nx, area.y() + 42.0, half_w, graph_h),
+        &[
+            (app.resources.rx_history.scaled_pct(), green),
+            (app.resources.tx_history.scaled_pct(), blue),
+        ],
+        t.border.with_alpha(90),
+    );
+    // Disk graph (read orange, write purple).
+    let dx = nx + half_w + 12.0;
+    text.draw(
+        p,
+        &format!(
+            "Disk  read {}   write {}   (peak read {})",
+            human_rate(app.resources.total_read_bps()),
+            human_rate(app.resources.total_write_bps()),
+            human_rate(app.resources.read_history.peak())
+        ),
+        dx,
+        area.y() + 30.0,
+        15.0,
+        t.text,
+    );
+    area_graph(
+        p,
+        Rect::new(dx, area.y() + 42.0, half_w, graph_h),
+        &[
+            (app.resources.read_history.scaled_pct(), orange),
+            (app.resources.write_history.scaled_pct(), purple),
+        ],
+        t.border.with_alpha(90),
+    );
+    // Tables under graphs, busiest first, search-filtered.
+    let ty = area.y() + 42.0 + graph_h + 30.0;
+    text.draw(p, "INTERFACES", nx, ty, 12.0, t.text_muted);
+    text.draw_right(p, "down / up", nx + half_w, ty, 12.0, t.text_faint);
+    let mut nets = app.resources.net_rates.clone();
+    sort_net_rates(&mut nets);
+    for (i, r) in filter_net(&nets, &app.query)
+        .into_iter()
+        .take(6)
+        .enumerate()
+    {
+        let y = ty + 24.0 + i as f32 * 23.0;
+        if y > area.bottom() - 12.0 {
+            break;
+        }
+        p.circle(
+            Point::new(nx + 5.0, y - 4.0),
+            4.0,
+            if r.name == "lo" { t.text_faint } else { green },
+        );
+        text.draw(
+            p,
+            &text.fit(&r.name, 13.5, half_w * 0.34),
+            nx + 16.0,
+            y,
+            13.5,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            &format!("down {}  up {}", human_rate(r.rx_bps), human_rate(r.tx_bps)),
+            nx + half_w,
+            y,
+            12.5,
+            t.text_muted,
+        );
+    }
+    text.draw(
+        p,
+        "DISKS (whole devices + partitions)",
+        dx,
+        ty,
+        12.0,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        "read / write · busy",
+        dx + half_w,
+        ty,
+        12.0,
+        t.text_faint,
+    );
+    let mut disks = app.resources.disk_rates.clone();
+    sort_disk_rates(&mut disks);
+    for (i, r) in filter_disks(&disks, &app.query)
+        .into_iter()
+        .take(6)
+        .enumerate()
+    {
+        let y = ty + 24.0 + i as f32 * 23.0;
+        if y > area.bottom() - 12.0 {
+            break;
+        }
+        p.circle(Point::new(dx + 5.0, y - 4.0), 4.0, orange);
+        text.draw(
+            p,
+            &text.fit(&r.name, 13.5, half_w * 0.30),
+            dx + 16.0,
+            y,
+            13.5,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            &format!(
+                "{} / {} · {:.0}%",
+                human_rate(r.read_bps),
+                human_rate(r.write_bps),
+                r.busy_pct
+            ),
+            dx + half_w,
+            y,
+            12.5,
+            t.text_muted,
+        );
+    }
+    text.draw(
+        p,
+        "Totals exclude loopback and partitions. Graphs scale to their 60-sample peak.",
+        nx,
+        area.bottom() - 14.0,
+        12.0,
+        t.text_faint,
+    );
 }
 
 fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcRow]) {
@@ -1004,7 +1470,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Selected process detail line.
     let detail = match app.selected_row() {
         Some(r) => format!(
-            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}  ·  {}",
+            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}{}  ·  {}",
             r.proc.name,
             r.proc.pid,
             r.proc.state_label(),
@@ -1014,6 +1480,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 format!("  ·  {} swap", human_kb(r.proc.swap_kb))
             } else {
                 String::new()
+            },
+            match (r.proc.io_read_bytes, r.proc.io_write_bytes, r.proc.fd_count) {
+                (Some(rd), Some(wr), Some(fd)) => format!(
+                    "  ·  io {} read / {} written  ·  {fd} fds",
+                    human_bytes(rd),
+                    human_bytes(wr)
+                ),
+                _ => format!("  ·  io/fds unavailable"),
             },
             r.proc.cmdline
         ),
@@ -1029,7 +1503,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if app.status.is_empty() {
-        "Type to search · click a column to sort · Up/Down select · Delete ends task · F5 refresh · updates every second".to_string()
+        "Tabs: Processes / Performance / Resource Monitor (F6) · type to search · click a column to sort · F5 refresh · updates every second".to_string()
     } else {
         app.status.clone()
     };
@@ -1121,6 +1595,22 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.status = "Refreshed".into();
         return;
     }
+    for (i, tab) in [
+        TabChoice::Processes,
+        TabChoice::Performance,
+        TabChoice::Resource,
+    ]
+    .iter()
+    .enumerate()
+    {
+        if l.tabs[i].contains(pt) {
+            app.tab = *tab;
+            return;
+        }
+    }
+    if app.tab != TabChoice::Processes {
+        return;
+    }
     if l.end_btn.contains(pt) {
         app.request_kill(KillSignal::Term);
         return;
@@ -1195,6 +1685,19 @@ fn print_once() {
         );
     }
     println!("… {} processes total (CPU % is per-core)", rows.len());
+    let mut rt = ResourceTracker::new();
+    rt.update(&sample_resources(), 1.0);
+    std::thread::sleep(Duration::from_millis(300));
+    let res = sample_resources();
+    rt.update(&res, 0.3);
+    if res.available {
+        println!("Resource Monitor: net down {} up {} · disk read {} write {} · CPU pressure {:.1}% · mem pressure {:.1}% · io pressure {:.1}%",
+            human_rate(rt.total_rx_bps()), human_rate(rt.total_tx_bps()),
+            human_rate(rt.total_read_bps()), human_rate(rt.total_write_bps()),
+            res.cpu_pressure.some_avg10, res.mem_pressure.some_avg10, res.io_pressure.some_avg10);
+    } else {
+        println!("Resource Monitor: net/disk counters unavailable on this platform");
+    }
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
@@ -1240,7 +1743,7 @@ fn main() {
                 .and_then(|v| parse_theme(&v))
         })
         .unwrap_or(ThemeChoice::Glass);
-    let mut app = App::new(theme_from(choice));
+    let mut app = App::new(theme_from(choice), args.tab);
     let text = Text::load();
 
     if let Some(path) = args
@@ -1329,6 +1832,7 @@ fn main() {
                         }
                     }
                     Key::Delete => app.request_kill(KillSignal::Term),
+                    Key::F(6) => app.tab = app.tab.next(),
                     Key::F(5) => app.refresh(1.0),
                     Key::Char('r') if modifiers.primary() => app.refresh(1.0),
                     _ => dirty = false,

@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crabby_archive::{
-    format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc, CreateSpec,
-    DropQueue, Overwrite, QueueState, SortKey,
+    analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
+    CreateSpec, DropQueue, Overwrite, QueueState, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -573,6 +573,39 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 t.text_faint,
             );
         }
+    }
+
+    // Listing-health panel pinned to the sidebar bottom:
+    // duplicates / case collisions / unsafe names / savings.
+    {
+        let health = analyze_listing(&app.doc.entries);
+        let card = Rect::new(sx, side.bottom() - 108.0, side.width() - 32.0, 92.0);
+        p.rounded_rect(card, 10.0, t.control);
+        p.border(card, 10.0, 1.0, t.border);
+        p.fill_rect(
+            Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
+            if health.is_clean() { Color::rgb(0x1e, 0x9e, 0x63) } else { t.danger },
+        );
+        text.draw(&mut p, "LISTING HEALTH", card.x() + 14.0, card.y() + 24.0, 11.0, t.text_faint);
+        let verdict = text.fit(&health.summary(), 12.5, card.width() - 28.0);
+        text.draw(&mut p, &verdict, card.x() + 14.0, card.y() + 46.0, 12.5, t.text);
+        let detail = match health.largest.first() {
+            Some((name, size)) => format!(
+                "Largest: {} ({})",
+                name.rsplit('/').next().unwrap_or(name),
+                format_size(*size)
+            ),
+            None => "No files in this archive".to_string(),
+        };
+        let detail = text.fit(&detail, 11.5, card.width() - 28.0);
+        text.draw(&mut p, &detail, card.x() + 14.0, card.y() + 68.0, 11.5, t.text_muted);
+        let queue_line = if app.queue.items.is_empty() {
+            "Create preflight runs before writing".to_string()
+        } else {
+            format!("{} queued for create preflight", app.queue.ready_count())
+        };
+        let queue_line = text.fit(&queue_line, 11.5, card.width() - 28.0);
+        text.draw(&mut p, &queue_line, card.x() + 14.0, card.y() + 84.0, 11.5, t.text_faint);
     }
 
     // Contents table.

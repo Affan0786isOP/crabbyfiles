@@ -6,7 +6,7 @@
 //! metacharacter tricks can never enter a plan, and argv is a
 //! vector end to end (no shell string is ever constructed).
 
-use crate::detection::{BinaryKind, RuntimeInstall};
+use crate::detection::{BinaryKind, PeArch, RuntimeInstall};
 use crate::learning::FailureStore;
 use std::path::PathBuf;
 
@@ -19,10 +19,21 @@ pub enum RuntimeChoice {
     WineOnly,
 }
 
+/// Wine virtual desktop (`explorer /desktop=name,WxH`), set from a
+/// per-app profile. Proton plans warn instead of applying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopSpec {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchRequest {
     pub program: PathBuf,
     pub program_kind: BinaryKind,
+    /// PE machine type when classified; `None` = not inspected.
+    pub program_arch: Option<PeArch>,
     pub args: Vec<String>,
     /// Wine prefix / Proton compatdata directory.
     pub prefix: PathBuf,
@@ -33,6 +44,7 @@ pub struct LaunchRequest {
     pub fsync: bool,
     /// Extra env, filtered through the allowlist in `build_launch_plan`.
     pub extra_env: Vec<(String, String)>,
+    pub desktop: Option<DesktopSpec>,
 }
 
 impl LaunchRequest {
@@ -40,6 +52,7 @@ impl LaunchRequest {
         Self {
             program,
             program_kind,
+            program_arch: None,
             args: Vec::new(),
             prefix,
             choice: RuntimeChoice::Auto,
@@ -48,8 +61,36 @@ impl LaunchRequest {
             esync: false,
             fsync: true,
             extra_env: Vec::new(),
+            desktop: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Block,
+}
+
+impl CheckStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            CheckStatus::Pass => "pass",
+            CheckStatus::Warn => "warn",
+            CheckStatus::Block => "block",
+        }
+    }
+}
+
+/// One preflight check on a launch plan. `Block` means a future
+/// executor must refuse; the plan is still returned so the user
+/// sees why, instead of a bare error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanCheck {
+    pub label: String,
+    pub status: CheckStatus,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +102,7 @@ pub struct LaunchPlan {
     pub warnings: Vec<String>,
     /// Why this runtime was chosen (learned counts or default rule).
     pub reasons: Vec<String>,
+    pub checks: Vec<PlanCheck>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +208,119 @@ fn pick<'a>(
     }
 }
 
+fn check(label: &str, status: CheckStatus, detail: String) -> PlanCheck {
+    PlanCheck {
+        label: label.into(),
+        status,
+        detail,
+    }
+}
+
+/// Honest preflight: what is known-good, what is risky, and what
+/// must block a future executor. Pure path/arch inspection; the
+/// filesystem is not probed here (detection already proved the
+/// runtime executable exists).
+fn preflight_checks(
+    req: &LaunchRequest,
+    runtime: &RuntimeInstall,
+    warnings: &[String],
+) -> Vec<PlanCheck> {
+    let mut checks = vec![check(
+        "Runtime detected",
+        CheckStatus::Pass,
+        format!("{} at {}", runtime.name, runtime.executable.display()),
+    )];
+    checks.push(if req.program.is_absolute() {
+        check(
+            "Program path",
+            CheckStatus::Pass,
+            req.program.display().to_string(),
+        )
+    } else {
+        check(
+            "Program path",
+            CheckStatus::Warn,
+            "relative path; resolution depends on the executor's working directory".into(),
+        )
+    });
+    checks.push(if req.prefix.is_absolute() {
+        check(
+            "Prefix path",
+            CheckStatus::Pass,
+            req.prefix.display().to_string(),
+        )
+    } else {
+        check(
+            "Prefix path",
+            CheckStatus::Warn,
+            "relative prefix; Wine/Proton may create it in an unexpected place".into(),
+        )
+    });
+    if let Some(parent) = req.program.parent() {
+        if req.prefix.starts_with(parent) && !parent.as_os_str().is_empty() {
+            checks.push(check(
+                "Prefix location",
+                CheckStatus::Warn,
+                "prefix is inside the program directory; uninstalling the program could delete saves/settings".into(),
+            ));
+        }
+    }
+    match req.program_arch {
+        Some(PeArch::X86_64) => checks.push(check(
+            "Architecture",
+            CheckStatus::Pass,
+            "x86_64 program on a standard 64-bit runtime".into(),
+        )),
+        Some(PeArch::X86) => checks.push(check(
+            "Architecture",
+            CheckStatus::Warn,
+            "32-bit program; needs 32-bit Wine libraries / a win32-capable prefix".into(),
+        )),
+        Some(PeArch::Arm64) => checks.push(check(
+            "Architecture",
+            CheckStatus::Block,
+            "ARM64 Windows program; x86 Proton/Wine cannot run it without emulation".into(),
+        )),
+        Some(PeArch::Unknown(m)) => checks.push(check(
+            "Architecture",
+            CheckStatus::Block,
+            format!("unknown PE machine type 0x{m:04x}; refusing to guess a runtime"),
+        )),
+        None => checks.push(check(
+            "Architecture",
+            CheckStatus::Warn,
+            "program architecture was not inspected".into(),
+        )),
+    }
+    if runtime.kind.is_proton() && runtime.steam_root.is_none() {
+        checks.push(check(
+            "Steam root",
+            CheckStatus::Warn,
+            "Proton found outside a Steam root; some builds refuse to start".into(),
+        ));
+    }
+    if !warnings.is_empty() {
+        checks.push(check(
+            "Plan warnings",
+            CheckStatus::Warn,
+            format!("{} warning(s) attached to this plan", warnings.len()),
+        ));
+    }
+    checks.push(check(
+        "Execution",
+        CheckStatus::Warn,
+        "dry-run plan only; nothing has been launched".into(),
+    ));
+    checks
+}
+
+impl LaunchPlan {
+    /// True when any preflight check blocks execution.
+    pub fn is_blocked(&self) -> bool {
+        self.checks.iter().any(|c| c.status == CheckStatus::Block)
+    }
+}
+
 pub fn build_launch_plan(
     req: &LaunchRequest,
     installs: &[RuntimeInstall],
@@ -213,6 +368,13 @@ pub fn build_launch_plan(
         if req.fsync {
             env.push(("PROTON_NO_FSYNC".into(), "0".into()));
         }
+        if req.desktop.is_some() {
+            warnings.push(
+                "virtual desktop requested but not applied on Proton; \
+                 use a Wine profile for explorer /desktop"
+                    .into(),
+            );
+        }
         let mut argv = vec![
             runtime.executable.to_string_lossy().into_owned(),
             "run".into(),
@@ -237,24 +399,46 @@ pub fn build_launch_plan(
         let mut argv = match req.program_kind {
             BinaryKind::MsiInstaller => vec![exe, "msiexec".into(), "/i".into(), program],
             BinaryKind::BatchScript => vec![exe, "cmd".into(), "/c".into(), program],
-            _ => vec![exe, program],
+            _ => match &req.desktop {
+                Some(d) => vec![
+                    exe,
+                    "explorer".into(),
+                    format!("/desktop={},{}x{}", d.name, d.width, d.height),
+                    program,
+                ],
+                None => vec![exe, program],
+            },
         };
+        if req.desktop.is_some()
+            && matches!(
+                req.program_kind,
+                BinaryKind::MsiInstaller | BinaryKind::BatchScript
+            )
+        {
+            warnings.push("virtual desktop not applied to MSI/batch host-tool launches".into());
+        }
         argv.extend(req.args.iter().cloned());
         argv
     };
 
     for (k, v) in &req.extra_env {
         if env_allowed(k) {
-            env.push((k.clone(), v.clone()));
+            if let Some(existing) = env.iter_mut().find(|(ek, _)| ek == k) {
+                warnings.push(format!("env key {k} set twice; last value wins"));
+                existing.1 = v.clone();
+            } else {
+                env.push((k.clone(), v.clone()));
+            }
         } else {
             warnings.push(format!("dropped disallowed env key {k}"));
         }
     }
     // Deterministic env order for display, diffing, and tests.
     env.sort();
-    env.dedup();
 
+    let checks = preflight_checks(req, runtime, &warnings);
     Ok(LaunchPlan {
+        checks,
         runtime_id: runtime.id.clone(),
         runtime_name: runtime.name.clone(),
         argv,
@@ -374,5 +558,65 @@ mod tests {
         .unwrap();
         assert_eq!(plan.runtime_id, "wine:wine");
         assert!(plan.reasons.iter().any(|r| r.contains("avoided")));
+    }
+    #[test]
+    fn preflight_blocks_arm64_and_warns_relative_paths() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.program_arch = Some(PeArch::Arm64);
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert!(plan.is_blocked());
+        let mut r2 = LaunchRequest::new(
+            PathBuf::from("Game.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("prefix"),
+        );
+        r2.program_arch = Some(PeArch::X86_64);
+        let plan2 = build_launch_plan(&r2, &[wine()], None).unwrap();
+        assert!(!plan2.is_blocked());
+        assert_eq!(
+            plan2
+                .checks
+                .iter()
+                .filter(|c| c.status == CheckStatus::Warn)
+                .count(),
+            3 // relative program, relative prefix, dry-run notice
+        );
+    }
+
+    #[test]
+    fn duplicate_env_key_last_wins_once() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.extra_env = vec![
+            ("MANGOHUD".into(), "0".into()),
+            ("MANGOHUD".into(), "1".into()),
+        ];
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        let hits: Vec<_> = plan.env.iter().filter(|(k, _)| k == "MANGOHUD").collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "1");
+        assert!(plan.warnings.iter().any(|w| w.contains("last value wins")));
+    }
+
+    #[test]
+    fn virtual_desktop_wraps_wine_but_warns_on_proton() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.choice = RuntimeChoice::WineOnly;
+        r.desktop = Some(DesktopSpec {
+            name: "crabby".into(),
+            width: 1920,
+            height: 1080,
+        });
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert_eq!(
+            plan.argv[1..3],
+            [
+                "explorer".to_string(),
+                "/desktop=crabby,1920x1080".to_string()
+            ]
+        );
+        r.choice = RuntimeChoice::ProtonOnly;
+        let plan = build_launch_plan(&r, &[proton()], None).unwrap();
+        assert!(!plan.argv.iter().any(|a| a == "explorer"));
+        assert!(plan.warnings.iter().any(|w| w.contains("virtual desktop")));
     }
 }

@@ -66,6 +66,11 @@ not an image or emoji.
   behind their own permission, create/update/tag/trash/restore
   behind permissions + confirmation.
 - `png` — dependency-free PNG writer for headless screenshot QA.
+- `links` — `[[Title]]`/`[[Title|alias]]`/`[[Title#Heading]]` wiki
+  links (code spans/fences excluded), backlinks, broken/ambiguous
+  link report, orphans, tag co-occurrence, related notes; editor
+  footer strip shows the link summary. Renaming a note does not yet
+  rewrite inbound link text (broken links surface in the report).
 
 ## Agent API
 

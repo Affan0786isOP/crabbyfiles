@@ -14,26 +14,59 @@
 //! exactly once before expiry. The agent channel has no
 //! approval verb; nothing in this window is agent-reachable.
 //!
+//! Three views share the window: Approvals (the gate),
+//! Audit (filter/search/timeline over the trail, JSON/CSV
+//! export with secret redaction), and Policy simulator
+//! (pure allow/deny/confirm prediction under what-if grants;
+//! no execution, no audit entry, no token). Tab or F1/F2/F3
+//! switches views; `--view approvals|audit|policy` picks the
+//! start view (and the `--render` screenshot view).
+//!
 //! Stdout is MCP-protocol-only; diagnostics go to stderr.
-//! Keyboard: A approve, D deny, Up/Down select request,
-//! T cycle theme. Enter deliberately does nothing: approving
-//! must be a deliberate key, not a reflex.
+//! Keyboard: A approve, D deny, Up/Down select, T cycle theme
+//! (Approvals/Policy), typing filters the Audit view. Enter
+//! deliberately does nothing: approving must be a deliberate
+//! key, not a reflex.
 
 use std::io::{stdin, stdout, BufReader};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_agent::bus::{ActionDescriptor, AuditEntry, AuditOutcome};
 use crabby_agent::live::SharedHost;
-use crabby_agent::{default_audit_file, now_unix, usage, HostOptions};
-use crabby_agent_host::{demo_requests, encode_png_argb, wrap_text, RequestView};
+use crabby_agent::{
+    default_audit_file, export_entries, now_unix, simulate_descriptor, usage, ApproverAssumption,
+    CheckStatus, ExportFormat, ExportOptions, HostOptions, Json, PolicyDecision, SimulationContext,
+    TokenAssumption,
+};
+use crabby_agent_host::{
+    demo_audit_entries, demo_descriptors, demo_requests, encode_png_argb, format_hhmm_utc,
+    wrap_text, AuditViewState, OutcomeFilter, RequestView, GRANT_PRESETS,
+};
 use crabby_suite_ui::chrome;
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Approvals,
+    Audit,
+    Policy,
+}
+
 struct App {
+    view: View,
+    audit_entries: Vec<AuditEntry>,
+    audit_state: AuditViewState,
+    descriptors: Vec<ActionDescriptor>,
+    policy_selected: usize,
+    registry_preset: usize,
+    session_preset: usize,
+    approver_idx: usize,
+    token_idx: usize,
     kind: ThemeKind,
     hover: Point,
     hits: Hits,
@@ -60,6 +93,13 @@ impl App {
                 .collect();
             self.audit = shared.audit_tail(4);
             self.action_count = shared.action_count();
+            self.audit_entries = shared.audit_snapshot();
+            if self.descriptors.is_empty() {
+                self.descriptors = shared.descriptors_snapshot();
+                if let Some(i) = self.descriptors.iter().position(|d| d.id == "files.copy") {
+                    self.policy_selected = i;
+                }
+            }
         }
         if self.selected >= self.requests.len() {
             self.selected = self.requests.len().saturating_sub(1);
@@ -105,6 +145,36 @@ impl App {
         self.refresh();
     }
 
+    fn export_audit(&mut self, format: ExportFormat) {
+        let mut options = ExportOptions::default();
+        options.sensitive_actions = self
+            .descriptors
+            .iter()
+            .filter(|d| d.sensitive || d.host_confirmation_only)
+            .map(|d| d.id.clone())
+            .collect();
+        let text = export_entries(
+            &self.audit_entries,
+            &self.audit_state.filter(),
+            format,
+            &options,
+            now_unix(),
+        );
+        let name = format!("crabby-agent-audit-export.{}", format.extension());
+        let path = std::env::current_dir()
+            .map(|d| d.join(&name))
+            .unwrap_or_else(|_| PathBuf::from(&name));
+        self.status = match std::fs::write(&path, &text) {
+            Ok(()) => format!(
+                "Exported {} filtered entries to {} (secrets and home paths redacted{})",
+                self.audit_state.rows(&self.audit_entries).len(),
+                path.display(),
+                if self.demo { "; DEMO DATA" } else { "" }
+            ),
+            Err(e) => format!("Export to {} failed: {e}", path.display()),
+        };
+    }
+
     fn click(&mut self, pt: Point) {
         let Some(id) = self.hits.hit(pt).map(str::to_string) else {
             return;
@@ -126,9 +196,61 @@ impl App {
             }
             return;
         }
+        if let Some(name) = id.strip_prefix("view:") {
+            self.view = match name {
+                "audit" => View::Audit,
+                "policy" => View::Policy,
+                _ => View::Approvals,
+            };
+            return;
+        }
+        if let Some(name) = id.strip_prefix("outcome:") {
+            self.audit_state.outcome = OutcomeFilter::ALL
+                .into_iter()
+                .find(|o| o.label() == name)
+                .unwrap_or(OutcomeFilter::All);
+            self.audit_state.selected = 0;
+            return;
+        }
+        if let Some(n) = id.strip_prefix("audit-row:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.audit_state.selected = i;
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("policy-action:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.policy_selected = i;
+            }
+            return;
+        }
+        for (prefix, slot) in [
+            ("registry-preset:", &mut self.registry_preset),
+            ("session-preset:", &mut self.session_preset),
+            ("approver:", &mut self.approver_idx),
+            ("token:", &mut self.token_idx),
+        ] {
+            if let Some(n) = id.strip_prefix(prefix) {
+                if let Ok(i) = n.parse::<usize>() {
+                    *slot = i;
+                }
+                return;
+            }
+        }
         match id {
             "approve" => self.decide(true),
             "deny" => self.decide(false),
+            "export-json" => self.export_audit(ExportFormat::Json),
+            "export-csv" => self.export_audit(ExportFormat::Csv),
+            "audit-order" => {
+                self.audit_state.newest_first = !self.audit_state.newest_first;
+                self.audit_state.selected = 0;
+            }
+            "audit-clear" => {
+                self.audit_state.query.clear();
+                self.audit_state.outcome = OutcomeFilter::All;
+                self.audit_state.selected = 0;
+            }
             _ => {}
         }
     }
@@ -153,7 +275,47 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     );
 
     let margin = 16.0;
-    let top = TITLE_H + 14.0;
+    draw_tabs(
+        app,
+        text,
+        &mut p,
+        margin,
+        TITLE_H + 10.0,
+        w - margin * 2.0,
+        &pal,
+        glass,
+    );
+    let top = TITLE_H + 58.0;
+    if app.view == View::Audit {
+        draw_audit_view(
+            app,
+            text,
+            &mut p,
+            margin,
+            top,
+            w - margin * 2.0,
+            h - STATUS_H - top - 12.0,
+            &pal,
+            glass,
+        );
+        draw_status(app, text, &mut p, w, h, &pal);
+        return;
+    }
+    if app.view == View::Policy {
+        draw_policy_view(
+            app,
+            text,
+            &mut p,
+            margin,
+            top,
+            w - margin * 2.0,
+            h - STATUS_H - top - 12.0,
+            &pal,
+            glass,
+        );
+        draw_status(app, text, &mut p, w, h, &pal);
+        return;
+    }
     let audit_h = 92.0;
     let content_h = h - STATUS_H - top - audit_h - 26.0;
     let queue_w = 308.0;
@@ -184,6 +346,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         glass,
     );
 
+    draw_status(app, text, &mut p, w, h, &pal);
+}
+
+fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     let right = if app.demo {
         "DEMO DATA - seeded requests, nothing executes".to_string()
     } else {
@@ -203,16 +369,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             }
         )
     };
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        &right,
-        app.kind,
-        &pal,
-    );
+    chrome::draw_statusbar(text, p, w, h, &app.status, &right, app.kind, pal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,8 +710,896 @@ fn draw_audit(
     }
 }
 
+// ---------------------------------------------------------------
+// Tab bar + Audit viewer + Policy simulator rendering.
+// Reading surfaces stay opaque in Glass (pal.paper), agent-
+// influenced text arrives pre-sanitized from the view model,
+// and every control is a generous hit target.
+// ---------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tabs(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let tabs = [
+        (View::Approvals, "Approvals", "view:approvals"),
+        (View::Audit, "Audit log", "view:audit"),
+        (View::Policy, "Policy simulator", "view:policy"),
+    ];
+    let mut cx = x;
+    for (view, label, id) in tabs {
+        let tw = text.width(label, 13.5) + 44.0;
+        let r = Rect::new(cx, y, tw, 36.0);
+        let selected = app.view == view;
+        if selected {
+            p.rounded_rect(r, 10.0, pal.accent);
+            text.draw_center(p, label, cx + tw / 2.0, y + 23.0, 13.5, pal.on_accent, true);
+        } else {
+            if glass {
+                p.rounded_rect(r, 10.0, pal.paper);
+            } else {
+                p.rounded_rect(r, 10.0, pal.chip);
+            }
+            if r.contains(app.hover) {
+                p.rounded_rect(r, 10.0, pal.hover);
+            }
+            p.border(r, 10.0, 1.0, pal.border);
+            text.draw_center(p, label, cx + tw / 2.0, y + 23.0, 13.5, pal.ink, false);
+        }
+        app.hits.push(r, id);
+        cx += tw + 10.0;
+    }
+    let hint = match app.view {
+        View::Approvals => "A approve  -  D deny  -  Tab switch view  -  T theme",
+        View::Audit => "Type to search  -  Up/Down select  -  Tab switch view",
+        View::Policy => "What-if only: nothing executes  -  Tab switch view  -  T theme",
+    };
+    text.draw_right(p, hint, x + w, y + 23.0, 12.0, pal.faint, false);
+}
+
+fn outcome_color(outcome: AuditOutcome, pal: &Pal) -> Color {
+    match outcome {
+        AuditOutcome::Completed => pal.good,
+        AuditOutcome::Denied => pal.danger,
+        AuditOutcome::DryRun => pal.info,
+        AuditOutcome::Failed => pal.warn,
+        AuditOutcome::Approved => pal.accent,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    label: &str,
+    selected: bool,
+    id: &str,
+    pal: &Pal,
+) -> f32 {
+    let w = text.width(label, 12.0) + 24.0;
+    let r = Rect::new(x, y, w, 30.0);
+    if selected {
+        p.rounded_rect(r, 15.0, pal.accent);
+        text.draw_center(p, label, x + w / 2.0, y + 20.0, 12.0, pal.on_accent, true);
+    } else {
+        p.rounded_rect(r, 15.0, pal.chip);
+        if r.contains(app.hover) {
+            p.rounded_rect(r, 15.0, pal.hover);
+        }
+        p.border(r, 15.0, 1.0, pal.border);
+        text.draw_center(p, label, x + w / 2.0, y + 20.0, 12.0, pal.ink, false);
+    }
+    app.hits.push(r, id);
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_audit_view(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let rows = app.audit_state.rows(&app.audit_entries);
+    app.audit_state.clamp_selection(rows.len());
+    let summary = app.audit_state.summary(&app.audit_entries);
+    let buckets = app.audit_state.timeline(&app.audit_entries, 28);
+
+    // Summary strip: outcome counts for the current filter.
+    let stats: [(&str, usize, Color); 6] = [
+        ("Entries", summary.total, pal.ink),
+        ("Completed", summary.completed, pal.good),
+        ("Denied", summary.denied, pal.danger),
+        ("Dry-run", summary.dry_run, pal.info),
+        ("Approved", summary.approved, pal.accent),
+        ("Failed", summary.failed, pal.warn),
+    ];
+    let stat_w = (w - 5.0 * 10.0) / 6.0;
+    for (i, (label, count, color)) in stats.iter().enumerate() {
+        let r = Rect::new(x + i as f32 * (stat_w + 10.0), y, stat_w, 62.0);
+        chrome::card(p, r, pal, glass);
+        if glass {
+            p.rounded_rect(
+                Rect::new(r.x() + 1.0, r.y() + 1.0, stat_w - 2.0, 60.0),
+                11.0,
+                pal.paper,
+            );
+        }
+        text.draw_bold(
+            p,
+            &count.to_string(),
+            r.x() + 16.0,
+            r.y() + 32.0,
+            22.0,
+            *color,
+        );
+        text.draw(p, label, r.x() + 16.0, r.y() + 52.0, 12.0, pal.muted);
+    }
+
+    // Timeline: bucketed activity, denied segment in danger.
+    let tl_y = y + 74.0;
+    let tl_h = 92.0;
+    let tl = Rect::new(x, tl_y, w, tl_h);
+    chrome::card(p, tl, pal, glass);
+    if glass {
+        p.rounded_rect(
+            Rect::new(x + 1.0, tl_y + 1.0, w - 2.0, tl_h - 2.0),
+            11.0,
+            pal.paper,
+        );
+    }
+    text.draw_bold(p, "Timeline (UTC)", x + 16.0, tl_y + 24.0, 13.0, pal.ink);
+    let denied_note = format!(
+        "{} denied of {} shown ({:.0}%)",
+        summary.denied,
+        summary.total,
+        summary.denied_rate() * 100.0
+    );
+    text.draw_right(
+        p,
+        &denied_note,
+        x + w - 16.0,
+        tl_y + 24.0,
+        12.0,
+        pal.muted,
+        false,
+    );
+    if buckets.is_empty() {
+        text.draw(
+            p,
+            "No entries match the current filter.",
+            x + 16.0,
+            tl_y + 56.0,
+            13.0,
+            pal.muted,
+        );
+    } else {
+        let chart_x = x + 16.0;
+        let chart_w = w - 32.0;
+        let chart_base = tl_y + tl_h - 22.0;
+        let chart_top = tl_y + 34.0;
+        let max_total = buckets.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f32;
+        let slot = chart_w / buckets.len() as f32;
+        let bar_w = (slot * 0.62).clamp(3.0, 34.0);
+        for (i, bucket) in buckets.iter().enumerate() {
+            let bx = chart_x + i as f32 * slot + (slot - bar_w) / 2.0;
+            let total_h = ((bucket.total as f32 / max_total) * (chart_base - chart_top)).max(6.0);
+            if bucket.total > 0 {
+                let denied_h = (bucket.denied as f32 / max_total) * (chart_base - chart_top);
+                let ok_h = (total_h - denied_h).max(0.0);
+                if ok_h > 0.0 {
+                    p.rounded_rect(
+                        Rect::new(bx, chart_base - total_h, bar_w, ok_h),
+                        3.0,
+                        pal.info,
+                    );
+                }
+                if denied_h > 0.0 {
+                    p.rounded_rect(
+                        Rect::new(bx, chart_base - denied_h, bar_w, denied_h),
+                        3.0,
+                        pal.danger,
+                    );
+                }
+            } else {
+                p.rounded_rect(Rect::new(bx, chart_base - 2.0, bar_w, 2.0), 1.0, pal.border);
+            }
+        }
+        if let (Some(first), Some(last)) = (buckets.first(), buckets.last()) {
+            text.draw(
+                p,
+                &format_hhmm_utc(first.start_unix),
+                chart_x,
+                tl_y + tl_h - 6.0,
+                11.0,
+                pal.faint,
+            );
+            text.draw_right(
+                p,
+                &format_hhmm_utc(last.start_unix),
+                x + w - 16.0,
+                tl_y + tl_h - 6.0,
+                11.0,
+                pal.faint,
+                false,
+            );
+        }
+    }
+
+    // Controls: search, outcome chips, order, export.
+    let ctl_y = tl_y + tl_h + 12.0;
+    let search_w = 300.0;
+    let search = Rect::new(x, ctl_y, search_w, 36.0);
+    p.rounded_rect(search, 9.0, pal.field);
+    p.border(search, 9.0, 1.0, pal.border_strong);
+    let query_label = if app.audit_state.query.is_empty() {
+        "Search actor, action, detail...".to_string()
+    } else {
+        format!("{}|", app.audit_state.query)
+    };
+    let shown = text.fit(&query_label, 13.0, search_w - 28.0);
+    text.draw(
+        p,
+        &shown,
+        x + 14.0,
+        ctl_y + 23.0,
+        13.0,
+        if app.audit_state.query.is_empty() {
+            pal.faint
+        } else {
+            pal.ink
+        },
+    );
+    let mut cx = x + search_w + 12.0;
+    for outcome in OutcomeFilter::ALL {
+        let pw = pill(
+            app,
+            text,
+            p,
+            cx,
+            ctl_y + 3.0,
+            outcome.label(),
+            app.audit_state.outcome == outcome,
+            &format!("outcome:{}", outcome.label()),
+            pal,
+        );
+        cx += pw + 8.0;
+    }
+    // Export + order controls, right aligned.
+    let export_w = 118.0;
+    let csv_r = Rect::new(x + w - export_w, ctl_y, export_w, 36.0);
+    let json_r = Rect::new(x + w - export_w * 2.0 - 10.0, ctl_y, export_w, 36.0);
+    chrome::button(
+        text,
+        p,
+        json_r,
+        "Export JSON",
+        Btn::Normal,
+        pal,
+        json_r.contains(app.hover),
+        13.0,
+    );
+    chrome::button(
+        text,
+        p,
+        csv_r,
+        "Export CSV",
+        Btn::Normal,
+        pal,
+        csv_r.contains(app.hover),
+        13.0,
+    );
+    app.hits.push(json_r, "export-json");
+    app.hits.push(csv_r, "export-csv");
+
+    // Table (left) + detail (right).
+    let table_y = ctl_y + 50.0;
+    let table_h = y + h - table_y;
+    let detail_w = 360.0;
+    let table_w = w - detail_w - 14.0;
+    let table = Rect::new(x, table_y, table_w, table_h);
+    chrome::card(p, table, pal, glass);
+    if glass {
+        p.rounded_rect(
+            Rect::new(x + 1.0, table_y + 1.0, table_w - 2.0, table_h - 2.0),
+            11.0,
+            pal.paper,
+        );
+    }
+    // Column header.
+    let col_time = x + 16.0;
+    let col_action = x + 150.0;
+    let col_outcome = x + 330.0;
+    let col_detail = x + 442.0;
+    for (label, cx) in [
+        ("TIME (UTC)", col_time),
+        ("ACTION", col_action),
+        ("OUTCOME", col_outcome),
+        ("DETAIL", col_detail),
+    ] {
+        text.draw(p, label, cx, table_y + 24.0, 11.0, pal.faint);
+    }
+    let order_label = if app.audit_state.newest_first {
+        "Newest first"
+    } else {
+        "Oldest first"
+    };
+    text.draw_right(
+        p,
+        order_label,
+        x + table_w - 16.0,
+        table_y + 24.0,
+        11.5,
+        pal.muted,
+        false,
+    );
+    let order_r = Rect::new(x + table_w - 130.0, table_y + 6.0, 122.0, 26.0);
+    app.hits.push(order_r, "audit-order");
+
+    let row_h = 36.0;
+    let visible = (((table_h - 40.0) / row_h) as usize).max(1);
+    let start = if app.audit_state.selected >= visible {
+        app.audit_state.selected - visible + 1
+    } else {
+        0
+    };
+    if rows.is_empty() {
+        let lines = text.wrap(
+            "No audit entries match. Clear the search or pick another outcome. Attempts, approvals, denials and dry-runs are recorded here as the agent works.",
+            13.0, table_w - 32.0, 4,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                x + 16.0,
+                table_y + 64.0 + i as f32 * 20.0,
+                13.0,
+                pal.muted,
+            );
+        }
+    }
+    for (vi, row) in rows.iter().skip(start).take(visible).enumerate() {
+        let i = start + vi;
+        let ry = table_y + 36.0 + vi as f32 * row_h;
+        let rr = Rect::new(x + 8.0, ry, table_w - 16.0, row_h - 4.0);
+        if i == app.audit_state.selected {
+            p.rounded_rect(rr, 8.0, pal.card_sel);
+            p.border(rr, 8.0, 1.2, CRAB);
+        } else if rr.contains(app.hover) {
+            p.rounded_rect(rr, 8.0, pal.hover);
+        }
+        let time_short = row.time_label.get(5..16).unwrap_or(&row.time_label);
+        text.draw(p, time_short, col_time, ry + 21.0, 12.0, pal.muted);
+        let action = text.fit(&row.action_id, 13.0, col_outcome - col_action - 14.0);
+        text.draw_bold(p, &action, col_action, ry + 21.0, 13.0, pal.ink);
+        let color = outcome_color(row.outcome, pal);
+        p.rounded_rect(Rect::new(col_outcome, ry + 8.0, 9.0, 9.0), 4.5, color);
+        text.draw(
+            p,
+            row.outcome.label(),
+            col_outcome + 16.0,
+            ry + 21.0,
+            12.5,
+            color,
+        );
+        let detail = text.fit(&row.detail, 12.5, x + table_w - col_detail - 18.0);
+        text.draw(p, &detail, col_detail, ry + 21.0, 12.5, pal.muted);
+        app.hits.push(rr, format!("audit-row:{i}"));
+    }
+    if rows.len() > visible {
+        text.draw_right(
+            p,
+            &format!("{} of {} rows", visible.min(rows.len()), rows.len()),
+            x + table_w - 16.0,
+            table_y + table_h - 10.0,
+            11.5,
+            pal.faint,
+            false,
+        );
+    }
+
+    // Detail pane.
+    let dx = x + table_w + 14.0;
+    let detail = Rect::new(dx, table_y, detail_w, table_h);
+    chrome::card(p, detail, pal, glass);
+    if glass {
+        p.rounded_rect(
+            Rect::new(dx + 1.0, table_y + 1.0, detail_w - 2.0, table_h - 2.0),
+            11.0,
+            pal.paper,
+        );
+    }
+    chrome::heading(text, p, "Entry detail", dx + 18.0, table_y + 30.0, pal);
+    if let Some(row) = rows.get(app.audit_state.selected) {
+        let mut cy = table_y + 62.0;
+        let field = |p: &mut Painter, label: &str, value: &str, cy: f32| {
+            text.draw(p, label, dx + 18.0, cy, 11.0, pal.faint);
+            let shown = text.fit(value, 13.5, detail_w - 130.0);
+            text.draw(p, &shown, dx + 112.0, cy, 13.5, pal.ink);
+        };
+        field(p, "SEQ", &row.seq.to_string(), cy);
+        cy += 25.0;
+        field(p, "TIME", &row.time_label, cy);
+        cy += 25.0;
+        field(p, "ACTOR", &row.actor, cy);
+        cy += 25.0;
+        field(p, "ACTION", &row.action_id, cy);
+        cy += 25.0;
+        field(p, "OUTCOME", row.outcome.label(), cy);
+        cy += 25.0;
+        if let Some(hash) = &row.hash_short {
+            field(p, "HASH", &format!("{hash}..."), cy);
+            cy += 25.0;
+        }
+        if let Some(undo) = &row.undo_id {
+            field(p, "UNDO", undo, cy);
+            cy += 25.0;
+        }
+        cy += 10.0;
+        text.draw(p, "DETAIL", dx + 18.0, cy, 11.0, pal.faint);
+        cy += 22.0;
+        for line in text.wrap(&row.detail, 13.0, detail_w - 36.0, 6) {
+            text.draw(p, &line, dx + 18.0, cy, 13.0, pal.ink);
+            cy += 20.0;
+        }
+        cy += 12.0;
+        for line in text.wrap(
+            "Exports redact secrets and home paths, and force sensitive-action details to outcome codes. The persistent log is hash-chained; export verifies the chain first.",
+            12.0, detail_w - 36.0, 5,
+        ) {
+            text.draw(p, &line, dx + 18.0, cy, 12.0, pal.faint);
+            cy += 18.0;
+        }
+        // Filtered-trail breakdown fills the pane usefully.
+        cy += 14.0;
+        text.draw(p, "TOP APPS (FILTERED)", dx + 18.0, cy, 11.0, pal.faint);
+        cy += 22.0;
+        for (app_name, count) in summary.by_app.iter().take(5) {
+            text.draw(p, app_name, dx + 18.0, cy, 13.0, pal.ink);
+            text.draw_right(
+                p,
+                &count.to_string(),
+                dx + detail_w - 18.0,
+                cy,
+                13.0,
+                pal.muted,
+                false,
+            );
+            // Proportional bar under the label row.
+            let frac = *count as f32 / summary.total.max(1) as f32;
+            p.rounded_rect(
+                Rect::new(dx + 18.0, cy + 6.0, (detail_w - 36.0) * frac, 5.0),
+                2.5,
+                pal.info,
+            );
+            cy += 30.0;
+        }
+        cy += 6.0;
+        text.draw(p, "ACTORS (FILTERED)", dx + 18.0, cy, 11.0, pal.faint);
+        cy += 22.0;
+        for (actor, count) in summary.by_actor.iter().take(3) {
+            let shown = text.fit(actor, 13.0, detail_w - 90.0);
+            text.draw(p, &shown, dx + 18.0, cy, 13.0, pal.ink);
+            text.draw_right(
+                p,
+                &count.to_string(),
+                dx + detail_w - 18.0,
+                cy,
+                13.0,
+                pal.muted,
+                false,
+            );
+            cy += 22.0;
+        }
+    } else {
+        text.draw(
+            p,
+            "Select a row to inspect it.",
+            dx + 18.0,
+            table_y + 62.0,
+            13.0,
+            pal.muted,
+        );
+    }
+}
+
+const APPROVER_LABELS: [&str; 3] = ["Pending (GUI)", "Auto-approve", "Auto-deny"];
+const TOKEN_LABELS: [&str; 9] = [
+    "No token",
+    "Pending",
+    "Approved",
+    "Denied",
+    "Expired",
+    "Consumed",
+    "Wrong sess.",
+    "Mismatch",
+    "Unknown",
+];
+
+fn approver_assumption(idx: usize) -> ApproverAssumption {
+    match idx {
+        1 => ApproverAssumption::AutoApprove,
+        2 => ApproverAssumption::AutoDeny,
+        _ => ApproverAssumption::Pending,
+    }
+}
+
+fn token_assumption(idx: usize) -> TokenAssumption {
+    match idx {
+        1 => TokenAssumption::Pending,
+        2 => TokenAssumption::Approved,
+        3 => TokenAssumption::Denied,
+        4 => TokenAssumption::Expired,
+        5 => TokenAssumption::Consumed,
+        6 => TokenAssumption::WrongSession,
+        7 => TokenAssumption::PlanMismatch,
+        8 => TokenAssumption::Unknown,
+        _ => TokenAssumption::None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_policy_view(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.policy_selected >= app.descriptors.len() {
+        app.policy_selected = app.descriptors.len().saturating_sub(1);
+    }
+    // Action list (left).
+    let list_w = 330.0;
+    let list = Rect::new(x, y, list_w, h);
+    chrome::card(p, list, pal, glass);
+    if glass {
+        p.rounded_rect(
+            Rect::new(x + 1.0, y + 1.0, list_w - 2.0, h - 2.0),
+            11.0,
+            pal.paper,
+        );
+    }
+    chrome::heading(text, p, "Action", x + 16.0, y + 30.0, pal);
+    text.draw_right(
+        p,
+        &format!("{} actions", app.descriptors.len()),
+        x + list_w - 16.0,
+        y + 30.0,
+        12.0,
+        pal.muted,
+        false,
+    );
+    let row_h = 40.0;
+    let visible = (((h - 56.0) / row_h) as usize).max(1);
+    let start = if app.policy_selected >= visible {
+        app.policy_selected - visible + 1
+    } else {
+        0
+    };
+    for (vi, desc) in app.descriptors.iter().skip(start).take(visible).enumerate() {
+        let i = start + vi;
+        let ry = y + 44.0 + vi as f32 * row_h;
+        let rr = Rect::new(x + 8.0, ry, list_w - 16.0, row_h - 4.0);
+        if i == app.policy_selected {
+            p.rounded_rect(rr, 8.0, pal.card_sel);
+            p.border(rr, 8.0, 1.2, CRAB);
+        } else if rr.contains(app.hover) {
+            p.rounded_rect(rr, 8.0, pal.hover);
+        }
+        let title = text.fit(&desc.id, 13.5, list_w - 48.0);
+        text.draw_bold(
+            p,
+            &title,
+            x + 20.0,
+            ry + 18.0,
+            13.5,
+            if desc.available { pal.ink } else { pal.faint },
+        );
+        let badges = [
+            if !desc.available {
+                Some("unavailable")
+            } else {
+                None
+            },
+            if desc.sensitive {
+                Some("sensitive")
+            } else {
+                None
+            },
+            if desc.host_confirmation_only {
+                Some("host-only")
+            } else {
+                None
+            },
+            if desc.mutates {
+                Some("mutates")
+            } else {
+                Some("read")
+            },
+            if desc.requires_confirmation {
+                Some("confirm")
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  -  ");
+        text.draw(p, &badges, x + 20.0, ry + 33.0, 11.0, pal.muted);
+        app.hits.push(rr, format!("policy-action:{i}"));
+    }
+
+    // Context + decision (right).
+    let dx = x + list_w + 14.0;
+    let dw = w - list_w - 14.0;
+    let panel = Rect::new(dx, y, dw, h);
+    chrome::card(p, panel, pal, glass);
+    if glass {
+        p.rounded_rect(
+            Rect::new(dx + 1.0, y + 1.0, dw - 2.0, h - 2.0),
+            11.0,
+            pal.paper,
+        );
+    }
+    let Some(desc) = app.descriptors.get(app.policy_selected).cloned() else {
+        text.draw(
+            p,
+            "No actions registered.",
+            dx + 20.0,
+            y + 40.0,
+            14.0,
+            pal.muted,
+        );
+        return;
+    };
+    let registry_grants: Vec<String> = GRANT_PRESETS
+        [app.registry_preset.min(GRANT_PRESETS.len() - 1)]
+    .1
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let session_grants: Vec<String> = GRANT_PRESETS
+        [app.session_preset.min(GRANT_PRESETS.len() - 1)]
+    .1
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let undo_desc = if desc.id == "bus.undo" {
+        app.descriptors.iter().find(|d| d.id == "files.copy")
+    } else {
+        None
+    };
+    let ctx = SimulationContext {
+        registry_grants: Some(registry_grants.clone()),
+        session_grants: Some(session_grants),
+        approver: approver_assumption(app.approver_idx),
+        token: token_assumption(app.token_idx),
+        undo_original: undo_desc.map(|d| d.id.clone()),
+        ..Default::default()
+    };
+    let sim = simulate_descriptor(
+        &desc.id,
+        Some(&desc),
+        undo_desc,
+        &Json::obj(vec![]),
+        &registry_grants,
+        &ctx,
+    );
+
+    let mut cy = y + 30.0;
+    chrome::heading(text, p, "What-if context", dx + 20.0, cy, pal);
+    text.draw_right(
+        p,
+        "Simulation only - grants here change nothing live",
+        dx + dw - 20.0,
+        cy,
+        12.0,
+        pal.faint,
+        false,
+    );
+    cy += 16.0;
+    let preset_row = |app: &mut App,
+                      p: &mut Painter,
+                      label: &str,
+                      selected: usize,
+                      prefix: &str,
+                      cy: f32|
+     -> f32 {
+        text.draw(p, label, dx + 20.0, cy + 20.0, 11.5, pal.faint);
+        let mut cx = dx + 128.0;
+        let mut row_y = cy;
+        for (i, (name, _)) in GRANT_PRESETS.iter().enumerate() {
+            let pw = text.width(name, 12.0) + 24.0;
+            if cx + pw > dx + dw - 16.0 {
+                cx = dx + 128.0;
+                row_y += 38.0;
+            }
+            pill(
+                app,
+                text,
+                p,
+                cx,
+                row_y,
+                name,
+                i == selected,
+                &format!("{prefix}{i}"),
+                pal,
+            );
+            cx += pw + 8.0;
+        }
+        row_y + 40.0
+    };
+    cy = preset_row(
+        app,
+        p,
+        "REGISTRY",
+        app.registry_preset,
+        "registry-preset:",
+        cy,
+    );
+    cy = preset_row(app, p, "SESSION", app.session_preset, "session-preset:", cy);
+
+    let chip_row = |app: &mut App,
+                    p: &mut Painter,
+                    label: &str,
+                    labels: &[&str],
+                    selected: usize,
+                    prefix: &str,
+                    cy: f32|
+     -> f32 {
+        text.draw(p, label, dx + 20.0, cy + 20.0, 11.5, pal.faint);
+        let mut cx = dx + 128.0;
+        let mut row_y = cy;
+        for (i, name) in labels.iter().enumerate() {
+            let pw = text.width(name, 12.0) + 24.0;
+            if cx + pw > dx + dw - 16.0 {
+                cx = dx + 128.0;
+                row_y += 38.0;
+            }
+            pill(
+                app,
+                text,
+                p,
+                cx,
+                row_y,
+                name,
+                i == selected,
+                &format!("{prefix}{i}"),
+                pal,
+            );
+            cx += pw + 8.0;
+        }
+        row_y + 40.0
+    };
+    cy = chip_row(
+        app,
+        p,
+        "APPROVER",
+        &APPROVER_LABELS,
+        app.approver_idx,
+        "approver:",
+        cy,
+    );
+    cy = chip_row(app, p, "TOKEN", &TOKEN_LABELS, app.token_idx, "token:", cy);
+
+    // Decision banner.
+    cy += 6.0;
+    let (decision_label, decision_color) = match sim.decision {
+        PolicyDecision::Allow => ("ALLOW", pal.good),
+        PolicyDecision::Deny => ("DENY", pal.danger),
+        PolicyDecision::Confirm => ("CONFIRM", pal.warn),
+    };
+    let banner = Rect::new(dx + 20.0, cy, dw - 40.0, 56.0);
+    p.rounded_rect(banner, 12.0, pal.field);
+    p.border(banner, 12.0, 1.4, decision_color);
+    p.rounded_rect(
+        Rect::new(dx + 36.0, cy + 18.0, 28.0, 28.0),
+        14.0,
+        decision_color,
+    );
+    text.draw_bold(
+        p,
+        decision_label,
+        dx + 80.0,
+        cy + 40.0,
+        24.0,
+        decision_color,
+    );
+    let reason_x = dx + 80.0 + text.width(decision_label, 24.0) + 22.0;
+    let reason_lines = text.wrap(&sim.reason, 13.5, dx + dw - 36.0 - reason_x, 3);
+    for (i, line) in reason_lines.iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            reason_x,
+            cy + 26.0 + i as f32 * 19.0,
+            13.5,
+            pal.ink,
+        );
+    }
+    cy += 70.0;
+
+    // Check trace.
+    text.draw(
+        p,
+        "WHY - GATE CHECKS IN ORDER",
+        dx + 20.0,
+        cy,
+        11.0,
+        pal.faint,
+    );
+    cy += 10.0;
+    for check in &sim.checks {
+        if cy + 40.0 > y + h - 34.0 {
+            text.draw(
+                p,
+                "+ more checks below the fold",
+                dx + 20.0,
+                cy + 18.0,
+                12.0,
+                pal.faint,
+            );
+            break;
+        }
+        let (dot, status_label) = match check.status {
+            CheckStatus::Pass => (pal.good, "pass"),
+            CheckStatus::Fail => (pal.danger, "fail"),
+            CheckStatus::Info => (pal.info, "info"),
+            CheckStatus::Unknown => (pal.warn, "unknown"),
+        };
+        p.rounded_rect(Rect::new(dx + 22.0, cy + 7.0, 10.0, 10.0), 5.0, dot);
+        text.draw_bold(p, check.name, dx + 44.0, cy + 17.0, 13.0, pal.ink);
+        text.draw(
+            p,
+            status_label,
+            dx + 44.0 + text.width(check.name, 13.0) + 12.0,
+            cy + 17.0,
+            11.5,
+            dot,
+        );
+        let lines = text.wrap(&check.detail, 12.5, dw - 88.0, 2);
+        let mut ly = cy + 33.0;
+        for line in &lines {
+            text.draw(p, line, dx + 44.0, ly, 12.5, pal.muted);
+            ly += 15.0;
+        }
+        cy = ly + 1.0;
+    }
+    text.draw(
+        p,
+        "No execution, no audit entry, no token issued or consumed, no approver called.",
+        dx + 20.0,
+        y + h - 16.0,
+        12.0,
+        pal.faint,
+    );
+}
+
 struct GuiArgs {
     theme: Option<ThemeKind>,
+    view: View,
     render: Option<String>,
     demo: bool,
     no_live: bool,
@@ -565,6 +1610,7 @@ struct GuiArgs {
 fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
     let mut out = GuiArgs {
         theme: None,
+        view: View::Approvals,
         render: None,
         demo: false,
         no_live: false,
@@ -581,6 +1627,21 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
         match key.as_str() {
             "--help" | "-h" => out.help = true,
             "--demo" => out.demo = true,
+            "--view" => {
+                let v = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i).cloned().ok_or("--view needs a value")?
+                    }
+                };
+                out.view = match v.as_str() {
+                    "approvals" => View::Approvals,
+                    "audit" => View::Audit,
+                    "policy" => View::Policy,
+                    _ => return Err(format!("unknown view {v:?} (approvals|audit|policy)")),
+                };
+            }
             "--no-live" => out.no_live = true,
             "--theme" => {
                 let v = match inline {
@@ -619,6 +1680,7 @@ fn help_text() -> String {
     format!(
         "Crabby Agent Host - GUI approval window + MCP stdio hosting\n\n\
          Usage: crabby-agent-host [--theme light|dark|glass] [--demo]\n\
+         \x20                        [--view approvals|audit|policy]\n\
          \x20                        [--render out.png] [--no-live] [host options]\n\n\
          \x20 --theme <name>  Start in Light, Dark or Glass (default light;\n\
          \x20                 env CRABBY_AGENT_HOST_THEME works too)\n\
@@ -626,6 +1688,9 @@ fn help_text() -> String {
          \x20                 no host, no MCP, nothing executes\n\
          \x20 --render <path> Render one frame headlessly to a PNG and exit\n\
          \x20                 (demo state)\n\
+         \x20 --view <name>   Start view: approvals, audit (filter/search/\n\
+         \x20                 timeline, JSON/CSV export), or policy\n\
+         \x20                 (pure allow/deny/confirm simulator)\n\
          \x20 --no-live       Host demo/empty app facades instead of the\n\
          \x20                 real suite stores (live hosting is the\n\
          \x20                 default in this window; --live-dir still works)\n\n\
@@ -665,6 +1730,19 @@ fn main() {
     let text = Text::load();
 
     let mut app = App {
+        view: gui.view,
+        audit_entries: if demo {
+            demo_audit_entries(now_unix())
+        } else {
+            Vec::new()
+        },
+        audit_state: AuditViewState::new(),
+        descriptors: if demo { demo_descriptors() } else { Vec::new() },
+        policy_selected: 2, // files.copy in the demo set
+        registry_preset: 3, // readonly + files.copy
+        session_preset: 3,
+        approver_idx: 0,
+        token_idx: 0,
         kind,
         hover: Point::new(-10.0, -10.0),
         hits: Hits::default(),
@@ -830,8 +1908,42 @@ fn main() {
                 key, pressed: true, ..
             }) => {
                 match key {
-                    PKey::Char(c) if c.eq_ignore_ascii_case(&'a') => app.decide(true),
-                    PKey::Char(c) if c.eq_ignore_ascii_case(&'d') => app.decide(false),
+                    PKey::Tab => {
+                        app.view = match app.view {
+                            View::Approvals => View::Audit,
+                            View::Audit => View::Policy,
+                            View::Policy => View::Approvals,
+                        };
+                    }
+                    PKey::F(1) => app.view = View::Approvals,
+                    PKey::F(2) => app.view = View::Audit,
+                    PKey::F(3) => app.view = View::Policy,
+                    PKey::Char(c) if app.view == View::Audit && !c.is_control() => {
+                        app.audit_state.query.push(c);
+                        app.audit_state.selected = 0;
+                    }
+                    PKey::Space if app.view == View::Audit => {
+                        app.audit_state.query.push(' ');
+                        app.audit_state.selected = 0;
+                    }
+                    PKey::Backspace if app.view == View::Audit => {
+                        app.audit_state.query.pop();
+                        app.audit_state.selected = 0;
+                    }
+                    PKey::Escape if app.view == View::Audit => {
+                        app.audit_state.query.clear();
+                        app.audit_state.selected = 0;
+                    }
+                    PKey::Char(c)
+                        if app.view == View::Approvals && c.eq_ignore_ascii_case(&'a') =>
+                    {
+                        app.decide(true)
+                    }
+                    PKey::Char(c)
+                        if app.view == View::Approvals && c.eq_ignore_ascii_case(&'d') =>
+                    {
+                        app.decide(false)
+                    }
                     PKey::Char(c) if c.eq_ignore_ascii_case(&'t') => {
                         app.kind = match app.kind {
                             ThemeKind::Light => ThemeKind::Dark,
@@ -840,14 +1952,31 @@ fn main() {
                         };
                         app.status = format!("{} theme", chrome::theme_name(app.kind));
                     }
-                    PKey::Up => {
-                        app.selected = app.selected.saturating_sub(1);
-                    }
-                    PKey::Down => {
-                        if app.selected + 1 < app.requests.len() {
-                            app.selected += 1;
+                    PKey::Up => match app.view {
+                        View::Approvals => app.selected = app.selected.saturating_sub(1),
+                        View::Audit => {
+                            app.audit_state.selected = app.audit_state.selected.saturating_sub(1)
                         }
-                    }
+                        View::Policy => app.policy_selected = app.policy_selected.saturating_sub(1),
+                    },
+                    PKey::Down => match app.view {
+                        View::Approvals => {
+                            if app.selected + 1 < app.requests.len() {
+                                app.selected += 1;
+                            }
+                        }
+                        View::Audit => {
+                            let count = app.audit_state.rows(&app.audit_entries).len();
+                            if app.audit_state.selected + 1 < count {
+                                app.audit_state.selected += 1;
+                            }
+                        }
+                        View::Policy => {
+                            if app.policy_selected + 1 < app.descriptors.len() {
+                                app.policy_selected += 1;
+                            }
+                        }
+                    },
                     _ => {}
                 }
                 dirty = true;

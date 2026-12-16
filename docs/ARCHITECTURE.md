@@ -3,8 +3,8 @@
 CrabbyFiles is a complete file explorer, the UI engine it runs on,
 and — since the 2026-12-15 scope expansion — the Crabby suite apps,
 shell layer, Settings/Control Panel surfaces, and agent-native
-semantic API built on that engine: **49 workspace crates,
-~471k lines of Rust** (measured on `main`, 2026-12-16). Written
+semantic API built on that engine: **50 workspace crates,
+~528k lines of Rust** (measured on `main`, 2026-12-16). Written
 entirely in Rust: **pure Rust, own UI engine, audited pure-Rust
 crypto — no C, no frameworks.** No UI framework, no windowing
 crate, no rendering or text crate; the only third-party crates in
@@ -20,7 +20,7 @@ product. See `docs/adr/0002-pure-rust-dependencies.md`
 
 ## Crate map
 
-49 workspace crates (root `Cargo.toml` members), grouped by layer.
+50 workspace crates (root `Cargo.toml` members), grouped by layer.
 Suite/shell crates are standalone binaries on the shared engine
 unless noted; per-crate detail lives in each `crates/*/Cargo.toml`
 description and the matching `docs/*.md`.
@@ -51,7 +51,8 @@ description and the matching `docs/*.md`.
 HTML/CSS/JS-subset engine slice), `crabby-calculator`,
 `crabby-calendar`, `crabby-clipboard`, `crabby-clock`,
 `crabby-image-viewer`, `crabby-mail` (IMAP/SMTP over TLS, offline
-outbox), `crabby-media`, `crabby-notes`, `crabby-paint`,
+outbox), `crabby-media`, `crabby-notes`, `crabby-office` (Writer/Sheets/Slides),
+`crabby-paint`,
 `crabby-pdf`, `crabby-store` (signed manifests, verified install
 staging), `crabby-task-manager`, `crabby-terminal`,
 `crabby-text-editor` — each under `crates/<name>`, on the shared
@@ -89,7 +90,7 @@ failure learning) — each under `crates/<name>`.
 | Crate | Role |
 |---|---|
 | `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
-| `crates/crabby-agent` | Semantic action bus: unified registry (291 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent` | Semantic action bus: unified registry (309 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
 | `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
 
 Excluded from the workspace (quarantined, own lockfiles):
@@ -145,10 +146,10 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
-Workspace: **49 crates, ~471k lines of Rust, 2,193 tests
+Workspace: **50 crates, ~528k lines of Rust, 2,544 tests
 green** (measured on `main` 2026-12-16; latest published release
-is still v0.1.3, v0.2.0 in packaging prep), 425 screenshots in
-`screenshots/`, agent registry at 291 actions. The vision these
+is still v0.1.3, v0.2.0 in packaging prep), 632 screenshots in
+`screenshots/`, agent registry at 309 actions. The vision these
 counts serve is itemized as 296 components / 53,280 planning
 sub-tasks — a scope denominator, not a completion claim.
 Windows runs on real hardware; macOS runs in CI on Apple
@@ -173,7 +174,7 @@ Silicon. Live detail: `docs/TRACKER.md`.
 | macOS | Cocoa backend runs in CI on Apple Silicon (full tests + GUI smoke); unsigned `.app` via `packaging/macos/make-app.sh`; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Suite apps (17 standalone apps, see crate map) | In tree on shared engine, screenshot-verified Light/Dark/Glass (`screenshots/apps/`); depth varies by app, not yet a daily-driver suite on real hardware |
 | Shell layer + Settings/Control Panel | In tree (taskbar/launcher/notifications/quick settings/search/widgets/wm, lock/login previews); VM/screenshot-verified, not a replacement session on real hardware yet |
-| Agent semantic API | Registry 291 actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
+| Agent semantic API | Registry 309 actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
 | Distro spin + installer | Debian live-ISO prototype, CI-built/QEMU boot-tested; installer prototype is dry-run only, never writes disks (`docs/DISTRO.md`) |
 | Compatibility (Proton/Wine/VM) | Detection + dry-run launch/seamless-VM plans (`crabby-compat`); no real Proton/Wine/VM launch verified yet |
 | Rust kernel | Quarantined research (`research/kernel`, excluded from workspace); long-term, not a shipped OS |

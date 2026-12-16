@@ -1,0 +1,947 @@
+//! VM disk-image and snapshot model.
+//!
+//! Real parts: [`inspect_image`] reads the actual qcow2 header
+//! (magic, version, virtual size, cluster size, backing-file
+//! reference, internal snapshot count), [`validate_backing_chain`]
+//! walks the real backing chain on disk with cycle/depth guards,
+//! and [`parse_qemu_snapshot_list`] parses real
+//! `qemu-img snapshot -l` output. The image/snapshot registry
+//! persists as local text and validates its own tree (parents,
+//! cycles, children) before any plan is built.
+//!
+//! Plans, honestly: creating/reverting/deleting snapshots,
+//! cloning, resizing, and converting produce `qemu-img` argv for
+//! a future confirmed backend. Nothing here runs `qemu-img` or
+//! QEMU, and a snapshot of a running VM is refused in-plan
+//! because `qemu-img` on a live image can corrupt it.
+
+use crate::textfmt::{esc, unesc};
+use crate::vm::{GuestOs, VmState};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Qcow2,
+    Raw,
+    Vdi,
+    Vmdk,
+    Unknown,
+}
+
+impl ImageFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Qcow2 => "qcow2",
+            Self::Raw => "raw",
+            Self::Vdi => "VDI",
+            Self::Vmdk => "VMDK",
+            Self::Unknown => "unknown",
+        }
+    }
+    fn from_extension(path: &Path) -> Self {
+        match path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("qcow2") | Some("qcow") => Self::Qcow2,
+            Some("raw") | Some("img") => Self::Raw,
+            Some("vdi") => Self::Vdi,
+            Some("vmdk") => Self::Vmdk,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qcow2Header {
+    pub version: u32,
+    pub virtual_size_bytes: u64,
+    pub cluster_bits: u32,
+    /// Backing file path exactly as stored (may be relative to
+    /// the image's directory).
+    pub backing_file: Option<String>,
+    pub internal_snapshots: u32,
+    pub encrypted: bool,
+}
+
+fn be_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([
+        *b.get(off)?,
+        *b.get(off + 1)?,
+        *b.get(off + 2)?,
+        *b.get(off + 3)?,
+    ]))
+}
+fn be_u64(b: &[u8], off: usize) -> Option<u64> {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(b.get(off..off + 8)?);
+    Some(u64::from_be_bytes(raw))
+}
+
+/// Parse a qcow2 header from the first bytes of a file. Layout per
+/// the QEMU qcow2 spec: magic `QFI\xfb`, then big-endian fields.
+/// The backing-file name lives at an offset in the header, so
+/// `bytes` must cover it (callers read the first 64 KiB).
+pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
+    if bytes.len() < 72 || &bytes[0..4] != b"QFI\xfb" {
+        return None;
+    }
+    let version = be_u32(bytes, 4)?;
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let backing_offset = be_u64(bytes, 8)? as usize;
+    let backing_size = be_u32(bytes, 16)? as usize;
+    let backing_file = if backing_offset > 0 && backing_size > 0 {
+        let raw = bytes.get(backing_offset..backing_offset.checked_add(backing_size)?)?;
+        Some(String::from_utf8_lossy(raw).into_owned())
+    } else {
+        None
+    };
+    Some(Qcow2Header {
+        version,
+        virtual_size_bytes: be_u64(bytes, 24)?,
+        cluster_bits: be_u32(bytes, 20)?,
+        backing_file,
+        internal_snapshots: be_u32(bytes, 56)?,
+        encrypted: be_u32(bytes, 32)? != 0,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageInspection {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub format: ImageFormat,
+    /// True when format came from magic bytes, false when it is
+    /// only the file extension talking.
+    pub format_verified: bool,
+    pub size_on_disk_bytes: u64,
+    pub qcow2: Option<Qcow2Header>,
+    pub warnings: Vec<String>,
+}
+
+pub fn inspect_image(path: &Path) -> ImageInspection {
+    let mut warnings = Vec::new();
+    let ext_format = ImageFormat::from_extension(path);
+    let Ok(meta) = path.metadata() else {
+        return ImageInspection {
+            path: path.to_path_buf(),
+            exists: false,
+            format: ext_format,
+            format_verified: false,
+            size_on_disk_bytes: 0,
+            qcow2: None,
+            warnings: vec![format!("image {} does not exist", path.display())],
+        };
+    };
+    // Read enough to cover the header + backing-file name.
+    let head = std::fs::File::open(path)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = f.read(&mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        })
+        .unwrap_or_default();
+    let qcow2 = parse_qcow2_header(&head);
+    let (format, format_verified) = match &qcow2 {
+        Some(_) => (ImageFormat::Qcow2, true),
+        None => (ext_format, false),
+    };
+    if ext_format == ImageFormat::Qcow2 && qcow2.is_none() {
+        warnings.push(
+            "named .qcow2 but the header does not parse — corrupt, \
+             truncated, or not actually qcow2"
+                .into(),
+        );
+    }
+    if let Some(h) = &qcow2 {
+        if h.encrypted {
+            warnings.push("image is encrypted; QEMU will need the key at launch".into());
+        }
+        if h.backing_file.is_some() {
+            warnings.push(
+                "image has a backing file; moving or deleting the base \
+                 breaks this image"
+                    .into(),
+            );
+        }
+    }
+    ImageInspection {
+        path: path.to_path_buf(),
+        exists: true,
+        format,
+        format_verified,
+        size_on_disk_bytes: meta.len(),
+        qcow2,
+        warnings,
+    }
+}
+
+/// Walk the backing chain starting at `path`, resolving relative
+/// backing paths against each image's directory. Returns the
+/// chain (starting image first) or the first problem found:
+/// missing file, unparseable header, cycle, or excessive depth.
+pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
+    const MAX_DEPTH: usize = 16;
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        let canonical = std::fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+        if chain.contains(&canonical) {
+            return Err(format!(
+                "backing chain cycles back to {}",
+                current.display()
+            ));
+        }
+        if chain.len() >= MAX_DEPTH {
+            return Err(format!(
+                "backing chain deeper than {MAX_DEPTH} images; flatten with qemu-img convert"
+            ));
+        }
+        let inspection = inspect_image(&current);
+        if !inspection.exists {
+            return Err(format!("backing image {} is missing", current.display()));
+        }
+        chain.push(canonical);
+        match inspection.qcow2.and_then(|h| h.backing_file) {
+            Some(backing) => {
+                let backing = PathBuf::from(backing);
+                current = if backing.is_absolute() {
+                    backing
+                } else {
+                    current
+                        .parent()
+                        .map(|p| p.join(&backing))
+                        .unwrap_or(backing)
+                };
+            }
+            None => return Ok(chain),
+        }
+    }
+}
+
+// ---------------------------------------------------------- registry
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmImage {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub guest: GuestOs,
+    pub created_unix: i64,
+    pub notes: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    /// Stored inside the qcow2 file (`qemu-img snapshot -c`).
+    Internal,
+    /// Separate overlay file backed by the image; reverting means
+    /// discarding/replacing the overlay.
+    ExternalOverlay,
+}
+
+impl SnapshotKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::ExternalOverlay => "external overlay",
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::ExternalOverlay => "overlay",
+        }
+    }
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "internal" => Some(Self::Internal),
+            "overlay" => Some(Self::ExternalOverlay),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub id: String,
+    pub image_id: String,
+    pub name: String,
+    /// Parent snapshot id within the same image, forming the tree.
+    pub parent: Option<String>,
+    pub kind: SnapshotKind,
+    /// Overlay file for `ExternalOverlay` snapshots.
+    pub overlay_path: Option<PathBuf>,
+    pub created_unix: i64,
+    pub description: String,
+}
+
+/// Snapshot names become qemu-img tags: keep them conservative.
+pub fn valid_snapshot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VmImageRegistry {
+    images: Vec<VmImage>,
+    snapshots: Vec<Snapshot>,
+}
+
+impl VmImageRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn images(&self) -> &[VmImage] {
+        &self.images
+    }
+    pub fn snapshots(&self) -> &[Snapshot] {
+        &self.snapshots
+    }
+    pub fn image(&self, id: &str) -> Option<&VmImage> {
+        self.images.iter().find(|i| i.id == id)
+    }
+    pub fn snapshot(&self, id: &str) -> Option<&Snapshot> {
+        self.snapshots.iter().find(|s| s.id == id)
+    }
+    pub fn snapshots_for(&self, image_id: &str) -> Vec<&Snapshot> {
+        self.snapshots
+            .iter()
+            .filter(|s| s.image_id == image_id)
+            .collect()
+    }
+    pub fn children_of(&self, snapshot_id: &str) -> Vec<&Snapshot> {
+        self.snapshots
+            .iter()
+            .filter(|s| s.parent.as_deref() == Some(snapshot_id))
+            .collect()
+    }
+
+    pub fn add_image(&mut self, image: VmImage) -> Result<(), String> {
+        if image.id.is_empty() {
+            return Err("image id is empty".into());
+        }
+        if self.image(&image.id).is_some() {
+            return Err(format!("image id {:?} already exists", image.id));
+        }
+        if self.images.iter().any(|i| i.path == image.path) {
+            return Err(format!(
+                "path {} is already registered",
+                image.path.display()
+            ));
+        }
+        self.images.push(image);
+        Ok(())
+    }
+
+    pub fn add_snapshot(&mut self, snapshot: Snapshot) -> Result<(), String> {
+        if !valid_snapshot_name(&snapshot.name) {
+            return Err(format!(
+                "snapshot name {:?} must be [A-Za-z0-9._-], max 64 chars",
+                snapshot.name
+            ));
+        }
+        if self.snapshot(&snapshot.id).is_some() {
+            return Err(format!("snapshot id {:?} already exists", snapshot.id));
+        }
+        if self.image(&snapshot.image_id).is_none() {
+            return Err(format!("image {:?} is not registered", snapshot.image_id));
+        }
+        if self
+            .snapshots_for(&snapshot.image_id)
+            .iter()
+            .any(|s| s.name == snapshot.name)
+        {
+            return Err(format!(
+                "snapshot name {:?} already used on this image",
+                snapshot.name
+            ));
+        }
+        if let Some(parent) = &snapshot.parent {
+            match self.snapshot(parent) {
+                Some(p) if p.image_id == snapshot.image_id => {}
+                Some(_) => return Err("parent snapshot belongs to a different image".into()),
+                None => return Err(format!("parent snapshot {parent:?} not found")),
+            }
+        }
+        if snapshot.kind == SnapshotKind::ExternalOverlay && snapshot.overlay_path.is_none() {
+            return Err("external overlay snapshot needs an overlay path".into());
+        }
+        self.snapshots.push(snapshot);
+        // Cycle guard: a fresh node cannot cycle by construction
+        // (parent must already exist), but parsed data is re-checked
+        // in `validate_tree`.
+        Ok(())
+    }
+
+    /// Structural check over the whole registry (used after
+    /// parsing text that may have been hand-edited).
+    pub fn validate_tree(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for snap in &self.snapshots {
+            // Walk parents with a visited set.
+            let mut seen: Vec<&str> = vec![snap.id.as_str()];
+            let mut cur = snap;
+            while let Some(parent_id) = &cur.parent {
+                if seen.contains(&parent_id.as_str()) {
+                    errors.push(format!("snapshot {:?} has a parent cycle", snap.id));
+                    break;
+                }
+                seen.push(parent_id.as_str());
+                match self.snapshot(parent_id) {
+                    Some(p) => cur = p,
+                    None => {
+                        errors.push(format!(
+                            "snapshot {:?} parent {parent_id:?} is missing",
+                            snap.id
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        errors
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# crabby-compat vm images v1\n");
+        for i in &self.images {
+            out.push_str(&format!(
+                "I\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&i.id),
+                esc(&i.name),
+                esc(&i.path.to_string_lossy()),
+                match i.guest {
+                    GuestOs::Windows => "windows",
+                    GuestOs::Linux => "linux",
+                },
+                i.created_unix,
+                esc(&i.notes),
+            ));
+        }
+        for s in &self.snapshots {
+            out.push_str(&format!(
+                "S\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&s.id),
+                esc(&s.image_id),
+                esc(&s.name),
+                esc(s.parent.as_deref().unwrap_or("-")),
+                s.kind.as_str(),
+                esc(s
+                    .overlay_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .as_deref()
+                    .unwrap_or("-")),
+                s.created_unix,
+                esc(&s.description),
+            ));
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> (Self, usize) {
+        let mut reg = Self::new();
+        let mut skipped = 0usize;
+        // Two passes so snapshot lines may precede image lines in a
+        // hand-edited file; parents must still precede children.
+        let lines: Vec<&str> = text.lines().collect();
+        for pass in 0..2 {
+            for line in &lines {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let f: Vec<&str> = line.split('\t').collect();
+                match (pass, f.as_slice()) {
+                    (0, ["I", id, name, path, guest, created, notes]) => {
+                        let guest = match *guest {
+                            "windows" => Some(GuestOs::Windows),
+                            "linux" => Some(GuestOs::Linux),
+                            _ => None,
+                        };
+                        let parsed = match (guest, created.parse::<i64>()) {
+                            (Some(guest), Ok(created_unix)) => Some(VmImage {
+                                id: unesc(id),
+                                name: unesc(name),
+                                path: PathBuf::from(unesc(path)),
+                                guest,
+                                created_unix,
+                                notes: unesc(notes),
+                            }),
+                            _ => None,
+                        };
+                        match parsed {
+                            Some(img) => {
+                                if reg.add_image(img).is_err() {
+                                    skipped += 1;
+                                }
+                            }
+                            _ => skipped += 1,
+                        }
+                    }
+                    (1, ["S", id, image_id, name, parent, kind, overlay, created, desc]) => {
+                        let parsed = match (SnapshotKind::from_str(kind), created.parse::<i64>()) {
+                            (Some(kind), Ok(created_unix)) => Some(Snapshot {
+                                id: unesc(id),
+                                image_id: unesc(image_id),
+                                name: unesc(name),
+                                parent: match unesc(parent).as_str() {
+                                    "-" => None,
+                                    other => Some(other.to_string()),
+                                },
+                                kind,
+                                overlay_path: match unesc(overlay).as_str() {
+                                    "-" => None,
+                                    other => Some(PathBuf::from(other)),
+                                },
+                                created_unix,
+                                description: unesc(desc),
+                            }),
+                            _ => None,
+                        };
+                        match parsed {
+                            Some(s) => {
+                                if reg.add_snapshot(s).is_err() {
+                                    skipped += 1;
+                                }
+                            }
+                            _ => skipped += 1,
+                        }
+                    }
+                    (0, ["S", ..]) | (1, ["I", ..]) => {}
+                    _ => {
+                        if pass == 0 {
+                            skipped += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (reg, skipped)
+    }
+}
+
+// -------------------------------------------------------------- plans
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePlan {
+    pub argv: Option<Vec<String>>,
+    pub steps: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn require_stopped(state: VmState, action: &str) -> Result<(), Vec<String>> {
+    match state {
+        VmState::Stopped | VmState::Failed => Ok(()),
+        other => Err(vec![format!(
+            "cannot {action} while the VM is {}; qemu-img on a live \
+             image can corrupt it — stop the VM first",
+            other.label()
+        )]),
+    }
+}
+
+pub fn plan_snapshot_create(
+    image: &VmImage,
+    snapshot: &Snapshot,
+    state: VmState,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    require_stopped(state, "create a snapshot")?;
+    if !valid_snapshot_name(&snapshot.name) {
+        return Err(vec![format!("invalid snapshot name {:?}", snapshot.name)]);
+    }
+    match snapshot.kind {
+        SnapshotKind::Internal => Ok(ImagePlan {
+            argv: Some(vec![
+                qemu_img.into(),
+                "snapshot".into(),
+                "-c".into(),
+                snapshot.name.clone(),
+                image.path.to_string_lossy().into_owned(),
+            ]),
+            steps: vec![
+                "Dry run: argv below is not executed by Crabby".into(),
+                "Internal snapshot grows the qcow2 file; guest RAM state is not saved".into(),
+            ],
+            warnings: Vec::new(),
+        }),
+        SnapshotKind::ExternalOverlay => {
+            let overlay = snapshot
+                .overlay_path
+                .clone()
+                .ok_or_else(|| vec!["overlay snapshot has no overlay path".to_string()])?;
+            if overlay.exists() {
+                return Err(vec![format!(
+                    "overlay {} already exists; refusing to overwrite",
+                    overlay.display()
+                )]);
+            }
+            Ok(ImagePlan {
+                argv: Some(vec![
+                    qemu_img.into(),
+                    "create".into(),
+                    "-f".into(),
+                    "qcow2".into(),
+                    "-b".into(),
+                    image.path.to_string_lossy().into_owned(),
+                    "-F".into(),
+                    "qcow2".into(),
+                    overlay.to_string_lossy().into_owned(),
+                ]),
+                steps: vec![
+                    "Dry run: argv below is not executed by Crabby".into(),
+                    "Future writes go to the overlay; the base image becomes read-only in practice"
+                        .into(),
+                ],
+                warnings: vec!["never modify the base image while an overlay references it".into()],
+            })
+        }
+    }
+}
+
+pub fn plan_snapshot_revert(
+    registry: &VmImageRegistry,
+    snapshot_id: &str,
+    state: VmState,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    require_stopped(state, "revert a snapshot")?;
+    let snapshot = registry
+        .snapshot(snapshot_id)
+        .ok_or_else(|| vec![format!("snapshot {snapshot_id:?} not found")])?;
+    let image = registry
+        .image(&snapshot.image_id)
+        .ok_or_else(|| vec!["snapshot image is not registered".to_string()])?;
+    let children = registry.children_of(snapshot_id).len();
+    let mut warnings = vec!["reverting discards all guest changes made after the snapshot".into()];
+    if children > 0 {
+        warnings.push(format!(
+            "{children} later snapshot(s) branch from this one; they remain \
+             in the tree but no longer describe the current disk"
+        ));
+    }
+    match snapshot.kind {
+        SnapshotKind::Internal => Ok(ImagePlan {
+            argv: Some(vec![
+                qemu_img.into(),
+                "snapshot".into(),
+                "-a".into(),
+                snapshot.name.clone(),
+                image.path.to_string_lossy().into_owned(),
+            ]),
+            steps: vec!["Dry run: argv below is not executed by Crabby".into()],
+            warnings,
+        }),
+        SnapshotKind::ExternalOverlay => Ok(ImagePlan {
+            argv: None,
+            steps: vec![format!(
+                "Discard the current overlay and boot from {} again \
+                     (file operation, needs confirmation; not executed)",
+                image.path.display()
+            )],
+            warnings,
+        }),
+    }
+}
+
+pub fn plan_snapshot_delete(
+    registry: &VmImageRegistry,
+    snapshot_id: &str,
+    state: VmState,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    require_stopped(state, "delete a snapshot")?;
+    let snapshot = registry
+        .snapshot(snapshot_id)
+        .ok_or_else(|| vec![format!("snapshot {snapshot_id:?} not found")])?;
+    let image = registry
+        .image(&snapshot.image_id)
+        .ok_or_else(|| vec!["snapshot image is not registered".to_string()])?;
+    let children = registry.children_of(snapshot_id);
+    if snapshot.kind == SnapshotKind::ExternalOverlay && !children.is_empty() {
+        return Err(vec![format!(
+            "overlay snapshot {:?} has {} child snapshot(s) backed by it; \
+             delete or flatten them first",
+            snapshot.name,
+            children.len()
+        )]);
+    }
+    match snapshot.kind {
+        SnapshotKind::Internal => Ok(ImagePlan {
+            argv: Some(vec![
+                qemu_img.into(),
+                "snapshot".into(),
+                "-d".into(),
+                snapshot.name.clone(),
+                image.path.to_string_lossy().into_owned(),
+            ]),
+            steps: vec!["Dry run: argv below is not executed by Crabby".into()],
+            warnings: vec!["deleting a snapshot does not shrink the qcow2 file".into()],
+        }),
+        SnapshotKind::ExternalOverlay => Ok(ImagePlan {
+            argv: None,
+            steps: vec![format!(
+                "Delete overlay file {} after confirmation (not executed)",
+                snapshot
+                    .overlay_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            )],
+            warnings: vec!["changes stored only in the overlay are lost; merge first \
+                 with qemu-img commit if they matter"
+                .into()],
+        }),
+    }
+}
+
+pub fn plan_clone_image(
+    image: &VmImage,
+    dest: &Path,
+    state: VmState,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    require_stopped(state, "clone an image")?;
+    if dest.exists() {
+        return Err(vec![format!(
+            "destination {} already exists; refusing to overwrite",
+            dest.display()
+        )]);
+    }
+    Ok(ImagePlan {
+        argv: Some(vec![
+            qemu_img.into(),
+            "convert".into(),
+            "-O".into(),
+            "qcow2".into(),
+            image.path.to_string_lossy().into_owned(),
+            dest.to_string_lossy().into_owned(),
+        ]),
+        steps: vec![
+            "Dry run: argv below is not executed by Crabby".into(),
+            "Convert flattens the backing chain into a standalone image".into(),
+        ],
+        warnings: Vec::new(),
+    })
+}
+
+/// Grow-only resize. Shrinking a guest disk can destroy the
+/// filesystem inside it, so it is refused rather than planned.
+pub fn plan_resize_image(
+    image: &VmImage,
+    new_size_gib: u32,
+    state: VmState,
+    qemu_img: &str,
+) -> Result<ImagePlan, Vec<String>> {
+    require_stopped(state, "resize an image")?;
+    let inspection = inspect_image(&image.path);
+    let current_gib = inspection
+        .qcow2
+        .as_ref()
+        .map(|h| (h.virtual_size_bytes / (1024 * 1024 * 1024)) as u32);
+    if let Some(current) = current_gib {
+        if new_size_gib <= current {
+            return Err(vec![format!(
+                "refusing to shrink (or keep) image at {new_size_gib} GiB \
+                 from {current} GiB; shrinking can destroy the guest filesystem"
+            )]);
+        }
+    }
+    Ok(ImagePlan {
+        argv: Some(vec![
+            qemu_img.into(),
+            "resize".into(),
+            image.path.to_string_lossy().into_owned(),
+            format!("{new_size_gib}G"),
+        ]),
+        steps: vec![
+            "Dry run: argv below is not executed by Crabby".into(),
+            "After resizing, extend the partition inside the guest".into(),
+        ],
+        warnings: if current_gib.is_none() {
+            vec!["current virtual size unknown (header unreadable); grow-only check skipped".into()]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+// ------------------------------------------- qemu-img snapshot -l parse
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSnapshot {
+    pub id: String,
+    pub tag: String,
+    pub vm_size: String,
+    pub date: String,
+    pub vm_clock: String,
+}
+
+/// Parse `qemu-img snapshot -l` output. Columns are whitespace
+/// separated with a two-word date (`2026-12-16 04:00:00`); the
+/// header and `Snapshot list:` lines are skipped.
+pub fn parse_qemu_snapshot_list(text: &str) -> Vec<ParsedSnapshot> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 || fields[0] == "ID" || fields[0] == "Snapshot" {
+            continue;
+        }
+        // ID TAG VM_SIZE DATE TIME VM_CLOCK [ICOUNT]
+        // VM_SIZE itself contains a space ("1.2 GiB"), so anchor on
+        // the date field instead of fixed column indexes.
+        let is_date = |f: &str| {
+            f.len() == 10
+                && f.as_bytes()[4] == b'-'
+                && f.as_bytes()[7] == b'-'
+                && f.chars().filter(|c| c.is_ascii_digit()).count() == 8
+        };
+        let Some(date_idx) = fields.iter().position(|f| is_date(f)) else {
+            continue;
+        };
+        if date_idx < 3 || fields.len() < date_idx + 3 {
+            continue;
+        }
+        out.push(ParsedSnapshot {
+            id: fields[0].to_string(),
+            tag: fields[1].to_string(),
+            vm_size: fields[2..date_idx].join(" "),
+            date: format!("{} {}", fields[date_idx], fields[date_idx + 1]),
+            vm_clock: fields[date_idx + 2].to_string(),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    /// Build a minimal valid qcow2 header (version 3) with an
+    /// optional backing-file name stored after the header.
+    fn qcow2_bytes(virtual_gib: u64, backing: Option<&str>) -> Vec<u8> {
+        let mut b = vec![0u8; 1024];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        b[4..8].copy_from_slice(&3u32.to_be_bytes());
+        b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
+        b[24..32].copy_from_slice(&(virtual_gib * 1024 * 1024 * 1024).to_be_bytes());
+        b[56..60].copy_from_slice(&2u32.to_be_bytes()); // snapshots
+        if let Some(backing) = backing {
+            let off = 512usize;
+            b[8..16].copy_from_slice(&(off as u64).to_be_bytes());
+            b[16..20].copy_from_slice(&(backing.len() as u32).to_be_bytes());
+            b[off..off + backing.len()].copy_from_slice(backing.as_bytes());
+        }
+        b
+    }
+
+    fn registry_with_image(dir: &Path) -> VmImageRegistry {
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(VmImage {
+            id: "win".into(),
+            name: "Windows apps".into(),
+            path: dir.join("win.qcow2"),
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        })
+        .unwrap();
+        reg
+    }
+
+    #[test]
+    fn qcow2_header_and_chain_are_real() {
+        let dir = fixture_dir("vmimage");
+        std::fs::write(dir.join("base.qcow2"), qcow2_bytes(64, None)).unwrap();
+        std::fs::write(dir.join("win.qcow2"), qcow2_bytes(64, Some("base.qcow2"))).unwrap();
+        let got = inspect_image(&dir.join("win.qcow2"));
+        assert_eq!(got.format, ImageFormat::Qcow2);
+        assert!(got.format_verified);
+        let header = got.qcow2.unwrap();
+        assert_eq!(header.virtual_size_bytes, 64 * 1024 * 1024 * 1024);
+        assert_eq!(header.backing_file.as_deref(), Some("base.qcow2"));
+        assert_eq!(header.internal_snapshots, 2);
+        let chain = validate_backing_chain(&dir.join("win.qcow2")).unwrap();
+        assert_eq!(chain.len(), 2);
+        // Missing backing and fake qcow2 are honest errors.
+        std::fs::write(dir.join("orphan.qcow2"), qcow2_bytes(8, Some("gone.qcow2"))).unwrap();
+        assert!(validate_backing_chain(&dir.join("orphan.qcow2")).is_err());
+        std::fs::write(dir.join("fake.qcow2"), b"not an image").unwrap();
+        let fake = inspect_image(&dir.join("fake.qcow2"));
+        assert!(!fake.format_verified);
+        assert!(fake.warnings.iter().any(|w| w.contains("does not parse")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_tree_and_plans_guard_state() {
+        let dir = fixture_dir("vmimage-reg");
+        std::fs::write(dir.join("win.qcow2"), qcow2_bytes(64, None)).unwrap();
+        let mut reg = registry_with_image(&dir);
+        let snap = |id: &str, name: &str, parent: Option<&str>| Snapshot {
+            id: id.into(),
+            image_id: "win".into(),
+            name: name.into(),
+            parent: parent.map(|p| p.to_string()),
+            kind: SnapshotKind::Internal,
+            overlay_path: None,
+            created_unix: 1_700_000_100,
+            description: String::new(),
+        };
+        reg.add_snapshot(snap("s1", "clean-install", None)).unwrap();
+        reg.add_snapshot(snap("s2", "after-updates", Some("s1")))
+            .unwrap();
+        assert!(reg.add_snapshot(snap("s3", "clean-install", None)).is_err());
+        assert!(reg.add_snapshot(snap("s4", "bad name!", None)).is_err());
+        assert!(reg.validate_tree().is_empty());
+        let (parsed, skipped) = VmImageRegistry::parse(&reg.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed.snapshots().len(), 2);
+
+        let image = reg.image("win").unwrap().clone();
+        // Running VM: snapshot plans refused.
+        assert!(plan_snapshot_create(
+            &image,
+            &snap("s9", "x", None),
+            VmState::SeamlessReady,
+            "qemu-img"
+        )
+        .is_err());
+        let plan =
+            plan_snapshot_create(&image, &snap("s9", "x", None), VmState::Stopped, "qemu-img")
+                .unwrap();
+        assert_eq!(
+            plan.argv.unwrap()[1..3],
+            ["snapshot".to_string(), "-c".to_string()]
+        );
+        // Revert warns about discarded changes and children.
+        let revert = plan_snapshot_revert(&reg, "s1", VmState::Stopped, "qemu-img").unwrap();
+        assert!(revert.warnings.iter().any(|w| w.contains("discards")));
+        assert!(revert.warnings.iter().any(|w| w.contains("branch")));
+        // Resize is grow-only against the real header.
+        assert!(plan_resize_image(&image, 32, VmState::Stopped, "qemu-img").is_err());
+        assert!(plan_resize_image(&image, 128, VmState::Stopped, "qemu-img").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_qemu_snapshot_list() {
+        let text = "Snapshot list:\nID        TAG               VM_SIZE                DATE     VM_CLOCK     ICOUNT\n1         clean-install          0 B 2026-12-16 04:00:00 00:00:00.000          --\n2         after-updates      1.2 GiB 2026-12-16 05:30:00 00:12:34.000          --\n";
+        let parsed = parse_qemu_snapshot_list(text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].tag, "clean-install");
+        assert_eq!(parsed[1].date, "2026-12-16 05:30:00");
+        assert_eq!(parsed[1].vm_clock, "00:12:34.000");
+    }
+}

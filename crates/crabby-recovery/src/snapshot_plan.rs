@@ -1,0 +1,518 @@
+//! Snapshot / restore *planning*: manifests, diffs, integrity
+//! verification planning, retention thinning and restore plans.
+//!
+//! Honesty boundary (same posture as the rest of crabby-recovery):
+//! this module computes what *would* be captured, changed, kept,
+//! pruned or restored, and verifies checksums of data it is handed.
+//! It never copies, deletes or restores a single byte, and every
+//! plan it produces says so. Execution needs a privileged helper
+//! that does not exist yet; a plan is the reviewable artifact that
+//! helper would one day consume.
+
+use std::collections::BTreeMap;
+
+use crate::{format_bytes, RestorePoint, SnapshotKind};
+
+/// One file in a snapshot manifest. `sha256_hex` is `None` when the
+/// source provider did not record a checksum — verification then
+/// reports the entry as unverifiable instead of pretending it
+/// checked something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub modified_unix: i64,
+    pub sha256_hex: Option<String>,
+}
+
+impl ManifestEntry {
+    /// Build an entry from in-memory contents, hashing with the
+    /// workspace's audited pure-Rust SHA-256 (foundation::crypto).
+    pub fn from_contents(path: &str, contents: &[u8], modified_unix: i64) -> Self {
+        Self {
+            path: path.to_string(),
+            size_bytes: contents.len() as u64,
+            modified_unix,
+            sha256_hex: Some(sha256_hex(contents)),
+        }
+    }
+}
+
+/// SHA-256 of `data` as lower-case hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    foundation::audit::to_hex(&foundation::crypto::sha256(data))
+}
+
+/// A point-in-time file manifest for one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub snapshot_id: String,
+    pub created_unix: i64,
+    pub entries: Vec<ManifestEntry>,
+}
+
+impl Manifest {
+    pub fn total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size_bytes).sum()
+    }
+    pub fn checksummed_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.sha256_hex.is_some())
+            .count()
+    }
+    fn by_path(&self) -> BTreeMap<&str, &ManifestEntry> {
+        self.entries.iter().map(|e| (e.path.as_str(), e)).collect()
+    }
+}
+
+/// What changed between two manifests (older -> newer). This is
+/// the "what would a restore actually touch" answer: restoring
+/// `older` over a system matching `newer` reverts `changed`,
+/// brings back `removed`, and deletes `added` (which is exactly
+/// why restore stays gated).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    pub unchanged: usize,
+    /// Bytes that differ (added + removed + new size of changed).
+    pub differing_bytes: u64,
+}
+
+impl ManifestDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return format!("No differences ({} files unchanged)", self.unchanged);
+        }
+        format!(
+            "{} added, {} removed, {} changed, {} unchanged ({} differ)",
+            self.added.len(),
+            self.removed.len(),
+            self.changed.len(),
+            self.unchanged,
+            format_bytes(self.differing_bytes)
+        )
+    }
+}
+
+/// Diff two manifests. An entry counts as changed when its size or
+/// checksum differs; when neither side has a checksum, mtime is
+/// the fallback signal and is labelled as such by callers.
+pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
+    let old = older.by_path();
+    let new = newer.by_path();
+    let mut diff = ManifestDiff::default();
+    for (path, entry) in &new {
+        match old.get(path) {
+            None => {
+                diff.added.push(path.to_string());
+                diff.differing_bytes += entry.size_bytes;
+            }
+            Some(prev) => {
+                let changed = prev.size_bytes != entry.size_bytes
+                    || match (&prev.sha256_hex, &entry.sha256_hex) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => prev.modified_unix != entry.modified_unix,
+                    };
+                if changed {
+                    diff.changed.push(path.to_string());
+                    diff.differing_bytes += entry.size_bytes;
+                } else {
+                    diff.unchanged += 1;
+                }
+            }
+        }
+    }
+    for (path, entry) in &old {
+        if !new.contains_key(path) {
+            diff.removed.push(path.to_string());
+            diff.differing_bytes += entry.size_bytes;
+        }
+    }
+    diff.added.sort();
+    diff.removed.sort();
+    diff.changed.sort();
+    diff
+}
+
+/// Outcome of verifying a manifest against actual contents handed
+/// to us (path -> bytes). Planning-grade verification: it proves
+/// the bytes we were given match the manifest, nothing more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub verified: usize,
+    pub mismatched: Vec<String>,
+    pub missing: Vec<String>,
+    /// Entries with no recorded checksum: cannot be verified.
+    pub unverifiable: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn is_clean(&self) -> bool {
+        self.mismatched.is_empty() && self.missing.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} verified, {} mismatched, {} missing, {} without checksum",
+            self.verified,
+            self.mismatched.len(),
+            self.missing.len(),
+            self.unverifiable.len()
+        )
+    }
+}
+
+pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) -> VerifyReport {
+    let mut report = VerifyReport::default();
+    for entry in &manifest.entries {
+        let Some(expected) = &entry.sha256_hex else {
+            report.unverifiable.push(entry.path.clone());
+            continue;
+        };
+        match actual.get(&entry.path) {
+            None => report.missing.push(entry.path.clone()),
+            Some(bytes) => {
+                if bytes.len() as u64 == entry.size_bytes && &sha256_hex(bytes) == expected {
+                    report.verified += 1;
+                } else {
+                    report.mismatched.push(entry.path.clone());
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Retention policy: how many snapshots to keep, with grandfather-
+/// father-son style thinning. Planning only — the output is a
+/// keep/prune *proposal* with a reason per point; nothing is
+/// deleted by this crate, ever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Always keep this many newest points.
+    pub keep_last: usize,
+    /// Then keep one point per day for this many days back.
+    pub keep_daily_days: i64,
+    /// Then keep one point per week for this many weeks back.
+    pub keep_weekly_weeks: i64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            keep_last: 3,
+            keep_daily_days: 14,
+            keep_weekly_weeks: 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionDecision {
+    pub point_id: String,
+    pub keep: bool,
+    pub reason: String,
+}
+
+/// Plan retention over `points` at `now_unix`. Safety rules that
+/// override thinning: the newest point is always kept, manual
+/// points are always kept (a human made them on purpose), and
+/// points with unknown creation time are kept (never prune what
+/// you cannot date).
+pub fn plan_retention(
+    points: &[RestorePoint],
+    policy: &RetentionPolicy,
+    now_unix: i64,
+) -> Vec<RetentionDecision> {
+    let day = 86_400i64;
+    let mut dated: Vec<&RestorePoint> =
+        points.iter().filter(|p| p.created_unix.is_some()).collect();
+    dated.sort_by_key(|p| std::cmp::Reverse(p.created_unix.unwrap()));
+    let newest_id = dated.first().map(|p| p.id.clone());
+
+    let mut kept_days: Vec<i64> = Vec::new();
+    let mut kept_weeks: Vec<i64> = Vec::new();
+    let mut decisions: BTreeMap<String, RetentionDecision> = BTreeMap::new();
+
+    for (rank, point) in dated.iter().enumerate() {
+        let created = point.created_unix.unwrap();
+        let age_days = (now_unix - created).max(0) / day;
+        let (keep, reason) = if Some(&point.id) == newest_id.as_ref() {
+            (true, "Newest restore point (always kept)".to_string())
+        } else if point.kind == SnapshotKind::Manual {
+            (true, "Manual restore point (always kept)".to_string())
+        } else if rank < policy.keep_last {
+            (true, format!("Within newest {} points", policy.keep_last))
+        } else if age_days <= policy.keep_daily_days {
+            let day_bucket = created.div_euclid(day);
+            if kept_days.contains(&day_bucket) {
+                (
+                    false,
+                    "Older same-day snapshot (daily thinning)".to_string(),
+                )
+            } else {
+                kept_days.push(day_bucket);
+                (true, "Daily keeper".to_string())
+            }
+        } else if age_days <= policy.keep_daily_days + policy.keep_weekly_weeks * 7 {
+            let week_bucket = created.div_euclid(day * 7);
+            if kept_weeks.contains(&week_bucket) {
+                (
+                    false,
+                    "Older same-week snapshot (weekly thinning)".to_string(),
+                )
+            } else {
+                kept_weeks.push(week_bucket);
+                (true, "Weekly keeper".to_string())
+            }
+        } else {
+            (false, "Beyond retention window".to_string())
+        };
+        decisions.insert(
+            point.id.clone(),
+            RetentionDecision {
+                point_id: point.id.clone(),
+                keep,
+                reason,
+            },
+        );
+    }
+    // Undated points: keep, with the honest reason.
+    for point in points.iter().filter(|p| p.created_unix.is_none()) {
+        decisions.insert(
+            point.id.clone(),
+            RetentionDecision {
+                point_id: point.id.clone(),
+                keep: true,
+                reason: "Creation time unknown (never prune undated points)".to_string(),
+            },
+        );
+    }
+    // Preserve caller's order.
+    points
+        .iter()
+        .filter_map(|p| decisions.get(&p.id).cloned())
+        .collect()
+}
+
+/// A reviewable restore plan. `executable` is always false in this
+/// build: the privileged helper that could apply it does not exist,
+/// and the plan states that instead of faking a completed restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorePlan {
+    pub snapshot_id: String,
+    pub steps: Vec<String>,
+    pub files_to_restore: usize,
+    pub files_to_remove: usize,
+    pub bytes_to_write: u64,
+    pub blockers: Vec<String>,
+    pub executable: bool,
+}
+
+/// Plan restoring `target` over a system currently matching
+/// `current` (when a current manifest is available). Without a
+/// current manifest the plan covers the full snapshot and says the
+/// diff is unknown.
+pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePlan {
+    let mut steps = vec![
+        format!(
+            "Verify {} checksums in snapshot {} before touching anything",
+            target.checksummed_entries(),
+            target.snapshot_id
+        ),
+        "Create a fresh pre-restore snapshot of the current state".to_string(),
+    ];
+    let (files_to_restore, files_to_remove, bytes_to_write) = match current {
+        Some(current) => {
+            let diff = diff_manifests(target, current);
+            steps.push(format!(
+                "Revert {} changed file(s), bring back {} removed file(s)",
+                diff.changed.len(),
+                diff.removed.len()
+            ));
+            if !diff.added.is_empty() {
+                steps.push(format!(
+                    "Remove {} file(s) added since the snapshot (listed for review first)",
+                    diff.added.len()
+                ));
+            }
+            steps.push("Re-verify checksums after restore and report mismatches".to_string());
+            (
+                diff.changed.len() + diff.removed.len(),
+                diff.added.len(),
+                diff.differing_bytes,
+            )
+        }
+        None => {
+            steps.push(
+                "No current-state manifest: full snapshot would be written; \
+                 exact diff unknown until one is captured"
+                    .to_string(),
+            );
+            steps.push("Re-verify checksums after restore and report mismatches".to_string());
+            (target.entries.len(), 0, target.total_bytes())
+        }
+    };
+    let mut blockers = vec![
+        "Planning only: no privileged restore helper exists yet, so this plan \
+         cannot be executed from Crabby Recovery"
+            .to_string(),
+    ];
+    let unverifiable = target.entries.len() - target.checksummed_entries();
+    if unverifiable > 0 {
+        blockers.push(format!(
+            "{unverifiable} file(s) have no recorded checksum and cannot be integrity-checked"
+        ));
+    }
+    RestorePlan {
+        snapshot_id: target.snapshot_id.clone(),
+        steps,
+        files_to_restore,
+        files_to_remove,
+        bytes_to_write,
+        blockers,
+        executable: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(id: &str, files: &[(&str, &[u8], i64)]) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: 1_800_000_000,
+            entries: files
+                .iter()
+                .map(|(p, c, t)| ManifestEntry::from_contents(p, c, *t))
+                .collect(),
+        }
+    }
+
+    fn point(id: &str, created: Option<i64>, kind: SnapshotKind) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: created,
+            created_label: String::new(),
+            kind,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn diff_added_removed_changed_unchanged() {
+        let older = manifest(
+            "snap-1",
+            &[
+                ("/etc/a", b"aaa", 100),
+                ("/etc/b", b"bbb", 100),
+                ("/etc/c", b"ccc", 100),
+            ],
+        );
+        let newer = manifest(
+            "snap-2",
+            &[
+                ("/etc/a", b"aaa", 100),
+                ("/etc/b", b"BBB!", 200),
+                ("/etc/d", b"ddd", 200),
+            ],
+        );
+        let diff = diff_manifests(&older, &newer);
+        assert_eq!(diff.added, vec!["/etc/d"]);
+        assert_eq!(diff.removed, vec!["/etc/c"]);
+        assert_eq!(diff.changed, vec!["/etc/b"]);
+        assert_eq!(diff.unchanged, 1);
+        assert!(!diff.is_empty());
+        assert!(diff.summary().contains("1 added"));
+        // Identical manifests diff to nothing.
+        assert!(diff_manifests(&older, &older).is_empty());
+    }
+
+    #[test]
+    fn verify_detects_mismatch_missing_and_unverifiable() {
+        let mut m = manifest("snap-1", &[("/a", b"hello", 1), ("/b", b"world", 1)]);
+        m.entries.push(ManifestEntry {
+            path: "/c".into(),
+            size_bytes: 3,
+            modified_unix: 1,
+            sha256_hex: None,
+        });
+        let mut actual = BTreeMap::new();
+        actual.insert("/a".to_string(), b"hello".to_vec());
+        actual.insert("/b".to_string(), b"tampered".to_vec());
+        let report = verify_manifest(&m, &actual);
+        assert_eq!(report.verified, 1);
+        assert_eq!(report.mismatched, vec!["/b"]);
+        assert_eq!(report.unverifiable, vec!["/c"]);
+        assert!(!report.is_clean());
+        // Known SHA-256 test vector ("abc").
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn retention_thins_but_protects_newest_manual_and_undated() {
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let points = vec![
+            point("newest", Some(now - 3600), SnapshotKind::Scheduled),
+            point("same-day-a", Some(now - 2 * 3600), SnapshotKind::Scheduled),
+            point("same-day-b", Some(now - 3 * 3600), SnapshotKind::Scheduled),
+            point("manual-old", Some(now - 300 * day), SnapshotKind::Manual),
+            point("ancient", Some(now - 300 * day), SnapshotKind::Scheduled),
+            point("undated", None, SnapshotKind::Unknown),
+        ];
+        let policy = RetentionPolicy {
+            keep_last: 1,
+            keep_daily_days: 14,
+            keep_weekly_weeks: 8,
+        };
+        let decisions = plan_retention(&points, &policy, now);
+        let get = |id: &str| decisions.iter().find(|d| d.point_id == id).unwrap();
+        assert!(get("newest").keep);
+        assert!(get("manual-old").keep, "manual points are never thinned");
+        assert!(get("undated").keep, "undated points are never pruned");
+        assert!(!get("ancient").keep);
+        assert!(get("ancient").reason.contains("Beyond retention"));
+        // Same-day thinning keeps at most one of the pair beyond keep_last.
+        assert!(
+            !(get("same-day-a").keep && get("same-day-b").keep)
+                || get("same-day-a").reason.contains("newest")
+        );
+    }
+
+    #[test]
+    fn restore_plan_is_honest_and_never_executable() {
+        let target = manifest("snap-1", &[("/a", b"aaa", 1), ("/b", b"bbb", 1)]);
+        let current = manifest("now", &[("/a", b"changed!", 2), ("/c", b"new", 2)]);
+        let plan = plan_restore(&target, Some(&current));
+        assert!(
+            !plan.executable,
+            "planning build must not claim executability"
+        );
+        assert_eq!(plan.files_to_restore, 2); // /a reverted, /b brought back
+        assert_eq!(plan.files_to_remove, 1); // /c added since snapshot
+        assert!(plan.blockers.iter().any(|b| b.contains("Planning only")));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("pre-restore snapshot")));
+        // Without a current manifest the diff is stated unknown.
+        let full = plan_restore(&target, None);
+        assert_eq!(full.files_to_restore, 2);
+        assert!(full.steps.iter().any(|s| s.contains("diff unknown")));
+    }
+}

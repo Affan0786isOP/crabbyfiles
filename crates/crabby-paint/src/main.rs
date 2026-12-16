@@ -8,9 +8,11 @@
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
 //!
-//! Honest limits, labelled in the window: single layer, no
-//! text/selection tool, eraser paints the background colour,
-//! PNG export uses the shared suite-ui encoder.
+//! Layers with opacity/blend modes, rectangular selection with
+//! copy/cut/paste/crop, spray, gradient and shape tools.
+//! Honest limits, labelled in the window: no text tool, no
+//! layer masks, adjustments are destructive (undoable), PNG
+//! export flattens layers via the shared suite-ui encoder.
 
 use crabby_suite_ui::chrome;
 
@@ -18,7 +20,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, Canvas, History};
+use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas};
+use crabby_paint::document::{DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
 use crabby_paint::png::encode_png_rgba;
 use foundation::{Color, Point, Rect};
@@ -30,11 +33,17 @@ use ui::ThemeKind;
 enum Tool {
     Pencil,
     Brush,
+    Spray,
     Eraser,
     Fill,
+    Gradient,
     Line,
     Rect,
+    Rounded,
     Ellipse,
+    Triangle,
+    Star,
+    Select,
     Picker,
 }
 
@@ -43,27 +52,49 @@ impl Tool {
         match self {
             Tool::Pencil => "Pencil",
             Tool::Brush => "Brush",
+            Tool::Spray => "Spray",
             Tool::Eraser => "Eraser",
             Tool::Fill => "Fill",
+            Tool::Gradient => "Gradient",
             Tool::Line => "Line",
             Tool::Rect => "Rectangle",
+            Tool::Rounded => "Rounded",
             Tool::Ellipse => "Ellipse",
+            Tool::Triangle => "Triangle",
+            Tool::Star => "Star",
+            Tool::Select => "Select",
             Tool::Picker => "Picker",
         }
     }
     fn is_shape(self) -> bool {
-        matches!(self, Tool::Line | Tool::Rect | Tool::Ellipse)
+        matches!(
+            self,
+            Tool::Line
+                | Tool::Rect
+                | Tool::Rounded
+                | Tool::Ellipse
+                | Tool::Triangle
+                | Tool::Star
+                | Tool::Gradient
+                | Tool::Select
+        )
     }
 }
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 14] = [
     Tool::Pencil,
     Tool::Brush,
+    Tool::Spray,
     Tool::Eraser,
     Tool::Fill,
+    Tool::Gradient,
     Tool::Line,
     Tool::Rect,
+    Tool::Rounded,
     Tool::Ellipse,
+    Tool::Triangle,
+    Tool::Star,
+    Tool::Select,
     Tool::Picker,
 ];
 
@@ -115,10 +146,17 @@ struct App {
     hits: Hits,
     status: String,
     demo: bool,
+    doc: Document,
+    /// Flattened composite of `doc`, refreshed after every edit;
+    /// this is what the canvas area blits and export writes.
     canvas: Canvas,
-    history: History,
+    history: DocHistory,
     tool: Tool,
     color: u32,
+    color2: u32,
+    selection: Option<Selection>,
+    clipboard: Option<Canvas>,
+    spray_seed: u64,
     recent: Vec<u32>,
     brush_radius: f32,
     soft_brush: bool,
@@ -142,7 +180,7 @@ struct App {
 
 impl App {
     fn new(kind: ThemeKind, demo: bool) -> Self {
-        Self {
+        let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
@@ -152,14 +190,15 @@ impl App {
                 "Blank canvas. Pick a tool and draw; Save PNG writes the path on the right.".into()
             },
             demo,
-            canvas: if demo {
-                demo_artwork()
-            } else {
-                Canvas::new(960, 640, BACKGROUND)
-            },
-            history: History::default(),
+            doc: Document::new(960, 640, BACKGROUND),
+            canvas: Canvas::new(960, 640, BACKGROUND),
+            history: DocHistory::default(),
             tool: Tool::Brush,
             color: 0xfff0_6423,
+            color2: 0xff1d_4e89,
+            selection: None,
+            clipboard: None,
+            spray_seed: 0x1234_5678_9abc_def0,
             recent: Vec::new(),
             brush_radius: 7.0,
             soft_brush: true,
@@ -177,7 +216,33 @@ impl App {
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
             canvas_scale: 1.0,
+        };
+        if demo {
+            app.doc = Document::from_canvas(demo_artwork(), "Background");
+            app.doc.add_layer();
+            app.doc.layers[1].name = "Highlights".into();
+            let layer = app.doc.active_canvas_mut();
+            layer.star_shape(812, 196, 892, 276, 3.0, 0xfff7_c948, true);
+            for (x0, y0, x1, y1) in [
+                (790.0, 34.0, 790.0, 56.0),
+                (724.0, 62.0, 740.0, 78.0),
+                (856.0, 62.0, 840.0, 78.0),
+                (712.0, 120.0, 734.0, 120.0),
+                (868.0, 120.0, 846.0, 120.0),
+            ] {
+                layer.line_shape(x0, y0, x1, y1, 7.0, 0xfff7_c948);
+            }
+            app.selection = Some(Selection::from_corners(388, 468, 604, 606));
+            app.status =
+                "Demo artwork on two layers; selection around the crab. Pick a tool and draw."
+                    .into();
         }
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        self.canvas = self.doc.flatten();
     }
 
     fn set_color(&mut self, color: u32) {
@@ -209,17 +274,30 @@ impl App {
                     }
                 }
                 Tool::Fill => {
-                    self.history.push(&self.canvas);
-                    let changed = self.canvas.flood_fill(cx as i32, cy as i32, self.color, 24);
-                    self.status = format!("Filled {changed} pixels.");
+                    self.history.push(&self.doc);
+                    let color = self.color;
+                    let changed = self
+                        .doc
+                        .active_canvas_mut()
+                        .flood_fill(cx as i32, cy as i32, color, 24);
+                    self.refresh();
+                    self.status = format!("Filled {changed} pixels on the active layer.");
                 }
-                Tool::Pencil | Tool::Brush | Tool::Eraser => {
-                    self.history.push(&self.canvas);
+                Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
+                    self.history.push(&self.doc);
                     self.drawing = true;
                     self.last_point = Some((cx, cy));
                     self.stamp_at(cx, cy);
+                    self.refresh();
                 }
-                Tool::Line | Tool::Rect | Tool::Ellipse => {
+                Tool::Line
+                | Tool::Rect
+                | Tool::Rounded
+                | Tool::Ellipse
+                | Tool::Triangle
+                | Tool::Star
+                | Tool::Gradient
+                | Tool::Select => {
                     self.drawing = true;
                     self.shape_start = Some((cx, cy));
                     self.shape_end = Some((cx, cy));
@@ -236,16 +314,39 @@ impl App {
     }
 
     fn stamp_at(&mut self, cx: f32, cy: f32) {
-        let (radius, color, hardness) = match self.tool {
-            Tool::Pencil => (1.2, self.color, 1.0),
-            Tool::Eraser => (self.brush_radius, BACKGROUND, 1.0),
-            _ => (
-                self.brush_radius,
-                self.color,
-                if self.soft_brush { 0.25 } else { 0.95 },
+        let (tool, color, radius, soft) =
+            (self.tool, self.color, self.brush_radius, self.soft_brush);
+        let on_background = self.doc.active == 0;
+        match tool {
+            Tool::Pencil => self.doc.active_canvas_mut().stamp(cx, cy, 1.2, color, 1.0),
+            Tool::Spray => {
+                let density = (radius * 2.2) as u32 + 8;
+                let mut seed = self.spray_seed;
+                self.doc
+                    .active_canvas_mut()
+                    .spray(cx, cy, radius * 1.6, color, density, &mut seed);
+                self.spray_seed = seed;
+            }
+            Tool::Eraser => {
+                if on_background {
+                    self.doc
+                        .active_canvas_mut()
+                        .stamp(cx, cy, radius, BACKGROUND, 1.0);
+                } else {
+                    // Upper layers erase to real transparency.
+                    self.doc
+                        .active_canvas_mut()
+                        .erase_stamp(cx, cy, radius, 1.0);
+                }
+            }
+            _ => self.doc.active_canvas_mut().stamp(
+                cx,
+                cy,
+                radius,
+                color,
+                if soft { 0.25 } else { 0.95 },
             ),
-        };
-        self.canvas.stamp(cx, cy, radius, color, hardness);
+        }
     }
 
     fn pointer_move(&mut self, pt: Point) {
@@ -256,26 +357,47 @@ impl App {
         }
         // Allow drawing slightly outside the dest rect by clamping.
         let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
-            .clamp(0.0, self.canvas.width as f32 - 1.0);
+            .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
-            .clamp(0.0, self.canvas.height as f32 - 1.0);
+            .clamp(0.0, self.doc.height as f32 - 1.0);
         match self.tool {
-            Tool::Pencil | Tool::Brush | Tool::Eraser => {
+            Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
                 if let Some((lx, ly)) = self.last_point {
-                    let (radius, color, hardness) = match self.tool {
-                        Tool::Pencil => (1.2, self.color, 1.0),
-                        Tool::Eraser => (self.brush_radius, BACKGROUND, 1.0),
-                        _ => (
-                            self.brush_radius,
-                            self.color,
-                            if self.soft_brush { 0.25 } else { 0.95 },
+                    let (tool, color, radius, soft) =
+                        (self.tool, self.color, self.brush_radius, self.soft_brush);
+                    let on_background = self.doc.active == 0;
+                    match tool {
+                        Tool::Pencil => self
+                            .doc
+                            .active_canvas_mut()
+                            .stroke(lx, ly, cx, cy, 1.2, color, 1.0),
+                        Tool::Spray => self.stamp_at(cx, cy),
+                        Tool::Eraser => {
+                            if on_background {
+                                self.doc
+                                    .active_canvas_mut()
+                                    .stroke(lx, ly, cx, cy, radius, BACKGROUND, 1.0);
+                            } else {
+                                self.doc
+                                    .active_canvas_mut()
+                                    .erase_stroke(lx, ly, cx, cy, radius);
+                            }
+                        }
+                        _ => self.doc.active_canvas_mut().stroke(
+                            lx,
+                            ly,
+                            cx,
+                            cy,
+                            radius,
+                            color,
+                            if soft { 0.25 } else { 0.95 },
                         ),
-                    };
-                    self.canvas.stroke(lx, ly, cx, cy, radius, color, hardness);
+                    }
+                    self.refresh();
                 }
                 self.last_point = Some((cx, cy));
             }
-            Tool::Line | Tool::Rect | Tool::Ellipse => {
+            t if t.is_shape() => {
                 self.shape_end = Some((cx, cy));
             }
             _ => {}
@@ -285,31 +407,49 @@ impl App {
     fn pointer_up(&mut self) {
         if self.drawing && self.tool.is_shape() {
             if let (Some((sx, sy)), Some((ex, ey))) = (self.shape_start, self.shape_end) {
-                self.history.push(&self.canvas);
-                let width = (self.brush_radius * 0.7).max(1.5);
-                match self.tool {
-                    Tool::Line => self.canvas.line_shape(sx, sy, ex, ey, width, self.color),
-                    Tool::Rect => self.canvas.rect_shape(
-                        sx as i32,
-                        sy as i32,
-                        ex as i32,
-                        ey as i32,
-                        width,
-                        self.color,
-                        self.fill_shapes,
-                    ),
-                    Tool::Ellipse => self.canvas.ellipse_shape(
-                        sx as i32,
-                        sy as i32,
-                        ex as i32,
-                        ey as i32,
-                        width,
-                        self.color,
-                        self.fill_shapes,
-                    ),
-                    _ => {}
+                if self.tool == Tool::Select {
+                    self.selection = Some(Selection::from_corners(
+                        sx as i32, sy as i32, ex as i32, ey as i32,
+                    ));
+                    let sel = self.selection.unwrap();
+                    self.status = format!(
+                        "Selected {} x {} px. Copy, cut, paste, crop or delete from the left panel.",
+                        sel.width, sel.height
+                    );
+                } else {
+                    self.history.push(&self.doc);
+                    let width = (self.brush_radius * 0.7).max(1.5);
+                    let (color, color2, filled) = (self.color, self.color2, self.fill_shapes);
+                    let c = self.doc.active_canvas_mut();
+                    match self.tool {
+                        Tool::Line => c.line_shape(sx, sy, ex, ey, width, color),
+                        Tool::Rect => c.rect_shape(
+                            sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
+                        ),
+                        Tool::Rounded => c.rounded_rect_shape(
+                            sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
+                        ),
+                        Tool::Ellipse => c.ellipse_shape(
+                            sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
+                        ),
+                        Tool::Triangle => c.triangle_shape(
+                            sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
+                        ),
+                        Tool::Star => c.star_shape(
+                            sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
+                        ),
+                        Tool::Gradient => c.gradient_rect(
+                            sx as i32, sy as i32, ex as i32, ey as i32, color, color2, false,
+                        ),
+                        _ => {}
+                    }
+                    self.refresh();
+                    self.status = format!(
+                        "{} drawn on {}.",
+                        self.tool.label(),
+                        self.doc.active_layer().name
+                    );
                 }
-                self.status = format!("{} drawn.", self.tool.label());
             }
         }
         self.drawing = false;
@@ -332,9 +472,18 @@ impl App {
                     self.tool = *tool;
                     self.status = match tool {
                         Tool::Eraser => {
-                            "Eraser paints the background colour (single layer).".into()
+                            "Eraser: transparency on upper layers, background colour on Background."
+                                .into()
                         }
                         Tool::Fill => "Fill: click a region to flood-fill it.".into(),
+                        Tool::Gradient => {
+                            "Gradient: drag a box; primary colour blends to secondary.".into()
+                        }
+                        Tool::Select => {
+                            "Select: drag a rectangle, then copy, cut, paste, crop or delete."
+                                .into()
+                        }
+                        Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
                         Tool::Picker => "Picker: click the canvas to sample a colour.".into(),
                         _ => format!("{} tool.", tool.label()),
                     };
@@ -356,6 +505,18 @@ impl App {
                     self.set_color(c);
                 }
             }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("harmony:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(c) = harmonies(self.color).get(i).copied() {
+                    self.set_color(c);
+                }
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("layer:") {
+            self.layer_action(rest);
             return;
         }
         if let Some(n) = id.strip_prefix("brush:") {
@@ -382,34 +543,66 @@ impl App {
                 };
             }
             "undo" => {
-                if self.history.undo(&mut self.canvas) {
+                if self.history.undo(&mut self.doc) {
+                    self.refresh();
                     self.status = "Undone.".into();
                 }
             }
             "redo" => {
-                if self.history.redo(&mut self.canvas) {
+                if self.history.redo(&mut self.doc) {
+                    self.refresh();
                     self.status = "Redone.".into();
                 }
             }
             "new" => {
                 self.size_index = (self.size_index + 1) % SIZES.len();
                 let (w, h) = SIZES[self.size_index];
-                self.history.push(&self.canvas);
-                self.canvas = Canvas::new(w, h, BACKGROUND);
+                self.history.push(&self.doc);
+                self.doc = Document::new(w, h, BACKGROUND);
+                self.selection = None;
+                self.refresh();
                 self.zoom = 1.0;
                 self.status = format!("New blank canvas {w} x {h} (undo restores the old one).");
             }
             "clear" => {
-                self.history.push(&self.canvas);
-                self.canvas.clear(BACKGROUND);
-                self.status = "Canvas cleared (undoable).".into();
+                self.history.push(&self.doc);
+                let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
+                self.doc.active_canvas_mut().clear(fill);
+                self.refresh();
+                self.status = "Active layer cleared (undoable).".into();
             }
-            "flip-h" => self.filter("Flipped horizontally", |c| c.flip_horizontal()),
-            "flip-v" => self.filter("Flipped vertically", |c| c.flip_vertical()),
-            "rotate" => self.filter("Rotated 90 degrees", |c| c.rotate_90_cw()),
+            "flip-h" => self.doc_filter("Flipped horizontally", |d| d.flip_horizontal()),
+            "flip-v" => self.doc_filter("Flipped vertically", |d| d.flip_vertical()),
+            "rotate" => self.doc_filter("Rotated 90 degrees", |d| d.rotate_90_cw()),
             "invert" => self.filter("Colours inverted", |c| c.invert()),
             "gray" => self.filter("Converted to grayscale", |c| c.grayscale()),
             "blur" => self.filter("Blur applied", |c| c.blur()),
+            "sepia" => self.filter("Sepia applied", |c| c.sepia()),
+            "sharpen" => self.filter("Sharpened", |c| c.sharpen()),
+            "bright" => self.filter("Brightness raised", |c| {
+                c.adjust_brightness_contrast(0.08, 1.0)
+            }),
+            "contrast" => self.filter("Contrast raised", |c| {
+                c.adjust_brightness_contrast(0.0, 1.15)
+            }),
+            "saturate" => self.filter("Saturation raised", |c| c.adjust_saturation(1.25)),
+            "swap-colors" => {
+                std::mem::swap(&mut self.color, &mut self.color2);
+                self.status = "Primary and secondary colours swapped.".into();
+            }
+            "set-secondary" => {
+                self.color2 = self.color;
+                self.status = "Secondary colour set from primary (gradient end).".into();
+            }
+            "sel-copy" => self.selection_action("copy"),
+            "sel-cut" => self.selection_action("cut"),
+            "sel-paste" => self.selection_action("paste"),
+            "sel-delete" => self.selection_action("delete"),
+            "sel-crop" => self.selection_action("crop"),
+            "sel-none" => {
+                self.selection = None;
+                self.status = "Selection cleared.".into();
+            }
             "open" => self.open_path(),
             "save-png" => self.save_path("png"),
             "save-bmp" => self.save_path("bmp"),
@@ -430,9 +623,194 @@ impl App {
     }
 
     fn filter(&mut self, done: &str, f: impl FnOnce(&mut Canvas)) {
-        self.history.push(&self.canvas);
-        f(&mut self.canvas);
-        self.status = format!("{done} (undoable).");
+        self.history.push(&self.doc);
+        f(self.doc.active_canvas_mut());
+        self.refresh();
+        self.status = format!("{done} on active layer (undoable).");
+    }
+
+    fn doc_filter(&mut self, done: &str, f: impl FnOnce(&mut Document)) {
+        self.history.push(&self.doc);
+        f(&mut self.doc);
+        self.refresh();
+        self.status = format!("{done}, all layers (undoable).");
+    }
+
+    fn layer_action(&mut self, rest: &str) {
+        let mut parts = rest.splitn(2, ':');
+        let action = parts.next().unwrap_or("");
+        let index: Option<usize> = parts.next().and_then(|v| v.parse().ok());
+        match action {
+            "select" => {
+                if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                    self.doc.active = i;
+                    self.status = format!("Active layer: {}.", self.doc.layers[i].name);
+                }
+            }
+            "eye" => {
+                if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                    self.doc.layers[i].visible = !self.doc.layers[i].visible;
+                    self.refresh();
+                    self.status = format!(
+                        "{} {}.",
+                        self.doc.layers[i].name,
+                        if self.doc.layers[i].visible {
+                            "shown"
+                        } else {
+                            "hidden"
+                        }
+                    );
+                }
+            }
+            "blend" => {
+                if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                    self.doc.layers[i].blend = self.doc.layers[i].blend.next();
+                    self.refresh();
+                    self.status = format!(
+                        "{} blend: {}.",
+                        self.doc.layers[i].name,
+                        self.doc.layers[i].blend.label()
+                    );
+                }
+            }
+            "add" => {
+                self.history.push(&self.doc);
+                if self.doc.add_layer() {
+                    self.refresh();
+                    self.status = format!("Added {}.", self.doc.active_layer().name);
+                } else {
+                    self.status = "Layer limit reached.".into();
+                }
+            }
+            "dup" => {
+                self.history.push(&self.doc);
+                if self.doc.duplicate_active() {
+                    self.refresh();
+                    self.status = format!("Duplicated as {}.", self.doc.active_layer().name);
+                }
+            }
+            "del" => {
+                self.history.push(&self.doc);
+                if self.doc.delete_active() {
+                    self.refresh();
+                    self.status = "Layer deleted (undoable).".into();
+                } else {
+                    self.status = "The last layer cannot be deleted.".into();
+                }
+            }
+            "up" => {
+                if self.doc.move_active_up() {
+                    self.refresh();
+                }
+            }
+            "down" => {
+                if self.doc.move_active_down() {
+                    self.refresh();
+                }
+            }
+            "merge" => {
+                self.history.push(&self.doc);
+                if self.doc.merge_down() {
+                    self.refresh();
+                    self.status = "Merged into the layer below (undoable).".into();
+                } else {
+                    self.status = "Nothing below to merge into.".into();
+                }
+            }
+            "opacity-down" | "opacity-up" => {
+                let delta = if action == "opacity-up" { 0.1 } else { -0.1 };
+                let layer = self.doc.active_layer_mut();
+                layer.opacity = (layer.opacity + delta).clamp(0.0, 1.0);
+                let pct = (layer.opacity * 100.0).round() as i32;
+                self.refresh();
+                self.status = format!("Active layer opacity {pct}%.");
+            }
+            _ => {}
+        }
+    }
+
+    fn selection_action(&mut self, action: &str) {
+        match action {
+            "copy" | "cut" => {
+                let Some(sel) = self.selection else {
+                    self.status = "Select a region first (Select tool).".into();
+                    return;
+                };
+                match self.doc.active_canvas().copy_region(sel) {
+                    Some(frag) => {
+                        self.status = format!(
+                            "Copied {} x {} px from {}.",
+                            frag.width,
+                            frag.height,
+                            self.doc.active_layer().name
+                        );
+                        self.clipboard = Some(frag);
+                        if action == "cut" {
+                            self.history.push(&self.doc);
+                            let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
+                            self.doc.active_canvas_mut().fill_region(sel, fill);
+                            self.refresh();
+                            self.status = "Cut selection (undoable). Paste to place it.".into();
+                        }
+                    }
+                    None => self.status = "Selection is outside the canvas.".into(),
+                }
+            }
+            "paste" => {
+                let Some(frag) = self.clipboard.clone() else {
+                    self.status = "Nothing copied yet.".into();
+                    return;
+                };
+                self.history.push(&self.doc);
+                let (x, y) = self
+                    .selection
+                    .map(|s| (s.x + 16, s.y + 16))
+                    .unwrap_or((24, 24));
+                self.doc.active_canvas_mut().paste(&frag, x, y);
+                self.selection = Some(Selection {
+                    x,
+                    y,
+                    width: frag.width,
+                    height: frag.height,
+                });
+                self.refresh();
+                self.status = "Pasted onto the active layer (undoable).".into();
+            }
+            "delete" => {
+                let Some(sel) = self.selection else {
+                    self.status = "Select a region first (Select tool).".into();
+                    return;
+                };
+                self.history.push(&self.doc);
+                let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
+                self.doc.active_canvas_mut().fill_region(sel, fill);
+                self.refresh();
+                self.status = "Selection deleted (undoable).".into();
+            }
+            "crop" => {
+                let Some(sel) = self.selection else {
+                    self.status = "Select a region first (Select tool).".into();
+                    return;
+                };
+                let Some(clipped) = sel.clipped(self.doc.width, self.doc.height) else {
+                    self.status = "Selection is outside the canvas.".into();
+                    return;
+                };
+                self.history.push(&self.doc);
+                for layer in &mut self.doc.layers {
+                    layer.canvas.crop(clipped);
+                }
+                self.doc.width = clipped.width;
+                self.doc.height = clipped.height;
+                self.selection = None;
+                self.refresh();
+                self.status = format!(
+                    "Cropped to {} x {} px, all layers.",
+                    clipped.width, clipped.height
+                );
+            }
+            _ => {}
+        }
     }
 
     fn open_path(&mut self) {
@@ -440,14 +818,16 @@ impl App {
         match std::fs::read(&path) {
             Ok(bytes) => match decode_to_canvas(&bytes) {
                 Ok(canvas) => {
-                    self.history.push(&self.canvas);
+                    self.history.push(&self.doc);
                     self.status = format!(
                         "Opened {} ({} x {}).",
                         path.display(),
                         canvas.width,
                         canvas.height
                     );
-                    self.canvas = canvas;
+                    self.doc = Document::from_canvas(canvas, "Background");
+                    self.selection = None;
+                    self.refresh();
                     self.zoom = 1.0;
                 }
                 Err(e) => self.status = format!("Open failed: {e}"),
@@ -457,6 +837,7 @@ impl App {
     }
 
     fn save_path(&mut self, ext: &str) {
+        self.refresh(); // export is the flattened composite
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(ext);
         let bytes = if ext == "png" {
@@ -574,6 +955,93 @@ fn tool_icon(p: &mut Painter, tool: Tool, c: Point, color: Color) {
         Tool::Ellipse => {
             p.circle_border(c, 8.0, 2.6, color);
         }
+        Tool::Spray => {
+            p.border(Rect::new(x - 3.0, y - 9.0, 7.0, 13.0), 2.0, 2.4, color);
+            for (dx, dy) in [(8.0, -7.0), (10.0, -2.0), (8.0, 3.0), (5.0, -10.0)] {
+                p.circle(Point::new(x + dx, y + dy), 1.5, color);
+            }
+            p.line(
+                Point::new(x - 3.0, y + 4.0),
+                Point::new(x - 3.0, y + 9.0),
+                2.4,
+                color,
+            );
+        }
+        Tool::Gradient => {
+            for i in 0..4 {
+                let a = 70 + i * 60;
+                p.fill_rect(
+                    Rect::new(x - 9.0 + i as f32 * 4.5, y - 7.0, 4.5, 14.0),
+                    color.with_alpha(a as u8),
+                );
+            }
+            p.border(Rect::new(x - 9.0, y - 7.0, 18.0, 14.0), 1.0, 1.8, color);
+        }
+        Tool::Rounded => {
+            p.border(Rect::new(x - 8.0, y - 6.0, 16.0, 12.0), 5.0, 2.6, color);
+        }
+        Tool::Triangle => {
+            p.line(
+                Point::new(x, y - 8.0),
+                Point::new(x - 8.0, y + 7.0),
+                2.6,
+                color,
+            );
+            p.line(
+                Point::new(x - 8.0, y + 7.0),
+                Point::new(x + 8.0, y + 7.0),
+                2.6,
+                color,
+            );
+            p.line(
+                Point::new(x + 8.0, y + 7.0),
+                Point::new(x, y - 8.0),
+                2.6,
+                color,
+            );
+        }
+        Tool::Star => {
+            let mut pts = Vec::new();
+            for i in 0..10 {
+                let r = if i % 2 == 0 { 9.0 } else { 4.0 };
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
+                pts.push(Point::new(x + a.cos() * r, y + a.sin() * r));
+            }
+            p.polygon(&pts, color);
+        }
+        Tool::Select => {
+            // Dashed rectangle.
+            for i in 0..3 {
+                let dx = -9.0 + i as f32 * 7.0;
+                p.line(
+                    Point::new(x + dx, y - 7.0),
+                    Point::new(x + dx + 4.0, y - 7.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(x + dx, y + 7.0),
+                    Point::new(x + dx + 4.0, y + 7.0),
+                    2.2,
+                    color,
+                );
+            }
+            for i in 0..2 {
+                let dy = -7.0 + i as f32 * 8.0;
+                p.line(
+                    Point::new(x - 9.0, y + dy),
+                    Point::new(x - 9.0, y + dy + 4.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(x + 9.0, y + dy),
+                    Point::new(x + 9.0, y + dy + 4.0),
+                    2.2,
+                    color,
+                );
+            }
+        }
         Tool::Picker => {
             p.line(
                 Point::new(x + 6.0, y - 8.0),
@@ -601,8 +1069,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let toolbar_y = chrome::title_h() + 10.0;
     let content_y = toolbar_y + 50.0;
     let content_h = h - chrome::status_h() - content_y - 12.0;
-    let tools_w = 104.0;
-    let palette_w = 208.0;
+    let tools_w = 156.0;
+    let palette_w = 236.0;
     let canvas_area = Rect::new(
         16.0 + tools_w + 12.0,
         content_y,
@@ -619,7 +1087,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             w,
             "Crabby Paint",
-            "Single-layer raster drawing",
+            "Layered raster drawing",
             app.kind,
             &pal,
             &mut app.hits,
@@ -720,6 +1188,29 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                             p.border(r, 0.0, 2.5, preview);
                         }
                     }
+                    Tool::Triangle => {
+                        let apex = Point::new((a.x + b.x) / 2.0, a.y.min(b.y));
+                        p.line(apex, Point::new(a.x.min(b.x), a.y.max(b.y)), 2.5, preview);
+                        p.line(
+                            Point::new(a.x.min(b.x), a.y.max(b.y)),
+                            Point::new(a.x.max(b.x), a.y.max(b.y)),
+                            2.5,
+                            preview,
+                        );
+                        p.line(Point::new(a.x.max(b.x), a.y.max(b.y)), apex, 2.5, preview);
+                    }
+                    Tool::Rounded | Tool::Star | Tool::Gradient | Tool::Select => {
+                        let r = Rect::from_corners(a, b);
+                        if app.tool == Tool::Gradient {
+                            p.fill_rect(r, preview.with_alpha(110));
+                        }
+                        p.border(
+                            r,
+                            if app.tool == Tool::Rounded { 10.0 } else { 0.0 },
+                            2.5,
+                            preview,
+                        );
+                    }
                     Tool::Ellipse => {
                         let center = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
                         let rx = (a.x - b.x).abs() / 2.0;
@@ -759,7 +1250,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         // Brush cursor ring.
         if let Some((cx, cy)) = app.cursor_canvas {
-            if matches!(app.tool, Tool::Brush | Tool::Eraser) {
+            if matches!(app.tool, Tool::Brush | Tool::Eraser | Tool::Spray) {
                 let center = Point::new(
                     app.canvas_dest.x() + (cx as f32 + 0.5) * app.canvas_scale,
                     app.canvas_dest.y() + (cy as f32 + 0.5) * app.canvas_scale,
@@ -772,13 +1263,49 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 );
             }
         }
+        // Selection outline (dashed, with corner handles).
+        if let Some(sel) = app.selection {
+            let x0 = app.canvas_dest.x() + sel.x as f32 * app.canvas_scale;
+            let y0 = app.canvas_dest.y() + sel.y as f32 * app.canvas_scale;
+            let x1 = x0 + sel.width as f32 * app.canvas_scale;
+            let y1 = y0 + sel.height as f32 * app.canvas_scale;
+            let dash = |p: &mut Painter, a: Point, b: Point| {
+                let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                let steps = (len / 7.0).ceil().max(1.0) as i32;
+                for i in 0..steps {
+                    if i % 2 == 0 {
+                        let t0 = i as f32 / steps as f32;
+                        let t1 = ((i + 1) as f32 / steps as f32).min(1.0);
+                        p.line(
+                            Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
+                            Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
+                            1.8,
+                            CRAB,
+                        );
+                    }
+                }
+            };
+            dash(&mut p, Point::new(x0, y0), Point::new(x1, y0));
+            dash(&mut p, Point::new(x1, y0), Point::new(x1, y1));
+            dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
+            dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
+            for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
+                p.border(
+                    Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
+                    0.0,
+                    1.0,
+                    Color::WHITE,
+                );
+            }
+        }
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
         let mut zx = canvas_area.x() + 14.0;
         for (label, id) in [("-", "zoom-out"), ("Fit", "zoom-fit"), ("+", "zoom-in")] {
-            let bw = if label == "Fit" { 52.0 } else { 38.0 };
-            let r = Rect::new(zx, zy, bw, 30.0);
-            chrome::button(
+            let bw = if label == "Fit" { 52.0 } else { 40.0 };
+            let r = Rect::new(zx, zy, bw, 32.0);
+            small_button(
                 text,
                 &mut p,
                 r,
@@ -786,7 +1313,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 Btn::Normal,
                 &pal,
                 r.contains(app.hover),
-                14.0,
             );
             app.hits.push(r, id);
             zx += bw + 8.0;
@@ -824,8 +1350,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             .map(|(x, y)| format!("  ·  {x}, {y}"))
             .unwrap_or_default();
         let right = format!(
-            "{}  ·  #{:06x}{}",
+            "{}  ·  {}  ·  #{:06x}{}",
             app.tool.label(),
+            app.doc.active_layer().name,
             app.color & 0xffffff,
             cursor
         );
@@ -867,33 +1394,81 @@ fn blit_canvas(app: &App, fb: &mut Framebuffer, scale: f32) {
     }
 }
 
+/// Compact button for dense grids: chrome::button fits labels
+/// inside 16px-per-side padding, which truncates short labels in
+/// narrow cells ("Add" -> "..."). This draws the same visual
+/// language with the label centred at full width.
+fn small_button(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    style: Btn,
+    pal: &Pal,
+    hover: bool,
+) {
+    let (fill, ink) = match style {
+        Btn::Accent => (CRAB, Color::WHITE),
+        Btn::Selected => (pal.card_sel, pal.ink),
+        Btn::Disabled => (pal.key.with_alpha(110), pal.faint),
+        Btn::Ghost => (if hover { pal.chip } else { Color::TRANSPARENT }, pal.muted),
+        _ => (if hover { pal.card_sel } else { pal.key }, pal.ink),
+    };
+    if style != Btn::Ghost || hover {
+        p.rounded_rect(r, 8.0, fill);
+        p.border(r, 8.0, 1.0, pal.border);
+    }
+    let size = if text.width(label, 11.5) > r.width() - 4.0 {
+        10.0
+    } else {
+        11.5
+    };
+    text.draw_center(
+        p,
+        label,
+        r.x() + r.width() / 2.0,
+        r.y() + r.height() / 2.0 + 4.0,
+        size,
+        ink,
+        style == Btn::Accent,
+    );
+}
+
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal: &Pal) {
-    let buttons: [(&str, &str, Btn); 12] = [
+    // Ribbon-style groups: File | Edit. Image adjustments live in
+    // the right panel so labels never truncate here. Button width
+    // is text + 36 (chrome pads 16px per side) — the old +24
+    // clipped every label to "N...", "O...", "S...".
+    let buttons: [(&str, &str, Btn); 6] = [
         ("New", "new", Btn::Normal),
         ("Open", "open", Btn::Normal),
         ("Save PNG", "save-png", Btn::Accent),
         ("Save BMP", "save-bmp", Btn::Normal),
         ("Undo", "undo", Btn::Normal),
         ("Redo", "redo", Btn::Normal),
-        ("Flip H", "flip-h", Btn::Ghost),
-        ("Flip V", "flip-v", Btn::Ghost),
-        ("Rotate", "rotate", Btn::Ghost),
-        ("Invert", "invert", Btn::Ghost),
-        ("Gray", "gray", Btn::Ghost),
-        ("Blur", "blur", Btn::Ghost),
     ];
     let mut x = 16.0;
-    for (label, id, style) in buttons {
-        let bw = text.width(label, 13.0) + 24.0;
+    for (i, (label, id, style)) in buttons.iter().enumerate() {
+        if i == 4 {
+            // Group separator.
+            p.line(
+                Point::new(x + 2.0, y + 6.0),
+                Point::new(x + 2.0, y + 32.0),
+                1.0,
+                pal.border,
+            );
+            x += 12.0;
+        }
+        let bw = text.width(label, 13.5) + 36.0;
         let r = Rect::new(x, y, bw, 38.0);
-        let style = match id {
+        let style = match *id {
             "undo" if !app.history.can_undo() => Btn::Disabled,
             "redo" if !app.history.can_redo() => Btn::Disabled,
-            _ => style,
+            _ => *style,
         };
-        chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 13.0);
-        app.hits.push(r, id);
-        x += bw + 7.0;
+        chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 13.5);
+        app.hits.push(r, *id);
+        x += bw + 8.0;
     }
     // Path field fills the rest.
     let field = Rect::new(x + 6.0, y, (w - 16.0 - x - 6.0).max(80.0), 38.0);
@@ -923,36 +1498,44 @@ fn draw_tools(
 ) {
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
-    let mut cy = y + 12.0;
+    chrome::heading(text, p, "Tools", x + 14.0, y + 26.0, pal);
+    // Two-column tool grid, icon over label, generous cells.
+    let mut cy = y + 38.0;
+    let cell_w = (w - 28.0 - 8.0) / 2.0;
     for (i, tool) in TOOLS.iter().enumerate() {
-        let r = Rect::new(x + 10.0, cy, w - 20.0, 46.0);
+        let col = i % 2;
+        let row = i / 2;
+        let r = Rect::new(
+            x + 14.0 + col as f32 * (cell_w + 8.0),
+            cy + row as f32 * 49.0,
+            cell_w,
+            44.0,
+        );
         let active = *tool == app.tool;
         chrome::list_row(p, r, pal, r.contains(app.hover), active);
         tool_icon(
             p,
             *tool,
-            Point::new(x + w / 2.0, cy + 17.0),
+            Point::new(r.x() + cell_w / 2.0, r.y() + 16.0),
             if active { CRAB } else { pal.muted },
         );
         text.draw_center(
             p,
             tool.label(),
-            x + w / 2.0,
-            cy + 40.0,
-            11.5,
+            r.x() + cell_w / 2.0,
+            r.y() + 37.0,
+            11.0,
             if active { pal.ink } else { pal.muted },
             active,
         );
         app.hits.push(r, format!("tool:{i}"));
-        cy += 50.0;
     }
-    cy += 4.0;
-    // Fill-shapes + soft-brush toggles.
+    cy += 7.0 * 49.0 + 4.0;
     for (label, id, on) in [
         ("Fill shapes", "fill-toggle", app.fill_shapes),
         ("Soft brush", "soft-toggle", app.soft_brush),
     ] {
-        let r = Rect::new(x + 10.0, cy, w - 20.0, 34.0);
+        let r = Rect::new(x + 14.0, cy, w - 28.0, 30.0);
         chrome::button(
             text,
             p,
@@ -961,23 +1544,32 @@ fn draw_tools(
             if on { Btn::Selected } else { Btn::Normal },
             pal,
             r.contains(app.hover),
-            12.0,
+            12.5,
         );
         app.hits.push(r, id);
-        cy += 42.0;
+        cy += 37.0;
     }
     // Brush size presets.
-    text.draw(p, "Brush size", x + 12.0, cy + 14.0, 12.0, pal.muted);
+    text.draw(p, "Brush size", x + 14.0, cy + 14.0, 12.0, pal.muted);
+    text.draw_right(
+        p,
+        &format!("{} px", (app.brush_radius * 2.0) as i32),
+        x + w - 14.0,
+        cy + 14.0,
+        12.0,
+        pal.muted,
+        false,
+    );
     cy += 24.0;
     for (i, radius) in [2.0f32, 4.0, 7.0, 12.0, 20.0, 32.0].iter().enumerate() {
         let col = i % 3;
         let row = i / 3;
-        let cell = (w - 20.0 - 12.0) / 3.0;
+        let cell = (w - 28.0 - 16.0) / 3.0;
         let r = Rect::new(
-            x + 10.0 + col as f32 * (cell + 6.0),
-            cy + row as f32 * 40.0,
+            x + 14.0 + col as f32 * (cell + 8.0),
+            cy + row as f32 * 37.0,
             cell,
-            34.0,
+            32.0,
         );
         let active = (app.brush_radius - radius).abs() < 0.1;
         chrome::list_row(p, r, pal, r.contains(app.hover), active);
@@ -988,15 +1580,44 @@ fn draw_tools(
         );
         app.hits.push(r, format!("brush:{radius}"));
     }
-    text.draw_center(
-        p,
-        &format!("{} px", (app.brush_radius * 2.0) as i32),
-        x + w / 2.0,
-        cy + 96.0,
-        12.0,
-        pal.muted,
-        false,
-    );
+    cy += 80.0;
+    // Selection actions.
+    if cy + 96.0 < y + h {
+        chrome::heading(text, p, "Selection", x + 14.0, cy + 14.0, pal);
+        cy += 24.0;
+        let actions: [(&str, &str); 6] = [
+            ("Copy", "sel-copy"),
+            ("Cut", "sel-cut"),
+            ("Paste", "sel-paste"),
+            ("Delete", "sel-delete"),
+            ("Crop", "sel-crop"),
+            ("Clear", "sel-none"),
+        ];
+        for (i, (label, id)) in actions.iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let cell = (w - 28.0 - 16.0) / 3.0;
+            let r = Rect::new(
+                x + 14.0 + col as f32 * (cell + 8.0),
+                cy + row as f32 * 38.0,
+                cell,
+                32.0,
+            );
+            let enabled = app.selection.is_some() || *id == "sel-paste" && app.clipboard.is_some();
+            small_button(
+                text,
+                p,
+                r,
+                label,
+                if enabled { Btn::Normal } else { Btn::Disabled },
+                pal,
+                r.contains(app.hover),
+            );
+            if enabled {
+                app.hits.push(r, *id);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1013,12 +1634,37 @@ fn draw_palette(
 ) {
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Colour", x + 16.0, y + 30.0, pal);
-    // Current colour + hex field.
-    let swatch = Rect::new(x + 16.0, y + 44.0, 56.0, 44.0);
+    chrome::heading(text, p, "Colour", x + 16.0, y + 28.0, pal);
+    // Primary / secondary swatches (gradient ends) + swap.
+    let swatch = Rect::new(x + 16.0, y + 38.0, 52.0, 38.0);
     p.rounded_rect(swatch, 9.0, Color::from_argb_u32(app.color));
-    p.border(swatch, 9.0, 1.0, pal.border);
-    let field = Rect::new(x + 84.0, y + 44.0, w - 100.0, 44.0);
+    p.border(swatch, 9.0, 1.6, CRAB);
+    let swatch2 = Rect::new(x + 76.0, y + 38.0, 52.0, 38.0);
+    p.rounded_rect(swatch2, 9.0, Color::from_argb_u32(app.color2));
+    p.border(swatch2, 9.0, 1.0, pal.border);
+    app.hits.push(swatch2, "set-secondary");
+    let swap = Rect::new(x + 136.0, y + 38.0, w - 152.0, 38.0);
+    chrome::button(
+        text,
+        p,
+        swap,
+        "Swap",
+        Btn::Normal,
+        pal,
+        swap.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(swap, "swap-colors");
+    text.draw(
+        p,
+        "Primary / secondary",
+        x + 16.0,
+        y + 92.0,
+        11.0,
+        pal.faint,
+    );
+    // Hex field.
+    let field = Rect::new(x + 16.0, y + 100.0, w - 32.0, 34.0);
     p.rounded_rect(field, 9.0, pal.field);
     p.border(
         field,
@@ -1031,29 +1677,30 @@ fn draw_palette(
     } else {
         format!("#{:06x}", app.color & 0xffffff)
     };
-    text.draw(p, &shown, field.x() + 12.0, y + 71.0, 15.0, pal.ink);
-    app.hits.push(field, "hex-field");
-    text.draw(
+    text.draw(p, &shown, field.x() + 12.0, y + 122.0, 14.5, pal.ink);
+    text.draw_right(
         p,
-        "Click hex to type a colour",
-        x + 16.0,
-        y + 108.0,
-        11.5,
+        "click to type",
+        x + w - 28.0,
+        y + 122.0,
+        11.0,
         pal.faint,
+        false,
     );
+    app.hits.push(field, "hex-field");
 
     // Palette grid.
     let cols = 6;
     let cell = (w - 32.0 - (cols as f32 - 1.0) * 7.0) / cols as f32;
-    let gy = y + 122.0;
+    let gy = y + 140.0;
     for (i, color) in PALETTE.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
         let r = Rect::new(
             x + 16.0 + col as f32 * (cell + 7.0),
-            gy + row as f32 * (cell + 7.0),
+            gy + row as f32 * 28.0,
             cell,
-            cell,
+            24.0,
         );
         p.rounded_rect(r, 7.0, Color::from_argb_u32(*color));
         if *color == app.color {
@@ -1063,37 +1710,173 @@ fn draw_palette(
         }
         app.hits.push(r, format!("color:{i}"));
     }
-    let ry = gy + 5.0 * (cell + 7.0) + 14.0;
-    chrome::heading(text, p, "Recent", x + 16.0, ry + 14.0, pal);
+    let mut cy = gy + 5.0 * 28.0 + 2.0;
+    // Harmonies of the current colour.
+    text.draw(p, "Harmonies", x + 16.0, cy + 12.0, 12.0, pal.muted);
+    for (i, color) in harmonies(app.color).iter().enumerate() {
+        let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 22.0);
+        p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
+        p.border(r, 6.0, 1.0, pal.border);
+        app.hits.push(r, format!("harmony:{i}"));
+    }
+    cy += 32.0;
+    // Recent colours.
+    text.draw(p, "Recent", x + 16.0, cy + 12.0, 12.0, pal.muted);
     if app.recent.is_empty() {
         text.draw(
             p,
-            "Colours you pick land here.",
-            x + 16.0,
-            ry + 40.0,
-            12.0,
+            "picked colours land here",
+            x + 72.0,
+            cy + 12.0,
+            11.5,
             pal.faint,
         );
     } else {
-        for (i, color) in app.recent.iter().enumerate() {
-            let r = Rect::new(x + 16.0 + i as f32 * (cell + 7.0), ry + 26.0, cell, cell);
-            if r.x() + cell > x + w - 10.0 {
+        for (i, color) in app.recent.iter().take(5).enumerate() {
+            let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 22.0);
+            if r.x() + cell > x + w - 12.0 {
                 break;
             }
-            p.rounded_rect(r, 7.0, Color::from_argb_u32(*color));
-            p.border(r, 7.0, 1.0, pal.border);
+            p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
+            p.border(r, 6.0, 1.0, pal.border);
             app.hits.push(r, format!("recent:{i}"));
         }
     }
-    let note_y = y + h - 92.0;
-    let lines = text.wrap(
-        "Single layer. Eraser paints the background colour. PNG export uses the shared suite-ui encoder.",
-        12.0,
-        w - 32.0,
-        5,
-    );
-    for (i, line) in lines.iter().enumerate() {
-        text.draw(p, line, x + 16.0, note_y + i as f32 * 17.0, 12.0, pal.faint);
+    cy += 34.0;
+
+    // Layers (top layer first).
+    chrome::heading(text, p, "Layers", x + 16.0, cy + 14.0, pal);
+    let layer_btns: [(&str, &str); 6] = [
+        ("Add", "layer:add"),
+        ("Dup", "layer:dup"),
+        ("Del", "layer:del"),
+        ("Up", "layer:up"),
+        ("Down", "layer:down"),
+        ("Merge", "layer:merge"),
+    ];
+    let bw = (w - 32.0 - 5.0 * 6.0) / 6.0;
+    for (i, (label, id)) in layer_btns.iter().enumerate() {
+        let r = Rect::new(x + 16.0 + i as f32 * (bw + 6.0), cy + 22.0, bw, 28.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, *id);
+    }
+    cy += 58.0;
+    let max_rows = 4usize;
+    let total = app.doc.layers.len();
+    for (row, idx) in (0..total).rev().take(max_rows).enumerate() {
+        let layer = &app.doc.layers[idx];
+        let r = Rect::new(x + 16.0, cy + row as f32 * 38.0, w - 32.0, 34.0);
+        let active = idx == app.doc.active;
+        if active {
+            p.rounded_rect(r, 9.0, pal.card_sel);
+            p.border(r, 9.0, 1.5, CRAB);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 9.0, pal.chip);
+        }
+        // Visibility eye (drawn, not a glyph).
+        let eye = Rect::new(r.x() + 6.0, r.y() + 7.0, 24.0, 24.0);
+        let ec = Point::new(eye.x() + 12.0, eye.y() + 12.0);
+        let eye_color = if layer.visible { pal.ink } else { pal.faint };
+        p.circle_border(ec, 7.0, 1.8, eye_color);
+        if layer.visible {
+            p.circle(ec, 3.0, CRAB);
+        } else {
+            p.line(
+                Point::new(ec.x - 8.0, ec.y + 8.0),
+                Point::new(ec.x + 8.0, ec.y - 8.0),
+                2.0,
+                pal.faint,
+            );
+        }
+        text.draw(
+            p,
+            &text.fit(&layer.name, 13.0, w - 150.0),
+            r.x() + 38.0,
+            r.y() + 24.0,
+            13.0,
+            if active { pal.ink } else { pal.muted },
+        );
+        let meta = format!(
+            "{}% {}",
+            (layer.opacity * 100.0).round() as i32,
+            layer.blend.label()
+        );
+        text.draw_right(
+            p,
+            &meta,
+            r.x() + r.width() - 10.0,
+            r.y() + 24.0,
+            11.5,
+            pal.muted,
+            false,
+        );
+        app.hits.push(eye, format!("layer:eye:{idx}"));
+        app.hits.push(r, format!("layer:select:{idx}"));
+    }
+    cy += max_rows.min(total) as f32 * 38.0 + 2.0;
+    if total > max_rows {
+        text.draw(
+            p,
+            &format!("+ {} more layers below", total - max_rows),
+            x + 16.0,
+            cy + 12.0,
+            11.5,
+            pal.faint,
+        );
+        cy += 20.0;
+    }
+    // Opacity + blend for the active layer.
+    let third = (w - 32.0 - 16.0) / 3.0;
+    for (i, (label, id)) in [
+        ("Opacity -", "layer:opacity-down"),
+        ("Opacity +", "layer:opacity-up"),
+        ("Blend", "layer:blend"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Rect::new(x + 16.0 + i as f32 * (third + 8.0), cy, third, 30.0);
+        let id = if *id == "layer:blend" {
+            format!("layer:blend:{}", app.doc.active)
+        } else {
+            id.to_string()
+        };
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, id);
+    }
+    cy += 38.0;
+
+    // Adjustments (active layer) + whole-document transforms.
+    if cy + 112.0 < y + h {
+        chrome::heading(text, p, "Adjust", x + 16.0, cy + 14.0, pal);
+        cy += 24.0;
+        let actions: [(&str, &str); 12] = [
+            ("Invert", "invert"),
+            ("Gray", "gray"),
+            ("Sepia", "sepia"),
+            ("Blur", "blur"),
+            ("Sharpen", "sharpen"),
+            ("Bright+", "bright"),
+            ("Contrast+", "contrast"),
+            ("Saturate+", "saturate"),
+            ("Flip H", "flip-h"),
+            ("Flip V", "flip-v"),
+            ("Rotate", "rotate"),
+            ("Clear", "clear"),
+        ];
+        for (i, (label, id)) in actions.iter().enumerate() {
+            let col = i % 4;
+            let row = i / 4;
+            let cell_w = (w - 32.0 - 18.0) / 4.0;
+            let r = Rect::new(
+                x + 16.0 + col as f32 * (cell_w + 6.0),
+                cy + row as f32 * 34.0,
+                cell_w,
+                30.0,
+            );
+            small_button(text, p, r, label, Btn::Ghost, pal, r.contains(app.hover));
+            app.hits.push(r, *id);
+        }
     }
 }
 
@@ -1161,11 +1944,12 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --help           This text
 
-Tools: pencil, brush, eraser, fill, line, rectangle, ellipse,
-picker. Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush
-size. Honest limits: single layer, no text/selection tool,
-eraser paints the background colour, PNG export uses the shared
-suite-ui encoder (filtered, compressed).
+Tools: pencil, brush, spray, eraser, fill, gradient, line,
+rectangle, rounded, ellipse, triangle, star, select, picker.
+Layers with opacity/blend/merge; selection copy/cut/paste/crop.
+Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush size.
+Honest limits: no text tool, no layer masks, adjustments are
+destructive (undoable), PNG/BMP export flattens layers.
 ";
 
 fn main() {
@@ -1323,6 +2107,8 @@ fn main() {
                             'b' => Some(Tool::Brush),
                             'e' => Some(Tool::Eraser),
                             'g' => Some(Tool::Fill),
+                            's' => Some(Tool::Select),
+                            'a' => Some(Tool::Spray),
                             'l' => Some(Tool::Line),
                             'r' => Some(Tool::Rect),
                             'o' => Some(Tool::Ellipse),

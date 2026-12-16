@@ -29,11 +29,11 @@ pub use discover::{
     session_dirs,
 };
 pub use model::{
-    sample_sessions, sample_users, AccessibilitySettings, AuthOutcome, CredentialEntry,
-    CredentialKind, DemoAuthenticator, DesktopSession, GreeterController, GreeterPhase,
-    KeyboardLayout, LocaleOption, LocalePicker, LockoutPolicy, LockoutState, LoginAuthenticator,
-    LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind, SubmitResult,
-    UnavailableAuthenticator, KEYBOARDS, LOCALES,
+    caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
+    AuthOutcome, CredentialEntry, CredentialKind, DemoAuthenticator, DesktopSession, EntryFeedback,
+    GreeterController, GreeterPhase, KeyboardLayout, LocaleOption, LocalePicker, LockoutPolicy,
+    LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind,
+    SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{

@@ -787,7 +787,7 @@ pub fn demo_store(now: i64) -> Store {
     let welcome = s.create_note(
         "Welcome to Crabby Notes (demo)",
         "# Welcome to Crabby Notes\n\nThis is **demo data** so you can see the three-pane layout. \
-         Notes are plain *markdown* underneath, stored locally.\n\n## Try it\n\n- [x] Open a note from the list\n- [ ] Tick a checkbox in this note\n- [ ] Search for `markdown` in the search box\n- [ ] Pin, archive or trash a note from the toolbar\n\n> Your real notes never leave this machine unless you export them.\n\nSee [CrabbyFiles](https://crabbyfiles.com) for the rest of the suite.\n",
+         Notes are plain *markdown* underneath, stored locally.\n\n## Try it\n\n- [x] Open a note from the list\n- [ ] Tick a checkbox in this note\n- [ ] Search for `markdown` in the search box\n- [ ] Pin, archive or trash a note from the toolbar\n\n> Your real notes never leave this machine unless you export them.\n\nSee [CrabbyFiles](https://crabbyfiles.com) for the rest of the suite.\n\nLinked notes: [[Weekend groceries (demo)]] and [[Release checklist (demo)]].\n",
         Some(personal),
         now - 3_600,
     );
@@ -805,7 +805,7 @@ pub fn demo_store(now: i64) -> Store {
 
     let groceries = s.create_note(
         "Weekend groceries (demo)",
-        "# Weekend groceries\n\n- [x] Coffee beans\n- [x] Oat milk\n- [ ] Sourdough\n- [ ] Tomatoes\n- [ ] Basil\n\nMarket closes at **2 pm** on Saturday.\n",
+        "# Weekend groceries\n\n- [x] Coffee beans\n- [x] Oat milk\n- [ ] Sourdough\n- [ ] Tomatoes\n- [ ] Basil\n\nMarket closes at **2 pm** on Saturday. Back to [[Welcome to Crabby Notes (demo)]].\n",
         Some(personal),
         now - 7_200,
     );

@@ -1,22 +1,29 @@
-//! Crabby Paint core: single-layer raster canvas with brush,
-//! shapes, flood fill, transforms, bounded undo history,
-//! PNG/BMP export, engine-decoder image import, and a
-//! semantic agent API with permissions and audit.
+//! Crabby Paint core: layered raster document (visibility,
+//! opacity, blend modes, merge) with brush/spray, shapes,
+//! flood fill, selection copy/cut/paste/crop, adjustments,
+//! transforms, bounded undo history, PNG/BMP export,
+//! engine-decoder image import, and a semantic agent API
+//! with permissions and audit.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a drawing window on the shared Crabby UI engine.
 //!
-//! Honest limits: one layer, no text or selection tool, the
-//! eraser paints the background colour, PNG export uses the shared
-//! suite-ui encoder (filtered, compressed), and the agent API is a
+//! Honest limits: no text tool, no layer masks, adjustments are
+//! destructive (undoable), PNG export uses the shared suite-ui
+//! encoder (filtered, compressed), and the agent API is a
 //! library facade, not a network endpoint.
 
 pub mod agent;
 pub mod canvas;
+pub mod document;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
-pub use canvas::{blend_over, decode_to_canvas, demo_artwork, encode_bmp, Canvas, History};
+pub use canvas::{
+    blend_over, decode_to_canvas, demo_artwork, encode_bmp, harmonies, hsv_to_argb, lerp_color,
+    rgb_to_hsv, Canvas, History,
+};
+pub use document::{blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection};
 pub use png::{encode_png_argb, encode_png_rgba};
 
 /// Wall-clock Unix seconds for audit entries.

@@ -1073,7 +1073,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     ];
     rows.extend(dev.properties.iter().cloned());
     let rows_top = cat_y + 44.0;
-    let rows_bottom = l.update_btn.y() - 14.0;
+    let diag_h = 124.0;
+    let diag_top = l.update_btn.y() - 14.0 - diag_h;
+    let rows_bottom = diag_top - 12.0;
     p.push_clip(Rect::new(
         l.detail.x() + 1.0,
         rows_top - 16.0,
@@ -1141,6 +1143,41 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub.center().y + 5.0,
         13.5,
         t.danger.with_alpha(if uninstall_ok { 255 } else { 120 }),
+    );
+    // Diagnosis card: honest verdict + driver-update reality,
+    // anchored above the actions so properties never overlap it.
+    let diag = diagnose(dev);
+    let sev_color = match diag.severity {
+        Severity::Ok => Color::rgb(0x16, 0xa3, 0x4a),
+        Severity::Info => t.accent,
+        Severity::Warning => Color::rgb(0xd9, 0x77, 0x06),
+        Severity::Problem => t.danger,
+    };
+    let card = Rect::new(x, diag_top, inner_w, diag_h);
+    p.rounded_rect(card, 12.0, sev_color.with_alpha(22));
+    p.border(card, 12.0, 1.0, sev_color.with_alpha(140));
+    p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
+    text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
+    text.draw(
+        p,
+        &text.fit(&diag.headline, 14.0, inner_w - 28.0),
+        x + 14.0,
+        diag_top + 42.0,
+        14.0,
+        t.text,
+    );
+    let mut dy = diag_top + 60.0;
+    for line in text.wrap(&diag.detail, 12.0, inner_w - 28.0, 2) {
+        text.draw(p, &line, x + 14.0, dy, 12.0, t.text_muted);
+        dy += 16.0;
+    }
+    text.draw(
+        p,
+        &text.fit(&diag.driver_update.summary, 11.5, inner_w - 28.0),
+        x + 14.0,
+        diag_top + diag_h - 14.0,
+        11.5,
+        t.text_faint,
     );
     button(app, text, p, l.update_btn, "Update driver", None, true);
 }

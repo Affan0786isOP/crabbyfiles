@@ -9,7 +9,9 @@
 //! embedded pane's fixed-shell spawn is not.
 
 pub mod agent;
+pub mod panes;
 pub mod profiles;
+pub mod search;
 pub mod session;
 pub mod tabs;
 

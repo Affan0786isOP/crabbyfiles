@@ -1147,7 +1147,23 @@ impl Registry {
                 } else {
                     AuditOutcome::Failed
                 };
-                self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
+                // Same redaction as the success/confirmation
+                // paths: a facade error for a sensitive or
+                // host-confirmation-only action may embed
+                // argv/body/query text, so the audit detail is
+                // the outcome code only.
+                self.record(
+                    actor,
+                    action_id,
+                    outcome,
+                    if redact {
+                        e.code().into()
+                    } else {
+                        e.to_string()
+                    },
+                    None,
+                    now_unix,
+                );
                 Err(e)
             }
         }
@@ -1278,11 +1294,22 @@ impl Registry {
                     map.insert("undone".into(), Json::s(undo_id));
                     map.insert("action".into(), Json::s(&original));
                 }
+                // Undo detail carries the original token
+                // description, which for a sensitive/host-only
+                // original may embed the very text those
+                // actions keep out of the audit log.
+                let redact_undo = self
+                    .find(&original)
+                    .is_some_and(|(_, d)| d.sensitive || d.host_confirmation_only);
                 self.record(
                     actor,
                     "bus.undo",
                     AuditOutcome::Completed,
-                    format!("undid {original}: {}", token.description),
+                    if redact_undo {
+                        format!("undid {original} (redacted)")
+                    } else {
+                        format!("undid {original}: {}", token.description)
+                    },
                     Some(undo_id.to_string()),
                     now_unix,
                 );

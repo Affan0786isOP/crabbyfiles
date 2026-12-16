@@ -126,6 +126,11 @@ pub struct ProcessSummary {
     pub cpu_time_secs: f64,
     pub rss_kb: u64,
     pub threads: u32,
+    /// Storage I/O totals + open FDs; `None` = not readable for
+    /// this process (never reported as zero).
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    pub fd_count: Option<u32>,
     pub cmdline: String,
 }
 
@@ -239,6 +244,9 @@ impl AgentApi {
             cpu_time_secs: p.cpu_time_secs(),
             rss_kb: p.rss_kb,
             threads: p.threads,
+            io_read_bytes: p.io_read_bytes,
+            io_write_bytes: p.io_write_bytes,
+            fd_count: p.fd_count,
             cmdline: if self.permissions.can_read_cmdline {
                 p.cmdline.clone()
             } else {
@@ -632,6 +640,9 @@ mod tests {
             vsize_kb: 4096,
             swap_kb: 0,
             threads: 2,
+            io_read_bytes: Some(4096),
+            io_write_bytes: Some(8192),
+            fd_count: Some(12),
         }
     }
 

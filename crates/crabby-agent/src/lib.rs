@@ -4,8 +4,9 @@
 //! (files, calculator, clock, clipboard, paint, terminal,
 //! task manager, text editor, image viewer, the P1 apps
 //! browser/mail/calendar/notes/media/pdf/archive/backup/store,
-//! shell, settings, system tools and shell-adjacent apps —
-//! deliberately no lock/login) behind
+//! shell, settings, system tools, shell-adjacent apps, and
+//! read-only auth/login/lock status — never unlock, sign-in,
+//! or credential verbs) behind
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
@@ -20,16 +21,29 @@
 
 pub mod apps;
 pub mod apps_p1;
+pub mod auth_status;
+pub mod audit_export;
 pub mod bus;
 pub mod host;
 pub mod ipc;
 pub mod json;
 pub mod live;
 pub mod mcp;
+pub mod policy;
 pub mod shell_apps;
 pub mod ttev;
 
 pub use apps::SuiteHostOptions;
+pub use auth_status::{
+    register_auth_status, register_auth_status_unavailable, AuthApp, AuthBackendState,
+    AuthCredentialKind, AuthStatus, AuthStatusProvider, LockApp, LockNetworkKind, LockStatus,
+    LockoutPolicySnapshot, LoginApp, LoginSessionKind, LoginStatus, SharedAuthStatusProvider,
+    UnavailableAuthStatusProvider,
+};
+pub use audit_export::{
+    export_audit_file, export_entries, load_audit_file, redact_text, summarize, timeline,
+    AuditFilter, AuditSummary, ExportFormat, ExportOptions, TimelineBucket,
+};
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
     Registry, SemanticApp,
@@ -40,6 +54,10 @@ pub use host::{
     APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
 };
 pub use json::Json;
+pub use policy::{
+    facade_audit_of, simulate_descriptor, ApproverAssumption, CheckStatus, FacadeAudit,
+    PolicyCheck, PolicyDecision, SessionAssumption, Simulation, SimulationContext, TokenAssumption,
+};
 
 use std::path::PathBuf;
 
@@ -252,6 +270,9 @@ impl HostOptions {
             export_root,
             ttev: caps,
             p1,
+            // No host provider in this process: auth/login/
+            // lock status stays honestly not_available.
+            auth_status: None,
             now_unix: now_unix(),
         };
         if self.live {

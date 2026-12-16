@@ -584,7 +584,7 @@ impl InstallerState {
             }
             PartitionMode::Alongside => {
                 let total = self.alongside_gib;
-                vec![
+                let mut parts = vec![
                     PlannedPartition {
                         mount: "/boot/efi".into(),
                         size_gib: ESP_GIB,
@@ -606,7 +606,17 @@ impl InstallerState {
                                 .unwrap_or("existing partition")
                         ),
                     },
-                ]
+                ];
+                if swap > 0 {
+                    parts.push(PlannedPartition {
+                        mount: "swap".into(),
+                        size_gib: swap,
+                        fs: "swap".into(),
+                        format: true,
+                        note: "swap".into(),
+                    });
+                }
+                parts
             }
             PartitionMode::Manual => {
                 let mut parts = Vec::new();
@@ -720,6 +730,18 @@ impl InstallerState {
                 }
             }
             PartitionMode::EraseDisk => {}
+        }
+        // Deep geometry/config validation (configgen): overlap,
+        // ESP size/fs, duplicate mounts, alongside ESP reformat.
+        // Codes already covered above are not repeated.
+        {
+            let parts = crate::configgen::detailed_partitions(self);
+            let report = crate::configgen::validate_partition_plan(self, &parts);
+            for issue in report.errors() {
+                if !matches!(issue.code, "boot-medium" | "no-disk" | "no-esp" | "no-root") {
+                    e.push(issue.message.clone());
+                }
+            }
         }
         if let Some(plan) = &self.persistence {
             let facts = TargetFacts {

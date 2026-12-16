@@ -43,7 +43,7 @@ only, the preview pane stays opaque paper in every theme.
 | Provider | Status | Reality |
 |---|---|---|
 | Apps | Catalog only | 20 Crabby suite apps with keywords. No OS installed-apps scan (no Start Menu / .desktop / LaunchServices enumeration yet); launching needs Crabby Shell integration. |
-| Files | Live scan / Demo data | Real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, hidden/`target`/`node_modules` skipped, names + size + mtime only, never contents. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
+| Files | Live scan / Live index / Demo data | Default: real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, names + size + mtime only. With `--index` / `--index-cache PATH`: the persistent CrabbyFiles index (`src/file_search.rs` over `crabby-core`) — crawl once, cache validated against roots, mtime-pruned incremental update on reopen (full refresh also sees in-place edits), operator search (`ext:` `size:` `modified:`/`dm:` `path:` `name:` `kind:` `content:"phrase"`), ranked by name quality + content occurrences + recency with score breakdown, fuzzy fallback for plain typing, overlay caps 60k entries / 2k content docs with truncation reported in the provider note, progress + cooperative cancellation in the library API (cancelled refresh keeps the previous index). Saved searches (named queries) persist via `SavedSearchStore`. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
 | Settings | Catalog only | 13 settings pages with keywords (`wifi` → Network). No shell settings deep links yet. |
 | Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
@@ -52,8 +52,9 @@ only, the preview pane stays opaque paper in every theme.
 Executing a catalog item never pretends: the GUI status bar
 and the agent `Execution { wired: false, message }` name the
 missing hookup. There is **no global hotkey, no background
-indexer, no file-content search, and no window translucency
-beyond the Glass theme's painted chrome** yet.
+indexer/filesystem watcher (indexing is synchronous at
+startup/refresh), and no window translucency beyond the
+Glass theme's painted chrome** yet.
 
 ## Semantic agent API (`src/agent.rs`)
 
@@ -100,8 +101,10 @@ files).
    the crate's empty `[workspace]` table and its `Cargo.lock`.
 2. Crabby Shell: global hotkey + overlay window placement,
    app launching, settings deep links, system actions.
-3. CrabbyFiles indexer: replace the bounded startup scan with
-   the real index (content search, watch updates).
+3. CrabbyFiles indexer: done as opt-in (`--index` /
+   `--index-cache`); remaining: background indexing + watch
+   updates so it can become the default without blocking
+   overlay startup, and a saved-searches UI surface.
 4. Crabby Clipboard store: inject real entries (respecting its
    sensitive-entry masking) into `ClipboardProvider`.
 5. OS installed-apps enumeration per platform (Start Menu,

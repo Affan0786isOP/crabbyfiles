@@ -81,6 +81,10 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
 - `src/search.rs`, `src/annotations.rs`, `src/recent.rs`,
   `src/print.rs` — feature models, all unit-tested
 - `src/sample.rs` — generated sample PDF
+- `src/outline_nav.rs` — outline breadcrumb/section spans/progress,
+  next/prev section, outline search, collapse visibility, search-hit
+  grouping by page and snippet highlight segments (results list
+  only; on-page glyph rects still need render-crate positions)
 - `src/json.rs` — own minimal JSON for sidecars (no new deps)
 - `src/main.rs` — GUI on platform/render/text/ui
 

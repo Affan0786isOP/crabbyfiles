@@ -168,10 +168,11 @@ struct App {
     hover: Point,
     status: String,
     gate: ConfirmationGate,
+    demo: bool,
 }
 
 impl App {
-    fn new(theme: Theme) -> Self {
+    fn new(theme: Theme, demo: bool) -> Self {
         let mut app = Self {
             theme,
             services: Vec::new(),
@@ -185,6 +186,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             gate: ConfirmationGate::new(),
+            demo,
         };
         app.refresh();
         if app.selected.is_none() {
@@ -197,6 +199,14 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        if self.demo {
+            self.services = demo_services();
+            sort_services(&mut self.services);
+            self.backend = Backend::Systemd;
+            self.source_note = "demo data (not real services)".into();
+            self.detail = None;
+            return;
+        }
         let d = discover();
         self.services = d.services;
         self.backend = d.backend;
@@ -229,7 +239,11 @@ impl App {
             self.gate.cancel();
         }
         self.selected = Some(id.to_string());
-        self.detail = service_detail(self.backend, id).ok();
+        self.detail = if self.demo {
+            None
+        } else {
+            service_detail(self.backend, id).ok()
+        };
     }
 
     fn move_selection(&mut self, delta: i32, page: usize) {
@@ -255,6 +269,11 @@ impl App {
     /// First step of every control action: arm the confirmation
     /// dialog. Nothing executes here.
     fn request(&mut self, action: Action) {
+        if self.demo {
+            self.status =
+                "Demo data: actions are disabled and nothing was changed on this system".into();
+            return;
+        }
         let Some(svc) = self.selected_service().cloned() else {
             self.status = "Select a service first".into();
             return;
@@ -288,7 +307,7 @@ struct Layout {
     chips: [Rect; 6],
     table: Rect,
     detail: Rect,
-    action_btns: [Rect; 5],
+    action_btns: [Rect; 7],
     footer: Rect,
 }
 
@@ -327,17 +346,20 @@ fn layout(w: f32, h: f32) -> Layout {
     let detail_w = 368.0;
     let table = Rect::new(pad, main_y, w - pad * 2.0 - detail_w - 16.0, main_h);
     let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
-    // Action buttons pinned to the detail pane bottom: 2 + 2 + 1.
+    // Action buttons pinned to the detail pane bottom: 2 + 2 + 2 + 1,
+    // generous 40px height with 10px gaps (density scale).
     let bw = (detail_w - 36.0) / 2.0;
     let bh = 40.0;
-    let by = detail.bottom() - 16.0 - bh * 3.0 - 20.0;
+    let by = detail.bottom() - 16.0 - bh * 4.0 - 30.0;
     let bx = detail.x() + 16.0;
     let action_btns = [
         Rect::new(bx, by, bw, bh),
         Rect::new(bx + bw + 12.0, by, bw, bh),
         Rect::new(bx, by + bh + 10.0, bw, bh),
         Rect::new(bx + bw + 12.0, by + bh + 10.0, bw, bh),
-        Rect::new(bx, by + (bh + 10.0) * 2.0, detail_w - 32.0, bh),
+        Rect::new(bx, by + (bh + 10.0) * 2.0, bw, bh),
+        Rect::new(bx + bw + 12.0, by + (bh + 10.0) * 2.0, bw, bh),
+        Rect::new(bx, by + (bh + 10.0) * 3.0, detail_w - 32.0, bh),
     ];
     let footer = Rect::new(pad, h - footer_h - 6.0, w - pad * 2.0, footer_h);
     Layout {
@@ -395,6 +417,7 @@ fn state_color(app: &App, state: ServiceState) -> Color {
         ServiceState::Failed => app.theme.danger,
         ServiceState::Starting | ServiceState::Stopping => AMBER,
         ServiceState::Exited => BLUE,
+        ServiceState::Paused => AMBER,
         _ => app.theme.text_faint,
     }
 }
@@ -431,6 +454,18 @@ fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) 
                 color,
             );
         }
+        Action::Pause => {
+            p.rounded_rect(Rect::new(cx - 6.0, cy - 6.0, 4.5, 12.0), 1.5, color);
+            p.rounded_rect(Rect::new(cx + 1.5, cy - 6.0, 4.5, 12.0), 1.5, color);
+        }
+        Action::Resume => p.polygon(
+            &[
+                Point::new(cx - 4.0, cy - 6.0),
+                Point::new(cx - 4.0, cy + 6.0),
+                Point::new(cx + 6.0, cy),
+            ],
+            color,
+        ),
         Action::Enable => {
             p.line(
                 Point::new(cx - 6.0, cy),
@@ -941,7 +976,14 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 svc.load_state.clone()
             },
         ),
-        ("Source", svc.backend.label().to_string()),
+        (
+            "Source",
+            if app.demo {
+                "demo data (not a real service)".to_string()
+            } else {
+                svc.backend.label().to_string()
+            },
+        ),
     ];
     if let Some(d) = d {
         if let Some(pid) = d.main_pid {
@@ -1303,7 +1345,7 @@ fn main() {
                 .and_then(|v| parse_theme(&v))
         })
         .unwrap_or(ThemeChoice::Glass);
-    let mut app = App::new(theme_from(choice));
+    let mut app = App::new(theme_from(choice), args.demo);
     let text = Text::load();
 
     if let Some(path) = args

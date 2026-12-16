@@ -346,6 +346,14 @@ pub fn register_live_suite(
     )));
 
     crate::shell_apps::register_shell_suite_live(registry, &options.actor);
+    // Auth/login/lock status facades (read-only; credential and
+    // unlock verbs are never grantable). No host provider is
+    // wired into the live host yet, so status is honestly
+    // not_available rather than fabricated.
+    match options.auth_status {
+        Some(provider) => crate::auth_status::register_auth_status(registry, provider),
+        None => crate::auth_status::register_auth_status_unavailable(registry),
+    }
     report.loaded.push((
         "settings".into(),
         format!(
@@ -533,6 +541,41 @@ impl SharedHost {
                 )
             })
             .collect()
+    }
+
+    /// Snapshot of the in-memory audit ring for the GUI audit
+    /// viewer / export. Read-only; exporting never mutates
+    /// the log and redaction happens in `audit_export`.
+    pub fn audit_snapshot(&self) -> Vec<crate::bus::AuditEntry> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .audit_log()
+            .to_vec()
+    }
+
+    /// Descriptor snapshot for the GUI policy simulator.
+    pub fn descriptors_snapshot(&self) -> Vec<crate::bus::ActionDescriptor> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .descriptors()
+            .into_iter()
+            .map(|(desc, _, _)| desc)
+            .collect()
+    }
+
+    /// Registry grants snapshot (host launch grants) for the
+    /// policy simulator's what-if defaults.
+    pub fn registry_grants(&self) -> Vec<String> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .grants()
+            .to_vec()
     }
 
     pub fn action_count(&self) -> usize {

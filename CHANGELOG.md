@@ -7,6 +7,46 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (overnight2-6 staging queue, 24 branches)
+- **Explorer/search depth**: structured search filters + operator
+  aliases, dual pane, columns view, batch rename, breadcrumb
+  overflow, session restore (overnight2/5).
+- **Terminal/editor/viewer**: find-in-scrollback, split panes,
+  theme cycling, go-to-line, outline + minimap, EXIF orientation,
+  photo albums + non-destructive editor (overnight2/5/6).
+- **System tools**: firewall/services/event viewer analytics,
+  disk I/O + kernel health signals (no SMART verdict claimed),
+  task-manager resource/PSI views, security checks, device
+  manager/store/compat depth (overnight2/3/4/5/6).
+- **Shell**: launcher, quick settings, widgets, login/lock
+  visuals, WM tiling/snap, notifications, clipboard history
+  (overnight3/4).
+- **Paint/calculator/clock**: harmonies/selection/history,
+  graphing + date/loan/statistics analysis, focus clock
+  (overnight3).
+- **Browser/mail/PIM**: tabs with print/reader prefs/per-site
+  zoom/history search, autofill profile panel (never stores
+  passwords/codes/cards), mail smart folders, calendar/notes/
+  PDF/archive/backup depth (overnight4/6).
+- **Office suite** (`crabby-office`): Writer/Sheets/Slides with
+  Crabby's own format plus plain text/Markdown/CSV export — no
+  .docx/.xlsx compatibility claimed (overnight5).
+- **Settings depth** and media/photos/music analysis
+  (overnight5).
+- **Agent bus**: auth/login/lock status facades raise the
+  registry 291 -> 309 actions (267 available, 42 unavailable);
+  credential/unlock/sign-in verbs are never grantable, status
+  reads are honestly `not_available` without a provider;
+  policy evaluation + redacted audit export (overnight2/5).
+- **Installer/distro, accessibility/input, security vault**
+  (overnight6): installer `execute_real` still refuses, compat
+  executes no Wine/QEMU, vault uses PBKDF2-HMAC-SHA256 with
+  Argon2id reserved/not implemented, accessibility focus/sticky-
+  keys models are not yet wired into the input path.
+- Screenshots gallery: 426 -> 632 organized by OS function
+  (Light/Dark/Glass), index regenerated; merged browser menu,
+  editor toolbar and office writer re-rendered and QA-checked.
+
 ## [0.2.0] - unreleased
 
 ### Added

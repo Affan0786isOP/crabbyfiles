@@ -7,10 +7,19 @@
 //! - [`view`]: zoom/pan/rotate transform + bilinear blitter.
 //! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/TIFF.
 //!
+//! //! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
+//!   adjustments/vignette) with labeled undo/redo, histogram,
+//!   auto-enhance, text sidecar, PPM/BMP export.
+//! - [`library`]: albums (folder/month/favorites/top-rated/user),
+//!   ratings, tags, favorites, search.
+//!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
-//! grid gallery, EXIF panel, slideshow, drag-and-drop, paste.
+//! grid gallery, albums surface, editor panel, EXIF panel,
+//! slideshow, drag-and-drop, paste.
 
 pub mod agent;
+pub mod edit;
+pub mod library;
 pub mod exif;
 pub mod gallery;
 pub mod view;
@@ -19,8 +28,16 @@ pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     ExifReport, ImageSummary, ViewState,
 };
-pub use exif::{format_name, human_bytes, parse_exif_fields};
+pub use exif::{
+    apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
+    parse_orientation,
+};
+pub use edit::{
+    auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
+    EditStack, ExportFormat, Histogram,
+};
 pub use gallery::{is_image_path, scan_gallery, Gallery};
+pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
 use render::Image;

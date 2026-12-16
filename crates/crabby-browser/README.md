@@ -12,8 +12,12 @@ and the engine-limits banner are opaque overlays.
 
 Real today:
 
-- Tabs: open/close/pin/duplicate/move, per-tab back/forward
-  stacks, zoom, restore-closed, session serialize/deserialize.
+- Tabs: open/close/pin/duplicate/move, close-others (pinned
+  survive)/close-to-right, tab search model, per-tab back/forward
+  stacks + scroll, standard zoom ladder with per-site zoom
+  memory, restore-closed (any of the last 25), session format v2
+  (stacks, scroll and recently-closed tabs survive relaunch;
+  v1 profiles still restore).
 - Address bar: URL parsing/normalization (bare domains,
   localhost/IPs, default-port stripping, dot-segment resolution,
   userinfo dropped), search fallback (DuckDuckGo/Google/Bing),
@@ -22,11 +26,22 @@ Real today:
   paths become `file://`; user-typed `data:text/html` /
   `data:text/plain` are allowed, page links to `data:` are not.
 - History (dedupe, visit counts, search, prune, top sites),
-  bookmarks (folders, star toggle, Netscape HTML import/export),
-  downloads list state machine (pause/resume/cancel/progress/ETA,
-  safe filenames).
-- Find-in-page over the loaded page text (case options,
-  wrap-around, "n of m").
+  bookmarks (folders, rename/move, star toggle, Netscape HTML
+  import/export), downloads list state machine
+  (pause/resume/cancel/progress/ETA, safe filenames). All three
+  managers have a live search field; history groups by day
+  (Today/Yesterday/Earlier, UTC).
+- Find-in-page over the loaded page text (match-case and
+  whole-word toggle chips, wrap-around, "n of m").
+- **Print / Save as PDF** (`src/print.rs`, Ctrl+P): Edge-style
+  preview with paper size (A4/Letter/Legal), orientation,
+  margins, scale, headers/footers and page-range selection,
+  paginating the reader text extraction; Save-as-PDF writes a
+  real PDF 1.4 file (own writer, core Helvetica). Honest limits:
+  layout/images are not reproduced, no OS print spooler yet,
+  characters outside Latin-1 become `?` (counted in the status).
+- Reader preferences: text size, column width and
+  Paper/Sepia/Dark paper themes, persisted; reader scrolls.
 - **Minimal web engine** (`src/engine.rs`, pure Rust, no new
   dependencies): fetch for `file://` (incl. directory listings),
   `data:` text/html+plain (percent and base64), `http://` (own
@@ -177,7 +192,7 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|print|historysearch
 # (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
@@ -185,8 +200,9 @@ cargo run -p crabby-browser -- --render out.png --theme glass --page engine
 # (--page js2 renders classes/modules/regex/async + an SVG image fixture)
 ```
 
-Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
-restore closed, Alt+Left/Right, Ctrl +/-/0 zoom, F5 reload,
+Keys: Ctrl+T/W/L/F/D/H/J/P, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
+restore closed, Alt+Left/Right, Ctrl +/-/0 zoom (per-site
+memory; click the menu percentage to reset), F5 reload,
 wheel / PageUp / PageDown / Home / End scroll the page.
 
 ## Layout
@@ -208,8 +224,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/session.rs` -- tabs and session restore format.
 - `src/library.rs` -- history, bookmarks, downloads.
 - `src/profile.rs` -- atomic profile persistence (see above).
-- `src/tools.rs` -- find-in-page, reader extraction, privacy,
-  clear-data, suggestions.
+- `src/tools.rs` -- find-in-page, reader extraction + prefs,
+  privacy, clear-data, suggestions.
+- `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
 - `tests/fixtures/` -- HTML fixtures used by engine tests and

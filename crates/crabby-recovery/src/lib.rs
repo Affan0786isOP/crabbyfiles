@@ -18,7 +18,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod snapshot_plan;
 mod winmac;
+pub use snapshot_plan::{
+    diff_manifests, plan_restore, plan_retention, sha256_hex, verify_manifest, Manifest,
+    ManifestDiff, ManifestEntry, RestorePlan, RetentionDecision, RetentionPolicy, VerifyReport,
+};
 pub use winmac::{
     parse_reagentc_info, parse_tmutil_destinationinfo, parse_tmutil_listbackups,
     parse_tmutil_status, parse_vss_creation_time, parse_vssadmin_shadows, ReagentcInfo,

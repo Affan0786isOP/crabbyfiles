@@ -1,0 +1,1212 @@
+//! Crabby Writer document model: blocks of paragraphs (styled
+//! runs) and tables, with undo/redo, find/replace and honest
+//! plain-text / Markdown-subset / own-format (`CRABDOC 1`) IO.
+//! No OOXML/ODF support is claimed (see crate `GAPS.md`).
+
+use crate::{esc, split_fields};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// Point size (logical; renderer scales to px).
+    pub size_pt: f32,
+    /// 0xRRGGBB, or `None` for theme ink.
+    pub color: Option<u32>,
+}
+
+impl Default for CharStyle {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            size_pt: 11.0,
+            color: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub text: String,
+    pub style: CharStyle,
+}
+
+impl Run {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: CharStyle::default(),
+        }
+    }
+    pub fn styled(text: impl Into<String>, style: CharStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+    pub fn bold(text: impl Into<String>) -> Self {
+        Self::styled(
+            text,
+            CharStyle {
+                bold: true,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParaStyle {
+    Normal,
+    Title,
+    Heading1,
+    Heading2,
+    Heading3,
+    Quote,
+    Caption,
+}
+
+impl ParaStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Title => "Title",
+            Self::Heading1 => "Heading 1",
+            Self::Heading2 => "Heading 2",
+            Self::Heading3 => "Heading 3",
+            Self::Quote => "Quote",
+            Self::Caption => "Caption",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "Normal" => Self::Normal,
+            "Title" => Self::Title,
+            "Heading1" | "Heading 1" => Self::Heading1,
+            "Heading2" | "Heading 2" => Self::Heading2,
+            "Heading3" | "Heading 3" => Self::Heading3,
+            "Quote" => Self::Quote,
+            "Caption" => Self::Caption,
+            _ => return None,
+        })
+    }
+    /// Default point size / boldness the style implies.
+    pub fn defaults(self) -> (f32, bool) {
+        match self {
+            Self::Title => (26.0, true),
+            Self::Heading1 => (17.0, true),
+            Self::Heading2 => (14.0, true),
+            Self::Heading3 => (12.0, true),
+            Self::Normal | Self::Quote => (11.0, false),
+            Self::Caption => (9.5, false),
+        }
+    }
+    pub const ALL: [ParaStyle; 7] = [
+        Self::Normal,
+        Self::Title,
+        Self::Heading1,
+        Self::Heading2,
+        Self::Heading3,
+        Self::Quote,
+        Self::Caption,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl Align {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+            Self::Justify => "Justify",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    None,
+    Bullet,
+    Numbered,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paragraph {
+    pub runs: Vec<Run>,
+    pub style: ParaStyle,
+    pub align: Align,
+    pub list: ListKind,
+    /// List/indent level 0..=4.
+    pub level: u8,
+    pub space_after_pt: f32,
+}
+
+impl Paragraph {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            runs: vec![Run::new(text)],
+            style: ParaStyle::Normal,
+            align: Align::Left,
+            list: ListKind::None,
+            level: 0,
+            space_after_pt: 6.0,
+        }
+    }
+    pub fn styled(text: impl Into<String>, style: ParaStyle) -> Self {
+        let mut p = Self::new(text);
+        p.style = style;
+        p
+    }
+    pub fn from_runs(runs: Vec<Run>, style: ParaStyle) -> Self {
+        Self {
+            runs,
+            style,
+            align: Align::Left,
+            list: ListKind::None,
+            level: 0,
+            space_after_pt: 6.0,
+        }
+    }
+    pub fn text(&self) -> String {
+        self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+    pub fn char_len(&self) -> usize {
+        self.runs.iter().map(|r| r.text.chars().count()).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.runs.iter().all(|r| r.text.is_empty())
+    }
+    /// Merge adjacent runs with identical styles; drop empty runs
+    /// (keeping one empty run so the paragraph stays editable).
+    pub fn normalize(&mut self) {
+        let mut out: Vec<Run> = Vec::new();
+        for run in self.runs.drain(..) {
+            if run.text.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if last.style == run.style => last.text.push_str(&run.text),
+                _ => out.push(run),
+            }
+        }
+        if out.is_empty() {
+            out.push(Run::new(""));
+        }
+        self.runs = out;
+    }
+    /// Split runs at char offset `at` (0..=len). After the call a
+    /// run boundary exists exactly at `at`; returns its run index.
+    fn split_at(&mut self, at: usize) -> usize {
+        let mut seen = 0usize;
+        for i in 0..self.runs.len() {
+            let len = self.runs[i].text.chars().count();
+            if at == seen {
+                return i;
+            }
+            if at < seen + len {
+                let cut = at - seen;
+                let text = self.runs[i].text.clone();
+                let byte = text
+                    .char_indices()
+                    .nth(cut)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len());
+                let (a, b) = text.split_at(byte);
+                let style = self.runs[i].style;
+                self.runs[i].text = a.to_string();
+                self.runs.insert(i + 1, Run::styled(b.to_string(), style));
+                return i + 1;
+            }
+            seen += len;
+        }
+        self.runs.len()
+    }
+    /// Insert text at char offset, inheriting the style of the
+    /// preceding character (or the following one at offset 0).
+    pub fn insert_text(&mut self, at: usize, text: &str) {
+        let at = at.min(self.char_len());
+        let idx = self.split_at(at);
+        let style = if idx > 0 {
+            self.runs[idx - 1].style
+        } else {
+            self.runs.first().map(|r| r.style).unwrap_or_default()
+        };
+        self.runs.insert(idx, Run::styled(text.to_string(), style));
+        self.normalize();
+    }
+    /// Delete chars `[start, end)`.
+    pub fn delete_range(&mut self, start: usize, end: usize) {
+        let (start, end) = (start.min(end), end.min(self.char_len()));
+        if start >= end {
+            return;
+        }
+        let lo = self.split_at(start);
+        let hi = self.split_at(end);
+        self.runs.drain(lo..hi);
+        self.normalize();
+    }
+    /// Apply `f` to the style of every run overlapping `[start,end)`.
+    pub fn style_range(&mut self, start: usize, end: usize, f: impl Fn(&mut CharStyle)) {
+        let (start, end) = (start.min(end), end.min(self.char_len()));
+        if start >= end {
+            return;
+        }
+        let lo = self.split_at(start);
+        let hi = self.split_at(end);
+        for run in &mut self.runs[lo..hi] {
+            f(&mut run.style);
+        }
+        self.normalize();
+    }
+    /// True when every non-empty run in `[start,end)` is bold.
+    pub fn range_all_bold(&self, start: usize, end: usize) -> bool {
+        let mut seen = 0usize;
+        let mut any = false;
+        for run in &self.runs {
+            let len = run.text.chars().count();
+            if seen + len > start && seen < end && len > 0 {
+                any = true;
+                if !run.style.bold {
+                    return false;
+                }
+            }
+            seen += len;
+        }
+        any
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    /// Row-major cell text. All rows are kept the same width.
+    pub cells: Vec<Vec<String>>,
+    pub header_row: bool,
+    /// Relative column weights (same length as a row).
+    pub col_weights: Vec<f32>,
+}
+
+impl Table {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)],
+            header_row: true,
+            col_weights: vec![1.0; cols.max(1)],
+        }
+    }
+    pub fn rows(&self) -> usize {
+        self.cells.len()
+    }
+    pub fn cols(&self) -> usize {
+        self.cells.first().map(|r| r.len()).unwrap_or(0)
+    }
+    pub fn set(&mut self, r: usize, c: usize, text: impl Into<String>) -> bool {
+        match self.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
+            Some(cell) => {
+                *cell = text.into();
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn get(&self, r: usize, c: usize) -> Option<&str> {
+        self.cells
+            .get(r)
+            .and_then(|row| row.get(c))
+            .map(|s| s.as_str())
+    }
+    pub fn add_row(&mut self) {
+        self.cells.push(vec![String::new(); self.cols().max(1)]);
+    }
+    pub fn add_col(&mut self) {
+        for row in &mut self.cells {
+            row.push(String::new());
+        }
+        self.col_weights.push(1.0);
+    }
+    pub fn remove_row(&mut self, r: usize) -> bool {
+        if r < self.cells.len() && self.cells.len() > 1 {
+            self.cells.remove(r);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Para(Paragraph),
+    Table(Table),
+}
+
+impl Block {
+    pub fn plain_text(&self) -> String {
+        match self {
+            Block::Para(p) => p.text(),
+            Block::Table(t) => t
+                .cells
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+const UNDO_CAP: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub title: String,
+    pub blocks: Vec<Block>,
+    pub dirty: bool,
+    undo: Vec<Vec<Block>>,
+    redo: Vec<Vec<Block>>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new("Untitled")
+    }
+}
+
+impl Document {
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            blocks: vec![Block::Para(Paragraph::new(""))],
+            dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    /// Snapshot before a mutation (callers inside this type do it;
+    /// public so the UI can batch one gesture into one undo step).
+    pub fn checkpoint(&mut self) {
+        self.undo.push(self.blocks.clone());
+        if self.undo.len() > UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.redo.push(std::mem::replace(&mut self.blocks, prev));
+                self.dirty = true;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn redo(&mut self) -> bool {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(std::mem::replace(&mut self.blocks, next));
+                self.dirty = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn para_mut(&mut self, block: usize) -> Option<&mut Paragraph> {
+        match self.blocks.get_mut(block) {
+            Some(Block::Para(p)) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn para(&self, block: usize) -> Option<&Paragraph> {
+        match self.blocks.get(block) {
+            Some(Block::Para(p)) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn append_para(&mut self, p: Paragraph) {
+        self.checkpoint();
+        self.blocks.push(Block::Para(p));
+    }
+    pub fn insert_para(&mut self, at: usize, p: Paragraph) {
+        self.checkpoint();
+        self.blocks
+            .insert(at.min(self.blocks.len()), Block::Para(p));
+    }
+    pub fn remove_block(&mut self, at: usize) -> bool {
+        if at >= self.blocks.len() || self.blocks.len() <= 1 {
+            return false;
+        }
+        self.checkpoint();
+        self.blocks.remove(at);
+        true
+    }
+    pub fn insert_table(&mut self, at: usize, table: Table) {
+        self.checkpoint();
+        self.blocks
+            .insert(at.min(self.blocks.len()), Block::Table(table));
+    }
+    /// Insert text into paragraph block `block` at char offset.
+    pub fn insert_text(&mut self, block: usize, at: usize, text: &str) -> bool {
+        if self.para(block).is_none() || text.is_empty() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            p.insert_text(at, text);
+        }
+        true
+    }
+    /// Split paragraph block at char offset into two paragraphs
+    /// (Enter key). The tail keeps the paragraph style unless it
+    /// was a heading/title, which falls back to Normal.
+    pub fn split_para(&mut self, block: usize, at: usize) -> bool {
+        let Some(p) = self.para(block).cloned() else {
+            return false;
+        };
+        self.checkpoint();
+        let mut head = p.clone();
+        head.delete_range(at, p.char_len());
+        let mut tail = p;
+        tail.delete_range(0, at);
+        if matches!(
+            tail.style,
+            ParaStyle::Title | ParaStyle::Heading1 | ParaStyle::Heading2 | ParaStyle::Heading3
+        ) {
+            tail.style = ParaStyle::Normal;
+        }
+        self.blocks[block] = Block::Para(head);
+        self.blocks.insert(block + 1, Block::Para(tail));
+        true
+    }
+    pub fn set_para_style(&mut self, block: usize, style: ParaStyle) -> bool {
+        if self.para(block).is_none() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            p.style = style;
+        }
+        true
+    }
+    pub fn set_align(&mut self, block: usize, align: Align) -> bool {
+        if self.para(block).is_none() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            p.align = align;
+        }
+        true
+    }
+    pub fn set_list(&mut self, block: usize, list: ListKind, level: u8) -> bool {
+        if self.para(block).is_none() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            p.list = list;
+            p.level = level.min(4);
+        }
+        true
+    }
+    /// Toggle bold over a char range of one paragraph.
+    pub fn toggle_bold(&mut self, block: usize, start: usize, end: usize) -> bool {
+        let Some(p) = self.para(block) else {
+            return false;
+        };
+        let target = !p.range_all_bold(start, end);
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            p.style_range(start, end, |s| s.bold = target);
+        }
+        true
+    }
+    pub fn toggle_italic(&mut self, block: usize, start: usize, end: usize) -> bool {
+        if self.para(block).is_none() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            // Flip based on first overlapping run.
+            let mut seen = 0usize;
+            let mut cur = false;
+            for run in &p.runs {
+                let len = run.text.chars().count();
+                if seen + len > start && seen < end {
+                    cur = run.style.italic;
+                    break;
+                }
+                seen += len;
+            }
+            p.style_range(start, end, |s| s.italic = !cur);
+        }
+        true
+    }
+
+    /// Display number for a numbered-list paragraph (1-based,
+    /// restarting after any non-numbered block at same/lower level).
+    pub fn list_number(&self, block: usize) -> Option<usize> {
+        let p = self.para(block)?;
+        if p.list != ListKind::Numbered {
+            return None;
+        }
+        let mut n = 0usize;
+        for b in &self.blocks[..=block] {
+            match b {
+                Block::Para(q) if q.list == ListKind::Numbered && q.level == p.level => n += 1,
+                Block::Para(q) if q.list == ListKind::Numbered && q.level < p.level => {}
+                _ => n = 0,
+            }
+        }
+        Some(n.max(1))
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.blocks
+            .iter()
+            .map(|b| b.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn word_count(&self) -> usize {
+        self.plain_text().split_whitespace().count()
+    }
+    pub fn char_count(&self) -> usize {
+        self.plain_text().chars().filter(|c| *c != '\n').count()
+    }
+    pub fn headings(&self) -> Vec<(usize, ParaStyle, String)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b {
+                Block::Para(p)
+                    if matches!(
+                        p.style,
+                        ParaStyle::Title
+                            | ParaStyle::Heading1
+                            | ParaStyle::Heading2
+                            | ParaStyle::Heading3
+                    ) =>
+                {
+                    Some((i, p.style, p.text()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    /// Case-insensitive find: (block, char_start, char_end) hits.
+    pub fn find(&self, needle: &str) -> Vec<(usize, usize, usize)> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_l: Vec<char> = needle.to_lowercase().chars().collect();
+        let mut hits = Vec::new();
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let Block::Para(p) = block else { continue };
+            let hay: Vec<char> = p.text().to_lowercase().chars().collect();
+            if hay.len() < needle_l.len() {
+                continue;
+            }
+            for i in 0..=hay.len() - needle_l.len() {
+                if hay[i..i + needle_l.len()] == needle_l[..] {
+                    hits.push((bi, i, i + needle_l.len()));
+                }
+            }
+        }
+        hits
+    }
+    /// Replace all occurrences (paragraph text only; run styles of
+    /// the first replaced char are kept). Returns count.
+    pub fn replace_all(&mut self, needle: &str, replacement: &str) -> usize {
+        let hits = self.find(needle);
+        if hits.is_empty() {
+            return 0;
+        }
+        self.checkpoint();
+        // Apply back-to-front so earlier offsets stay valid.
+        for (bi, start, end) in hits.iter().rev() {
+            if let Some(p) = self.para_mut(*bi) {
+                p.delete_range(*start, *end);
+                p.insert_text(*start, replacement);
+            }
+        }
+        hits.len()
+    }
+
+    // ---------- IO ----------
+    pub fn from_plain_text(title: impl Into<String>, text: &str) -> Self {
+        let mut doc = Self::new(title);
+        doc.blocks = text
+            .lines()
+            .map(|l| Block::Para(Paragraph::new(l)))
+            .collect();
+        if doc.blocks.is_empty() {
+            doc.blocks.push(Block::Para(Paragraph::new("")));
+        }
+        doc.dirty = false;
+        doc
+    }
+    /// Markdown subset: `#`/`##`/`###`, `> ` quote, `- ` bullet,
+    /// `1. ` numbered, `**bold**`, `*italic*`, pipe tables.
+    pub fn from_markdown(title: impl Into<String>, md: &str) -> Self {
+        let mut doc = Self::new(title);
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut lines = md.lines().peekable();
+        while let Some(line) = lines.next() {
+            let t = line.trim_end();
+            if t.trim().is_empty() {
+                continue;
+            }
+            if t.starts_with('|') {
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                let mut cur = Some(t);
+                while let Some(row) = cur {
+                    let cells: Vec<String> = row
+                        .trim_matches('|')
+                        .split('|')
+                        .map(|c| c.trim().to_string())
+                        .collect();
+                    let is_sep = cells
+                        .iter()
+                        .all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
+                    if !is_sep {
+                        rows.push(cells);
+                    }
+                    cur = match lines.peek() {
+                        Some(next) if next.trim_start().starts_with('|') => {
+                            lines.next().map(|s| s.trim_end())
+                        }
+                        _ => None,
+                    };
+                }
+                let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+                for r in &mut rows {
+                    r.resize(cols, String::new());
+                }
+                blocks.push(Block::Table(Table {
+                    cells: rows,
+                    header_row: true,
+                    col_weights: vec![1.0; cols],
+                }));
+                continue;
+            }
+            let (style, list, body) = if let Some(b) = t.strip_prefix("# ") {
+                (ParaStyle::Heading1, ListKind::None, b)
+            } else if let Some(b) = t.strip_prefix("## ") {
+                (ParaStyle::Heading2, ListKind::None, b)
+            } else if let Some(b) = t.strip_prefix("### ") {
+                (ParaStyle::Heading3, ListKind::None, b)
+            } else if let Some(b) = t.strip_prefix("> ") {
+                (ParaStyle::Quote, ListKind::None, b)
+            } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                (ParaStyle::Normal, ListKind::Bullet, b)
+            } else if let Some(pos) = t.find(". ") {
+                if pos > 0 && t[..pos].chars().all(|c| c.is_ascii_digit()) {
+                    (ParaStyle::Normal, ListKind::Numbered, &t[pos + 2..])
+                } else {
+                    (ParaStyle::Normal, ListKind::None, t)
+                }
+            } else {
+                (ParaStyle::Normal, ListKind::None, t)
+            };
+            let mut p = Paragraph::from_runs(parse_inline(body), style);
+            p.list = list;
+            blocks.push(Block::Para(p));
+        }
+        if !blocks.is_empty() {
+            doc.blocks = blocks;
+        }
+        doc.dirty = false;
+        doc
+    }
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            match block {
+                Block::Para(p) => {
+                    let prefix = match (p.style, p.list) {
+                        (ParaStyle::Title | ParaStyle::Heading1, _) => "# ",
+                        (ParaStyle::Heading2, _) => "## ",
+                        (ParaStyle::Heading3, _) => "### ",
+                        (ParaStyle::Quote, _) => "> ",
+                        (_, ListKind::Bullet) => "- ",
+                        (_, ListKind::Numbered) => {
+                            out.push_str(&format!("{}. ", self.list_number(i).unwrap_or(1)));
+                            ""
+                        }
+                        _ => "",
+                    };
+                    out.push_str(prefix);
+                    for run in &p.runs {
+                        if run.text.is_empty() {
+                            continue;
+                        }
+                        if run.style.bold && run.style.italic {
+                            out.push_str(&format!("***{}***", run.text));
+                        } else if run.style.bold {
+                            out.push_str(&format!("**{}**", run.text));
+                        } else if run.style.italic {
+                            out.push_str(&format!("*{}*", run.text));
+                        } else {
+                            out.push_str(&run.text);
+                        }
+                    }
+                    out.push_str("\n\n");
+                }
+                Block::Table(t) => {
+                    for (r, row) in t.cells.iter().enumerate() {
+                        out.push_str(&format!("| {} |\n", row.join(" | ")));
+                        if r == 0 && t.header_row {
+                            out.push_str(&format!("|{}|\n", vec![" --- "; t.cols()].join("|")));
+                        }
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        out.trim_end().to_string() + "\n"
+    }
+    /// Own format `CRABDOC 1` (line-oriented, escaped fields).
+    pub fn to_own_format(&self) -> String {
+        let mut out = format!("CRABDOC 1\ntitle|{}\n", esc(&self.title));
+        for block in &self.blocks {
+            match block {
+                Block::Para(p) => {
+                    out.push_str(&format!(
+                        "para|{}|{}|{}|{}|{:.1}\n",
+                        p.style.name(),
+                        p.align.name(),
+                        match p.list {
+                            ListKind::None => "none",
+                            ListKind::Bullet => "bullet",
+                            ListKind::Numbered => "numbered",
+                        },
+                        p.level,
+                        p.space_after_pt
+                    ));
+                    for run in &p.runs {
+                        out.push_str(&format!(
+                            "run|{}|{}|{}|{}|{}|{:.1}|{}|{}\n",
+                            run.style.bold as u8,
+                            run.style.italic as u8,
+                            run.style.underline as u8,
+                            run.style.strike as u8,
+                            0,
+                            run.style.size_pt,
+                            run.style
+                                .color
+                                .map(|c| format!("{c:06x}"))
+                                .unwrap_or_default(),
+                            esc(&run.text)
+                        ));
+                    }
+                }
+                Block::Table(t) => {
+                    out.push_str(&format!(
+                        "table|{}|{}|{}\n",
+                        t.rows(),
+                        t.cols(),
+                        t.header_row as u8
+                    ));
+                    for row in &t.cells {
+                        out.push_str("row");
+                        for cell in row {
+                            out.push('|');
+                            out.push_str(&esc(cell));
+                        }
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub fn from_own_format(s: &str) -> Result<Self, String> {
+        let mut lines = s.lines();
+        if lines.next() != Some("CRABDOC 1") {
+            return Err("not a CRABDOC 1 document".into());
+        }
+        let mut doc = Self::new("Untitled");
+        doc.blocks.clear();
+        for line in lines {
+            let f = split_fields(line);
+            match f.first().map(|s| s.as_str()) {
+                Some("title") => doc.title = f.get(1).cloned().unwrap_or_default(),
+                Some("para") => {
+                    let mut p = Paragraph::new("");
+                    p.runs.clear();
+                    p.style = f
+                        .get(1)
+                        .and_then(|s| ParaStyle::from_name(s))
+                        .unwrap_or(ParaStyle::Normal);
+                    p.align = match f.get(2).map(|s| s.as_str()) {
+                        Some("Center") => Align::Center,
+                        Some("Right") => Align::Right,
+                        Some("Justify") => Align::Justify,
+                        _ => Align::Left,
+                    };
+                    p.list = match f.get(3).map(|s| s.as_str()) {
+                        Some("bullet") => ListKind::Bullet,
+                        Some("numbered") => ListKind::Numbered,
+                        _ => ListKind::None,
+                    };
+                    p.level = f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    p.space_after_pt = f.get(5).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+                    doc.blocks.push(Block::Para(p));
+                }
+                Some("run") => {
+                    let style = CharStyle {
+                        bold: f.get(1).map(|s| s == "1").unwrap_or(false),
+                        italic: f.get(2).map(|s| s == "1").unwrap_or(false),
+                        underline: f.get(3).map(|s| s == "1").unwrap_or(false),
+                        strike: f.get(4).map(|s| s == "1").unwrap_or(false),
+                        size_pt: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(11.0),
+                        color: f.get(7).and_then(|s| u32::from_str_radix(s, 16).ok()),
+                    };
+                    let text = f.get(8).cloned().unwrap_or_default();
+                    if let Some(Block::Para(p)) = doc.blocks.last_mut() {
+                        p.runs.push(Run::styled(text, style));
+                    }
+                }
+                Some("table") => {
+                    let cols: usize = f.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    doc.blocks.push(Block::Table(Table {
+                        cells: Vec::new(),
+                        header_row: f.get(3).map(|s| s == "1").unwrap_or(true),
+                        col_weights: vec![1.0; cols.max(1)],
+                    }));
+                }
+                Some("row") => {
+                    if let Some(Block::Table(t)) = doc.blocks.last_mut() {
+                        t.cells.push(f[1..].to_vec());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for block in &mut doc.blocks {
+            if let Block::Para(p) = block {
+                p.normalize();
+            }
+        }
+        if doc.blocks.is_empty() {
+            doc.blocks.push(Block::Para(Paragraph::new("")));
+        }
+        doc.dirty = false;
+        Ok(doc)
+    }
+
+    /// Seeded demo document (labelled DEMO DATA in the UI).
+    pub fn demo() -> Self {
+        let mut doc = Self::new("Harbor Launch Brief");
+        doc.blocks = vec![
+            Block::Para(Paragraph::styled("Harbor Launch Brief", ParaStyle::Title)),
+            Block::Para({
+                let mut p = Paragraph::from_runs(
+                    vec![
+                        Run::new("Crabby Office brings "),
+                        Run::bold("Writer, Sheets and Slides"),
+                        Run::styled(
+                            " into one fast, native suite — no webview, no telemetry.",
+                            CharStyle {
+                                italic: true,
+                                ..Default::default()
+                            },
+                        ),
+                    ],
+                    ParaStyle::Normal,
+                );
+                p.space_after_pt = 8.0;
+                p
+            }),
+            Block::Para(Paragraph::styled(
+                "What ships in this build",
+                ParaStyle::Heading1,
+            )),
+            Block::Para({
+                let mut p = Paragraph::new(
+                    "Rich text with styles, lists and tables, plus undo that actually undoes.",
+                );
+                p.list = ListKind::Bullet;
+                p
+            }),
+            Block::Para({
+                let mut p =
+                    Paragraph::new("A spreadsheet engine with formulas, ranges and recalculation.");
+                p.list = ListKind::Bullet;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Slides with ordered shapes, charts and speaker notes.");
+                p.list = ListKind::Bullet;
+                p
+            }),
+            Block::Para(Paragraph::styled("Milestones", ParaStyle::Heading2)),
+            Block::Table({
+                let mut t = Table::new(4, 3);
+                t.col_weights = vec![1.6, 1.0, 1.0];
+                let rows = [
+                    ["Milestone", "Owner", "Status"],
+                    ["Writer model + ribbon", "Office team", "Done"],
+                    ["Formula engine", "Office team", "Done"],
+                    ["Slide thumbnails", "Office team", "In review"],
+                ];
+                for (r, row) in rows.iter().enumerate() {
+                    for (c, v) in row.iter().enumerate() {
+                        t.set(r, c, *v);
+                    }
+                }
+                t
+            }),
+            Block::Para({
+                let mut p = Paragraph::styled(
+                    "Honest note: files save in Crabby's own format plus plain text, Markdown and CSV. There is no .docx compatibility claim.",
+                    ParaStyle::Quote,
+                );
+                p.space_after_pt = 4.0;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Next steps");
+                p.style = ParaStyle::Heading2;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Review the three surfaces in Light, Dark and Glass.");
+                p.list = ListKind::Numbered;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::new("Try a formula such as =SUM(B2:B5) in Sheets.");
+                p.list = ListKind::Numbered;
+                p
+            }),
+            Block::Para({
+                let mut p = Paragraph::styled(
+                    "Figure 1 — Demo document rendered by the Crabby UI engine.",
+                    ParaStyle::Caption,
+                );
+                p.align = Align::Center;
+                p
+            }),
+        ];
+        doc.dirty = false;
+        doc
+    }
+}
+
+/// Inline Markdown subset: `**bold**`, `*italic*`, `***both***`.
+fn parse_inline(s: &str) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(stripped) = rest.strip_prefix("***") {
+            if let Some(end) = stripped.find("***") {
+                runs.push(Run::styled(
+                    &stripped[..end],
+                    CharStyle {
+                        bold: true,
+                        italic: true,
+                        ..Default::default()
+                    },
+                ));
+                rest = &stripped[end + 3..];
+                continue;
+            }
+        }
+        if let Some(stripped) = rest.strip_prefix("**") {
+            if let Some(end) = stripped.find("**") {
+                runs.push(Run::bold(&stripped[..end]));
+                rest = &stripped[end + 2..];
+                continue;
+            }
+        }
+        if let Some(stripped) = rest.strip_prefix('*') {
+            if let Some(end) = stripped.find('*') {
+                runs.push(Run::styled(
+                    &stripped[..end],
+                    CharStyle {
+                        italic: true,
+                        ..Default::default()
+                    },
+                ));
+                rest = &stripped[end + 1..];
+                continue;
+            }
+        }
+        // Plain chunk up to the next '*'.
+        let next = rest[1..].find('*').map(|i| i + 1).unwrap_or(rest.len());
+        runs.push(Run::new(&rest[..next]));
+        rest = &rest[next..];
+    }
+    if runs.is_empty() {
+        runs.push(Run::new(""));
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_and_delete_keep_runs_normalized() {
+        let mut p = Paragraph::from_runs(
+            vec![Run::new("hello "), Run::bold("world")],
+            ParaStyle::Normal,
+        );
+        p.insert_text(5, " brave");
+        assert_eq!(p.text(), "hello brave world");
+        assert!(!p.runs[0].style.bold);
+        p.delete_range(5, 11);
+        assert_eq!(p.text(), "hello world");
+        assert_eq!(p.runs.len(), 2);
+    }
+
+    #[test]
+    fn style_range_splits_runs() {
+        let mut doc = Document::from_plain_text("t", "abcdefghij");
+        assert!(doc.toggle_bold(0, 2, 5));
+        let p = doc.para(0).unwrap();
+        assert_eq!(p.text(), "abcdefghij");
+        assert!(p.range_all_bold(2, 5));
+        assert!(!p.range_all_bold(0, 2));
+        assert!(doc.toggle_bold(0, 2, 5));
+        assert!(!doc.para(0).unwrap().range_all_bold(2, 5));
+    }
+
+    #[test]
+    fn undo_redo_round_trip() {
+        let mut doc = Document::from_plain_text("t", "one");
+        doc.append_para(Paragraph::new("two"));
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(doc.undo());
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(doc.redo());
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(doc.undo());
+        doc.append_para(Paragraph::new("three"));
+        assert!(!doc.can_redo(), "new edit clears redo");
+    }
+
+    #[test]
+    fn split_para_heading_tail_becomes_normal() {
+        let mut doc = Document::new("t");
+        doc.blocks = vec![Block::Para(Paragraph::styled(
+            "Heading tail",
+            ParaStyle::Heading1,
+        ))];
+        assert!(doc.split_para(0, 7));
+        assert_eq!(doc.para(0).unwrap().text(), "Heading");
+        assert_eq!(doc.para(1).unwrap().text(), " tail");
+        assert_eq!(doc.para(1).unwrap().style, ParaStyle::Normal);
+    }
+
+    #[test]
+    fn numbered_list_restarts() {
+        let mut doc = Document::new("t");
+        let num = |s: &str| {
+            let mut p = Paragraph::new(s);
+            p.list = ListKind::Numbered;
+            Block::Para(p)
+        };
+        doc.blocks = vec![
+            num("a"),
+            num("b"),
+            Block::Para(Paragraph::new("break")),
+            num("c"),
+        ];
+        assert_eq!(doc.list_number(0), Some(1));
+        assert_eq!(doc.list_number(1), Some(2));
+        assert_eq!(doc.list_number(2), None);
+        assert_eq!(doc.list_number(3), Some(1));
+    }
+
+    #[test]
+    fn find_and_replace_all() {
+        let mut doc = Document::from_plain_text("t", "Crab crab CRAB\nno match");
+        assert_eq!(doc.find("crab").len(), 3);
+        assert_eq!(doc.replace_all("crab", "lobster"), 3);
+        assert_eq!(doc.plain_text(), "lobster lobster lobster\nno match");
+        assert!(doc.undo());
+        assert!(doc.plain_text().contains("Crab"));
+    }
+
+    #[test]
+    fn table_ops() {
+        let mut t = Table::new(2, 2);
+        assert!(t.set(0, 0, "A"));
+        assert!(!t.set(9, 9, "x"));
+        t.add_row();
+        t.add_col();
+        assert_eq!((t.rows(), t.cols()), (3, 3));
+        assert!(t.remove_row(2));
+        assert_eq!(t.get(0, 0), Some("A"));
+    }
+
+    #[test]
+    fn markdown_round_trip_subset() {
+        let md = "# Title\n\nHello **bold** and *italic*.\n\n- one\n- two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let doc = Document::from_markdown("t", md);
+        assert_eq!(doc.para(0).unwrap().style, ParaStyle::Heading1);
+        assert!(doc.para(1).unwrap().range_all_bold(6, 10));
+        let out = doc.to_markdown();
+        assert!(out.contains("# Title"), "{out}");
+        assert!(out.contains("**bold**"), "{out}");
+        assert!(out.contains("- one"), "{out}");
+        assert!(out.contains("| 1 | 2 |"), "{out}");
+    }
+
+    #[test]
+    fn own_format_round_trip_with_escapes() {
+        let mut doc = Document::demo();
+        doc.append_para(Paragraph::new("pipes | and \\ slashes\nnewline"));
+        let s = doc.to_own_format();
+        let back = Document::from_own_format(&s).unwrap();
+        assert_eq!(back.title, doc.title);
+        assert_eq!(back.blocks.len(), doc.blocks.len());
+        assert_eq!(back.plain_text(), doc.plain_text());
+        assert!(Document::from_own_format("nope").is_err());
+    }
+
+    #[test]
+    fn word_and_char_counts_and_headings() {
+        let doc = Document::demo();
+        assert!(doc.word_count() > 40);
+        assert!(doc.char_count() > doc.word_count());
+        let heads = doc.headings();
+        assert!(heads.iter().any(|(_, s, _)| *s == ParaStyle::Title));
+        assert!(heads
+            .iter()
+            .any(|(_, s, t)| *s == ParaStyle::Heading1 && t.contains("ships")));
+    }
+
+    #[test]
+    fn unicode_offsets_are_char_based() {
+        let mut p = Paragraph::new("héllo");
+        p.insert_text(2, "X");
+        assert_eq!(p.text(), "héXllo");
+        p.delete_range(0, 2);
+        assert_eq!(p.text(), "Xllo");
+    }
+}

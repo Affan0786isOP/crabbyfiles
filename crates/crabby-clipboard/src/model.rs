@@ -98,6 +98,82 @@ impl Entry {
     pub fn line_count(&self) -> usize {
         self.text.lines().count().max(1)
     }
+    /// Kind-specific facts for the detail pane (host for a URL,
+    /// domain for an email, parent folder for a path, RGB for a
+    /// colour, shape for code/text). Sensitive entries report
+    /// only that they are masked: facts must never leak the
+    /// secret they describe.
+    pub fn detail_facts(&self) -> Vec<(&'static str, String)> {
+        if self.sensitive {
+            return vec![
+                ("Visibility", "Masked; reveal to inspect".into()),
+                ("Storage", "Never written to disk".into()),
+                ("Length", format!("{} chars", self.char_count())),
+            ];
+        }
+        let t = self.text.trim();
+        let mut facts = Vec::new();
+        match self.kind {
+            EntryKind::Url => {
+                let rest = t.split("://").nth(1).unwrap_or(t);
+                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+                facts.push(("Host", host.to_string()));
+                facts.push(("Scheme", t.split("://").next().unwrap_or("").to_string()));
+            }
+            EntryKind::Email => {
+                if let Some((_, domain)) = t.rsplit_once('@') {
+                    facts.push(("Domain", domain.to_string()));
+                }
+            }
+            EntryKind::Path => {
+                let parent = t.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                facts.push((
+                    "Folder",
+                    if parent.is_empty() {
+                        "/".into()
+                    } else {
+                        parent.to_string()
+                    },
+                ));
+                if let Some((_, ext)) = t.rsplit_once('.') {
+                    if !ext.contains('/') && ext.len() <= 8 {
+                        facts.push(("Extension", format!(".{ext}")));
+                    }
+                }
+            }
+            EntryKind::Color => {
+                if let Some(hex) = t.strip_prefix('#') {
+                    if hex.len() == 6 {
+                        let v = u32::from_str_radix(hex, 16).unwrap_or(0);
+                        facts.push((
+                            "RGB",
+                            format!("{} · {} · {}", v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff),
+                        ));
+                    }
+                }
+                facts.push(("Hex", t.to_ascii_uppercase()));
+            }
+            EntryKind::Number => {
+                facts.push((
+                    "Digits",
+                    t.chars().filter(|c| c.is_ascii_digit()).count().to_string(),
+                ));
+            }
+            EntryKind::Code | EntryKind::Text => {
+                facts.push(("Words", t.split_whitespace().count().to_string()));
+                facts.push(("Lines", self.line_count().to_string()));
+            }
+        }
+        facts.push((
+            "Pinned",
+            if self.pinned {
+                "Yes; survives Clear and the cap".into()
+            } else {
+                "No".into()
+            },
+        ));
+        facts
+    }
 }
 
 pub fn masked_preview(text: &str) -> String {
@@ -579,6 +655,34 @@ pub fn demo_history(now_unix: i64) -> History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_facts_are_kind_specific_and_never_leak_secrets() {
+        let mut h = History::new(50);
+        h.add("https://crabbyfiles.com/creators", Source::Demo, 100);
+        let facts = h.entries[0].detail_facts();
+        assert!(facts
+            .iter()
+            .any(|(k, v)| *k == "Host" && v == "crabbyfiles.com"));
+        assert!(facts.iter().any(|(k, v)| *k == "Scheme" && v == "https"));
+        h.add("hello@crabbyfiles.com", Source::Demo, 101);
+        assert!(h.entries[0]
+            .detail_facts()
+            .iter()
+            .any(|(k, v)| *k == "Domain" && v == "crabbyfiles.com"));
+        h.add("#f06423", Source::Demo, 102);
+        assert!(h.entries[0]
+            .detail_facts()
+            .iter()
+            .any(|(k, v)| *k == "RGB" && v == "240 \u{b7} 100 \u{b7} 35"));
+        let secret = ["sk", "-1234567890abcdef1234567890"].concat();
+        h.add(&secret, Source::Demo, 103);
+        let e = &h.entries[0];
+        assert!(e.sensitive);
+        for (_, v) in e.detail_facts() {
+            assert!(!v.contains("1234567890"), "fact leaked secret: {v}");
+        }
+    }
 
     #[test]
     fn classification() {

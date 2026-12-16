@@ -1,0 +1,924 @@
+//! Wine prefix / Proton compatdata management model.
+//!
+//! What is real here: [`inspect_prefix`] probes an actual directory
+//! (registry files, `drive_c`, `dosdevices` symlinks, the Proton
+//! `version` file, the configured Windows version in `user.reg`,
+//! a bounded size walk) and reports what is actually there.
+//! The registry of Crabby-managed prefixes persists as local text.
+//!
+//! What is a plan: creating, deleting, and adding drive mappings
+//! produce argv/steps/warnings for a future confirmed backend.
+//! Nothing here runs `wineboot`, Proton, or deletes a directory —
+//! a half-created prefix must never be mistaken for an initialized
+//! one, and deletion of a directory tree is exactly the kind of
+//! action that needs explicit user confirmation at execution time.
+
+use crate::detection::RuntimeInstall;
+use crate::textfmt::{esc, unesc};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixKind {
+    /// Plain Wine prefix: `drive_c/`, `system.reg`, `dosdevices/`.
+    Wine,
+    /// Proton compatdata: `pfx/` (the Wine prefix) + `version` file.
+    ProtonCompatData,
+}
+
+impl PrefixKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wine => "Wine prefix",
+            Self::ProtonCompatData => "Proton compatdata",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wine => "wine",
+            Self::ProtonCompatData => "proton",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "wine" => Some(Self::Wine),
+            "proton" => Some(Self::ProtonCompatData),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixArch {
+    Win64,
+    Win32,
+}
+
+impl PrefixArch {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Win64 => "win64",
+            Self::Win32 => "win32",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "win64" => Some(Self::Win64),
+            "win32" => Some(Self::Win32),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefixHealth {
+    /// Path does not exist.
+    Missing,
+    NotADirectory,
+    /// Directory exists and is empty: safe to initialize into.
+    Empty,
+    /// All structural markers present.
+    Initialized,
+    /// Some markers present, some missing (interrupted first run,
+    /// partial copy). Names the missing markers.
+    Partial {
+        missing: Vec<&'static str>,
+    },
+    /// Non-empty directory with no prefix markers at all. Crabby
+    /// must not initialize into or delete this as if it were a
+    /// prefix — it is probably the user's own files.
+    Foreign,
+}
+
+impl PrefixHealth {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Missing => "missing".into(),
+            Self::NotADirectory => "not a directory".into(),
+            Self::Empty => "empty (not initialized)".into(),
+            Self::Initialized => "initialized".into(),
+            Self::Partial { missing } => format!("partial (missing {})", missing.join(", ")),
+            Self::Foreign => "not a prefix (foreign directory)".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveMapping {
+    /// Lowercase drive letter, e.g. `c`.
+    pub letter: char,
+    /// Raw symlink target as stored in `dosdevices/<letter>:`.
+    pub target: PathBuf,
+    /// Whether the target resolves to an existing path.
+    pub target_exists: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrefixInspection {
+    pub path: PathBuf,
+    pub kind: Option<PrefixKind>,
+    pub health: PrefixHealth,
+    /// Inferred from `drive_c/windows/syswow64` presence. A
+    /// heuristic, labeled as such wherever it is shown.
+    pub arch: Option<PrefixArch>,
+    /// `"Version"` from `[Software\\Wine]` in `user.reg`, when set.
+    pub windows_version: Option<String>,
+    /// Contents of the Proton compatdata `version` file, when present.
+    pub proton_version: Option<String>,
+    pub drive_mappings: Vec<DriveMapping>,
+    /// Sum of file sizes under the prefix, from a bounded walk.
+    pub size_bytes: u64,
+    /// True when the walk hit its entry cap; `size_bytes` is then a
+    /// lower bound, not the real size.
+    pub size_truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+const SIZE_WALK_CAP: usize = 20_000;
+
+fn bounded_size(root: &Path) -> (u64, bool) {
+    let mut total: u64 = 0;
+    let mut seen = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > SIZE_WALK_CAP {
+                return (total, true);
+            }
+            // symlink_metadata: never follow links out of the prefix
+            // (dosdevices/z: -> / would walk the whole filesystem).
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    (total, false)
+}
+
+/// Parse the Wine Windows-version setting out of `user.reg` text:
+/// `[Software\\Wine]` section, `"Version"="win10"`. Registry files
+/// are text in Wine's format; this reads only that one value.
+pub fn parse_wine_windows_version(user_reg: &str) -> Option<String> {
+    let mut in_section = false;
+    for line in user_reg.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line.eq_ignore_ascii_case("[Software\\\\Wine]");
+            continue;
+        }
+        if in_section {
+            if let Some(rest) = line.strip_prefix("\"Version\"=") {
+                let value = rest.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn inspect_wine_tree(
+    root: &Path,
+) -> (
+    PrefixHealth,
+    Option<PrefixArch>,
+    Option<String>,
+    Vec<DriveMapping>,
+) {
+    let markers: [(&'static str, bool); 4] = [
+        ("drive_c", root.join("drive_c").is_dir()),
+        ("system.reg", root.join("system.reg").is_file()),
+        ("user.reg", root.join("user.reg").is_file()),
+        ("dosdevices", root.join("dosdevices").is_dir()),
+    ];
+    let present = markers.iter().filter(|(_, p)| *p).count();
+    let health = if present == markers.len() {
+        PrefixHealth::Initialized
+    } else if present == 0 {
+        // Caller distinguishes Empty vs Foreign by directory content.
+        PrefixHealth::Foreign
+    } else {
+        PrefixHealth::Partial {
+            missing: markers
+                .iter()
+                .filter(|(_, p)| !*p)
+                .map(|(name, _)| *name)
+                .collect(),
+        }
+    };
+    let windows = root.join("drive_c/windows");
+    let arch = if windows.join("syswow64").is_dir() {
+        Some(PrefixArch::Win64)
+    } else if windows.join("system32").is_dir() {
+        Some(PrefixArch::Win32)
+    } else {
+        None
+    };
+    let windows_version = std::fs::read_to_string(root.join("user.reg"))
+        .ok()
+        .and_then(|text| parse_wine_windows_version(&text));
+    let mut mappings = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for entry in entries {
+            let name = entry
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut chars = name.chars();
+            let (Some(letter), Some(':'), None) = (chars.next(), chars.next(), chars.next()) else {
+                continue; // com1, lpt1, c:: (device links) are not drives
+            };
+            if !letter.is_ascii_alphabetic() {
+                continue;
+            }
+            if let Ok(target) = std::fs::read_link(&entry) {
+                mappings.push(DriveMapping {
+                    letter: letter.to_ascii_lowercase(),
+                    target_exists: entry.exists(),
+                    target,
+                });
+            }
+        }
+    }
+    (health, arch, windows_version, mappings)
+}
+
+/// Probe a directory and report what kind of prefix (if any) it is.
+pub fn inspect_prefix(path: &Path) -> PrefixInspection {
+    let mut warnings = Vec::new();
+    let base = PrefixInspection {
+        path: path.to_path_buf(),
+        kind: None,
+        health: PrefixHealth::Missing,
+        arch: None,
+        windows_version: None,
+        proton_version: None,
+        drive_mappings: Vec::new(),
+        size_bytes: 0,
+        size_truncated: false,
+        warnings: Vec::new(),
+    };
+    let Ok(meta) = path.symlink_metadata() else {
+        return base;
+    };
+    if !meta.is_dir() {
+        return PrefixInspection {
+            health: PrefixHealth::NotADirectory,
+            ..base
+        };
+    }
+    let is_empty = std::fs::read_dir(path)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        return PrefixInspection {
+            health: PrefixHealth::Empty,
+            ..base
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o002 != 0 {
+            warnings.push(
+                "prefix directory is world-writable; other local users could \
+                 modify programs and registry inside it"
+                    .into(),
+            );
+        }
+    }
+
+    // Proton compatdata wraps the Wine prefix in pfx/.
+    let (kind, tree_root, proton_version) = if path.join("pfx").is_dir() {
+        let version = std::fs::read_to_string(path.join("version"))
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        (
+            Some(PrefixKind::ProtonCompatData),
+            path.join("pfx"),
+            version,
+        )
+    } else {
+        (Some(PrefixKind::Wine), path.to_path_buf(), None)
+    };
+    let (health, arch, windows_version, mappings) = inspect_wine_tree(&tree_root);
+    let kind = if health == PrefixHealth::Foreign {
+        None
+    } else {
+        kind
+    };
+    for m in &mappings {
+        if m.letter == 'z' && m.target == Path::new("/") {
+            warnings.push(
+                "drive z: maps to / — Windows programs in this prefix can \
+                 read the whole host filesystem"
+                    .into(),
+            );
+        }
+        if !m.target_exists {
+            warnings.push(format!(
+                "drive {}: points at {} which does not exist",
+                m.letter,
+                m.target.display()
+            ));
+        }
+    }
+    let (size_bytes, size_truncated) = bounded_size(path);
+    PrefixInspection {
+        path: path.to_path_buf(),
+        kind,
+        health,
+        arch,
+        windows_version,
+        proton_version,
+        drive_mappings: mappings,
+        size_bytes,
+        size_truncated,
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------- registry
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedPrefix {
+    /// Slug id, unique in the registry, e.g. `starfall`.
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: PrefixKind,
+    pub arch: PrefixArch,
+    /// Runtime this prefix was created for, when known. A prefix
+    /// initialized by a much newer Wine/Proton may not downgrade.
+    pub runtime_id: Option<String>,
+    pub created_unix: i64,
+    pub last_used_unix: Option<i64>,
+}
+
+/// `Starfall: Director's Cut!` -> `starfall-director-s-cut`.
+/// ASCII-only, max 48 chars, never empty (falls back to `prefix`).
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "prefix".into()
+    } else {
+        slug
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrefixRegistry {
+    prefixes: Vec<ManagedPrefix>,
+}
+
+impl PrefixRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prefixes(&self) -> &[ManagedPrefix] {
+        &self.prefixes
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ManagedPrefix> {
+        self.prefixes.iter().find(|p| p.id == id)
+    }
+
+    /// Add a prefix. Rejects duplicate ids and duplicate paths —
+    /// two registry entries owning one directory is how one app's
+    /// "reset prefix" deletes another app's saves.
+    pub fn add(&mut self, prefix: ManagedPrefix) -> Result<(), String> {
+        if prefix.id.is_empty() || slugify(&prefix.id) != prefix.id {
+            return Err(format!("prefix id {:?} is not a slug", prefix.id));
+        }
+        if self.get(&prefix.id).is_some() {
+            return Err(format!("prefix id {:?} already exists", prefix.id));
+        }
+        if self.prefixes.iter().any(|p| p.path == prefix.path) {
+            return Err(format!(
+                "path {} is already registered to another prefix",
+                prefix.path.display()
+            ));
+        }
+        self.prefixes.push(prefix);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<ManagedPrefix> {
+        let pos = self.prefixes.iter().position(|p| p.id == id)?;
+        Some(self.prefixes.remove(pos))
+    }
+
+    pub fn mark_used(&mut self, id: &str, at_unix: i64) -> bool {
+        match self.prefixes.iter_mut().find(|p| p.id == id) {
+            Some(p) => {
+                p.last_used_unix = Some(at_unix);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Registered prefixes whose directory is gone or no longer a
+    /// prefix — real inspection, so the UI can offer cleanup
+    /// instead of launching into a missing directory.
+    pub fn orphans(&self) -> Vec<(&ManagedPrefix, PrefixHealth)> {
+        self.prefixes
+            .iter()
+            .filter_map(|p| {
+                let health = inspect_prefix(&p.path).health;
+                match health {
+                    PrefixHealth::Initialized | PrefixHealth::Partial { .. } => None,
+                    other => Some((p, other)),
+                }
+            })
+            .collect()
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# crabby-compat prefix registry v1\n");
+        for p in &self.prefixes {
+            out.push_str(&format!(
+                "P\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                esc(&p.id),
+                esc(&p.name),
+                esc(&p.path.to_string_lossy()),
+                p.kind.as_str(),
+                p.arch.label(),
+                esc(p.runtime_id.as_deref().unwrap_or("-")),
+                p.created_unix,
+                p.last_used_unix
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ));
+        }
+        out
+    }
+
+    /// Parse, skipping (and counting) corrupt lines.
+    pub fn parse(text: &str) -> (Self, usize) {
+        let mut reg = Self::new();
+        let mut skipped = 0usize;
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            let parsed = match f.as_slice() {
+                ["P", id, name, path, kind, arch, runtime, created, last_used] => {
+                    match (
+                        PrefixKind::from_str(kind),
+                        PrefixArch::from_str(arch),
+                        created.parse::<i64>(),
+                    ) {
+                        (Some(kind), Some(arch), Ok(created_unix)) => Some(ManagedPrefix {
+                            id: unesc(id),
+                            name: unesc(name),
+                            path: PathBuf::from(unesc(path)),
+                            kind,
+                            arch,
+                            runtime_id: match unesc(runtime).as_str() {
+                                "-" => None,
+                                other => Some(other.to_string()),
+                            },
+                            created_unix,
+                            last_used_unix: last_used.parse().ok(),
+                        }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match parsed {
+                Some(p) => {
+                    if reg.add(p).is_err() {
+                        skipped += 1;
+                    }
+                }
+                _ => skipped += 1,
+            }
+        }
+        (reg, skipped)
+    }
+}
+
+/// First free `<base>/<slug>`, `<base>/<slug>-2`, ... directory
+/// name. Existence is checked on disk; nothing is created.
+pub fn allocate_prefix_path(base: &Path, name: &str) -> PathBuf {
+    let slug = slugify(name);
+    let first = base.join(&slug);
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let cand = base.join(format!("{slug}-{n}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    base.join(format!("{slug}-overflow"))
+}
+
+// -------------------------------------------------------------- plans
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixPlan {
+    pub path: PathBuf,
+    /// Dry-run argv for the initializing command, when one exists.
+    /// Proton compatdata has none: Proton initializes on first
+    /// launch, so the plan says so instead of inventing a command.
+    pub argv: Option<Vec<String>>,
+    pub env: Vec<(String, String)>,
+    pub steps: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn shallow_or_root(path: &Path) -> bool {
+    // Refuse /, /home, /home/<user> style targets for create/delete:
+    // a prefix must be a dedicated directory below a base.
+    path.components().count() < 3
+}
+
+pub fn plan_create_prefix(
+    base: &Path,
+    name: &str,
+    kind: PrefixKind,
+    arch: PrefixArch,
+    runtime: Option<&RuntimeInstall>,
+) -> Result<PrefixPlan, Vec<String>> {
+    let mut errors = Vec::new();
+    if name.trim().is_empty() {
+        errors.push("prefix name is empty".into());
+    }
+    if shallow_or_root(base) {
+        errors.push(format!(
+            "prefix base {} is too shallow; use a dedicated directory",
+            base.display()
+        ));
+    }
+    if let Some(rt) = runtime {
+        match (kind, rt.kind.is_proton()) {
+            (PrefixKind::Wine, true) => errors.push(format!(
+                "{} is Proton; it creates compatdata, not a plain Wine prefix",
+                rt.name
+            )),
+            (PrefixKind::ProtonCompatData, false) => errors.push(format!(
+                "{} is plain Wine; it cannot create Proton compatdata",
+                rt.name
+            )),
+            _ => {}
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let path = allocate_prefix_path(base, name);
+    let mut warnings = Vec::new();
+    if arch == PrefixArch::Win32 {
+        warnings.push(
+            "win32 prefixes cannot run 64-bit programs and most modern \
+             Proton builds are win64-only"
+                .into(),
+        );
+    }
+    let (argv, env, steps) = match kind {
+        PrefixKind::Wine => {
+            let exe = runtime
+                .map(|r| r.executable.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "wine".into());
+            (
+                Some(vec![exe, "wineboot".into(), "--init".into()]),
+                vec![
+                    ("WINEPREFIX".into(), path.to_string_lossy().into_owned()),
+                    ("WINEARCH".into(), arch.label().into()),
+                ],
+                vec![
+                    format!("Create directory {}", path.display()),
+                    "Run wineboot --init with the env below (dry run; not executed)".into(),
+                    "Verify drive_c, system.reg, user.reg, dosdevices exist before first launch"
+                        .into(),
+                ],
+            )
+        }
+        PrefixKind::ProtonCompatData => (
+            None,
+            vec![(
+                "STEAM_COMPAT_DATA_PATH".into(),
+                path.to_string_lossy().into_owned(),
+            )],
+            vec![
+                format!("Create directory {}", path.display()),
+                "Proton initializes compatdata (pfx/ + version file) on first \
+                 launch; there is no separate init command to run"
+                    .into(),
+                "First launch may take a minute while the prefix is built".into(),
+            ],
+        ),
+    };
+    Ok(PrefixPlan {
+        path,
+        argv,
+        env,
+        steps,
+        warnings,
+    })
+}
+
+/// Deletion plan with hard refusals. Execution (a recursive delete)
+/// is deliberately not implemented in this crate.
+pub fn plan_delete_prefix(prefix: &ManagedPrefix) -> Result<PrefixPlan, Vec<String>> {
+    let inspection = inspect_prefix(&prefix.path);
+    let mut errors = Vec::new();
+    if shallow_or_root(&prefix.path) {
+        errors.push(format!(
+            "refusing to plan deletion of shallow path {}",
+            prefix.path.display()
+        ));
+    }
+    if inspection.health == PrefixHealth::Foreign {
+        errors.push(format!(
+            "{} does not look like a prefix; refusing to delete a foreign directory",
+            prefix.path.display()
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut warnings = vec![
+        "deleting a prefix deletes installed programs, registry, and any \
+         saves stored inside drive_c"
+            .into(),
+    ];
+    if inspection.size_truncated {
+        warnings.push(format!(
+            "size is at least {} MiB (walk truncated)",
+            inspection.size_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(PrefixPlan {
+        path: prefix.path.clone(),
+        argv: None,
+        env: Vec::new(),
+        steps: vec![
+            format!(
+                "Confirm deletion of {} ({}, {})",
+                prefix.path.display(),
+                prefix.kind.label(),
+                inspection.health.label()
+            ),
+            "Remove the registry entry after the directory is gone".into(),
+        ],
+        warnings,
+    })
+}
+
+/// Plan a `dosdevices/<letter>:` symlink. Validates against the
+/// real current mappings so conflicts surface before execution.
+pub fn plan_add_drive_mapping(
+    prefix_path: &Path,
+    letter: char,
+    target: &Path,
+) -> Result<PrefixPlan, Vec<String>> {
+    let mut errors = Vec::new();
+    let letter = letter.to_ascii_lowercase();
+    if !letter.is_ascii_alphabetic() {
+        errors.push(format!("drive letter {letter:?} is not a-z"));
+    }
+    if letter == 'c' {
+        errors.push("drive c: is the prefix itself and cannot be remapped".into());
+    }
+    if !target.is_dir() {
+        errors.push(format!(
+            "drive target {} is not an existing directory",
+            target.display()
+        ));
+    }
+    let inspection = inspect_prefix(prefix_path);
+    if inspection.health != PrefixHealth::Initialized {
+        errors.push(format!(
+            "prefix {} is {} — initialize it before adding drives",
+            prefix_path.display(),
+            inspection.health.label()
+        ));
+    }
+    if inspection.drive_mappings.iter().any(|m| m.letter == letter) {
+        errors.push(format!("drive {letter}: is already mapped"));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let tree = match inspection.kind {
+        Some(PrefixKind::ProtonCompatData) => prefix_path.join("pfx"),
+        _ => prefix_path.to_path_buf(),
+    };
+    let link = tree.join(format!("dosdevices/{letter}:"));
+    let mut warnings = Vec::new();
+    if target == Path::new("/") {
+        warnings.push(
+            "mapping a drive to / exposes the whole host filesystem to \
+             Windows programs in this prefix"
+                .into(),
+        );
+    }
+    Ok(PrefixPlan {
+        path: link.clone(),
+        argv: None,
+        env: Vec::new(),
+        steps: vec![format!(
+            "Create symlink {} -> {} (not executed)",
+            link.display(),
+            target.display()
+        )],
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    fn make_wine_prefix(root: &Path, win64: bool) {
+        std::fs::create_dir_all(root.join("drive_c/windows/system32")).unwrap();
+        if win64 {
+            std::fs::create_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
+        }
+        std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::write(
+            root.join("user.reg"),
+            "WINE REGISTRY\n\n[Software\\\\Wine]\n\"Version\"=\"win10\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
+            std::os::unix::fs::symlink("/", root.join("dosdevices/z:")).unwrap();
+        }
+    }
+
+    #[test]
+    fn inspects_wine_and_proton_prefixes() {
+        let home = fixture_dir("prefix");
+        let wine = home.join("wine-pfx");
+        make_wine_prefix(&wine, true);
+        let got = inspect_prefix(&wine);
+        assert_eq!(got.kind, Some(PrefixKind::Wine));
+        assert_eq!(got.health, PrefixHealth::Initialized);
+        assert_eq!(got.arch, Some(PrefixArch::Win64));
+        assert_eq!(got.windows_version.as_deref(), Some("win10"));
+        assert_eq!(got.drive_mappings.len(), 2);
+        assert!(got.warnings.iter().any(|w| w.contains("z:")));
+
+        let compat = home.join("compatdata");
+        make_wine_prefix(&compat.join("pfx"), true);
+        std::fs::write(compat.join("version"), "9.0-4\n").unwrap();
+        let got = inspect_prefix(&compat);
+        assert_eq!(got.kind, Some(PrefixKind::ProtonCompatData));
+        assert_eq!(got.health, PrefixHealth::Initialized);
+        assert_eq!(got.proton_version.as_deref(), Some("9.0-4"));
+
+        // Partial: interrupted first run.
+        let partial = home.join("partial");
+        std::fs::create_dir_all(partial.join("drive_c")).unwrap();
+        match inspect_prefix(&partial).health {
+            PrefixHealth::Partial { missing } => {
+                assert!(missing.contains(&"system.reg"));
+            }
+            other => panic!("expected partial, got {other:?}"),
+        }
+        // Foreign and missing are distinct, honest answers.
+        let foreign = home.join("documents");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("notes.txt"), "hi").unwrap();
+        assert_eq!(inspect_prefix(&foreign).health, PrefixHealth::Foreign);
+        assert_eq!(inspect_prefix(&foreign).kind, None);
+        assert_eq!(
+            inspect_prefix(&home.join("nope")).health,
+            PrefixHealth::Missing
+        );
+        let empty = home.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(inspect_prefix(&empty).health, PrefixHealth::Empty);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registry_round_trips_and_rejects_duplicates() {
+        let mut reg = PrefixRegistry::new();
+        let p = ManagedPrefix {
+            id: "starfall".into(),
+            name: "Starfall".into(),
+            path: PathBuf::from("/home/u/.local/share/crabby/compat/starfall"),
+            kind: PrefixKind::ProtonCompatData,
+            arch: PrefixArch::Win64,
+            runtime_id: Some("proton:Proton 9.0".into()),
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        reg.add(p.clone()).unwrap();
+        assert!(reg.add(p.clone()).is_err());
+        let mut same_path = p.clone();
+        same_path.id = "other".into();
+        assert!(reg.add(same_path).is_err());
+        assert!(reg.mark_used("starfall", 1_700_000_100));
+        let (parsed, skipped) = PrefixRegistry::parse(&reg.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed.prefixes(), reg.prefixes());
+        // The registered path does not exist here: it is an orphan.
+        assert_eq!(reg.orphans().len(), 1);
+    }
+
+    #[test]
+    fn create_and_delete_plans_refuse_unsafe_targets() {
+        let home = fixture_dir("prefix-plan");
+        let base = home.join("compat");
+        std::fs::create_dir_all(&base).unwrap();
+        let plan = plan_create_prefix(&base, "Starfall", PrefixKind::Wine, PrefixArch::Win64, None)
+            .unwrap();
+        assert_eq!(plan.path, base.join("starfall"));
+        assert_eq!(plan.argv.as_ref().unwrap()[1], "wineboot");
+        // Collision allocates a fresh directory name.
+        std::fs::create_dir_all(base.join("starfall")).unwrap();
+        let plan2 =
+            plan_create_prefix(&base, "Starfall", PrefixKind::Wine, PrefixArch::Win64, None)
+                .unwrap();
+        assert_eq!(plan2.path, base.join("starfall-2"));
+        // Proton compatdata has no init argv, and says why.
+        let proton = plan_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+        )
+        .unwrap();
+        assert!(proton.argv.is_none());
+        assert!(proton.steps.iter().any(|s| s.contains("first launch")));
+        // Shallow base refused.
+        assert!(plan_create_prefix(
+            Path::new("/home"),
+            "x",
+            PrefixKind::Wine,
+            PrefixArch::Win64,
+            None
+        )
+        .is_err());
+        // Delete refuses foreign directories.
+        let foreign = home.join("docs");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("a.txt"), "x").unwrap();
+        let entry = ManagedPrefix {
+            id: "docs".into(),
+            name: "Docs".into(),
+            path: foreign,
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 0,
+            last_used_unix: None,
+        };
+        assert!(plan_delete_prefix(&entry).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn drive_mapping_plan_validates_against_real_mappings() {
+        let home = fixture_dir("prefix-drive");
+        let pfx = home.join("pfx");
+        make_wine_prefix(&pfx, true);
+        let games = home.join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        let plan = plan_add_drive_mapping(&pfx, 'D', &games).unwrap();
+        assert!(plan.path.ends_with("dosdevices/d:"));
+        // c: and existing z: are refused; missing target refused.
+        assert!(plan_add_drive_mapping(&pfx, 'c', &games).is_err());
+        assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_err());
+        assert!(plan_add_drive_mapping(&pfx, 'e', &home.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
