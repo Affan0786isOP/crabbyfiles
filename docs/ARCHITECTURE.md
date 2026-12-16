@@ -1,17 +1,31 @@
 # Architecture
 
-CrabbyFiles is a complete file explorer **and** the UI engine it runs on,
-written entirely in Rust: **pure Rust, own UI engine, audited
-pure-Rust crypto — no C, no frameworks.** No UI framework, no
-windowing crate, no rendering or text crate; the only third-party
-crates in the shipped product are the pinned RustCrypto/dalek
-crypto primitives behind `foundation`'s internal APIs. Everything
-else is Rust `std` plus OS APIs and protocols (Win32/COM on
-Windows; X11/Wayland, D-Bus, POSIX on Linux). See
-`docs/adr/0002-pure-rust-dependencies.md` (supersedes ADR 0001) and
-`docs/DEPENDENCY_AUDIT.md`.
+CrabbyFiles is a complete file explorer, the UI engine it runs on,
+and — since the 2026-12-15 scope expansion — the Crabby suite apps,
+shell layer, Settings/Control Panel surfaces, and agent-native
+semantic API built on that engine: **49 workspace crates,
+~471k lines of Rust** (measured on `main`, 2026-12-16). Written
+entirely in Rust: **pure Rust, own UI engine, audited pure-Rust
+crypto — no C, no frameworks.** No UI framework, no windowing
+crate, no rendering or text crate; the only third-party crates in
+the shipped workspace are the pinned RustCrypto/dalek crypto
+primitives behind `foundation`'s internal APIs (10 direct, 56
+external crates with transitive deps). Everything else is Rust
+`std` plus OS APIs and protocols (Win32/COM on Windows;
+X11/Wayland, D-Bus, POSIX on Linux). The quarantined
+`crates/tls-rustls` rustls prototype and `research/kernel` are
+excluded from the workspace and are not part of the shipped
+product. See `docs/adr/0002-pure-rust-dependencies.md`
+(supersedes ADR 0001) and `docs/DEPENDENCY_AUDIT.md`.
 
 ## Crate map
+
+49 workspace crates (root `Cargo.toml` members), grouped by layer.
+Suite/shell crates are standalone binaries on the shared engine
+unless noted; per-crate detail lives in each `crates/*/Cargo.toml`
+description and the matching `docs/*.md`.
+
+### Engine (shared by explorer, suite, and shell)
 
 | Crate | Role | Depends on |
 |---|---|---|
@@ -20,14 +34,75 @@ Windows; X11/Wayland, D-Bus, POSIX on Linux). See
 | `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, damage present, Vulkan SDF/glyph pipeline, image codecs (PNG/JPEG/GIF/WebP/BMP/PPM), PDF page renderer + thumbnails | foundation, crabby-text |
 | `crates/text` (`crabby-text`) | Text engine: TrueType parsing, glyph rasterization, segmentation, shaping (GSUB/GPOS), bidi, line breaking, font fallback, variable fonts, Arabic/Indic | — |
 | `crates/ui` | UI engine: layout, widgets, theme, menus, tabs, dialogs, animation, focus, virtualized lists, accessibility tree + AT-SPI server, WASM plugin runtime | foundation, platform, render, crabby-text |
-| `crates/core` (`crabby-core`) | Explorer engine: enumeration, ops queue (progress/pause/conflicts/verified/undo), trash, watch, batch rename, duplicates, search index + content search, archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5), preview/metadata, network clients (SMB/WebDAV/FTP/HTTPS), nearby sharing, library (tags/collections/session/sync), signed updates | foundation |
-| `crates/app` (`crabbyfiles`) | The application shell composing all of the above | all |
-| `crates/shell-dll` (`crabby-shell-dll`) | Windows Explorer shell extension: `crabby_shell.dll` cdylib re-exporting the COM entry points from `platform::windows_com`, wiring the `render` decoder into `GetThumbnail` | platform, render |
+| `crates/crabby-suite-ui` | Shared suite UI: window chrome, Light/Dark/Glass palette, dialogs, status pills, search bar, PNG encoder | engine crates |
+
+### Explorer
+
+| Crate | Role |
+|---|---|
+| `crates/core` (`crabby-core`) | Explorer engine: enumeration, ops queue (progress/pause/conflicts/verified/undo), trash, watch, batch rename, duplicates, search index + content search, archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5), preview/metadata, network clients (SMB/WebDAV/FTP/HTTPS), nearby sharing, library (tags/collections/session/sync), signed updates |
+| `crates/app` (`crabbyfiles`) | The explorer application shell composing engine + core |
+| `crates/shell-dll` (`crabby-shell-dll`) | Windows Explorer shell extension: `crabby_shell.dll` cdylib re-exporting the COM entry points from `platform::windows_com`, wiring the `render` decoder into `GetThumbnail` |
+| `crates/crabby-nearby-jni` | Android JNI bridge for the nearby-sharing PAKE (SPAKE2-style state machines from `crabby-core`, so the Kotlin companion never reimplements group arithmetic) |
+
+### Suite apps
+
+`crabby-archive`, `crabby-backup`, `crabby-browser` (own
+HTML/CSS/JS-subset engine slice), `crabby-calculator`,
+`crabby-calendar`, `crabby-clipboard`, `crabby-clock`,
+`crabby-image-viewer`, `crabby-mail` (IMAP/SMTP over TLS, offline
+outbox), `crabby-media`, `crabby-notes`, `crabby-paint`,
+`crabby-pdf`, `crabby-store` (signed manifests, verified install
+staging), `crabby-task-manager`, `crabby-terminal`,
+`crabby-text-editor` — each under `crates/<name>`, on the shared
+engine above.
+
+### Shell layer and system surfaces
+
+| Crate | Role |
+|---|---|
+| `crates/crabby-shell` | Shell: taskbar/dock, launcher, task manager and control center surfaces, Settings/Control Panel |
+| `crates/crabby-launcher` | App registry, pinned/recent/frequent, search, customizable Start (Windows/Linux/Crabby) |
+| `crates/crabby-notifications` | Notification center: grouping, focus modes, history, agent API |
+| `crates/crabby-quicksettings` | Quick toggles, brightness/volume, battery/power profile, tray registry, calendar flyout |
+| `crates/crabby-search` | Unified search overlay (apps, files, settings, actions, calculator, clipboard) |
+| `crates/crabby-widgets` | Widget board/dashboard (clock, calendar, weather, system, notes, media, battery, network) |
+| `crates/crabby-wm` | Window management: tiling, snap zones, workspaces, Alt-Tab MRU, multi-monitor placement |
+| `crates/crabby-auth` | Shared login/lock model: masked entry, lockout/backoff, fail-closed authenticator boundary (no real credential handling) |
+| `crates/crabby-lock` / `crates/crabby-login` | Lock-screen and greeter/login previews on the auth model (previews, not a secure session lock or real login) |
+
+### System tools
+
+`crabby-devmgr` (devices), `crabby-diskmgr` (disks/partitions),
+`crabby-eventviewer` (system logs), `crabby-firewall`,
+`crabby-recovery` (restore points, gated recovery),
+`crabby-security` (protection-status overview, hash/quarantine
+model, agent-API permissions/audit; not an antivirus),
+`crabby-services` (systemd/SysV, Windows SCM, launchd),
+`crabby-installer` (distro installer prototype + first-boot
+wizard; dry-run only, never writes disks), `crabby-compat`
+(Proton/Wine detection, dry-run launch and seamless-VM plans,
+failure learning) — each under `crates/<name>`.
+
+### Agent-native semantic API
+
+| Crate | Role |
+|---|---|
+| `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
+| `crates/crabby-agent` | Semantic action bus: unified registry (291 actions at last count), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
+
+Excluded from the workspace (quarantined, own lockfiles):
+`crates/tls-rustls` (rustls prototype, ADR 0002 step 2) and
+`research/kernel` (UEFI/Rust-kernel research). Neither is built
+by the app build or shipped.
 
 Data flows one way: `platform` produces events → `app` updates state using
 `core` for filesystem truth → `ui`/`render`/`text` paint into a framebuffer →
-`platform` presents it. The CPU renderer is the baseline everywhere; GPU
-backends (Direct3D/Vulkan) are optional acceleration, never a requirement.
+`platform` presents it. Suite and shell binaries follow the same
+shape on the shared engine. The CPU renderer is the baseline
+everywhere; GPU backends (Direct3D/Vulkan) are optional
+acceleration, never a requirement.
 
 ## Dependency policy
 
@@ -36,7 +111,9 @@ backends (Direct3D/Vulkan) are optional acceleration, never a requirement.
 - Audited pure-Rust crates allowed where trust matters most:
   crypto primitives landed 2026-12-14 (10 direct crates in
   `foundation`, exact-pinned, dual-run tested against our labeled
-  reference implementations); TLS via rustls is next. Every parser
+  reference implementations); TLS via rustls is step 2, currently
+  a quarantined prototype (`crates/tls-rustls`, excluded from the
+  workspace, not in the shipped dependency tree). Every parser
   (fonts, images, ZIP, TLS, X.509, DNS-SD) is still ours, written
   from the spec and fuzzed (`crates/core/tests/fuzz_parsers.rs`).
 - Every external crate (direct + transitive, 56 total) is named at
@@ -61,14 +138,21 @@ backends (Direct3D/Vulkan) are optional acceleration, never a requirement.
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
 | External crates | few, pinned, pure Rust | 10 direct (56 with transitive), all crypto |
 
-VM numbers are indicative, not real-hardware guarantees.
-Details: `docs/PERFORMANCE.md`.
+VM numbers are indicative, not real-hardware guarantees, and the
+binary-size row is the explorer binary as measured 2026-12-13
+(before the suite/shell crates landed; each suite app is its own
+binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
-Workspace: ~120k lines of Rust, **620 tests green** as of the
-v0.1.3 pre-release (2026-12-14). Windows runs on real hardware;
-macOS runs in CI on Apple Silicon. Live detail: `docs/TRACKER.md`.
+Workspace: **49 crates, ~471k lines of Rust, 2,193 tests
+green** (measured on `main` 2026-12-16; latest published release
+is still v0.1.3, v0.2.0 in packaging prep), 425 screenshots in
+`screenshots/`, agent registry at 291 actions. The vision these
+counts serve is itemized as 296 components / 53,280 planning
+sub-tasks — a scope denominator, not a completion claim.
+Windows runs on real hardware; macOS runs in CI on Apple
+Silicon. Live detail: `docs/TRACKER.md`.
 
 | Area | Status |
 |---|---|
@@ -87,7 +171,13 @@ macOS runs in CI on Apple Silicon. Live detail: `docs/TRACKER.md`.
 | Updates/crash/session | Signed-update mechanism (no server yet), crash log, session restore |
 | Android companion | Kotlin skeleton, source only, never compiled |
 | macOS | Cocoa backend runs in CI on Apple Silicon (full tests + GUI smoke); unsigned `.app` via `packaging/macos/make-app.sh`; real-Mac Retina/Gatekeeper/Finder checks pending |
-| Code signing, store packaging, license | Undecided / pending |
+| Suite apps (17 standalone apps, see crate map) | In tree on shared engine, screenshot-verified Light/Dark/Glass (`screenshots/apps/`); depth varies by app, not yet a daily-driver suite on real hardware |
+| Shell layer + Settings/Control Panel | In tree (taskbar/launcher/notifications/quick settings/search/widgets/wm, lock/login previews); VM/screenshot-verified, not a replacement session on real hardware yet |
+| Agent semantic API | Registry 291 actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
+| Distro spin + installer | Debian live-ISO prototype, CI-built/QEMU boot-tested; installer prototype is dry-run only, never writes disks (`docs/DISTRO.md`) |
+| Compatibility (Proton/Wine/VM) | Detection + dry-run launch/seamless-VM plans (`crabby-compat`); no real Proton/Wine/VM launch verified yet |
+| Rust kernel | Quarantined research (`research/kernel`, excluded from workspace); long-term, not a shipped OS |
+| Code signing, store packaging, license | Unsigned builds; signing undecided / pending |
 
 Live status: `docs/TRACKER.md`. Plan: `docs/PLAN.md`.
 Spec: `docs/spec/BLUEPRINT.md`, `docs/spec/FEATURES.md`.
