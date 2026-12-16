@@ -19,6 +19,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -393,8 +395,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -414,7 +416,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.controller.phase == LockPhase::UnlockedDemo {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
     }
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -436,10 +438,10 @@ fn draw_lock_panel(
     w: f32,
     h: f32,
     pal: &Pal,
-    glass: bool,
+    _glass: bool,
 ) {
     let card = Rect::new(x, y, w, h);
-    chrome::card(p, card, pal, glass);
+    overlay_style::panel(p, card, app.kind, pal);
     let ts = app.a11y.text_scale();
     let cx = x + w / 2.0;
     // Preview chip, top-left.
@@ -450,15 +452,16 @@ fn draw_lock_panel(
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
     let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
-    p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
-    p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
+    // Solid preview chip: unmissable, fail-closed honesty.
+    p.rounded_rect_gradient(chip, 11.0, chrome::hex(0xf47b3a), chrome::hex(0xd94f16));
+    p.border(chip, 11.0, 1.0, Color::WHITE.with_alpha(90));
     text.draw_center(
         p,
         chip_label,
         chip.x() + cw / 2.0,
         y + 27.0,
         11.0,
-        CRAB,
+        Color::WHITE,
         true,
     );
     // 12/24h toggle, top-right.
@@ -482,8 +485,8 @@ fn draw_lock_panel(
         p,
         &format_time(&local, app.hour12, false),
         cx,
-        y + 84.0,
-        58.0 * ts,
+        y + 92.0,
+        72.0 * ts,
         pal.ink,
         true,
     );
@@ -509,10 +512,8 @@ fn draw_lock_panel(
     // Avatar, name, hint.
     let user = app.controller.current_user().cloned();
     if let Some(user) = &user {
-        let center = Point::new(cx, y + 176.0);
-        p.circle(center, 30.0, chrome::hex(0x10243e));
-        p.circle_border(center, 30.0, 2.0, CRAB);
-        text.draw_center(p, &user.initials(), cx, y + 184.0, 20.0, Color::WHITE, true);
+        let center = Point::new(cx, y + 178.0);
+        overlay_style::avatar(text, p, center, 32.0, &user.initials());
         text.draw_center(
             p,
             &user.display_name,
@@ -527,8 +528,15 @@ fn draw_lock_panel(
 
     // Credential field (opaque in every theme).
     let field = Rect::new(cx - 180.0, y + 264.0, 360.0, 48.0);
-    p.rounded_rect(field, 10.0, pal.paper);
-    p.border(field, 10.0, 1.6, CRAB);
+    p.shadow(
+        field,
+        14.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(50),
+    );
+    p.rounded_rect(field, 14.0, pal.paper);
+    p.border(field, 14.0, 1.6, CRAB);
     // Lock mark: shackle + body.
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
@@ -770,7 +778,7 @@ fn draw_side_cards(
     // Notifications.
     let notif_h = 196.0;
     let card = Rect::new(x, y, w, notif_h);
-    chrome::card(p, card, pal, glass);
+    overlay_style::card(p, card, pal, glass, false, false);
     chrome::heading(text, p, "Notifications", x + 16.0, y + 28.0, pal);
     text.draw(
         p,
@@ -889,7 +897,7 @@ fn draw_side_cards(
     let media_y = y + notif_h + 12.0;
     let media_h = 150.0;
     let card = Rect::new(x, media_y, w, media_h);
-    chrome::card(p, card, pal, glass);
+    overlay_style::card(p, card, pal, glass, false, false);
     chrome::heading(text, p, "Media", x + 16.0, media_y + 28.0, pal);
     if !app.policy.show_media_controls {
         text.draw(
@@ -1047,7 +1055,7 @@ fn draw_side_cards(
     let sy = media_y + media_h + 12.0;
     let sh = y + h - sy;
     let card = Rect::new(x, sy, w, sh);
-    chrome::card(p, card, pal, glass);
+    overlay_style::card(p, card, pal, glass, false, false);
     let col_w = (w - 48.0) / 2.0;
     chrome::heading(text, p, "System status", x + 16.0, sy + 28.0, pal);
     // Battery bar + label.

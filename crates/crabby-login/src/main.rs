@@ -23,6 +23,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -442,8 +444,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -466,7 +468,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.power.phase != PowerPhase::Idle {
         draw_power_dialog(app, text, &mut p, w, h);
     }
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -488,10 +490,10 @@ fn draw_greeter_panel(
     w: f32,
     h: f32,
     pal: &Pal,
-    glass: bool,
+    _glass: bool,
 ) {
     let card = Rect::new(x, y, w, h);
-    chrome::card(p, card, pal, glass);
+    overlay_style::panel(p, card, app.kind, pal);
     let ts = app.a11y.text_scale();
     let cx = x + w / 2.0;
     let chip_label = if app.demo {
@@ -501,15 +503,16 @@ fn draw_greeter_panel(
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
     let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
-    p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
-    p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
+    // Solid preview chip: unmissable, fail-closed honesty.
+    p.rounded_rect_gradient(chip, 11.0, chrome::hex(0xf47b3a), chrome::hex(0xd94f16));
+    p.border(chip, 11.0, 1.0, Color::WHITE.with_alpha(90));
     text.draw_center(
         p,
         chip_label,
         chip.x() + cw / 2.0,
         y + 27.0,
         11.0,
-        CRAB,
+        Color::WHITE,
         true,
     );
     let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
@@ -531,8 +534,8 @@ fn draw_greeter_panel(
         p,
         &format_time(&local, app.hour12, false),
         cx,
-        y + 82.0,
-        54.0 * ts,
+        y + 90.0,
+        68.0 * ts,
         pal.ink,
         true,
     );
@@ -556,10 +559,8 @@ fn draw_greeter_panel(
     );
 
     if let Some(user) = app.controller.current_user().cloned() {
-        let center = Point::new(cx, y + 166.0);
-        p.circle(center, 28.0, chrome::hex(0x10243e));
-        p.circle_border(center, 28.0, 2.0, CRAB);
-        text.draw_center(p, &user.initials(), cx, y + 174.0, 19.0, Color::WHITE, true);
+        let center = Point::new(cx, y + 168.0);
+        overlay_style::avatar(text, p, center, 30.0, &user.initials());
         text.draw_center(
             p,
             &user.display_name,
@@ -588,8 +589,15 @@ fn draw_greeter_panel(
 
     // Credential field: opaque in every theme.
     let field = Rect::new(cx - 180.0, y + 252.0, 360.0, 48.0);
-    p.rounded_rect(field, 10.0, pal.paper);
-    p.border(field, 10.0, 1.6, CRAB);
+    p.shadow(
+        field,
+        14.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(50),
+    );
+    p.rounded_rect(field, 14.0, pal.paper);
+    p.border(field, 14.0, 1.6, CRAB);
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
     p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);

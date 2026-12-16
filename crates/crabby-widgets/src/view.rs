@@ -50,21 +50,34 @@ pub fn draw_card(
     hits: &mut Hits,
 ) {
     let glass = kind == ThemeKind::Glass;
-    chrome::card(p, rect, pal, glass);
-    if ctx.selected {
-        p.border(rect, 10.0, 1.8, CRAB);
-    }
+    crate::overlay_style::card(p, rect, pal, glass, ctx.selected, rect.contains(ctx.hover));
     // Whole card selects (registered first; controls pushed
     // later win because Hits is topmost-last).
     hits.push(rect, format!("card:{}", widget.id));
 
     let (x, y, w, h) = (rect.x(), rect.y(), rect.width(), rect.height());
-    // Header: icon + title, edit controls on the right.
+    // Header: gradient icon tile + title, edit controls right.
+    let tile_color = match widget.kind {
+        WidgetKind::Clock => chrome::hex(0x2e6fb8),
+        WidgetKind::Calendar => chrome::hex(0xd94f16),
+        WidgetKind::Weather => chrome::hex(0xe8a33d),
+        WidgetKind::System => chrome::hex(0x0e7c86),
+        WidgetKind::Notes => chrome::hex(0xb26a00),
+        WidgetKind::Media => chrome::hex(0x7a4fa3),
+        WidgetKind::Battery => chrome::hex(0x1f7a4d),
+        WidgetKind::Network => chrome::hex(0x2e6fb8),
+    };
+    crate::overlay_style::icon_tile(
+        p,
+        Point::new(x + 22.0, y + HEADER_H / 2.0 + 1.0),
+        24.0,
+        tile_color,
+    );
     draw_icon(
         p,
         widget.kind,
         Point::new(x + 22.0, y + HEADER_H / 2.0 + 1.0),
-        CRAB,
+        Color::WHITE,
         pal,
     );
     let controls_w = if ctx.edit_mode { 196.0 } else { 0.0 };

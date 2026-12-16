@@ -19,6 +19,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -448,8 +450,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.visible.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -458,6 +460,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
         &mut app.hits,
+    );
+    overlay_style::panel(
+        &mut p,
+        Rect::new(
+            8.0,
+            TITLE_H + 2.0,
+            w - 16.0,
+            h - STATUS_H - TASKBAR_H - TITLE_H - 4.0,
+        ),
+        app.kind,
+        &pal,
     );
     draw_toolbar(app, text, &mut p, w, &pal);
     let chips_y = TITLE_H + 64.0;
@@ -530,7 +543,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     draw_detail(app, text, &mut p, w, h, &pal, glass);
     draw_taskbar(app, text, &mut p, w, h, &pal);
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -546,8 +559,15 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
     let y = TITLE_H + 12.0;
     // Search field (always focused: typing goes here).
     let field = Rect::new(16.0, y, 430.0, 40.0);
-    p.rounded_rect(field, 10.0, pal.field);
-    p.border(field, 10.0, 1.6, CRAB);
+    p.shadow(
+        field,
+        20.0,
+        Point::new(0.0, 2.0),
+        8.0,
+        Color::BLACK.with_alpha(28),
+    );
+    p.rounded_rect(field, 20.0, pal.field);
+    p.border(field, 20.0, 1.6, CRAB);
     crabby_suite_ui::icons::draw_glyph(
         p,
         IconGlyph::Search,
@@ -683,31 +703,13 @@ fn draw_tile(
 ) {
     let selected = app.selected.as_deref() == Some(entry.id.as_str());
     let hover = r.contains(app.hover);
-    if glass {
-        p.glass_panel(r, 10.0, if selected { pal.card_sel } else { pal.card }, 7.0);
-    } else {
-        p.rounded_rect(
-            r,
-            10.0,
-            if selected || hover {
-                pal.card_sel
-            } else {
-                pal.card
-            },
-        );
-    }
-    p.border(
-        r,
-        10.0,
-        if selected { 1.8 } else { 1.0 },
-        if selected { CRAB } else { pal.border },
-    );
+    overlay_style::card(p, r, pal, glass, selected, hover);
     draw_app_icon(
         text,
         p,
         entry,
-        Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0 - 14.0),
-        40.0,
+        Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0 - 15.0),
+        44.0,
     );
     let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
     text.draw_center(
@@ -886,7 +888,7 @@ fn draw_filtered(
         app.selected = Some(entries[0].id.clone());
     }
     let panel = Rect::new(gx - 8.0, y, gw + 16.0, h);
-    chrome::card(p, panel, pal, glass);
+    overlay_style::card(p, panel, pal, glass, false, false);
     let title = if app.query.trim().is_empty() {
         format!("{} ({})", app.section.label(), entries.len())
     } else {
@@ -933,7 +935,7 @@ fn draw_windows_home(
 ) {
     let left_w = w * 0.60;
     let panel = Rect::new(x, y, left_w, h);
-    chrome::card(p, panel, pal, glass);
+    overlay_style::card(p, panel, pal, glass, false, false);
     chrome::heading(text, p, "Pinned", x + 18.0, y + 28.0, pal);
     text.draw_right(
         p,
@@ -1008,7 +1010,7 @@ fn draw_windows_home(
     let rx = x + left_w + 16.0;
     let rw = x + w - rx;
     let rpanel = Rect::new(rx, y, rw, h);
-    chrome::card(p, rpanel, pal, glass);
+    overlay_style::card(p, rpanel, pal, glass, false, false);
     chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
     let all: Vec<AppEntry> = app.registry.all_sorted().into_iter().cloned().collect();
     let row_h = 35.0;
@@ -1274,7 +1276,7 @@ fn draw_closed(
     glass: bool,
 ) {
     let panel = Rect::new(x, y, w, h);
-    chrome::card(p, panel, pal, glass);
+    overlay_style::card(p, panel, pal, glass, false, false);
     chrome::crab_mark(p, Point::new(x + w / 2.0, y + h / 2.0 - 56.0), 44.0, CRAB);
     text.draw_center(
         p,
@@ -1310,7 +1312,7 @@ fn draw_detail(
 ) {
     let y = h - STATUS_H - TASKBAR_H - DETAIL_H - 8.0;
     let panel = Rect::new(16.0, y, w - 32.0, DETAIL_H);
-    chrome::card(p, panel, pal, glass);
+    overlay_style::card(p, panel, pal, glass, false, false);
     let Some(entry) = app
         .selected
         .as_ref()
@@ -1440,19 +1442,35 @@ fn draw_start_glyph(p: &mut Painter, style: StartStyle, c: Point, s: f32, color:
     }
 }
 
-fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _pal: &Pal) {
     let y = h - STATUS_H - TASKBAR_H;
-    p.fill_rect(
-        Rect::new(0.0, y, w, TASKBAR_H),
-        if app.kind == ThemeKind::Glass {
-            chrome::hex(0x10243e)
-        } else {
-            pal.chrome
-        },
+    // Floating dock over the wallpaper.
+    let dock = Rect::new(12.0, y + 3.0, w - 24.0, TASKBAR_H - 6.0);
+    p.shadow(
+        dock,
+        16.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(90),
     );
-    p.fill_rect(Rect::new(0.0, y, w, 2.0), CRAB);
+    if app.kind == ThemeKind::Glass {
+        p.glass_panel(
+            dock,
+            16.0,
+            Color::rgb(0x10, 0x24, 0x3e).with_alpha(170),
+            9.0,
+        );
+    } else {
+        p.rounded_rect_gradient(dock, 16.0, chrome::hex(0x173350), chrome::hex(0x0d2036));
+    }
+    p.border(dock, 16.0, 1.0, Color::WHITE.with_alpha(52));
+    p.rounded_rect(
+        Rect::new(dock.x() + 26.0, dock.y() - 1.5, 54.0, 3.0),
+        1.5,
+        CRAB,
+    );
     // Start button: glyph follows the chosen style.
-    let start = Rect::new(12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
+    let start = Rect::new(20.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
     p.rounded_rect(
         start,
         9.0,
@@ -1506,7 +1524,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     text.draw_right(
         p,
         &right,
-        w - 16.0,
+        w - 28.0,
         y + TASKBAR_H / 2.0 + 5.0,
         12.5,
         Color::WHITE.with_alpha(180),

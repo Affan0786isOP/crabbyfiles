@@ -17,6 +17,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
@@ -590,7 +592,15 @@ fn draw_canvas(
         .cloned()
         .expect("workspace");
     // Bezel + label bar.
-    p.rounded_rect(outer, 14.0, chrome::hex(0x0d1c30));
+    p.shadow(
+        outer,
+        18.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(90),
+    );
+    p.rounded_rect_gradient(outer, 18.0, chrome::hex(0x16304e), chrome::hex(0x0a1a2e));
+    p.border(outer, 18.0, 1.0, Color::WHITE.with_alpha(48));
     let label = format!(
         "{} · {} · {} · {}x{} @{}%",
         primary.name,
@@ -633,13 +643,24 @@ fn draw_canvas(
         outer.height() - 42.0,
     );
     // Desktop backdrop inside the bezel.
-    if glass {
-        p.rounded_rect_gradient(inner, 8.0, chrome::hex(0x24466e), chrome::hex(0x12263f));
-    } else if app.kind == ThemeKind::Dark {
-        p.rounded_rect(inner, 8.0, chrome::hex(0x162c47));
-    } else {
-        p.rounded_rect(inner, 8.0, chrome::hex(0xe9e0cb));
-    }
+    // Desktop wallpaper inside the bezel, every theme.
+    p.rounded_rect_gradient(inner, 12.0, chrome::hex(0x1d4e6e), chrome::hex(0x0e2c47));
+    p.circle(
+        Point::new(
+            inner.x() + inner.width() * 0.92,
+            inner.y() + inner.height() * 1.02,
+        ),
+        inner.width() * 0.42,
+        CRAB.with_alpha(30),
+    );
+    p.circle(
+        Point::new(
+            inner.x() + inner.width() * 0.06,
+            inner.y() - inner.height() * 0.08,
+        ),
+        inner.width() * 0.40,
+        Color::rgb(0x1f, 0x9d, 0x8b).with_alpha(30),
+    );
     // Windows in z-order, visible on this monitor only.
     let ids = app.wm.z_order.clone();
     for id in ids {
@@ -655,8 +676,26 @@ fn draw_canvas(
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, glass: bool) {
-    let r = Rect::new(0.0, TITLE_H, SIDEBAR_W, h - TITLE_H - STATUS_H);
-    chrome::panel(p, r, pal.sidebar, glass);
+    let r = Rect::new(
+        10.0,
+        TITLE_H + 8.0,
+        SIDEBAR_W - 16.0,
+        h - TITLE_H - STATUS_H - 16.0,
+    );
+    p.shadow(
+        r,
+        20.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(90),
+    );
+    if glass {
+        p.glass_panel(r, 20.0, Color::rgb(0x14, 0x2c, 0x4c).with_alpha(160), 9.0);
+    } else {
+        p.rounded_rect_gradient(r, 20.0, chrome::hex(0x173350), chrome::hex(0x0d2036));
+    }
+    p.border(r, 20.0, 1.0, Color::WHITE.with_alpha(48));
+    p.rounded_rect(Rect::new(r.x() + 22.0, r.y() - 1.5, 44.0, 3.0), 1.5, CRAB);
     let x = 16.0;
     let w = SIDEBAR_W - 32.0;
     let mut y = TITLE_H + 16.0;
@@ -912,7 +951,7 @@ fn draw_overview(app: &mut App, text: &Text, p: &mut Painter, area: Rect, pal: &
         let cx = area.x() + (i % cols) as f32 * (cw + gap);
         let cy = area.y() + (i / cols) as f32 * (ch + gap);
         let card = Rect::new(cx, cy, cw, ch);
-        chrome::card(p, card, pal, glass);
+        overlay_style::card(p, card, pal, glass, false, false);
         let is_active = ws.id == app.active_workspace();
         text.draw_bold(p, &ws.name, cx + 16.0, cy + 28.0, 15.0, pal.ink);
         let sub = format!(
@@ -923,20 +962,18 @@ fn draw_overview(app: &mut App, text: &Text, p: &mut Painter, area: Rect, pal: &
         );
         text.draw_right(p, &sub, cx + cw - 16.0, cy + 28.0, 12.0, pal.muted, false);
         if is_active {
-            p.border(card, 10.0, 2.2, CRAB);
+            p.border(card, 16.0, 2.2, CRAB);
         }
         // Mini preview against the monitor those windows live on.
         let preview = Rect::new(cx + 14.0, cy + 42.0, cw - 28.0, ch - 56.0);
-        p.rounded_rect(
-            preview,
-            8.0,
-            if glass {
-                chrome::hex(0x1a3049)
-            } else if app.kind == ThemeKind::Dark {
-                chrome::hex(0x162c47)
-            } else {
-                chrome::hex(0xe9e0cb)
-            },
+        p.rounded_rect_gradient(preview, 12.0, chrome::hex(0x1d4e6e), chrome::hex(0x0e2c47));
+        p.circle(
+            Point::new(
+                preview.x() + preview.width() * 0.92,
+                preview.y() + preview.height() * 1.02,
+            ),
+            preview.width() * 0.42,
+            CRAB.with_alpha(30),
         );
         let wins: Vec<Window> = app
             .wm
@@ -990,13 +1027,14 @@ fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     // Opaque switcher panel in every theme.
     p.shadow(
         panel,
-        16.0,
-        Point::new(0.0, 8.0),
-        18.0,
-        Color::BLACK.with_alpha(90),
+        22.0,
+        Point::new(0.0, 16.0),
+        36.0,
+        Color::BLACK.with_alpha(120),
     );
-    p.rounded_rect(panel, 16.0, chrome::hex(0x10243e));
-    p.border(panel, 16.0, 1.0, Color::WHITE.with_alpha(60));
+    p.rounded_rect_gradient(panel, 22.0, chrome::hex(0x1a3656), chrome::hex(0x0d2036));
+    p.border(panel, 22.0, 1.0, Color::WHITE.with_alpha(64));
+    p.rounded_rect(Rect::new(px + 24.0, py - 1.5, 50.0, 3.0), 1.5, CRAB);
     text.draw_bold(p, "Switch window", px + 18.0, py + 30.0, 15.0, Color::WHITE);
     text.draw_right(
         p,
@@ -1028,8 +1066,12 @@ fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             p.border(tile, 12.0, 2.6, CRAB);
         }
         // App glyph tile.
-        let glyph = Rect::new(tx + (tile_w - 46.0) / 2.0, ty + 14.0, 46.0, 46.0);
-        p.rounded_rect(glyph, 11.0, app_color(&win.app));
+        overlay_style::icon_tile(
+            p,
+            Point::new(tx + tile_w / 2.0, ty + 37.0),
+            46.0,
+            app_color(&win.app),
+        );
         let initial = win
             .app
             .split_whitespace()
@@ -1178,8 +1220,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let glass = app.kind == ThemeKind::Glass;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -1206,6 +1248,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 &pal,
                 glass,
                 app.view == View::Tiling,
+            );
+            // Controls sit on a card, not bare wallpaper, so
+            // labels stay readable in Light too.
+            overlay_style::card(
+                &mut p,
+                Rect::new(main_x - 6.0, main_y + main_h - 116.0, main_w + 12.0, 112.0),
+                &pal,
+                glass,
+                false,
+                false,
             );
             // Minimized strip.
             let minimized: Vec<Window> = app
@@ -1285,7 +1337,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.wm.workspaces.len(),
         app.wm.monitors.len()
     );
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,

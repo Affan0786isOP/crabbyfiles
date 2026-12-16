@@ -17,6 +17,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -515,7 +517,7 @@ fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, c
         );
         return;
     }
-    p.circle(Point::new(cx, cy), r, app_color(app_id));
+    overlay_style::icon_tile(p, Point::new(cx, cy), r * 2.0, app_color(app_id));
     let initial = app_name.chars().next().unwrap_or('?').to_string();
     text.draw_center(p, &initial, cx, cy + r * 0.38, r * 1.05, Color::WHITE, true);
 }
@@ -526,8 +528,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -536,6 +538,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
         &mut app.hits,
+    );
+    overlay_style::panel(
+        &mut p,
+        Rect::new(8.0, TITLE_H + 2.0, w - 16.0, h - STATUS_H - TITLE_H - 8.0),
+        app.kind,
+        &pal,
     );
     let tabs_y = TITLE_H + 12.0;
     chrome::tab_strip(
@@ -596,7 +604,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         2 => draw_apps(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         _ => draw_platform(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
     }
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -649,7 +657,7 @@ fn draw_inbox(
     let side_w = 292.0;
     // ---- left column: focus + summary + actions ----
     let focus_card = Rect::new(x, y, side_w, 216.0);
-    chrome::card(p, focus_card, pal, glass);
+    overlay_style::card(p, focus_card, pal, glass, false, false);
     chrome::heading(text, p, "Focus", x + 16.0, y + 30.0, pal);
     let effective = app.center.effective_focus();
     let modes = [
@@ -727,7 +735,7 @@ fn draw_inbox(
     // Summary counts.
     let sy = y + 228.0;
     let summary = Rect::new(x, sy, side_w, 118.0);
-    chrome::card(p, summary, pal, glass);
+    overlay_style::card(p, summary, pal, glass, false, false);
     chrome::heading(text, p, "Summary", x + 16.0, sy + 30.0, pal);
     let rows = [
         ("Unread", app.center.unread(now)),
@@ -791,7 +799,7 @@ fn draw_inbox(
     let dy = ay + 96.0;
     if dy + 150.0 <= y + h {
         let dcard = Rect::new(x, dy, side_w, 150.0);
-        chrome::card(p, dcard, pal, glass);
+        overlay_style::card(p, dcard, pal, glass, false, false);
         chrome::heading(text, p, "Delivery", x + 16.0, dy + 30.0, pal);
         let lines = [
             ("Banner", "shown now as a toast"),
@@ -819,7 +827,7 @@ fn draw_inbox(
     let lw = w - side_w - 16.0;
     if app.center.items().is_empty() {
         let r = Rect::new(lx, y, lw, 180.0);
-        chrome::card(p, r, pal, glass);
+        overlay_style::card(p, r, pal, glass, false, false);
         // Drawn bell: dome, clapper, slash-free (empty, not muted).
         let c = Point::new(lx + lw / 2.0, y + 62.0);
         p.circle(c, 26.0, pal.chip);
@@ -946,10 +954,14 @@ fn draw_notification_card(
     now: i64,
 ) {
     let r = Rect::new(x, y, w, h);
-    chrome::card(p, r, pal, glass);
-    if app.selected == Some(n.id) {
-        p.border(r, 10.0, 1.8, CRAB);
-    }
+    overlay_style::card(
+        p,
+        r,
+        pal,
+        glass,
+        app.selected == Some(n.id),
+        r.contains(app.hover),
+    );
     // Urgency stripe.
     p.rounded_rect(
         Rect::new(x, y + 10.0, 5.0, h - 20.0),
@@ -1105,7 +1117,7 @@ fn draw_history(
     let list_h = h - 54.0;
     if app.center.history().is_empty() {
         let r = Rect::new(x, list_y, w, 120.0);
-        chrome::card(p, r, pal, glass);
+        overlay_style::card(p, r, pal, glass, false, false);
         text.draw_center(
             p,
             "No history yet",
@@ -1134,7 +1146,7 @@ fn draw_history(
     for entry in app.center.history().to_vec() {
         if cy + row_h > list_y - 4.0 && cy < list_y + list_h {
             let r = Rect::new(x, cy, w, row_h);
-            chrome::card(p, r, pal, glass);
+            overlay_style::card(p, r, pal, glass, false, false);
             p.rounded_rect(
                 Rect::new(x, cy + 9.0, 5.0, row_h - 18.0),
                 2.5,
@@ -1227,7 +1239,7 @@ fn draw_apps(
     for perm in &perms {
         if cy + row_h > rows_y - 4.0 && cy < rows_y + list_h {
             let r = Rect::new(x, cy, w, row_h);
-            chrome::card(p, r, pal, glass);
+            overlay_style::card(p, r, pal, glass, false, false);
             avatar(
                 text,
                 p,
@@ -1298,7 +1310,7 @@ fn draw_platform(
         let summary_lines = text.wrap(bridge.summary, 12.5, w - 36.0, 2);
         let card_h = 140.0 + summary_lines.len() as f32 * 17.0;
         let r = Rect::new(x, cy, w, card_h);
-        chrome::card(p, r, pal, glass);
+        overlay_style::card(p, r, pal, glass, false, false);
         text.draw_bold(p, bridge.platform, x + 18.0, cy + 30.0, 16.0, pal.ink);
         let mech_x = x + 18.0 + text.width(bridge.platform, 16.0) + 12.0;
         text.draw(p, bridge.mechanism, mech_x, cy + 30.0, 12.5, pal.muted);
@@ -1365,13 +1377,14 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     let r = Rect::new(x, y, tw, th);
     p.shadow(
         r,
-        14.0,
-        Point::new(0.0, 5.0),
-        14.0,
-        Color::BLACK.with_alpha(70),
+        18.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(110),
     );
-    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
-    p.border(r, 14.0, 1.4, CRAB);
+    p.rounded_rect_gradient(r, 18.0, chrome::hex(0x1a3656), chrome::hex(0x0d2036));
+    p.border(r, 18.0, 1.0, Color::WHITE.with_alpha(64));
+    p.rounded_rect(Rect::new(x + 22.0, y - 1.5, 44.0, 3.0), 1.5, CRAB);
     avatar(text, p, &n.app_id, &n.app_name, x + 30.0, y + 32.0, 16.0);
     let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
     text.draw_bold(p, &app_label, x + 56.0, y + 24.0, 10.5, CRAB);

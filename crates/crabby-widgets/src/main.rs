@@ -17,6 +17,8 @@
 //! fixed UTC offset (no DST database).
 
 use crabby_suite_ui::chrome;
+
+mod overlay_style;
 mod view;
 
 use std::path::PathBuf;
@@ -513,8 +515,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -523,6 +525,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
         &mut app.hits,
+    );
+    overlay_style::panel(
+        &mut p,
+        Rect::new(8.0, TITLE_H + 2.0, w - 16.0, h - STATUS_H - TITLE_H - 8.0),
+        app.kind,
+        &pal,
     );
     draw_toolbar(app, text, &mut p, w, &pal);
 
@@ -624,7 +632,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         "Not saved: use --store PATH"
     };
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,

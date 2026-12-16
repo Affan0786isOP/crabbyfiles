@@ -18,6 +18,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -393,8 +395,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -405,14 +407,26 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut app.hits,
     );
 
-    let x = 28.0;
-    let width = w - 56.0;
+    // Floating command palette, centred over the wallpaper.
+    let width = (w - 96.0).min(1020.0);
+    let x = (w - width) / 2.0;
+    overlay_style::panel(
+        &mut p,
+        Rect::new(
+            x - 18.0,
+            TITLE_H + 4.0,
+            width + 36.0,
+            h - STATUS_H - TITLE_H - 10.0,
+        ),
+        app.kind,
+        &pal,
+    );
     let mut y = TITLE_H + 18.0;
 
     // Search field (keyboard focus is always here).
     let field = Rect::new(x, y, width, 62.0);
     if glass {
-        p.glass_panel(field, 14.0, pal.field, 7.0);
+        p.glass_panel(field, 18.0, pal.field, 7.0);
     } else {
         p.shadow(
             field,
@@ -421,9 +435,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             8.0,
             Color::BLACK.with_alpha(22),
         );
-        p.rounded_rect(field, 14.0, pal.field);
+        p.rounded_rect(field, 18.0, pal.field);
     }
-    p.border(field, 14.0, 1.8, CRAB);
+    p.border(field, 18.0, 1.8, CRAB);
     search_icon(&mut p, Point::new(x + 34.0, y + 31.0), CRAB);
     let placeholder = app.query.is_empty();
     let shown = if placeholder {
@@ -540,7 +554,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         glass,
     );
 
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -588,7 +602,7 @@ fn draw_list(
     );
     if results.is_empty() {
         let panel = Rect::new(x, y + 28.0, w, h - 28.0);
-        chrome::card(p, panel, pal, glass);
+        overlay_style::card(p, panel, pal, glass, false, false);
         let lines = text.wrap(
             "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries only appear when that provider is wired or in demo mode.",
             14.0,
@@ -625,15 +639,7 @@ fn draw_list(
         let item = &scored.item;
         let r = Rect::new(x, cy, w, row_h - 8.0);
         let selected = i == app.selected;
-        if selected {
-            p.rounded_rect(r, 11.0, pal.card_sel);
-            p.border(r, 11.0, 1.8, CRAB);
-        } else {
-            chrome::card(p, r, pal, glass);
-            if r.contains(app.hover) {
-                p.border(r, 11.0, 1.0, pal.faint);
-            }
-        }
+        overlay_style::card(p, r, pal, glass, selected, r.contains(app.hover));
         // Quick-select number for the first nine rows.
         if i < 9 {
             text.draw_center(
@@ -776,7 +782,7 @@ fn draw_preview(
         p.rounded_rect(panel, 12.0, pal.paper);
         p.border(panel, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, panel, pal, glass);
+        overlay_style::card(p, panel, pal, glass, false, false);
     }
     let Some(scored) = scored else {
         text.draw(

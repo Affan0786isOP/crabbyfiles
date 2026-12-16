@@ -20,6 +20,8 @@
 
 use crabby_suite_ui::chrome;
 
+mod overlay_style;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -701,8 +703,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.slider_rects.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
+    overlay_style::wallpaper(&mut p, w, h, app.kind);
+    overlay_style::topbar(
         text,
         &mut p,
         w,
@@ -711,6 +713,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
         &mut app.hits,
+    );
+    overlay_style::panel(
+        &mut p,
+        Rect::new(8.0, TITLE_H + 2.0, w - 16.0, h - STATUS_H - TITLE_H - 8.0),
+        app.kind,
+        &pal,
     );
     let tabs_y = TITLE_H + 12.0;
     chrome::tab_strip(
@@ -755,7 +763,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         1 => "StatusNotifierItem registry model; D-Bus transport in crabby-shell",
         _ => "Fixed UTC offset, no timezone database",
     };
-    chrome::draw_statusbar(
+    overlay_style::hintbar(
         text,
         &mut p,
         w,
@@ -798,21 +806,19 @@ fn draw_quick(
         );
         let on = app.state.get(*t);
         if on {
-            p.shadow(
-                r,
-                14.0,
-                Point::new(0.0, 2.0),
-                6.0,
-                Color::BLACK.with_alpha(24),
+            p.shadow(r, 16.0, Point::new(0.0, 5.0), 12.0, CRAB.with_alpha(90));
+            p.rounded_rect_gradient(r, 16.0, chrome::hex(0xf47b3a), chrome::hex(0xd94f16));
+            p.fill_rect(
+                Rect::new(r.x() + 16.0, r.y() + 1.0, r.width() - 32.0, 1.0),
+                Color::WHITE.with_alpha(120),
             );
-            p.rounded_rect(r, 14.0, CRAB);
         } else {
-            chrome::card(p, r, pal, glass);
+            overlay_style::card(p, r, pal, glass, false, r.contains(app.hover));
         }
         if r.contains(app.hover) {
             p.border(
                 r,
-                14.0,
+                16.0,
                 1.6,
                 if on {
                     Color::WHITE.with_alpha(160)
@@ -880,7 +886,7 @@ fn draw_quick(
     // Sliders card.
     let sy = y + tile_h * 2.0 + gap + 16.0;
     let sliders = Rect::new(x, sy, left_w, 158.0);
-    chrome::card(p, sliders, pal, glass);
+    overlay_style::card(p, sliders, pal, glass, false, false);
     chrome::heading(text, p, "Brightness and volume", x + 18.0, sy + 30.0, pal);
     for (i, s) in [Slider::Brightness, Slider::Volume].iter().enumerate() {
         let ry = sy + 54.0 + i as f32 * 50.0;
@@ -905,9 +911,19 @@ fn draw_quick(
         p.rounded_rect(bar, 5.0, pal.chip);
         let fill_w = bar.width() * value as f32 / 100.0;
         if fill_w > 8.0 {
-            p.rounded_rect(Rect::new(bar.x(), bar.y(), fill_w, 10.0), 5.0, CRAB);
+            p.rounded_rect_gradient(
+                Rect::new(bar.x(), bar.y(), fill_w, 10.0),
+                5.0,
+                chrome::hex(0xf47b3a),
+                chrome::hex(0xd94f16),
+            );
         }
         let knob_x = bar.x() + fill_w;
+        p.circle(
+            Point::new(knob_x, bar.y() + 7.0),
+            11.0,
+            Color::BLACK.with_alpha(60),
+        );
         p.circle(Point::new(knob_x, bar.y() + 5.0), 11.0, Color::WHITE);
         p.circle_border(Point::new(knob_x, bar.y() + 5.0), 11.0, 1.4, pal.border);
         app.slider_rects.push((*s, track));
@@ -945,7 +961,7 @@ fn draw_quick(
     let by = sy + 158.0 + 16.0;
     let bh = (y + h - by).max(120.0);
     let card = Rect::new(x, by, left_w, bh);
-    chrome::card(p, card, pal, glass);
+    overlay_style::card(p, card, pal, glass, false, false);
     chrome::heading(
         text,
         p,
@@ -1076,7 +1092,7 @@ fn draw_quick(
     // Right: live readouts.
     let readout_h = 322.0;
     let rc = Rect::new(right_x, y, right_w, readout_h);
-    chrome::card(p, rc, pal, glass);
+    overlay_style::card(p, rc, pal, glass, false, false);
     chrome::heading(
         text,
         p,
@@ -1127,7 +1143,7 @@ fn draw_quick(
     let ay = y + readout_h + 16.0;
     let ah = y + h - ay;
     let ac = Rect::new(right_x, ay, right_w, ah);
-    chrome::card(p, ac, pal, glass);
+    overlay_style::card(p, ac, pal, glass, false, false);
     chrome::heading(
         text,
         p,
@@ -1312,7 +1328,7 @@ fn draw_tray(
 
     // Registry list.
     let list = Rect::new(x, cy, left_w, ch);
-    chrome::card(p, list, pal, glass);
+    overlay_style::card(p, list, pal, glass, false, false);
     chrome::heading(
         text,
         p,
@@ -1394,7 +1410,7 @@ fn draw_tray(
     // Detail + actions + design notes.
     let detail_h = (ch * 0.62).min(396.0);
     let dc = Rect::new(right_x, cy, right_w, detail_h);
-    chrome::card(p, dc, pal, glass);
+    overlay_style::card(p, dc, pal, glass, false, false);
     chrome::heading(text, p, "Selected item", right_x + 18.0, cy + 30.0, pal);
     if let Some(item) = app.selected_item().cloned() {
         tray_glyph(
@@ -1489,7 +1505,7 @@ fn draw_tray(
 
     let ny = cy + detail_h + 16.0;
     let nc = Rect::new(right_x, ny, right_w, cy + ch - ny);
-    chrome::card(p, nc, pal, glass);
+    overlay_style::card(p, nc, pal, glass, false, false);
     chrome::heading(
         text,
         p,
@@ -1736,7 +1752,7 @@ fn draw_calendar(
     // Right: selected day agenda.
     let agenda_h = (h * 0.52).min(340.0);
     let ac = Rect::new(right_x, y, right_w, agenda_h);
-    chrome::card(p, ac, pal, glass);
+    overlay_style::card(p, ac, pal, glass, false, false);
     let (sy, sm, sd) = app.selected_day;
     let sel_wd = crabby_quicksettings::weekday(sy, sm, sd);
     chrome::heading(
@@ -1803,7 +1819,7 @@ fn draw_calendar(
     // Right: clock details.
     let dy = y + agenda_h + 16.0;
     let dc = Rect::new(right_x, dy, right_w, y + h - dy);
-    chrome::card(p, dc, pal, glass);
+    overlay_style::card(p, dc, pal, glass, false, false);
     chrome::heading(text, p, "Clock details", right_x + 18.0, dy + 30.0, pal);
     let offset_label = {
         let sign = if app.offset_min < 0 { "-" } else { "+" };
