@@ -28,6 +28,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crabby_store::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -50,18 +51,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -586,8 +595,14 @@ fn draw_crab(p: &mut Painter, cx: f32, cy: f32, s: f32, bg: Color) {
 // ------------------------------------------------------------------ layout
 
 const NAV_W: f32 = 204.0;
-const TOP_H: f32 = 54.0;
-const STATUS_H: f32 = 30.0;
+/// Density-scaled (was const 54.0 at 100%).
+fn top_h() -> f32 {
+    54.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+}
+/// Density-scaled (was const 30.0 at 100%).
+fn status_h() -> f32 {
+    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 
 struct Layout {
     nav_items: Vec<(View, Rect)>,
@@ -607,7 +622,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     {
         nav_items.push((
             *view,
-            Rect::new(10.0, TOP_H + 14.0 + i as f32 * 42.0, NAV_W - 20.0, 36.0),
+            Rect::new(10.0, top_h() + 14.0 + i as f32 * 42.0, NAV_W - 20.0, 36.0),
         ));
     }
     let search = Rect::new(w - 316.0, 11.0, 300.0, 32.0);
@@ -619,19 +634,19 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
-        back = Some(Rect::new(cx, TOP_H + 14.0, 86.0, 32.0));
-        detail_action = Some(Rect::new(cx + 128.0, TOP_H + 158.0, 168.0, 38.0));
-        detail_uninstall = Some(Rect::new(cx + 308.0, TOP_H + 158.0, 128.0, 38.0));
+        back = Some(Rect::new(cx, top_h() + 14.0, 86.0, 32.0));
+        detail_action = Some(Rect::new(cx + 128.0, top_h() + 158.0, 168.0, 38.0));
+        detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
         let card_w = (cw - gap * (cols as f32 - 1.0)) / cols as f32;
         let card_h = 154.0;
-        let top = TOP_H + 14.0 + 108.0 + 16.0;
+        let top = top_h() + 14.0 + 108.0 + 16.0;
         for (i, entry) in app.visible().iter().enumerate() {
             let x = cx + (i % cols) as f32 * (card_w + gap);
             let y = top + (i / cols) as f32 * (card_h + gap);
-            if y + card_h > h - STATUS_H {
+            if y + card_h > h - status_h() {
                 break;
             }
             let card = Rect::new(x, y, card_w, card_h);
@@ -641,12 +656,12 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     } else {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
-            check_updates = Some(Rect::new(cx + cw - 176.0, TOP_H + 12.0, 176.0, 34.0));
+            check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
         }
-        let top = TOP_H + 14.0 + 44.0;
+        let top = top_h() + 14.0 + 44.0;
         for (i, entry) in app.visible().iter().enumerate() {
             let y = top + i as f32 * 78.0;
-            if y + 66.0 > h - STATUS_H {
+            if y + 66.0 > h - status_h() {
                 break;
             }
             let card = Rect::new(cx, y, cw, 66.0);
@@ -691,29 +706,22 @@ fn draw_button(
     hover: Point,
 ) {
     let hovered = rect.contains(hover);
-    let (fill, fg) = if primary {
-        (
-            if hovered {
-                theme.accent.lerp(Color::WHITE, 0.12)
-            } else {
-                theme.accent
-            },
-            theme.accent_text,
-        )
+    let pal = suite::palette(theme.kind);
+    let style = if primary {
+        suite::Btn::Accent
     } else {
-        (
-            if hovered {
-                theme.control_hover
-            } else {
-                theme.control
-            },
-            theme.text,
-        )
+        suite::Btn::Normal
     };
-    p.rounded_rect(rect, 6.0, fill);
-    if !primary {
-        p.border(rect, 6.0, 1.0, theme.border);
-    }
+    let (fg, _) = suite::button_surface(
+        p,
+        rect,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hovered,
+            ..Default::default()
+        },
+    );
     text.draw_center(
         p,
         label,
@@ -774,8 +782,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let lay = layout(app, w, h);
 
     // --- top bar (navy brand band, Windows-familiar chrome below)
-    p.fill_rect(Rect::new(0.0, 0.0, w, TOP_H), NAVY);
-    draw_crab(&mut p, 34.0, TOP_H / 2.0 + 2.0, 26.0, NAVY);
+    p.fill_rect(Rect::new(0.0, 0.0, w, top_h()), NAVY);
+    draw_crab(&mut p, 34.0, top_h() / 2.0 + 2.0, 26.0, NAVY);
     text.draw(&mut p, "Crabby Store", 66.0, 35.0, 19.0, PAPER);
     text.draw(
         &mut p,
@@ -808,7 +816,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // --- left nav
     p.fill_rect(
-        Rect::new(0.0, TOP_H, NAV_W, h - TOP_H - STATUS_H),
+        Rect::new(0.0, top_h(), NAV_W, h - top_h() - status_h()),
         if theme.is_glass() {
             theme.surface
         } else {
@@ -816,7 +824,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         },
     );
     p.fill_rect(
-        Rect::new(NAV_W - 1.0, TOP_H, 1.0, h - TOP_H - STATUS_H),
+        Rect::new(NAV_W - 1.0, top_h(), 1.0, h - top_h() - status_h()),
         theme.border,
     );
     let nav_labels = [
@@ -826,16 +834,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     ];
     for ((view, rect), (_, label)) in lay.nav_items.iter().zip(nav_labels.iter()) {
         let active = app.view == *view || (app.view == View::Detail && *view == View::Home);
-        if active {
-            p.rounded_rect(*rect, 6.0, theme.surface_selected);
-            p.rounded_rect(
-                Rect::new(rect.origin.x, rect.origin.y + 8.0, 3.0, 20.0),
-                1.5,
-                CRAB,
-            );
-        } else if rect.contains(app.hover) {
-            p.rounded_rect(*rect, 6.0, theme.surface_hover);
-        }
+        suite::list_row(
+            &mut p,
+            *rect,
+            &suite::palette(theme.kind),
+            rect.contains(app.hover),
+            active,
+        );
         text.draw(
             &mut p,
             label,
@@ -852,7 +857,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         }
     }
     // nav footer: honest source label
-    let foot_y = h - STATUS_H - 74.0;
+    let foot_y = h - status_h() - 74.0;
     for (i, line) in text
         .wrap(&app.catalog.source_label, 11.5, NAV_W - 28.0, 3)
         .iter()
@@ -878,8 +883,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 
     // --- status bar
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), theme.surface);
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), theme.border);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), theme.surface);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), theme.border);
     text.draw(&mut p, &app.status, 14.0, h - 10.0, 12.0, theme.text_muted);
     text.draw_right(
         &mut p,
@@ -894,7 +899,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32) {
     let theme = &app.theme;
     // hero band
-    let hero = Rect::new(cx, TOP_H + 14.0, cw, 108.0);
+    let hero = Rect::new(cx, top_h() + 14.0, cw, 108.0);
     p.rounded_rect_gradient(hero, 10.0, NAVY, NAVY_DEEP);
     draw_crab(p, cx + cw - 74.0, hero.origin.y + 56.0, 54.0, NAVY);
     text.draw(
@@ -1011,7 +1016,7 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             p,
             "No suite apps match your search.",
             cx + 4.0,
-            TOP_H + 170.0,
+            top_h() + 170.0,
             14.0,
             theme.text_muted,
         );
@@ -1031,7 +1036,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         ),
         _ => ("Library", "Nothing installed yet."),
     };
-    text.draw(p, title, cx, TOP_H + 40.0, 22.0, theme.text);
+    text.draw(p, title, cx, top_h() + 40.0, 22.0, theme.text);
     if let Some(btn) = lay.check_updates {
         draw_button(
             p,
@@ -1048,7 +1053,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         );
     }
     if lay.cards.is_empty() {
-        text.draw(p, empty, cx, TOP_H + 84.0, 13.5, theme.text_muted);
+        text.draw(p, empty, cx, top_h() + 84.0, 13.5, theme.text_muted);
     }
     for (id, card, btn) in &lay.cards {
         let Some(entry) = app.catalog.get(id) else {
@@ -1106,7 +1111,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         draw_button(p, text, theme, back, "< Back", false, app.hover);
     }
     // header card (opaque even in Glass)
-    let header = Rect::new(cx, TOP_H + 58.0, cw, 150.0);
+    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
     p.rounded_rect(header, 12.0, theme.dialog_card());
     p.border(header, 12.0, 1.0, theme.border);
     let tile = Rect::new(cx + 24.0, header.origin.y + 24.0, 80.0, 80.0);
@@ -1214,7 +1219,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         252.0,
         240.0,
     );
-    if facts.origin.y + facts.size.height < h - STATUS_H {
+    if facts.origin.y + facts.size.height < h - status_h() {
         p.rounded_rect(facts, 10.0, theme.dialog_card());
         p.border(facts, 10.0, 1.0, theme.border);
         let rows = [
@@ -1337,7 +1342,7 @@ fn demo_manifest() -> Manifest {
 }
 
 fn print_once() {
-    let app = App::new(Theme::light());
+    let app = App::new(suite::theme_for(ThemeKind::Light));
     println!("Crabby Store — {}", app.catalog.source_label);
     for entry in &app.catalog.apps {
         let state = app.store.state(&entry.id);
@@ -1361,7 +1366,7 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
-    let app = App::new(Theme::light());
+    let app = App::new(suite::theme_for(ThemeKind::Light));
     let mut installed: Vec<(String, Version)> = app
         .store
         .installed()
@@ -1726,7 +1731,7 @@ fn main() {
                             manifest.generated_at,
                             manifest.entries.len()
                         );
-                        let app = App::new(Theme::light());
+                        let app = App::new(suite::theme_for(ThemeKind::Light));
                         let installed: Vec<(String, Version)> = app
                             .store
                             .installed()
@@ -1764,9 +1769,9 @@ fn main() {
     }
 
     let theme = match theme_kind {
-        ThemeKind::Light => Theme::light(),
-        ThemeKind::Dark => Theme::dark(),
-        ThemeKind::Glass => Theme::glass(),
+        ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+        ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
     let mut app = App::new(theme);
     app.view = start_view;

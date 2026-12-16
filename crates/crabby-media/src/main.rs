@@ -29,6 +29,7 @@ use crabby_media::{
     format_duration, AudioOutput, Library, MediaKind, PlaybackState, Player, Playlist, Query,
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
 };
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -49,18 +50,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -188,9 +197,9 @@ impl App {
             (lib, Vec::new(), false, status)
         };
         let theme = match kind {
-            ThemeKind::Light => Theme::light().with_accent(CRAB),
-            ThemeKind::Dark => Theme::dark().with_accent(CRAB),
-            ThemeKind::Glass => Theme::glass(),
+            ThemeKind::Light => suite::theme_for(ThemeKind::Light).with_accent(CRAB),
+            ThemeKind::Dark => suite::theme_for(ThemeKind::Dark).with_accent(CRAB),
+            ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
         };
         let mut app = Self {
             library,
@@ -296,15 +305,21 @@ impl App {
 }
 
 // ---------- layout ----------
-const TITLE_H: f32 = 52.0;
+/// Density-scaled (was const 52.0 at 100%).
+fn title_h() -> f32 {
+    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+}
 const SIDE_W: f32 = 216.0;
 const RIGHT_W: f32 = 264.0;
 const NOW_H: f32 = 118.0;
-const ROW_H: f32 = 42.0;
+/// Density-scaled (was const 42.0 at 100%).
+fn row_h() -> f32 {
+    42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 
 fn right_panel(w: f32) -> Option<Rect> {
     if w >= 1080.0 {
-        Some(Rect::new(w - RIGHT_W, TITLE_H, RIGHT_W, 0.0))
+        Some(Rect::new(w - RIGHT_W, title_h(), RIGHT_W, 0.0))
     } else {
         None
     }
@@ -315,14 +330,19 @@ fn main_rect(w: f32, h: f32) -> Rect {
     } else {
         0.0
     };
-    Rect::new(SIDE_W, TITLE_H, w - SIDE_W - right, h - TITLE_H - NOW_H)
+    Rect::new(SIDE_W, title_h(), w - SIDE_W - right, h - title_h() - NOW_H)
 }
 fn rows_top(h: f32) -> f32 {
     let _ = h;
-    TITLE_H + 104.0
+    title_h() + 104.0
 }
 fn nav_rect(i: usize) -> Rect {
-    Rect::new(12.0, TITLE_H + 56.0 + i as f32 * 40.0, SIDE_W - 24.0, 34.0)
+    Rect::new(
+        12.0,
+        title_h() + 56.0 + i as f32 * 40.0,
+        SIDE_W - 24.0,
+        34.0,
+    )
 }
 fn theme_seg_rect(w: f32, i: usize) -> Rect {
     Rect::new(w - 252.0 + i as f32 * 76.0, 10.0, 70.0, 32.0)
@@ -622,7 +642,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     draw_main(app, text, &mut p, main, ink, muted, line_c, dark);
 
     if let Some(mut right) = right_panel(w) {
-        right = Rect::new(right.x(), TITLE_H, RIGHT_W, h - TITLE_H - NOW_H);
+        right = Rect::new(right.x(), title_h(), RIGHT_W, h - title_h() - NOW_H);
         if glass {
             p.glass_panel(right, 0.0, NAVY.with_alpha(170), 6.0);
         } else {
@@ -636,7 +656,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             );
         }
         p.line(
-            Point::new(right.x(), TITLE_H),
+            Point::new(right.x(), title_h()),
             Point::new(right.x(), h - NOW_H),
             1.0,
             line_c,
@@ -648,7 +668,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 }
 
 fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
-    p.fill_rect(Rect::new(0.0, 0.0, w, TITLE_H), NAVY_DEEP);
+    p.fill_rect(Rect::new(0.0, 0.0, w, title_h()), NAVY_DEEP);
     crab_mark(p, 30.0, 27.0, 15.0);
     text.draw(p, "Crabby Media", 56.0, 33.0, 17.0, Color::WHITE);
     if app.demo {
@@ -710,15 +730,17 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     {
         let r = theme_seg_rect(w, i);
         let active = app.theme.kind == *kind;
-        p.rounded_rect(
-            r,
-            8.0,
-            if active {
-                CRAB
-            } else {
-                Color::WHITE.with_alpha(20)
-            },
-        );
+        if active {
+            suite::button_surface(
+                p,
+                r,
+                suite::Btn::Accent,
+                &suite::palette(app.theme.kind),
+                suite::BtnState::default(),
+            );
+        } else {
+            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(20));
+        }
         let tw = text.width(label, 12.5);
         text.draw(
             p,
@@ -736,7 +758,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
-    let side = Rect::new(0.0, TITLE_H, SIDE_W, h - TITLE_H - NOW_H);
+    let side = Rect::new(0.0, title_h(), SIDE_W, h - title_h() - NOW_H);
     if glass {
         p.glass_panel(side, 0.0, NAVY.with_alpha(165), 6.0);
     } else {
@@ -746,7 +768,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         p,
         "BROWSE",
         20.0,
-        TITLE_H + 34.0,
+        title_h() + 34.0,
         11.0,
         Color::WHITE.with_alpha(140),
     );
@@ -917,25 +939,20 @@ fn draw_main(
 
     let current = app.player.current_id();
     let top = rows_top(0.0);
-    let max_rows = ((main.bottom() - top) / ROW_H).floor() as usize;
+    let max_rows = ((main.bottom() - top) / row_h()).floor() as usize;
     for (i, track) in visible.iter().take(max_rows).enumerate() {
-        let ry = top + i as f32 * ROW_H;
-        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, ROW_H - 4.0);
+        let ry = top + i as f32 * row_h();
+        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, row_h() - 4.0);
         let is_current = current == Some(track.id);
         let is_selected = app.selected == Some(track.id);
-        if is_current {
-            p.rounded_rect(row, 8.0, CRAB.with_alpha(if dark { 52 } else { 34 }));
-        } else if is_selected {
-            p.rounded_rect(
-                row,
-                8.0,
-                if dark {
-                    Color::WHITE.with_alpha(22)
-                } else {
-                    NAVY.with_alpha(18)
-                },
-            );
-        } else if i % 2 == 1 {
+        suite::list_row(
+            p,
+            row,
+            &suite::palette(app.theme.kind),
+            is_selected,
+            is_current,
+        );
+        if !is_current && !is_selected && i % 2 == 1 {
             p.rounded_rect(
                 row,
                 8.0,
@@ -948,7 +965,7 @@ fn draw_main(
         }
         let base = ry + 25.0;
         // Kind / playing glyph
-        let (gx, gy) = (x + 10.0, ry + ROW_H / 2.0 - 2.0);
+        let (gx, gy) = (x + 10.0, ry + row_h() / 2.0 - 2.0);
         if is_current && app.player.state == PlaybackState::Playing {
             // Equalizer bars
             for (j, bh) in [8.0, 14.0, 10.0].iter().enumerate() {
@@ -1031,7 +1048,7 @@ fn draw_right(
     ink: Color,
     muted: Color,
     line_c: Color,
-    dark: bool,
+    _dark: bool,
 ) {
     let x = right.x() + 20.0;
     let inner_w = right.width() - 40.0;
@@ -1146,9 +1163,7 @@ fn draw_right(
                     .as_deref()
                     == Some(owner.as_str());
             let row = Rect::new(x, y, inner_w, 30.0);
-            if active {
-                p.rounded_rect(row, 7.0, CRAB.with_alpha(if dark { 60 } else { 38 }));
-            }
+            suite::list_row(p, row, &suite::palette(app.theme.kind), false, active);
             pill(
                 p,
                 text,
@@ -1398,9 +1413,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if theme_seg_rect(w, i).contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light().with_accent(CRAB),
-                ThemeKind::Dark => Theme::dark().with_accent(CRAB),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light).with_accent(CRAB),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark).with_accent(CRAB),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1476,7 +1491,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Rows: click selects, second click on same row plays.
     let main = main_rect(w, h);
     if main.contains(pt) && y >= rows_top(h) {
-        let idx = ((y - rows_top(h)) / ROW_H) as usize;
+        let idx = ((y - rows_top(h)) / row_h()) as usize;
         let visible = app.visible();
         if let Some(track) = visible.get(idx) {
             let id = track.id;

@@ -20,12 +20,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::{highlight, Editor, Language, TokenKind};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::Theme;
+use ui::{Theme, ThemeKind};
 
 // ---------------------------------------------------------------- text
 struct Text {
@@ -34,6 +35,10 @@ struct Text {
 }
 impl Text {
     fn ui() -> Self {
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
@@ -157,7 +162,11 @@ impl App {
     fn new(dark: bool) -> App {
         App {
             editor: Editor::new(),
-            theme: if dark { Theme::dark() } else { Theme::light() },
+            theme: if dark {
+                suite::theme_for(ThemeKind::Dark)
+            } else {
+                suite::theme_for(ThemeKind::Light)
+            },
             dark,
             focus: Focus::Editor,
             find_open: false,
@@ -307,9 +316,9 @@ impl App {
             Action::Theme => {
                 self.dark = !self.dark;
                 self.theme = if self.dark {
-                    Theme::dark()
+                    suite::theme_for(ThemeKind::Dark)
                 } else {
-                    Theme::light()
+                    suite::theme_for(ThemeKind::Light)
                 };
                 self.status = if self.dark {
                     "Dark theme"
@@ -371,16 +380,27 @@ fn expand_home(raw: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------- layout
-const TAB_H: f32 = 44.0;
-const TOOL_H: f32 = 38.0;
-const STATUS_H: f32 = 27.0;
+/// Density-scaled (was const 44.0 at 100%).
+fn tab_h() -> f32 {
+    44.0 / 38.0 * crabby_suite_ui::density_metrics().tab_h
+}
+/// Density-scaled (was const 38.0 at 100%).
+fn tool_h() -> f32 {
+    38.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
+/// Density-scaled (was const 27.0 at 100%).
+fn status_h() -> f32 {
+    27.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 
 fn editor_rect(w: f32, h: f32) -> Rect {
     Rect::new(
         0.0,
-        TAB_H + TOOL_H,
+        tab_h() + tool_h(),
         w,
-        (h - TAB_H - TOOL_H - STATUS_H).max(0.0),
+        (h - tab_h() - tool_h() - status_h()).max(0.0),
     )
 }
 
@@ -409,7 +429,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
         if i == 3 || i == 5 {
             x += 10.0; // group separator gap
         }
-        out.push((Rect::new(x, TAB_H + 5.0, bw, 28.0), action, label));
+        out.push((Rect::new(x, tab_h() + 5.0, bw, 28.0), action, label));
         x += bw + 4.0;
     }
     // Right cluster: A- A+ theme.
@@ -421,7 +441,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
     let total: f32 = right.iter().map(|r| r.2 + 4.0).sum();
     let mut x = w - 10.0 - total;
     for (action, label, bw) in right {
-        out.push((Rect::new(x, TAB_H + 5.0, bw, 28.0), action, label));
+        out.push((Rect::new(x, tab_h() + 5.0, bw, 28.0), action, label));
         x += bw + 4.0;
     }
     out
@@ -430,7 +450,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
 /// Find card geometry: (card, find_field, replace_field, buttons).
 fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
     let cw = 560.0f32.min(w - 24.0);
-    let card = Rect::new(w - cw - 12.0, TAB_H + TOOL_H + 10.0, cw, 92.0);
+    let card = Rect::new(w - cw - 12.0, tab_h() + tool_h() + 10.0, cw, 92.0);
     let field_w = cw - 196.0;
     let find_f = Rect::new(card.x() + 12.0, card.y() + 10.0, field_w, 30.0);
     let repl_f = Rect::new(card.x() + 12.0, card.y() + 50.0, field_w, 30.0);
@@ -450,7 +470,7 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) 
 
 fn path_layout(w: f32) -> (Rect, Rect) {
     let cw = 640.0f32.min(w - 24.0);
-    let card = Rect::new((w - cw) / 2.0, TAB_H + TOOL_H + 14.0, cw, 76.0);
+    let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 76.0);
     let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
     (card, field)
 }
@@ -530,7 +550,7 @@ fn draw(
     p.clear(t.background);
 
     // ---- tab bar
-    p.fill_rect(Rect::new(0.0, 0.0, w, TAB_H), t.surface);
+    p.fill_rect(Rect::new(0.0, 0.0, w, tab_h()), t.surface);
     let tabs = tab_rects(app, w);
     for (i, rect) in tabs.iter().enumerate() {
         let doc = &app.editor.tabs[i];
@@ -592,9 +612,13 @@ fn draw(
     }
     if let Some(last) = tabs.last() {
         let plus = Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0);
-        if plus.contains(app.hover) {
-            p.rounded_rect(plus, 8.0, t.surface_hover);
-        }
+        suite::list_row(
+            &mut p,
+            plus,
+            &suite::palette(t.kind),
+            plus.contains(app.hover),
+            false,
+        );
         ui_text.draw(
             &mut p,
             "+",
@@ -606,12 +630,20 @@ fn draw(
     }
 
     // ---- toolbar
-    p.fill_rect(Rect::new(0.0, TAB_H, w, TOOL_H), t.surface);
-    p.fill_rect(Rect::new(0.0, TAB_H + TOOL_H - 1.0, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
+    p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
     for (rect, _action, label) in toolbar_buttons(w) {
         let hovered = rect.contains(app.hover);
-        p.rounded_rect(rect, 6.0, if hovered { t.control_hover } else { t.control });
-        p.border(rect, 6.0, 1.0, t.border);
+        suite::button_surface(
+            &mut p,
+            rect,
+            suite::Btn::Normal,
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: hovered,
+                ..Default::default()
+            },
+        );
         let lw = ui_text.width(label, 12.5);
         ui_text.draw(
             &mut p,
@@ -962,9 +994,9 @@ fn draw(
     }
 
     // ---- status bar
-    let sy = h - STATUS_H;
+    let sy = h - status_h();
     p.fill_rect(
-        Rect::new(0.0, sy, w, STATUS_H),
+        Rect::new(0.0, sy, w, status_h()),
         if app.dark {
             hex(0x1e1e1e)
         } else {

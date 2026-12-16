@@ -26,6 +26,7 @@ use crabby_image_viewer::{
     blit_fit, blit_transformed, fit_scale, format_name, human_bytes, parse_exif_fields,
     scan_gallery, synthetic_photo, Rotation, ViewTransform,
 };
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -34,9 +35,15 @@ use render::{decode_image, Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
 
 const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
-const TOP_H: f32 = 54.0;
+/// Density-scaled (was const 54.0 at 100%).
+fn top_h() -> f32 {
+    54.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+}
 const FILM_H: f32 = 86.0;
-const STATUS_H: f32 = 28.0;
+/// Density-scaled (was const 28.0 at 100%).
+fn status_h() -> f32 {
+    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 const INFO_W: f32 = 308.0;
 
 // ---------- text (same pattern as crabby-shell) ----------
@@ -46,18 +53,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -188,7 +203,7 @@ impl App {
             last_click: None,
             thumbs: HashMap::new(),
             status: String::new(),
-            last_vp: Rect::new(0.0, TOP_H, 1180.0, 600.0),
+            last_vp: Rect::new(0.0, top_h(), 1180.0, 600.0),
         }
     }
 
@@ -402,9 +417,9 @@ impl App {
             }
             Action::Theme => {
                 self.theme = match self.theme.kind {
-                    ThemeKind::Glass => Theme::dark(),
-                    ThemeKind::Dark => Theme::light(),
-                    ThemeKind::Light => Theme::glass(),
+                    ThemeKind::Glass => suite::theme_for(ThemeKind::Dark),
+                    ThemeKind::Dark => suite::theme_for(ThemeKind::Light),
+                    ThemeKind::Light => suite::theme_for(ThemeKind::Glass),
                 };
             }
         }
@@ -465,9 +480,9 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
     let info = if app.info { INFO_W } else { 0.0 };
     Rect::new(
         0.0,
-        TOP_H,
+        top_h(),
         (w - info).max(50.0),
-        (h - TOP_H - film - STATUS_H).max(50.0),
+        (h - top_h() - film - status_h()).max(50.0),
     )
 }
 
@@ -520,7 +535,7 @@ fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
         .index
         .saturating_sub(visible / 2)
         .min(app.items.len().saturating_sub(visible));
-    let y = h - STATUS_H - FILM_H + 8.0;
+    let y = h - status_h() - FILM_H + 8.0;
     (start..(start + visible).min(app.items.len()))
         .enumerate()
         .map(|(slot, i)| {
@@ -541,7 +556,7 @@ fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
     let cols = grid_cols(w);
     Rect::new(
         16.0 + (i % cols) as f32 * GRID_CELL_W,
-        TOP_H + 14.0 + (i / cols) as f32 * GRID_CELL_H - app.grid_scroll,
+        top_h() + 14.0 + (i / cols) as f32 * GRID_CELL_H - app.grid_scroll,
         GRID_CELL_W - 12.0,
         GRID_CELL_H - 12.0,
     )
@@ -599,24 +614,24 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let theme = app.theme;
-    let bar = Rect::new(0.0, 0.0, w, TOP_H);
+    let bar = Rect::new(0.0, 0.0, w, top_h());
     if theme.is_glass() {
         p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
     } else {
         p.fill_rect(bar, theme.surface);
     }
     p.line(
-        Point::new(0.0, TOP_H),
-        Point::new(w, TOP_H),
+        Point::new(0.0, top_h()),
+        Point::new(w, top_h()),
         1.0,
         theme.border,
     );
     // Crab mark.
-    p.circle(Point::new(28.0, TOP_H / 2.0), 13.0, ACCENT);
-    p.circle(Point::new(23.0, TOP_H / 2.0 - 4.0), 3.0, Color::WHITE);
-    p.circle(Point::new(33.0, TOP_H / 2.0 - 4.0), 3.0, Color::WHITE);
-    p.circle(Point::new(23.0, TOP_H / 2.0 - 4.0), 1.4, Color::BLACK);
-    p.circle(Point::new(33.0, TOP_H / 2.0 - 4.0), 1.4, Color::BLACK);
+    p.circle(Point::new(28.0, top_h() / 2.0), 13.0, ACCENT);
+    p.circle(Point::new(23.0, top_h() / 2.0 - 4.0), 3.0, Color::WHITE);
+    p.circle(Point::new(33.0, top_h() / 2.0 - 4.0), 3.0, Color::WHITE);
+    p.circle(Point::new(23.0, top_h() / 2.0 - 4.0), 1.4, Color::BLACK);
+    p.circle(Point::new(33.0, top_h() / 2.0 - 4.0), 1.4, Color::BLACK);
     let buttons = toolbar(app, w);
     let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 56.0;
     let title = app
@@ -624,7 +639,7 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "Crabby Image Viewer".into());
     let title = text.fit(&title, 16.0, title_max.max(40.0));
-    text.draw(p, &title, 50.0, TOP_H / 2.0 + 6.0, 16.0, theme.text);
+    text.draw(p, &title, 50.0, top_h() / 2.0 + 6.0, 16.0, theme.text);
     for (r, action, label) in buttons {
         let active = matches!(
             (action, app.grid, app.info, app.slideshow, app.fit_mode),
@@ -634,20 +649,21 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
                 | (Action::Fit, _, _, _, true)
         );
         let hov = r.contains(app.hover);
-        p.rounded_rect(
+        let style = if active {
+            suite::Btn::Accent
+        } else {
+            suite::Btn::Normal
+        };
+        suite::button_surface(
+            p,
             r,
-            9.0,
-            if active {
-                ACCENT
-            } else if hov {
-                theme.control_hover
-            } else {
-                theme.control
+            style,
+            &suite::palette(theme.kind),
+            suite::BtnState {
+                hover: hov,
+                ..Default::default()
             },
         );
-        if !active {
-            p.border(r, 9.0, 1.0, theme.border);
-        }
         text.centered(
             p,
             &label,
@@ -789,7 +805,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         return;
     }
     let theme = app.theme;
-    let strip = Rect::new(0.0, h - STATUS_H - FILM_H, w, FILM_H);
+    let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
     if theme.is_glass() {
         p.glass_panel(
             strip,
@@ -841,9 +857,9 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
     let theme = app.theme;
     let area = Rect::new(
         0.0,
-        TOP_H,
+        top_h(),
         w - if app.info { INFO_W } else { 0.0 },
-        h - TOP_H - STATUS_H,
+        h - top_h() - status_h(),
     );
     p.fill_rect(
         area,
@@ -909,8 +925,8 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
 
 fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
-    let top = if app.chrome { TOP_H } else { 0.0 };
-    let bottom = if app.chrome { h - STATUS_H } else { h };
+    let top = if app.chrome { top_h() } else { 0.0 };
+    let bottom = if app.chrome { h - status_h() } else { h };
     let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
     if theme.is_glass() {
         p.glass_panel(
@@ -984,7 +1000,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
 fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
-    let bar = Rect::new(0.0, h - STATUS_H, w, STATUS_H);
+    let bar = Rect::new(0.0, h - status_h(), w, status_h());
     if theme.is_glass() {
         p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
     } else {
@@ -1059,7 +1075,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let vp = viewport(app, w, h);
-    if app.chrome && y < TOP_H {
+    if app.chrome && y < top_h() {
         for (r, action, _) in toolbar(app, w) {
             if r.contains(pt) {
                 app.do_action(action, vp);
@@ -1258,7 +1274,7 @@ fn main() {
         return;
     }
 
-    let mut app = App::new(Theme::glass());
+    let mut app = App::new(suite::theme_for(ThemeKind::Glass));
     if args.demo {
         app.open_demo();
     } else if let Some(first) = args.paths.first() {

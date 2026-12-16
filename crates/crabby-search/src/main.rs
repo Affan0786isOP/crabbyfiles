@@ -21,7 +21,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
     demo_history, demo_providers, encode_png_argb, live_providers, AgentApi, AgentPermissions,
@@ -407,7 +407,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     let x = 28.0;
     let width = w - 56.0;
-    let mut y = TITLE_H + 18.0;
+    let mut y = chrome::title_h() + 18.0;
 
     // Search field (keyboard focus is always here).
     let field = Rect::new(x, y, width, 62.0);
@@ -490,7 +490,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let r = Rect::new(cx, y, cw, 32.0);
         let active = app.filter == *chip;
         if active {
-            p.rounded_rect(r, 16.0, CRAB);
+            chrome::button_surface(&mut p, r, chrome::Btn::Accent, &pal, chrome::BtnState::default());
         } else {
             p.rounded_rect(r, 16.0, pal.chip);
             p.border(r, 16.0, 1.0, pal.border);
@@ -523,7 +523,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.selected = results.len().saturating_sub(1);
     }
     let list_w = (width * 0.545).min(660.0);
-    let main_h = h - STATUS_H - y - 16.0;
+    let main_h = h - chrome::status_h() - y - 16.0;
     draw_list(
         app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
     );
@@ -626,8 +626,7 @@ fn draw_list(
         let r = Rect::new(x, cy, w, row_h - 8.0);
         let selected = i == app.selected;
         if selected {
-            p.rounded_rect(r, 11.0, pal.card_sel);
-            p.border(r, 11.0, 1.8, CRAB);
+            chrome::card_selected(p, r, pal, glass);
         } else {
             chrome::card(p, r, pal, glass);
             if r.contains(app.hover) {

@@ -73,6 +73,7 @@ use crabby_shell::settings::{
 use crabby_shell::settings_registry;
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
+use crabby_suite_ui::chrome;
 use crabby_suite_ui::os::{self, TrayGlyph};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -517,10 +518,11 @@ impl Shell {
 }
 
 fn theme_for(name: &str) -> Theme {
+    // Suite design system (navy/crab/warm) + density metrics.
     match name {
-        "light" => Theme::light(),
-        "dark" => Theme::dark(),
-        _ => Theme::glass(),
+        "light" => chrome::theme_for(ThemeKind::Light),
+        "dark" => chrome::theme_for(ThemeKind::Dark),
+        _ => chrome::theme_for(ThemeKind::Glass),
     }
 }
 fn accent_color(s: &Settings) -> Color {
@@ -1539,37 +1541,25 @@ struct Pal {
     border: Color,
 }
 fn palette(theme: &Theme) -> Pal {
-    match theme.kind {
-        ThemeKind::Light => Pal {
-            panel: Color::rgb(0xf5, 0xf7, 0xfb),
-            card: Color::WHITE,
-            card_hover: Color::rgb(0xe8, 0xee, 0xf6),
-            selected: Color::rgb(0xff, 0xe3, 0xd3),
-            text: theme.text,
-            muted: theme.text_muted,
-            faint: theme.text_faint,
-            border: theme.border,
+    // Suite tokens; panel stays opaque in Glass (dialog surface).
+    let pal = chrome::palette(theme.kind);
+    Pal {
+        panel: if theme.kind == ThemeKind::Glass {
+            theme.dialog_surface()
+        } else {
+            pal.surface1
         },
-        ThemeKind::Dark => Pal {
-            panel: Color::rgb(0x1b, 0x23, 0x2f),
-            card: Color::rgb(0x23, 0x2e, 0x3d),
-            card_hover: Color::rgb(0x2c, 0x3a, 0x4d),
-            selected: Color::rgb(0x4a, 0x2e, 0x1e),
-            text: theme.text,
-            muted: theme.text_muted,
-            faint: theme.text_faint,
-            border: theme.border,
+        card: if theme.kind == ThemeKind::Glass {
+            theme.dialog_card()
+        } else {
+            pal.card
         },
-        ThemeKind::Glass => Pal {
-            panel: theme.dialog_surface(),
-            card: theme.dialog_card(),
-            card_hover: Color::rgb(0x2a, 0x4a, 0x75),
-            selected: Color::rgb(0x2f, 0x5d, 0x8a),
-            text: theme.text,
-            muted: theme.text_muted,
-            faint: theme.text_faint,
-            border: Color::WHITE.with_alpha(64),
-        },
+        card_hover: pal.hover,
+        selected: pal.accent_soft,
+        text: pal.ink,
+        muted: pal.muted,
+        faint: pal.faint,
+        border: pal.border,
     }
 }
 
@@ -2770,18 +2760,25 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
                 let cr = chip_rects(body)[i];
                 let on = shell.query.is_empty() && *chip == shell.filter;
-                p.rounded_rect(
-                    cr,
-                    16.0,
-                    if on {
-                        accent(shell)
-                    } else if cr.contains(shell.hover) {
-                        pal.card_hover
-                    } else {
-                        pal.card
-                    },
-                );
-                if !on {
+                if on {
+                    chrome::button_surface(
+                        p,
+                        cr,
+                        chrome::Btn::Accent,
+                        &chrome::palette(shell.theme.kind),
+                        chrome::BtnState::default(),
+                    );
+                } else {
+                    chrome::list_row(
+                        p,
+                        cr,
+                        &chrome::palette(shell.theme.kind),
+                        cr.contains(shell.hover),
+                        false,
+                    );
+                    if !cr.contains(shell.hover) {
+                        p.rounded_rect(cr, 16.0, pal.card);
+                    }
                     p.border(cr, 16.0, 1.0, pal.border);
                 }
                 let label = text.fit(chip.label(), 13.0, cr.width() - 10.0);
@@ -2997,11 +2994,13 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.width(),
                     28.0,
                 );
-                if shell.proc_selected == Some(pr.pid) {
-                    p.rounded_rect(row, 7.0, pal.selected);
-                } else if row.contains(shell.hover) {
-                    p.rounded_rect(row, 7.0, pal.card_hover);
-                }
+                chrome::list_row(
+                    p,
+                    row,
+                    &chrome::palette(shell.theme.kind),
+                    row.contains(shell.hover),
+                    shell.proc_selected == Some(pr.pid),
+                );
                 text.draw(
                     p,
                     &text.fit(&pr.name, 14.0, 320.0),

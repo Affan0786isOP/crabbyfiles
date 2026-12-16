@@ -22,6 +22,7 @@ use crabby_archive::{
     format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc, CreateSpec,
     DropQueue, Overwrite, QueueState, SortKey,
 };
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -30,11 +31,25 @@ use ui::{Theme, ThemeKind};
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
-const TITLE_H: f32 = 52.0;
-const CMD_H: f32 = 48.0;
-const STATUS_H: f32 = 30.0;
+/// Density-scaled (was const 52.0 at 100%).
+fn title_h() -> f32 {
+    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+}
+/// Density-scaled (was const 48.0 at 100%).
+fn cmd_h() -> f32 {
+    48.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
+/// Density-scaled (was const 30.0 at 100%).
+fn status_h() -> f32 {
+    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 const SIDE_W: f32 = 272.0;
-const ROW_H: f32 = 34.0;
+/// Density-scaled (was const 34.0 at 100%).
+fn row_h() -> f32 {
+    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 
 // ---------- text (same pattern as crabby-terminal) ----------
 struct Text {
@@ -43,12 +58,19 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
@@ -69,6 +91,7 @@ impl Text {
         out
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let mut pen = x;
@@ -255,9 +278,9 @@ impl App {
     }
     fn cycle_theme(&mut self) {
         self.theme = match self.theme.kind {
-            ThemeKind::Light => Theme::dark(),
-            ThemeKind::Dark => Theme::glass(),
-            ThemeKind::Glass => Theme::light(),
+            ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
+            ThemeKind::Dark => suite::theme_for(ThemeKind::Glass),
+            ThemeKind::Glass => suite::theme_for(ThemeKind::Light),
         };
     }
     fn theme_label(&self) -> &'static str {
@@ -284,7 +307,7 @@ enum Btn {
 
 fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     // (id, rect, label, primary)
-    let y = TITLE_H + 8.0;
+    let y = title_h() + 8.0;
     let mut x = 14.0;
     let mut out = Vec::new();
     let mut push =
@@ -353,9 +376,9 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
 fn table_rect(w: f32, h: f32) -> Rect {
     Rect::new(
         SIDE_W + 14.0,
-        TITLE_H + CMD_H + 12.0,
+        title_h() + cmd_h() + 12.0,
         (w - SIDE_W - 28.0).max(200.0),
-        (h - TITLE_H - CMD_H - STATUS_H - 24.0).max(120.0),
+        (h - title_h() - cmd_h() - status_h() - 24.0).max(120.0),
     )
 }
 
@@ -389,8 +412,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 
     // Title bar.
-    p.fill_rect(Rect::new(0.0, 0.0, w, TITLE_H), t.surface);
-    p.fill_rect(Rect::new(0.0, TITLE_H - 1.0, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, 0.0, w, title_h()), t.surface);
+    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), t.border);
     p.rounded_rect(Rect::new(14.0, 10.0, 32.0, 32.0), 8.0, CRAB);
     text.draw(&mut p, "C", 24.0, 33.0, 18.0, Color::WHITE);
     text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, t.text);
@@ -414,17 +437,22 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // Command bar buttons.
     for (_, r, label, primary) in buttons(w, app) {
         let hov = r.contains(app.hover);
-        let (fill, fg) = if primary {
-            (CRAB, Color::WHITE)
-        } else if hov {
-            (t.control_hover, t.text)
+        let pal = suite::palette(t.kind);
+        let style = if primary {
+            suite::Btn::Accent
         } else {
-            (t.control, t.text)
+            suite::Btn::Normal
         };
-        p.rounded_rect(r, 6.0, fill);
-        if !primary {
-            p.border(r, 6.0, 1.0, t.border);
-        }
+        let (fg, _) = suite::button_surface(
+            &mut p,
+            r,
+            style,
+            &pal,
+            suite::BtnState {
+                hover: hov,
+                ..Default::default()
+            },
+        );
         let label = text.fit(&label, 13.0, r.width() - 14.0);
         let lw = text.width(&label, 13.0);
         text.draw(
@@ -440,9 +468,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // Sidebar: archive info + create queue.
     let side = Rect::new(
         14.0,
-        TITLE_H + CMD_H + 12.0,
+        title_h() + cmd_h() + 12.0,
         SIDE_W - 14.0,
-        h - TITLE_H - CMD_H - STATUS_H - 24.0,
+        h - title_h() - cmd_h() - status_h() - 24.0,
     );
     if t.is_glass() {
         p.glass_panel(side, 12.0, t.surface, 18.0);
@@ -579,16 +607,18 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
 
     let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
-    let visible = ((table.height() - 48.0) / ROW_H).floor().max(1.0) as usize;
+    let visible = ((table.height() - 48.0) / row_h()).floor().max(1.0) as usize;
     let start = app.scroll.min(entries.len().saturating_sub(1));
     for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
-        let ry = table.y() + 42.0 + vi as f32 * ROW_H;
-        let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, ROW_H - 2.0);
-        if app.selected == Some(entry.index) {
-            p.rounded_rect(row, 6.0, t.surface_selected);
-        } else if row.contains(app.hover) {
-            p.rounded_rect(row, 6.0, t.surface_hover);
-        }
+        let ry = table.y() + 42.0 + vi as f32 * row_h();
+        let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
+        suite::list_row(
+            &mut p,
+            row,
+            &suite::palette(t.kind),
+            row.contains(app.hover),
+            app.selected == Some(entry.index),
+        );
         let base = ry + 21.0;
         if entry.is_dir {
             draw_folder(&mut p, tx, ry + 7.0);
@@ -666,8 +696,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 
     // Status bar.
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), t.surface);
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), t.surface);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), t.border);
     let status = text.fit(&app.status, 12.0, w - 470.0);
     text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, t.text_muted);
     text.draw_right(
@@ -708,7 +738,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     let table = table_rect(w, h);
     if table.contains(pt) && y > table.y() + 42.0 {
-        let vi = ((y - table.y() - 42.0) / ROW_H).floor() as usize;
+        let vi = ((y - table.y() - 42.0) / row_h()).floor() as usize;
         let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
         if let Some(entry) = entries.get(app.scroll + vi) {
             app.selected = Some(entry.index);
@@ -733,7 +763,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn parse_args() -> (Theme, Option<PathBuf>) {
-    let mut theme = Theme::light();
+    let mut theme = suite::theme_for(ThemeKind::Light);
     let mut path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -746,9 +776,9 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
                 std::process::exit(0);
             }
             "--theme" => match args.next().as_deref() {
-                Some("dark") => theme = Theme::dark(),
-                Some("glass") => theme = Theme::glass(),
-                _ => theme = Theme::light(),
+                Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
+                Some("glass") => theme = suite::theme_for(ThemeKind::Glass),
+                _ => theme = suite::theme_for(ThemeKind::Light),
             },
             other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
             _ => {}
@@ -756,9 +786,9 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
     }
     if let Ok(v) = std::env::var("CRABBY_ARCHIVE_THEME") {
         theme = match v.as_str() {
-            "dark" => Theme::dark(),
-            "glass" => Theme::glass(),
-            _ => Theme::light(),
+            "dark" => suite::theme_for(ThemeKind::Dark),
+            "glass" => suite::theme_for(ThemeKind::Glass),
+            _ => suite::theme_for(ThemeKind::Light),
         };
     }
     (theme, path)

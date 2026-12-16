@@ -16,7 +16,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
 use crabby_calculator::{encode_png_argb, Calculator, Key};
@@ -406,7 +406,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let hist_w = if w >= 980.0 { 300.0 } else { 0.0 };
     let main_x = 16.0;
     let main_w = w - hist_w - if hist_w > 0.0 { 44.0 } else { 32.0 };
-    let tabs_y = TITLE_H + 12.0;
+    let tabs_y = chrome::title_h() + 12.0;
     chrome::tab_strip(
         text,
         &mut p,
@@ -436,7 +436,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     let content_y = tabs_y + 46.0;
-    let content_h = h - STATUS_H - content_y - 14.0;
+    let content_h = h - chrome::status_h() - content_y - 14.0;
     match app.tab {
         0 => draw_keypad_tab(
             app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass, false,
@@ -893,12 +893,7 @@ fn draw_prog_tab(
         let ry = y + 10.0 + i as f32 * 38.0;
         let row = Rect::new(x + 10.0, ry, w - 20.0, 34.0);
         let active = *base == app.prog_base;
-        if active {
-            p.rounded_rect(row, 8.0, pal.card_sel);
-            p.border(row, 8.0, 1.4, CRAB);
-        } else if row.contains(app.hover) {
-            p.rounded_rect(row, 8.0, pal.chip);
-        }
+        chrome::list_row(p, row, pal, row.contains(app.hover), active);
         text.draw_bold(
             p,
             base.label(),
@@ -1152,9 +1147,7 @@ fn draw_history(
             break;
         }
         let row = Rect::new(x + 10.0, cy, w - 20.0, 56.0);
-        if row.contains(app.hover) {
-            p.rounded_rect(row, 9.0, pal.card_sel);
-        }
+        chrome::list_row(p, row, pal, row.contains(app.hover), false);
         let expr = text.fit(&entry.pretty_expression(), 13.0, w - 48.0);
         text.draw_right(p, &expr, x + w - 24.0, cy + 22.0, 13.0, pal.muted, false);
         let result = text.fit(&format!("= {}", entry.pretty_result()), 18.0, w - 48.0);

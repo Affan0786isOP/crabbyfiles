@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_firewall::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -24,7 +25,10 @@ const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const GREEN: Color = Color::rgb(0x1f, 0x9d, 0x55);
 const RED: Color = Color::rgb(0xdc, 0x26, 0x26);
 const AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
-const ROW_H: f32 = 36.0;
+/// Density-scaled (was const 36.0 at 100%).
+fn row_h() -> f32 {
+    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -33,18 +37,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -459,7 +471,7 @@ fn layout(w: f32, h: f32) -> Layout {
 }
 
 fn visible_count(l: &Layout) -> usize {
-    ((l.rows_area.height() / ROW_H).floor() as usize).max(1)
+    ((l.rows_area.height() / row_h()).floor() as usize).max(1)
 }
 
 /// Dialog geometry (opaque modal, centered).
@@ -530,42 +542,25 @@ fn shield(p: &mut Painter, cx: f32, cy: f32, s: f32, fill: Color, mark: Color, o
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, kind: u8) {
     // kind: 0 normal, 1 primary/brand, 2 danger outline, 3 disabled
     let t = &app.theme;
-    let hover = r.contains(app.hover);
-    match kind {
-        1 => {
-            p.rounded_rect(r, 10.0, if hover { BRAND } else { BRAND.with_alpha(235) });
-            text.draw_center(
-                p,
-                label,
-                r.center().x,
-                r.center().y + 5.0,
-                14.0,
-                Color::WHITE,
-            );
-        }
-        2 => {
-            p.rounded_rect(r, 10.0, if hover { RED.with_alpha(36) } else { t.control });
-            p.border(r, 10.0, 1.0, RED);
-            text.draw_center(p, label, r.center().x, r.center().y + 5.0, 14.0, RED);
-        }
-        3 => {
-            p.rounded_rect(r, 10.0, t.control.with_alpha(120));
-            p.border(r, 10.0, 1.0, t.border);
-            text.draw_center(
-                p,
-                label,
-                r.center().x,
-                r.center().y + 5.0,
-                14.0,
-                t.text_faint,
-            );
-        }
-        _ => {
-            p.rounded_rect(r, 10.0, if hover { t.control_hover } else { t.control });
-            p.border(r, 10.0, 1.0, t.border);
-            text.draw_center(p, label, r.center().x, r.center().y + 5.0, 14.0, t.text);
-        }
-    }
+    let hover = r.contains(app.hover) && kind != 3;
+    let pal = suite::palette(t.kind);
+    let style = match kind {
+        1 => suite::Btn::Accent,
+        2 => suite::Btn::Danger,
+        3 => suite::Btn::Disabled,
+        _ => suite::Btn::Normal,
+    };
+    let (ink, _) = suite::button_surface(
+        p,
+        r,
+        style,
+        &pal,
+        suite::BtnState {
+            hover,
+            ..Default::default()
+        },
+    );
+    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 14.0, ink);
 }
 
 fn action_color(a: Action) -> Color {
@@ -648,10 +643,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -667,8 +664,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search.
     let s = l.search;
-    p.rounded_rect(s, 10.0, t.control);
-    p.border(s, 10.0, 1.0, t.border);
+    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -913,15 +909,17 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
     }
     let page = visible_count(l);
     for (i, rule) in vis.iter().skip(app.scroll).take(page).enumerate() {
-        let y = l.rows_area.y() + 4.0 + i as f32 * ROW_H;
-        let row = Rect::new(l.table.x() + 8.0, y, l.table.width() - 16.0, ROW_H - 4.0);
+        let y = l.rows_area.y() + 4.0 + i as f32 * row_h();
+        let row = Rect::new(l.table.x() + 8.0, y, l.table.width() - 16.0, row_h() - 4.0);
         let selected = app.selected.as_deref() == Some(rule.id.as_str());
-        if selected {
-            p.rounded_rect(row, 8.0, t.surface_selected);
-        } else if row.contains(app.hover) && app.dialog.is_none() {
-            p.rounded_rect(row, 8.0, t.surface_hover);
-        }
-        let base = y + ROW_H / 2.0 + 4.0;
+        suite::list_row(
+            p,
+            row,
+            &suite::palette(t.kind),
+            row.contains(app.hover) && app.dialog.is_none(),
+            selected,
+        );
+        let base = y + row_h() / 2.0 + 4.0;
         // Action pill.
         let pill = Rect::new(cols.action_x, y + 5.0, 64.0, 22.0);
         p.rounded_rect(
@@ -1552,9 +1550,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1593,7 +1591,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / ROW_H).floor().max(0.0) as usize;
+        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
         let vis = app.visible();
         if let Some(rule) = vis.get(idx) {
             app.selected = Some(rule.id.clone());
@@ -1603,9 +1601,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

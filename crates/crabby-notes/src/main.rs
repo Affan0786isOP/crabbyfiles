@@ -29,6 +29,7 @@ use crabby_notes::{
     demo_store, encode_png_argb, export_note_markdown, load_store, now_unix, parse_markdown,
     relative_date, save_store, slugify, Id, SearchIndex, Span, Store, View,
 };
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -36,8 +37,14 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const TITLE_H: f32 = 52.0;
-const STATUS_H: f32 = 30.0;
+/// Density-scaled (was const 52.0 at 100%).
+fn title_h() -> f32 {
+    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+}
+/// Density-scaled (was const 30.0 at 100%).
+fn status_h() -> f32 {
+    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 const SIDEBAR_W: f32 = 230.0;
 const LIST_W: f32 = 338.0;
 
@@ -48,18 +55,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         self.draw_styled(p, s, x, baseline, size, color, false);
     }
     fn draw_styled(
@@ -160,7 +175,6 @@ struct Pal {
     sidebar: Color,
     list_bg: Color,
     card: Color,
-    card_sel: Color,
     paper: Color,
     ink: Color,
     muted: Color,
@@ -174,52 +188,21 @@ fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
 fn palette(kind: ThemeKind) -> Pal {
-    match kind {
-        ThemeKind::Light => Pal {
-            chrome: hex(0x10243e),
-            sidebar: hex(0x142c4c),
-            list_bg: hex(0xf3eee3),
-            card: hex(0xffffff),
-            card_sel: hex(0xffe9dc),
-            paper: hex(0xfffdf6),
-            ink: hex(0x1c2b3a),
-            muted: hex(0x5d6b7a),
-            faint: hex(0x8a97a5),
-            border: hex(0xe0d8c6),
-            chip: hex(0xf1e8d8),
-            code_bg: hex(0xf3eee1),
-            field: hex(0xffffff),
-        },
-        ThemeKind::Dark => Pal {
-            chrome: hex(0x0b1828),
-            sidebar: hex(0x0f2138),
-            list_bg: hex(0x13253c),
-            card: hex(0x1a3049),
-            card_sel: hex(0x274263),
-            paper: hex(0x12263f),
-            ink: hex(0xe9eff7),
-            muted: hex(0xa9b8c9),
-            faint: hex(0x7d90a6),
-            border: hex(0x27405e),
-            chip: hex(0x1e3550),
-            code_bg: hex(0x0d1d31),
-            field: hex(0x0f2138),
-        },
-        ThemeKind::Glass => Pal {
-            chrome: Color::rgb(0x16, 0x30, 0x4f).with_alpha(150),
-            sidebar: Color::rgb(0x14, 0x2c, 0x4c).with_alpha(140),
-            list_bg: Color::rgb(0x1a, 0x34, 0x56).with_alpha(130),
-            card: Color::WHITE.with_alpha(26),
-            card_sel: CRAB.with_alpha(78),
-            paper: hex(0x162c47), // opaque: content never bleeds through
-            ink: hex(0xf2f6fb),
-            muted: hex(0xc3d2e2),
-            faint: hex(0x93a9bf),
-            border: Color::WHITE.with_alpha(55),
-            chip: Color::WHITE.with_alpha(32),
-            code_bg: hex(0x0f243e),
-            field: Color::WHITE.with_alpha(30),
-        },
+    // Suite design-system tokens (single source of truth).
+    let pal = suite::palette(kind);
+    Pal {
+        chrome: pal.chrome,
+        sidebar: pal.sidebar,
+        list_bg: pal.bg,
+        card: pal.card,
+        paper: pal.paper,
+        ink: pal.ink,
+        muted: pal.muted,
+        faint: pal.faint,
+        border: pal.border,
+        chip: pal.chip,
+        code_bg: pal.surface1,
+        field: pal.field,
     }
 }
 
@@ -533,20 +516,20 @@ struct Layout {
     status: Rect,
 }
 fn layout(w: f32, h: f32) -> Layout {
-    let body_h = (h - TITLE_H - STATUS_H).max(80.0);
+    let body_h = (h - title_h() - status_h()).max(80.0);
     let sidebar_w = SIDEBAR_W.min(w * 0.3);
     let list_w = LIST_W.min((w - sidebar_w) * 0.42);
     Layout {
-        title: Rect::new(0.0, 0.0, w, TITLE_H),
-        sidebar: Rect::new(0.0, TITLE_H, sidebar_w, body_h),
-        list: Rect::new(sidebar_w, TITLE_H, list_w, body_h),
+        title: Rect::new(0.0, 0.0, w, title_h()),
+        sidebar: Rect::new(0.0, title_h(), sidebar_w, body_h),
+        list: Rect::new(sidebar_w, title_h(), list_w, body_h),
         editor: Rect::new(
             sidebar_w + list_w,
-            TITLE_H,
+            title_h(),
             (w - sidebar_w - list_w).max(80.0),
             body_h,
         ),
-        status: Rect::new(0.0, h - STATUS_H, w, STATUS_H),
+        status: Rect::new(0.0, h - status_h(), w, status_h()),
     }
 }
 fn theme_seg_rect(i: usize, w: f32) -> Rect {
@@ -895,9 +878,9 @@ impl App {
 
 fn theme_from(kind: ThemeKind) -> Theme {
     let base = match kind {
-        ThemeKind::Light => Theme::light(),
-        ThemeKind::Dark => Theme::dark(),
-        ThemeKind::Glass => Theme::glass(),
+        ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+        ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
     base.with_accent(CRAB)
 }
@@ -983,7 +966,7 @@ fn draw_titlebar(
 ) {
     chrome_panel(p, l.title, pal.chrome, glass);
     p.fill_rect(
-        Rect::new(0.0, TITLE_H - 1.0, w, 1.0),
+        Rect::new(0.0, title_h() - 1.0, w, 1.0),
         Color::WHITE.with_alpha(38),
     );
     crab_mark(p, Point::new(38.0, 27.0), 11.0);
@@ -1018,7 +1001,13 @@ fn draw_titlebar(
         let r = theme_seg_rect(i, w);
         let active = app.theme.kind == *kind;
         if active {
-            p.rounded_rect(r, 7.0, CRAB);
+            suite::button_surface(
+                p,
+                r,
+                suite::Btn::Accent,
+                &suite::palette(app.theme.kind),
+                suite::BtnState::default(),
+            );
         } else if r.contains(app.hover) {
             p.rounded_rect(r, 7.0, Color::WHITE.with_alpha(34));
         }
@@ -1050,7 +1039,13 @@ fn nav_row(
     let r = Rect::new(l.sidebar.x() + 10.0, y, l.sidebar.width() - 20.0, 34.0);
     let active = app.view == view && app.query.trim().is_empty();
     if active {
-        p.rounded_rect(r, 8.0, CRAB.with_alpha(235));
+        suite::button_surface(
+            p,
+            r,
+            suite::Btn::Accent,
+            &suite::palette(app.theme.kind),
+            suite::BtnState::default(),
+        );
     } else if r.contains(app.hover) {
         p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(30));
     }
@@ -1372,22 +1367,12 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
             card_h,
         );
         let selected = app.selected == Some(*id);
+        let spal = suite::palette(app.theme.kind);
         if selected {
-            p.shadow(
-                r,
-                10.0,
-                Point::new(0.0, 3.0),
-                10.0,
-                Color::BLACK.with_alpha(46),
-            );
+            suite::card_selected(p, r, &spal, glass);
+        } else {
+            suite::card(p, r, &spal, glass);
         }
-        p.rounded_rect(r, 10.0, if selected { pal.card_sel } else { pal.card });
-        p.border(
-            r,
-            10.0,
-            if selected { 1.6 } else { 1.0 },
-            if selected { CRAB } else { pal.border },
-        );
         if note.pinned {
             icon(
                 p,

@@ -448,6 +448,75 @@ pub fn palette(kind: ThemeKind) -> Pal {
     }
 }
 
+/// The suite design system as a `ui::Theme`, for apps that still
+/// carry the shared `Theme` struct (Recipe C): harbor-navy /
+/// crab-orange / warm-paper palette tokens instead of the generic
+/// grey/blue defaults, with spacing/radius/row/control metrics
+/// from the current density sliders. Glass keeps translucent
+/// chrome over an opaque-enough content surface (the Glass rule).
+pub fn theme_for(kind: ThemeKind) -> ui::Theme {
+    let pal = palette(kind);
+    let m = crate::density::metrics();
+    let d = crate::density::current();
+    let mut t = match kind {
+        ThemeKind::Light => ui::Theme::light(),
+        ThemeKind::Dark => ui::Theme::dark(),
+        ThemeKind::Glass => ui::Theme::glass(),
+    };
+    t.background = if kind == ThemeKind::Glass {
+        pal.bg_bottom
+    } else {
+        pal.bg
+    };
+    t.surface = pal.surface1;
+    t.content = if kind == ThemeKind::Glass {
+        pal.paper.with_alpha(208)
+    } else {
+        pal.paper
+    };
+    t.control = pal.key;
+    t.control_hover = pal.hover;
+    t.surface_hover = pal.hover;
+    t.surface_selected = pal.accent_soft;
+    t.border = pal.border;
+    t.text = pal.ink;
+    t.text_muted = pal.muted;
+    t.text_faint = pal.faint;
+    // Theme.accent doubles as small text: deep crab on warm paper
+    // (AA), bright crab on harbor navy. Button fills use the deep
+    // gradient via button_surface regardless.
+    t.accent = if kind == ThemeKind::Light {
+        pal.accent
+    } else {
+        CRAB
+    };
+    t.accent_text = pal.on_accent;
+    t.danger = pal.danger;
+    t.danger_text = if kind == ThemeKind::Light {
+        Color::WHITE
+    } else {
+        pal.paper
+    };
+    t.spacing_xs = m.space_xs;
+    t.spacing_sm = m.space_sm;
+    t.spacing_md = m.space_md;
+    t.spacing_lg = m.space_lg;
+    t.radius_sm = m.radius_sm;
+    t.radius_md = m.radius_md;
+    t.radius_lg = m.radius_lg;
+    t.row_height = m.row_h;
+    t.font_size = 14.0 * d.text();
+    t.button_pad_x = m.button_pad_x;
+    t.button_pad_y = m.button_pad_y;
+    t.control_height = m.control_h;
+    t.settings_row_height = m.settings_row_h;
+    t.icon_size = m.icon;
+    t.density = d.density_preset();
+    t.ui_scale_pct = d.ui_scale_pct;
+    t.text_scale_pct = d.text_scale_pct;
+    t
+}
+
 // ---------- hit registry ----------
 #[derive(Default)]
 pub struct Hits {
@@ -793,8 +862,20 @@ pub fn draw_titlebar(
     let glass = kind == ThemeKind::Glass;
     let m = crate::density::metrics();
     let th = m.title_h;
-    panel_gradient(p, Rect::new(0.0, 0.0, w, th), pal.chrome_top, pal.chrome_bottom, glass);
-    p.shadow(Rect::new(0.0, th - 4.0, w, 4.0), 0.0, Point::new(0.0, 3.0), 6.0, Color::BLACK.with_alpha(38));
+    panel_gradient(
+        p,
+        Rect::new(0.0, 0.0, w, th),
+        pal.chrome_top,
+        pal.chrome_bottom,
+        glass,
+    );
+    p.shadow(
+        Rect::new(0.0, th - 4.0, w, 4.0),
+        0.0,
+        Point::new(0.0, 3.0),
+        6.0,
+        Color::BLACK.with_alpha(38),
+    );
     p.fill_rect(Rect::new(0.0, th - 1.0, w, 1.0), CRAB.with_alpha(210));
     let tile_s = m.icon_tile * 0.82;
     let tile = Rect::new(m.space_lg, th / 2.0 - tile_s / 2.0, tile_s, tile_s);
@@ -807,22 +888,47 @@ pub fn draw_titlebar(
     );
     p.rounded_rect_gradient(tile, m.radius_md, pal.accent_top, pal.accent);
     p.border(tile, m.radius_md, 1.0, Color::WHITE.with_alpha(70));
-    crab_mark(p, Point::new(tile.center().x, tile.center().y + 1.0), tile_s * 0.30, Color::WHITE);
+    crab_mark(
+        p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        tile_s * 0.30,
+        Color::WHITE,
+    );
     let tx = tile.right() + m.space_md;
     let title_max = (w - tx - 220.0 * crate::density::current().ui()).max(80.0);
     let title_fit = text.fit(title, type_scale::TITLE, title_max);
-    text.draw_bold(p, &title_fit, tx, th / 2.0 - 2.0, type_scale::TITLE, pal.on_chrome);
+    text.draw_bold(
+        p,
+        &title_fit,
+        tx,
+        th / 2.0 - 2.0,
+        type_scale::TITLE,
+        pal.on_chrome,
+    );
     let sub_fit = text.fit(subtitle, type_scale::SUBTITLE, title_max);
-    text.draw(p, &sub_fit, tx, th / 2.0 + 16.0 * crate::density::current().text(), type_scale::SUBTITLE, pal.on_chrome_muted);
+    text.draw(
+        p,
+        &sub_fit,
+        tx,
+        th / 2.0 + 16.0 * crate::density::current().text(),
+        type_scale::SUBTITLE,
+        pal.on_chrome_muted,
+    );
     // Segmented theme switcher: one track, raised active segment.
     let labels = [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
         ("Glass", ThemeKind::Glass),
     ];
-    let bw = (62.0 * crate::density::current().ui()).max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
+    let bw = (62.0 * crate::density::current().ui())
+        .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
     let bh = m.control_h * 0.86;
-    let track = Rect::new(w - m.space_lg - bw * 3.0 - m.space_sm, (th - bh - 8.0) / 2.0, bw * 3.0 + 8.0, bh + 8.0);
+    let track = Rect::new(
+        w - m.space_lg - bw * 3.0 - m.space_sm,
+        (th - bh - 8.0) / 2.0,
+        bw * 3.0 + 8.0,
+        bh + 8.0,
+    );
     p.rounded_rect(track, m.radius_md, Color::BLACK.with_alpha(52));
     p.border(track, m.radius_md, 1.0, Color::WHITE.with_alpha(48));
     let mut x = track.x() + 4.0;
@@ -830,7 +936,13 @@ pub fn draw_titlebar(
         let r = Rect::new(x, track.y() + 4.0, bw, bh);
         let active = k == kind;
         if active {
-            p.shadow(r, m.radius_sm + 1.0, Point::new(0.0, 1.5), 4.0, Color::BLACK.with_alpha(80));
+            p.shadow(
+                r,
+                m.radius_sm + 1.0,
+                Point::new(0.0, 1.5),
+                4.0,
+                Color::BLACK.with_alpha(80),
+            );
             p.rounded_rect_gradient(r, m.radius_sm + 1.0, pal.accent_top, pal.accent);
             p.border(r, m.radius_sm + 1.0, 1.0, Color::WHITE.with_alpha(60));
         }
@@ -877,7 +989,11 @@ pub fn draw_statusbar(
     p.fill_rect(Rect::new(0.0, h - sh, w, 1.0), CRAB.with_alpha(160));
     p.circle(Point::new(m.space_lg + 3.0, h - sh / 2.0), 3.5, CRAB);
     let right_w = text.width(right, 12.0);
-    let left_fit = text.fit(left, 12.0, (w - right_w - m.space_xl * 2.0 - 14.0).max(60.0));
+    let left_fit = text.fit(
+        left,
+        12.0,
+        (w - right_w - m.space_xl * 2.0 - 14.0).max(60.0),
+    );
     let baseline = h - sh / 2.0 + text.scaled(12.0) * 0.36;
     text.draw(
         p,
@@ -969,7 +1085,17 @@ pub fn button_ex(
     state: BtnState,
     size: f32,
 ) {
-    button_impl(text, p, r, label, style, pal, state, size, UiScaleSettings::default())
+    button_impl(
+        text,
+        p,
+        r,
+        label,
+        style,
+        pal,
+        state,
+        size,
+        UiScaleSettings::default(),
+    )
 }
 
 /// [`button`] with explicit density/scale settings (label padding
@@ -994,24 +1120,29 @@ pub fn button_with_density(
         label,
         style,
         pal,
-        BtnState { hover, ..Default::default() },
+        BtnState {
+            hover,
+            ..Default::default()
+        },
         size,
         settings,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn button_impl(
-    text: &Text,
+/// The material half of [`button_ex`]: gradient fill, border,
+/// shadow and focus ring at the density radius, returning the
+/// label ink colour and whether it is bold. Apps that still carry
+/// their own text/palette types (Recipe C in
+/// `docs/SUITE_UI_MIGRATION.md`) adopt the shared button material
+/// through this and draw their label on top, instead of forking
+/// the fill/border logic per app.
+pub fn button_surface(
     p: &mut Painter,
     r: Rect,
-    label: &str,
     style: Btn,
     pal: &Pal,
     state: BtnState,
-    size: f32,
-    settings: UiScaleSettings,
-) {
+) -> (Color, bool) {
     let hover = state.hover && style != Btn::Disabled;
     let (top, bottom, ink, bold, border) = match style {
         Btn::Normal => {
@@ -1112,7 +1243,13 @@ fn button_impl(
     let m = crate::density::metrics();
     let rad = m.radius_md;
     if style == Btn::Accent && !state.pressed {
-        p.shadow(r, rad, Point::new(0.0, if hover { 3.0 } else { 2.0 }), 6.0, CRAB.with_alpha(64));
+        p.shadow(
+            r,
+            rad,
+            Point::new(0.0, if hover { 3.0 } else { 2.0 }),
+            6.0,
+            CRAB.with_alpha(64),
+        );
     }
     if top.a > 0 {
         p.rounded_rect_gradient(r, rad, top, bottom);
@@ -1123,6 +1260,23 @@ fn button_impl(
     if state.focused && style != Btn::Disabled {
         p.border(r.inflate(2.5), rad + 2.5, 2.0, CRAB.with_alpha(220));
     }
+    (ink, bold)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_impl(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    style: Btn,
+    pal: &Pal,
+    state: BtnState,
+    size: f32,
+    settings: UiScaleSettings,
+) {
+    let (ink, bold) = button_surface(p, r, style, pal, state);
+    let m = crate::density::metrics();
     // Generous horizontal padding (density slider): labels are
     // fitted inside button_pad_x on both sides, never edge-to-edge.
     // Explicit settings win; the default (plain `button`) follows
@@ -1151,7 +1305,14 @@ pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal
     let r = Rect::new(x, y, w, m.chip_h);
     p.rounded_rect(r, m.chip_h / 2.0, pal.chip);
     p.border(r, m.chip_h / 2.0, 1.0, pal.border);
-    text.draw(p, label, x + m.button_pad_x * 0.75, y + m.chip_h / 2.0 + text.scaled(type_scale::CAPTION) * 0.36, type_scale::CAPTION, pal.muted);
+    text.draw(
+        p,
+        label,
+        x + m.button_pad_x * 0.75,
+        y + m.chip_h / 2.0 + text.scaled(type_scale::CAPTION) * 0.36,
+        type_scale::CAPTION,
+        pal.muted,
+    );
     w
 }
 
@@ -1177,10 +1338,25 @@ pub fn tab_strip(
         let r = Rect::new(cx, y, w, m.tab_h);
         let is_active = i == active;
         if is_active {
-            p.shadow(r, m.radius_md, Point::new(0.0, 2.0), 5.0, Color::BLACK.with_alpha(24));
+            p.shadow(
+                r,
+                m.radius_md,
+                Point::new(0.0, 2.0),
+                5.0,
+                Color::BLACK.with_alpha(24),
+            );
             p.rounded_rect_gradient(r, m.radius_md, pal.card_top, pal.card);
             p.border(r, m.radius_md, 1.0, pal.border);
-            p.rounded_rect(Rect::new(cx + m.space_md, y + m.tab_h - 5.0, (w - m.space_md * 2.0).max(8.0), 3.5), 1.75, CRAB);
+            p.rounded_rect(
+                Rect::new(
+                    cx + m.space_md,
+                    y + m.tab_h - 5.0,
+                    (w - m.space_md * 2.0).max(8.0),
+                    3.5,
+                ),
+                1.75,
+                CRAB,
+            );
         } else if r.contains(hover) {
             p.rounded_rect(r, m.radius_md, pal.hover);
         }
@@ -1203,7 +1379,12 @@ pub fn tab_strip(
 pub fn heading(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) {
     let m = crate::density::metrics();
     let s = text.scaled(type_scale::HEADING);
-    p.rounded_rect_gradient(Rect::new(x, y - s * 0.82, 4.0, s * 1.12), 2.0, pal.accent_top, pal.accent);
+    p.rounded_rect_gradient(
+        Rect::new(x, y - s * 0.82, 4.0, s * 1.12),
+        2.0,
+        pal.accent_top,
+        pal.accent,
+    );
     text.draw_bold(p, label, x + m.space_md, y, type_scale::HEADING, pal.ink);
 }
 
@@ -1240,17 +1421,45 @@ pub fn status_pill(
                 PillTone::Warn => pal.warn,
                 _ => pal.danger,
             };
-            let text_ink = if tone == PillTone::Accent && pal.paper.luminance() > 0.6 { pal.accent } else { ink };
+            let text_ink = if tone == PillTone::Accent && pal.paper.luminance() > 0.6 {
+                pal.accent
+            } else {
+                ink
+            };
             let m = crate::density::metrics();
             let w = text.width(label, type_scale::MICRO) + m.button_pad_x * 1.5 + 12.0;
             let r = Rect::new(x, y, w, m.chip_h);
             p.rounded_rect(r, m.chip_h / 2.0, ink.with_alpha(30));
             p.border(r, m.chip_h / 2.0, 1.0, ink.with_alpha(140));
             p.circle(Point::new(x + 11.0, y + m.chip_h / 2.0), 3.2, ink);
-            text.draw_bold(p, label, x + 19.0, y + m.chip_h / 2.0 + text.scaled(type_scale::MICRO) * 0.36, type_scale::MICRO, text_ink);
+            text.draw_bold(
+                p,
+                label,
+                x + 19.0,
+                y + m.chip_h / 2.0 + text.scaled(type_scale::MICRO) * 0.36,
+                type_scale::MICRO,
+                text_ink,
+            );
             w
         }
     }
+}
+
+/// Sunken field material (search/text inputs): top inner shade,
+/// hairline border, accent focus ring with soft glow. The surface
+/// half of [`search_bar`], for apps with their own text type.
+pub fn field_surface(p: &mut Painter, r: Rect, pal: &Pal, focused: bool) {
+    let m = crate::density::metrics();
+    if focused {
+        p.border(r.inflate(2.5), m.radius_md + 2.5, 2.0, CRAB.with_alpha(90));
+    }
+    p.rounded_rect_gradient(r, m.radius_md, pal.field.lerp(pal.ink, 0.04), pal.field);
+    p.border(
+        r,
+        m.radius_md,
+        if focused { 1.8 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
 }
 
 /// Search field: sunken rounded field (top inner shade), accent
@@ -1269,16 +1478,7 @@ pub fn search_bar(
     text_inset: f32,
 ) {
     let m = crate::density::metrics();
-    if focused {
-        p.border(r.inflate(2.5), m.radius_md + 2.5, 2.0, CRAB.with_alpha(90));
-    }
-    p.rounded_rect_gradient(r, m.radius_md, pal.field.lerp(pal.ink, 0.04), pal.field);
-    p.border(
-        r,
-        m.radius_md,
-        if focused { 1.8 } else { 1.0 },
-        if focused { CRAB } else { pal.border },
-    );
+    field_surface(p, r, pal, focused);
     let shown = if query.is_empty() { placeholder } else { query };
     text.draw(
         p,
@@ -1318,12 +1518,37 @@ pub fn draw_dialog(
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(138));
     let m = crate::density::metrics();
     let d = dialog_rect(w, h, dw, dh);
-    p.shadow(d, m.radius_xl, Point::new(0.0, 10.0), 26.0, Color::BLACK.with_alpha(90));
-    let top = if pal.card_top.a < 255 { pal.paper.lerp(Color::WHITE, 0.07) } else { pal.card_top };
+    p.shadow(
+        d,
+        m.radius_xl,
+        Point::new(0.0, 10.0),
+        26.0,
+        Color::BLACK.with_alpha(90),
+    );
+    let top = if pal.card_top.a < 255 {
+        pal.paper.lerp(Color::WHITE, 0.07)
+    } else {
+        pal.card_top
+    };
     p.rounded_rect_gradient(d, m.radius_xl, top, pal.paper);
     p.border(d, m.radius_xl, 1.0, pal.border_strong);
-    p.fill_rect(Rect::new(d.x() + m.radius_xl, d.y() + 1.0, (d.width() - m.radius_xl * 2.0).max(0.0), 1.0), Color::WHITE.with_alpha(100));
-    heading(text, p, title, d.x() + m.card_pad, d.y() + m.card_pad + text.scaled(13.5), pal);
+    p.fill_rect(
+        Rect::new(
+            d.x() + m.radius_xl,
+            d.y() + 1.0,
+            (d.width() - m.radius_xl * 2.0).max(0.0),
+            1.0,
+        ),
+        Color::WHITE.with_alpha(100),
+    );
+    heading(
+        text,
+        p,
+        title,
+        d.x() + m.card_pad,
+        d.y() + m.card_pad + text.scaled(13.5),
+        pal,
+    );
     let lines = text.wrap(body, 13.5, d.width() - m.card_pad * 2.0, 8);
     for (i, line) in lines.iter().enumerate() {
         text.draw(
