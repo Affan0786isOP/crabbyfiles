@@ -170,8 +170,11 @@ FileVault pre-boot authentication owned by the firmware/OS:
 
 ## Integration checklist (when this stops being a preview)
 
-1. Add `crates/crabby-login` to the root workspace members,
-   drop its empty `[workspace]` table and its `Cargo.lock`.
+1. ~~Add `crates/crabby-login` to the root workspace members~~
+   done; shared model extracted to `crates/crabby-auth`, chrome/
+   PNG migrated to `crabby-suite-ui`, registered in shell/
+   launcher/packaging as an honest preview. See
+   `docs/LOGIN_LOCK_INTEGRATION.md`.
 2. Replace `LoginAuthenticator` with a platform backend trait
    that owns the secure credential buffer and the PAM/greetd
    conversation; delete the demo stub from production builds

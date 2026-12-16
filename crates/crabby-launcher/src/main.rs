@@ -831,6 +831,55 @@ fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Color)
                 color,
             );
         }
+        IconGlyph::Lock => {
+            // Padlock: shackle arc + body + keyhole.
+            let mut prev = Point::new(x - s * 0.5, y - s * 0.1);
+            for i in 1..=16 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 16.0;
+                let pt = Point::new(x + s * 0.5 * a.cos(), y - s * 0.1 + s * 0.55 * a.sin());
+                p.line(prev, pt, w, color);
+                prev = pt;
+            }
+            p.border(
+                Rect::new(x - s * 0.72, y - s * 0.05, s * 1.44, s * 0.95),
+                s * 0.18,
+                w,
+                color,
+            );
+            p.circle(Point::new(x, y + s * 0.38), s * 0.14, color);
+        }
+        IconGlyph::Login => {
+            // Person + entry arrow.
+            p.circle_border(Point::new(x - s * 0.22, y - s * 0.42), s * 0.34, w, color);
+            let mut prev = Point::new(x - s * 0.85, y + s * 0.8);
+            for i in 1..=16 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 16.0;
+                let pt = Point::new(
+                    x - s * 0.22 + s * 0.63 * a.cos(),
+                    y + s * 0.8 + s * 0.62 * a.sin(),
+                );
+                p.line(prev, pt, w, color);
+                prev = pt;
+            }
+            p.line(
+                Point::new(x + s * 0.3, y + s * 0.05),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.62, y - s * 0.22),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.62, y + s * 0.32),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+        }
         IconGlyph::Generic => {
             p.border(
                 Rect::new(x - s * 0.85, y - s * 0.85, s * 1.7, s * 1.7),

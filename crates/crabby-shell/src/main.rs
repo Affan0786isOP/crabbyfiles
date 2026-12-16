@@ -1194,6 +1194,39 @@ fn draw_suite_icon(p: &mut Painter, icon: SuiteIcon, c: Point, r: f32, fg: Color
                 );
             }
         }
+        SuiteIcon::Lock => {
+            // Padlock: shackle arc + body + keyhole.
+            icon_arc(
+                p,
+                pt(0.0, -2.0),
+                6.5 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            line(p, -6.5, -2.0, -6.5, 2.0);
+            line(p, 6.5, -2.0, 6.5, 2.0);
+            rect(p, -9.0, 1.0, 18.0, 11.0);
+            p.circle(pt(0.0, 5.5), 2.0 * u, fg);
+            line(p, 0.0, 6.5, 0.0, 9.5);
+        }
+        SuiteIcon::Login => {
+            // Person: head circle + shoulders arc + entry arrow.
+            p.circle_border(pt(-2.0, -5.0), 4.5 * u, w, fg);
+            icon_arc(
+                p,
+                pt(-2.0, 9.0),
+                7.5 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            line(p, 4.0, 0.0, 11.0, 0.0);
+            line(p, 8.0, -3.0, 11.0, 0.0);
+            line(p, 8.0, 3.0, 11.0, 0.0);
+        }
         SuiteIcon::Generic => {
             p.circle_border(c, 10.5 * u, w, fg);
             p.circle(c, 2.2 * u, fg);
@@ -1860,6 +1893,11 @@ fn quick_tile_rect(body: Rect, i: usize) -> Rect {
 }
 fn notif_action_rect(row: Rect) -> Rect {
     Rect::new(row.right() - 132.0, row.center().y - 16.0, 116.0, 32.0)
+}
+
+/// Quick Settings lock-preview button (below the steppers).
+fn lock_btn_rect(body: Rect) -> Rect {
+    Rect::new(body.x() + 4.0, body.y() + 344.0, 260.0, 38.0)
 }
 
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -2646,11 +2684,32 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     fg_a(shell, 200),
                 );
             }
+            // Lock action: preview only until a reviewed session-
+            // lock backend exists; never claims the session locked.
+            let lb = lock_btn_rect(body);
+            p.rounded_rect(
+                lb,
+                10.0,
+                if lb.contains(shell.hover) {
+                    fg_a(shell, 44)
+                } else {
+                    fg_a(shell, 20)
+                },
+            );
+            p.border(lb, 10.0, 1.0, fg_a(shell, 70));
+            text.draw(
+                p,
+                "Lock screen (preview)",
+                lb.x() + 16.0,
+                lb.center().y + 5.0,
+                14.5,
+                fg,
+            );
             text.draw(
                 p,
                 "Tiles apply via nmcli/rfkill/wpctl/backlight when available; otherwise the preference is stored and labelled.",
                 body.x() + 4.0,
-                body.y() + 384.0,
+                body.y() + 404.0,
                 12.5,
                 fg_a(shell, 165),
             );
@@ -3538,6 +3597,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     shell.settings_action(tile.apply_id, Action::Toggle, None);
                     return;
                 }
+            }
+            if lock_btn_rect(body).contains(pt) {
+                let (name, exec, notice) = suite::lock_preview_action();
+                shell.launch(name, exec);
+                shell.status = notice.into();
+                shell.notify("Lock screen preview", notice, Urgency::Normal);
+                return;
             }
             for (row_i, id) in ["sound.volume", "display.brightness"].iter().enumerate() {
                 let y = body.y() + 232.0 + row_i as f32 * 64.0;

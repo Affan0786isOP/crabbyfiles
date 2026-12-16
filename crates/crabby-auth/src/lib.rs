@@ -1,0 +1,410 @@
+//! Shared authentication-surface model for Crabby Login
+//! (`crabby-login`) and Crabby Lock (`crabby-lock`): masked
+//! credential entry, lockout/backoff, the authenticator boundary,
+//! notification privacy and avatar initials, plus the shared
+//! clock/date helpers in [`time`].
+//!
+//! SECURITY BOUNDARY (read before integrating): this crate does
+//! NOT handle, store or verify real passwords or PINs, and it
+//! neither logs anyone in nor locks any session.
+//! [`CredentialEntry`] deliberately tracks only the *length* of
+//! what was typed so previews can draw masked dots; characters are
+//! validated for class and discarded at the input boundary. There
+//! is no password buffer, hash, file or log anywhere in this
+//! crate. Real verification belongs to the operating system's
+//! authentication stack (greetd/PAM on Linux, Winlogon credential
+//! providers on Windows, loginwindow on macOS) behind a future
+//! backend trait that owns the secure buffer; see
+//! `docs/LOGIN_LOCK_INTEGRATION.md` for the production design and
+//! why no credential code may be added here without design review.
+//!
+//! Pure Rust, zero dependencies. All state machines take `now`
+//! (Unix seconds) as a parameter so lockout timing is
+//! deterministic in tests.
+
+pub mod time;
+
+// ---------- avatar initials ----------
+
+/// Up-to-two-letter avatar initials drawn in a circle, from the
+/// display name, falling back to `fallback` (e.g. username), then
+/// `"?"`.
+pub fn initials_for(display_name: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for word in display_name.split_whitespace().take(2) {
+        if let Some(c) = word.chars().next() {
+            out.extend(c.to_uppercase());
+        }
+    }
+    if out.is_empty() {
+        if let Some(c) = fallback.chars().next() {
+            out.extend(c.to_uppercase());
+        }
+    }
+    if out.is_empty() {
+        out.push('?');
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPrivacy {
+    /// App, title and body all shown (opt-in only).
+    ShowAll,
+    /// App and title shown, body replaced. The safe default for a
+    /// lock screen that other people can see.
+    HideBody,
+    /// Only a count is shown; no app, title or body.
+    HideAll,
+}
+
+impl NotificationPrivacy {
+    pub fn label(self) -> &'static str {
+        match self {
+            NotificationPrivacy::ShowAll => "Show content",
+            NotificationPrivacy::HideBody => "Hide message text",
+            NotificationPrivacy::HideAll => "Hide all notifications",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            NotificationPrivacy::ShowAll => NotificationPrivacy::HideBody,
+            NotificationPrivacy::HideBody => NotificationPrivacy::HideAll,
+            NotificationPrivacy::HideAll => NotificationPrivacy::ShowAll,
+        }
+    }
+}
+
+// ---------- credential entry (length only, by design) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    Pin,
+    Password,
+}
+
+impl CredentialKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CredentialKind::Pin => "PIN",
+            CredentialKind::Password => "Password",
+        }
+    }
+    pub fn min_len(self) -> usize {
+        match self {
+            CredentialKind::Pin => 4,
+            CredentialKind::Password => 1,
+        }
+    }
+    pub fn max_len(self) -> usize {
+        match self {
+            CredentialKind::Pin => 12,
+            CredentialKind::Password => 128,
+        }
+    }
+    pub fn other(self) -> Self {
+        match self {
+            CredentialKind::Pin => CredentialKind::Password,
+            CredentialKind::Password => CredentialKind::Pin,
+        }
+    }
+}
+
+/// Masked credential field model.
+///
+/// The typed characters are intentionally NOT retained: `push`
+/// validates the character class (digits for a PIN, non-control
+/// for a password) and increments a counter, then discards the
+/// character. A production build must hand the real buffer to the
+/// OS authentication stack over a zeroizing, locked-memory path
+/// that this preview does not implement; see
+/// `docs/LOCK_SCREEN.md`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialEntry {
+    pub kind: CredentialKind,
+    len: usize,
+}
+
+impl CredentialEntry {
+    pub fn new(kind: CredentialKind) -> Self {
+        Self { kind, len: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Accept one typed character into the masked field. Returns
+    /// false when the character class is wrong or the field is
+    /// full. The character itself is never stored.
+    pub fn push(&mut self, c: char) -> bool {
+        let ok = match self.kind {
+            CredentialKind::Pin => c.is_ascii_digit(),
+            CredentialKind::Password => !c.is_control(),
+        };
+        if !ok || self.len >= self.kind.max_len() {
+            return false;
+        }
+        self.len += 1;
+        true
+    }
+    pub fn backspace(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        self.len -= 1;
+        true
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    /// Switching kind always clears the entry: a PIN must never be
+    /// silently reinterpreted as a password or vice versa.
+    pub fn set_kind(&mut self, kind: CredentialKind) {
+        self.kind = kind;
+        self.len = 0;
+    }
+    pub fn is_submittable(&self) -> bool {
+        self.len >= self.kind.min_len()
+    }
+    /// Masked rendering: one dot per character, capped for layout.
+    pub fn masked(&self) -> String {
+        "●".repeat(self.len.min(24))
+    }
+}
+
+// ---------- lockout / backoff ----------
+
+/// Failed-attempt throttling. The first `free_attempts` failures
+/// are unthrottled; each further failure locks entry for
+/// `base_secs * 2^n`, capped at `max_secs`. This mirrors the
+/// shape of PAM `faillock` / Windows account-lockout policy; in
+/// production the OS stack owns the real counters (they must
+/// survive process restart and user switching).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockoutPolicy {
+    pub free_attempts: u32,
+    pub base_secs: i64,
+    pub max_secs: i64,
+}
+
+impl Default for LockoutPolicy {
+    fn default() -> Self {
+        Self {
+            free_attempts: 3,
+            base_secs: 5,
+            max_secs: 300,
+        }
+    }
+}
+
+impl LockoutPolicy {
+    /// Lockout duration after `failures` consecutive failures
+    /// (0 while within the free allowance).
+    pub fn delay_after(&self, failures: u32) -> i64 {
+        if failures <= self.free_attempts {
+            return 0;
+        }
+        let n = failures - self.free_attempts - 1;
+        // Saturating exponential backoff, capped.
+        let mut delay = self.base_secs.max(1);
+        for _ in 0..n.min(30) {
+            delay = delay.saturating_mul(2);
+            if delay >= self.max_secs {
+                return self.max_secs;
+            }
+        }
+        delay.min(self.max_secs)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockoutState {
+    pub consecutive_failures: u32,
+    pub locked_until_unix: Option<i64>,
+}
+
+impl LockoutState {
+    pub fn remaining_secs(&self, now_unix: i64) -> i64 {
+        self.locked_until_unix
+            .map(|until| (until - now_unix).max(0))
+            .unwrap_or(0)
+    }
+    pub fn is_locked_out(&self, now_unix: i64) -> bool {
+        self.remaining_secs(now_unix) > 0
+    }
+    /// Record a rejected attempt. Attempts made while already
+    /// locked out are refused by the controller before reaching
+    /// here, so they never extend the lockout.
+    pub fn record_failure(&mut self, policy: &LockoutPolicy, now_unix: i64) -> i64 {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = policy.delay_after(self.consecutive_failures);
+        self.locked_until_unix = if delay > 0 {
+            Some(now_unix + delay)
+        } else {
+            None
+        };
+        delay
+    }
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until_unix = None;
+    }
+}
+
+// ---------- authenticator boundary ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthOutcome {
+    Accepted,
+    Rejected,
+    /// No OS authentication backend is wired up. This must never
+    /// be treated as a wrong credential (no lockout penalty) and
+    /// never as success (fail closed).
+    BackendUnavailable,
+}
+
+/// What an authenticator is told about one attempt. Note what is
+/// NOT here: the credential itself. This preview passes only the
+/// entry length, because it never retains the credential. A
+/// production backend replaces this trait with one that owns the
+/// secure buffer and the PAM/greetd (Linux), Winlogon (Windows) or
+/// loginwindow (macOS) conversation; it does not widen this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthContext<'a> {
+    pub user_id: &'a str,
+    /// Desktop session being started (login) or `None` (lock:
+    /// the session already exists).
+    pub session_id: Option<&'a str>,
+    pub kind: CredentialKind,
+    pub entry_len: usize,
+}
+
+/// The seam where a real OS authentication stack plugs in.
+pub trait Authenticator {
+    fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome;
+    fn backend_label(&self) -> &'static str;
+}
+
+/// Default authenticator: no backend, always unavailable, fail
+/// closed. This is what ships until a platform backend exists.
+/// The label is surface-specific ("does not log you in" on the
+/// greeter, "does not lock your session" on the lock screen) and
+/// must stay honest wherever it is shown.
+pub struct UnavailableAuthenticator {
+    label: &'static str,
+}
+
+impl UnavailableAuthenticator {
+    pub fn new(label: &'static str) -> Self {
+        Self { label }
+    }
+}
+
+impl Authenticator for UnavailableAuthenticator {
+    fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+        AuthOutcome::BackendUnavailable
+    }
+    fn backend_label(&self) -> &'static str {
+        self.label
+    }
+}
+
+/// Demo-only authenticator for previewing the flow. It accepts any
+/// submittable entry, or rejects everything when `reject_all` is
+/// set (to preview lockout). It verifies nothing, must be labelled
+/// as a demo wherever it appears, and must never ship as a real
+/// backend (feature-gate it off in production builds).
+pub struct DemoAuthenticator {
+    pub reject_all: bool,
+    label: &'static str,
+}
+
+impl DemoAuthenticator {
+    pub fn new(reject_all: bool, label: &'static str) -> Self {
+        Self { reject_all, label }
+    }
+}
+
+impl Authenticator for DemoAuthenticator {
+    fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
+        if self.reject_all {
+            AuthOutcome::Rejected
+        } else {
+            AuthOutcome::Accepted
+        }
+    }
+    fn backend_label(&self) -> &'static str {
+        self.label
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_is_length_only_and_kind_checked() {
+        let mut e = CredentialEntry::new(CredentialKind::Pin);
+        assert!(e.push('1'));
+        assert!(!e.push('a'), "PIN rejects non-digits");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e.masked(), "\u{25cf}");
+        e.set_kind(CredentialKind::Password);
+        assert!(e.is_empty(), "kind switch clears");
+        assert!(!e.is_submittable());
+        for c in "hunter2!".chars() {
+            assert!(e.push(c));
+        }
+        assert!(e.is_submittable());
+        assert!(!e.push('\n'), "control chars rejected");
+    }
+
+    #[test]
+    fn lockout_backoff_is_saturating_and_capped() {
+        let p = LockoutPolicy::default();
+        assert_eq!(p.delay_after(0), 0);
+        assert_eq!(p.delay_after(p.free_attempts), 0);
+        let first = p.delay_after(p.free_attempts + 1);
+        assert!(first > 0);
+        assert!(p.delay_after(p.free_attempts + 2) > first);
+        assert_eq!(p.delay_after(10_000), p.max_secs);
+        let mut s = LockoutState::default();
+        for i in 0..=p.free_attempts {
+            s.record_failure(&p, 1_000 + i as i64);
+        }
+        assert!(s.is_locked_out(1_000 + p.free_attempts as i64));
+        s.record_success();
+        assert!(!s.is_locked_out(2_000));
+        assert_eq!(s.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn stubs_fail_closed_or_demo_labelled() {
+        let ctx = AuthContext {
+            user_id: "roshan",
+            session_id: Some("crabby-shell"),
+            kind: CredentialKind::Password,
+            entry_len: 8,
+        };
+        let mut un = UnavailableAuthenticator::new("preview only");
+        assert_eq!(un.verify(&ctx), AuthOutcome::BackendUnavailable);
+        assert_eq!(un.backend_label(), "preview only");
+        let mut demo = DemoAuthenticator::new(true, "demo");
+        assert_eq!(demo.verify(&ctx), AuthOutcome::Rejected);
+        demo.reject_all = false;
+        assert_eq!(demo.verify(&ctx), AuthOutcome::Accepted);
+    }
+
+    #[test]
+    fn privacy_and_initials() {
+        assert_eq!(
+            NotificationPrivacy::HideBody.next(),
+            NotificationPrivacy::HideAll
+        );
+        assert_eq!(initials_for("Roshan Kumar Singh", "roshan"), "RK");
+        assert_eq!(initials_for("", "roshan"), "R");
+        assert_eq!(initials_for("", ""), "?");
+    }
+}

@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -153,6 +153,8 @@ Source: "{#RepoRoot}\target\release\crabby-services.exe"; DestDir: "{app}"; Flag
 Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\store
 Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task-manager
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-login.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Components: core
@@ -183,6 +185,8 @@ Name: "{group}\Crabby Services"; Filename: "{app}\crabby-services.exe"; WorkingD
 Name: "{group}\Crabby Store"; Filename: "{app}\crabby-store.exe"; WorkingDir: "{app}"; Comment: "Crabby suite app catalog and updater"; Components: tools\store
 Name: "{group}\Crabby Task Manager"; Filename: "{app}\crabby-task-manager.exe"; WorkingDir: "{app}"; Comment: "CPU, memory and process manager"; Components: tools\task-manager
 Name: "{group}\Crabby Shell"; Filename: "{app}\crabby-shell.exe"; WorkingDir: "{app}"; Comment: "Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Components: shell
+Name: "{group}\Crabby Lock (Preview)"; Filename: "{app}\crabby-lock.exe"; WorkingDir: "{app}"; Comment: "Lock-screen preview and lockout model (not a secure session lock)"; Components: shell
+Name: "{group}\Crabby Login (Preview)"; Filename: "{app}\crabby-login.exe"; WorkingDir: "{app}"; Comment: "Greeter/login-screen preview and auth model (preview only: does not log you in)"; Components: shell
 
 [Registry]
 ; Optional, per-user only: "Open with CrabbyFiles" on folders.
@@ -258,5 +262,7 @@ begin
     RemoveIfDeselected('tools\store', 'crabby-store.exe', 'Crabby Store');
     RemoveIfDeselected('tools\task-manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');
+    RemoveIfDeselected('shell', 'crabby-lock.exe', 'Crabby Lock (Preview)');
+    RemoveIfDeselected('shell', 'crabby-login.exe', 'Crabby Login (Preview)');
   end;
 end;

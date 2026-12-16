@@ -34,3 +34,5 @@ services	crabby-services	Crabby Services	tools	System;	Service manager
 store	crabby-store	Crabby Store	tools	System;PackageManager;	Crabby suite app catalog and updater
 task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;	CPU, memory and process manager
 shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)
+lock	crabby-lock	Crabby Lock (Preview)	shell	System;Security;	Lock-screen preview and lockout model (not a secure session lock)
+login	crabby-login	Crabby Login (Preview)	shell	System;Security;	Greeter/login-screen preview and auth model (preview only: does not log you in)

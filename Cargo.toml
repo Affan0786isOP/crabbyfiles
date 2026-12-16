@@ -36,6 +36,7 @@ members = [
     "crates/crabby-paint",
     "crates/crabby-clipboard",
     "crates/crabby-launcher",
+    "crates/crabby-auth",
     "crates/crabby-lock",
     "crates/crabby-notifications",
     "crates/crabby-quicksettings",
