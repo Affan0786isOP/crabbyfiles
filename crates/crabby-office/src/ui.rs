@@ -1466,6 +1466,17 @@ fn draw_writer(
         }
         match block {
             Block::Para(para) => {
+                // Space before headings: `y` is a baseline, so a
+                // large heading drawn right after body text would
+                // overlap the previous line without this.
+                if bi > 0 {
+                    y += match para.style {
+                        ParaStyle::Heading1 => 16.0,
+                        ParaStyle::Heading2 => 14.0,
+                        ParaStyle::Heading3 => 11.0,
+                        _ => 0.0,
+                    };
+                }
                 let (base_pt, style_bold) = para.style.defaults();
                 let indent = match para.list {
                     ListKind::None => 0.0,

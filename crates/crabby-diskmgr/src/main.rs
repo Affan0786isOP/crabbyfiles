@@ -803,7 +803,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         format!("read / write · health attention: {} ({})", d.name, d.health.label())
     } else if with_signals > 0 {
         format!(
-            "read / write · kernel signals on {with_signals} disks, no SMART verdict"
+            "read/write · signals on {with_signals} disks, no SMART"
         )
     } else {
         "read / write · health unknown; SMART/NVMe logs not read".to_string()
