@@ -10,7 +10,8 @@ new dependencies). Container/codec work is reused read-only from
 ## What works (P1)
 
 - Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
-  tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta), RAR5
+  tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta,
+  AES-256-encrypted folders and headers via the password APIs), RAR5
   stored entries (compressed RAR entries list only). Contents
   table with size, packed size, ratio, method, protection state.
   ZIP entries carry their central-directory DOS timestamp as
@@ -21,13 +22,13 @@ new dependencies). Container/codec work is reused read-only from
   abort the whole extraction before anything is written.
 - Integrity test: fully decodes every entry (CRC checks inside
   core) and reports OK / FAILED / password-protected per archive.
-- Create ZIP / TAR / TAR.GZ from a drag-and-drop queue (folders
+- Create ZIP / TAR / TAR.GZ / 7Z from a drag-and-drop queue (folders
   walk recursively, symlinks skipped with a warning), with format
   and compression-level selection. Store really stores; Fast /
   Normal / Maximum currently map onto core's single deflate encoder
   (documented in `src/lib.rs`, not faked).
 - Listing depth: 7z entries show the real coder chain (Copy /
-  LZMA / LZMA2 / Delta+LZMA / AES-256+...), exact packed size for
+  LZMA / LZMA2 / Delta+LZMA / Deflate+AES-256), exact packed size for
   non-solid folders, solid-folder marking with folder packed total
   (per-entry packed size is not stored in solid 7z and is never
   invented), CRC-32 and anti-item flags. RAR entries show method
@@ -55,11 +56,13 @@ new dependencies). Container/codec work is reused read-only from
   flag bit 0 / AES method, RAR5 encryption record, 7z AES coder in
   the folder chain) and flagged in the table. ZIP decryption is
   supported in the model (`*_with_password` APIs): traditional
-  ZipCrypto and WinZip AES (AE-1/AE-2, AES-128/192/256,
-  stored/deflate), with wrong-password and tamper failures
-  reported honestly. ZIP strong encryption and encrypted 7z/RAR
-  entries are refused with the reason. No encrypted-ZIP writer
-  is offered, and the GUI has no password prompt yet.
+  ZipCrypto, WinZip AES (AE-1/AE-2, AES-128/192/256,
+  stored/deflate), and 7z AES-256 (chained coders, solid
+  folders, encrypted headers via `open_*_with_password`), with
+  wrong-password and tamper failures reported honestly. ZIP
+  strong encryption and encrypted RAR entries are refused with
+  the reason. No encrypted-archive writer is offered, and the
+  GUI has no password prompt yet.
 - Listing controls: filter box (Ctrl+F), sort cycle (archive
   order / name / size / newest), bounded entry Preview (text
   with truncation note, binary as hex head, encrypted/link
@@ -96,7 +99,7 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
-- RAR writing, encrypted-archive writing, 7z/RAR decryption,
+- RAR writing, encrypted-archive writing, RAR decryption,
   assembling/extracting split archives (volumes are detected and
   refused honestly, not joined), ZIP64 listing/extraction in core
   (probed and reported here, still refused by the lister), and

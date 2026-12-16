@@ -27,10 +27,13 @@ pub mod reference;
 
 // ------------------------------------------------------- AES block cipher
 
-/// AES forward cipher (RustCrypto `aes`), 128/192/256-bit keys.
-/// Only encryption is exposed: GCM/CCM are counter-mode
-/// constructions and CMAC is a CBC-MAC, so decryption also only
-/// needs block encryption.
+/// AES block cipher (RustCrypto `aes`), 128/192/256-bit keys.
+/// GCM/CCM are counter-mode constructions and CMAC is a CBC-MAC,
+/// so they only need block encryption; block decryption exists
+/// for the legacy AES-CBC archive coder (7z AES-256, core's
+/// `sevenzip`), whose CBC construction is ours over this cipher
+/// like CMAC/CCM. Never use CBC for new designs: it has no
+/// authentication.
 pub struct Aes {
     inner: AesInner,
 }
@@ -63,6 +66,20 @@ impl Aes {
             AesInner::Aes128(c) => c.encrypt_block(&mut out),
             AesInner::Aes192(c) => c.encrypt_block(&mut out),
             AesInner::Aes256(c) => c.encrypt_block(&mut out),
+        }
+        out.into()
+    }
+
+    /// Decrypt one 16-byte block (FIPS 197 §5.3). Legacy-format
+    /// use only (7z AES-CBC); see the struct docs.
+    pub fn decrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+        use aes::cipher::array::Array;
+        use aes::cipher::BlockCipherDecrypt as _;
+        let mut out = Array::from(*block);
+        match &self.inner {
+            AesInner::Aes128(c) => c.decrypt_block(&mut out),
+            AesInner::Aes192(c) => c.decrypt_block(&mut out),
+            AesInner::Aes256(c) => c.decrypt_block(&mut out),
         }
         out.into()
     }
@@ -390,6 +407,25 @@ mod tests {
         assert_eq!(
             aes.encrypt_block(&pt).to_vec(),
             unhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+        );
+        // FIPS 197 AES-256 known answer, both directions (the
+        // decrypt direction backs 7z AES-CBC in core).
+        let aes256 = Aes::new(&unhex(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ))
+        .unwrap();
+        let ct256: [u8; 16] = unhex("8ea2b7ca516745bfeafc49904b496089")
+            .try_into()
+            .unwrap();
+        assert_eq!(aes256.encrypt_block(&pt), ct256);
+        assert_eq!(aes256.decrypt_block(&ct256), pt);
+        assert_eq!(
+            aes.decrypt_block(
+                &unhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+                    .try_into()
+                    .unwrap()
+            ),
+            pt
         );
         // RFC 4493 CMAC example 1 (empty message).
         assert_eq!(
