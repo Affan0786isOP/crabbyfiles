@@ -50,6 +50,7 @@ pub enum IconGlyph {
     Clipboard,
     Sliders,
     Search,
+    Windows,
     Pin,
     Grid,
     Firewall,
@@ -59,7 +60,7 @@ pub enum IconGlyph {
 }
 
 impl IconGlyph {
-    pub const ALL: [IconGlyph; 33] = [
+    pub const ALL: [IconGlyph; 34] = [
         IconGlyph::Crab,
         IconGlyph::Folder,
         IconGlyph::Gauge,
@@ -87,6 +88,7 @@ impl IconGlyph {
         IconGlyph::Clipboard,
         IconGlyph::Sliders,
         IconGlyph::Search,
+        IconGlyph::Windows,
         IconGlyph::Pin,
         IconGlyph::Grid,
         IconGlyph::Firewall,
@@ -126,6 +128,7 @@ impl IconGlyph {
             IconGlyph::Clipboard => "clipboard",
             IconGlyph::Sliders => "sliders",
             IconGlyph::Search => "search",
+            IconGlyph::Windows => "windows",
             IconGlyph::Pin => "pin",
             IconGlyph::Grid => "grid",
             IconGlyph::Firewall => "firewall",
@@ -349,6 +352,12 @@ pub const SUITE_ICONS: &[SuiteIcon] = &[
         name: "Crabby Shell",
         category: "System",
         glyph: IconGlyph::Crab,
+    },
+    SuiteIcon {
+        slug: "window-management",
+        name: "Window Management",
+        category: "System",
+        glyph: IconGlyph::Windows,
     },
     SuiteIcon {
         slug: "launcher",
@@ -926,6 +935,27 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
             p.circle_border(Point::new(x, y - s * 0.08), s * 0.48, w, color);
             p.circle(Point::new(x, y + s * 0.38), s * 0.15, color);
         }
+        IconGlyph::Windows => {
+            // Tiled panes: master left, stack right.
+            p.border(
+                Rect::new(x - s * 0.95, y - s * 0.8, s * 1.05, s * 1.6),
+                3.0,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.25, y - s * 0.8, s * 0.7, s * 0.72),
+                3.0,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.25, y + s * 0.08, s * 0.7, s * 0.72),
+                3.0,
+                w,
+                color,
+            );
+        }
         IconGlyph::Generic => {
             p.border(
                 Rect::new(x - s * 0.85, y - s * 0.85, s * 1.7, s * 1.7),
@@ -1034,6 +1064,7 @@ fn svg_glyph(g: IconGlyph) -> &'static str {
         G::Firewall => "<rect x=\"11\" y=\"15\" width=\"42\" height=\"34\" rx=\"3\"/><path d=\"M11 26h42M11 38h42M24 15v11M40 15v11M32 26v12M24 38v11M40 38v11\"/>",
         G::Bell => "<path d=\"M32 13a15 15 0 0 1 15 15c0 10 3 13 5 15H12c2-2 5-5 5-15a15 15 0 0 1 15-15z\"/><circle cx=\"32\" cy=\"51\" r=\"3.4\" fill=\"#ffffff\"/>",
         G::Lock => "<rect x=\"15\" y=\"29\" width=\"34\" height=\"23\" rx=\"4\"/><path d=\"M22 29v-7a10 10 0 0 1 20 0v7\"/><circle cx=\"32\" cy=\"40\" r=\"3\" fill=\"#ffffff\"/>",
+        G::Windows => "<rect x=\"13\" y=\"15\" width=\"21\" height=\"34\" rx=\"3\"/><rect x=\"38\" y=\"15\" width=\"14\" height=\"15\" rx=\"3\"/><rect x=\"38\" y=\"34\" width=\"14\" height=\"15\" rx=\"3\"/>",
         G::Generic => "<rect x=\"14\" y=\"14\" width=\"36\" height=\"36\" rx=\"8\"/><circle cx=\"32\" cy=\"32\" r=\"5\" fill=\"#ffffff\"/>",
     }
 }

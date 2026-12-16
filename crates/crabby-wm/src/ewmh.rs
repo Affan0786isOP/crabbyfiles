@@ -1,0 +1,842 @@
+//! X11/EWMH **read-only** window listing: the first real
+//! compositor channel for the WM model.
+//!
+//! On Linux this opens the X display (direct libX11 FFI, the
+//! same approach as the platform crate; no new dependencies,
+//! no C code of ours) and reads the EWMH root properties a
+//! window manager publishes: `_NET_CLIENT_LIST` (falling back
+//! to `_NET_CLIENT_LIST_STACKING` order when present),
+//! `_NET_ACTIVE_WINDOW`, `_NET_CURRENT_DESKTOP`,
+//! `_NET_NUMBER_OF_DESKTOPS`, `_NET_DESKTOP_NAMES`,
+//! `_NET_WORKAREA`, `_NET_SUPPORTED` and
+//! `_NET_SUPPORTING_WM_CHECK`, plus per-window `_NET_WM_NAME`
+//! (fallback `WM_NAME`), `WM_CLASS`, `_NET_WM_DESKTOP`,
+//! `_NET_WM_STATE`, `_NET_WM_PID`, `WM_STATE` and geometry.
+//!
+//! It never writes a property, never sends a client message
+//! and never moves/closes/focuses anything: listing only.
+//! Control (`_NET_MOVERESIZE_WINDOW`, `_NET_CLOSE_WINDOW`, …)
+//! stays model-only until a later, separately gated step.
+//! On a bare X server with no EWMH window manager (e.g. Xvfb)
+//! the snapshot honestly reports `supported: false` and an
+//! empty window list instead of inventing windows. On
+//! non-Linux hosts [`list_windows`] returns an error naming
+//! the platform path (Win32 / macOS Accessibility), it does
+//! not pretend.
+//!
+//! Wayland has no equivalent generic list by design; see
+//! `docs/WINDOW_MANAGEMENT.md` for the
+//! `wlr-foreign-toplevel-management` / `ext-workspace` path.
+
+use crate::model::{Geo, Wm};
+
+/// One real window as published by the X11 window manager.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EwmhWindow {
+    /// X window id (also the model id after [`sync_into`]).
+    pub id: u64,
+    pub title: String,
+    /// `WM_CLASS` class part (fallback: instance, else empty).
+    pub app: String,
+    /// Desktop index, `None` = sticky / all desktops
+    /// (`_NET_WM_DESKTOP == 0xFFFFFFFF` or property absent).
+    pub desktop: Option<usize>,
+    pub pid: Option<u32>,
+    /// Absolute geometry on the root window, when readable.
+    pub rect: Option<Geo>,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    /// `_NET_WM_STATE_DEMANDS_ATTENTION`.
+    pub urgent: bool,
+    /// Raw `_NET_WM_STATE` atom names, for honest display.
+    pub state_atoms: Vec<String>,
+}
+
+/// A point-in-time EWMH readout of one X screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EwmhSnapshot {
+    pub display: String,
+    /// True when an EWMH WM answered (`_NET_SUPPORTED` or a
+    /// client list present). False on a bare X server.
+    pub supported: bool,
+    /// `_NET_WM_NAME` of the `_NET_SUPPORTING_WM_CHECK` window.
+    pub wm_name: Option<String>,
+    pub active_window: Option<u64>,
+    pub current_desktop: Option<usize>,
+    pub desktop_count: usize,
+    pub desktop_names: Vec<String>,
+    /// One work area per desktop (`_NET_WORKAREA` quads).
+    pub workareas: Vec<Geo>,
+    /// Bottom-to-top stacking order when the WM publishes it.
+    pub windows: Vec<EwmhWindow>,
+}
+
+impl EwmhSnapshot {
+    /// One-line honest summary for status bars / CLI headers.
+    pub fn summary(&self) -> String {
+        if !self.supported {
+            return format!(
+                "X11 {}: no EWMH window manager answered (model only)",
+                self.display
+            );
+        }
+        format!(
+            "X11 {}: {} window(s), {} desktop(s), current {}, WM {}",
+            self.display,
+            self.windows.len(),
+            self.desktop_count,
+            self.current_desktop
+                .map(|d| (d + 1).to_string())
+                .unwrap_or_else(|| "?".into()),
+            self.wm_name.as_deref().unwrap_or("unknown"),
+        )
+    }
+}
+
+// ---------- pure property parsers (unit-tested) ----------
+
+/// `_NET_CLIENT_LIST` WINDOW[] -> ids, zeroes dropped,
+/// duplicates removed keeping first (stacking) occurrence.
+pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for v in values {
+        let id = u64::from(*v);
+        if id != 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// `_NET_WM_DESKTOP`: 0xFFFFFFFF = sticky/all desktops.
+/// Outer `None` = value out of range for `count` desktops.
+pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
+    match value {
+        0xFFFF_FFFF => Some(None),
+        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
+        _ => None,
+    }
+}
+
+/// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
+/// optional. Invalid UTF-8 is lossy, never a panic.
+pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    while names.last().is_some_and(|n| n.is_empty()) {
+        names.pop();
+    }
+    names
+}
+
+/// `WM_CLASS`: "instance\0class\0". Returns (instance, class).
+pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
+    let mut parts = bytes.split(|b| *b == 0);
+    let instance = parts
+        .next()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_default();
+    let class = parts
+        .next()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_default();
+    (instance, class)
+}
+
+/// `_NET_WORKAREA`: (x, y, width, height) cardinal quads.
+/// A trailing partial quad is dropped, not guessed.
+pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
+    values
+        .chunks_exact(4)
+        .map(|q| Geo::new(q[0] as i32, q[1] as i32, q[2] as i32, q[3] as i32))
+        .collect()
+}
+
+/// Decode a format-32 property payload as cardinals. Xlib
+/// returns format-32 data as `c_ulong` array regardless of
+/// the wire size, so callers pass already-widened values.
+pub fn cardinals(values: &[u64]) -> Vec<u32> {
+    values.iter().map(|v| *v as u32).collect()
+}
+
+// ---------- model sync ----------
+
+/// Replace the model's window/workspace view with a real
+/// EWMH snapshot. This is the single-source bridge the shell
+/// uses: real windows keep their X ids as model ids, sticky
+/// windows stay sticky, minimized/maximized/fullscreen/
+/// always-on-top/urgent map onto the model state machine,
+/// and focus follows `_NET_ACTIVE_WINDOW`.
+///
+/// Workspaces only ever grow/rename here (a shrinking desktop
+/// count never deletes a model workspace that might hold
+/// state); windows absent from the snapshot are removed,
+/// because the snapshot is the WM's own truth. Placement is
+/// Floating: we did not tile these windows, the host WM did
+/// whatever it did, and the model must not claim otherwise.
+pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
+    let want = snap.desktop_count.clamp(1, crate::model::MAX_WORKSPACES);
+    while wm.workspaces.len() < want {
+        let n = wm.workspaces.len() + 1;
+        if wm.create_workspace(&n.to_string()).is_err() {
+            break;
+        }
+    }
+    for (i, name) in snap.desktop_names.iter().enumerate() {
+        if let Some(ws) = wm.workspaces.get(i) {
+            let id = ws.id;
+            if !name.trim().is_empty() {
+                let _ = wm.rename_workspace(id, name);
+            }
+        }
+    }
+    let monitor = wm.primary_monitor().map(|m| m.id).unwrap_or(0);
+    if let Some(area) = snap
+        .current_desktop
+        .and_then(|d| snap.workareas.get(d))
+        .or_else(|| snap.workareas.first())
+    {
+        if let Some(m) = wm.monitors.iter_mut().find(|m| m.id == monitor) {
+            if area.w > 0 && area.h > 0 {
+                m.work_area = *area;
+            }
+        }
+    }
+    let current = snap.current_desktop.unwrap_or(0).min(want - 1);
+    let current_id = wm.workspaces[current].id;
+    let _ = wm.switch_workspace(monitor, current_id);
+
+    let live: Vec<u64> = snap.windows.iter().map(|w| w.id).collect();
+    let stale: Vec<u64> = wm
+        .windows
+        .iter()
+        .map(|w| w.id)
+        .filter(|id| !live.contains(id))
+        .collect();
+    for id in stale {
+        let _ = wm.close_window(id);
+    }
+    for win in &snap.windows {
+        let ws_index = win.desktop.unwrap_or(current).min(want - 1);
+        let ws_id = wm.workspaces[ws_index].id;
+        wm.upsert_external_window(crate::model::ExternalWindow {
+            id: win.id,
+            title: if win.title.is_empty() {
+                "(untitled)".to_string()
+            } else {
+                win.title.clone()
+            },
+            app: win.app.clone(),
+            workspace: ws_id,
+            monitor,
+            rect: win.rect,
+            sticky: win.desktop.is_none(),
+            urgent: win.urgent,
+            minimized: win.minimized,
+            maximized: win.maximized,
+            fullscreen: win.fullscreen,
+            always_on_top: win.always_on_top,
+        });
+    }
+    // Stacking: snapshot order is bottom-to-top.
+    wm.z_order.retain(|id| live.contains(id));
+    for id in &live {
+        if !wm.z_order.contains(id) {
+            wm.z_order.push(*id);
+        }
+    }
+    wm.z_order
+        .sort_by_key(|id| live.iter().position(|l| l == id).unwrap_or(usize::MAX));
+    // MRU: active first, then reverse stacking.
+    let mut mru: Vec<u64> = Vec::new();
+    if let Some(active) = snap.active_window.filter(|a| live.contains(a)) {
+        mru.push(active);
+    }
+    for id in live.iter().rev() {
+        if !mru.contains(id) {
+            mru.push(*id);
+        }
+    }
+    wm.mru = mru;
+    match snap.active_window.filter(|a| live.contains(a)) {
+        Some(active) => {
+            // Focus without un-minimizing a window the WM says
+            // is minimized: set the fields directly.
+            wm.focused = Some(active);
+            if let Some(w) = wm.window_mut(active) {
+                w.urgent = false;
+            }
+        }
+        None => {
+            // No active window published: keep a live focus
+            // if we have one, else fall back to the most
+            // recent non-minimized window (never dangling).
+            if wm.focused.is_none_or(|f| !live.contains(&f)) {
+                wm.focused = wm
+                    .mru
+                    .iter()
+                    .copied()
+                    .find(|id| {
+                        wm.window(*id)
+                            .is_some_and(|w| w.state != crate::model::WindowState::Minimized)
+                    })
+                    .or_else(|| wm.mru.first().copied());
+            }
+        }
+    }
+}
+
+// ---------- platform entry ----------
+
+/// List real windows from the X11/EWMH window manager.
+/// `display` overrides `$DISPLAY`. Read-only; see module docs.
+#[cfg(target_os = "linux")]
+pub fn list_windows(display: Option<&str>) -> Result<EwmhSnapshot, String> {
+    linux::list_windows(display)
+}
+
+/// Non-Linux: no EWMH; say so instead of faking a list.
+#[cfg(not(target_os = "linux"))]
+pub fn list_windows(_display: Option<&str>) -> Result<EwmhSnapshot, String> {
+    Err("EWMH listing is X11/Linux only; this host needs the Win32 \
+         EnumWindows or macOS Accessibility path (not wired, model only)"
+        .into())
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_long, c_uchar, c_ulong, c_void, CString};
+
+    type Display = c_void;
+    type Xid = c_ulong;
+    type Atom = c_ulong;
+
+    const XA_WM_NAME: Atom = 39;
+    const XA_WM_CLASS: Atom = 67;
+    const ANY_PROPERTY_TYPE: Atom = 0;
+    const SUCCESS: c_int = 0;
+    /// Cap one property read; a hostile/buggy WM must not make
+    /// us allocate unbounded memory.
+    const MAX_PROP_BYTES: usize = 1 << 20;
+
+    #[repr(C)]
+    struct XErrorEvent {
+        ty: c_int,
+        display: *mut Display,
+        resourceid: Xid,
+        serial: c_ulong,
+        error_code: c_uchar,
+        request_code: c_uchar,
+        minor_code: c_uchar,
+    }
+
+    #[repr(C)]
+    struct XWindowAttributes {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        border_width: c_int,
+        depth: c_int,
+        visual: *mut c_void,
+        root: Xid,
+        class: c_int,
+        bit_gravity: c_int,
+        win_gravity: c_int,
+        backing_store: c_int,
+        backing_planes: c_ulong,
+        backing_pixel: c_ulong,
+        save_under: c_int,
+        colormap: Xid,
+        map_installed: c_int,
+        map_state: c_int,
+        all_event_masks: c_long,
+        your_event_mask: c_long,
+        do_not_propagate_mask: c_long,
+        override_redirect: c_int,
+        screen: *mut c_void,
+    }
+
+    type ErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int>;
+
+    #[link(name = "X11")]
+    extern "C" {
+        fn XOpenDisplay(name: *const c_char) -> *mut Display;
+        fn XCloseDisplay(dpy: *mut Display) -> c_int;
+        fn XDefaultScreen(dpy: *mut Display) -> c_int;
+        fn XRootWindow(dpy: *mut Display, screen: c_int) -> Xid;
+        fn XInternAtom(dpy: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom;
+        fn XGetAtomName(dpy: *mut Display, atom: Atom) -> *mut c_char;
+        fn XGetWindowProperty(
+            dpy: *mut Display,
+            w: Xid,
+            property: Atom,
+            offset: c_long,
+            length: c_long,
+            delete: c_int,
+            req_type: Atom,
+            actual_type: *mut Atom,
+            actual_format: *mut c_int,
+            nitems: *mut c_ulong,
+            bytes_after: *mut c_ulong,
+            prop: *mut *mut u8,
+        ) -> c_int;
+        fn XGetWindowAttributes(dpy: *mut Display, w: Xid, attrs: *mut XWindowAttributes) -> c_int;
+        fn XTranslateCoordinates(
+            dpy: *mut Display,
+            src: Xid,
+            dest: Xid,
+            src_x: c_int,
+            src_y: c_int,
+            dest_x: *mut c_int,
+            dest_y: *mut c_int,
+            child: *mut Xid,
+        ) -> c_int;
+        fn XSetErrorHandler(handler: ErrorHandler) -> ErrorHandler;
+        fn XSync(dpy: *mut Display, discard: c_int) -> c_int;
+        fn XFree(data: *mut c_void) -> c_int;
+    }
+
+    /// Windows can vanish between the client list and the
+    /// per-window reads; the default X error handler would
+    /// kill the process on BadWindow. Swallow errors for the
+    /// duration of the listing, then restore the old handler.
+    unsafe extern "C" fn ignore_errors(_dpy: *mut Display, _ev: *mut XErrorEvent) -> c_int {
+        0
+    }
+
+    struct Conn {
+        dpy: *mut Display,
+        root: Xid,
+        previous_handler: ErrorHandler,
+    }
+
+    impl Drop for Conn {
+        fn drop(&mut self) {
+            unsafe {
+                XSync(self.dpy, 0);
+                XSetErrorHandler(self.previous_handler);
+                XCloseDisplay(self.dpy);
+            }
+        }
+    }
+
+    impl Conn {
+        fn atom(&self, name: &str) -> Atom {
+            let Ok(c) = CString::new(name) else { return 0 };
+            unsafe { XInternAtom(self.dpy, c.as_ptr(), 1) }
+        }
+
+        /// Raw property payload: (format, bytes for format 8,
+        /// widened values for format 16/32).
+        fn prop(&self, win: Xid, atom: Atom) -> Option<(c_int, Vec<u8>, Vec<u64>)> {
+            if atom == 0 || win == 0 {
+                return None;
+            }
+            let mut offset: c_long = 0;
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut values: Vec<u64> = Vec::new();
+            let mut format_out: c_int;
+            loop {
+                let mut actual_type: Atom = 0;
+                let mut actual_format: c_int = 0;
+                let mut nitems: c_ulong = 0;
+                let mut bytes_after: c_ulong = 0;
+                let mut prop: *mut u8 = std::ptr::null_mut();
+                // length is in 32-bit units.
+                let rc = unsafe {
+                    XGetWindowProperty(
+                        self.dpy,
+                        win,
+                        atom,
+                        offset,
+                        16_384,
+                        0,
+                        ANY_PROPERTY_TYPE,
+                        &mut actual_type,
+                        &mut actual_format,
+                        &mut nitems,
+                        &mut bytes_after,
+                        &mut prop,
+                    )
+                };
+                if rc != SUCCESS || actual_type == 0 {
+                    if !prop.is_null() {
+                        unsafe { XFree(prop.cast()) };
+                    }
+                    return None;
+                }
+                format_out = actual_format;
+                let n = nitems as usize;
+                if !prop.is_null() && n > 0 {
+                    unsafe {
+                        match actual_format {
+                            8 => bytes.extend_from_slice(std::slice::from_raw_parts(prop, n)),
+                            16 => {
+                                let p = prop.cast::<u16>();
+                                values.extend((0..n).map(|i| u64::from(*p.add(i))));
+                            }
+                            32 => {
+                                let p = prop.cast::<c_ulong>();
+                                values.extend((0..n).map(|i| *p.add(i) as u64));
+                            }
+                            _ => {}
+                        }
+                        XFree(prop.cast());
+                    }
+                }
+                let got = match actual_format {
+                    8 => n,
+                    16 => n * 2,
+                    32 => n * 4,
+                    _ => 0,
+                };
+                if bytes_after == 0 || got == 0 || bytes.len() + values.len() * 8 > MAX_PROP_BYTES {
+                    break;
+                }
+                offset += (got / 4).max(1) as c_long;
+            }
+            Some((format_out, bytes, values))
+        }
+
+        fn cardinals_prop(&self, win: Xid, name: &str) -> Option<Vec<u32>> {
+            let (_, _, values) = self.prop(win, self.atom(name))?;
+            Some(cardinals(&values))
+        }
+
+        fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
+            let (_, bytes, _) = self.prop(win, self.atom(name))?;
+            let s = String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            (!s.is_empty()).then_some(s)
+        }
+
+        fn atom_name(&self, atom: Atom) -> Option<String> {
+            if atom == 0 {
+                return None;
+            }
+            unsafe {
+                let p = XGetAtomName(self.dpy, atom);
+                if p.is_null() {
+                    return None;
+                }
+                let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                XFree(p.cast());
+                Some(s)
+            }
+        }
+
+        fn geometry(&self, win: Xid) -> Option<Geo> {
+            let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
+            let rc = unsafe { XGetWindowAttributes(self.dpy, win, &mut attrs) };
+            if rc == 0 || attrs.width <= 0 || attrs.height <= 0 {
+                return None;
+            }
+            let (mut ax, mut ay) = (attrs.x, attrs.y);
+            let mut child: Xid = 0;
+            let ok = unsafe {
+                XTranslateCoordinates(self.dpy, win, self.root, 0, 0, &mut ax, &mut ay, &mut child)
+            };
+            if ok == 0 {
+                ax = attrs.x;
+                ay = attrs.y;
+            }
+            Some(Geo::new(ax, ay, attrs.width, attrs.height))
+        }
+    }
+
+    pub fn list_windows(display: Option<&str>) -> Result<EwmhSnapshot, String> {
+        let display_name = display
+            .map(str::to_string)
+            .or_else(|| std::env::var("DISPLAY").ok())
+            .filter(|d| !d.is_empty())
+            .ok_or("no X11 display: $DISPLAY is unset (model only)")?;
+        let c_name = CString::new(display_name.clone())
+            .map_err(|_| "display name contains a NUL byte".to_string())?;
+        let dpy = unsafe { XOpenDisplay(c_name.as_ptr()) };
+        if dpy.is_null() {
+            return Err(format!(
+                "cannot open X11 display {display_name:?} (model only)"
+            ));
+        }
+        let previous_handler = unsafe { XSetErrorHandler(Some(ignore_errors)) };
+        let root = unsafe {
+            let screen = XDefaultScreen(dpy);
+            XRootWindow(dpy, screen)
+        };
+        let conn = Conn {
+            dpy,
+            root,
+            previous_handler,
+        };
+
+        let supported_atoms = conn
+            .prop(root, conn.atom("_NET_SUPPORTED"))
+            .map(|(_, _, v)| v)
+            .unwrap_or_default();
+        let stacking = conn.cardinals_prop(root, "_NET_CLIENT_LIST_STACKING");
+        let plain = conn.cardinals_prop(root, "_NET_CLIENT_LIST");
+        let client_ids = parse_client_list(stacking.as_deref().or(plain.as_deref()).unwrap_or(&[]));
+        let supported = !supported_atoms.is_empty() || plain.is_some() || stacking.is_some();
+
+        let desktop_count = conn
+            .cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
+            .and_then(|v| v.first().copied())
+            .map(|n| (n as usize).clamp(1, 64))
+            .unwrap_or(1);
+        let current_desktop = conn
+            .cardinals_prop(root, "_NET_CURRENT_DESKTOP")
+            .and_then(|v| v.first().copied())
+            .map(|n| n as usize)
+            .filter(|n| *n < desktop_count);
+        let desktop_names = conn
+            .prop(root, conn.atom("_NET_DESKTOP_NAMES"))
+            .map(|(_, bytes, _)| parse_desktop_names(&bytes))
+            .unwrap_or_default();
+        let workareas = conn
+            .cardinals_prop(root, "_NET_WORKAREA")
+            .map(|v| parse_workareas(&v))
+            .unwrap_or_default();
+        let active_window = conn
+            .cardinals_prop(root, "_NET_ACTIVE_WINDOW")
+            .and_then(|v| v.first().copied())
+            .map(u64::from)
+            .filter(|id| *id != 0);
+        let wm_name = conn
+            .cardinals_prop(root, "_NET_SUPPORTING_WM_CHECK")
+            .and_then(|v| v.first().copied())
+            .map(u64::from)
+            .filter(|id| *id != 0)
+            .and_then(|check| conn.text_prop(check as Xid, "_NET_WM_NAME"));
+
+        let state_atom = |name: &str| conn.atom(name);
+        let hidden = state_atom("_NET_WM_STATE_HIDDEN");
+        let max_v = state_atom("_NET_WM_STATE_MAXIMIZED_VERT");
+        let max_h = state_atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+        let fullscreen = state_atom("_NET_WM_STATE_FULLSCREEN");
+        let above = state_atom("_NET_WM_STATE_ABOVE");
+        let demands = state_atom("_NET_WM_STATE_DEMANDS_ATTENTION");
+        let wm_state_atom = state_atom("WM_STATE");
+
+        let mut windows = Vec::new();
+        for id in client_ids {
+            let win = id as Xid;
+            let title = conn
+                .text_prop(win, "_NET_WM_NAME")
+                .or_else(|| {
+                    conn.prop(win, XA_WM_NAME).map(|(_, bytes, _)| {
+                        String::from_utf8_lossy(&bytes)
+                            .trim_end_matches('\0')
+                            .to_string()
+                    })
+                })
+                .unwrap_or_default();
+            let app = conn
+                .prop(win, XA_WM_CLASS)
+                .map(|(_, bytes, _)| {
+                    let (instance, class) = parse_wm_class(&bytes);
+                    if class.is_empty() {
+                        instance
+                    } else {
+                        class
+                    }
+                })
+                .unwrap_or_default();
+            let desktop = conn
+                .cardinals_prop(win, "_NET_WM_DESKTOP")
+                .and_then(|v| v.first().copied())
+                .and_then(|v| desktop_of(v, desktop_count))
+                .unwrap_or(None);
+            let pid = conn
+                .cardinals_prop(win, "_NET_WM_PID")
+                .and_then(|v| v.first().copied())
+                .filter(|p| *p != 0);
+            let state_values = conn
+                .prop(win, conn.atom("_NET_WM_STATE"))
+                .map(|(_, _, v)| v)
+                .unwrap_or_default();
+            let has = |a: Atom| a != 0 && state_values.contains(&(a as u64));
+            // ICCCM WM_STATE: 3 = IconicState (minimized).
+            let iconic = conn
+                .prop(win, wm_state_atom)
+                .and_then(|(_, _, v)| v.first().copied())
+                .is_some_and(|s| s == 3);
+            let state_atoms = state_values
+                .iter()
+                .filter_map(|a| conn.atom_name(*a as Atom))
+                .collect();
+            windows.push(EwmhWindow {
+                id,
+                title,
+                app,
+                desktop,
+                pid,
+                rect: conn.geometry(win),
+                minimized: has(hidden) || iconic,
+                maximized: has(max_v) && has(max_h),
+                fullscreen: has(fullscreen),
+                always_on_top: has(above),
+                urgent: has(demands),
+                state_atoms,
+            });
+        }
+
+        Ok(EwmhSnapshot {
+            display: display_name,
+            supported,
+            wm_name,
+            active_window,
+            current_desktop,
+            desktop_count,
+            desktop_names,
+            workareas,
+            windows,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap() -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":99".into(),
+            supported: true,
+            wm_name: Some("Openbox".into()),
+            active_window: Some(0x200),
+            current_desktop: Some(1),
+            desktop_count: 3,
+            desktop_names: vec!["Code".into(), "Web".into(), "Chat".into()],
+            workareas: vec![Geo::new(0, 0, 1920, 1040); 3],
+            windows: vec![
+                EwmhWindow {
+                    id: 0x100,
+                    title: "Files".into(),
+                    app: "CrabbyFiles".into(),
+                    desktop: Some(0),
+                    pid: Some(42),
+                    rect: Some(Geo::new(10, 10, 800, 600)),
+                    minimized: false,
+                    maximized: false,
+                    fullscreen: false,
+                    always_on_top: false,
+                    urgent: true,
+                    state_atoms: vec!["_NET_WM_STATE_DEMANDS_ATTENTION".into()],
+                },
+                EwmhWindow {
+                    id: 0x200,
+                    title: "Browser".into(),
+                    app: "Firefox".into(),
+                    desktop: Some(1),
+                    pid: None,
+                    rect: Some(Geo::new(0, 0, 1920, 1040)),
+                    minimized: false,
+                    maximized: true,
+                    fullscreen: false,
+                    always_on_top: false,
+                    urgent: false,
+                    state_atoms: vec![],
+                },
+                EwmhWindow {
+                    id: 0x300,
+                    title: String::new(),
+                    app: String::new(),
+                    desktop: None,
+                    pid: None,
+                    rect: None,
+                    minimized: true,
+                    maximized: false,
+                    fullscreen: false,
+                    always_on_top: true,
+                    urgent: false,
+                    state_atoms: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn parsers_are_exact() {
+        assert_eq!(parse_client_list(&[10, 0, 20, 10]), vec![10, 20]);
+        assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
+        assert_eq!(desktop_of(2, 4), Some(Some(2)));
+        assert_eq!(desktop_of(7, 4), None);
+        assert_eq!(
+            parse_desktop_names(b"Code\0Web\0"),
+            vec!["Code".to_string(), "Web".to_string()]
+        );
+        assert!(parse_desktop_names(b"").is_empty());
+        assert_eq!(
+            parse_wm_class(b"firefox\0Firefox\0"),
+            ("firefox".to_string(), "Firefox".to_string())
+        );
+        assert_eq!(parse_wm_class(b"only\0"), ("only".into(), String::new()));
+        assert_eq!(
+            parse_workareas(&[0, 0, 1920, 1040, 5]),
+            vec![Geo::new(0, 0, 1920, 1040)]
+        );
+        assert_eq!(cardinals(&[1, 0xFFFF_FFFF]), vec![1, 0xFFFF_FFFF]);
+    }
+
+    #[test]
+    fn sync_into_model_is_single_source() {
+        let mut wm = crate::model::demo_wm();
+        sync_into(&mut wm, &snap());
+        // Demo windows are gone; exactly the real ones remain.
+        assert_eq!(wm.windows.len(), 3);
+        assert_eq!(wm.workspaces.len(), 4, "grow-only: demo had 4");
+        assert_eq!(wm.workspaces[1].name, "Web");
+        assert_eq!(wm.focused, Some(0x200));
+        assert_eq!(wm.mru.first(), Some(&0x200));
+        let sticky = wm.window(0x300).unwrap();
+        assert!(sticky.sticky);
+        assert_eq!(sticky.title, "(untitled)");
+        assert_eq!(sticky.state, crate::model::WindowState::Minimized);
+        assert!(sticky.always_on_top);
+        assert!(wm.window(0x100).unwrap().urgent);
+        assert_eq!(
+            wm.window(0x200).unwrap().state,
+            crate::model::WindowState::Maximized
+        );
+        // Current desktop is index 1 on the primary monitor.
+        let mon = wm.primary_monitor().unwrap();
+        assert_eq!(mon.workspace, wm.workspaces[1].id);
+        // Re-sync with a window closed: it disappears, focus
+        // repairs to a survivor instead of dangling.
+        let mut next = snap();
+        next.windows.retain(|w| w.id != 0x200);
+        next.active_window = None;
+        sync_into(&mut wm, &next);
+        assert_eq!(wm.windows.len(), 2);
+        assert!(wm.focused.is_some_and(|f| wm.window(f).is_some()));
+    }
+
+    #[test]
+    fn unsupported_snapshot_says_model_only() {
+        let mut s = snap();
+        s.supported = false;
+        s.windows.clear();
+        assert!(s.summary().contains("model only"));
+        assert!(snap().summary().contains("Openbox"));
+    }
+
+    /// Live check, opt-in: point CRABBY_WM_EWMH_DISPLAY at an
+    /// X server (Xvfb is enough for the unsupported path) and
+    /// this asserts the reader opens it without panicking.
+    #[test]
+    fn live_display_when_requested() {
+        let Ok(display) = std::env::var("CRABBY_WM_EWMH_DISPLAY") else {
+            return;
+        };
+        let snap = list_windows(Some(&display)).expect("open test display");
+        assert_eq!(snap.display, display);
+        assert!(snap.desktop_count >= 1);
+    }
+}

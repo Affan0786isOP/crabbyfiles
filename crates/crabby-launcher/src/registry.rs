@@ -475,6 +475,16 @@ const SUITE_APPS: &[SuiteApp] = &[
         note: "",
     },
     SuiteApp {
+        slug: "window-management",
+        name: "Window Management",
+        description: "Tiling layouts, snap zones, workspaces and Alt-Tab",
+        category: C::System,
+        keywords: "window manager tiling snap workspaces alt-tab desktop",
+        argv: &["crabby-wm"],
+        icon: G::Windows,
+        note: "Model desktop plus read-only EWMH window listing on X11; does not move real windows yet.",
+    },
+    SuiteApp {
         slug: "launcher",
         name: "Launcher",
         description: "This Start menu: pinned, recent, frequent and search",
@@ -802,6 +812,7 @@ mod tests {
         "clipboard",
         "settings",
         "shell",
+        "window-management",
         "launcher",
     ];
 

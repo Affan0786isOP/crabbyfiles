@@ -71,7 +71,7 @@ use crabby_shell::settings::{
     Snapshot,
 };
 use crabby_shell::settings_registry;
-use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
+use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -175,7 +175,7 @@ struct Shell {
     want_clipboard_read: bool,
     pending_screenshot: Option<CaptureMode>,
     workspaces: WorkspaceManager,
-    alt_tab: Option<AltTabSession>,
+    alt_tab: Option<crabby_shell::workspaces::AltTabSession>,
     service_events: Option<std::sync::mpsc::Receiver<ServiceEvent>>,
     service_cmds: Option<std::sync::mpsc::Sender<ServiceCommand>>,
     toast: Option<(u64, Instant)>,
@@ -410,7 +410,7 @@ impl Shell {
                         }
                         let wid = self.next_window_id;
                         self.next_window_id += 1;
-                        let ws = self.workspaces.current;
+                        let ws = self.workspaces.current();
                         self.workspaces.add_window(wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
@@ -1538,9 +1538,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
     }
     // Workspace chips (click to switch; dot = urgent window).
-    for i in 0..shell.workspaces.count {
-        let r = workspace_chip_rect(i, w, h, bh, shell.workspaces.count);
-        let on = i == shell.workspaces.current;
+    for i in 0..shell.workspaces.count() {
+        let r = workspace_chip_rect(i, w, h, bh, shell.workspaces.count());
+        let on = i == shell.workspaces.current();
         p.rounded_rect(
             r,
             9.0,
@@ -3444,7 +3444,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     shell.alt_tab = None;
                     shell.status = format!(
                         "Workspace {} · {}",
-                        shell.workspaces.current + 1,
+                        shell.workspaces.current() + 1,
                         shell
                             .workspaces
                             .get(*id)
@@ -3459,8 +3459,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         shell.alt_tab = None;
         return;
     }
-    for i in 0..shell.workspaces.count {
-        if workspace_chip_rect(i, w, h, bh, shell.workspaces.count).contains(pt) {
+    for i in 0..shell.workspaces.count() {
+        if workspace_chip_rect(i, w, h, bh, shell.workspaces.count()).contains(pt) {
             shell.workspaces.switch_workspace(i);
             shell.status = format!("Workspace {}", i + 1);
             return;
@@ -4180,7 +4180,7 @@ fn main() {
         shell.workspaces.focus(1);
         shell.workspaces.set_urgent(3);
         if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
-            shell.alt_tab = AltTabSession::begin(&shell.workspaces, false);
+            shell.alt_tab = shell.workspaces.begin_alt_tab(false);
         }
         let mut toast = Notification::new(
             900,
@@ -4278,9 +4278,9 @@ fn main() {
             }) => match key {
                 // Alt-Tab / Super-Tab switcher.
                 Key::Tab if modifiers.alt || modifiers.meta => match &mut shell.alt_tab {
-                    Some(session) => session.cycle(modifiers.shift),
+                    Some(session) => session.cycle(!modifiers.shift),
                     None => {
-                        shell.alt_tab = AltTabSession::begin(&shell.workspaces, modifiers.shift);
+                        shell.alt_tab = shell.workspaces.begin_alt_tab(modifiers.shift);
                         if shell.alt_tab.is_none() {
                             shell.status = "No windows yet. Launch an app first.".into();
                         }
@@ -4288,10 +4288,10 @@ fn main() {
                 },
                 Key::Enter if shell.alt_tab.is_some() => {
                     if let Some(session) = shell.alt_tab.take() {
-                        if let Some(id) = session.commit(&mut shell.workspaces) {
+                        if let Some(id) = shell.workspaces.commit_alt_tab(&session) {
                             shell.status = format!(
                                 "Workspace {} · {}",
-                                shell.workspaces.current + 1,
+                                shell.workspaces.current() + 1,
                                 shell
                                     .workspaces
                                     .get(id)
@@ -4304,15 +4304,15 @@ fn main() {
                 Key::Escape if shell.alt_tab.is_some() => shell.alt_tab = None,
                 Key::Left if modifiers.ctrl && modifiers.alt => {
                     shell.workspaces.switch_relative(-1);
-                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Right if modifiers.ctrl && modifiers.alt => {
                     shell.workspaces.switch_relative(1);
-                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Char(c @ '1'..='9') if modifiers.ctrl && modifiers.alt => {
                     shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
-                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Escape if shell.view == View::Control && !shell.settings_query.is_empty() => {
                     shell.settings_query.clear();

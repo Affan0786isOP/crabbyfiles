@@ -94,11 +94,12 @@ impl SessionProbe {
     }
 
     /// The control channel that *would* be used on this host,
-    /// and its current status. Always model-only today.
+    /// and its current status. Control is model-only today;
+    /// X11/EWMH listing is real and read-only.
     pub fn control_path(&self) -> &'static str {
         match self.kind {
             SessionKind::X11 => {
-                "Model only. Control path: X11/EWMH (_NET_CLIENT_LIST etc.) — not wired yet."
+                "Model canvas; real windows list read-only via X11/EWMH (--list-windows). Control not wired."
             }
             SessionKind::Wayland => {
                 "Model only. Control path: wlr-foreign-toplevel + ext-workspace (wlroots) or compositor D-Bus — not wired yet."
@@ -267,7 +268,10 @@ mod tests {
     #[test]
     fn probe_host_is_honest_and_never_panics() {
         let probe = probe_host();
-        assert!(probe.control_path().starts_with("Model only"));
+        assert!(
+            probe.control_path().contains("not wired")
+                || probe.control_path().contains("nothing to control")
+        );
         assert!(!probe.summary().is_empty());
     }
 }

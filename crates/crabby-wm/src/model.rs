@@ -499,6 +499,29 @@ pub struct Window {
     pub always_on_top: bool,
     /// Visible on every workspace of its monitor.
     pub sticky: bool,
+    /// Demands attention (EWMH `_NET_WM_STATE_DEMANDS_ATTENTION`
+    /// / shell urgency). Cleared when the window is focused.
+    pub urgent: bool,
+}
+
+/// A real window owned by the host compositor/WM, imported
+/// into the model (EWMH listing today). The external id is
+/// kept as the model id so shell/Alt-Tab references stay
+/// stable across re-syncs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalWindow {
+    pub id: u64,
+    pub title: String,
+    pub app: String,
+    pub workspace: u64,
+    pub monitor: u64,
+    pub rect: Option<Geo>,
+    pub sticky: bool,
+    pub urgent: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -888,11 +911,87 @@ impl Wm {
             min_h: 200,
             always_on_top: false,
             sticky: false,
+            urgent: false,
         });
         self.z_order.push(id);
         self.retile(workspace);
         self.focus(id);
         Ok(id)
+    }
+
+    /// Insert or update a host-owned window, preserving its
+    /// external id. State flags map onto the state machine
+    /// directly (no focus repair: the host WM owns focus, the
+    /// sync layer sets it from the active window). Placement
+    /// is Floating because we did not tile this window.
+    pub fn upsert_external_window(&mut self, ext: ExternalWindow) {
+        // Keep model-allocated ids clear of external ids.
+        if ext.id >= self.next_id {
+            self.next_id = ext.id.saturating_add(1);
+        }
+        let state = if ext.minimized {
+            WindowState::Minimized
+        } else if ext.fullscreen {
+            WindowState::Fullscreen
+        } else if ext.maximized {
+            WindowState::Maximized
+        } else {
+            WindowState::Normal
+        };
+        let is_focused = self.focused == Some(ext.id);
+        if let Some(w) = self.window_mut(ext.id) {
+            w.title = ext.title;
+            w.app = ext.app;
+            w.workspace = ext.workspace;
+            w.monitor = ext.monitor;
+            if let Some(rect) = ext.rect {
+                w.rect = rect;
+                w.restore_rect = rect;
+            }
+            w.sticky = ext.sticky;
+            w.urgent = ext.urgent && !is_focused;
+            w.always_on_top = ext.always_on_top;
+            w.state = state;
+            w.placement = Placement::Floating;
+            return;
+        }
+        let rect = ext.rect.unwrap_or_else(|| {
+            self.monitor(ext.monitor)
+                .map(|m| cascade_rect(m.work_area, self.windows.len(), 880, 560))
+                .unwrap_or(Geo::new(0, 0, 880, 560))
+        });
+        self.windows.push(Window {
+            id: ext.id,
+            title: ext.title,
+            app: ext.app,
+            workspace: ext.workspace,
+            monitor: ext.monitor,
+            state,
+            prev_state: WindowState::Normal,
+            placement: Placement::Floating,
+            rect,
+            restore_rect: rect,
+            min_w: 320,
+            min_h: 200,
+            always_on_top: ext.always_on_top,
+            sticky: ext.sticky,
+            urgent: ext.urgent,
+        });
+        self.z_order.push(ext.id);
+        if !self.mru.contains(&ext.id) {
+            self.mru.push(ext.id);
+        }
+    }
+
+    /// Mark a window urgent (demands attention). The focused
+    /// window never becomes urgent; focusing clears urgency.
+    pub fn set_urgent(&mut self, id: u64, urgent: bool) {
+        if urgent && self.focused == Some(id) {
+            return;
+        }
+        if let Some(w) = self.window_mut(id) {
+            w.urgent = urgent;
+        }
     }
 
     /// Remove a window from the model. The agent API and the UI
@@ -1069,7 +1168,9 @@ impl Wm {
     }
 
     /// Apply a named snap layout to the first N windows of a
-    /// workspace (z-order); extra windows keep their placement.
+    /// workspace in MRU order, so the focused window takes
+    /// the main zone. Floating windows opted out of tiling
+    /// and are skipped; extra windows keep their placement.
     pub fn apply_snap_layout(
         &mut self,
         workspace: u64,
@@ -1079,12 +1180,15 @@ impl Wm {
             return Err(format!("no workspace {workspace}"));
         }
         let ids: Vec<u64> = self
-            .z_order
+            .mru
             .iter()
             .copied()
             .filter(|id| {
-                self.window(*id)
-                    .is_some_and(|w| w.workspace == workspace && w.state != WindowState::Minimized)
+                self.window(*id).is_some_and(|w| {
+                    w.workspace == workspace
+                        && w.state != WindowState::Minimized
+                        && w.placement != Placement::Floating
+                })
             })
             .take(layout.zones().len())
             .collect();
@@ -1191,6 +1295,9 @@ impl Wm {
             // Focusing a minimized window restores it (taskbar /
             // Alt-Tab convention).
             let _ = self.set_state(id, WindowState::Normal);
+        }
+        if let Some(w) = self.window_mut(id) {
+            w.urgent = false;
         }
         self.focused = Some(id);
         self.mru.retain(|x| *x != id);

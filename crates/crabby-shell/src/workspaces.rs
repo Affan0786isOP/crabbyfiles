@@ -1,18 +1,37 @@
-//! Alt-Tab switcher + workspaces model (pure, unit-tested).
+//! Alt-Tab switcher + workspaces: shell adapter over the
+//! single WM model in `crabby-wm`.
 //!
-//! Crabby Shell is a shell surface, not (yet) the window manager:
-//! this model tracks windows the shell knows about (launched this
-//! session today; EWMH `_NET_CLIENT_LIST`/`_NET_WM_DESKTOP` values
-//! map in through [`parse_client_list`]/[`desktop_of`] when a WM
-//! provides them) and owns the switching semantics: MRU order,
-//! Alt-Tab cycling with commit/cancel, workspace switching,
-//! move-window-to-workspace, sticky windows, urgency.
+//! There is exactly one window/workspace/MRU model in the
+//! suite: [`crabby_wm::Wm`]. This module used to carry a
+//! second, shell-local copy (its own MRU, sticky and urgency
+//! rules); it now only translates between the shell's
+//! index-based view (workspace chips 0..n, launched-this-
+//! session window ids) and the WM model, so tiling/snap/
+//! focus-policy semantics can never drift between shell and
+//! window manager. Alt-Tab sessions are
+//! [`crabby_wm::AltTabSession`] values, begun and committed
+//! through the model.
+//!
+//! Real windows enter through [`WorkspaceManager::sync_ewmh`]
+//! (read-only X11/EWMH listing, see `crabby_wm::ewmh`); until
+//! a compositor channel feeds it, the shell tracks windows
+//! it launched this session. Either way the model is the
+//! same, and nothing here moves real windows: switching is
+//! model state the shell renders, labelled as such in docs.
 //!
 //! Keys the shell wires to it: Alt+Tab / Alt+Shift+Tab (cycle,
-//! release-to-commit is approximated by Enter/click because the
-//! platform layer reports key presses, not modifier release),
-//! Ctrl+Alt+Left/Right (switch workspace), Ctrl+Alt+1..9.
+//! release-to-commit is approximated by Enter/click because
+//! the platform layer reports key presses, not modifier
+//! release), Ctrl+Alt+Left/Right, Ctrl+Alt+1..9.
 
+use crabby_wm::model::{Geo, WindowState};
+use crabby_wm::Wm;
+
+pub use crabby_wm::ewmh::{desktop_of, parse_client_list};
+pub use crabby_wm::AltTabSession;
+
+/// Shell-facing view of one model window. Owned snapshot;
+/// the model remains the source of truth.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowEntry {
     pub id: u64,
@@ -22,17 +41,11 @@ pub struct WindowEntry {
     pub workspace: Option<usize>,
     pub minimized: bool,
     pub urgent: bool,
-    /// Monotonic focus sequence; higher = more recently focused.
-    pub last_focused: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct WorkspaceManager {
-    pub count: usize,
-    pub current: usize,
-    windows: Vec<WindowEntry>,
-    focused: Option<u64>,
-    seq: u64,
+    wm: Wm,
 }
 
 impl Default for WorkspaceManager {
@@ -43,126 +56,178 @@ impl Default for WorkspaceManager {
 
 impl WorkspaceManager {
     pub fn new(count: usize) -> Self {
-        Self {
-            count: count.clamp(1, 9),
-            current: 0,
-            windows: Vec::new(),
-            focused: None,
-            seq: 0,
+        let mut wm = Wm::new();
+        let want = count.clamp(1, 9);
+        while wm.workspaces.len() < want {
+            let n = wm.workspaces.len() + 1;
+            if wm.create_workspace(&n.to_string()).is_err() {
+                break;
+            }
+        }
+        Self { wm }
+    }
+
+    /// The underlying single-source model (tiling, snap,
+    /// focus policies, agent API all read this).
+    pub fn wm(&self) -> &Wm {
+        &self.wm
+    }
+    pub fn wm_mut(&mut self) -> &mut Wm {
+        &mut self.wm
+    }
+
+    pub fn count(&self) -> usize {
+        self.wm.workspaces.len()
+    }
+    /// Index of the workspace shown on the primary monitor.
+    pub fn current(&self) -> usize {
+        let shown = self.wm.primary_monitor().map(|m| m.workspace);
+        shown
+            .and_then(|id| self.wm.workspaces.iter().position(|w| w.id == id))
+            .unwrap_or(0)
+    }
+    fn workspace_id(&self, index: usize) -> Option<u64> {
+        self.wm.workspaces.get(index).map(|w| w.id)
+    }
+    fn workspace_index(&self, id: u64) -> Option<usize> {
+        self.wm.workspaces.iter().position(|w| w.id == id)
+    }
+    fn entry(&self, w: &crabby_wm::Window) -> WindowEntry {
+        WindowEntry {
+            id: w.id,
+            title: w.title.clone(),
+            app: w.app.clone(),
+            workspace: if w.sticky {
+                None
+            } else {
+                self.workspace_index(w.workspace)
+            },
+            minimized: w.state == WindowState::Minimized,
+            urgent: w.urgent,
         }
     }
-    pub fn windows(&self) -> &[WindowEntry] {
-        &self.windows
+
+    pub fn windows(&self) -> Vec<WindowEntry> {
+        self.wm.windows.iter().map(|w| self.entry(w)).collect()
     }
     pub fn focused(&self) -> Option<u64> {
-        self.focused
+        self.wm.focused
     }
-    pub fn get(&self, id: u64) -> Option<&WindowEntry> {
-        self.windows.iter().find(|w| w.id == id)
+    pub fn get(&self, id: u64) -> Option<WindowEntry> {
+        self.wm.window(id).map(|w| self.entry(w))
     }
-    /// Add (or retitle) a window on the current workspace unless
-    /// `workspace` says otherwise. New windows take focus.
+
+    /// Add (or retitle) a window on the current workspace
+    /// unless `workspace` says otherwise (None = sticky).
+    /// New windows take focus, matching the WM model.
     pub fn add_window(&mut self, id: u64, title: &str, app: &str, workspace: Option<usize>) {
-        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.title = title.into();
-            w.app = app.into();
+        if self.wm.window(id).is_some() {
+            if let Some(w) = self.wm.window_mut(id) {
+                w.title = title.into();
+                w.app = app.into();
+            }
             return;
         }
-        self.seq += 1;
-        self.windows.push(WindowEntry {
+        let monitor = self.wm.primary_monitor().map(|m| m.id).unwrap_or(0);
+        let ws_index = workspace
+            .map(|ws| ws.min(self.count() - 1))
+            .unwrap_or_else(|| self.current());
+        let Some(ws_id) = self.workspace_id(ws_index) else {
+            return;
+        };
+        // Shell-launched ids are small session ids; import
+        // through the external-window path so the caller's id
+        // is preserved exactly (same path EWMH windows take).
+        self.wm.upsert_external_window(crabby_wm::ExternalWindow {
             id,
             title: title.into(),
             app: app.into(),
-            workspace: workspace.map(|ws| ws.min(self.count - 1)),
-            minimized: false,
+            workspace: ws_id,
+            monitor,
+            rect: None::<Geo>,
+            sticky: workspace.is_none(),
             urgent: false,
-            last_focused: self.seq,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
         });
-        self.focused = Some(id);
+        self.wm.focus(id);
     }
+
     pub fn close_window(&mut self, id: u64) -> bool {
-        let before = self.windows.len();
-        self.windows.retain(|w| w.id != id);
-        if self.focused == Some(id) {
-            self.focused = self.mru().first().copied();
-        }
-        self.windows.len() != before
+        self.wm.close_window(id).is_ok()
     }
+
     /// Focus a window: switch to its workspace, un-minimize,
-    /// clear urgency, bump MRU. Returns false for unknown ids.
+    /// clear urgency, bump MRU (all model semantics).
     pub fn focus(&mut self, id: u64) -> bool {
-        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(w) = self.wm.window(id).cloned() else {
             return false;
         };
-        if let Some(ws) = w.workspace {
-            self.current = ws;
+        if !w.sticky {
+            let _ = self.wm.switch_workspace(w.monitor, w.workspace);
         }
-        w.minimized = false;
-        w.urgent = false;
-        self.seq += 1;
-        w.last_focused = self.seq;
-        self.focused = Some(id);
-        true
+        self.wm.focus(id)
     }
+
     pub fn set_minimized(&mut self, id: u64, minimized: bool) {
-        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.minimized = minimized;
-        }
-        if minimized && self.focused == Some(id) {
-            self.focused = self
-                .mru()
-                .into_iter()
-                .find(|x| *x != id && !self.get(*x).is_some_and(|w| w.minimized));
-        }
+        let _ = self.wm.set_state(
+            id,
+            if minimized {
+                WindowState::Minimized
+            } else {
+                WindowState::Normal
+            },
+        );
     }
     pub fn set_urgent(&mut self, id: u64) {
-        if self.focused != Some(id) {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                w.urgent = true;
-            }
-        }
+        self.wm.set_urgent(id, true);
     }
     /// Window ids most-recently-focused first (all workspaces).
     pub fn mru(&self) -> Vec<u64> {
-        let mut ws: Vec<&WindowEntry> = self.windows.iter().collect();
-        ws.sort_by_key(|w| std::cmp::Reverse(w.last_focused));
-        ws.iter().map(|w| w.id).collect()
+        self.wm.mru.clone()
     }
-    pub fn windows_on(&self, workspace: usize) -> Vec<&WindowEntry> {
-        self.windows
-            .iter()
+    pub fn windows_on(&self, workspace: usize) -> Vec<WindowEntry> {
+        self.windows()
+            .into_iter()
             .filter(|w| w.workspace.is_none() || w.workspace == Some(workspace))
             .collect()
     }
     pub fn switch_workspace(&mut self, workspace: usize) -> bool {
-        if workspace >= self.count {
-            return false;
-        }
-        self.current = workspace;
-        // Focus the MRU window on the new workspace, if any.
-        self.focused = self
-            .mru()
-            .into_iter()
-            .find(|id| {
-                self.get(*id)
-                    .is_some_and(|w| w.workspace.is_none() || w.workspace == Some(workspace))
-            })
-            .or(self.focused);
-        true
-    }
-    pub fn switch_relative(&mut self, delta: i32) {
-        let next = (self.current as i32 + delta).rem_euclid(self.count as i32) as usize;
-        self.switch_workspace(next);
-    }
-    /// Move a window to a workspace (None = sticky). Moving the
-    /// focused window does not follow it (GNOME/Windows behaviour:
-    /// you stay where you are).
-    pub fn move_window(&mut self, id: u64, workspace: Option<usize>) -> bool {
-        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(ws_id) = self.workspace_id(workspace) else {
             return false;
         };
-        w.workspace = workspace.map(|ws| ws.min(self.count - 1));
-        true
+        let monitor = self.wm.primary_monitor().map(|m| m.id).unwrap_or(0);
+        self.wm.switch_workspace(monitor, ws_id).is_ok()
+    }
+    pub fn switch_relative(&mut self, delta: i32) {
+        let count = self.count() as i32;
+        let next = (self.current() as i32 + delta).rem_euclid(count) as usize;
+        self.switch_workspace(next);
+    }
+    /// Move a window to a workspace (None = sticky). Moving
+    /// the focused window does not follow it (GNOME/Windows
+    /// behaviour: you stay where you are).
+    pub fn move_window(&mut self, id: u64, workspace: Option<usize>) -> bool {
+        match workspace {
+            None => match self.wm.window_mut(id) {
+                Some(w) => {
+                    w.sticky = true;
+                    true
+                }
+                None => false,
+            },
+            Some(index) => {
+                let Some(ws_id) = self.workspace_id(index.min(self.count() - 1)) else {
+                    return false;
+                };
+                if let Some(w) = self.wm.window_mut(id) {
+                    w.sticky = false;
+                }
+                self.wm.move_window_to_workspace(id, ws_id).is_ok()
+            }
+        }
     }
     pub fn urgent_count(&self, workspace: usize) -> usize {
         self.windows_on(workspace)
@@ -170,65 +235,40 @@ impl WorkspaceManager {
             .filter(|w| w.urgent)
             .count()
     }
-}
 
-/// One Alt-Tab gesture: a frozen MRU order plus a cursor. The
-/// first Tab lands on the previously focused window.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AltTabSession {
-    pub order: Vec<u64>,
-    pub index: usize,
-}
-impl AltTabSession {
-    pub fn begin(manager: &WorkspaceManager, reverse: bool) -> Option<Self> {
-        let order = manager.mru();
-        if order.is_empty() {
+    /// Begin an Alt-Tab session over the model MRU. First
+    /// Tab lands on the previously focused window; reverse
+    /// (Shift) lands on the least recent.
+    pub fn begin_alt_tab(&self, reverse: bool) -> Option<AltTabSession> {
+        let mut session = self.wm.alt_tab_begin(false);
+        if session.order.is_empty() {
             return None;
         }
-        let index = if order.len() == 1 {
-            0
-        } else if reverse {
-            order.len() - 1
-        } else {
-            1
-        };
-        Some(Self { order, index })
-    }
-    pub fn cycle(&mut self, reverse: bool) {
-        if self.order.is_empty() {
-            return;
+        if reverse && session.order.len() > 1 {
+            session.index = session.order.len() - 1;
         }
-        self.index = if reverse {
-            (self.index + self.order.len() - 1) % self.order.len()
-        } else {
-            (self.index + 1) % self.order.len()
-        };
+        Some(session)
     }
-    pub fn selected(&self) -> Option<u64> {
-        self.order.get(self.index).copied()
+    /// Commit an Alt-Tab session through the model (switches
+    /// workspace first when the target lives elsewhere).
+    pub fn commit_alt_tab(&mut self, session: &AltTabSession) -> Option<u64> {
+        self.wm.alt_tab_commit(session)
     }
-    /// Commit: focus the selected window (switching workspace).
-    pub fn commit(self, manager: &mut WorkspaceManager) -> Option<u64> {
-        let id = self.selected()?;
-        manager.focus(id).then_some(id)
-    }
-}
 
-/// EWMH `_NET_CLIENT_LIST` (WINDOW[] as u32s) -> window ids.
-pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
-    values
-        .iter()
-        .copied()
-        .filter(|v| *v != 0)
-        .map(u64::from)
-        .collect()
-}
-/// EWMH `_NET_WM_DESKTOP`: 0xFFFFFFFF = sticky/all desktops.
-pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
-    match value {
-        0xFFFF_FFFF => Some(None),
-        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
-        _ => None,
+    /// Replace the model contents with a real EWMH readout
+    /// (read-only listing; see `crabby_wm::ewmh`). Returns
+    /// the snapshot summary for the status bar. On hosts
+    /// with no EWMH WM this errors and the model is left
+    /// untouched, so launched-this-session tracking keeps
+    /// working and nothing is faked.
+    pub fn sync_ewmh(&mut self, display: Option<&str>) -> Result<String, String> {
+        let snap = crabby_wm::ewmh_list_windows(display)?;
+        if !snap.supported {
+            return Err(snap.summary());
+        }
+        let summary = snap.summary();
+        crabby_wm::ewmh_sync_into(&mut self.wm, &snap);
+        Ok(summary)
     }
 }
 
@@ -249,21 +289,21 @@ mod tests {
     fn alt_tab_cycles_mru_and_commits() {
         let mut m = manager();
         // MRU: 1 (focused), 3, 2. First Tab -> 3.
-        let mut s = AltTabSession::begin(&m, false).unwrap();
+        let mut s = m.begin_alt_tab(false).unwrap();
         assert_eq!(s.selected(), Some(3));
-        s.cycle(false);
-        assert_eq!(s.selected(), Some(2));
-        s.cycle(false);
-        assert_eq!(s.selected(), Some(1));
         s.cycle(true);
         assert_eq!(s.selected(), Some(2));
-        assert_eq!(s.commit(&mut m), Some(2));
+        s.cycle(true);
+        assert_eq!(s.selected(), Some(1));
+        s.cycle(false);
+        assert_eq!(s.selected(), Some(2));
+        assert_eq!(m.commit_alt_tab(&s), Some(2));
         assert_eq!(m.focused(), Some(2));
-        assert_eq!(m.current, 0);
+        assert_eq!(m.current(), 0);
         // Reverse begin lands on the least recent.
-        let s = AltTabSession::begin(&m, true).unwrap();
+        let s = m.begin_alt_tab(true).unwrap();
         assert_eq!(s.selected(), Some(3));
-        assert!(AltTabSession::begin(&WorkspaceManager::new(2), false).is_none());
+        assert!(WorkspaceManager::new(2).begin_alt_tab(false).is_none());
     }
 
     #[test]
@@ -273,9 +313,9 @@ mod tests {
         assert_eq!(m.focused(), Some(3));
         assert!(!m.switch_workspace(9));
         m.switch_relative(1);
-        assert_eq!(m.current, 2);
+        assert_eq!(m.current(), 2);
         m.switch_relative(-1);
-        assert_eq!(m.current, 1);
+        assert_eq!(m.current(), 1);
         // Move focused window away; focus stays (window leaves).
         assert!(m.move_window(3, Some(2)));
         assert_eq!(m.windows_on(1).len(), 0);
@@ -287,7 +327,7 @@ mod tests {
         assert_eq!(m.urgent_count(0), 1);
         m.focus(2);
         assert_eq!(m.urgent_count(0), 0);
-        assert_eq!(m.current, 0);
+        assert_eq!(m.current(), 0);
         // Close focused -> MRU fallback.
         m.close_window(2);
         assert!(m.focused().is_some());
@@ -300,5 +340,19 @@ mod tests {
         assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
         assert_eq!(desktop_of(2, 4), Some(Some(2)));
         assert_eq!(desktop_of(7, 4), None);
+    }
+
+    #[test]
+    fn adapter_and_wm_model_agree() {
+        // Single source: shell view and WM model never drift.
+        let mut m = manager();
+        m.set_minimized(2, true);
+        assert!(m.get(2).unwrap().minimized);
+        assert_eq!(m.wm().window(2).unwrap().state, WindowState::Minimized);
+        assert_eq!(m.mru(), m.wm().mru);
+        assert_eq!(m.count(), m.wm().workspaces.len());
+        // Focusing a minimized window restores it (model rule).
+        assert!(m.focus(2));
+        assert!(!m.get(2).unwrap().minimized);
     }
 }
