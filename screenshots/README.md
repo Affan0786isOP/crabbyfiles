@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**422 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**425 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -10,7 +10,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/agent-host](#appsagent-host) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 3 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 3 shots. Crabby Backup
-- [apps/browser](#appsbrowser) — 17 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 20 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 3 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 3 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 3 shots. Crabby Clipboard history
@@ -176,6 +176,15 @@ Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `brows
 
 ### browser-light.png
 <img src="apps/browser/browser-light.png" width="720" alt="browser-light.png">
+
+### browser-posfloat-dark.png
+<img src="apps/browser/browser-posfloat-dark.png" width="720" alt="browser-posfloat-dark.png">
+
+### browser-posfloat-glass.png
+<img src="apps/browser/browser-posfloat-glass.png" width="720" alt="browser-posfloat-glass.png">
+
+### browser-posfloat-light.png
+<img src="apps/browser/browser-posfloat-light.png" width="720" alt="browser-posfloat-light.png">
 
 ### engine-dark.png
 <img src="apps/browser/engine-dark.png" width="720" alt="engine-dark.png">
