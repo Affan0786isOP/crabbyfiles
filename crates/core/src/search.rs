@@ -217,6 +217,25 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
     match s {
         "today" => return Some(DateFilter::On(today)),
         "yesterday" => return Some(DateFilter::On(yesterday)),
+        // Filter-bar buckets: inclusive trailing windows ending today.
+        "week" => {
+            return Some(DateFilter::Range(
+                format_date_utc(now_unix() - 6 * 86_400),
+                today,
+            ))
+        }
+        "month" => {
+            return Some(DateFilter::Range(
+                format_date_utc(now_unix() - 29 * 86_400),
+                today,
+            ))
+        }
+        "year" => {
+            return Some(DateFilter::Range(
+                format_date_utc(now_unix() - 364 * 86_400),
+                today,
+            ))
+        }
         _ => {}
     }
     if let Some((lo, hi)) = s.split_once("..") {
@@ -803,6 +822,239 @@ pub fn make_snippet(text: &str, phrases: &[&[String]]) -> Option<Snippet> {
     })
 }
 
+// ---- structured search filters (advanced-search filter bar) -------------
+
+/// Kind facet of the advanced-search filter bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KindFilter {
+    #[default]
+    Any,
+    Files,
+    Folders,
+}
+
+/// File-type facet; each variant is a fixed extension group so the
+/// bar, saved searches, and typed `ext:` queries all mean the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypeFilter {
+    #[default]
+    Any,
+    Documents,
+    Images,
+    Media,
+    Code,
+    Archives,
+}
+
+impl TypeFilter {
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            TypeFilter::Any => &[],
+            TypeFilter::Documents => &["pdf", "docx", "xlsx", "pptx", "md", "txt", "odt", "rtf"],
+            TypeFilter::Images => &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"],
+            TypeFilter::Media => &["mp3", "wav", "flac", "mp4", "mkv", "mov", "webm"],
+            TypeFilter::Code => &["rs", "py", "js", "ts", "go", "java", "c", "cpp", "h", "sh"],
+            TypeFilter::Archives => &["zip", "tar", "gz", "xz", "7z", "rar", "bz2", "zst"],
+        }
+    }
+    fn from_extensions(exts: &[String]) -> Option<TypeFilter> {
+        [
+            TypeFilter::Documents,
+            TypeFilter::Images,
+            TypeFilter::Media,
+            TypeFilter::Code,
+            TypeFilter::Archives,
+        ]
+        .into_iter()
+        .find(|t| {
+            let want = t.extensions();
+            want.len() == exts.len() && want.iter().all(|e| exts.iter().any(|x| x == e))
+        })
+    }
+}
+
+/// Size facet (binary units, matching `size:` parsing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeBucket {
+    #[default]
+    Any,
+    /// Under 1 MiB (includes empty files; folders report size 0).
+    Small,
+    /// 1 MiB through 100 MiB.
+    Medium,
+    /// Over 100 MiB.
+    Large,
+}
+
+impl SizeBucket {
+    fn term(self) -> Option<&'static str> {
+        match self {
+            SizeBucket::Any => None,
+            SizeBucket::Small => Some("size:<1mb"),
+            SizeBucket::Medium => Some("size:1mb..100mb"),
+            SizeBucket::Large => Some("size:>100mb"),
+        }
+    }
+    fn from_term(s: &str) -> Option<SizeBucket> {
+        match s {
+            "size:<1mb" => Some(SizeBucket::Small),
+            "size:1mb..100mb" => Some(SizeBucket::Medium),
+            "size:>100mb" => Some(SizeBucket::Large),
+            _ => None,
+        }
+    }
+}
+
+/// Modified-date facet, emitted as `dm:today|week|month|year`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModifiedBucket {
+    #[default]
+    Any,
+    Today,
+    Week,
+    Month,
+    Year,
+}
+
+impl ModifiedBucket {
+    fn term(self) -> Option<&'static str> {
+        match self {
+            ModifiedBucket::Any => None,
+            ModifiedBucket::Today => Some("dm:today"),
+            ModifiedBucket::Week => Some("dm:week"),
+            ModifiedBucket::Month => Some("dm:month"),
+            ModifiedBucket::Year => Some("dm:year"),
+        }
+    }
+}
+
+/// The structured facets behind the advanced-search filter bar.
+/// The query string stays the single source of truth: facets are
+/// read out of it ([`SearchFilters::from_query`]) and written back
+/// into it ([`SearchFilters::apply_to_query`]), so typed operators,
+/// saved searches, and clicked chips never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchFilters {
+    pub kind: KindFilter,
+    pub file_type: TypeFilter,
+    pub size: SizeBucket,
+    pub modified: ModifiedBucket,
+}
+
+/// Split a query into raw terms, keeping `"quoted phrases"` whole.
+fn split_query_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    terms.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    terms
+}
+
+/// True for terms owned by the filter bar (rewritten on apply).
+fn is_structured_term(term: &str) -> bool {
+    if term.contains('|') || term.contains('"') {
+        return false; // OR groups / phrases are the user's, keep them
+    }
+    let lower = term.to_ascii_lowercase();
+    lower.starts_with("ext:")
+        || lower.starts_with("size:")
+        || lower.starts_with("dm:")
+        || matches!(lower.as_str(), "folder:" | "folders:" | "file:" | "files:")
+}
+
+impl SearchFilters {
+    pub fn is_active(&self) -> bool {
+        *self != SearchFilters::default()
+    }
+
+    pub fn clear(&mut self) {
+        *self = SearchFilters::default();
+    }
+
+    /// Operator terms for the active facets, in bar order.
+    pub fn to_terms(&self) -> Vec<String> {
+        let mut terms = Vec::new();
+        match self.kind {
+            KindFilter::Files => terms.push("file:".into()),
+            KindFilter::Folders => terms.push("folder:".into()),
+            KindFilter::Any => {}
+        }
+        let exts = self.file_type.extensions();
+        if !exts.is_empty() {
+            terms.push(format!("ext:{}", exts.join(";")));
+        }
+        if let Some(t) = self.size.term() {
+            terms.push(t.into());
+        }
+        if let Some(t) = self.modified.term() {
+            terms.push(t.into());
+        }
+        terms
+    }
+
+    /// Rewrite `query`: drop existing structured terms, keep free
+    /// text / `content:` / excludes / OR groups verbatim, then
+    /// append this filter set's terms. Idempotent.
+    pub fn apply_to_query(&self, query: &str) -> String {
+        let mut kept: Vec<String> = split_query_terms(query)
+            .into_iter()
+            .filter(|t| !is_structured_term(t))
+            .collect();
+        kept.extend(self.to_terms());
+        kept.join(" ")
+    }
+
+    /// Read the facets back out of a query. Unrecognized structured
+    /// terms (a hand-typed `ext:log`, `size:>3mb`) map to `Any` for
+    /// that facet; applying the bar then replaces them, which the
+    /// bar makes visible by showing no chip active for that row.
+    pub fn from_query(query: &str) -> SearchFilters {
+        let mut f = SearchFilters::default();
+        for term in split_query_terms(query) {
+            let lower = term.to_ascii_lowercase();
+            match lower.as_str() {
+                "file:" | "files:" => f.kind = KindFilter::Files,
+                "folder:" | "folders:" => f.kind = KindFilter::Folders,
+                "dm:today" => f.modified = ModifiedBucket::Today,
+                "dm:week" => f.modified = ModifiedBucket::Week,
+                "dm:month" => f.modified = ModifiedBucket::Month,
+                "dm:year" => f.modified = ModifiedBucket::Year,
+                _ => {
+                    if let Some(exts) = lower.strip_prefix("ext:") {
+                        let list: Vec<String> = exts
+                            .split(';')
+                            .map(|e| e.trim_start_matches('.').to_string())
+                            .filter(|e| !e.is_empty())
+                            .collect();
+                        if let Some(t) = TypeFilter::from_extensions(&list) {
+                            f.file_type = t;
+                        }
+                    } else if let Some(b) = SizeBucket::from_term(&lower) {
+                        f.size = b;
+                    }
+                }
+            }
+        }
+        f
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1191,56 @@ mod tests {
         assert_eq!(parse_size_value("1.5mb"), Some(1_572_864));
         assert_eq!(parse_size_value("2gb"), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(parse_size_value("bogus"), None);
+    }
+
+    #[test]
+    fn search_filters_apply_preserve_free_text_and_round_trip() {
+        let f = SearchFilters {
+            kind: KindFilter::Files,
+            file_type: TypeFilter::Documents,
+            size: SizeBucket::Large,
+            modified: ModifiedBucket::Week,
+        };
+        assert!(f.is_active());
+        // Old structured terms are replaced; free text, content
+        // phrases, excludes and OR groups survive verbatim.
+        let q = f.apply_to_query("report ext:log size:>3mb content:\"exact phrase\" !draft a|b");
+        assert_eq!(
+            q,
+            "report content:\"exact phrase\" !draft a|b file: ext:pdf;docx;xlsx;pptx;md;txt;odt;rtf size:>100mb dm:week"
+        );
+        assert_eq!(SearchFilters::from_query(&q), f);
+        // Idempotent, and clearing removes only structured terms.
+        assert_eq!(f.apply_to_query(&q), q);
+        assert_eq!(
+            SearchFilters::default().apply_to_query(&q),
+            "report content:\"exact phrase\" !draft a|b"
+        );
+        assert!(!SearchFilters::default().is_active());
+        // Hand-typed non-bucket terms read back as Any for that facet.
+        let hand = SearchFilters::from_query("ext:log size:>3mb dm:2026-01-01");
+        assert_eq!(hand, SearchFilters::default());
+    }
+
+    #[test]
+    fn modified_buckets_match_trailing_windows() {
+        let now = now_unix();
+        let entry = |modified_unix: i64| IndexEntry {
+            name: "a.txt".into(),
+            path: PathBuf::from("/a.txt"),
+            is_dir: false,
+            size: 1,
+            modified_unix,
+            extension: "txt".into(),
+        };
+        assert!(parse_query("dm:week").matches(&entry(now)));
+        assert!(parse_query("dm:week").matches(&entry(now - 5 * 86_400)));
+        assert!(!parse_query("dm:week").matches(&entry(now - 20 * 86_400)));
+        assert!(parse_query("dm:month").matches(&entry(now - 20 * 86_400)));
+        assert!(!parse_query("dm:month").matches(&entry(now - 90 * 86_400)));
+        assert!(parse_query("dm:year").matches(&entry(now - 90 * 86_400)));
+        assert!(!parse_query("dm:year").matches(&entry(now - 800 * 86_400)));
+        // Future-dated files are outside every trailing window.
+        assert!(!parse_query("dm:week").matches(&entry(now + 3 * 86_400)));
     }
 }
