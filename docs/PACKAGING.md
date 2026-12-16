@@ -166,7 +166,7 @@ font (DejaVu/Noto).
 ## Suite app catalog
 
 `packaging/suite-apps.tsv` is the single list of suite apps
-(38 rows: CrabbyFiles core, 14 everyday apps, 14 system tools,
+(39 rows: CrabbyFiles core, 14 everyday apps, 15 system tools,
 and the 9-row shell layer — Crabby Shell plus its launcher,
 notifications, quick settings, search, widgets, window
 management, lock and login surfaces, which install as
@@ -174,7 +174,8 @@ management, lock and login surfaces, which install as
 headless `crabby-agent` CLI, `crabby-agent-mcp` MCP server and
 plan-only `crabby-compat` CLI are `tools`/`nodisplay`/`terminal`
 rows, shipped by every installer and the distro ISO with no menu
-presence; the agent pair is built by the `crabby-agent` package
+presence; the `crabby-agent-host` GUI approval window is a
+visible `tools` row; the agent pair is built by the `crabby-agent` package
 per the catalog's `package` column). The Linux installer, macOS bundle builder and distro
 ISO build read it at packaging time;
 `packaging/check-suite-catalog.py` checks the Windows Inno
