@@ -22,9 +22,13 @@ where:
   matching Info.plist binary/display/bundle id and exec bit;
   a missing binary fails preflight and writes no bundles.
 
-What this cannot prove (no ISCC/Windows/macOS here): Inno
-compile, silent install/uninstall on Windows, Gatekeeper.
-Those blockers are listed in packaging/windows/installer-notes.md.
+What this cannot prove (no ISCC/Windows/macOS here): the ISCC
+compile and silent install/uninstall themselves run in the
+Windows CI job (packaging.yml windows-installer, stub binaries;
+full build on workflow_dispatch). This file asserts that job
+and its script stay wired, and that the workflow path filter
+covers every file an installer reads or ships. Gatekeeper and
+real-hardware Windows smoke remain manual (installer-notes.md).
 
 Stdlib only. Exit 1 on the first failed assertion batch.
 """
@@ -229,12 +233,48 @@ def test_macos(rows, tmp):
           "macos: missing shell binary fails preflight, no bundles")
 
 
+
+def test_workflow_wiring():
+    """Path filter + ISCC/QEMU CI wiring cannot silently rot."""
+    import re
+    wf = (ROOT / ".github/workflows/packaging.yml").read_text()
+    # push and pull_request path lists must be identical and cover
+    # everything an installer reads/ships (catalog sources, icons,
+    # .iss [Files] docs), not just packaging/**.
+    lists = re.findall(r"paths:\n((?:\s+- \".*\"\n)+)", wf)
+    check(len(lists) == 2 and lists[0] == lists[1],
+          "packaging.yml push/pull_request path lists identical")
+    required = ["packaging/**", "crates/*/Cargo.toml",
+                "crates/*/src/main.rs", "crates/*/src/bin/**",
+                "assets/**", "Cargo.toml", "LICENSE", "README.md",
+                "docs/USER_GUIDE.md", "docs/SHELL_INTEGRATION.md",
+                ".github/workflows/packaging.yml",
+                ".github/workflows/distro-iso.yml"]
+    for path in required:
+        check(f'"{path}"' in wf, f"packaging path filter covers {path}")
+    check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
+          "packaging.yml runs ISCC stub compile + silent smoke on Windows")
+    check("full_installer" in wf and "windows-installer-full:" in wf,
+          "packaging.yml full installer build is dispatch-gated")
+    script = (ROOT / "packaging/windows/build-installer.ps1").read_text()
+    for needle in ["suite-apps.tsv", "ISCC", "/TYPE=compact",
+                   "/COMPONENTS=", "unins000.exe", "Get-FileHash",
+                   "refusing to overwrite real binaries"]:
+        check(needle in script, f"build-installer.ps1 contains {needle!r}")
+    distro_wf = (ROOT / ".github/workflows/distro-iso.yml").read_text()
+    check("qemu-boot-test.sh" in distro_wf and "qemu-system-x86" in distro_wf,
+          "distro-iso.yml runs the QEMU boot test after building the ISO")
+    qemu = (ROOT / "packaging/distro/qemu-boot-test.sh").read_text()
+    check("CRABBY_BOOT_OK" in qemu and "crabby.smoke=1" in qemu,
+          "qemu-boot-test.sh asserts the boot-smoke marker")
+
 def main():
     rows = catalog()
     check(len(rows) == 36, f"catalog has 36 rows (got {len(rows)})")
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_workflow_wiring()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
     if FAILURES:

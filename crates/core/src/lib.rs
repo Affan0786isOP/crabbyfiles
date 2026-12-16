@@ -73,8 +73,9 @@ pub mod xz;
 pub mod zstd;
 
 pub use agent::{
-    Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPlan, AgentPolicy, AgentRequest,
-    AgentResponse, AgentResult, AuditEntry, AuditOutcome, RootGrant,
+    validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentEntry, AgentError,
+    AgentPlan, AgentPolicy, AgentRequest, AgentResponse, AgentResult, AuditEntry, AuditOutcome,
+    RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,

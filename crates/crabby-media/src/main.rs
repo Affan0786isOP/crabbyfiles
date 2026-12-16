@@ -814,7 +814,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     } else {
         (
             "WAV/FLAC decode in pure",
-            "Rust; MP3 indexed only.",
+            "Rust; MP3/Vorbis/Opus indexed only.",
             "Label shows output path.",
         )
     };
@@ -1516,8 +1516,10 @@ fn probe(
             );
             if !info.decodable {
                 println!(
-                    "indexed only: PCM synthesis not implemented for {}",
-                    info.codec
+                    "indexed only: {}",
+                    info.unsupported_reason
+                        .as_deref()
+                        .unwrap_or("PCM synthesis not implemented")
                 );
                 return 0;
             }

@@ -44,10 +44,25 @@ yet (Calamares is step 2), no update channel.**
   a first boot every time, so the wizard shows on each live boot —
   intentional for the try-it demo.
 - **Boot branding**: 640×480 isolinux splash
-  (`includes.binary/isolinux/splash.png`) plus a guarded binary hook
-  that rewrites generated boot-menu titles to "Crabby Linux
-  (prototype, based on Debian)". No custom bootloader templates:
-  replacing live-build's theme wholesale risks breaking boot.
+  (`includes.binary/isolinux/splash.png`), a GRUB theme
+  (`includes.binary/boot/grub/themes/crabby/`: 1024×768 background,
+  title/menu colours, no custom fonts), plus a guarded, idempotent
+  binary hook that rewrites generated boot-menu titles to "Crabby
+  Linux (prototype, based on Debian)" and wires `theme=` only when
+  the theme file landed in the ISO tree. No custom bootloader
+  templates: replacing live-build's theme wholesale risks breaking
+  boot.
+- **Boot smoke (CI)**: `crabby-boot-smoke.service` runs only when
+  the kernel command line carries `crabby.smoke=1` (never on a
+  normal boot), verifies the staged suite/session payload, writes
+  `CRABBY_BOOT_OK`/`CRABBY_BOOT_FAIL` to the serial console, and
+  powers off. `qemu-boot-test.sh` boots the ISO headless in QEMU
+  (direct kernel boot, ISO as CD-ROM) and asserts the marker;
+  `distro-iso.yml` runs it after every ISO build. It does not
+  prove isolinux/GRUB menu rendering or LightDM graphical login.
+- **Persistence**: design only, not enabled — see
+  `PERSISTENCE.md` (opt-in boot entry, home-only union, LUKS by
+  default) and the read-only `check-persistence.py`.
 
 ## Build / validate / test
 
@@ -61,8 +76,11 @@ qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
 ```
 
 CI: `.github/workflows/distro-iso.yml` (manual dispatch) validates the
-profile, builds the suite from the manifest, then builds the ISO in a
-Debian trixie container.
+profile, builds the suite from the manifest, builds the ISO in a
+Debian trixie container, then QEMU-boot-tests it (serial
+`CRABBY_BOOT_OK` asserted, log uploaded either way). Locally:
+`packaging/distro/qemu-boot-test.sh <iso>` (needs
+qemu-system-x86_64 + xorriso).
 
 ## Honest gaps
 
@@ -75,8 +93,10 @@ Debian trixie container.
 - Crabby Browser is a browser shell (own web engine is long-term) and
   Crabby Mail sync is stubbed, yet they are the http/mailto defaults
   for suite coherence — expect limits there.
-- GRUB (UEFI) boot-menu splash is not themed (isolinux/BIOS only);
-  menu titles are rewritten by hook, entry structure is live-build's.
+- GRUB theme is wired by hook and fixture-tested; its on-screen
+  rendering on real UEFI firmware is still unverified.
 - Suite integration is validated at staging level (manifest, desktop
-  generation, hooks, first-boot idempotency); a full ISO build + QEMU
-  boot of this exact profile still needs a privileged host/CI run.
+  generation, hooks, first-boot idempotency, GRUB hook fixture,
+  persistence checker); a full ISO build + QEMU boot of this exact
+  profile still needs a privileged host/CI run (the workflow now
+  does both, but a green run has not been observed yet).

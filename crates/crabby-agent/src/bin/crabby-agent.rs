@@ -12,14 +12,18 @@
 //! confirmed mutation, undo, audit) in a temp workspace.
 //! `call` is in-process host code (the operator), so its
 //! `--confirmed` is the operator's own assertion. `serve-ipc`
-//! binds the authenticated Unix socket behind the host gate;
+//! binds the authenticated local IPC endpoint (Unix socket /
+//! Windows named pipe) behind the host gate;
 //! with `--prompt`, confirmation-gated mutations ask on the
 //! server terminal at plan time, and the client then executes
 //! the approved plan once by presenting its confirmation
 //! token — the client cannot self-approve.
 
 use crabby_agent::bus::CallOptions;
-use crabby_agent::{now_unix, usage, ApprovalDecision, HostOptions, Json, Registry};
+use crabby_agent::{
+    approval_prompt_text, now_unix, usage, ApprovalDecision, HostOptions, Json, Registry,
+    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -125,7 +129,7 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn serve_ipc(args: &[String]) -> i32 {
     use crabby_agent::ipc::IpcServer;
     let mut args: Vec<String> = args.to_vec();
@@ -160,10 +164,17 @@ fn serve_ipc(args: &[String]) -> i32 {
         // terminal. Approval binds to the exact plan/token;
         // the client still has to present the token to execute.
         host.set_approver(Box::new(|request| {
-            eprint!(
-                "permission prompt: {} wants {} — {}\napprove? [y/N] ",
-                request.actor, request.action_id, request.plan
-            );
+            // Show the exact arguments, not just the plan:
+            // many plans are generic while the arguments carry
+            // the value/path/argv being approved. Oversized
+            // arguments cannot be shown in full, so they are
+            // denied rather than approved from a truncated view.
+            eprint!("{}", approval_prompt_text(request));
+            if request.arguments.to_string_compact().len() > APPROVAL_ARGUMENTS_DISPLAY_LIMIT {
+                eprintln!("arguments too large to display in full; denying");
+                return ApprovalDecision::Deny;
+            }
+            eprint!("approve? [y/N] ");
             let mut line = String::new();
             if std::io::stdin().read_line(&mut line).is_ok()
                 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -203,15 +214,15 @@ fn serve_ipc(args: &[String]) -> i32 {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn serve_ipc(_args: &[String]) -> i32 {
     eprintln!("{}", crabby_agent::ipc::unsupported());
     1
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn ipc_client(args: &[String]) -> i32 {
-    use crabby_agent::ipc::{client_call, read_token, request_json};
+    use crabby_agent::ipc::{client_call, endpoint_path, read_token, request_json};
     let mut args: Vec<String> = args.to_vec();
     let Some(dir) = take_flag(&mut args, "--dir") else {
         eprintln!("usage: crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run] [--confirmation-token TOKEN]");
@@ -253,7 +264,7 @@ fn ipc_client(args: &[String]) -> i32 {
         dry_run,
         confirmation_token.as_deref(),
     );
-    match client_call(&dir_path.join("crabby-agent.sock"), &request) {
+    match client_call(&endpoint_path(dir_path), &request) {
         Ok(reply) => {
             println!("{}", reply.to_string_compact());
             if reply.get("ok").and_then(Json::as_bool) == Some(true) {
@@ -269,7 +280,7 @@ fn ipc_client(args: &[String]) -> i32 {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn ipc_client(_args: &[String]) -> i32 {
     eprintln!("{}", crabby_agent::ipc::unsupported());
     1

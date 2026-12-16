@@ -13,9 +13,24 @@
 //! * CSS: `<style>` + inline `style=`, selectors `tag`, `.class`,
 //!   `#id`, `tag.class`, descendant and comma groups; cascade by
 //!   specificity then order; inherited text properties; box model
-//!   (margin/padding/width/max-width/border/background), block
-//!   layout and inline flow with word wrap, lists, tables
-//!   (equal-width columns), `pre`, headings, links.
+//!   (margin/padding/width/height/max-width/border/background),
+//!   block layout and inline flow with word wrap, lists, tables
+//!   (equal-width columns), `pre`, headings, links, plus a
+//!   flex/grid subset: `flex-direction` (row/column + reverses),
+//!   `flex-wrap`, `justify-content`, `align-items`/`align-self`,
+//!   `gap`, `flex` grow/shrink/basis, `order`, and grid
+//!   `grid-template-columns/rows` (px/%/fr/auto, `repeat()`,
+//!   `minmax()` upper bound) with `grid-column` spans.
+//! * Images: `<img>`/`<picture>`/`srcset` fetched as subresources
+//!   (file/data/http/https, capped) and decoded with the render
+//!   crate's own PNG/JPEG/GIF/WebP/BMP/PPM decoders; intrinsic
+//!   aspect ratio is preserved unless CSS/attributes say otherwise.
+//!   Unloaded/failed images keep an honest alt-text placeholder.
+//! * Form widgets: text-like inputs, textarea, select, checkbox,
+//!   radio, range, progress/meter, color, file and buttons lay out
+//!   as real controls ([`Paint::Control`] + [`Layout::controls`]
+//!   hit boxes) with caller-held [`FormState`]; the shell toggles,
+//!   cycles, types into and (for GET forms) submits them.
 //! * Links resolve against the document base and are hit-testable.
 //! * Reader fallback extracts paragraphs from the parsed DOM.
 //!
@@ -33,14 +48,19 @@
 //! GET/POST requests through the same path.
 //!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
-//! images/fonts are not fetched, no flex/grid/floats/positioning,
-//! synchronous fetch, form controls are modeled but not yet
-//! rendered as editable widgets by the shell.
+//! fonts are not fetched, no floats/positioning/transforms, flex
+//! and grid are the subset above (no baseline alignment, no grid
+//! areas/named lines, shrink-to-fit is estimated from text), SVG
+//! images are not decoded, synchronous fetch. Form widgets are
+//! interactive and GET/POST (urlencoded) submission is wired in
+//! the shell; cookies/cache are real (see above).
 //! Nothing here uses a webview, C library, or external crate.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::url::parse_absolute;
@@ -262,6 +282,13 @@ pub struct Document {
     pub notes: Vec<String>,
     pub script_count: usize,
     pub image_count: usize,
+    /// Decoded images keyed by resolved URL, filled by
+    /// [`Document::load_images`]. Layout reads intrinsic sizes and
+    /// pixels from here; missing entries render as placeholders.
+    pub images: HashMap<String, Arc<render::Image>>,
+    /// Images that were attempted and failed (resolved URL ->
+    /// short reason), so placeholders/notes can say why.
+    pub image_errors: HashMap<String, String>,
 }
 
 impl Document {
@@ -361,6 +388,74 @@ impl Document {
             ));
         }
         (loaded, failed)
+    }
+
+    /// Fetch and decode `<img>`/`<picture>` subresources.
+    /// Caps: 32 images, 8 MiB encoded each, 4096x4096 decoded.
+    /// Failures are recorded in `image_errors` and keep the alt
+    /// placeholder; nothing is faked. Returns (loaded, failed).
+    pub fn load_images(&mut self) -> (usize, usize) {
+        let mut urls: Vec<String> = Vec::new();
+        collect_image_urls(&self.root, &self.base_url, &mut urls);
+        urls.dedup();
+        let (mut loaded, mut failed) = (0usize, 0usize);
+        for url in urls {
+            if self.images.contains_key(&url) {
+                loaded += 1;
+                continue;
+            }
+            if loaded + failed >= 32 {
+                self.image_errors
+                    .insert(url, "image cap (32) reached".into());
+                failed += 1;
+                continue;
+            }
+            match fetch_binary(&url) {
+                Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
+                    Ok(img) if img.width <= 4096 && img.height <= 4096 => {
+                        // Downscale huge decodes so layout/paint stay
+                        // cheap; aspect is preserved by thumbnail().
+                        let img = if img.width > 1600 || img.height > 1600 {
+                            img.thumbnail(1600, 1600)
+                        } else {
+                            img
+                        };
+                        self.images.insert(url, Arc::new(img));
+                        loaded += 1;
+                    }
+                    Ok(_) => {
+                        self.image_errors
+                            .insert(url, "image larger than 4096x4096".into());
+                        failed += 1;
+                    }
+                    Err(e) => {
+                        self.image_errors.insert(url, e.to_string());
+                        failed += 1;
+                    }
+                },
+                Err(e) => {
+                    self.image_errors.insert(url, e.to_string());
+                    failed += 1;
+                }
+            }
+        }
+        self.notes.retain(|note| !note.contains("image(s)"));
+        if loaded > 0 {
+            self.notes
+                .push(format!("{loaded} image(s) loaded and decoded"));
+        }
+        if failed > 0 {
+            self.notes.push(format!(
+                "{failed} image(s) could not be loaded (alt text shown)"
+            ));
+        }
+        (loaded, failed)
+    }
+
+    /// Decoded image for an `<img>` element, if loaded.
+    pub fn image_for(&self, el: &Element) -> Option<Arc<render::Image>> {
+        let url = image_url_for(el, &self.base_url)?;
+        self.images.get(&url).cloned()
     }
 
     pub fn from_plain_text(text: &str, source_url: &str) -> Document {
@@ -724,13 +819,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
     }
     if image_count > 0 {
         notes.push(format!(
-            "{image_count} image(s) shown as alt-text placeholders: images are not fetched yet"
+            "{image_count} image(s) present: fetched and decoded on load (alt placeholder until then)"
         ));
     }
     if root.count_tag("form") > 0 {
         notes.push(
-            "form controls are modeled for submission; editable form widgets are not rendered yet"
-                .into(),
+            "form controls are interactive widgets; GET and POST (urlencoded) forms submit".into(),
         );
     }
     Document {
@@ -742,6 +836,8 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         notes,
         script_count,
         image_count,
+        images: HashMap::new(),
+        image_errors: HashMap::new(),
     }
 }
 
@@ -752,6 +848,93 @@ pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
     for child in &el.children {
         if let Node::Element(e) = child {
             collect_styles(e, out);
+        }
+    }
+}
+
+/// Pick a `srcset` candidate: largest width descriptor when
+/// present (layout clamps to the container), else the first
+/// candidate. Density descriptors are accepted and ignored.
+pub fn pick_srcset(srcset: &str) -> Option<String> {
+    let mut best: Option<(f32, String)> = None;
+    let mut first: Option<String> = None;
+    for cand in srcset.split(',') {
+        let mut parts = cand.split_whitespace();
+        let Some(url) = parts.next() else { continue };
+        if url.is_empty() {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(url.to_string());
+        }
+        let mut width = 0.0f32;
+        for desc in parts {
+            if let Some(w) = desc.strip_suffix('w') {
+                width = w.parse::<f32>().unwrap_or(0.0);
+            }
+        }
+        if width > 0.0 && best.as_ref().map(|(bw, _)| width > *bw).unwrap_or(true) {
+            best = Some((width, url.to_string()));
+        }
+    }
+    best.map(|(_, u)| u).or(first)
+}
+
+/// Resolved URL an `<img>` will load: `srcset` wins over `src`
+/// (per spec when both present and srcset is valid).
+pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
+    let raw = el
+        .attr("srcset")
+        .and_then(pick_srcset)
+        .or_else(|| el.attr("src").map(|s| s.to_string()))?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("javascript:") {
+        return None;
+    }
+    // data: image URLs are allowed for images (not navigation).
+    if raw.to_ascii_lowercase().starts_with("data:image/") {
+        return Some(raw.to_string());
+    }
+    resolve_url(base, raw)
+}
+
+fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
+    if el.tag == "img" {
+        if let Some(url) = image_url_for(el, base) {
+            out.push(url);
+        }
+    }
+    if el.tag == "picture" {
+        // First <source srcset> wins; the nested <img> is the
+        // fallback and is visited as a child anyway.
+        for child in &el.children {
+            if let Node::Element(src) = child {
+                if src.tag == "source" {
+                    if let Some(url) = src
+                        .attr("srcset")
+                        .and_then(pick_srcset)
+                        .and_then(|u| resolve_url(base, &u))
+                    {
+                        out.push(url);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if el.tag == "input"
+        && el
+            .attr("type")
+            .map(|t| t.eq_ignore_ascii_case("image"))
+            .unwrap_or(false)
+    {
+        if let Some(url) = image_url_for(el, base) {
+            out.push(url);
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_image_urls(e, base, out);
         }
     }
 }
@@ -1031,7 +1214,44 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
 pub enum Display {
     Block,
     Inline,
+    Flex,
+    Grid,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+/// One grid track sizing function (subset).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrackSize {
+    Px(f32),
+    Pct(f32),
+    Fr(f32),
+    Auto,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1058,6 +1278,28 @@ pub struct ComputedStyle {
     pub width: Option<f32>,
     pub width_pct: Option<f32>,
     pub max_width: Option<f32>,
+    pub height: Option<f32>,
+    pub height_pct: Option<f32>,
+    pub min_width: Option<f32>,
+    pub min_height: Option<f32>,
+    // Flex container / item properties (subset).
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub justify: Justify,
+    pub align_items: AlignItems,
+    pub align_self: Option<AlignItems>,
+    pub gap_row: f32,
+    pub gap_col: f32,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Option<f32>,
+    pub flex_basis_pct: Option<f32>,
+    pub order: i32,
+    // Grid container / item properties (subset).
+    pub grid_cols: Vec<TrackSize>,
+    pub grid_rows: Vec<TrackSize>,
+    pub grid_col_span: usize,
+    pub grid_row_span: usize,
     pub line_height: f32,
     pub border_width: f32,
     pub border_color: Option<CssColor>,
@@ -1081,6 +1323,26 @@ impl Default for ComputedStyle {
             width: None,
             width_pct: None,
             max_width: None,
+            height: None,
+            height_pct: None,
+            min_width: None,
+            min_height: None,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            justify: Justify::Start,
+            align_items: AlignItems::Stretch,
+            align_self: None,
+            gap_row: 0.0,
+            gap_col: 0.0,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
+            flex_basis_pct: None,
+            order: 0,
+            grid_cols: Vec::new(),
+            grid_rows: Vec::new(),
+            grid_col_span: 1,
+            grid_row_span: 1,
             line_height: 1.35,
             border_width: 0.0,
             border_color: None,
@@ -1327,9 +1589,11 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
             "display" => {
                 style.display = match v.trim().to_ascii_lowercase().as_str() {
                     "none" => Display::None,
-                    "inline" | "inline-block" | "inline-flex" => Display::Inline,
-                    // flex/grid/table/etc. lay out as block flow:
-                    // content stays readable, geometry differs.
+                    "inline" | "inline-block" => Display::Inline,
+                    // inline-flex/grid are block-level here (the
+                    // container still lays out as flex/grid).
+                    "flex" | "inline-flex" => Display::Flex,
+                    "grid" | "inline-grid" => Display::Grid,
                     _ => Display::Block,
                 };
             }
@@ -1396,9 +1660,324 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 }
             }
             "border-color" => style.border_color = CssColor::parse(v),
+            "height" => {
+                if let Some(pct) = v.trim().strip_suffix('%') {
+                    style.height_pct = pct.parse::<f32>().ok();
+                    style.height = None;
+                } else if v.trim() == "auto" {
+                    style.height = None;
+                    style.height_pct = None;
+                } else {
+                    style.height = parse_length(v, style.font_size);
+                    style.height_pct = None;
+                }
+            }
+            "min-width" => style.min_width = parse_length(v, style.font_size),
+            "min-height" => style.min_height = parse_length(v, style.font_size),
+            "max-height" => {
+                // Fold into height cap via min() at layout time is
+                // overkill for the subset; treat as height when
+                // no explicit height is set.
+                if style.height.is_none() {
+                    style.height = parse_length(v, style.font_size);
+                }
+            }
+            "flex-direction" => {
+                style.flex_direction = match v.trim().to_ascii_lowercase().as_str() {
+                    "row-reverse" => FlexDirection::RowReverse,
+                    "column" => FlexDirection::Column,
+                    "column-reverse" => FlexDirection::ColumnReverse,
+                    _ => FlexDirection::Row,
+                };
+            }
+            "flex-wrap" => {
+                style.flex_wrap = matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "wrap" | "wrap-reverse"
+                );
+            }
+            "flex-flow" => {
+                for token in v.split_whitespace() {
+                    match token.to_ascii_lowercase().as_str() {
+                        "row" => style.flex_direction = FlexDirection::Row,
+                        "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
+                        "column" => style.flex_direction = FlexDirection::Column,
+                        "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
+                        "wrap" | "wrap-reverse" => style.flex_wrap = true,
+                        "nowrap" => style.flex_wrap = false,
+                        _ => {}
+                    }
+                }
+            }
+            "justify-content" => {
+                style.justify = parse_justify(v).unwrap_or(style.justify);
+            }
+            "align-items" => {
+                if let Some(a) = parse_align_items(v) {
+                    style.align_items = a;
+                }
+            }
+            "align-self" => {
+                style.align_self = if v.trim().eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    parse_align_items(v)
+                };
+            }
+            "align-content" => {
+                // Multi-line cross distribution maps onto justify
+                // for the subset (single-axis approximation).
+                if let Some(j) = parse_justify(v) {
+                    style.justify = j;
+                }
+            }
+            "gap" => {
+                let parts: Vec<f32> = v
+                    .split_whitespace()
+                    .filter_map(|p| parse_length(p, style.font_size))
+                    .collect();
+                if let Some(first) = parts.first() {
+                    style.gap_row = first.clamp(0.0, 200.0);
+                    style.gap_col = parts.get(1).copied().unwrap_or(*first).clamp(0.0, 200.0);
+                }
+            }
+            "row-gap" => {
+                if let Some(px) = parse_length(v, style.font_size) {
+                    style.gap_row = px.clamp(0.0, 200.0);
+                }
+            }
+            "column-gap" => {
+                if let Some(px) = parse_length(v, style.font_size) {
+                    style.gap_col = px.clamp(0.0, 200.0);
+                }
+            }
+            "flex-grow" => {
+                if let Ok(n) = v.trim().parse::<f32>() {
+                    style.flex_grow = n.clamp(0.0, 100.0);
+                }
+            }
+            "flex-shrink" => {
+                if let Ok(n) = v.trim().parse::<f32>() {
+                    style.flex_shrink = n.clamp(0.0, 100.0);
+                }
+            }
+            "flex-basis" => apply_flex_basis(style, v),
+            "flex" => {
+                // `flex: <grow> [<shrink>] [<basis>]`, `flex: none`,
+                // `flex: auto`, `flex: 1`.
+                let t = v.trim().to_ascii_lowercase();
+                match t.as_str() {
+                    "none" => {
+                        style.flex_grow = 0.0;
+                        style.flex_shrink = 0.0;
+                        style.flex_basis = None;
+                        style.flex_basis_pct = None;
+                    }
+                    "auto" => {
+                        style.flex_grow = 1.0;
+                        style.flex_shrink = 1.0;
+                    }
+                    "initial" => {
+                        style.flex_grow = 0.0;
+                        style.flex_shrink = 1.0;
+                    }
+                    _ => {
+                        let mut numbers = Vec::new();
+                        for token in t.split_whitespace() {
+                            if let Ok(n) = token.parse::<f32>() {
+                                numbers.push(n);
+                            } else {
+                                apply_flex_basis(style, token);
+                            }
+                        }
+                        if let Some(g) = numbers.first() {
+                            style.flex_grow = g.clamp(0.0, 100.0);
+                            style.flex_shrink = 1.0;
+                            if numbers.len() == 1
+                                && style.flex_basis.is_none()
+                                && style.flex_basis_pct.is_none()
+                            {
+                                // `flex: 1` means basis 0%.
+                                style.flex_basis_pct = Some(0.0);
+                            }
+                        }
+                        if let Some(sh) = numbers.get(1) {
+                            style.flex_shrink = sh.clamp(0.0, 100.0);
+                        }
+                    }
+                }
+            }
+            "order" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    style.order = n.clamp(-1000, 1000);
+                }
+            }
+            "grid-template-columns" => {
+                style.grid_cols = parse_tracks(v, style.font_size);
+            }
+            "grid-template-rows" => {
+                style.grid_rows = parse_tracks(v, style.font_size);
+            }
+            "grid-column" | "grid-column-end" => {
+                if let Some(span) = parse_grid_span(v) {
+                    style.grid_col_span = span;
+                }
+            }
+            "grid-row" | "grid-row-end" => {
+                if let Some(span) = parse_grid_span(v) {
+                    style.grid_row_span = span;
+                }
+            }
+            "grid-area" => {
+                // Only the span forms are honored in the subset.
+                if let Some(span) = parse_grid_span(v) {
+                    style.grid_col_span = span;
+                }
+            }
             _ => {}
         }
     }
+}
+
+fn parse_justify(v: &str) -> Option<Justify> {
+    Some(match v.trim().to_ascii_lowercase().as_str() {
+        "center" => Justify::Center,
+        "flex-end" | "end" | "right" => Justify::End,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
+        _ => return None,
+    })
+}
+
+fn parse_align_items(v: &str) -> Option<AlignItems> {
+    Some(match v.trim().to_ascii_lowercase().as_str() {
+        "center" => AlignItems::Center,
+        "flex-end" | "end" | "self-end" => AlignItems::End,
+        "flex-start" | "start" | "self-start" | "baseline" => AlignItems::Start,
+        "stretch" | "normal" => AlignItems::Stretch,
+        _ => return None,
+    })
+}
+
+fn apply_flex_basis(style: &mut ComputedStyle, v: &str) {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("content") {
+        style.flex_basis = None;
+        style.flex_basis_pct = None;
+    } else if let Some(pct) = t.strip_suffix('%') {
+        style.flex_basis_pct = pct.parse::<f32>().ok();
+        style.flex_basis = None;
+    } else {
+        style.flex_basis = parse_length(t, style.font_size);
+        style.flex_basis_pct = None;
+    }
+}
+
+/// Parse a grid track list: `200px 1fr 2fr`, `repeat(3, 1fr)`,
+/// `minmax(120px, 1fr)` (upper bound wins), `auto`, percentages.
+/// `repeat(auto-fill/auto-fit, minmax(..))` becomes a single fr
+/// track repeated by the layout based on container width is out
+/// of subset scope: it degrades to one `1fr` column.
+pub fn parse_tracks(v: &str, font_size: f32) -> Vec<TrackSize> {
+    let mut out = Vec::new();
+    let mut rest = v.trim();
+    while !rest.is_empty() {
+        if let Some(inner) = rest.strip_prefix("repeat(") {
+            let Some(close) = matching_paren(inner) else {
+                break;
+            };
+            let args = &inner[..close];
+            if let Some((count, tracks)) = args.split_once(',') {
+                let tracks = parse_tracks(tracks.trim(), font_size);
+                if let Ok(n) = count.trim().parse::<usize>() {
+                    for _ in 0..n.min(24) {
+                        out.extend(tracks.iter().copied());
+                    }
+                } else {
+                    // auto-fill / auto-fit: one flexible column.
+                    out.push(TrackSize::Fr(1.0));
+                }
+            }
+            rest = inner[close + 1..].trim_start();
+            continue;
+        }
+        if let Some(inner) = rest.strip_prefix("minmax(") {
+            let Some(close) = matching_paren(inner) else {
+                break;
+            };
+            let args = &inner[..close];
+            let upper = args.rsplit(',').next().unwrap_or("1fr").trim();
+            out.push(parse_track(upper, font_size));
+            rest = inner[close + 1..].trim_start();
+            continue;
+        }
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        if !token.starts_with('[') {
+            // Named lines `[name]` are skipped.
+            out.push(parse_track(token, font_size));
+        }
+        rest = rest[token_end..].trim_start();
+    }
+    out.truncate(24);
+    out
+}
+
+fn matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_track(token: &str, font_size: f32) -> TrackSize {
+    let t = token.trim().to_ascii_lowercase();
+    if t == "auto" || t == "min-content" || t == "max-content" {
+        return TrackSize::Auto;
+    }
+    if let Some(fr) = t.strip_suffix("fr") {
+        return TrackSize::Fr(fr.parse::<f32>().unwrap_or(1.0).clamp(0.0, 100.0));
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        return TrackSize::Pct(pct.parse::<f32>().unwrap_or(0.0).clamp(0.0, 400.0));
+    }
+    match parse_length(&t, font_size) {
+        Some(px) => TrackSize::Px(px.max(0.0)),
+        None => TrackSize::Auto,
+    }
+}
+
+/// `span 2`, `2 / span 3`, `1 / 4` -> span count.
+fn parse_grid_span(v: &str) -> Option<usize> {
+    let t = v.trim().to_ascii_lowercase();
+    if let Some(i) = t.find("span") {
+        let n: String = t[i + 4..]
+            .chars()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        return n.parse::<usize>().ok().map(|n| n.clamp(1, 24));
+    }
+    if let Some((a, b)) = t.split_once('/') {
+        let a = a.trim().parse::<i32>().ok()?;
+        let b = b.trim().parse::<i32>().ok()?;
+        if b > a {
+            return Some(((b - a) as usize).clamp(1, 24));
+        }
+    }
+    None
 }
 
 fn set_side(side: &mut f32, v: &str, font_size: f32) {
@@ -1456,6 +2035,113 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
 
 // ------------------------------------------------------------------ layout
 
+/// Kind of form control, with the data the shell needs to draw
+/// and interact with it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlKind {
+    Text {
+        password: bool,
+        placeholder: String,
+    },
+    TextArea {
+        placeholder: String,
+        rows: usize,
+    },
+    Select {
+        options: Vec<String>,
+        selected: usize,
+    },
+    Checkbox,
+    Radio,
+    Range {
+        min: f32,
+        max: f32,
+        step: f32,
+    },
+    Progress {
+        max: f32,
+    },
+    Meter {
+        min: f32,
+        max: f32,
+    },
+    Button {
+        submit: bool,
+        reset: bool,
+    },
+    File,
+    Color,
+}
+
+impl ControlKind {
+    pub fn is_text_entry(&self) -> bool {
+        matches!(
+            self,
+            ControlKind::Text { .. } | ControlKind::TextArea { .. }
+        )
+    }
+}
+
+/// Enclosing `<form>` for a control (GET submission target).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormInfo {
+    pub action: Option<String>,
+    pub method: String,
+}
+
+/// Hit box + identity for one laid-out form control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlHit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Stable per-document key (element index + name) for FormState.
+    pub key: String,
+    pub name: String,
+    pub kind: ControlKind,
+    pub value: String,
+    pub checked: bool,
+    pub disabled: bool,
+    pub form: Option<FormInfo>,
+}
+
+impl ControlHit {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// Caller-held form widget state, keyed by [`ControlHit::key`].
+/// The engine reads defaults from the DOM and overrides from
+/// here, so the shell can toggle/type/cycle and simply relayout.
+#[derive(Clone, Debug, Default)]
+pub struct FormState {
+    pub values: HashMap<String, String>,
+    pub checked: HashMap<String, bool>,
+    pub focused: Option<String>,
+}
+
+impl FormState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set_value(&mut self, key: &str, value: impl Into<String>) {
+        self.values.insert(key.to_string(), value.into());
+    }
+    pub fn set_checked(&mut self, key: &str, checked: bool) {
+        self.checked.insert(key.to_string(), checked);
+    }
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.checked.clear();
+        self.focused = None;
+    }
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.checked.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
     Fill {
@@ -1478,6 +2164,29 @@ pub enum Paint {
         monospace: bool,
         link: Option<String>,
     },
+    /// Decoded image (or alt placeholder when `image` is None).
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alt: String,
+        image: Option<Arc<render::Image>>,
+    },
+    /// Form widget. The shell draws chrome + label/value and
+    /// registers the matching [`ControlHit`] for interaction.
+    Control {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        kind: ControlKind,
+        label: String,
+        value: String,
+        checked: bool,
+        disabled: bool,
+        focused: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1499,12 +2208,16 @@ impl LinkHit {
 pub struct Layout {
     pub items: Vec<Paint>,
     pub links: Vec<LinkHit>,
+    pub controls: Vec<ControlHit>,
     pub height: f32,
     /// Body background if the page set one.
     pub background: Option<CssColor>,
 }
 
 impl Layout {
+    pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
+        self.controls.iter().rev().find(|c| c.contains(x, y))
+    }
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         self.links
             .iter()
@@ -1531,12 +2244,33 @@ pub fn approx_measure(text: &str, size: f32, bold: bool) -> f32 {
     text.chars().count() as f32 * size * if bold { 0.58 } else { 0.54 }
 }
 
+/// Atomic inline box: image or form control with a preferred
+/// size (clamped to the line width during inline layout).
+#[derive(Clone)]
+struct Atomic {
+    w: f32,
+    h: f32,
+    kind: AtomicKind,
+}
+
+#[derive(Clone)]
+enum AtomicKind {
+    Image {
+        alt: String,
+        image: Option<Arc<render::Image>>,
+    },
+    Control {
+        hit: ControlHit,
+        label: String,
+        focused: bool,
+    },
+}
+
 struct InlineWord {
     text: String,
     style: ComputedStyle,
     link: Option<String>,
-    /// Atomic placeholder box (image/button/input) width, if any.
-    box_w: Option<f32>,
+    atomic: Option<Atomic>,
 }
 
 struct Ctx<'a> {
@@ -1545,18 +2279,50 @@ struct Ctx<'a> {
     zoom: f32,
     items: Vec<Paint>,
     links: Vec<LinkHit>,
+    controls: Vec<ControlHit>,
+    form_state: &'a FormState,
+    /// Element pointer -> document-order index (stable control keys).
+    element_index: HashMap<usize, usize>,
+    /// Enclosing forms, innermost last.
+    form_stack: Vec<FormInfo>,
 }
 
 /// Lay the document out at `viewport_width` CSS px. Coordinates in
 /// the returned display list are already zoom-scaled.
 pub fn layout_document(doc: &Document, viewport_width: f32, zoom: f32, measure: Measure) -> Layout {
+    layout_document_with_state(doc, viewport_width, zoom, measure, &FormState::default())
+}
+
+/// Like [`layout_document`], with caller-held form widget state.
+pub fn layout_document_with_state(
+    doc: &Document,
+    viewport_width: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+) -> Layout {
     let zoom = zoom.clamp(0.25, 5.0);
+    fn index_elements(el: &Element, map: &mut HashMap<usize, usize>) {
+        let next = map.len();
+        map.insert(el as *const Element as usize, next);
+        for child in &el.children {
+            if let Node::Element(e) = child {
+                index_elements(e, map);
+            }
+        }
+    }
+    let mut element_index = HashMap::new();
+    index_elements(&doc.root, &mut element_index);
     let mut ctx = Ctx {
         doc,
         measure,
         zoom,
         items: Vec::new(),
         links: Vec::new(),
+        controls: Vec::new(),
+        form_state,
+        element_index,
+        form_stack: Vec::new(),
     };
     let body = doc.body();
     let root_style = ComputedStyle::default();
@@ -1572,6 +2338,7 @@ pub fn layout_document(doc: &Document, viewport_width: f32, zoom: f32, measure: 
     Layout {
         items: ctx.items,
         links: ctx.links,
+        controls: ctx.controls,
         height: height * zoom,
         background,
     }
@@ -1597,6 +2364,23 @@ impl Ctx<'_> {
         avail_w: f32,
         marker: Option<&str>,
     ) -> f32 {
+        self.layout_block_forced(el, path, parent, x, y, avail_w, marker, None)
+    }
+
+    /// `forced_h`: content-box height imposed by flex/grid
+    /// stretch or grow (overrides natural content height).
+    #[allow(clippy::too_many_arguments)]
+    fn layout_block_forced(
+        &mut self,
+        el: &Element,
+        path: &[&Element],
+        parent: &ComputedStyle,
+        x: f32,
+        y: f32,
+        avail_w: f32,
+        marker: Option<&str>,
+        forced_h: Option<f32>,
+    ) -> f32 {
         let style = self.scaled_style(&computed_style(self.doc, path, parent));
         if style.display == Display::None {
             return 0.0;
@@ -1621,6 +2405,9 @@ impl Ctx<'_> {
         if let Some(max) = style.max_width {
             content_w = content_w.min(max);
         }
+        if let Some(min_w) = style.min_width {
+            content_w = content_w.max(min_w.min(avail_w.max(20.0)));
+        }
         content_w = content_w.max(20.0);
         let box_w = content_w + style.padding[1] + style.padding[3] + style.border_width * 2.0;
         let box_x = if style.margin_auto_lr && box_w < avail_w {
@@ -1643,12 +2430,67 @@ impl Ctx<'_> {
                 None,
             );
         }
-        let content_h = if el.tag == "table" {
+        if el.tag == "form" {
+            self.form_stack.push(FormInfo {
+                action: el
+                    .attr("action")
+                    .and_then(|a| resolve_url(&self.doc.base_url, a)),
+                method: el.attr("method").unwrap_or("get").to_ascii_lowercase(),
+            });
+        }
+        let content_h = if el.tag == "img" || el.tag == "picture" {
+            let img_el = if el.tag == "picture" {
+                el.children.iter().find_map(|c| match c {
+                    Node::Element(e) if e.tag == "img" => Some(e),
+                    _ => None,
+                })
+            } else {
+                Some(el)
+            };
+            match img_el {
+                Some(img_el) => {
+                    let atomic = self.image_atomic(img_el, &style);
+                    let aw = atomic.w.min(content_w.max(24.0));
+                    let ah = if atomic.w > 0.0 {
+                        atomic.h * aw / atomic.w
+                    } else {
+                        atomic.h
+                    };
+                    self.emit_atomic(&atomic, content_x, content_y, aw, ah);
+                    ah
+                }
+                None => 0.0,
+            }
+        } else if Self::is_control_tag(&el.tag) {
+            match self.control_atomic(el, &style) {
+                Some(atomic) => {
+                    let aw = atomic.w.min(content_w.max(24.0));
+                    self.emit_atomic(&atomic, content_x, content_y, aw, atomic.h);
+                    atomic.h
+                }
+                None => 0.0,
+            }
+        } else if el.tag == "table" {
             self.layout_table(el, path, &style, content_x, content_y, content_w)
         } else if el.tag == "pre" {
             self.layout_pre(el, &style, content_x, content_y, content_w)
+        } else if style.display == Display::Flex {
+            self.layout_flex(el, path, &style, content_x, content_y, content_w)
+        } else if style.display == Display::Grid {
+            self.layout_grid(el, path, &style, content_x, content_y, content_w)
         } else {
             self.layout_children(el, path, &style, content_x, content_y, content_w)
+        };
+        if el.tag == "form" {
+            self.form_stack.pop();
+        }
+        let content_h = forced_h
+            .or(style.height)
+            .map(|h| h.max(content_h.min(h)))
+            .unwrap_or(content_h);
+        let content_h = match style.min_height {
+            Some(min_h) => content_h.max(min_h),
+            None => content_h,
         };
         let box_h = content_h + style.padding[0] + style.padding[2] + style.border_width * 2.0;
         if let Some(bg) = style.background {
@@ -1713,15 +2555,17 @@ impl Ctx<'_> {
                     if child_style.display == Display::None {
                         continue;
                     }
-                    if child_style.display == Display::Block
-                        || child_el.tag == "img"
-                        || child_el.tag == "table"
+                    if matches!(
+                        child_style.display,
+                        Display::Block | Display::Flex | Display::Grid
+                    ) || child_el.tag == "table"
+                        || (child_el.tag == "img" && child_style.display != Display::Inline)
                     {
                         if !inline.is_empty() {
                             cursor += self.layout_inline(&inline, style, x, cursor, w);
                             inline.clear();
                         }
-                        if child_el.tag == "img" {
+                        if child_el.tag == "img" && child_style.display == Display::Inline {
                             let mut words = Vec::new();
                             self.collect_inline_element(
                                 child_el,
@@ -1768,6 +2612,785 @@ impl Ctx<'_> {
             cursor += self.layout_inline(&inline, style, x, cursor, w);
         }
         cursor - y
+    }
+
+    /// Shift paint/link/control slices emitted since the given
+    /// marks by (dx, dy) in unzoomed coordinates.
+    fn shift_slices(
+        &mut self,
+        start: (usize, usize, usize),
+        end: (usize, usize, usize),
+        dx: f32,
+        dy: f32,
+    ) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let (dx, dy) = (dx * self.zoom, dy * self.zoom);
+        for item in &mut self.items[start.0..end.0] {
+            match item {
+                Paint::Fill { x, y, .. }
+                | Paint::Text { x, y, .. }
+                | Paint::Image { x, y, .. }
+                | Paint::Control { x, y, .. } => {
+                    *x += dx;
+                    *y += dy;
+                }
+            }
+        }
+        for link in &mut self.links[start.1..end.1] {
+            link.x += dx;
+            link.y += dy;
+        }
+        for control in &mut self.controls[start.2..end.2] {
+            control.x += dx;
+            control.y += dy;
+        }
+    }
+
+    /// Extend an item's background/border fills from natural
+    /// height `ih` to stretched height `target` (both unzoomed,
+    /// relative to the item's top at slice start). Fills that
+    /// span the full height grow; bottom-edge fills move down.
+    fn stretch_slice(
+        &mut self,
+        start: (usize, usize, usize),
+        end: (usize, usize, usize),
+        ih: f32,
+        target: f32,
+    ) {
+        if target <= ih {
+            return;
+        }
+        // Item top in zoomed coords: first fill's y, if any.
+        let top = self.items[start.0..end.0].iter().find_map(|p| match p {
+            Paint::Fill { y, .. } => Some(*y),
+            _ => None,
+        });
+        let Some(top) = top else { return };
+        let ih_z = ih * self.zoom;
+        let target_z = target * self.zoom;
+        for item in &mut self.items[start.0..end.0] {
+            if let Paint::Fill { y, h, .. } = item {
+                let rel_y = *y - top;
+                if (rel_y + *h - ih_z).abs() < 2.0 && *h > ih_z * 0.5 {
+                    // Background / side borders spanning full height.
+                    *h = target_z - rel_y;
+                } else if (rel_y + *h - ih_z).abs() < 2.0 && rel_y > ih_z * 0.5 {
+                    // Bottom border.
+                    *y += target_z - ih_z;
+                }
+            }
+        }
+    }
+
+    fn marks(&self) -> (usize, usize, usize) {
+        (self.items.len(), self.links.len(), self.controls.len())
+    }
+
+    /// Estimated shrink-to-fit width for a flex/grid item.
+    fn intrinsic_width(
+        &self,
+        el: &Element,
+        path: &[&Element],
+        parent: &ComputedStyle,
+        avail: f32,
+    ) -> f32 {
+        let style = computed_style(self.doc, path, parent);
+        if let Some(w) = style.width {
+            return w + style.padding[1] + style.padding[3];
+        }
+        if let Some(pct) = style.width_pct {
+            return avail * pct / 100.0;
+        }
+        if el.tag == "img" {
+            return self.image_atomic(el, &style).w.min(avail.max(24.0));
+        }
+        if Self::is_control_tag(&el.tag) {
+            return self
+                .control_atomic(el, &style)
+                .map(|a| a.w)
+                .unwrap_or(0.0)
+                .min(avail.max(24.0));
+        }
+        // Text estimate: longest line of own text, capped.
+        let text = collapse_ws(&el.text_content());
+        let mut est = if text.is_empty() {
+            0.0
+        } else {
+            (self.measure)(&text, style.font_size * self.zoom, style.bold) / self.zoom
+        };
+        // Block children: widest child wins (flex row: sum).
+        let mut child_max = 0.0f32;
+        let mut child_sum = 0.0f32;
+        for child in &el.children {
+            if let Node::Element(child_el) = child {
+                let mut child_path: Vec<&Element> = path.to_vec();
+                child_path.push(child_el);
+                let cw = self.intrinsic_width(child_el, &child_path, &style, avail);
+                child_max = child_max.max(cw);
+                child_sum += cw;
+            }
+        }
+        // Inline content (label/span/link with controls + text):
+        // shrink-to-fit is the sum of inline pieces.
+        let has_block_child = el.children.iter().any(|c| match c {
+            Node::Element(child_el) => {
+                let mut child_path: Vec<&Element> = path.to_vec();
+                child_path.push(child_el);
+                matches!(
+                    computed_style(self.doc, &child_path, &style).display,
+                    Display::Block | Display::Flex | Display::Grid
+                )
+            }
+            Node::Text(_) => false,
+        });
+        if !has_block_child && !el.children.is_empty() {
+            let mut sum = 0.0f32;
+            for child in &el.children {
+                match child {
+                    Node::Text(t) => {
+                        let t = collapse_ws(t);
+                        if !t.is_empty() {
+                            sum += (self.measure)(&t, style.font_size * self.zoom, style.bold)
+                                / self.zoom
+                                + style.font_size * 0.3;
+                        }
+                    }
+                    Node::Element(child_el) => {
+                        let mut child_path: Vec<&Element> = path.to_vec();
+                        child_path.push(child_el);
+                        sum += self.intrinsic_width(child_el, &child_path, &style, avail)
+                            + style.font_size * 0.3;
+                    }
+                }
+            }
+            est = est.max(sum);
+        }
+        if style.display == Display::Flex
+            && matches!(
+                style.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            )
+        {
+            let gaps = style.gap_col
+                * (el
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c, Node::Element(_)))
+                    .count()
+                    .saturating_sub(1)) as f32;
+            est = est.max(child_sum + gaps);
+        } else if child_max > 0.0 {
+            // Prefer child structure over flattened text when the
+            // element is a container.
+            est = child_max.max(est.min(avail));
+            if has_block_child {
+                est = child_max;
+            }
+        }
+        (est + style.padding[1] + style.padding[3] + style.border_width * 2.0)
+            .clamp(24.0, avail.max(24.0))
+    }
+
+    /// Flex container layout (subset: row/column + reverses,
+    /// wrap, justify, align, gap, grow/shrink/basis, order).
+    fn layout_flex(
+        &mut self,
+        el: &Element,
+        path: &[&Element],
+        style: &ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        struct Item<'a> {
+            el: Option<&'a Element>,
+            path: Vec<&'a Element>,
+            style: ComputedStyle,
+            text: Option<String>,
+        }
+        let mut items: Vec<Item> = Vec::new();
+        for child in &el.children {
+            match child {
+                Node::Text(text) => {
+                    let t = collapse_ws(text);
+                    if !t.is_empty() {
+                        items.push(Item {
+                            el: None,
+                            path: path.to_vec(),
+                            style: style.clone(),
+                            text: Some(t),
+                        });
+                    }
+                }
+                Node::Element(child_el) => {
+                    let mut child_path: Vec<&Element> = path.to_vec();
+                    child_path.push(child_el);
+                    let child_style = computed_style(self.doc, &child_path, style);
+                    if child_style.display == Display::None {
+                        continue;
+                    }
+                    if Self::is_control_tag(&child_el.tag)
+                        && self.control_atomic(child_el, &child_style).is_none()
+                    {
+                        continue; // hidden input
+                    }
+                    items.push(Item {
+                        el: Some(child_el),
+                        path: child_path,
+                        style: child_style,
+                        text: None,
+                    });
+                }
+            }
+        }
+        items.sort_by_key(|item| item.style.order);
+        let column = matches!(
+            style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        );
+        let reverse = matches!(
+            style.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        if items.is_empty() {
+            return 0.0;
+        }
+        if column {
+            // Main axis vertical. Width per align; grow shares
+            // explicit container height.
+            let mut widths: Vec<f32> = items
+                .iter()
+                .map(|item| {
+                    let align = item.style.align_self.unwrap_or(style.align_items);
+                    match item.el {
+                        Some(child_el) if align != AlignItems::Stretch => {
+                            self.intrinsic_width(child_el, &item.path, style, w)
+                        }
+                        _ => w,
+                    }
+                })
+                .collect();
+            if reverse {
+                items.reverse();
+                widths.reverse();
+            }
+            // First pass natural heights (needed for grow math
+            // only when container height is explicit; otherwise
+            // heights are whatever content needs).
+            let total_gap = style.gap_row * (items.len().saturating_sub(1)) as f32;
+            let mut cursor = y;
+            let mut placed: Vec<(usize, usize, usize, f32, f32)> = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let align = item.style.align_self.unwrap_or(style.align_items);
+                let iw = widths[i].min(w);
+                let ix = match align {
+                    AlignItems::Center => x + (w - iw) / 2.0,
+                    AlignItems::End => x + (w - iw),
+                    _ => x,
+                };
+                let marks = self.marks();
+                let h = match (&item.el, &item.text) {
+                    (Some(child_el), _) => {
+                        self.layout_block(child_el, &item.path, style, ix, cursor, iw, None)
+                    }
+                    (None, Some(text)) => {
+                        let mut words = Vec::new();
+                        self.collect_inline_text(text, style, None, &mut words);
+                        self.layout_inline(&words, style, ix, cursor, iw)
+                    }
+                    _ => 0.0,
+                };
+                placed.push((marks.0, marks.1, marks.2, cursor, h));
+                cursor += h + style.gap_row;
+            }
+            let natural = (cursor - style.gap_row - y).max(0.0);
+            // Grow into explicit container height: shift later
+            // items down and extend each growing item's
+            // background fill (content itself is top-aligned,
+            // matching align-items:flex-start on the cross axis;
+            // documented subset behavior).
+            if let Some(container_h) = style.height {
+                let free = container_h - natural;
+                let total_grow: f32 = items.iter().map(|i| i.style.flex_grow).sum();
+                if free > 0.0 && total_grow > 0.0 {
+                    let mut shift = 0.0f32;
+                    for (i, item) in items.iter().enumerate() {
+                        let (ia, la, ca, _iy, _ih) = placed[i];
+                        if shift != 0.0 {
+                            let end = placed
+                                .get(i + 1)
+                                .map(|p| (p.0, p.1, p.2))
+                                .unwrap_or_else(|| self.marks());
+                            self.shift_slices((ia, la, ca), end, 0.0, shift);
+                        }
+                        if item.style.flex_grow > 0.0 {
+                            let extra = free * item.style.flex_grow / total_grow;
+                            if let Some(Paint::Fill { h: fh, .. }) = self.items.get_mut(ia) {
+                                *fh += extra * self.zoom;
+                            }
+                            shift += extra;
+                        }
+                    }
+                    return container_h.max(natural);
+                }
+            }
+            let _ = total_gap;
+            return natural;
+        }
+        // Row direction.
+        let mut bases: Vec<f32> = items
+            .iter()
+            .map(|item| {
+                let base = if let Some(b) = item.style.flex_basis {
+                    b
+                } else if let Some(pct) = item.style.flex_basis_pct {
+                    w * pct / 100.0
+                } else if let Some(cw) = item.style.width {
+                    cw
+                } else if let Some(pct) = item.style.width_pct {
+                    w * pct / 100.0
+                } else {
+                    match item.el {
+                        Some(child_el) => self.intrinsic_width(child_el, &item.path, style, w),
+                        None => {
+                            let text = item.text.as_deref().unwrap_or("");
+                            ((self.measure)(text, style.font_size * self.zoom, style.bold)
+                                / self.zoom)
+                                .clamp(24.0, w.max(24.0))
+                        }
+                    }
+                };
+                let mut base = base.max(24.0);
+                if let Some(max) = item.style.max_width {
+                    base = base.min(max);
+                }
+                if let Some(min) = item.style.min_width {
+                    base = base.max(min);
+                }
+                base
+            })
+            .collect();
+        if reverse {
+            items.reverse();
+            bases.reverse();
+        }
+        // Split into lines.
+        let mut lines: Vec<Vec<usize>> = Vec::new();
+        let mut line: Vec<usize> = Vec::new();
+        let mut line_w = 0.0f32;
+        for i in 0..items.len() {
+            let outer = bases[i] + items[i].style.margin[1] + items[i].style.margin[3];
+            let gap = if line.is_empty() { 0.0 } else { style.gap_col };
+            if style.flex_wrap && !line.is_empty() && line_w + gap + outer > w {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+            }
+            let gap = if line.is_empty() { 0.0 } else { style.gap_col };
+            line_w += gap + outer;
+            line.push(i);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        let mut cursor_y = y;
+        for line in &lines {
+            let gaps = style.gap_col * (line.len().saturating_sub(1)) as f32;
+            let outer_sum: f32 = line
+                .iter()
+                .map(|&i| bases[i] + items[i].style.margin[1] + items[i].style.margin[3])
+                .sum();
+            let free = w - outer_sum - gaps;
+            let mut widths: Vec<f32> = line.iter().map(|&i| bases[i]).collect();
+            if free > 0.0 {
+                let total_grow: f32 = line.iter().map(|&i| items[i].style.flex_grow).sum();
+                if total_grow > 0.0 {
+                    for (k, &i) in line.iter().enumerate() {
+                        widths[k] += free * items[i].style.flex_grow / total_grow;
+                    }
+                }
+            } else if free < 0.0 {
+                // Iterative shrink: items at their floor stop
+                // shrinking and the deficit redistributes.
+                let floors: Vec<f32> = line
+                    .iter()
+                    .map(|&i| {
+                        let floor = match items[i].el {
+                            Some(e) if e.tag == "img" || Self::is_control_tag(&e.tag) => bases[i],
+                            _ => items[i].style.min_width.unwrap_or(40.0),
+                        };
+                        floor.min(bases[i])
+                    })
+                    .collect();
+                let mut deficit = -free;
+                for _ in 0..8 {
+                    if deficit <= 0.5 {
+                        break;
+                    }
+                    let total_shrink: f32 = line
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| widths[*k] > floors[*k] + 0.5)
+                        .map(|(k, &i)| items[i].style.flex_shrink * bases[i].max(widths[k]))
+                        .sum();
+                    if total_shrink <= 0.0 {
+                        break;
+                    }
+                    let mut applied = 0.0f32;
+                    for (k, &i) in line.iter().enumerate() {
+                        if widths[k] <= floors[k] + 0.5 {
+                            continue;
+                        }
+                        let cut = deficit * (items[i].style.flex_shrink * bases[i].max(widths[k]))
+                            / total_shrink;
+                        let new_w = (widths[k] - cut).max(floors[k]);
+                        applied += widths[k] - new_w;
+                        widths[k] = new_w;
+                    }
+                    if applied <= 0.5 {
+                        break;
+                    }
+                    deficit -= applied;
+                }
+            }
+            let used: f32 = widths.iter().sum::<f32>()
+                + line
+                    .iter()
+                    .map(|&i| items[i].style.margin[1] + items[i].style.margin[3])
+                    .sum::<f32>()
+                + gaps;
+            let leftover = (w - used).max(0.0);
+            let (mut cursor_x, extra_gap) = match style.justify {
+                Justify::Start => (x, 0.0),
+                Justify::Center => (x + leftover / 2.0, 0.0),
+                Justify::End => (x + leftover, 0.0),
+                Justify::SpaceBetween => (
+                    x,
+                    if line.len() > 1 {
+                        leftover / (line.len() - 1) as f32
+                    } else {
+                        0.0
+                    },
+                ),
+                Justify::SpaceAround => {
+                    let unit = leftover / line.len().max(1) as f32;
+                    (x + unit / 2.0, unit)
+                }
+                Justify::SpaceEvenly => {
+                    let unit = leftover / (line.len() + 1) as f32;
+                    (x + unit, unit)
+                }
+            };
+            // Layout items, then align on the cross axis.
+            let mut placed: Vec<(usize, (usize, usize, usize), f32, f32, f32)> = Vec::new();
+            let mut line_h = 0.0f32;
+            for (k, &i) in line.iter().enumerate() {
+                let item = &items[i];
+                let marks = self.marks();
+                let h = match (&item.el, &item.text) {
+                    (Some(child_el), _) => self.layout_block(
+                        child_el, &item.path, style, cursor_x, cursor_y, widths[k], None,
+                    ),
+                    (None, Some(text)) => {
+                        let mut words = Vec::new();
+                        self.collect_inline_text(text, style, None, &mut words);
+                        self.layout_inline(&words, style, cursor_x, cursor_y, widths[k])
+                    }
+                    _ => 0.0,
+                };
+                line_h = line_h.max(h);
+                placed.push((i, marks, cursor_x, widths[k], h));
+                cursor_x += widths[k]
+                    + item.style.margin[1]
+                    + item.style.margin[3]
+                    + style.gap_col
+                    + extra_gap;
+            }
+            let placed_end = self.marks();
+            for (pi, (i, marks, ix, iw, ih)) in placed.iter().enumerate() {
+                let (i, marks, ix, iw, ih) = (*i, *marks, *ix, *iw, *ih);
+                let end = placed.get(pi + 1).map(|p| p.1).unwrap_or(placed_end);
+                let item = &items[i];
+                let align = item.style.align_self.unwrap_or(style.align_items);
+                match align {
+                    AlignItems::Center => self.shift_slices(marks, end, 0.0, (line_h - ih) / 2.0),
+                    AlignItems::End => self.shift_slices(marks, end, 0.0, line_h - ih),
+                    AlignItems::Stretch => {
+                        if ih < line_h && item.style.height.is_none() {
+                            if let Some(child_el) = item.el {
+                                // Re-layout taller: remove only this
+                                // item's slice is not possible in
+                                // place (later items follow), so
+                                // extend its background fill if the
+                                // first paint is one.
+                                let _ = (child_el, ix, iw);
+                                self.stretch_slice(marks, end, ih, line_h);
+                            }
+                        }
+                    }
+                    AlignItems::Start => {}
+                }
+            }
+            cursor_y += line_h + style.gap_row;
+        }
+        (cursor_y - style.gap_row - y).max(0.0)
+    }
+
+    /// Grid container layout (subset: explicit px/%/fr/auto
+    /// columns, auto rows + explicit row tracks, column/row
+    /// spans, gap, justify/align).
+    fn layout_grid(
+        &mut self,
+        el: &Element,
+        path: &[&Element],
+        style: &ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        struct Item<'a> {
+            el: &'a Element,
+            path: Vec<&'a Element>,
+            style: ComputedStyle,
+            col: usize,
+            row: usize,
+        }
+        let cols = if style.grid_cols.is_empty() {
+            vec![TrackSize::Fr(1.0)]
+        } else {
+            style.grid_cols.clone()
+        };
+        let ncols = cols.len();
+        let mut items: Vec<Item> = Vec::new();
+        // Placement with occupancy for spans.
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let ensure_row = |occupied: &mut Vec<Vec<bool>>, row: usize| {
+            while occupied.len() <= row {
+                occupied.push(vec![false; ncols]);
+            }
+        };
+        for child in &el.children {
+            let Node::Element(child_el) = child else {
+                continue;
+            };
+            let mut child_path: Vec<&Element> = path.to_vec();
+            child_path.push(child_el);
+            let child_style = computed_style(self.doc, &child_path, style);
+            if child_style.display == Display::None {
+                continue;
+            }
+            if Self::is_control_tag(&child_el.tag)
+                && self.control_atomic(child_el, &child_style).is_none()
+            {
+                continue;
+            }
+            let col_span = child_style.grid_col_span.min(ncols).max(1);
+            let row_span = child_style.grid_row_span.max(1);
+            let mut placed_at = None;
+            let mut row = 0usize;
+            'search: loop {
+                ensure_row(&mut occupied, row + row_span - 1);
+                for col in 0..=(ncols - col_span) {
+                    let free = (0..row_span)
+                        .all(|dr| (0..col_span).all(|dc| !occupied[row + dr][col + dc]));
+                    if free {
+                        placed_at = Some((col, row));
+                        break 'search;
+                    }
+                }
+                row += 1;
+                if row > 512 {
+                    break;
+                }
+            }
+            let Some((col, row)) = placed_at else {
+                continue;
+            };
+            ensure_row(&mut occupied, row + row_span - 1);
+            for dr in 0..row_span {
+                for dc in 0..col_span {
+                    occupied[row + dr][col + dc] = true;
+                }
+            }
+            items.push(Item {
+                el: child_el,
+                path: child_path,
+                style: child_style,
+                col,
+                row,
+            });
+        }
+        if items.is_empty() {
+            return 0.0;
+        }
+        let nrows = occupied.len();
+        // Resolve column widths.
+        let gaps_w = style.gap_col * (ncols.saturating_sub(1)) as f32;
+        let mut col_w = vec![0.0f32; ncols];
+        let mut fr_total = 0.0f32;
+        let mut fixed = 0.0f32;
+        for (i, track) in cols.iter().enumerate() {
+            match track {
+                TrackSize::Px(px) => {
+                    col_w[i] = *px;
+                    fixed += px;
+                }
+                TrackSize::Pct(pct) => {
+                    col_w[i] = w * pct / 100.0;
+                    fixed += col_w[i];
+                }
+                TrackSize::Auto => {
+                    let mut widest = 60.0f32;
+                    for item in items.iter().filter(|it| it.col == i) {
+                        widest = widest.max(self.intrinsic_width(item.el, &item.path, style, w));
+                    }
+                    col_w[i] = widest.min(w);
+                    fixed += col_w[i];
+                }
+                TrackSize::Fr(fr) => fr_total += fr,
+            }
+        }
+        let remaining = (w - fixed - gaps_w).max(0.0);
+        for (i, track) in cols.iter().enumerate() {
+            if let TrackSize::Fr(fr) = track {
+                col_w[i] = if fr_total > 0.0 {
+                    remaining * fr / fr_total
+                } else {
+                    0.0
+                };
+            }
+        }
+        let total_w: f32 = col_w.iter().sum::<f32>() + gaps_w;
+        let leftover = (w - total_w).max(0.0);
+        let (start_x, extra_gap) = match style.justify {
+            Justify::Center => (x + leftover / 2.0, 0.0),
+            Justify::End => (x + leftover, 0.0),
+            Justify::SpaceBetween if ncols > 1 => (x, leftover / (ncols - 1) as f32),
+            Justify::SpaceAround => {
+                let unit = leftover / ncols.max(1) as f32;
+                (x + unit / 2.0, unit)
+            }
+            Justify::SpaceEvenly => {
+                let unit = leftover / (ncols + 1) as f32;
+                (x + unit, unit)
+            }
+            _ => (x, 0.0),
+        };
+        let col_x: Vec<f32> = {
+            let mut xs = Vec::new();
+            let mut cx = start_x;
+            for cw in &col_w {
+                xs.push(cx);
+                cx += cw + style.gap_col + extra_gap;
+            }
+            xs
+        };
+        // Layout items at provisional row y=0 offsets per row:
+        // first pass measures natural heights per row.
+        let mut row_h = vec![0.0f32; nrows];
+        // Explicit row tracks.
+        for (i, track) in style.grid_rows.iter().enumerate() {
+            if i >= nrows {
+                break;
+            }
+            match track {
+                TrackSize::Px(px) => row_h[i] = *px,
+                TrackSize::Pct(pct) => {
+                    if let Some(h) = style.height {
+                        row_h[i] = h * pct / 100.0;
+                    }
+                }
+                TrackSize::Fr(fr) => {
+                    if let Some(h) = style.height {
+                        let fr_sum: f32 = style
+                            .grid_rows
+                            .iter()
+                            .map(|t| match t {
+                                TrackSize::Fr(f) => *f,
+                                _ => 0.0,
+                            })
+                            .sum();
+                        if fr_sum > 0.0 {
+                            row_h[i] = h * fr / fr_sum;
+                        }
+                    }
+                }
+                TrackSize::Auto => {}
+            }
+        }
+        struct Placed {
+            idx: usize,
+            marks: (usize, usize, usize),
+            h: f32,
+        }
+        let mut placed: Vec<Placed> = Vec::new();
+        // Provisional y per row is cumulative; unknown until row
+        // heights settle, so lay out at y and shift afterwards.
+        for (idx, item) in items.iter().enumerate() {
+            let span = item.style.grid_col_span.min(ncols - item.col).max(1);
+            let iw: f32 = col_w[item.col..item.col + span].iter().sum::<f32>()
+                + style.gap_col * (span - 1) as f32
+                + extra_gap * (span - 1) as f32;
+            let marks = self.marks();
+            let h = self.layout_block(item.el, &item.path, style, col_x[item.col], y, iw, None);
+            if item.style.grid_row_span <= 1 {
+                row_h[item.row] = row_h[item.row].max(h);
+            }
+            placed.push(Placed { idx, marks, h });
+        }
+        // Multi-row spans: distribute deficit over spanned rows.
+        for p in &placed {
+            let item = &items[p.idx];
+            let span = item.style.grid_row_span.max(1);
+            if span > 1 {
+                let have: f32 = row_h[item.row..(item.row + span).min(nrows)]
+                    .iter()
+                    .sum::<f32>()
+                    + style.gap_row * (span - 1) as f32;
+                if p.h > have {
+                    let deficit = (p.h - have) / span as f32;
+                    for r in item.row..(item.row + span).min(nrows) {
+                        row_h[r] += deficit;
+                    }
+                }
+            }
+        }
+        let row_y: Vec<f32> = {
+            let mut ys = Vec::new();
+            let mut cy = y;
+            for rh in &row_h {
+                ys.push(cy);
+                cy += rh + style.gap_row;
+            }
+            ys
+        };
+        let placed_end = self.marks();
+        for (pi, p) in placed.iter().enumerate() {
+            let end = placed
+                .get(pi + 1)
+                .map(|next| next.marks)
+                .unwrap_or(placed_end);
+            let item = &items[p.idx];
+            let span = item.style.grid_row_span.max(1);
+            let cell_h: f32 = row_h[item.row..(item.row + span).min(nrows)]
+                .iter()
+                .sum::<f32>()
+                + style.gap_row * (span - 1) as f32;
+            let align = item.style.align_self.unwrap_or(style.align_items);
+            let dy = match align {
+                AlignItems::Center => (cell_h - p.h) / 2.0,
+                AlignItems::End => cell_h - p.h,
+                _ => 0.0,
+            };
+            self.shift_slices(p.marks, end, 0.0, (row_y[item.row] - y) + dy.max(0.0));
+            if align == AlignItems::Stretch && p.h < cell_h && item.style.height.is_none() {
+                self.stretch_slice(p.marks, end, p.h, cell_h);
+            }
+        }
+        let total_h: f32 =
+            row_h.iter().sum::<f32>() + style.gap_row * (nrows.saturating_sub(1)) as f32;
+        total_h
     }
 
     fn layout_table(
@@ -1846,6 +3469,381 @@ impl Ctx<'_> {
         cursor - y
     }
 
+    fn control_key(&self, el: &Element) -> String {
+        let idx = self
+            .element_index
+            .get(&(el as *const Element as usize))
+            .copied()
+            .unwrap_or(0);
+        let name = el.attr("name").unwrap_or("");
+        format!("{}#{}:{}", el.tag, idx, name)
+    }
+
+    /// Preferred image size: CSS > attributes > intrinsic,
+    /// preserving aspect when only one dimension is specified.
+    fn image_atomic(&self, el: &Element, style: &ComputedStyle) -> Atomic {
+        let image = self.doc.image_for(el);
+        let attr_dim = |name: &str| {
+            el.attr(name)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| *v > 0.0)
+        };
+        let intrinsic = image
+            .as_ref()
+            .map(|img| (img.width as f32, img.height as f32));
+        let mut w = style
+            .width
+            .or_else(|| attr_dim("width"))
+            .or_else(|| intrinsic.map(|(iw, _)| iw))
+            .unwrap_or(240.0);
+        let mut h = style
+            .height
+            .or_else(|| attr_dim("height"))
+            .or_else(|| intrinsic.map(|(_, ih)| ih))
+            .unwrap_or(135.0);
+        if let Some((iw, ih)) = intrinsic {
+            if iw > 0.0 && ih > 0.0 {
+                let w_set = style.width.is_some() || attr_dim("width").is_some();
+                let h_set = style.height.is_some() || attr_dim("height").is_some();
+                if w_set && !h_set {
+                    h = w * ih / iw;
+                } else if h_set && !w_set {
+                    w = h * iw / ih;
+                }
+            }
+        }
+        if let Some(max) = style.max_width {
+            if w > max && w > 0.0 {
+                h *= max / w;
+                w = max;
+            }
+        }
+        Atomic {
+            w: w.clamp(1.0, 4000.0),
+            h: h.clamp(1.0, 4000.0),
+            kind: AtomicKind::Image {
+                alt: collapse_ws(el.attr("alt").unwrap_or("")),
+                image,
+            },
+        }
+    }
+
+    /// Build a form-control atomic, or None for hidden inputs.
+    fn control_atomic(&self, el: &Element, style: &ComputedStyle) -> Option<Atomic> {
+        let key = self.control_key(el);
+        let name = el.attr("name").unwrap_or("").to_string();
+        let disabled = el.attr("disabled").is_some();
+        let input_type = el
+            .attr("type")
+            .unwrap_or(if el.tag == "button" { "submit" } else { "text" })
+            .to_ascii_lowercase();
+        if el.tag == "input" && input_type == "hidden" {
+            return None;
+        }
+        let state_value = self.form_state.values.get(&key).cloned();
+        let (kind, label, value, w, h) = match el.tag.as_str() {
+            "textarea" => {
+                let rows = el
+                    .attr("rows")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(4)
+                    .clamp(1, 20);
+                let cols = el
+                    .attr("cols")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(40.0);
+                let value = state_value.unwrap_or_else(|| el.text_content());
+                (
+                    ControlKind::TextArea {
+                        placeholder: el.attr("placeholder").unwrap_or("").to_string(),
+                        rows,
+                    },
+                    String::new(),
+                    value,
+                    style
+                        .width
+                        .unwrap_or((cols * 8.0 + 16.0).clamp(120.0, 640.0)),
+                    style.height.unwrap_or(rows as f32 * 20.0 + 12.0),
+                )
+            }
+            "select" => {
+                let mut options = Vec::new();
+                let mut selected = 0usize;
+                fn walk(el: &Element, options: &mut Vec<String>, selected: &mut usize) {
+                    for child in &el.children {
+                        if let Node::Element(e) = child {
+                            if e.tag == "option" {
+                                if e.attr("selected").is_some() {
+                                    *selected = options.len();
+                                }
+                                options.push(collapse_ws(&e.text_content()));
+                            } else {
+                                walk(e, options, selected);
+                            }
+                        }
+                    }
+                }
+                walk(el, &mut options, &mut selected);
+                if options.is_empty() {
+                    options.push(String::new());
+                }
+                if let Some(v) = &state_value {
+                    if let Some(pos) = options.iter().position(|o| o == v) {
+                        selected = pos;
+                    }
+                }
+                let longest = options
+                    .iter()
+                    .map(|o| (self.measure)(o, style.font_size * self.zoom, false) / self.zoom)
+                    .fold(0.0f32, f32::max);
+                let value = options.get(selected).cloned().unwrap_or_default();
+                (
+                    ControlKind::Select { options, selected },
+                    String::new(),
+                    value,
+                    style.width.unwrap_or((longest + 44.0).clamp(120.0, 420.0)),
+                    style.height.unwrap_or(34.0),
+                )
+            }
+            "button" => {
+                let label = {
+                    let t = collapse_ws(&el.text_content());
+                    if t.is_empty() {
+                        el.attr("value").unwrap_or("Button").to_string()
+                    } else {
+                        t
+                    }
+                };
+                let text_w = (self.measure)(&label, style.font_size * self.zoom, true) / self.zoom;
+                (
+                    ControlKind::Button {
+                        submit: input_type == "submit",
+                        reset: input_type == "reset",
+                    },
+                    label.clone(),
+                    el.attr("value").unwrap_or(&label).to_string(),
+                    style.width.unwrap_or((text_w + 32.0).clamp(64.0, 420.0)),
+                    style.height.unwrap_or(36.0),
+                )
+            }
+            "progress" => {
+                let max = el
+                    .attr("max")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .max(0.01);
+                let value = el.attr("value").unwrap_or("0").to_string();
+                (
+                    ControlKind::Progress { max },
+                    String::new(),
+                    value,
+                    style.width.unwrap_or(180.0),
+                    style.height.unwrap_or(16.0),
+                )
+            }
+            "meter" => {
+                let min = el
+                    .attr("min")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let max = el
+                    .attr("max")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(1.0)
+                    .max(min + 0.01);
+                (
+                    ControlKind::Meter { min, max },
+                    String::new(),
+                    el.attr("value").unwrap_or("0").to_string(),
+                    style.width.unwrap_or(180.0),
+                    style.height.unwrap_or(16.0),
+                )
+            }
+            _ => {
+                // <input>
+                match input_type.as_str() {
+                    "checkbox" => (
+                        ControlKind::Checkbox,
+                        String::new(),
+                        el.attr("value").unwrap_or("on").to_string(),
+                        20.0,
+                        20.0,
+                    ),
+                    "radio" => (
+                        ControlKind::Radio,
+                        String::new(),
+                        el.attr("value").unwrap_or("on").to_string(),
+                        20.0,
+                        20.0,
+                    ),
+                    "range" => {
+                        let min = el
+                            .attr("min")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(0.0);
+                        let max = el
+                            .attr("max")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(100.0)
+                            .max(min + 0.01);
+                        let step = el
+                            .attr("step")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .max(0.001);
+                        let value = state_value.unwrap_or_else(|| {
+                            el.attr("value")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| format!("{}", (min + max) / 2.0))
+                        });
+                        (
+                            ControlKind::Range { min, max, step },
+                            String::new(),
+                            value,
+                            style.width.unwrap_or(180.0),
+                            style.height.unwrap_or(28.0),
+                        )
+                    }
+                    "submit" | "reset" | "button" | "image" => {
+                        let label = el
+                            .attr("value")
+                            .map(|v| v.to_string())
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or_else(|| match input_type.as_str() {
+                                "submit" => "Submit".into(),
+                                "reset" => "Reset".into(),
+                                "image" => el.attr("alt").unwrap_or("Submit").into(),
+                                _ => "Button".into(),
+                            });
+                        let text_w =
+                            (self.measure)(&label, style.font_size * self.zoom, true) / self.zoom;
+                        (
+                            ControlKind::Button {
+                                submit: input_type == "submit" || input_type == "image",
+                                reset: input_type == "reset",
+                            },
+                            label.clone(),
+                            el.attr("value").unwrap_or(&label).to_string(),
+                            style.width.unwrap_or((text_w + 32.0).clamp(64.0, 420.0)),
+                            style.height.unwrap_or(36.0),
+                        )
+                    }
+                    "file" => (
+                        ControlKind::File,
+                        "Choose file".into(),
+                        state_value.unwrap_or_default(),
+                        style.width.unwrap_or(280.0),
+                        style.height.unwrap_or(36.0),
+                    ),
+                    "color" => (
+                        ControlKind::Color,
+                        String::new(),
+                        state_value
+                            .unwrap_or_else(|| el.attr("value").unwrap_or("#000000").to_string()),
+                        style.width.unwrap_or(64.0),
+                        style.height.unwrap_or(34.0),
+                    ),
+                    _ => {
+                        let size = el
+                            .attr("size")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(20.0);
+                        let value = state_value
+                            .unwrap_or_else(|| el.attr("value").unwrap_or("").to_string());
+                        (
+                            ControlKind::Text {
+                                password: input_type == "password",
+                                placeholder: el.attr("placeholder").unwrap_or("").to_string(),
+                            },
+                            String::new(),
+                            value,
+                            style
+                                .width
+                                .unwrap_or((size * 8.5 + 20.0).clamp(80.0, 560.0)),
+                            style.height.unwrap_or(34.0),
+                        )
+                    }
+                }
+            }
+        };
+        let checked = self
+            .form_state
+            .checked
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| el.attr("checked").is_some());
+        let focused = self.form_state.focused.as_deref() == Some(key.as_str());
+        Some(Atomic {
+            w: w.clamp(12.0, 2000.0),
+            h: h.clamp(12.0, 2000.0),
+            kind: AtomicKind::Control {
+                hit: ControlHit {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                    key,
+                    name,
+                    kind,
+                    value,
+                    checked,
+                    disabled,
+                    form: self.form_stack.last().cloned(),
+                },
+                label,
+                focused,
+            },
+        })
+    }
+
+    fn is_control_tag(tag: &str) -> bool {
+        matches!(
+            tag,
+            "input" | "button" | "select" | "textarea" | "progress" | "meter"
+        )
+    }
+
+    /// Emit an atomic at (x, y) sized w x h (unzoomed coords);
+    /// registers the control hit box when applicable.
+    fn emit_atomic(&mut self, atomic: &Atomic, x: f32, y: f32, w: f32, h: f32) {
+        match &atomic.kind {
+            AtomicKind::Image { alt, image } => {
+                self.items.push(Paint::Image {
+                    x: x * self.zoom,
+                    y: y * self.zoom,
+                    w: w * self.zoom,
+                    h: h * self.zoom,
+                    alt: alt.clone(),
+                    image: image.clone(),
+                });
+            }
+            AtomicKind::Control {
+                hit,
+                label,
+                focused,
+            } => {
+                self.items.push(Paint::Control {
+                    x: x * self.zoom,
+                    y: y * self.zoom,
+                    w: w * self.zoom,
+                    h: h * self.zoom,
+                    kind: hit.kind.clone(),
+                    label: label.clone(),
+                    value: hit.value.clone(),
+                    checked: hit.checked,
+                    disabled: hit.disabled,
+                    focused: *focused,
+                });
+                let mut hit = hit.clone();
+                hit.x = x * self.zoom;
+                hit.y = y * self.zoom;
+                hit.w = w * self.zoom;
+                hit.h = h * self.zoom;
+                self.controls.push(hit);
+            }
+        }
+    }
+
     fn collect_inline_text(
         &self,
         text: &str,
@@ -1858,7 +3856,7 @@ impl Ctx<'_> {
                 text: word.to_string(),
                 style: style.clone(),
                 link: link.map(|l| l.to_string()),
-                box_w: None,
+                atomic: None,
             });
         }
     }
@@ -1880,42 +3878,46 @@ impl Ctx<'_> {
                 text: "\n".into(),
                 style,
                 link: None,
-                box_w: None,
+                atomic: None,
             }),
             "img" => {
-                let alt = el.attr("alt").unwrap_or("").trim();
-                let label = if alt.is_empty() {
-                    "[Image]".to_string()
-                } else {
-                    format!("[Image: {}]", collapse_ws(alt))
+                let atomic = self.image_atomic(el, &style);
+                let label = match &atomic.kind {
+                    AtomicKind::Image { alt, .. } if !alt.is_empty() => {
+                        format!("[Image: {alt}]")
+                    }
+                    _ => "[Image]".to_string(),
                 };
                 out.push(InlineWord {
                     text: label,
                     style,
                     link: link.map(|l| l.to_string()),
-                    box_w: Some(0.0), // sized during layout
+                    atomic: Some(atomic),
                 });
             }
-            "input" | "button" | "select" | "textarea" => {
-                let label = el
-                    .attr("value")
-                    .or_else(|| el.attr("placeholder"))
-                    .map(|v| v.to_string())
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        let t = collapse_ws(&el.text_content());
-                        if t.is_empty() {
-                            format!("[{}]", el.tag)
-                        } else {
-                            format!("[{t}]")
+            "picture" => {
+                // Render the nested <img> (source srcset was
+                // already considered by load_images).
+                for child in &el.children {
+                    if let Node::Element(child_el) = child {
+                        if child_el.tag == "img" {
+                            let mut child_path: Vec<&Element> = path.to_vec();
+                            child_path.push(child_el);
+                            self.collect_inline_element(child_el, &child_path, &style, link, out);
                         }
+                    }
+                }
+            }
+            "input" | "button" | "select" | "textarea" | "progress" | "meter" => {
+                if let Some(atomic) = self.control_atomic(el, &style) {
+                    let label = format!("[{}]", el.tag);
+                    out.push(InlineWord {
+                        text: label,
+                        style,
+                        link: None,
+                        atomic: Some(atomic),
                     });
-                out.push(InlineWord {
-                    text: label,
-                    style,
-                    link: None,
-                    box_w: Some(0.0),
-                });
+                }
             }
             _ => {
                 let own_link;
@@ -1976,14 +3978,16 @@ impl Ctx<'_> {
                 line_w = 0.0;
                 continue;
             }
-            let mut width = (self.measure)(
-                &word.text,
-                word.style.font_size * self.zoom,
-                word.style.bold,
-            ) / self.zoom;
-            if word.box_w.is_some() {
-                width += 16.0;
-            }
+            let width = match &word.atomic {
+                Some(atomic) => atomic.w.min(w.max(24.0)),
+                None => {
+                    (self.measure)(
+                        &word.text,
+                        word.style.font_size * self.zoom,
+                        word.style.bold,
+                    ) / self.zoom
+                }
+            };
             let gap = if line.is_empty() {
                 0.0
             } else {
@@ -2014,7 +4018,22 @@ impl Ctx<'_> {
                 .iter()
                 .map(|p| words[p.idx].style.font_size)
                 .fold(0.0f32, f32::max);
-            let line_h = max_size * block_style.line_height.max(1.15);
+            let text_line_h = max_size * block_style.line_height.max(1.15);
+            let atomic_h = line
+                .iter()
+                .filter_map(|p| {
+                    words[p.idx].atomic.as_ref().map(|a| {
+                        // Scale image height when width was clamped.
+                        let placed_w = p.width;
+                        if a.w > 0.0 && placed_w < a.w {
+                            a.h * placed_w / a.w
+                        } else {
+                            a.h
+                        }
+                    })
+                })
+                .fold(0.0f32, f32::max);
+            let line_h = text_line_h.max(atomic_h + 4.0);
             let total_w = line.last().map(|p| p.dx + p.width).unwrap_or(0.0);
             let align_dx = match block_style.align {
                 Align::Left => 0.0,
@@ -2025,33 +4044,14 @@ impl Ctx<'_> {
                 let word = &words[placed.idx];
                 let wx = x + align_dx + placed.dx;
                 let baseline = cursor + max_size;
-                if word.box_w.is_some() {
-                    // Placeholder box for image/form control.
-                    self.fill(
-                        wx,
-                        cursor + 2.0,
-                        placed.width,
-                        line_h - 4.0,
-                        CssColor::rgb(0xe8, 0xe4, 0xda),
-                    );
-                    self.fill(
-                        wx,
-                        cursor + 2.0,
-                        placed.width,
-                        1.0,
-                        CssColor::rgb(0xc9, 0xc2, 0xb2),
-                    );
-                    self.fill(
-                        wx,
-                        cursor + line_h - 3.0,
-                        placed.width,
-                        1.0,
-                        CssColor::rgb(0xc9, 0xc2, 0xb2),
-                    );
-                    let mut label_style = word.style.clone();
-                    label_style.color = CssColor::rgb(0x5a, 0x54, 0x48);
-                    label_style.underline = false;
-                    self.text(wx + 8.0, baseline, word.text.clone(), &label_style, None);
+                if let Some(atomic) = &word.atomic {
+                    let ah = if atomic.w > 0.0 && placed.width < atomic.w {
+                        atomic.h * placed.width / atomic.w
+                    } else {
+                        atomic.h
+                    };
+                    let ay = cursor + ((line_h - ah) / 2.0).max(0.0);
+                    self.emit_atomic(atomic, wx, ay, placed.width, ah);
                 } else {
                     self.text(
                         wx,
@@ -2263,6 +4263,9 @@ pub struct Fetched {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    /// Raw response bytes (image subresources decode from these;
+    /// `body` is the lossy text view of the same payload).
+    pub bytes: Vec<u8>,
     pub is_html: bool,
     pub truncated: bool,
     /// Served from the HTTP cache (fresh, or revalidated by 304).
@@ -2304,6 +4307,8 @@ enum FetchKind {
     Document,
     /// Stylesheet/script/fetch() subresource: text payloads only.
     Subresource,
+    /// Image subresource: binary payload, larger cap.
+    Image,
 }
 
 /// Process-wide cookie jar + HTTP cache. In-memory by default;
@@ -2477,6 +4482,30 @@ pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fet
     )
 }
 
+/// Fetch a binary subresource (images). Same transports, redirect,
+/// proxy, cookie and cache rules as [`fetch`]; 8 MiB cap. Returns
+/// (final URL, content type, bytes).
+pub fn fetch_binary(url: &str) -> FetchResult<(String, String, Vec<u8>)> {
+    fetch_binary_from(url, None)
+}
+
+/// [`fetch_binary`] with a top-level document for third-party
+/// cookie rules.
+pub fn fetch_binary_from(
+    url: &str,
+    top_level_url: Option<&str>,
+) -> FetchResult<(String, String, Vec<u8>)> {
+    let fetched = fetch_kind(
+        url,
+        FetchKind::Image,
+        &HttpRequest::get(),
+        &RequestContext::subresource(top_level_url),
+    )?;
+    Ok((fetched.final_url, fetched.content_type, fetched.bytes))
+}
+
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 fn fetch_kind(
     url: &str,
     kind: FetchKind,
@@ -2520,6 +4549,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     let is_html = match mime {
         "" | "text/plain" => false,
         "text/html" | "application/xhtml+xml" => true,
+        other if kind == FetchKind::Image && other.starts_with("image/") => false,
         other
             if kind == FetchKind::Subresource
                 && (other.starts_with("text/")
@@ -2528,6 +4558,9 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
                         "application/javascript" | "application/ecmascript" | "application/json"
                     )) =>
         {
+            false
+        }
+        other if kind == FetchKind::Image && (other.starts_with("image/") || other.is_empty()) => {
             false
         }
         other => {
@@ -2542,7 +4575,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     } else {
         percent_decode_bytes(data)
     };
-    if bytes.len() > MAX_BODY_BYTES {
+    let cap = if kind == FetchKind::Image {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if bytes.len() > cap {
         return Err(FetchError::TooLarge);
     }
     Ok(Fetched {
@@ -2553,7 +4591,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         } else {
             mime.to_string()
         },
-        body: decode_body(&bytes, charset_of(&meta_lower)),
+        body: if kind == FetchKind::Image {
+            String::new()
+        } else {
+            decode_body(&bytes, charset_of(&meta_lower))
+        },
+        bytes,
         is_html,
         truncated: false,
         from_cache: false,
@@ -2609,14 +4652,20 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
                 escape_html(&path),
                 items
             ),
+            bytes: Vec::new(),
             is_html: true,
             truncated: entries.len() > 500,
             from_cache: false,
         });
     }
     let bytes = std::fs::read(&path).map_err(io_err)?;
-    let truncated = bytes.len() > MAX_BODY_BYTES;
-    let bytes = &bytes[..bytes.len().min(MAX_BODY_BYTES)];
+    let cap = if kind == FetchKind::Image {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let truncated = bytes.len() > cap;
+    let bytes = &bytes[..bytes.len().min(cap)];
     let lower_path = path.to_ascii_lowercase();
     let is_html = lower_path.ends_with(".html")
         || lower_path.ends_with(".htm")
@@ -2646,7 +4695,12 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             "text/plain"
         }
         .into(),
-        body: decode_body(bytes, None),
+        body: if kind == FetchKind::Image {
+            String::new()
+        } else {
+            decode_body(bytes, None)
+        },
+        bytes: bytes.to_vec(),
         is_html: is_html && kind == FetchKind::Document,
         truncated,
         from_cache: false,
@@ -2932,14 +4986,22 @@ fn fetched_from_parts(
         {
             false
         }
+        other if kind == FetchKind::Image && (other.starts_with("image/") || other.is_empty()) => {
+            false
+        }
         other => {
             return Err(FetchError::Unsupported(format!(
                 "content type {other} cannot be rendered by the engine slice yet"
             )))
         }
     };
-    let truncated = body.len() > MAX_BODY_BYTES;
-    let body_bytes = &body[..body.len().min(MAX_BODY_BYTES)];
+    let cap = if kind == FetchKind::Image {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let truncated = body.len() > cap;
+    let body_bytes = &body[..body.len().min(cap)];
     Ok(Fetched {
         final_url: url.to_string(),
         status,
@@ -2948,7 +5010,12 @@ fn fetched_from_parts(
         } else {
             mime.to_string()
         },
-        body: decode_body(body_bytes, charset_of(&content_type)),
+        body: if kind == FetchKind::Image {
+            String::new()
+        } else {
+            decode_body(body_bytes, charset_of(&content_type))
+        },
+        bytes: body_bytes.to_vec(),
         is_html,
         truncated,
         from_cache,
@@ -3018,6 +5085,7 @@ fn fetch_http_via_ctx(
     let accept = match kind {
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Image => "image/png,image/jpeg,image/gif,image/webp,image/bmp,*/*;q=0.1",
     };
     let cookie_header = {
         let state = lock_net();
@@ -3073,7 +5141,7 @@ fn fetch_http_via_ctx(
                 .map_err(|e| FetchError::Tls(e.to_string()))?,
         };
         stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream)?
+        read_capped(&mut stream, kind)?
     } else {
         let (connect_host, connect_port) = match proxy {
             Some(p) => (p.host.as_str(), p.port),
@@ -3081,7 +5149,7 @@ fn fetch_http_via_ctx(
         };
         let mut stream = tcp_connect(connect_host, connect_port)?;
         stream.write_all(&wire).map_err(io_err)?;
-        read_capped(&mut stream)?
+        read_capped(&mut stream, kind)?
     };
     let response = parse_http_response(&raw)?;
 
@@ -3181,7 +5249,12 @@ fn fetch_http_via_ctx(
     )
 }
 
-fn read_capped(stream: &mut dyn Read) -> FetchResult<Vec<u8>> {
+fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
+    let cap = if kind == FetchKind::Image {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
     loop {
@@ -3196,7 +5269,7 @@ fn read_capped(stream: &mut dyn Read) -> FetchResult<Vec<u8>> {
             break;
         }
         raw.extend_from_slice(&buf[..n]);
-        if raw.len() > MAX_BODY_BYTES + 256 * 1024 {
+        if raw.len() > cap + 256 * 1024 {
             break;
         }
     }
@@ -3435,7 +5508,14 @@ mod tests {
             .count();
         assert!(fills >= 3, "fills {fills}");
         let text = layout.text_runs().join(" ");
-        assert!(text.contains("[Image:"), "{text}");
+        // Unloaded image: Paint::Image placeholder carrying alt.
+        assert!(
+            layout.items.iter().any(|p| matches!(
+                p,
+                Paint::Image { alt, image: None, .. } if alt.contains("shore crab")
+            )),
+            "image placeholder missing"
+        );
         assert!(!text.contains("You should not see"), "{text}");
         // Relative and absolute links resolve and hit-test.
         let urls: Vec<&str> = layout.links.iter().map(|l| l.url.as_str()).collect();
@@ -3790,6 +5870,195 @@ mod tests {
             Paint::Text { color, .. } if *color == CssColor::rgb(1, 2, 3)
         )));
         server.join().unwrap();
+    }
+
+    fn text_pos(layout: &Layout, needle: &str) -> (f32, f32) {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Text { x, y, text, .. } if text == needle => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text {needle:?} not laid out"))
+    }
+
+    #[test]
+    fn flex_row_grow_gap_and_justify() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .row{display:flex;gap:20px}
+            .a{flex:1;background:#111111;padding:10px}
+            .b{flex:2;background:#222222;padding:10px}
+            .bar{display:flex;justify-content:space-between}
+            </style></head><body>
+            <div class="row"><div class="a">Alpha</div><div class="b">Beta</div></div>
+            <div class="bar"><span>Left</span><span>Right</span></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (ax, ay) = text_pos(&layout, "Alpha");
+        let (bx, by) = text_pos(&layout, "Beta");
+        assert!((ay - by).abs() < 1.0, "same row: {ay} vs {by}");
+        // flex 1:2 over 900-20 gap: a=293, b=587 (+padding inside).
+        assert!(
+            bx - ax > 280.0 && bx - ax < 330.0,
+            "grow split bx-ax={}",
+            bx - ax
+        );
+        let (lx, _) = text_pos(&layout, "Left");
+        let (rx, _) = text_pos(&layout, "Right");
+        assert!(lx < 10.0 && rx > 800.0, "space-between {lx} {rx}");
+    }
+
+    #[test]
+    fn flex_column_wrap_order_and_align() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .col{display:flex;flex-direction:column;gap:10px;align-items:center}
+            .wrap{display:flex;flex-wrap:wrap;gap:10px}
+            .item{width:400px;background:#eeeeee}
+            .second{order:2}.first{order:1}.third{order:3}
+            </style></head><body>
+            <div class="col"><div>Top</div><div>Bottom</div></div>
+            <div class="wrap"><div class="item second">WrappedB</div><div class="item first">WrappedA</div><div class="item third">WrappedC</div></div>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (tx, ty) = text_pos(&layout, "Top");
+        let (_bx, by) = text_pos(&layout, "Bottom");
+        assert!(by > ty + 20.0, "column stacks with gap {ty} {by}");
+        assert!(tx > 300.0, "align-items center centers shrink item x={tx}");
+        let (ax, ay) = text_pos(&layout, "WrappedA");
+        let (bx, by2) = text_pos(&layout, "WrappedB");
+        let (_cx, cy) = text_pos(&layout, "WrappedC");
+        assert!(
+            ax < bx && (ay - by2).abs() < 1.0,
+            "order reorders {ax} {bx}"
+        );
+        assert!(cy > ay + 10.0, "third 400px item wraps {ay} {cy}");
+    }
+
+    #[test]
+    fn grid_tracks_span_and_gap() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            .grid{display:grid;grid-template-columns:200px 1fr 1fr;gap:10px}
+            .cell{background:#eeeeee;padding:8px}
+            .wide{grid-column:span 2}
+            </style></head><body><div class="grid">
+            <div class="cell">Side</div><div class="cell wide">Wide</div>
+            <div class="cell">One</div><div class="cell">Two</div><div class="cell">Three</div>
+            </div></body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (sx, sy) = text_pos(&layout, "Side");
+        let (wx, wy) = text_pos(&layout, "Wide");
+        let (ox, oy) = text_pos(&layout, "One");
+        let (tx, _ty) = text_pos(&layout, "Two");
+        let (thx, _thy) = text_pos(&layout, "Three");
+        assert!(
+            (sy - wy).abs() < 1.0 && wx > 200.0,
+            "wide beside side {sx} {wx}"
+        );
+        assert!(oy > sy + 20.0, "second row below {sy} {oy}");
+        assert!(
+            ox < 20.0 && tx > 200.0 && thx > tx + 200.0,
+            "fr tracks {ox} {tx} {thx}"
+        );
+        // repeat()/minmax() parsing.
+        assert_eq!(
+            parse_tracks("repeat(3, 1fr)", 16.0),
+            vec![TrackSize::Fr(1.0); 3]
+        );
+        assert_eq!(
+            parse_tracks("minmax(120px, 2fr) 25%", 16.0),
+            vec![TrackSize::Fr(2.0), TrackSize::Pct(25.0)]
+        );
+    }
+
+    #[test]
+    fn images_decode_and_size_from_data_uri() {
+        const LAYOUT: &str = include_str!("../tests/fixtures/layout.html");
+        let mut doc = parse_html(LAYOUT, "https://example.com/layout.html");
+        assert_eq!(doc.load_images(), (1, 0), "errors {:?}", doc.image_errors);
+        let layout = layout_document(&doc, 1100.0, 1.0, &approx_measure);
+        let img = layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Image { w, h, image, .. } => Some((*w, *h, image.clone())),
+                _ => None,
+            })
+            .expect("image paint");
+        assert_eq!((img.0, img.1), (240.0, 160.0));
+        let decoded = img.2.expect("decoded pixels");
+        assert_eq!((decoded.width, decoded.height), (240, 160));
+        // srcset picks the largest width candidate.
+        assert_eq!(
+            pick_srcset("small.png 320w, large.png 1024w").as_deref(),
+            Some("large.png")
+        );
+    }
+
+    #[test]
+    fn form_widgets_layout_and_state() {
+        const LAYOUT: &str = include_str!("../tests/fixtures/layout.html");
+        let doc = parse_html(LAYOUT, "https://example.com/layout.html");
+        let layout = layout_document(&doc, 1100.0, 1.0, &approx_measure);
+        assert!(
+            layout.controls.len() >= 12,
+            "controls {}",
+            layout.controls.len()
+        );
+        let search = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "q")
+            .expect("search input");
+        assert_eq!(search.value, "shore crabs");
+        assert_eq!(search.form.as_ref().map(|f| f.method.as_str()), Some("get"));
+        assert_eq!(
+            search.form.as_ref().and_then(|f| f.action.as_deref()),
+            Some("https://example.com/search")
+        );
+        let select = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "sort")
+            .expect("select");
+        assert_eq!(select.value, "Newest first");
+        let checkbox = layout
+            .controls
+            .iter()
+            .find(|c| c.name == "photos")
+            .expect("checkbox");
+        assert!(checkbox.checked);
+        // Caller state overrides DOM defaults on relayout.
+        let mut state = FormState::new();
+        state.set_value(&search.key, "typed by user");
+        state.set_checked(&checkbox.key, false);
+        state.focused = Some(search.key.clone());
+        let layout2 = layout_document_with_state(&doc, 1100.0, 1.0, &approx_measure, &state);
+        let search2 = layout2.controls.iter().find(|c| c.name == "q").unwrap();
+        assert_eq!(search2.value, "typed by user");
+        assert!(
+            layout2.items.iter().any(|p| matches!(
+                p,
+                Paint::Control { focused: true, value, .. } if value == "typed by user"
+            )),
+            "focused control painted"
+        );
+        assert!(
+            !layout2
+                .controls
+                .iter()
+                .find(|c| c.name == "photos")
+                .unwrap()
+                .checked
+        );
+        // Hit testing finds the control at its center.
+        let hit = layout2
+            .control_at(search2.x + search2.w / 2.0, search2.y + search2.h / 2.0)
+            .expect("control hit");
+        assert_eq!(hit.name, "q");
     }
 
     #[test]

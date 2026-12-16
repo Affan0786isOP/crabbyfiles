@@ -1,24 +1,54 @@
-# Packaging drift + functional install tests. Fast (stub
-# binaries, no cargo build): the catalog checker, the distro
-# profile validator, and temp-prefix Linux install/uninstall +
-# macOS bundle tests. Windows ISCC compile / silent install is
-# NOT covered here yet; see packaging/windows/installer-notes.md
-# ("Before shipping a public build") for that blocker.
+# Packaging drift + functional install tests, plus the Windows
+# installer compile. The Linux job is fast (stub binaries, no
+# cargo build): catalog checker, distro profile validator, and
+# temp-prefix Linux install/uninstall + macOS bundle tests. The
+# Windows job compiles crabbyfiles.iss with ISCC against stub
+# binaries and silent install/uninstall-smokes it; a full
+# release-binary installer build is the workflow_dispatch
+# `full_installer` option (slow: builds the whole suite).
+#
+# Path filter: every file an installer reads or ships must
+# trigger this workflow. That is more than packaging/** --
+# a new src/bin/*.rs or src/main.rs changes the binary catalog,
+# assets/** are the shipped icons, and LICENSE/README/docs are
+# [Files] entries in the .iss. Keep push and pull_request lists
+# identical (test-packaging.py asserts both).
 name: Packaging
 on:
   push:
     paths:
       - "packaging/**"
       - "crates/*/Cargo.toml"
+      - "crates/*/src/main.rs"
+      - "crates/*/src/bin/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "LICENSE"
+      - "README.md"
+      - "docs/USER_GUIDE.md"
+      - "docs/SHELL_INTEGRATION.md"
       - ".github/workflows/packaging.yml"
       - ".github/workflows/distro-iso.yml"
   pull_request:
     paths:
       - "packaging/**"
       - "crates/*/Cargo.toml"
+      - "crates/*/src/main.rs"
+      - "crates/*/src/bin/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "LICENSE"
+      - "README.md"
+      - "docs/USER_GUIDE.md"
+      - "docs/SHELL_INTEGRATION.md"
       - ".github/workflows/packaging.yml"
       - ".github/workflows/distro-iso.yml"
   workflow_dispatch:
+    inputs:
+      full_installer:
+        description: "Also build the full suite (release) and compile the real installer"
+        type: boolean
+        default: false
 jobs:
   packaging:
     runs-on: ubuntu-24.04
@@ -31,3 +61,74 @@ jobs:
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
         run: python3 packaging/test-packaging.py
+
+  windows-installer:
+    name: Windows installer (ISCC compile + silent smoke)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Suite catalog agrees with the .iss
+        shell: pwsh
+        run: python packaging/check-suite-catalog.py
+      - name: Install Inno Setup if ISCC is absent
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $known = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $known)) {
+            choco install innosetup -y --no-progress
+          }
+          Write-Host "ISCC ready"
+      - name: ISCC compile (stub binaries) + silent install/uninstall smoke
+        shell: pwsh
+        run: pwsh packaging/windows/build-installer.ps1 -StubBinaries -SmokeTest
+      - name: Upload stub installer (compile proof, not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-setup-stub
+          path: dist/crabbyfiles-*-setup.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-installer-full:
+    name: Windows installer (full suite build)
+    # Manual only: building 36 release binaries is the slow path.
+    # Produces the real setup.exe artifact (unsigned; publishing
+    # it as a release asset + SHA256SUMS line is a human step,
+    # see packaging/windows/installer-notes.md).
+    if: github.event_name == 'workflow_dispatch' && inputs.full_installer
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Inno Setup if ISCC is absent
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $known = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $known)) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build Crabby suite (release)
+        shell: pwsh
+        run: |
+          $pkgs = Get-Content packaging/suite-apps.tsv |
+            Where-Object { $_ -and -not $_.StartsWith("#") -and -not $_.StartsWith("id`t") } |
+            ForEach-Object { ($_ -split "`t")[11] } | Sort-Object -Unique
+          Write-Host "building: $($pkgs -join ' ')"
+          $cargoArgs = @()
+          foreach ($pkg in $pkgs) { $cargoArgs += "-p"; $cargoArgs += $pkg }
+          cargo build --release @cargoArgs
+          cargo build --release -p crabby-shell-dll
+      - name: ISCC compile (real binaries) + silent smoke
+        shell: pwsh
+        run: pwsh packaging/windows/build-installer.ps1 -SmokeTest
+      - name: Upload real installer (unsigned, not published)
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-setup-full
+          path: dist/crabbyfiles-*-setup.exe
+          retention-days: 7
+          if-no-files-found: error
