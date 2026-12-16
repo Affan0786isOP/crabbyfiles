@@ -17,7 +17,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_mail::*;
@@ -205,6 +207,13 @@ struct App {
     vault: SessionVault,
     /// Background sync worker result: updated store + outcome.
     sync_rx: Option<Receiver<(MailStore, CycleOutcome)>>,
+    /// IDLE watcher notices: "watching" | "resync" |
+    /// "unsupported" | "backoff".
+    idle_rx: Option<Receiver<&'static str>>,
+    idle_stop: Option<Arc<AtomicBool>>,
+    idle_label: String,
+    /// Polling-fallback deadline when the server has no IDLE.
+    next_poll_unix: Option<i64>,
     /// Persist mutations to the JSON store (off for --render).
     persist: bool,
 }
@@ -249,6 +258,10 @@ impl App {
                 SessionVault::empty()
             },
             sync_rx: None,
+            idle_rx: None,
+            idle_stop: None,
+            idle_label: String::new(),
+            next_poll_unix: None,
             persist,
         }
     }
@@ -335,17 +348,23 @@ impl App {
     /// Returns false (with the reason in status, opening setup
     /// when that is the fix) when a cycle cannot start.
     fn start_sync(&mut self) -> bool {
+        self.start_sync_inner(true)
+    }
+
+    fn start_sync_inner(&mut self, requeue_failed: bool) -> bool {
         if self.is_syncing() {
             self.status = "Sync already running...".into();
             return false;
         }
-        for entry in self
-            .store
-            .outbox_queue
-            .iter_mut()
-            .filter(|q| q.account_id == self.account_id && q.state == QueueState::Failed)
-        {
-            entry.requeue(now_unix());
+        if requeue_failed {
+            for entry in self
+                .store
+                .outbox_queue
+                .iter_mut()
+                .filter(|q| q.account_id == self.account_id && q.state == QueueState::Failed)
+            {
+                entry.requeue(now_unix());
+            }
         }
         let account_id = self.account_id.clone();
         if let Err(err) = self.session.begin(
@@ -408,6 +427,9 @@ impl App {
                     .finish(&self.store, &account_id, &outcome, now_unix());
                 self.status = self.session.status_line(now_unix());
                 self.save();
+                if outcome.error.is_none() {
+                    self.spawn_idle_watcher();
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -420,6 +442,110 @@ impl App {
                 true
             }
         }
+    }
+
+    /// (Re)start the IDLE watcher on its own IMAP connection.
+    /// Push notices trigger a resync; a server without IDLE
+    /// falls back to labeled 5-minute polling. Render/demo mode
+    /// (persist=false) never opens a watcher.
+    fn spawn_idle_watcher(&mut self) {
+        if !self.persist {
+            return;
+        }
+        if let Some(stop) = &self.idle_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let Some(config) = self.account().and_then(|a| a.imap.clone()) else {
+            return;
+        };
+        let Some(secret) = self.vault.secret() else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let (tx, rx) = channel::<&'static str>();
+        self.idle_stop = Some(stop);
+        self.idle_rx = Some(rx);
+        self.idle_label = "Watching for new mail (IDLE)".into();
+        std::thread::spawn(move || {
+            let mut watch = IdleWatch::default();
+            while !stop_thread.load(Ordering::Relaxed) {
+                let attempt = (|| -> Result<Vec<IdleEvent>, MailError> {
+                    let mut client = ImapClient::connect(&config)?;
+                    client.login(&config.username, &secret)?;
+                    let events = idle_round(&mut client, "INBOX", Duration::from_secs(60));
+                    let _ = client.logout();
+                    events
+                })();
+                match attempt {
+                    Ok(events) => {
+                        watch.failures = 0;
+                        if events.iter().any(|e| e.needs_resync()) {
+                            let _ = tx.send("resync");
+                            return;
+                        }
+                        let _ = tx.send("watching");
+                    }
+                    Err(MailError::Unsupported(_)) => {
+                        let _ = tx.send("unsupported");
+                        return;
+                    }
+                    Err(_) => {
+                        let delay = match watch.on_failure("idle connection lost") {
+                            IdleAction::Reconnect { delay_secs } => delay_secs,
+                            _ => 30,
+                        };
+                        let _ = tx.send("backoff");
+                        // Interruptible backoff sleep.
+                        let mut slept = 0;
+                        while slept < delay && !stop_thread.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_secs(1));
+                            slept += 1;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Collect IDLE notices; returns true when the UI changed.
+    fn poll_idle(&mut self) -> bool {
+        let mut changed = false;
+        let notices: Vec<&'static str> = match &self.idle_rx {
+            Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+            None => Vec::new(),
+        };
+        {
+            for notice in notices {
+                changed = true;
+                match notice {
+                    "resync" => {
+                        self.idle_label = "New mail arrived (IDLE)".into();
+                        if !self.is_syncing() {
+                            self.start_sync_inner(false);
+                        }
+                    }
+                    "unsupported" => {
+                        self.idle_label = "Server has no IDLE; polling every 5 min".into();
+                        self.next_poll_unix = Some(now_unix() + POLL_FALLBACK_SECS);
+                    }
+                    "backoff" => {
+                        self.idle_label = "IDLE reconnecting".into();
+                    }
+                    _ => {
+                        self.idle_label = "Watching for new mail (IDLE)".into();
+                    }
+                }
+            }
+        }
+        if let Some(due) = self.next_poll_unix {
+            if now_unix() >= due && !self.is_syncing() {
+                self.next_poll_unix = Some(now_unix() + POLL_FALLBACK_SECS);
+                self.start_sync_inner(false);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn save(&self) {
@@ -2013,6 +2139,11 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         app.status.clone()
     };
+    let left = if app.idle_label.is_empty() {
+        left
+    } else {
+        format!("{left} - {}", app.idle_label)
+    };
     let left_color = match app.session.phase {
         SyncPhase::Failed => Color::rgb(0xf8, 0x71, 0x71),
         SyncPhase::Offline => Color::rgb(0xfb, 0xbf, 0x24),
@@ -2921,7 +3052,7 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = app.poll_sync() || app.is_syncing();
+        let mut dirty = app.poll_sync() || app.poll_idle() || app.is_syncing();
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {

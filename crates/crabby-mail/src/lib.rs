@@ -18,7 +18,8 @@
 //!   audit; bodies and queue-to-Outbox behind their own grants).
 //!
 //! Network: IMAP (login, folders, header/body fetch, search,
-//! flags) and SMTP submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
+//! flags, IDLE push, APPEND to server Sent, XOAUTH2) and SMTP
+//! submission (EHLO/STARTTLS/AUTH incl. XOAUTH2/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
 //! a persistent offline outbox queue. [`wiring`] connects the
 //! account-setup UI, the session/env credential source, multi-
@@ -31,16 +32,20 @@
 
 pub mod protocol;
 pub use protocol::{
-    drain_queue, send_message, send_queued, sync_account, ConnectionState, DrainReport, ImapClient,
-    ImapSearch, MailError, MailResult, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder,
-    RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport,
+    drain_queue, send_message, send_queued, sync_account, AppendResult, ConnectionState,
+    DrainReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult, OutgoingMessage,
+    QueueState, QueuedMessage, RemoteFolder, RemoteMessage, Secret, SelectInfo, SmtpClient,
+    SmtpReceipt, SyncReport, Transport,
 };
+
+pub mod oauth;
 
 pub mod wiring;
 pub use wiring::{
-    account_is_configured, is_valid_host, perform_cycle_with_clients, perform_live_cycle,
-    AccountSetupForm, CredentialSourceKind, CycleOutcome, QueueStatus, SessionVault, SyncPhase,
-    SyncSession, PASSWORD_ENV, SYNC_LIMIT_PER_FOLDER,
+    account_is_configured, append_sent_with_client, idle_round, is_valid_host,
+    perform_cycle_with_clients, perform_live_cycle, AccountSetupForm, CredentialSourceKind,
+    CycleOutcome, IdleAction, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase,
+    SyncSession, IDLE_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;

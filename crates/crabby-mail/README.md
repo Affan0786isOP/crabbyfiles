@@ -107,7 +107,12 @@ client (implicit TLS and STARTTLS; no downgrade path):
   (queued/due/next retry/failed), the cycle summary, and scrubbed
   server errors surface in the sidebar card and footer. While a
   cycle runs, mutating input is paused so the store swap on
-  completion cannot discard edits.
+  completion cannot discard edits. After a successful cycle an
+  IDLE watcher (own IMAP connection, 60-second rounds, exponential
+  backoff) triggers resync on new mail; a server without IDLE
+  falls back to labeled 5-minute polling. Sent mail is APPENDed
+  to the server Sent folder after the SMTP drain (best-effort:
+  failures warn, delivery already happened).
 
 Tests are mock-server only (loopback sockets scripted in-process,
 fake passwords, simulated STARTTLS upgrade): no real account is
@@ -118,11 +123,14 @@ interop test.
 ## Honest limits
 
 - Until an account is configured in the Account dialog the
-  window opens on the labeled demo mailbox. Password/app-password
-  auth only (no OAuth2/XOAUTH2); no IMAP IDLE/CONDSTORE/APPEND
-  (sent mail is filed locally, not uploaded to server Sent), and
-  no OS keychain backend (session/env credential only). One
-  configured account is shown; account switching is future work.
+  window opens on the labeled demo mailbox. The dialog offers
+  password/app-password auth; XOAUTH2 SASL (IMAP + SMTP) and the
+  OAuth2/PKCE building blocks are implemented and mock-tested,
+  but provider sign-in is not offered until Crabby has registered
+  OAuth client IDs and an OS-keychain backend for refresh tokens
+  (see `docs/CRABBY_MAIL_OAUTH.md`). No CONDSTORE; no OS keychain
+  backend (session/env credential only). One configured account
+  is shown; account switching is future work.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 will fail the handshake. No revocation checking (see
   `foundation::tls_client`).

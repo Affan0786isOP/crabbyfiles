@@ -23,10 +23,15 @@
 //! - Response sizes are capped (line 64 KiB, literal 32 MiB,
 //!   SMTP reply 64 lines) so a hostile server cannot OOM the client.
 //!
-//! Honest limits: password auth only (IMAP `LOGIN`, SMTP
-//! `AUTH PLAIN`/`LOGIN`; no OAuth2/XOAUTH2, no SASL-IR, no
-//! CRAM-MD5), no IDLE/CONDSTORE/QRESYNC, no APPEND (sent mail is
-//! filed locally, not uploaded), and TLS is the foundation TLS
+//! IMAP IDLE (RFC 2177) and APPEND/APPENDUID are implemented and
+//! wired in `crate::wiring` (push-triggered resync, sent mail
+//! filed in the server Sent folder). SASL XOAUTH2 is implemented
+//! for IMAP and SMTP; the OAuth2 authorization flow itself is
+//! designed in `crate::oauth` / docs/CRABBY_MAIL_OAUTH.md and
+//! needs a registered client id before it can be offered in UI.
+//!
+//! Honest limits: no CONDSTORE/QRESYNC, no SASL-IR/CRAM-MD5,
+//! and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the session/env credential
 //! source live in `crate::wiring`; until an account is
@@ -115,6 +120,8 @@ pub enum MailError {
     InvalidInput(String),
     UnknownAccount(String),
     NotConfigured(&'static str),
+    /// Recognized but not offered by this server (e.g. no IDLE).
+    Unsupported(String),
 }
 
 impl fmt::Display for MailError {
@@ -131,6 +138,7 @@ impl fmt::Display for MailError {
             MailError::InvalidInput(m) => write!(f, "invalid input: {m}"),
             MailError::UnknownAccount(id) => write!(f, "unknown account {id}"),
             MailError::NotConfigured(m) => write!(f, "not configured: {m}"),
+            MailError::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -192,6 +200,11 @@ impl ConnectionState {
 /// over a loopback socket; production uses [`RealTransport`].
 pub trait Transport: Read + Write {
     fn is_encrypted(&self) -> bool;
+    /// Set the read timeout (IDLE polling). Default: unsupported
+    /// transports keep their existing behavior.
+    fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> MailResult<()> {
+        Ok(())
+    }
     /// Upgrade a plaintext stream to TLS for `host` (SNI +
     /// certificate hostname verification).
     fn start_tls(&mut self, host: &str) -> MailResult<()>;
@@ -258,6 +271,13 @@ fn tls_config() -> MailResult<TlsConnectConfig> {
 impl Transport for RealTransport {
     fn is_encrypted(&self) -> bool {
         RealTransport::is_encrypted(self)
+    }
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> MailResult<()> {
+        match &mut self.inner {
+            Some(Inner::Plain(tcp)) => tcp.set_read_timeout(timeout).map_err(MailError::Io),
+            Some(Inner::Tls(tls)) => tls.set_read_timeout(timeout).map_err(MailError::Io),
+            None => Ok(()),
+        }
     }
     fn start_tls(&mut self, host: &str) -> MailResult<()> {
         match self.inner.take() {
@@ -578,12 +598,80 @@ struct ImapLine {
     literals: Vec<Vec<u8>>,
 }
 
+/// Result of an APPEND; UID fields present only with UIDPLUS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppendResult {
+    pub uid_validity: Option<u64>,
+    pub uid: Option<u64>,
+}
+
+fn parse_appenduid(text: &str) -> AppendResult {
+    let upper = text.to_ascii_uppercase();
+    let Some(i) = upper.find("[APPENDUID ") else {
+        return AppendResult::default();
+    };
+    let rest = &text[i + 11..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    let mut parts = rest[..end].split_whitespace();
+    AppendResult {
+        uid_validity: parts.next().and_then(|n| n.parse::<u64>().ok()),
+        uid: parts.next().and_then(|n| n.parse::<u64>().ok()),
+    }
+}
+
+/// One untagged update received while idling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdleEvent {
+    Exists(u32),
+    Recent(u32),
+    Expunge(u32),
+    /// `* n FETCH (...)` flag/content update (raw line kept).
+    Fetch(String),
+    Bye(String),
+    Timeout,
+    Other(String),
+}
+
+impl IdleEvent {
+    /// True when the folder changed and a resync is worthwhile.
+    pub fn needs_resync(&self) -> bool {
+        matches!(
+            self,
+            IdleEvent::Exists(_)
+                | IdleEvent::Recent(_)
+                | IdleEvent::Expunge(_)
+                | IdleEvent::Fetch(_)
+        )
+    }
+}
+
+fn parse_idle_event(text: &str) -> IdleEvent {
+    let upper = text.to_ascii_uppercase();
+    if upper.starts_with("* BYE") {
+        return IdleEvent::Bye(scrub(text, None));
+    }
+    let mut parts = text.split_whitespace();
+    if parts.next() == Some("*") {
+        if let Some(n) = parts.next().and_then(|n| n.parse::<u32>().ok()) {
+            return match parts.next().unwrap_or("").to_ascii_uppercase().as_str() {
+                "EXISTS" => IdleEvent::Exists(n),
+                "RECENT" => IdleEvent::Recent(n),
+                "EXPUNGE" => IdleEvent::Expunge(n),
+                "FETCH" => IdleEvent::Fetch(scrub(text, None)),
+                _ => IdleEvent::Other(scrub(text, None)),
+            };
+        }
+    }
+    IdleEvent::Other(scrub(text, None))
+}
+
 pub struct ImapClient<T: Transport> {
     conn: Conn<T>,
     tag: u32,
     state: ConnectionState,
     capabilities: Vec<String>,
     selected: Option<String>,
+    idle_tag: Option<String>,
 }
 
 impl ImapClient<RealTransport> {
@@ -608,6 +696,7 @@ impl<T: Transport> ImapClient<T> {
             state: ConnectionState::Connecting,
             capabilities: Vec::new(),
             selected: None,
+            idle_tag: None,
         };
         let greeting = client.read_line()?;
         let upper = greeting.text.to_ascii_uppercase();
@@ -909,6 +998,260 @@ impl<T: Transport> ImapClient<T> {
             }
         }
         Ok(last)
+    }
+
+    /// APPEND a raw RFC 5322 message to a folder (RFC 3501
+    /// §6.3.11), e.g. filing sent mail in the server Sent folder.
+    /// Returns APPENDUID data when the server offers UIDPLUS.
+    pub fn append(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        internal_date: Option<&str>,
+        raw: &[u8],
+    ) -> MailResult<AppendResult> {
+        if raw.len() > MAX_LITERAL {
+            return invalid("message too large to APPEND (32 MiB cap)");
+        }
+        if let Some(date) = internal_date {
+            if date
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || " :+-".contains(c)))
+            {
+                return invalid("bad APPEND internal date");
+            }
+        }
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        let mut cmd = format!("{tag} APPEND {}", imap_quote(folder)?);
+        let flag_list = flags_to_imap(flags);
+        if flag_list != "()" {
+            cmd.push_str(&format!(" {flag_list}"));
+        }
+        if let Some(date) = internal_date {
+            cmd.push_str(&format!(" \"{date}\""));
+        }
+        cmd.push_str(&format!(" {{{}}}", raw.len()));
+        self.conn.write_line(&cmd)?;
+        // Wait for the continuation request (untagged lines may
+        // precede it).
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                break;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+        }
+        self.conn.write_all(raw)?;
+        self.conn.write_all(b"\r\n")?;
+        loop {
+            let line = self.read_line()?;
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok(parse_appenduid(&line.text));
+                }
+                if upper.starts_with("NO") || upper.starts_with("BAD") {
+                    return Err(MailError::Server(scrub(rest, None)));
+                }
+                return proto(format!(
+                    "unexpected APPEND reply: {}",
+                    scrub(&line.text, None)
+                ));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+        }
+    }
+
+    /// Whether the server advertised IDLE (RFC 2177).
+    pub fn supports_idle(&self) -> bool {
+        self.has_cap("IDLE")
+    }
+
+    /// Enter IDLE on the selected folder. Pair with
+    /// [`ImapClient::idle_poll`] and [`ImapClient::idle_done`];
+    /// re-issue at least every 25 minutes (servers may drop
+    /// idle connections after 30).
+    pub fn idle_start(&mut self) -> MailResult<()> {
+        if self.idle_tag.is_some() {
+            return proto("already in IDLE");
+        }
+        if self.selected.is_none() {
+            return proto("IDLE requires a selected folder");
+        }
+        if !self.capabilities.is_empty() && !self.has_cap("IDLE") {
+            return Err(MailError::Unsupported(
+                "server does not advertise IDLE; fall back to polling".into(),
+            ));
+        }
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        self.conn.write_line(&format!("{tag} IDLE"))?;
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                self.idle_tag = Some(tag);
+                return Ok(());
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            // Untagged updates before continuation are dropped
+            // here; the caller resyncs after IDLE anyway.
+        }
+    }
+
+    /// Wait up to `timeout` for one untagged IDLE update.
+    /// `IdleEvent::Timeout` means nothing arrived; the IDLE
+    /// session stays open.
+    pub fn idle_poll(&mut self, timeout: Duration) -> MailResult<IdleEvent> {
+        if self.idle_tag.is_none() {
+            return proto("not in IDLE");
+        }
+        self.conn.t.set_read_timeout(Some(timeout))?;
+        let result = self.read_line();
+        let _ = self.conn.t.set_read_timeout(Some(IO_TIMEOUT));
+        match result {
+            Ok(line) => Ok(parse_idle_event(&line.text)),
+            Err(MailError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(IdleEvent::Timeout)
+            }
+            Err(e) => {
+                self.idle_tag = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Leave IDLE (sends DONE) and collect any final updates.
+    pub fn idle_done(&mut self) -> MailResult<Vec<IdleEvent>> {
+        let Some(tag) = self.idle_tag.take() else {
+            return proto("not in IDLE");
+        };
+        self.conn.write_line("DONE")?;
+        let mut events = Vec::new();
+        loop {
+            let line = self.read_line()?;
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok(events);
+                }
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            events.push(parse_idle_event(&line.text));
+            if events.len() > 10_000 {
+                return proto("too many IDLE updates");
+            }
+        }
+    }
+
+    /// Convenience: IDLE until the first real update or
+    /// `timeout`, then DONE. Returns the updates seen (empty on
+    /// timeout). This is the push-notification primitive the
+    /// wiring layer loops on.
+    pub fn idle_wait(&mut self, timeout: Duration) -> MailResult<Vec<IdleEvent>> {
+        self.idle_start()?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.idle_poll(remaining) {
+                Ok(IdleEvent::Timeout) => break,
+                Ok(event) => {
+                    let bye = matches!(event, IdleEvent::Bye(_));
+                    events.push(event);
+                    if bye {
+                        self.idle_tag = None;
+                        return Ok(events);
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let _ = self.idle_done();
+                    return Err(e);
+                }
+            }
+        }
+        events.extend(self.idle_done()?);
+        Ok(events)
+    }
+
+    /// SASL XOAUTH2 (Google/Microsoft OAuth2 bearer tokens).
+    /// Encrypted transports only; the token is scrubbed from
+    /// every error, including the server's JSON error challenge.
+    pub fn authenticate_xoauth2(
+        &mut self,
+        username: &str,
+        access_token: &Secret,
+    ) -> MailResult<()> {
+        check_no_injection("username", username)?;
+        if username.is_empty() || access_token.is_empty() {
+            return invalid("username and access token are required");
+        }
+        if !self.is_encrypted() {
+            return Err(MailError::InsecureTransport(
+                "XOAUTH2 requires implicit TLS or STARTTLS",
+            ));
+        }
+        if !self.capabilities.is_empty()
+            && !self.has_cap("AUTH=XOAUTH2")
+            && !self.has_cap("XOAUTH2")
+        {
+            return Err(MailError::AuthFailed(
+                "server does not advertise AUTH=XOAUTH2".into(),
+            ));
+        }
+        self.state = ConnectionState::Authenticating;
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
+        self.conn
+            .write_line(&format!("{tag} AUTHENTICATE XOAUTH2 {initial}"))?;
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                // Error challenge (base64 JSON): answer empty to
+                // receive the tagged NO, per the XOAUTH2 spec.
+                self.conn.write_line("")?;
+                continue;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    self.state = ConnectionState::Connected;
+                    let caps = parse_capability_bracket(&line.text);
+                    if !caps.is_empty() {
+                        self.capabilities = caps;
+                    }
+                    let _ = self.capability();
+                    return Ok(());
+                }
+                self.state = ConnectionState::Failed("sign-in refused".into());
+                return Err(MailError::AuthFailed(scrub(rest, Some(access_token))));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                return Err(MailError::AuthFailed(scrub(&line.text, Some(access_token))));
+            }
+        }
     }
 
     pub fn noop(&mut self) -> MailResult<()> {
@@ -1435,6 +1778,57 @@ impl<T: Transport> SmtpClient<T> {
                 "server offers no supported AUTH mechanism (PLAIN/LOGIN)".into(),
             ))
         };
+        match result {
+            Ok(_) => {
+                self.state = ConnectionState::Connected;
+                Ok(())
+            }
+            Err(e) => {
+                self.state = ConnectionState::Failed("sign-in refused".into());
+                Err(e)
+            }
+        }
+    }
+
+    /// AUTH XOAUTH2 with an OAuth2 access token. Encrypted only;
+    /// a 334 error challenge is answered empty per spec.
+    pub fn authenticate_xoauth2(
+        &mut self,
+        username: &str,
+        access_token: &Secret,
+    ) -> MailResult<()> {
+        check_no_injection("username", username)?;
+        if username.is_empty() || access_token.is_empty() {
+            return invalid("username and access token are required");
+        }
+        if !self.is_encrypted() {
+            return Err(MailError::InsecureTransport(
+                "SMTP XOAUTH2 requires implicit TLS or STARTTLS",
+            ));
+        }
+        let mechs = self.auth_mechanisms();
+        if !mechs.is_empty() && !mechs.iter().any(|m| m == "XOAUTH2") {
+            return Err(MailError::AuthFailed(
+                "server does not advertise AUTH XOAUTH2".into(),
+            ));
+        }
+        self.state = ConnectionState::Authenticating;
+        let initial = crate::oauth::xoauth2_initial_response(username, access_token.expose());
+        let result = (|| -> MailResult<SmtpReply> {
+            self.conn.write_line(&format!("AUTH XOAUTH2 {initial}"))?;
+            let reply = self.read_reply()?;
+            if reply.code == 334 {
+                self.conn.write_line("")?;
+                return self.expect(&[235], "AUTH XOAUTH2", Some(access_token));
+            }
+            if reply.code == 235 {
+                return Ok(reply);
+            }
+            Err(MailError::AuthFailed(scrub(
+                &format!("{} {}", reply.code, reply.lines.join(" ")),
+                Some(access_token),
+            )))
+        })();
         match result {
             Ok(_) => {
                 self.state = ConnectionState::Connected;
@@ -2082,6 +2476,9 @@ mod tests {
         fn is_encrypted(&self) -> bool {
             self.encrypted
         }
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> MailResult<()> {
+            self.tcp.set_read_timeout(timeout).map_err(MailError::Io)
+        }
         fn start_tls(&mut self, _host: &str) -> MailResult<()> {
             self.encrypted = true;
             Ok(())
@@ -2171,7 +2568,10 @@ mod tests {
                 let upper = line.to_ascii_uppercase();
                 if upper.contains(" CAPABILITY") {
                     if tls {
-                        send(w, "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
+                        send(
+                            w,
+                            "* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 IDLE UIDPLUS\r\n",
+                        );
                     } else {
                         send(w, "* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\n");
                     }
@@ -2236,6 +2636,34 @@ mod tests {
                 } else if upper.contains("UID STORE") {
                     send(w, "* 2 FETCH (UID 42 FLAGS (\\Seen \\Flagged))\r\n");
                     send(w, &format!("{tag} OK store done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|x| x.trim_end_matches('}').parse().ok())
+                        .unwrap_or(0);
+                    send(w, "+ ready for literal\r\n");
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    t.lock()
+                        .unwrap()
+                        .push(format!("APPEND> {}", String::from_utf8_lossy(&buf)));
+                    send(w, &format!("{tag} OK [APPENDUID 777 99] append done\r\n"));
+                } else if upper.contains(" IDLE") {
+                    send(w, "+ idling\r\n");
+                    send(w, "* 3 EXISTS\r\n");
+                    let done = recv(r, t);
+                    assert_eq!(done, "DONE");
+                    send(w, &format!("{tag} OK idle done\r\n"));
+                } else if upper.contains("AUTHENTICATE XOAUTH2") {
+                    if line.contains("dXNlcj1yZWplY3RAZXhhbXBs") {
+                        send(w, "+ eyJzdGF0dXMiOiI0MDEifQ==\r\n");
+                        let _empty = recv(r, t);
+                        send(w, &format!("{tag} NO [AUTHENTICATIONFAILED] bad token\r\n"));
+                    } else {
+                        send(w, &format!("{tag} OK authenticated\r\n"));
+                    }
                 } else if upper.contains(" LOGOUT") {
                     send(w, "* BYE mock closing\r\n");
                     send(w, &format!("{tag} OK logout done\r\n"));
@@ -2458,13 +2886,22 @@ mod tests {
                         send(w, "250-STARTTLS\r\n");
                     }
                     if auth_plain {
-                        send(w, "250-AUTH PLAIN LOGIN\r\n");
+                        send(w, "250-AUTH PLAIN LOGIN XOAUTH2\r\n");
                     } else {
                         send(w, "250-AUTH LOGIN\r\n");
                     }
                     send(w, "250 SIZE 10485760\r\n");
                 } else if upper == "STARTTLS" {
                     send(w, "220 ready to start TLS\r\n");
+                } else if upper.starts_with("AUTH XOAUTH2") {
+                    if line.contains("YmFkdG9rZW4") {
+                        send(w, "334 eyJzdGF0dXMiOiI0MDEifQ==\r\n");
+                        let _empty = recv(r, t);
+                        send(w, "535 authentication failed\r\n");
+                    } else {
+                        authed = true;
+                        send(w, "235 authentication successful\r\n");
+                    }
                 } else if upper.starts_with("AUTH PLAIN") {
                     authed = true;
                     send(w, "235 authentication successful\r\n");
@@ -2723,6 +3160,110 @@ mod tests {
         drop(client);
         server.join().unwrap();
         assert!(transcript.lock().unwrap().iter().all(|l| l.is_empty()));
+    }
+
+    #[test]
+    fn imap_append_idle_and_xoauth2() {
+        let (port, transcript, server) = mock_server(imap_handler(true));
+        let mut client = ImapClient::new(connect_mock(port, false)).unwrap();
+        client.start_tls("imap.example.com").unwrap();
+        client
+            .authenticate_xoauth2("demo@gmail.com", &Secret::new("token-abc"))
+            .unwrap();
+        assert!(client.supports_idle());
+        client.select("INBOX").unwrap();
+        let events = client.idle_wait(Duration::from_secs(2)).unwrap();
+        assert_eq!(events, vec![IdleEvent::Exists(3)]);
+        let raw = "From: demo@gmail.com\r\nSubject: Filed\r\n\r\nBody\r\n";
+        let appended = client
+            .append(
+                "Sent",
+                &Flags {
+                    read: true,
+                    ..Flags::default()
+                },
+                None,
+                raw.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(appended.uid_validity, Some(777));
+        assert_eq!(appended.uid, Some(99));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("AUTHENTICATE XOAUTH2 "), "{sent}");
+        assert!(
+            !sent.contains("token-abc"),
+            "token only base64 SASL: {sent}"
+        );
+        assert!(sent.contains("APPEND> From: demo@gmail.com"), "{sent}");
+        assert!(sent.contains("DONE"), "{sent}");
+    }
+
+    #[test]
+    fn xoauth2_failure_scrubs_token() {
+        let (port, _t, server) = mock_server(imap_handler(true));
+        let mut client = ImapClient::new(connect_mock(port, false)).unwrap();
+        client.start_tls("imap.example.com").unwrap();
+        // "badtoken" base64 fragment triggers mock rejection; the
+        // error must not echo the token itself.
+        let err = client
+            .authenticate_xoauth2("reject@example.com", &Secret::new("badtoken"))
+            .unwrap_err();
+        assert!(!err.to_string().contains("badtoken"), "{err}");
+        drop(client);
+        server.join().unwrap();
+
+        let (port, _t, server) = mock_server(smtp_handler(true));
+        let mut smtp = SmtpClient::new(connect_mock(port, true), "crabby.local").unwrap();
+        smtp.authenticate_xoauth2("demo@gmail.com", &Secret::new("token-abc"))
+            .unwrap();
+        smtp.quit();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_timeout_returns_no_updates() {
+        let (port, _t, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1 IDLE] mock\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE\r\n");
+                    send(w, &format!("{tag} OK cap\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 1 EXISTS\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains(" IDLE") {
+                    send(w, "+ idling\r\n");
+                    // Stay silent; client times out and sends DONE.
+                    let done = recv(r, t);
+                    assert_eq!(done, "DONE");
+                    send(w, &format!("{tag} OK idle done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, &format!("{tag} OK bye\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let events = client.idle_wait(Duration::from_millis(300)).unwrap();
+        assert!(events.is_empty(), "timeout yields no updates: {events:?}");
+        client.logout().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -17,11 +17,15 @@
 //!   Offline (network) or Failed with the server's scrubbed
 //!   error text, and queued mail stays queued.
 //!
-//! Honest limits: password / app-password auth only (no
-//! OAuth2/XOAUTH2), no IMAP IDLE push (sync is on demand, on
-//! startup when an env credential is present, and after
-//! queueing a message), no APPEND (sent mail is filed locally,
-//! not uploaded to the server Sent folder).
+//! Sent mail is APPENDed to the server Sent folder after the
+//! SMTP drain (best-effort: delivery already happened, failures
+//! surface as warnings), and [`IdleWatch`] + [`idle_round`]
+//! drive IDLE push-triggered resync with a labeled polling
+//! fallback when the server has no IDLE. Password / app-password
+//! auth is what the dialog offers; XOAUTH2 SASL exists in the
+//! protocol layer and the OAuth2 flow is designed in
+//! `crate::oauth` (needs a registered client id + keychain
+//! storage before it can be offered).
 
 use std::fmt;
 
@@ -645,6 +649,8 @@ pub struct CycleOutcome {
     pub offline: bool,
     /// True when SMTP was not contacted because nothing was due.
     pub smtp_skipped_nothing_due: bool,
+    /// Sent messages APPENDed to the server Sent folder.
+    pub appended_to_sent: usize,
 }
 
 impl CycleOutcome {
@@ -676,6 +682,9 @@ impl CycleOutcome {
             if drain.deferred > 0 {
                 parts.push(format!("{} waiting for retry time", drain.deferred));
             }
+        }
+        if self.appended_to_sent > 0 {
+            parts.push(format!("filed {} in server Sent", self.appended_to_sent));
         }
         if self.smtp_skipped_nothing_due {
             parts.push("Outbox empty, SMTP not contacted".into());
@@ -729,11 +738,31 @@ pub fn perform_cycle_with_clients<T: Transport, U: Transport>(
     };
     match smtp {
         Some(client) => {
+            // Capture raw messages before the drain removes them,
+            // so sent mail can be APPENDed to server Sent.
+            let raw_by_id: std::collections::HashMap<String, String> = store
+                .outbox_queue
+                .iter()
+                .map(|q| (q.id.clone(), q.raw_message.clone()))
+                .collect();
             let drain = send_queued_with_client(store, account_id, client, now_unix);
             if !drain.failed_ids.is_empty() {
                 outcome.warning = QueueStatus::summarize(store, account_id, now_unix)
                     .last_error
                     .map(|e| format!("send failed, will retry: {e}"));
+            }
+            let sent_raws: Vec<String> = drain
+                .sent_ids
+                .iter()
+                .filter_map(|id| raw_by_id.get(id).cloned())
+                .collect();
+            let (appended, append_error) = append_sent_with_client(imap, &sent_raws);
+            outcome.appended_to_sent = appended;
+            if let Some(error) = append_error {
+                outcome.warning = Some(match outcome.warning.take() {
+                    Some(existing) => format!("{existing}; {error}"),
+                    None => error,
+                });
             }
             outcome.drain = Some(drain);
         }
@@ -767,12 +796,33 @@ pub fn perform_live_cycle(
         smtp_skipped_nothing_due: !due_before,
         ..CycleOutcome::default()
     };
+    let raw_by_id: std::collections::HashMap<String, String> = store
+        .outbox_queue
+        .iter()
+        .map(|q| (q.id.clone(), q.raw_message.clone()))
+        .collect();
     match send_queued(store, account_id, secret, now_unix) {
         Ok(drain) => {
             if !drain.failed_ids.is_empty() {
                 outcome.warning = QueueStatus::summarize(store, account_id, now_unix)
                     .last_error
                     .map(|e| format!("send failed, will retry: {e}"));
+            }
+            let sent_raws: Vec<String> = drain
+                .sent_ids
+                .iter()
+                .filter_map(|id| raw_by_id.get(id).cloned())
+                .collect();
+            if !sent_raws.is_empty() {
+                match append_sent_live(store, account_id, secret, &sent_raws) {
+                    Ok(appended) => outcome.appended_to_sent = appended,
+                    Err(error) => {
+                        outcome.warning = Some(match outcome.warning.take() {
+                            Some(existing) => format!("{existing}; {error}"),
+                            None => error,
+                        });
+                    }
+                }
             }
             outcome.drain = Some(drain);
         }
@@ -784,6 +834,225 @@ pub fn perform_live_cycle(
         }
     }
     outcome
+}
+
+/// Production APPEND leg: fresh IMAP connection, login, file
+/// sent mail in server Sent, logout.
+fn append_sent_live(
+    store: &MailStore,
+    account_id: &str,
+    secret: &Secret,
+    raw_messages: &[String],
+) -> Result<usize, String> {
+    let account = store
+        .account(account_id)
+        .ok_or_else(|| format!("unknown account {account_id}"))?;
+    let config = account
+        .imap
+        .clone()
+        .ok_or_else(|| "no IMAP server configured for APPEND".to_string())?;
+    let mut client = ImapClient::connect(&config)
+        .map_err(|e| format!("sent mail not filed in server Sent: {e}"))?;
+    client
+        .login(&config.username, secret)
+        .map_err(|e| format!("sent mail not filed in server Sent: {e}"))?;
+    let (appended, error) = append_sent_with_client(&mut client, raw_messages);
+    let _ = client.logout();
+    match error {
+        Some(error) if appended == 0 => Err(error),
+        _ => Ok(appended),
+    }
+}
+
+// ---------------------------------------------------------------- IDLE watch
+
+/// How long one IDLE session may run before re-issuing
+/// (RFC 2177: servers may drop idle connections after 30 min).
+pub const IDLE_REISSUE_SECS: i64 = 25 * 60;
+/// Polling fallback interval when the server has no IDLE.
+pub const POLL_FALLBACK_SECS: i64 = 5 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleState {
+    Stopped,
+    Watching,
+    /// Folder changed; caller should run a sync cycle.
+    ResyncNeeded,
+    /// Connection lost; reconnect after the backoff.
+    Backoff,
+    /// Server has no IDLE; caller polls instead.
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleAction {
+    Wait,
+    Resync,
+    Reissue,
+    Reconnect { delay_secs: i64 },
+    PollInstead,
+}
+
+/// Pure IDLE watch state machine: the GUI thread owns the
+/// socket, this decides what events/deadlines mean. Backoff is
+/// exponential (30s doubling, 5 min cap) and resets on a clean
+/// IDLE session.
+#[derive(Clone, Debug)]
+pub struct IdleWatch {
+    pub state: IdleState,
+    pub watching_since_unix: Option<i64>,
+    pub failures: u32,
+    pub last_event: Option<String>,
+}
+
+impl Default for IdleWatch {
+    fn default() -> Self {
+        Self {
+            state: IdleState::Stopped,
+            watching_since_unix: None,
+            failures: 0,
+            last_event: None,
+        }
+    }
+}
+
+impl IdleWatch {
+    pub fn start(&mut self, now_unix: i64) {
+        self.state = IdleState::Watching;
+        self.watching_since_unix = Some(now_unix);
+    }
+
+    pub fn stop(&mut self) {
+        self.state = IdleState::Stopped;
+        self.watching_since_unix = None;
+    }
+
+    pub fn mark_unsupported(&mut self) {
+        self.state = IdleState::Unsupported;
+        self.watching_since_unix = None;
+    }
+
+    /// Deadline check while watching.
+    pub fn tick(&self, now_unix: i64) -> IdleAction {
+        match self.state {
+            IdleState::Watching => {
+                let since = self.watching_since_unix.unwrap_or(now_unix);
+                if now_unix - since >= IDLE_REISSUE_SECS {
+                    IdleAction::Reissue
+                } else {
+                    IdleAction::Wait
+                }
+            }
+            IdleState::ResyncNeeded => IdleAction::Resync,
+            IdleState::Unsupported => IdleAction::PollInstead,
+            IdleState::Backoff => IdleAction::Reconnect {
+                delay_secs: Self::backoff_secs(self.failures),
+            },
+            IdleState::Stopped => IdleAction::Wait,
+        }
+    }
+
+    pub fn on_events(&mut self, events: &[crate::protocol::IdleEvent]) -> IdleAction {
+        if events.iter().any(|e| e.needs_resync()) {
+            self.state = IdleState::ResyncNeeded;
+            self.last_event = Some(format!("{} update(s) via IDLE", events.len()));
+            self.failures = 0;
+            return IdleAction::Resync;
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, crate::protocol::IdleEvent::Bye(_)))
+        {
+            return self.on_failure("server closed the IDLE connection");
+        }
+        IdleAction::Wait
+    }
+
+    pub fn on_failure(&mut self, error: &str) -> IdleAction {
+        self.failures = self.failures.saturating_add(1);
+        self.state = IdleState::Backoff;
+        self.watching_since_unix = None;
+        self.last_event = Some(error.to_string());
+        IdleAction::Reconnect {
+            delay_secs: Self::backoff_secs(self.failures),
+        }
+    }
+
+    pub fn backoff_secs(failures: u32) -> i64 {
+        let shift = failures.saturating_sub(1).min(4);
+        (30i64 << shift).min(300)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self.state {
+            IdleState::Stopped => "Push (IDLE) off",
+            IdleState::Watching => "Watching for new mail (IDLE)",
+            IdleState::ResyncNeeded => "New mail arrived (IDLE)",
+            IdleState::Backoff => "IDLE reconnecting",
+            IdleState::Unsupported => "Server has no IDLE; polling instead",
+        }
+    }
+}
+
+/// One IDLE round on an authenticated client: select the
+/// folder, wait for an update or `timeout`, DONE. Returns the
+/// events; `MailError::Unsupported` when the server has no IDLE
+/// (caller falls back to polling and labels it).
+pub fn idle_round<T: Transport>(
+    client: &mut ImapClient<T>,
+    folder: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<crate::protocol::IdleEvent>, MailError> {
+    if !client.capabilities().is_empty() && !client.supports_idle() {
+        return Err(MailError::Unsupported(
+            "server does not advertise IDLE; fall back to polling".into(),
+        ));
+    }
+    client.select(folder)?;
+    client.idle_wait(timeout)
+}
+
+/// Append sent messages to the server Sent folder on an
+/// authenticated client. Best-effort by design: the mail is
+/// already delivered and filed locally, so failures are
+/// reported as a warning, never as a send failure. Returns
+/// (appended, first error).
+pub fn append_sent_with_client<T: Transport>(
+    client: &mut ImapClient<T>,
+    raw_messages: &[String],
+) -> (usize, Option<String>) {
+    if raw_messages.is_empty() {
+        return (0, None);
+    }
+    let sent_folder = client
+        .list_folders()
+        .ok()
+        .and_then(|folders| {
+            folders
+                .into_iter()
+                .find(|f| f.kind == crate::FolderKind::Sent)
+                .map(|f| f.name)
+        })
+        .unwrap_or_else(|| "Sent".to_string());
+    let flags = crate::Flags {
+        read: true,
+        ..crate::Flags::default()
+    };
+    let mut appended = 0usize;
+    let mut first_error = None;
+    for raw in raw_messages {
+        match client.append(&sent_folder, &flags, None, raw.as_bytes()) {
+            Ok(_) => appended += 1,
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "sent mail could not be filed in server {sent_folder}: {e}"
+                    ));
+                }
+            }
+        }
+    }
+    (appended, first_error)
 }
 
 #[cfg(test)]
@@ -987,6 +1256,11 @@ mod tests {
         fn is_encrypted(&self) -> bool {
             self.encrypted
         }
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> crate::MailResult<()> {
+            self.tcp
+                .set_read_timeout(timeout)
+                .map_err(crate::MailError::Io)
+        }
         fn start_tls(&mut self, _host: &str) -> crate::MailResult<()> {
             self.encrypted = true;
             Ok(())
@@ -1080,6 +1354,21 @@ mod tests {
                     send(w, FULL_MSG);
                     send(w, ")\r\n");
                     send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    // Literal: {n} then continuation, raw, CRLF.
+                    let n: usize = line
+                        .rsplit('{')
+                        .next()
+                        .and_then(|t| t.trim_end_matches('}').parse().ok())
+                        .unwrap_or(0);
+                    send(w, "+ ready for literal\r\n");
+                    let mut buf = vec![0u8; n + 2];
+                    use std::io::Read as _;
+                    let _ = r.read_exact(&mut buf);
+                    send(w, &format!("{tag} OK [APPENDUID 55 42] append done\r\n"));
+                } else if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE UIDPLUS AUTH=XOAUTH2\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
                 } else if upper.contains(" LOGOUT") {
                     send(w, "* BYE mock closing\r\n");
                     send(w, &format!("{tag} OK logout done\r\n"));
@@ -1181,6 +1470,11 @@ mod tests {
         assert_eq!(sync.folders_synced, 2, "Inbox and Sent both sync");
         assert_eq!(sync.imported, 2);
         assert_eq!(outcome.drain.as_ref().unwrap().sent_ids.len(), 1);
+        assert_eq!(
+            outcome.appended_to_sent, 1,
+            "sent mail APPENDed to server Sent"
+        );
+        assert!(outcome.warning.is_none(), "{:?}", outcome.warning);
         assert!(store.outbox_queue.is_empty());
         // Queued placeholder moved Outbox -> Sent.
         let sent_id = store
@@ -1213,6 +1507,7 @@ mod tests {
         let line = session.status_line(NOW);
         assert!(line.contains("Connected via IMAP/SMTP"), "{line}");
         assert!(line.contains("sent 1"), "{line}");
+        assert!(line.contains("filed 1 in server Sent"), "{line}");
         assert!(!store.serialize().contains(FAKE_PASSWORD));
 
         let _ = imap.logout();
@@ -1239,5 +1534,30 @@ mod tests {
         assert!(session.status_line(NOW).contains("Outbox: 1 queued"));
         drop(imap);
         imap_server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_watch_state_machine() {
+        use crate::protocol::IdleEvent;
+        let mut watch = IdleWatch::default();
+        assert_eq!(watch.tick(NOW), IdleAction::Wait);
+        watch.start(NOW);
+        assert_eq!(watch.tick(NOW + 60), IdleAction::Wait);
+        assert_eq!(watch.tick(NOW + IDLE_REISSUE_SECS), IdleAction::Reissue);
+        assert_eq!(watch.on_events(&[IdleEvent::Exists(3)]), IdleAction::Resync);
+        assert_eq!(watch.state, IdleState::ResyncNeeded);
+        watch.start(NOW);
+        assert_eq!(
+            watch.on_failure("connection reset"),
+            IdleAction::Reconnect { delay_secs: 30 }
+        );
+        assert_eq!(
+            watch.on_failure("again"),
+            IdleAction::Reconnect { delay_secs: 60 }
+        );
+        assert_eq!(IdleWatch::backoff_secs(99), 300);
+        watch.mark_unsupported();
+        assert_eq!(watch.tick(NOW), IdleAction::PollInstead);
+        assert!(watch.label().contains("polling"));
     }
 }
