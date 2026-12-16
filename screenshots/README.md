@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**317 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**320 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -14,6 +14,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/task-manager](#appstask-manager) — 3 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 2 shots. Crabby Terminal
 - [apps/text-editor](#appstext-editor) — 1 shots. Crabby Text Editor
+- [compatibility](#compatibility) — 3 shots. Proton/Wine detection, learned launch plan, seamless VM (Light/Dark/Glass)
 - [density](#density) — 24 shots. Size/density presets (Compact/Default/Spacious/Large) x Light/Dark/Glass, desktop + Settings sliders
 - [file-explorer/archive](#file-explorerarchive) — 4 shots. Archive browsing, creation and compression
 - [file-explorer/file-operations](#file-explorerfile-operations) — 4 shots. Copy/move progress, conflicts, organize and compare
@@ -1039,6 +1040,19 @@ Window tiling, overview, Alt-Tab and snap
 
 ### wm-tiling-light.png
 <img src="shell/window-management/wm-tiling-light.png" width="720" alt="wm-tiling-light.png">
+
+## compatibility
+
+Proton/Wine detection, learned launch plan, seamless VM (Light/Dark/Glass), rendered from the crabby-compat fixture report (see docs/COMPATIBILITY.md)
+
+### light.png
+<img src="compatibility/light.png" width="720" alt="light.png">
+
+### dark.png
+<img src="compatibility/dark.png" width="720" alt="dark.png">
+
+### glass.png
+<img src="compatibility/glass.png" width="720" alt="glass.png">
 
 ## density
 
