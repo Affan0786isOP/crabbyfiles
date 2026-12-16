@@ -22,7 +22,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_launcher::discover::{
     demo_discovered_fixtures, discover_desktop_apps, discover_start_menu_apps,
 };
@@ -460,10 +460,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut app.hits,
     );
     draw_toolbar(app, text, &mut p, w, &pal);
-    let chips_y = TITLE_H + 64.0;
+    let chips_y = chrome::title_h() + 64.0;
     draw_section_chips(app, text, &mut p, w, chips_y, &pal);
     let cy = chips_y + 44.0;
-    let content_h = h - STATUS_H - TASKBAR_H - DETAIL_H - cy - 18.0;
+    let content_h = h - chrome::status_h() - TASKBAR_H - DETAIL_H - cy - 18.0;
     if app.menu_open {
         let searching = !app.query.trim().is_empty();
         if searching || app.section != Section::Home {
@@ -543,7 +543,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 }
 
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
-    let y = TITLE_H + 12.0;
+    let y = chrome::title_h() + 12.0;
     // Search field (always focused: typing goes here).
     let field = Rect::new(16.0, y, 430.0, 40.0);
     p.rounded_rect(field, 10.0, pal.field);
@@ -790,12 +790,7 @@ fn draw_row(
     show_desc: bool,
 ) {
     let selected = app.selected.as_deref() == Some(entry.id.as_str());
-    if selected || r.contains(app.hover) {
-        p.rounded_rect(r, 8.0, pal.card_sel);
-        if selected {
-            p.border(r, 8.0, 1.4, CRAB);
-        }
-    }
+    chrome::list_row(p, r, pal, r.contains(app.hover), selected);
     draw_app_icon(
         text,
         p,
@@ -1308,7 +1303,7 @@ fn draw_detail(
     pal: &Pal,
     glass: bool,
 ) {
-    let y = h - STATUS_H - TASKBAR_H - DETAIL_H - 8.0;
+    let y = h - chrome::status_h() - TASKBAR_H - DETAIL_H - 8.0;
     let panel = Rect::new(16.0, y, w - 32.0, DETAIL_H);
     chrome::card(p, panel, pal, glass);
     let Some(entry) = app
@@ -1441,7 +1436,7 @@ fn draw_start_glyph(p: &mut Painter, style: StartStyle, c: Point, s: f32, color:
 }
 
 fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let y = h - STATUS_H - TASKBAR_H;
+    let y = h - chrome::status_h() - TASKBAR_H;
     p.fill_rect(
         Rect::new(0.0, y, w, TASKBAR_H),
         if app.kind == ThemeKind::Glass {

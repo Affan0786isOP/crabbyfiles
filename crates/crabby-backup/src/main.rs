@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crabby_backup::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -35,18 +36,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -120,51 +129,31 @@ struct Palette {
     text: Color,
     muted: Color,
     faint: Color,
-    selected: Color,
     chip: Color,
     dialog: Color,
 }
 fn palette(kind: ThemeKind) -> Palette {
-    match kind {
-        ThemeKind::Light => Palette {
-            kind,
-            bg: Color::rgb(0xf6, 0xf1, 0xe8),
-            panel: Color::rgb(0xff, 0xfd, 0xf8),
-            panel_alt: Color::rgb(0xef, 0xe7, 0xd8),
-            border: Color::rgb(0xe0, 0xd4, 0xbf),
-            text: NAVY,
-            muted: Color::rgb(0x52, 0x64, 0x7c),
-            faint: Color::rgb(0x8a, 0x97, 0xa8),
-            selected: Color::rgb(0xfd, 0xec, 0xe2),
-            chip: Color::rgb(0xea, 0xf0, 0xf7),
-            dialog: Color::rgb(0xff, 0xfd, 0xf8),
+    // Suite design-system tokens (harbor navy / crab / warm paper).
+    let pal = suite::palette(kind);
+    Palette {
+        kind,
+        bg: if kind == ThemeKind::Glass {
+            pal.bg_bottom
+        } else {
+            pal.bg
         },
-        ThemeKind::Dark => Palette {
-            kind,
-            bg: Color::rgb(0x0e, 0x1b, 0x2e),
-            panel: Color::rgb(0x16, 0x28, 0x3f),
-            panel_alt: Color::rgb(0x1d, 0x33, 0x50),
-            border: Color::rgb(0x2a, 0x40, 0x5e),
-            text: Color::rgb(0xf2, 0xee, 0xe6),
-            muted: Color::rgb(0xa9, 0xb8, 0xc9),
-            faint: Color::rgb(0x71, 0x85, 0x9c),
-            selected: Color::rgb(0x2a, 0x3d, 0x5c),
-            chip: Color::rgb(0x1d, 0x33, 0x50),
-            dialog: Color::rgb(0x16, 0x28, 0x3f),
+        panel: if kind == ThemeKind::Glass {
+            pal.paper.with_alpha(208)
+        } else {
+            pal.paper
         },
-        ThemeKind::Glass => Palette {
-            kind,
-            bg: Color::rgb(0x12, 0x22, 0x38),
-            panel: Color::rgb(0x1e, 0x3a, 0x5f).with_alpha(165),
-            panel_alt: Color::WHITE.with_alpha(30),
-            border: Color::WHITE.with_alpha(64),
-            text: Color::WHITE,
-            muted: Color::rgb(0xc8, 0xd6, 0xe6),
-            faint: Color::rgb(0x93, 0xa9, 0xc2),
-            selected: CRAB.with_alpha(90),
-            chip: Color::WHITE.with_alpha(34),
-            dialog: Color::rgb(0x1a, 0x32, 0x52), // opaque, always
-        },
+        panel_alt: pal.chip,
+        border: pal.border,
+        text: pal.ink,
+        muted: pal.muted,
+        faint: pal.faint,
+        chip: pal.chip,
+        dialog: pal.paper, // opaque, always
     }
 }
 
@@ -370,21 +359,22 @@ fn panel(app: &App, p: &mut Painter, r: Rect) {
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary: bool) {
     let hovered = r.contains(app.hover);
-    let fill = if primary {
-        if hovered {
-            Color::rgb(0xd9, 0x55, 0x1c)
-        } else {
-            CRAB
-        }
-    } else if hovered {
-        app.pal.panel_alt
+    let pal = suite::palette(app.pal.kind);
+    let style = if primary {
+        suite::Btn::Accent
     } else {
-        app.pal.panel
+        suite::Btn::Normal
     };
-    p.rounded_rect(r, 10.0, fill);
-    if !primary {
-        p.border(r, 10.0, 1.0, app.pal.border);
-    }
+    suite::button_surface(
+        p,
+        r,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hovered,
+            ..Default::default()
+        },
+    );
     text.draw_center(
         p,
         label,
@@ -487,10 +477,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if pal.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                NAVY,
+                suite::Btn::Accent,
+                &suite::palette(pal.kind),
+                suite::BtnState::default(),
             );
         }
         text.draw_center(
@@ -564,12 +556,13 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, demo) in app.jobs.iter().enumerate() {
         let r = l.job_rows[i];
-        if i == app.selected {
-            p.rounded_rect(r, 12.0, pal.selected);
-            p.border(r, 12.0, 1.5, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 12.0, pal.panel_alt);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(pal.kind),
+            r.contains(app.hover),
+            i == app.selected,
+        );
         let x = r.x() + 16.0;
         p.circle(
             Point::new(x + 5.0, r.y() + 24.0),
@@ -843,12 +836,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     ];
     for (i, policy) in policies.iter().enumerate() {
         let r = policy_rows(w, h)[i];
-        if *policy == app.policy {
-            p.rounded_rect(r, 10.0, pal.selected);
-            p.border(r, 10.0, 1.5, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, pal.panel_alt);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(pal.kind),
+            r.contains(app.hover),
+            *policy == app.policy,
+        );
         p.circle_border(Point::new(r.x() + 20.0, r.center().y), 7.0, 1.8, pal.muted);
         if *policy == app.policy {
             p.circle(Point::new(r.x() + 20.0, r.center().y), 3.6, CRAB);

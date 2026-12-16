@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_diskmgr::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -41,18 +42,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -380,8 +389,14 @@ struct Layout {
     footer: Rect,
 }
 
-const DISK_ROW_H: f32 = 58.0;
-const PART_ROW_H: f32 = 36.0;
+/// Density-scaled (was const 58.0 at 100%).
+fn disk_row_h() -> f32 {
+    58.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled (was const 36.0 at 100%).
+fn part_row_h() -> f32 {
+    36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 
 fn layout(w: f32, h: f32) -> Layout {
     let pad = 24.0;
@@ -577,10 +592,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -591,16 +608,16 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
     }
     let rb = l.refresh_btn;
-    p.rounded_rect(
+    suite::button_surface(
+        &mut p,
         rb,
-        10.0,
-        if rb.contains(app.hover) {
-            t.control_hover
-        } else {
-            t.control
+        suite::Btn::Normal,
+        &suite::palette(t.kind),
+        suite::BtnState {
+            hover: rb.contains(app.hover),
+            ..Default::default()
         },
     );
-    p.border(rb, 10.0, 1.0, t.border);
     text.draw_center(
         &mut p,
         "Refresh",
@@ -799,7 +816,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         return;
     }
-    let max_rows = (((l.disk_list.height() - 44.0) / DISK_ROW_H).floor() as usize).max(1);
+    let max_rows = (((l.disk_list.height() - 44.0) / disk_row_h()).floor() as usize).max(1);
     p.push_clip(Rect::new(
         l.disk_list.x() + 1.0,
         l.disk_list.y() + 36.0,
@@ -809,21 +826,18 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, disk) in disks.iter().take(max_rows).enumerate() {
         let r = Rect::new(
             l.disk_list.x() + 8.0,
-            l.disk_list.y() + 38.0 + i as f32 * DISK_ROW_H,
+            l.disk_list.y() + 38.0 + i as f32 * disk_row_h(),
             l.disk_list.width() - 16.0,
-            DISK_ROW_H - 4.0,
+            disk_row_h() - 4.0,
         );
         let selected = app.selected_disk.as_deref() == Some(disk.name.as_str());
-        if selected {
-            p.rounded_rect(r, 9.0, t.surface_selected);
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
         let icon_color = if selected { BRAND } else { t.text_muted };
         draw_disk_icon(
             p,
@@ -1133,21 +1147,23 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             .collect()
     };
 
-    let max_rows = (((area.height() - 28.0) / PART_ROW_H).floor() as usize).max(1);
+    let max_rows = (((area.height() - 28.0) / part_row_h()).floor() as usize).max(1);
     for (i, row) in rows.iter().take(max_rows).enumerate() {
         let r = Rect::new(
             area.x() + 4.0,
-            area.y() + 26.0 + i as f32 * PART_ROW_H,
+            area.y() + 26.0 + i as f32 * part_row_h(),
             area.width() - 8.0,
-            PART_ROW_H - 3.0,
+            part_row_h() - 3.0,
         );
         let selected =
             row.selectable.is_some() && app.selected_part.as_deref() == row.selectable.as_deref();
-        if selected {
-            p.rounded_rect(r, 8.0, t.surface_selected);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
         let base = r.center().y + 5.0;
         p.rounded_rect(
             Rect::new(name_x - 2.0, r.center().y - 7.0, 14.0, 14.0),
@@ -1641,9 +1657,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1678,7 +1694,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     // Disk list rows.
     if l.disk_list.contains(pt) && y > l.disk_list.y() + 36.0 {
-        let idx = ((y - l.disk_list.y() - 38.0) / DISK_ROW_H).floor().max(0.0) as usize;
+        let idx = ((y - l.disk_list.y() - 38.0) / disk_row_h())
+            .floor()
+            .max(0.0) as usize;
         if let Some(disk) = app.mgr.snapshot.disks.get(idx) {
             let name = disk.name.clone();
             app.select_disk(&name);
@@ -1705,7 +1723,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     // Partition rows.
     if l.part_rows.contains(pt) && y > l.part_rows.y() + 26.0 {
-        let idx = ((y - l.part_rows.y() - 26.0) / PART_ROW_H).floor().max(0.0) as usize;
+        let idx = ((y - l.part_rows.y() - 26.0) / part_row_h())
+            .floor()
+            .max(0.0) as usize;
         if let Some(disk) = app.disk() {
             if let Some(part) = disk.partitions.get(idx) {
                 app.selected_part = Some(part.name.clone());
@@ -1716,9 +1736,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

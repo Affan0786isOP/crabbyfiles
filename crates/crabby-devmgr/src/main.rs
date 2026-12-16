@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_devmgr::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -21,8 +22,14 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const ROW_H: f32 = 54.0;
-const CAT_ROW_H: f32 = 38.0;
+/// Density-scaled (was const 54.0 at 100%).
+fn row_h() -> f32 {
+    54.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled (was const 38.0 at 100%).
+fn cat_row_h() -> f32 {
+    38.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -31,18 +38,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -348,7 +363,7 @@ fn layout(w: f32, h: f32) -> Layout {
 }
 
 fn page_size(l: &Layout) -> usize {
-    (((l.list.height() - 16.0) / ROW_H).floor() as usize).max(1)
+    (((l.list.height() - 16.0) / row_h()).floor() as usize).max(1)
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -399,18 +414,34 @@ fn button(
 ) {
     let t = &app.theme;
     match filled {
-        Some(c) => p.rounded_rect(r, 10.0, c.with_alpha(if enabled { 255 } else { 90 })),
-        None => {
-            p.rounded_rect(
+        Some(c) => {
+            // Caller-chosen fill (e.g. danger) on the shared radius.
+            let rad = crabby_suite_ui::density_metrics().radius_md;
+            p.rounded_rect_gradient(
                 r,
-                10.0,
-                if enabled && r.contains(app.hover) {
-                    t.control_hover
-                } else {
-                    t.control
+                rad,
+                c.lerp(Color::WHITE, 0.10),
+                c.with_alpha(if enabled { 255 } else { 90 }),
+            );
+            p.border(r, rad, 1.0, c.lerp(Color::BLACK, 0.18));
+        }
+        None => {
+            let pal = suite::palette(t.kind);
+            let style = if enabled {
+                suite::Btn::Normal
+            } else {
+                suite::Btn::Disabled
+            };
+            suite::button_surface(
+                p,
+                r,
+                style,
+                &pal,
+                suite::BtnState {
+                    hover: enabled && r.contains(app.hover),
+                    ..Default::default()
                 },
             );
-            p.border(r, 10.0, 1.0, t.border);
         }
     }
     let col = if filled.is_some() {
@@ -428,14 +459,6 @@ fn chip_color(app: &App) -> Color {
         Color::WHITE.with_alpha(30)
     } else {
         app.theme.control_hover.with_alpha(170)
-    }
-}
-
-fn selected_color(app: &App) -> Color {
-    if app.theme.is_glass() {
-        BRAND.with_alpha(58)
-    } else {
-        app.theme.surface_selected
     }
 }
 
@@ -703,10 +726,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -719,8 +744,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search + actions.
     let s = l.search;
-    p.rounded_rect(s, 10.0, t.control);
-    p.border(s, 10.0, 1.0, t.border);
+    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -824,24 +848,21 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, (cat, label, n)) in rows.iter().enumerate() {
         let r = Rect::new(
             l.sidebar.x() + 8.0,
-            l.sidebar.y() + 42.0 + i as f32 * CAT_ROW_H,
+            l.sidebar.y() + 42.0 + i as f32 * cat_row_h(),
             l.sidebar.width() - 16.0,
-            CAT_ROW_H - 4.0,
+            cat_row_h() - 4.0,
         );
         if r.bottom() > l.sidebar.bottom() - 8.0 {
             break;
         }
         let selected = app.category == *cat;
-        if selected {
-            p.rounded_rect(r, 8.0, selected_color(app));
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
         let icon_col = if selected {
             if t.is_glass() {
                 BRAND
@@ -911,21 +932,18 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device
     for (i, dev) in vis.iter().skip(app.scroll).take(page).enumerate() {
         let r = Rect::new(
             l.list.x() + 6.0,
-            l.list.y() + 8.0 + i as f32 * ROW_H,
+            l.list.y() + 8.0 + i as f32 * row_h(),
             l.list.width() - 12.0,
-            ROW_H - 4.0,
+            row_h() - 4.0,
         );
         let selected = app.selected.as_deref() == Some(dev.id.as_str());
-        if selected {
-            p.rounded_rect(r, 9.0, selected_color(app));
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 7.0, 3.0, r.height() - 14.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
         // Icon chip.
         let chip = Rect::new(r.x() + 10.0, r.center().y - 18.0, 36.0, 36.0);
         p.rounded_rect(chip, 9.0, chip_color(app));
@@ -1218,9 +1236,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1238,7 +1256,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let counts = app.mgr.category_counts();
         let mut cats: Vec<Option<Category>> = vec![None];
         cats.extend(counts.iter().map(|(c, _)| Some(*c)));
-        let idx = ((y - l.sidebar.y() - 42.0) / CAT_ROW_H).floor();
+        let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
         if idx >= 0.0 {
             if let Some(cat) = cats.get(idx as usize) {
                 app.category = *cat;
@@ -1275,7 +1293,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     // Device list.
     if l.list.contains(pt) {
-        let idx = app.scroll + ((y - l.list.y() - 8.0) / ROW_H).floor().max(0.0) as usize;
+        let idx = app.scroll + ((y - l.list.y() - 8.0) / row_h()).floor().max(0.0) as usize;
         let vis = app.visible();
         if let Some(dev) = vis.get(idx) {
             app.selected = Some(dev.id.clone());
@@ -1286,9 +1304,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

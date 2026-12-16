@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_services::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -26,8 +27,16 @@ const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const GREEN: Color = Color::rgb(0x22, 0xc5, 0x5e);
 const AMBER: Color = Color::rgb(0xf5, 0x9e, 0x0b);
 const BLUE: Color = Color::rgb(0x4c, 0xc2, 0xff);
-const ROW_H: f32 = 42.0;
-const HEADER_H: f32 = 34.0;
+/// Density-scaled (was const 42.0 at 100%).
+fn row_h() -> f32 {
+    42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled (was const 34.0 at 100%).
+fn header_h() -> f32 {
+    34.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -36,18 +45,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -351,7 +368,7 @@ fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
 }
 
 fn page_size(l: &Layout) -> usize {
-    (((l.table.height() - HEADER_H) / ROW_H).floor() as usize).max(1)
+    (((l.table.height() - header_h()) / row_h()).floor() as usize).max(1)
 }
 
 // ---------- drawing ----------
@@ -513,10 +530,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -527,16 +546,16 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
     }
     let rb = l.refresh_btn;
-    p.rounded_rect(
+    suite::button_surface(
+        &mut p,
         rb,
-        10.0,
-        if rb.contains(app.hover) {
-            t.control_hover
-        } else {
-            t.control
+        suite::Btn::Normal,
+        &suite::palette(t.kind),
+        suite::BtnState {
+            hover: rb.contains(app.hover),
+            ..Default::default()
         },
     );
-    p.border(rb, 10.0, 1.0, t.border);
     text.draw_center(
         &mut p,
         "Refresh",
@@ -550,8 +569,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search.
     let s = l.search;
-    p.rounded_rect(s, 10.0, t.control);
-    p.border(s, 10.0, 1.0, t.border);
+    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -710,13 +728,13 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     let name_x = l.table.x() + 16.0;
     let name_w = pill_x - name_x - 16.0;
 
-    let hy = l.table.y() + HEADER_H / 2.0 + 5.0;
+    let hy = l.table.y() + header_h() / 2.0 + 5.0;
     text.draw(p, "Service", name_x, hy, 13.0, t.text_muted);
     text.draw(p, "Status", pill_x + 4.0, hy, 13.0, t.text_muted);
     text.draw_right(p, "Startup", startup_r, hy, 13.0, t.text_muted);
     p.line(
-        Point::new(l.table.x() + 12.0, l.table.y() + HEADER_H),
-        Point::new(l.table.right() - 12.0, l.table.y() + HEADER_H),
+        Point::new(l.table.x() + 12.0, l.table.y() + header_h()),
+        Point::new(l.table.right() - 12.0, l.table.y() + header_h()),
         1.0,
         t.border,
     );
@@ -731,7 +749,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             p,
             &msg,
             l.table.center().x,
-            l.table.y() + HEADER_H + 48.0,
+            l.table.y() + header_h() + 48.0,
             14.0,
             t.text_muted,
         );
@@ -739,32 +757,30 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
     }
 
     let page = page_size(l);
-    let rows_y = l.table.y() + HEADER_H;
+    let rows_y = l.table.y() + header_h();
     p.push_clip(Rect::new(
         l.table.x() + 1.0,
         rows_y,
         l.table.width() - 2.0,
-        l.table.height() - HEADER_H - 4.0,
+        l.table.height() - header_h() - 4.0,
     ));
     for (i, svc) in vis.iter().skip(app.scroll).take(page).enumerate() {
         let idx = app.scroll + i;
         let r = Rect::new(
             l.table.x() + 6.0,
-            rows_y + 4.0 + i as f32 * ROW_H,
+            rows_y + 4.0 + i as f32 * row_h(),
             l.table.width() - 12.0,
-            ROW_H - 2.0,
+            row_h() - 2.0,
         );
         let selected = app.selected.as_deref() == Some(svc.id.as_str());
-        if selected {
-            p.rounded_rect(r, 8.0, t.surface_selected);
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, t.surface_hover);
-        } else if idx % 2 == 1 && !t.is_glass() {
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
+        if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
             p.rounded_rect(r, 8.0, t.surface_hover.with_alpha(90));
         }
 
@@ -826,7 +842,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
             l.table.right() - 8.0,
             rows_y + 6.0,
             4.0,
-            l.table.height() - HEADER_H - 12.0,
+            l.table.height() - header_h() - 12.0,
         );
         p.rounded_rect(track, 2.0, t.border.with_alpha(90));
         let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
@@ -1167,9 +1183,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1192,9 +1208,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    if l.table.contains(pt) && y > l.table.y() + HEADER_H {
+    if l.table.contains(pt) && y > l.table.y() + header_h() {
         let idx = app.scroll
-            + ((y - l.table.y() - HEADER_H - 4.0) / ROW_H)
+            + ((y - l.table.y() - header_h() - 4.0) / row_h())
                 .floor()
                 .max(0.0) as usize;
         let vis = app.visible();
@@ -1207,9 +1223,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

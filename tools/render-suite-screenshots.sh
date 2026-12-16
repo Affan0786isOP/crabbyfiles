@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Render every Crabby suite app headless in Light, Dark and Glass into
+# screenshots/apps/<app>/<app>-<theme>.png for visual QA.
+#
+# Usage: tools/render-suite-screenshots.sh [app ...]
+#   With no arguments all suite apps are rendered; pass app names
+#   (e.g. `mail terminal`) to re-render a subset.
+# Requires the debug binaries (cargo build --workspace --bins) and
+# python3 with Pillow for PPM -> PNG conversion.
+set -u
+cd "$(dirname "$0")/.."
+BIN=target/debug
+OUT=screenshots/apps
+mkdir -p "$OUT"
+fail=0
+
+# app:env-prefix[:extra-args]  (store takes --theme/--render args instead)
+APPS="
+archive:CRABBY_ARCHIVE
+backup:CRABBY_BACKUP
+browser:CRABBY_BROWSER
+calculator:CRABBY_CALCULATOR
+calendar:CRABBY_CAL
+clipboard:CRABBY_CLIPBOARD
+clock:CRABBY_CLOCK
+devmgr:CRABBY_DEVMGR
+diskmgr:CRABBY_DISKMGR
+eventviewer:CRABBY_EV
+firewall:CRABBY_FW
+image-viewer:CRABBY_IMAGE:--demo
+launcher:CRABBY_LAUNCHER
+lock:CRABBY_LOCK
+login:CRABBY_LOGIN
+mail:CRABBY_MAIL
+media:CRABBY_MEDIA
+notes:CRABBY_NOTES
+notifications:CRABBY_NOTIFICATIONS
+paint:CRABBY_PAINT
+pdf:CRABBY_PDF
+quicksettings:CRABBY_QS
+recovery:CRABBY_RECOVERY
+search:CRABBY_SEARCH
+security:CRABBY_SEC
+services:CRABBY_SERVICES
+shell:CRABBY_SHELL
+store:
+task-manager:CRABBY_TM
+terminal:CRABBY_TERMINAL
+text-editor:CRABBY_EDIT
+widgets:CRABBY_WIDGETS
+wm:CRABBY_WM
+"
+
+want() {
+    [ $# -eq 0 ] && return 0
+    local a
+    for a in "$@"; do [ "$a" = "$1" ] && return 0; done
+    return 1
+}
+# shellcheck disable=SC2120
+SELECTED=("$@")
+
+for entry in $APPS; do
+    app=${entry%%:*}
+    rest=${entry#*:}
+    prefix=${rest%%:*}
+    extra=""
+    case "$rest" in *:*) extra=${rest#*:} ;; esac
+    if [ ${#SELECTED[@]} -gt 0 ]; then
+        ok=0
+        for a in "${SELECTED[@]}"; do [ "$a" = "$app" ] && ok=1; done
+        [ $ok -eq 1 ] || continue
+    fi
+    mkdir -p "$OUT/$app"
+    for theme in light dark glass; do
+        dest="$OUT/$app/$app-$theme.png"
+        tmp=$(mktemp /tmp/crabby-shot-XXXXXX)
+        if [ "$app" = store ]; then
+            timeout 30 "$BIN/crabby-store" --theme "$theme" --render "$tmp" >/dev/null 2>&1
+        else
+            # shellcheck disable=SC2086
+            extra_env=""
+            [ "$app" = terminal ] && extra_env="CRABBY_TERMINAL_DEMO=1"
+            # shellcheck disable=SC2086
+            env $extra_env "${prefix}_THEME=$theme" "${prefix}_RENDER=$tmp" \
+                timeout 30 "$BIN/crabby-$app" $extra >/dev/null 2>&1
+        fi
+        if [ ! -s "$tmp" ]; then
+            echo "FAIL $app $theme (no render output)"
+            fail=1
+            rm -f "$tmp"
+            continue
+        fi
+        python3 - "$tmp" "$dest" <<'PY'
+import sys
+from PIL import Image
+src, dest = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    magic = f.read(2)
+# Palette-quantize like the rest of screenshots/ to keep the repo lean.
+Image.open(src).convert("RGB").quantize(colors=256, method=Image.MEDIANCUT).save(
+    dest, optimize=True
+)
+PY
+        rm -f "$tmp"
+        echo "ok   $dest"
+    done
+done
+exit $fail

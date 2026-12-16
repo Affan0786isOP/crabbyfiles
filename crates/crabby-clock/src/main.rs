@@ -17,7 +17,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::model::{
     Alarm, CountdownTimer, Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
@@ -480,7 +480,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let tabs_y = TITLE_H + 12.0;
+    let tabs_y = chrome::title_h() + 12.0;
     chrome::tab_strip(
         text,
         &mut p,
@@ -509,7 +509,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
     let cy = tabs_y + 46.0;
-    let ch = h - STATUS_H - cy - 14.0;
+    let ch = h - chrome::status_h() - cy - 14.0;
     match app.tab {
         0 => draw_clock_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         1 => draw_stopwatch_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
@@ -566,7 +566,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         return;
     };
     let bw = 520.0f32.min(w - 32.0);
-    let r = Rect::new((w - bw) / 2.0, h - STATUS_H - 92.0, bw, 78.0);
+    let r = Rect::new((w - bw) / 2.0, h - chrome::status_h() - 92.0, bw, 78.0);
     p.shadow(
         r,
         14.0,
@@ -1013,9 +1013,7 @@ fn draw_stopwatch_tab(
         } else {
             None
         };
-        if tag.is_some() {
-            p.rounded_rect(row, 8.0, pal.card_sel);
-        }
+        chrome::list_row(p, row, pal, false, tag.is_some());
         text.draw_bold(
             p,
             &lap.index.to_string(),

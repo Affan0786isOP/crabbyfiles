@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crabby_security::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -38,18 +39,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -672,29 +681,25 @@ fn button(
 ) {
     let t = &app.theme;
     let hover = enabled && r.contains(app.hover);
-    if filled {
-        let c = if t.is_glass() { BRAND } else { t.accent };
-        p.rounded_rect(r, 10.0, c.with_alpha(if enabled { 255 } else { 80 }));
-        text.draw_center(
-            p,
-            label,
-            r.center().x,
-            r.center().y + 5.0,
-            13.5,
-            Color::WHITE.with_alpha(if enabled { 255 } else { 160 }),
-        );
+    let pal = suite::palette(t.kind);
+    let style = if !enabled {
+        suite::Btn::Disabled
+    } else if filled {
+        suite::Btn::Accent
     } else {
-        p.rounded_rect(r, 10.0, if hover { t.control_hover } else { t.control });
-        p.border(r, 10.0, 1.0, t.border);
-        text.draw_center(
-            p,
-            label,
-            r.center().x,
-            r.center().y + 5.0,
-            13.5,
-            t.text.with_alpha(if enabled { 255 } else { 110 }),
-        );
-    }
+        suite::Btn::Normal
+    };
+    let (ink, _) = suite::button_surface(
+        p,
+        r,
+        style,
+        &pal,
+        suite::BtnState {
+            hover,
+            ..Default::default()
+        },
+    );
+    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, ink);
 }
 
 fn toggle_switch(
@@ -778,19 +783,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     for (i, page) in Page::ALL.into_iter().enumerate() {
         let r = l.nav[i];
         let active = app.page == page;
-        if active {
-            p.rounded_rect(
-                r,
-                10.0,
-                if t.is_glass() {
-                    BRAND.with_alpha(70)
-                } else {
-                    t.surface_selected
-                },
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, t.surface_hover);
-        }
+        suite::list_row(
+            &mut p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            active,
+        );
         let col = if active && !t.is_glass() {
             t.accent
         } else if active {
@@ -1655,9 +1654,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1749,9 +1748,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

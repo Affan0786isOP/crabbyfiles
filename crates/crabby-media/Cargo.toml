@@ -25,3 +25,4 @@ crabby-text = { path = "../text" }
 ui = { path = "../ui" }
 # Read-only reuse of the explorer's ID3v2 / FLAC-Vorbis preview parsers.
 crabby-core = { path = "../core" }
+crabby-suite-ui = { path = "../crabby-suite-ui" }

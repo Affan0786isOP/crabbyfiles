@@ -26,7 +26,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::model::{
@@ -475,8 +475,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let cy = TITLE_H + 12.0;
-    let ch = h - STATUS_H - cy - 12.0;
+    let cy = chrome::title_h() + 12.0;
+    let ch = h - chrome::status_h() - cy - 12.0;
     let left_w = 520.0f32.min(w * 0.42);
     draw_greeter_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
     let rx = 16.0 + left_w + 16.0;
@@ -764,14 +764,18 @@ fn draw_greeter_panel(
             true,
         );
     } else {
-        chrome::button(
+        chrome::button_ex(
             text,
             p,
             signin,
             "Sign in",
             Btn::Accent,
             pal,
-            signin.contains(app.hover),
+            chrome::BtnState {
+                hover: signin.contains(app.hover),
+                pressed: false,
+                focused: true,
+            },
             16.0,
         );
         app.hits.push(signin, "signin");
@@ -825,13 +829,11 @@ fn draw_side_cards(
     for (i, u) in app.controller.users.iter().take(3).enumerate() {
         let row = Rect::new(x + 12.0, ry, w - 24.0, 44.0);
         let selected = i == app.controller.selected_user;
-        p.rounded_rect(row, 9.0, if selected { pal.card_sel } else { pal.chip });
-        p.border(
-            row,
-            9.0,
-            if selected { 1.6 } else { 1.0 },
-            if selected { CRAB } else { pal.border },
-        );
+        if selected {
+            chrome::card_selected(p, row, pal, glass);
+        } else {
+            chrome::list_row(p, row, pal, row.contains(app.hover), false);
+        }
         p.circle(
             Point::new(row.x() + 26.0, ry + 22.0),
             15.0,
@@ -906,7 +908,11 @@ fn draw_side_cards(
     for (i, s) in app.controller.sessions.iter().take(3).enumerate() {
         let row = Rect::new(x + 12.0, ry, w - 24.0, 36.0);
         let selected = i == app.controller.selected_session;
-        p.rounded_rect(row, 8.0, if selected { pal.card_sel } else { pal.chip });
+        if selected {
+            chrome::card_selected(p, row, pal, glass);
+        } else {
+            chrome::list_row(p, row, pal, row.contains(app.hover), false);
+        }
         p.border(
             row,
             8.0,

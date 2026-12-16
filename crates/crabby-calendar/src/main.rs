@@ -26,6 +26,7 @@ use crabby_calendar::datetime::{now_utc, today_utc};
 use crabby_calendar::demo::{demo_store, DEMO_BADGE};
 use crabby_calendar::views::{agenda_view, day_view, month_view, week_view, DayColumn};
 use crabby_calendar::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event as WindowEvent, Key, MouseButton, WindowConfig};
@@ -47,18 +48,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -423,21 +432,22 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, primary: bool) {
     let t = &app.theme;
     let hovered = r.contains(app.hover);
-    let fill = if primary {
-        if hovered {
-            BRAND.lerp(Color::WHITE, 0.12)
-        } else {
-            BRAND
-        }
-    } else if hovered {
-        t.control_hover
+    let pal = suite::palette(t.kind);
+    let style = if primary {
+        suite::Btn::Accent
     } else {
-        t.control
+        suite::Btn::Normal
     };
-    p.rounded_rect(r, 9.0, fill);
-    if !primary {
-        p.border(r, 9.0, 1.0, t.border);
-    }
+    suite::button_surface(
+        p,
+        r,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hovered,
+            ..Default::default()
+        },
+    );
     let col = if primary { Color::WHITE } else { t.text };
     text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, col);
 }
@@ -461,10 +471,12 @@ fn segmented(
     p.border(track, 10.0, 1.0, t.border);
     for (i, r) in btns.iter().enumerate() {
         if i == selected {
-            p.rounded_rect(
+            suite::button_surface(
+                p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { NAVY_2 },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if i == selected {
@@ -655,8 +667,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search box.
     let s = l.search;
-    p.rounded_rect(s, 10.0, t.control);
-    p.border(s, 10.0, 1.0, t.border);
+    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -1449,9 +1460,13 @@ fn draw_agenda(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 break;
             }
             let row = Rect::new(main.x() + 44.0, y, main.width() - 68.0, 38.0);
-            if row.contains(app.hover) && app.dialog.is_none() {
-                p.rounded_rect(row, 8.0, t.surface_hover.with_alpha(120));
-            }
+            suite::list_row(
+                p,
+                row,
+                &suite::palette(t.kind),
+                row.contains(app.hover) && app.dialog.is_none(),
+                false,
+            );
             let color = app.calendar_color(&occ.calendar_id);
             p.rounded_rect(Rect::new(row.x(), row.y() + 5.0, 5.0, 28.0), 2.5, color);
             let when = if occ.all_day {
@@ -1527,9 +1542,13 @@ fn draw_search_results(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.width() - 12.0,
             32.0,
         );
-        if row.contains(app.hover) {
-            p.rounded_rect(row, 8.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            row,
+            &suite::palette(t.kind),
+            row.contains(app.hover),
+            false,
+        );
         text.draw(
             p,
             &text.fit(label, 13.0, row.width() - 20.0),
@@ -1790,9 +1809,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -2196,9 +2215,9 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

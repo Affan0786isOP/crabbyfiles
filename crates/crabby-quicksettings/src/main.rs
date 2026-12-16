@@ -23,7 +23,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_quicksettings::model::{Change, MutationPlan};
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
@@ -712,7 +712,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let tabs_y = TITLE_H + 12.0;
+    let tabs_y = chrome::title_h() + 12.0;
     chrome::tab_strip(
         text,
         &mut p,
@@ -741,7 +741,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
     let cy = tabs_y + 46.0;
-    let ch = h - STATUS_H - cy - 14.0;
+    let ch = h - chrome::status_h() - cy - 14.0;
     match app.tab {
         0 => draw_quick(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         1 => draw_tray(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
@@ -1332,12 +1332,7 @@ fn draw_tray(
             break;
         }
         let selected = app.selected_tray.as_deref() == Some(item.key().as_str());
-        if selected {
-            p.rounded_rect(r, 10.0, pal.card_sel);
-            p.border(r, 10.0, 1.4, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, pal.chip);
-        }
+        chrome::list_row(p, r, pal, r.contains(app.hover), selected);
         tray_glyph(
             p,
             &item.icon_name,
@@ -1698,12 +1693,9 @@ fn draw_calendar(
         let is_today = (cell.year, cell.month, cell.day) == (civil.year, civil.month, civil.day);
         let is_selected = (cell.year, cell.month, cell.day) == app.selected_day;
         if is_today {
-            p.rounded_rect(r, 10.0, CRAB);
-        } else if is_selected {
-            p.rounded_rect(r, 10.0, pal.card_sel);
-            p.border(r, 10.0, 1.6, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, pal.chip);
+            chrome::button_surface(p, r, chrome::Btn::Accent, pal, chrome::BtnState::default());
+        } else {
+            chrome::list_row(p, r, pal, r.contains(app.hover), is_selected);
         }
         let ink = if is_today {
             Color::WHITE

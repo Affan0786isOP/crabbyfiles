@@ -10,7 +10,8 @@
 //! Keys: Ctrl+Shift+T new tab · Ctrl+Shift+W close tab ·
 //!       Ctrl+Tab / Ctrl+Shift+Tab cycle · Alt+1..9 jump ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
-//! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless
+//! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
+//! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
 //! tabs and runs a demo command in the active one.
 
@@ -19,6 +20,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crabby_suite_ui::chrome as suite;
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::TabSet;
@@ -27,7 +29,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::Theme;
+use ui::{Theme, ThemeKind};
 
 // ---------- text (same pattern as crabby-shell / the explorer) ----------
 struct Text {
@@ -37,6 +39,12 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             mono: crabby_text::load_mono_font(),
@@ -122,8 +130,14 @@ impl Text {
 }
 
 // ---------- app ----------
-const TAB_BAR_H: f32 = 46.0;
-const STATUS_H: f32 = 28.0;
+/// Density-scaled (was const 46.0 at 100%).
+fn tab_bar_h() -> f32 {
+    46.0 / 38.0 * crabby_suite_ui::density_metrics().tab_h
+}
+/// Density-scaled (was const 28.0 at 100%).
+fn status_h() -> f32 {
+    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 const BODY_BG: Color = Color::rgb(13, 17, 23);
 const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
 
@@ -139,7 +153,11 @@ struct App {
 impl App {
     fn new(cwd: PathBuf, initial: ProfileKind) -> Self {
         let mut app = Self {
-            theme: Theme::dark(),
+            theme: suite::theme_for(match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
+                Ok("light") => ThemeKind::Light,
+                Ok("glass") => ThemeKind::Glass,
+                _ => ThemeKind::Dark,
+            }),
             tabs: TabSet::new(),
             cwd,
             hover: Point::new(-100.0, -100.0),
@@ -209,7 +227,7 @@ fn profile_rect(i: usize, w: f32) -> Rect {
 fn grid_size(text: &Text, w: f32, h: f32) -> (usize, usize) {
     let cell_w = text.mono_cell_w(FONT_SIZE);
     let cols = (((w - 24.0) / cell_w).floor() as usize).max(10);
-    let rows = (((h - TAB_BAR_H - STATUS_H - 12.0) / CELL_H).floor() as usize).max(3);
+    let rows = (((h - tab_bar_h() - status_h() - 12.0) / CELL_H).floor() as usize).max(3);
     (cols, rows)
 }
 
@@ -218,25 +236,28 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), BODY_BG);
-    // Tab bar.
-    p.fill_rect(Rect::new(0.0, 0.0, w, TAB_BAR_H), t.surface);
-    p.fill_rect(Rect::new(0.0, TAB_BAR_H - 1.0, w, 1.0), t.border);
+    // Tab bar: navy chrome in every theme.
+    suite::panel_gradient(
+        &mut p,
+        Rect::new(0.0, 0.0, w, tab_bar_h()),
+        suite::palette(t.kind).chrome_top,
+        suite::palette(t.kind).chrome_bottom,
+        t.is_glass(),
+    );
+    p.fill_rect(
+        Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
+        suite::palette(t.kind).accent,
+    );
     let count = app.tabs.len();
     for (i, tab) in app.tabs.iter().enumerate() {
         let r = tab_rect(i, w, count);
         let active = i == app.tabs.active_index();
         let hov = r.contains(app.hover);
-        p.rounded_rect(
-            r,
-            8.0,
-            if active {
-                BODY_BG
-            } else if hov {
-                t.surface_hover
-            } else {
-                t.control
-            },
-        );
+        if active {
+            p.rounded_rect(r, 8.0, BODY_BG);
+        } else {
+            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+        }
         if active {
             p.fill_rect(
                 Rect::new(r.x() + 10.0, r.bottom() - 3.0, r.width() - 20.0, 3.0),
@@ -265,7 +286,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             r.x() + 28.0,
             r.center().y + 5.0,
             13.5,
-            if active { t.text } else { t.text_muted },
+            if active {
+                Color::rgb(0xe6, 0xed, 0xf3)
+            } else {
+                Color::rgb(0xc9, 0xd6, 0xe6)
+            },
         );
         let cr = tab_close_rect(i, w, count);
         if cr.contains(app.hover) {
@@ -277,19 +302,20 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             cr.center().x - 4.0,
             cr.center().y + 5.0,
             15.0,
-            t.text_muted,
+            Color::rgb(0x9d, 0xb0, 0xc6),
         );
     }
     // New-tab (+ = default profile) and profile launchers.
     let nr = new_tab_rect(w, count);
     if nr.right() < w - 262.0 {
-        p.rounded_rect(
+        suite::button_surface(
+            &mut p,
             nr,
-            8.0,
-            if nr.contains(app.hover) {
-                t.surface_hover
-            } else {
-                t.control
+            suite::Btn::Normal,
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: nr.contains(app.hover),
+                ..Default::default()
             },
         );
         text.draw(
@@ -304,17 +330,27 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     for (i, kind) in ProfileKind::all().iter().enumerate() {
         let r = profile_rect(i, w);
         let installed = resolve_current(*kind).is_some();
-        p.rounded_rect(
+        let style = if installed {
+            suite::Btn::Normal
+        } else {
+            suite::Btn::Disabled
+        };
+        suite::button_surface(
+            &mut p,
             r,
-            8.0,
-            if r.contains(app.hover) && installed {
-                t.surface_hover
-            } else {
-                t.control
+            style,
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: r.contains(app.hover) && installed,
+                ..Default::default()
             },
         );
         let label = format!("+ {}", kind.label());
-        let color = if installed { t.text } else { t.text_faint };
+        let color = if installed {
+            t.text
+        } else {
+            Color::rgb(0xb9, 0xc7, 0xda)
+        };
         text.draw(
             &mut p,
             &label,
@@ -328,8 +364,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if let Some(tab) = app.tabs.active() {
         let cell_w = text.mono_cell_w(FONT_SIZE);
         let origin_x = 12.0;
-        let origin_y = TAB_BAR_H + 6.0;
-        p.push_clip(Rect::new(0.0, TAB_BAR_H, w, h - TAB_BAR_H - STATUS_H));
+        let origin_y = tab_bar_h() + 6.0;
+        p.push_clip(Rect::new(0.0, tab_bar_h(), w, h - tab_bar_h() - status_h()));
         for row in 0..tab.rows() {
             let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
                 continue;
@@ -381,10 +417,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         // Scrollbar + scrollback badge.
         let total = tab.scrollback_len() + tab.rows();
         if total > tab.rows() {
-            let track_h = h - TAB_BAR_H - STATUS_H - 12.0;
+            let track_h = h - tab_bar_h() - status_h() - 12.0;
             let thumb_h = (track_h * tab.rows() as f32 / total as f32).max(24.0);
             let frac = 1.0 - tab.scroll_offset as f32 / tab.scrollback_len().max(1) as f32;
-            let thumb_y = TAB_BAR_H + 6.0 + (track_h - thumb_h) * frac;
+            let thumb_y = tab_bar_h() + 6.0 + (track_h - thumb_h) * frac;
             p.rounded_rect(
                 Rect::new(w - 8.0, thumb_y, 4.0, thumb_h),
                 2.0,
@@ -398,7 +434,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             );
             let tw = text.width(&label, 11.5);
             p.rounded_rect(
-                Rect::new(w - tw - 36.0, TAB_BAR_H + 8.0, tw + 20.0, 22.0),
+                Rect::new(w - tw - 36.0, tab_bar_h() + 8.0, tw + 20.0, 22.0),
                 6.0,
                 t.surface_selected,
             );
@@ -406,23 +442,46 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 &mut p,
                 &label,
                 w - tw - 26.0,
-                TAB_BAR_H + 23.0,
+                tab_bar_h() + 23.0,
                 11.5,
                 t.text,
             );
         }
-        // Status bar.
-        p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), t.surface);
-        p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
+        // Status bar: navy chrome.
+        suite::panel_gradient(
+            &mut p,
+            Rect::new(0.0, h - status_h(), w, status_h()),
+            suite::palette(t.kind).chrome_top,
+            suite::palette(t.kind).chrome_bottom,
+            t.is_glass(),
+        );
+        p.fill_rect(
+            Rect::new(0.0, h - status_h(), w, 1.0),
+            suite::palette(t.kind).accent,
+        );
         let status = text.fit(&tab.status, 12.0, (w - 430.0).max(80.0));
-        text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, t.text_muted);
+        text.draw(
+            &mut p,
+            &status,
+            12.0,
+            h - 9.0,
+            12.0,
+            Color::rgb(0xc9, 0xd6, 0xe6),
+        );
         let right = format!(
             "{}×{} · Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Tab cycle",
             tab.cols(),
             tab.rows()
         );
         let rw = text.width(&right, 12.0);
-        text.draw(&mut p, &right, w - rw - 18.0, h - 9.0, 12.0, t.text_faint);
+        text.draw(
+            &mut p,
+            &right,
+            w - rw - 18.0,
+            h - 9.0,
+            12.0,
+            Color::rgb(0x9d, 0xb0, 0xc6),
+        );
     }
 }
 
