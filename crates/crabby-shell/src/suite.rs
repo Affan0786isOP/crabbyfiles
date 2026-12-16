@@ -1057,6 +1057,8 @@ mod tests {
             let path = dir.join(format!("{}.desktop", a.id));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
+            // Windows checkouts may convert to CRLF.
+            let text = text.replace("\r\n", "\n");
             assert_eq!(text, desktop_entry(a), "{} is stale", path.display());
         }
     }

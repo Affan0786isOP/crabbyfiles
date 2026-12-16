@@ -2535,6 +2535,8 @@ garbage line
         assert!(dl.requires_confirmation);
     }
 
+    // Unix absolute-path model (/data, /home/...).
+    #[cfg(unix)]
     #[test]
     fn save_locations_validation() {
         let volumes = vec![vol("/", "ext4", "rw"), vol("/media/usb", "vfat", "ro")];
@@ -2678,6 +2680,7 @@ garbage line
         assert_eq!(AuditLog::parse_text(&log.to_text()).entries().len(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn config_round_trip_validate_sanitize() {
         let home = Path::new("/home/roshan");
