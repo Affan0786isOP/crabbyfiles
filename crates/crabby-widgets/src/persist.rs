@@ -22,14 +22,83 @@
 //! format tag, unknown kind/size, duplicate ids, trailing
 //! garbage — are hard errors: a corrupt store must never
 //! silently become a different board. Saves are atomic
-//! (write temp, then rename), following the suite pattern.
+//! (unique temp file in the same directory, fsync, rename,
+//! directory fsync on Unix) and private (0600 file, 0700 for
+//! a directory we create). Loads are size-capped and refuse
+//! symlinks/non-regular files. A corrupt store is quarantined
+//! aside by [`load_board_or_recover`] — never overwritten in
+//! place — and the board restarts from the starter layout
+//! with the recovery named in the status line.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::model::{Board, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize};
 
 pub const FORMAT_TAG: &str = "crabby-widgets-board";
 pub const FORMAT_VERSION: u64 = 1;
+/// A board file is at most 24 widgets of capped config text;
+/// anything near this size is not a board. Refuse to read it
+/// into memory rather than trusting the file.
+pub const MAX_STORE_BYTES: u64 = 1_048_576;
+
+/// Where the board lives when no `--store` is given, so the
+/// shell desktop, the launcher and a bare `crabby-widgets`
+/// all open the same board: `$XDG_CONFIG_HOME/crabby/` or
+/// `~/.config/crabby/` on Linux, `~/Library/Application
+/// Support/Crabby/` on macOS, `%APPDATA%\Crabby\` on
+/// Windows. `None` when no home/config base is known (the
+/// board then stays session-only and says so).
+pub fn default_store_path() -> Option<PathBuf> {
+    default_store_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::consts::OS,
+    )
+}
+
+/// Pure core of [`default_store_path`] (testable without
+/// touching the process environment). Empty bases are ignored;
+/// relative XDG/APPDATA bases are ignored too (freedesktop
+/// says a relative XDG_CONFIG_HOME is invalid).
+pub fn default_store_path_from(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    // Absolute-ness is judged for the target OS, not the
+    // host running the test (a Windows APPDATA path is not
+    // absolute by Unix rules and vice versa).
+    let usable = |p: &PathBuf| {
+        let text = p.to_string_lossy();
+        if text.is_empty() {
+            return false;
+        }
+        if os == "windows" {
+            let b = text.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || text.starts_with("\\\\")
+        } else {
+            text.starts_with('/')
+        }
+    };
+    let dir = match os {
+        "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
+        "macos" => home
+            .filter(|p| usable(p))?
+            .join("Library/Application Support/Crabby"),
+        _ => match xdg_config_home.filter(|p| usable(p)) {
+            Some(x) => x.join("crabby"),
+            None => home.filter(|p| usable(p))?.join(".config/crabby"),
+        },
+    };
+    Some(dir.join("widgets-board.json"))
+}
 
 // ---------- serializer ----------
 
@@ -481,23 +550,155 @@ pub fn deserialize_board(text: &str) -> Result<Board, String> {
     Ok(Board { widgets, next_id })
 }
 
+fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to {what} {}: it is a symlink",
+            path.display()
+        )),
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "refusing to {what} {}: not a regular file",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    // A symlinked store would be silently replaced by the
+    // rename (breaking the link) or, if followed, written
+    // through to an unexpected target. Refuse either way.
+    refuse_symlink(path, "save over")?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        let existed = parent.exists();
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        if !existed {
+            // Only tighten a directory we created; never
+            // chmod a directory the user already had.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialize_board(board))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    // Unique temp name in the same directory: two boards (or
+    // a board and a stray .tmp) can never collide, and the
+    // rename stays on one filesystem.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "widgets-board.json".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
+    let write_tmp = |tmp: &Path| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        f.write_all(serialize_board(board).as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    // Make the rename itself durable.
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn load_board(path: &Path) -> Result<Board, String> {
+    refuse_symlink(path, "load")?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if meta.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "{} is {} bytes, over the {MAX_STORE_BYTES}-byte board cap",
+            path.display(),
+            meta.len()
+        ));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     deserialize_board(&text)
+}
+
+/// Outcome of opening a board store at startup.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BoardLoad {
+    /// Existing store parsed cleanly.
+    Loaded(Board),
+    /// No store file yet; starter board, first save creates it.
+    Fresh(Board),
+    /// Store existed but did not parse (or was oversized /
+    /// not a regular file). The original bytes were moved
+    /// aside untouched — never overwritten — and the board
+    /// restarted from the starter layout.
+    Recovered {
+        board: Board,
+        /// Where the corrupt file was quarantined, when the
+        /// rename succeeded.
+        quarantined_to: Option<PathBuf>,
+        /// Why the store was rejected.
+        error: String,
+    },
+}
+
+/// Load a board, recovering from a corrupt store by
+/// quarantining it to `<name>.corrupt-<unix>` beside the
+/// original (first free suffix) instead of the old behaviour
+/// of treating any load error as "no store yet" and then
+/// overwriting the corrupt file on the first save.
+pub fn load_board_or_recover(path: &Path, now_unix: i64) -> BoardLoad {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => return BoardLoad::Fresh(Board::starter()),
+        Ok(_) => {}
+    }
+    match load_board(path) {
+        Ok(board) => BoardLoad::Loaded(board),
+        Err(error) => {
+            let mut quarantined_to = None;
+            for attempt in 0..100u32 {
+                let suffix = if attempt == 0 {
+                    format!("corrupt-{now_unix}")
+                } else {
+                    format!("corrupt-{now_unix}-{attempt}")
+                };
+                let candidate = path.with_extension(suffix);
+                if std::fs::symlink_metadata(&candidate).is_err()
+                    && std::fs::rename(path, &candidate).is_ok()
+                {
+                    quarantined_to = Some(candidate);
+                    break;
+                }
+            }
+            BoardLoad::Recovered {
+                board: Board::starter(),
+                quarantined_to,
+                error,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -600,5 +801,155 @@ mod tests {
         )
         .unwrap();
         assert_eq!(board.widgets[0].config.note, "café 𝄞");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-widgets-persist-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_load_roundtrip_is_private_and_leaves_no_temp() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("nested/board.json");
+        let board = Board::starter();
+        save_board(&board, &path).unwrap();
+        assert_eq!(load_board(&path).unwrap(), board);
+        // No temp litter beside the store.
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["board.json"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "board file must be private");
+            let dmode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700, "created store dir must be private");
+        }
+        // Re-saving over a world-readable file tightens it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save_board(&board, &path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_store_is_quarantined_never_overwritten() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("board.json");
+        std::fs::write(&path, "{not json").unwrap();
+        match load_board_or_recover(&path, 1_797_372_330) {
+            BoardLoad::Recovered {
+                board,
+                quarantined_to,
+                error,
+            } => {
+                assert_eq!(board, Board::starter());
+                assert!(!error.is_empty());
+                let q = quarantined_to.expect("quarantine path");
+                assert_eq!(std::fs::read_to_string(&q).unwrap(), "{not json");
+                assert!(!path.exists(), "original moved aside, not overwritten");
+                // A fresh save now works and the corrupt copy survives.
+                save_board(&board, &path).unwrap();
+                assert_eq!(load_board(&path).unwrap(), board);
+                assert_eq!(std::fs::read_to_string(&q).unwrap(), "{not json");
+            }
+            other => panic!("expected recovery, got {other:?}"),
+        }
+        // Missing store is Fresh, valid store is Loaded.
+        let missing = dir.join("nope.json");
+        assert!(matches!(
+            load_board_or_recover(&missing, 0),
+            BoardLoad::Fresh(_)
+        ));
+        assert!(matches!(
+            load_board_or_recover(&path, 0),
+            BoardLoad::Loaded(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_and_symlinked_stores_are_refused() {
+        let dir = temp_dir("refuse");
+        let big = dir.join("big.json");
+        std::fs::write(&big, "x".repeat((MAX_STORE_BYTES + 1) as usize)).unwrap();
+        assert!(load_board(&big).unwrap_err().contains("cap"));
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.json");
+            save_board(&Board::starter(), &real).unwrap();
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(load_board(&link).unwrap_err().contains("symlink"));
+            assert!(save_board(&Board::starter(), &link)
+                .unwrap_err()
+                .contains("symlink"));
+            // The link target was not touched.
+            assert_eq!(load_board(&real).unwrap(), Board::starter());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_store_path_per_platform() {
+        let home = Some(PathBuf::from("/home/tester"));
+        assert_eq!(
+            default_store_path_from(None, home.clone(), None, "linux"),
+            Some(PathBuf::from(
+                "/home/tester/.config/crabby/widgets-board.json"
+            ))
+        );
+        assert_eq!(
+            default_store_path_from(Some(PathBuf::from("/xdg")), home.clone(), None, "linux"),
+            Some(PathBuf::from("/xdg/crabby/widgets-board.json"))
+        );
+        // Relative XDG is invalid per freedesktop: fall back.
+        assert_eq!(
+            default_store_path_from(Some(PathBuf::from("relative")), home.clone(), None, "linux"),
+            Some(PathBuf::from(
+                "/home/tester/.config/crabby/widgets-board.json"
+            ))
+        );
+        assert_eq!(
+            default_store_path_from(None, home.clone(), None, "macos"),
+            Some(PathBuf::from(
+                "/home/tester/Library/Application Support/Crabby/widgets-board.json"
+            ))
+        );
+        assert_eq!(
+            default_store_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"C:\Users\t\AppData\Roaming")),
+                "windows"
+            ),
+            // PathBuf joining is host-shaped; on a Unix test
+            // host the backslashes stay literal, so only the
+            // tail is asserted there.
+            Some(
+                PathBuf::from(r"C:\Users\t\AppData\Roaming")
+                    .join("Crabby")
+                    .join("widgets-board.json")
+            )
+        );
+        assert_eq!(default_store_path_from(None, None, None, "linux"), None);
     }
 }

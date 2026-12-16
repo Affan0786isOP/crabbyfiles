@@ -7,6 +7,7 @@
 
 use crabby_widgets::media::MediaState;
 use crabby_widgets::model::{WidgetInstance, WidgetKind};
+use crabby_widgets::suite_data::{Source, SuiteData};
 use crabby_widgets::system::{format_bytes, primary_interface, SystemSnapshot};
 use crabby_widgets::time::{
     civil_from_unix, days_in_month, first_weekday_of_month, format_date_long, format_duration_secs,
@@ -29,6 +30,7 @@ pub struct CardCtx<'a> {
     pub weather: &'a WeatherState,
     pub media: &'a MediaState,
     pub calendar_month_offset: i32,
+    pub suite: &'a SuiteData,
     pub edit_mode: bool,
     pub selected: bool,
     pub hover: Point,
@@ -67,7 +69,13 @@ pub fn draw_card(
         CRAB,
         pal,
     );
-    let controls_w = if ctx.edit_mode { 196.0 } else { 0.0 };
+    let controls_w = if !ctx.edit_mode {
+        0.0
+    } else if w < 360.0 {
+        162.0
+    } else {
+        196.0
+    };
     let title = text.fit(
         widget.display_title(),
         13.5,
@@ -99,8 +107,26 @@ pub fn draw_card(
         WidgetKind::Network => draw_network(text, p, content, ctx, pal),
     }
 
-    // Footer: the real data source, on every card.
-    let source = text.fit(widget.kind.data_source(), 10.5, w - 32.0);
+    // Footer: the real data source, on every card. A
+    // configured sibling suite source replaces the generic
+    // label so the card never understates where its data
+    // came from (or that it could not be read).
+    let source_label: &str = match widget.kind {
+        WidgetKind::Clock if ctx.suite.clock.is_configured() => match &ctx.suite.clock {
+            Source::Loaded(_) => "Live local time + Crabby Clock alarms (read-only)",
+            _ => "Live local time; Crabby Clock alarms unreadable",
+        },
+        WidgetKind::Calendar if ctx.suite.calendar.is_configured() => match &ctx.suite.calendar {
+            Source::Loaded(_) => "Live local date + calendar ICS (read-only)",
+            _ => "Live local date; calendar ICS unreadable",
+        },
+        WidgetKind::Notes if ctx.suite.notes.is_configured() => match &ctx.suite.notes {
+            Source::Loaded(_) => "Crabby Notes store (read-only) + board to-dos",
+            _ => "Board to-dos; Crabby Notes store unreadable",
+        },
+        _ => widget.kind.data_source(),
+    };
+    let source = text.fit(source_label, 10.5, w - 32.0);
     text.draw(p, &source, x + 16.0, y + h - 6.0, 10.5, pal.faint);
 }
 
@@ -114,22 +140,40 @@ fn draw_edit_controls(
     hits: &mut Hits,
 ) {
     // Earlier / Later / Size / Edit / Remove, right-aligned.
+    // Narrow (small) cards get compact buttons so the card
+    // title is not squeezed out entirely.
+    let compact = rect.width() < 360.0;
+    let (arrow_w, size_w, edit_w) = if compact {
+        (22.0, 44.0, 36.0)
+    } else {
+        (26.0, 56.0, 42.0)
+    };
     let buttons: [(&str, String, f32, Btn); 5] = [
-        ("<", format!("w-move-left:{}", widget.id), 26.0, Btn::Normal),
+        (
+            "<",
+            format!("w-move-left:{}", widget.id),
+            arrow_w,
+            Btn::Normal,
+        ),
         (
             ">",
             format!("w-move-right:{}", widget.id),
-            26.0,
+            arrow_w,
             Btn::Normal,
         ),
         (
             widget.size.label(),
             format!("w-size:{}", widget.id),
-            56.0,
+            size_w,
             Btn::Op,
         ),
-        ("Edit", format!("w-config:{}", widget.id), 42.0, Btn::Normal),
-        ("X", format!("w-remove:{}", widget.id), 26.0, Btn::Danger),
+        (
+            "Edit",
+            format!("w-config:{}", widget.id),
+            edit_w,
+            Btn::Normal,
+        ),
+        ("X", format!("w-remove:{}", widget.id), arrow_w, Btn::Danger),
     ];
     let total: f32 = buttons.iter().map(|b| b.2).sum::<f32>() + 4.0 * 4.0;
     let mut bx = rect.x() + rect.width() - 10.0 - total;
@@ -321,6 +365,40 @@ fn draw_clock(
         11.5,
         pal.faint,
     );
+    // Next Crabby Clock alarm, when its alarms file is
+    // configured. Unreadable is labelled, never hidden.
+    let alarm_line = match &ctx.suite.clock {
+        Source::Loaded(summary) => match &summary.next {
+            Some(next) => {
+                let when = match next.days_until {
+                    0 => "today".to_string(),
+                    1 => "tomorrow".to_string(),
+                    d => format!(
+                        "{} (in {d} days)",
+                        crabby_widgets::time::WEEKDAYS[next.weekday as usize]
+                    ),
+                };
+                Some(format!(
+                    "Next alarm: {} at {:02}:{:02} {when}",
+                    next.label, next.hour, next.minute
+                ))
+            }
+            None => Some("No enabled Crabby Clock alarms".to_string()),
+        },
+        Source::Unavailable(_) => Some("Crabby Clock alarms unreadable".to_string()),
+        Source::NotConfigured => None,
+    };
+    if let Some(line) = alarm_line {
+        let line = text.fit(&line, 12.5, avail);
+        text.draw(
+            p,
+            &line,
+            tx,
+            r.y() + r.height() / 2.0 + 66.0,
+            12.5,
+            pal.muted,
+        );
+    }
 }
 
 fn analog_face(
@@ -443,7 +521,19 @@ fn draw_calendar(
 
     let grid_y = r.y() + 21.0;
     let col_w = r.width() / 7.0;
-    let row_h = ((r.y() + r.height() - grid_y - 12.0) / 6.0).max(10.0);
+    // Upcoming-events strip (calendar ICS) reserves the
+    // bottom of the card; the month grid shrinks to fit
+    // instead of overlapping it.
+    // Medium cards only have room for a one-line strip;
+    // taller cards get the second honesty line too.
+    let strip_h = if !ctx.suite.calendar.is_configured() {
+        0.0
+    } else if r.height() > 140.0 {
+        40.0
+    } else {
+        24.0
+    };
+    let row_h = ((r.y() + r.height() - strip_h - grid_y - 12.0) / 6.0).max(9.0);
     for (i, label) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
         .iter()
         .enumerate()
@@ -466,6 +556,10 @@ fn draw_calendar(
         let cx = r.x() + col_w * col as f32 + col_w / 2.0;
         let cy = grid_y + 12.0 + row_h * row as f32 + row_h / 2.0;
         let is_today = is_current && day == today.day;
+        // Day numerals shrink with the row height (the
+        // upcoming-events strip compresses the grid on
+        // medium cards) instead of overlapping each other.
+        let day_font = row_h.min(11.5).max(8.5);
         if is_today {
             p.circle(Point::new(cx, cy), (row_h / 2.0).min(10.0), CRAB);
         }
@@ -473,8 +567,8 @@ fn draw_calendar(
             p,
             &day.to_string(),
             cx,
-            cy + 4.0,
-            11.5,
+            cy + day_font * 0.36,
+            day_font,
             if is_today {
                 Color::WHITE
             } else if col == 0 || col == 6 {
@@ -484,6 +578,75 @@ fn draw_calendar(
             },
             is_today,
         );
+    }
+    if ctx.suite.calendar.is_configured() {
+        let strip_y = r.y() + r.height() - strip_h + 6.0;
+        p.fill_rect(
+            Rect::new(r.x(), strip_y - 6.0, r.width(), 1.0),
+            pal.border.with_alpha(160),
+        );
+        let line = match &ctx.suite.calendar {
+            Source::Loaded(summary) => match summary.upcoming.first() {
+                Some(ev) => {
+                    let c = civil_from_unix(ev.start_unix, ctx.offset_min);
+                    if ev.all_day {
+                        format!(
+                            "Next: {} · {} {} {} (all day)",
+                            ev.title,
+                            crabby_widgets::time::WEEKDAYS_SHORT[c.weekday as usize],
+                            c.day,
+                            &crabby_widgets::time::MONTHS[(c.month - 1) as usize][..3]
+                        )
+                    } else {
+                        format!(
+                            "Next: {} · {} {} {} {:02}:{:02}",
+                            ev.title,
+                            crabby_widgets::time::WEEKDAYS_SHORT[c.weekday as usize],
+                            c.day,
+                            &crabby_widgets::time::MONTHS[(c.month - 1) as usize][..3],
+                            c.hour,
+                            c.minute
+                        )
+                    }
+                }
+                None => "No upcoming events in the calendar file".to_string(),
+            },
+            Source::Unavailable(_) => "Calendar ICS unreadable".to_string(),
+            Source::NotConfigured => String::new(),
+        };
+        let line = if strip_h <= 24.0 {
+            match &ctx.suite.calendar {
+                Source::Loaded(summary) if summary.recurring_series > 0 => {
+                    format!("{line} (+{} recurring)", summary.recurring_series)
+                }
+                _ => line,
+            }
+        } else {
+            line
+        };
+        let line = text.fit(&line, 12.0, r.width() - 4.0);
+        text.draw(p, &line, r.x(), strip_y + 8.0, 12.0, pal.ink);
+        if strip_h > 24.0 {
+            if let Source::Loaded(summary) = &ctx.suite.calendar {
+                let mut notes = Vec::new();
+                if summary.recurring_series > 0 {
+                    notes.push(format!(
+                        "{} recurring series not expanded",
+                        summary.recurring_series
+                    ));
+                }
+                if summary.tz_unresolved > 0 {
+                    notes.push(format!(
+                        "{} named-timezone events skipped",
+                        summary.tz_unresolved
+                    ));
+                }
+                if !notes.is_empty() {
+                    let note = text.fit(&notes.join(" · "), 10.5, r.width() - 4.0);
+                    text.draw(p, &note, r.x(), strip_y + 24.0, 10.5, pal.faint);
+                }
+            }
+        }
     }
 }
 
@@ -694,7 +857,48 @@ fn draw_notes(
 ) {
     let cfg = &widget.config;
     let mut y = r.y() + 15.0;
-    if !cfg.note.trim().is_empty() {
+    // Crabby Notes store (read-only) when configured: count
+    // plus recent titles. Board note/to-dos follow below and
+    // shrink to the remaining rows instead of overlapping.
+    match &ctx.suite.notes {
+        Source::Loaded(summary) => {
+            let head = text.fit(
+                &format!(
+                    "Crabby Notes: {} active{}",
+                    summary.active,
+                    if summary.pinned > 0 {
+                        format!(", {} pinned", summary.pinned)
+                    } else {
+                        String::new()
+                    }
+                ),
+                12.5,
+                r.width() - 4.0,
+            );
+            text.draw_bold(p, &head, r.x(), y, 12.5, pal.muted);
+            y += 18.0;
+            let title_budget = if cfg.note.trim().is_empty() && cfg.todos.is_empty() {
+                2
+            } else {
+                1
+            };
+            for title in summary.recent_titles.iter().take(title_budget) {
+                if y > r.y() + r.height() - 24.0 {
+                    break;
+                }
+                let line = text.fit(&format!("- {title}"), 12.5, r.width() - 4.0);
+                text.draw(p, &line, r.x(), y, 12.5, pal.ink);
+                y += 17.0;
+            }
+            y += 4.0;
+        }
+        Source::Unavailable(_) => {
+            text.draw(p, "Crabby Notes store unreadable", r.x(), y, 12.5, pal.warn);
+            y += 22.0;
+        }
+        Source::NotConfigured => {}
+    }
+    if !cfg.note.trim().is_empty() && y < r.y() + r.height() - 10.0 {
         for line in text.wrap(cfg.note.trim(), 13.0, r.width() - 4.0, 2) {
             text.draw(p, &line, r.x(), y, 13.0, pal.ink);
             y += 18.0;
@@ -702,10 +906,10 @@ fn draw_notes(
         y += 2.0;
     }
     if cfg.todos.is_empty() {
-        let hint = if cfg.note.trim().is_empty() {
+        let hint = if cfg.note.trim().is_empty() && !ctx.suite.notes.is_configured() {
             "No note or to-dos yet."
         } else {
-            "No to-dos."
+            "No board to-dos."
         };
         text.draw(p, hint, r.x(), y, 12.5, pal.muted);
         text.draw(

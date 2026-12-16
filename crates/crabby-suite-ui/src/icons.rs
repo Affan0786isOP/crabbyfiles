@@ -48,6 +48,7 @@ pub enum IconGlyph {
     Clock,
     Palette,
     Clipboard,
+    Widgets,
     Sliders,
     Search,
     Windows,
@@ -61,7 +62,7 @@ pub enum IconGlyph {
 }
 
 impl IconGlyph {
-    pub const ALL: [IconGlyph; 35] = [
+    pub const ALL: [IconGlyph; 36] = [
         IconGlyph::Crab,
         IconGlyph::Folder,
         IconGlyph::Gauge,
@@ -87,6 +88,7 @@ impl IconGlyph {
         IconGlyph::Clock,
         IconGlyph::Palette,
         IconGlyph::Clipboard,
+        IconGlyph::Widgets,
         IconGlyph::Sliders,
         IconGlyph::Search,
         IconGlyph::Windows,
@@ -128,6 +130,7 @@ impl IconGlyph {
             IconGlyph::Clock => "clock",
             IconGlyph::Palette => "palette",
             IconGlyph::Clipboard => "clipboard",
+            IconGlyph::Widgets => "widgets",
             IconGlyph::Sliders => "sliders",
             IconGlyph::Search => "search",
             IconGlyph::Windows => "windows",
@@ -343,6 +346,12 @@ pub const SUITE_ICONS: &[SuiteIcon] = &[
         name: "Clipboard",
         category: "Utilities",
         glyph: IconGlyph::Clipboard,
+    },
+    SuiteIcon {
+        slug: "widgets",
+        name: "Widgets",
+        category: "Utilities",
+        glyph: IconGlyph::Widgets,
     },
     SuiteIcon {
         slug: "settings",
@@ -829,6 +838,27 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
                 );
             }
         }
+        IconGlyph::Widgets => {
+            // Widget board: one tall tile, two stacked tiles.
+            p.border(
+                Rect::new(x - s * 0.9, y - s * 0.85, s * 0.85, s * 1.7),
+                s * 0.16,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.12, y - s * 0.85, s * 0.78, s * 0.78),
+                s * 0.16,
+                w,
+                color,
+            );
+            p.rounded_rect(
+                Rect::new(x + s * 0.12, y + s * 0.12, s * 0.78, s * 0.73),
+                s * 0.16,
+                color,
+            );
+            p.circle(Point::new(x - s * 0.48, y - s * 0.35), s * 0.17, color);
+        }
         IconGlyph::Sliders => {
             for (i, frac) in [0.3f32, 0.7, 0.45].iter().enumerate() {
                 let ly = y - s * 0.55 + i as f32 * s * 0.55;
@@ -1104,6 +1134,7 @@ fn svg_glyph(g: IconGlyph) -> &'static str {
         G::Clock => "<circle cx=\"32\" cy=\"32\" r=\"19\"/><path d=\"M32 21v11l8 5\"/>",
         G::Palette => "<circle cx=\"32\" cy=\"32\" r=\"19\"/><circle cx=\"24\" cy=\"25\" r=\"3\" fill=\"#ffffff\"/><circle cx=\"38\" cy=\"23\" r=\"3\" fill=\"#ffffff\"/><circle cx=\"22\" cy=\"38\" r=\"3\" fill=\"#ffffff\"/><circle cx=\"40\" cy=\"40\" r=\"4\"/>",
         G::Clipboard => "<rect x=\"17\" y=\"14\" width=\"30\" height=\"40\" rx=\"4\"/><rect x=\"25\" y=\"9\" width=\"14\" height=\"9\" rx=\"3\"/><path d=\"M24 30h16M24 39h11\"/>",
+        G::Widgets => "<rect x=\"13\" y=\"13\" width=\"17\" height=\"38\" rx=\"4\"/><rect x=\"35\" y=\"13\" width=\"16\" height=\"17\" rx=\"4\"/><rect x=\"35\" y=\"35\" width=\"16\" height=\"16\" rx=\"4\" fill=\"#ffffff\"/>",
         G::Sliders => "<path d=\"M14 22h36M14 42h36\"/><circle cx=\"25\" cy=\"22\" r=\"5\" fill=\"#ffffff\"/><circle cx=\"40\" cy=\"42\" r=\"5\" fill=\"#ffffff\"/>",
         G::Search => "<circle cx=\"28\" cy=\"28\" r=\"15\"/><path d=\"M39 39l13 13\"/>",
         G::Pin => "<path d=\"M18 16h28M24 16l4 20h8l4-20M32 36v16\"/>",

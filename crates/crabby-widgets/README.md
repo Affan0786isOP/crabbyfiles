@@ -7,25 +7,33 @@ on the shared Crabby UI engine (own platform/render/text/theme
 crates, pure Rust, no frameworks, no webview, no new
 dependencies, no emojis; icons are drawn vector shapes).
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching
-the root workspace. Suite integration only needs to add
-`crates/crabby-widgets` to the root members list (and drop
-that table and this crate's `Cargo.lock`). See
-`docs/WIDGETS.md` for the full design and integration steps.
+Integrated into the suite: root workspace member, Crabby
+Launcher and Crabby Shell registries (search, launcher grid,
+Suite category), a Widgets card on the shell desktop surface,
+and the packaging catalogs (Linux `.desktop`, Windows
+installer component, distro ISO app list). See
+`docs/WIDGETS.md` for the full design.
 
 ## Run
 
 ```sh
 cargo run --manifest-path crates/crabby-widgets/Cargo.toml
 cargo run --manifest-path crates/crabby-widgets/Cargo.toml -- --demo
-cargo run --manifest-path crates/crabby-widgets/Cargo.toml -- --store ~/board.json
+cargo run -p crabby-widgets -- --notes-store ~/notes.txt --clock-store ~/alarms.txt --calendar-ics ~/calendar.ics
 cargo run --manifest-path crates/crabby-widgets/Cargo.toml -- --theme glass --render out.png
 ```
 
-The board persists only with `--store PATH` (JSON, atomic
-write-temp-then-rename). Without it, changes are session-only
-and the status bar says so.
+The board persists to the Crabby config directory by default
+(`$XDG_CONFIG_HOME/crabby/widgets-board.json` or
+`~/.config/crabby/...` on Linux, Application Support on
+macOS, `%APPDATA%\Crabby` on Windows), so the shell desktop,
+launcher and a bare binary open the same board. `--store
+PATH` overrides, `--session-only` disables persistence.
+Saves are atomic (unique temp, fsync, rename), private
+(0600; 0700 for a created directory), loads are size-capped
+and refuse symlinks, and a corrupt store is quarantined to
+`<name>.corrupt-<unix>` and restarted fresh — never silently
+overwritten. Demo/render never touch the store.
 
 ## Window
 
@@ -49,11 +57,11 @@ which source was used.
 
 | Widget | Source today |
 |---|---|
-| Clock | Live local time at a fixed UTC offset (labelled) |
-| Calendar | Live local date, mini month grid |
+| Clock | Live local time at a fixed UTC offset (labelled); next Crabby Clock alarm with `--clock-store` |
+| Calendar | Live local date, mini month grid; next events with `--calendar-ics` (recurring counted, not expanded) |
 | Weather | **No provider connected** — place/units stored, no forecast invented |
 | System | Live Linux `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime` |
-| Notes | Stored on the board (note + checkable to-dos) |
+| Notes | Board note + to-dos; recent Crabby Notes titles with `--notes-store` (read-only) |
 | Media | **No media session connected** — not-connected state, disabled controls |
 | Battery | Live Linux `/sys/class/power_supply/*`; absent battery labelled |
 | Network | Live Linux `/proc/net/dev` totals since boot (not a rate) |
@@ -84,7 +92,10 @@ unavailable (Linux backend only) instead of showing numbers.
 - `weather` / `media` — provider seams with honest stub
   providers; readings/sessions require attribution.
 - `persist` — hand-written JSON serializer + strict parser
-  (no serde), atomic save, corrupt stores rejected.
+  (no serde), hardened atomic save, corrupt-store quarantine
+  and recovery, default config-directory path.
+- `suite_data` — read-only parsers for the Crabby Notes
+  store, Crabby Clock alarms and calendar ICS exports.
 - `agent` — semantic facade: list/get/catalog reads,
   add/remove/move/resize/configure behind permissions +
   confirmation, audit trail for every attempt.
