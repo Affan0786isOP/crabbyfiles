@@ -5,7 +5,7 @@
 //! supplies wall/monotonic time.
 //!
 //! Honest limits, labelled in the UI: world-clock offsets are
-//! fixed standard-time offsets (no DST database), and alarms
+//! DST uses current rule families, not a full tz database (see `dst`), and alarms
 //! only ring while Crabby Clock is running (there is no system
 //! alarm service wired up yet).
 
@@ -150,6 +150,43 @@ impl CountdownTimer {
         self.ends_at_ms = None;
         self.remaining_when_paused_ms = self.duration_ms;
     }
+    /// Absolute end instant while running (for persistence).
+    pub fn ends_at_ms(&self) -> Option<i64> {
+        self.ends_at_ms
+    }
+
+    /// Rebuild a timer from persisted state. A running timer
+    /// whose end already passed restores as Finished, so a
+    /// timer that expired while the app was closed is reported
+    /// honestly instead of silently restarting.
+    pub fn restore(
+        id: u64,
+        label: impl Into<String>,
+        duration_ms: i64,
+        state: TimerState,
+        remaining_ms: i64,
+        ends_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Self {
+        let mut t = Self::new(id, label, duration_ms);
+        match state {
+            TimerState::Running => match ends_at_ms {
+                Some(end) if end > now_ms => {
+                    t.state = TimerState::Running;
+                    t.ends_at_ms = Some(end);
+                }
+                _ => t.state = TimerState::Finished,
+            },
+            TimerState::Paused => {
+                t.state = TimerState::Paused;
+                t.remaining_when_paused_ms = remaining_ms.clamp(0, t.duration_ms);
+            }
+            TimerState::Finished => t.state = TimerState::Finished,
+            TimerState::Idle => {}
+        }
+        t
+    }
+
     /// Advance; returns true exactly once, on the finishing tick.
     pub fn poll(&mut self, now_ms: i64) -> bool {
         if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
@@ -432,6 +469,197 @@ pub fn relative_day_label(now_unix: i64, viewer_offset_min: i32, city_offset_min
     }
 }
 
+// ---------- focus sessions (pomodoro cycles) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusPhase {
+    Focus,
+    ShortBreak,
+    LongBreak,
+}
+
+impl FocusPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            FocusPhase::Focus => "Focus",
+            FocusPhase::ShortBreak => "Short break",
+            FocusPhase::LongBreak => "Long break",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            FocusPhase::Focus => "focus",
+            FocusPhase::ShortBreak => "short",
+            FocusPhase::LongBreak => "long",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "focus" => Some(FocusPhase::Focus),
+            "short" => Some(FocusPhase::ShortBreak),
+            "long" => Some(FocusPhase::LongBreak),
+            _ => None,
+        }
+    }
+}
+
+/// Pomodoro-style focus cycles: focus, short break, repeat, with
+/// a long break after every `cycles_before_long` focus sessions.
+/// Phases advance only when polled by the running app (there is
+/// no background service); a finished phase waits, labelled, for
+/// the user to start the next one, so time is never silently
+/// counted while the app was closed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusSession {
+    pub focus_minutes: i64,
+    pub short_break_minutes: i64,
+    pub long_break_minutes: i64,
+    pub cycles_before_long: u32,
+    pub phase: FocusPhase,
+    /// Focus sessions completed in the current set (0..cycles).
+    pub completed_in_set: u32,
+    pub completed_total: u32,
+    /// Focused time actually elapsed in completed focus phases.
+    pub focused_ms_total: i64,
+    pub state: TimerState,
+    ends_at_ms: Option<i64>,
+    remaining_when_paused_ms: i64,
+}
+
+impl Default for FocusSession {
+    fn default() -> Self {
+        Self::new(25, 5, 15, 4)
+    }
+}
+
+impl FocusSession {
+    pub fn new(focus: i64, short: i64, long: i64, cycles: u32) -> Self {
+        let mut s = Self {
+            focus_minutes: focus.clamp(1, 240),
+            short_break_minutes: short.clamp(1, 120),
+            long_break_minutes: long.clamp(1, 180),
+            cycles_before_long: cycles.clamp(1, 12),
+            phase: FocusPhase::Focus,
+            completed_in_set: 0,
+            completed_total: 0,
+            focused_ms_total: 0,
+            state: TimerState::Idle,
+            ends_at_ms: None,
+            remaining_when_paused_ms: 0,
+        };
+        s.remaining_when_paused_ms = s.phase_duration_ms();
+        s
+    }
+
+    pub fn phase_duration_ms(&self) -> i64 {
+        let mins = match self.phase {
+            FocusPhase::Focus => self.focus_minutes,
+            FocusPhase::ShortBreak => self.short_break_minutes,
+            FocusPhase::LongBreak => self.long_break_minutes,
+        };
+        mins * 60_000
+    }
+
+    pub fn remaining_ms(&self, now_ms: i64) -> i64 {
+        match self.state {
+            TimerState::Idle => self.phase_duration_ms(),
+            TimerState::Running => self.ends_at_ms.map(|e| (e - now_ms).max(0)).unwrap_or(0),
+            TimerState::Paused => self.remaining_when_paused_ms,
+            TimerState::Finished => 0,
+        }
+    }
+
+    pub fn progress(&self, now_ms: i64) -> f32 {
+        let total = self.phase_duration_ms();
+        if total <= 0 {
+            return 1.0;
+        }
+        1.0 - (self.remaining_ms(now_ms) as f32 / total as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn start(&mut self, now_ms: i64) {
+        let remaining = match self.state {
+            TimerState::Paused => self.remaining_when_paused_ms,
+            _ => self.phase_duration_ms(),
+        };
+        self.ends_at_ms = Some(now_ms + remaining);
+        self.state = TimerState::Running;
+    }
+
+    pub fn pause(&mut self, now_ms: i64) {
+        if self.state == TimerState::Running {
+            self.remaining_when_paused_ms = self.remaining_ms(now_ms);
+            self.ends_at_ms = None;
+            self.state = TimerState::Paused;
+        }
+    }
+
+    /// Poll for phase completion. Returns the phase that just
+    /// finished, exactly once; the next phase is armed (Idle)
+    /// but not started.
+    pub fn poll(&mut self, now_ms: i64) -> Option<FocusPhase> {
+        if self.state == TimerState::Running && self.remaining_ms(now_ms) <= 0 {
+            let finished = self.phase;
+            self.advance(finished, true);
+            return Some(finished);
+        }
+        None
+    }
+
+    /// Skip the current phase without counting it as focused time
+    /// (a skipped focus still advances the set, like most timers).
+    pub fn skip(&mut self) {
+        let current = self.phase;
+        self.advance(current, false);
+    }
+
+    fn advance(&mut self, finished: FocusPhase, count_focus: bool) {
+        self.state = TimerState::Idle;
+        self.ends_at_ms = None;
+        self.phase = match finished {
+            FocusPhase::Focus => {
+                if count_focus {
+                    self.focused_ms_total += self.focus_minutes * 60_000;
+                }
+                self.completed_total += 1;
+                self.completed_in_set += 1;
+                if self.completed_in_set >= self.cycles_before_long {
+                    self.completed_in_set = 0;
+                    FocusPhase::LongBreak
+                } else {
+                    FocusPhase::ShortBreak
+                }
+            }
+            FocusPhase::ShortBreak | FocusPhase::LongBreak => FocusPhase::Focus,
+        };
+        self.remaining_when_paused_ms = self.phase_duration_ms();
+    }
+
+    /// Back to a fresh set; lifetime totals are kept.
+    pub fn reset_set(&mut self) {
+        self.phase = FocusPhase::Focus;
+        self.completed_in_set = 0;
+        self.state = TimerState::Idle;
+        self.ends_at_ms = None;
+        self.remaining_when_paused_ms = self.phase_duration_ms();
+    }
+
+    /// Apply new durations; only meaningful while not running, so
+    /// a running phase keeps the length it started with.
+    pub fn configure(&mut self, focus: i64, short: i64, long: i64, cycles: u32) {
+        self.focus_minutes = focus.clamp(1, 240);
+        self.short_break_minutes = short.clamp(1, 120);
+        self.long_break_minutes = long.clamp(1, 180);
+        self.cycles_before_long = cycles.clamp(1, 12);
+        if self.state != TimerState::Running {
+            self.remaining_when_paused_ms = self.phase_duration_ms();
+            if self.state == TimerState::Finished {
+                self.state = TimerState::Idle;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +787,60 @@ mod tests {
         assert_eq!(day_part(9), DayPart::Morning);
         assert_eq!(day_part(19), DayPart::Evening);
         assert_eq!(WORLD_CITIES.len(), 16);
+    }
+    #[test]
+    fn focus_cycles_advance_and_count() {
+        let mut f = FocusSession::new(25, 5, 15, 2);
+        assert_eq!(f.phase, FocusPhase::Focus);
+        assert_eq!(f.remaining_ms(0), 25 * 60_000);
+        f.start(0);
+        assert!(f.poll(60_000).is_none());
+        assert_eq!(f.poll(25 * 60_000), Some(FocusPhase::Focus));
+        assert_eq!(f.phase, FocusPhase::ShortBreak);
+        assert_eq!(f.state, TimerState::Idle); // armed, not auto-started
+        assert_eq!(f.completed_total, 1);
+        assert_eq!(f.focused_ms_total, 25 * 60_000);
+        f.start(2_000_000);
+        assert_eq!(f.poll(2_000_000 + 5 * 60_000), Some(FocusPhase::ShortBreak));
+        // Second focus completes the set -> long break.
+        f.start(3_000_000);
+        f.poll(3_000_000 + 25 * 60_000);
+        assert_eq!(f.phase, FocusPhase::LongBreak);
+        assert_eq!(f.completed_in_set, 0);
+        // Pause/resume and skip.
+        f.skip();
+        assert_eq!(f.phase, FocusPhase::Focus);
+        f.start(10_000_000);
+        f.pause(10_060_000);
+        assert_eq!(f.remaining_ms(99_000_000), 24 * 60_000);
+        f.reset_set();
+        assert_eq!(f.completed_total, 2); // totals kept
+    }
+
+    #[test]
+    fn timer_restore_states() {
+        let running = CountdownTimer::restore(
+            1,
+            "Tea",
+            180_000,
+            TimerState::Running,
+            0,
+            Some(200_000),
+            100_000,
+        );
+        assert_eq!(running.state, TimerState::Running);
+        assert_eq!(running.remaining_ms(100_000), 100_000);
+        let expired = CountdownTimer::restore(
+            1,
+            "Tea",
+            180_000,
+            TimerState::Running,
+            0,
+            Some(50_000),
+            100_000,
+        );
+        assert_eq!(expired.state, TimerState::Finished);
+        let paused = CountdownTimer::restore(2, "Egg", 60_000, TimerState::Paused, 30_000, None, 0);
+        assert_eq!(paused.remaining_ms(999), 30_000);
     }
 }

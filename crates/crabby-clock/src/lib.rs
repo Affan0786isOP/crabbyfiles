@@ -1,29 +1,34 @@
-//! Crabby Clock core: civil time conversion with fixed UTC
-//! offsets, stopwatch with laps, countdown timers, repeating
-//! alarms with snooze, a world-clock city list, alarm
-//! persistence, and a semantic agent API with permissions and
-//! audit.
+//! Crabby Clock core: civil time conversion, DST rule engine
+//! for world-clock cities, stopwatch with laps, countdown
+//! timers, focus (pomodoro) cycles, repeating alarms with
+//! snooze, alarm/timer/focus persistence, and a semantic
+//! agent API with permissions and audit.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a tabbed clock window on the shared Crabby UI engine.
 //!
-//! Honest limits: no timezone database (fixed standard-time
-//! offsets, DST not applied), alarms ring only while the app
-//! runs, and the agent API is a library facade, not a network
-//! endpoint.
+//! Honest limits: DST is a current-rules engine, not a full
+//! timezone database (see `dst`), alarms ring only while the
+//! app runs, and the agent API is a library facade, not a
+//! network endpoint.
 
 pub mod agent;
+pub mod dst;
 pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod time;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use dst::{effective_offset, is_dst, next_transition, rule_for_city, DstRule};
 pub use model::{
-    day_part, relative_day_label, Alarm, CountdownTimer, DayPart, Lap, Stopwatch, TimerState,
-    WorldCity, TIMER_PRESETS, WORLD_CITIES,
+    day_part, relative_day_label, Alarm, CountdownTimer, DayPart, FocusPhase, FocusSession, Lap,
+    Stopwatch, TimerState, WorldCity, TIMER_PRESETS, WORLD_CITIES,
 };
-pub use persist::{deserialize_alarms, load_alarms, save_alarms, serialize_alarms};
+pub use persist::{
+    deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms, save_store,
+    serialize_alarms, serialize_store, Store,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,

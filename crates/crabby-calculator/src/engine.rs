@@ -100,7 +100,7 @@ enum Tok {
     RParen,
 }
 
-fn tokenize(input: &str) -> Result<Vec<Tok>, CalcError> {
+fn tokenize(input: &str, allow_x: bool) -> Result<Vec<Tok>, CalcError> {
     let chars: Vec<char> = input.chars().collect();
     let mut toks = Vec::new();
     let mut i = 0;
@@ -117,7 +117,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, CalcError> {
                 i += 1;
             }
             '*' | '×' | 'x'
-                if c != 'x' || !matches!(chars.get(i + 1), Some(d) if d.is_ascii_alphabetic()) =>
+                if c != 'x'
+                    || (!allow_x
+                        && !matches!(chars.get(i + 1), Some(d) if d.is_ascii_alphabetic())) =>
             {
                 // 'x' alone is multiply; 'exp' etc. lex as identifiers.
                 if c == 'x'
@@ -222,6 +224,8 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     mode: AngleMode,
+    /// Value of the variable `x` (graphing); None in normal use.
+    var_x: Option<f64>,
 }
 
 impl Parser {
@@ -367,6 +371,12 @@ impl Parser {
             "pi" => return Ok(std::f64::consts::PI),
             "e" => return Ok(std::f64::consts::E),
             "tau" => return Ok(std::f64::consts::TAU),
+            "phi" => return Ok(std::f64::consts::GOLDEN_RATIO),
+            "x" => {
+                if let Some(v) = self.var_x {
+                    return Ok(v);
+                }
+            }
             _ => {}
         }
         if !is_function(name) {
@@ -432,6 +442,13 @@ pub fn is_function(name: &str) -> bool {
             | "floor"
             | "ceil"
             | "round"
+            | "trunc"
+            | "sign"
+            | "frac"
+            | "gamma"
+            | "asinh"
+            | "acosh"
+            | "atanh"
     )
 }
 
@@ -494,6 +511,31 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
         "floor" => x.floor(),
         "ceil" => x.ceil(),
         "round" => x.round(),
+        "trunc" => x.trunc(),
+        "sign" => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        "frac" => x.fract(),
+        "gamma" => return gamma(x),
+        "asinh" => x.asinh(),
+        "acosh" => {
+            if x < 1.0 {
+                return Err(CalcError::Domain("acosh needs a value >= 1".into()));
+            }
+            x.acosh()
+        }
+        "atanh" => {
+            if !(-1.0 < x && x < 1.0) {
+                return Err(CalcError::Domain("atanh needs a value in (-1, 1)".into()));
+            }
+            x.atanh()
+        }
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -505,34 +547,99 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
     }
 }
 
-/// Factorial for non-negative integers up to 170 (f64 range).
-/// Non-integers are a domain error rather than a silent gamma
-/// approximation; that limit is labelled in the UI/README.
-pub fn factorial(v: f64) -> Result<f64, CalcError> {
-    if v < 0.0 || v.fract() != 0.0 {
+/// Gamma function via the Lanczos approximation (g = 7,
+/// 9 coefficients; reflection for x < 0.5). Poles at
+/// non-positive integers are a domain error.
+pub fn gamma(x: f64) -> Result<f64, CalcError> {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x <= 0.0 && x.fract() == 0.0 {
         return Err(CalcError::Domain(
-            "factorial needs a non-negative integer".into(),
+            "gamma has poles at non-positive integers".into(),
+        ));
+    }
+    if x > 171.0 {
+        return Err(CalcError::Overflow);
+    }
+    let v = if x < 0.5 {
+        // Reflection: Gamma(x) = pi / (sin(pi x) Gamma(1 - x)).
+        let g = gamma(1.0 - x)?;
+        std::f64::consts::PI / ((std::f64::consts::PI * x).sin() * g)
+    } else {
+        let z = x - 1.0;
+        let mut acc = C[0];
+        for (i, c) in C.iter().enumerate().skip(1) {
+            acc += c / (z + i as f64);
+        }
+        let t = z + 7.5;
+        (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * acc
+    };
+    if v.is_nan() {
+        Err(CalcError::Domain("gamma is not real there".into()))
+    } else if v.is_infinite() {
+        Err(CalcError::Overflow)
+    } else {
+        Ok(v)
+    }
+}
+
+/// Factorial: exact product for non-negative integers up to 170,
+/// gamma(v + 1) for other values (so 0.5! = sqrt(pi) / 2).
+/// Negative integers are poles and a domain error.
+pub fn factorial(v: f64) -> Result<f64, CalcError> {
+    if v < 0.0 && v.fract() == 0.0 {
+        return Err(CalcError::Domain(
+            "factorial of a negative integer is undefined".into(),
         ));
     }
     if v > 170.0 {
         return Err(CalcError::Overflow);
     }
-    let mut acc = 1.0f64;
-    let mut n = 2.0;
-    while n <= v {
-        acc *= n;
-        n += 1.0;
+    if v >= 0.0 && v.fract() == 0.0 {
+        let mut acc = 1.0f64;
+        let mut n = 2.0;
+        while n <= v {
+            acc *= n;
+            n += 1.0;
+        }
+        Ok(acc)
+    } else {
+        gamma(v + 1.0)
     }
-    Ok(acc)
 }
 
 /// Evaluate a complete expression. Trailing garbage is an error.
 pub fn evaluate(input: &str, mode: AngleMode) -> Result<f64, CalcError> {
-    let toks = tokenize(input)?;
+    evaluate_inner(input, mode, None)
+}
+
+/// Evaluate an expression in the variable `x` (graphing tab):
+/// `x` is the variable, implicit multiplication works (`2x`,
+/// `3(x+1)`), and `exp` still lexes as the function.
+pub fn evaluate_with_x(input: &str, mode: AngleMode, x: f64) -> Result<f64, CalcError> {
+    evaluate_inner(input, mode, Some(x))
+}
+
+fn evaluate_inner(input: &str, mode: AngleMode, var_x: Option<f64>) -> Result<f64, CalcError> {
+    let toks = tokenize(input, var_x.is_some())?;
     if toks.is_empty() {
         return Err(CalcError::Empty);
     }
-    let mut parser = Parser { toks, pos: 0, mode };
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        mode,
+        var_x,
+    };
     let v = parser.expr()?;
     if parser.pos != parser.toks.len() {
         return Err(match parser.peek() {
@@ -734,10 +841,8 @@ mod tests {
             Err(CalcError::UnknownName(_))
         ));
         assert_eq!(evaluate("171!", AngleMode::Deg), Err(CalcError::Overflow));
-        assert!(matches!(
-            evaluate("2.5!", AngleMode::Deg),
-            Err(CalcError::Domain(_))
-        ));
+        // Non-integer factorial is gamma-based now, not an error.
+        assert!(evaluate("2.5!", AngleMode::Deg).unwrap() > 3.0);
         assert!(evaluate("1+", AngleMode::Deg).is_err());
         assert!(evaluate("10^400", AngleMode::Deg).is_err());
     }
@@ -749,15 +854,46 @@ mod tests {
         assert_eq!(format_number(-1234.5), "-1,234.5");
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(format_number(1.0 / 3.0), "0.33333333333");
-        assert_eq!(format_number(1414.2135623730951), "1,414.21356237");
+        assert_eq!(format_number(1414.213_562_373_095), "1,414.21356237");
         assert_eq!(format_number(1.5e16), "1.5e16");
         assert_eq!(format_number(2.5e-10), "2.5e-10");
         assert_eq!(plain_number(1234.50), "1234.5");
         assert_eq!(prettify("12+7*(3-1)"), "12 + 7 × (3 - 1)");
         assert_eq!(prettify("-5+3"), "-5 + 3");
         // plain_number round-trips through the parser.
-        for v in [0.0, -42.25, 1e17, 3.14159265358979] {
+        for v in [0.0, -42.25, 1e17, std::f64::consts::PI] {
             close(ev(&plain_number(v)), v);
         }
+    }
+    #[test]
+    fn gamma_factorial_and_new_functions() {
+        close(ev("5!"), 120.0);
+        close(ev("0!"), 1.0);
+        // 0.5! = sqrt(pi)/2; gamma(0.5) = sqrt(pi).
+        assert!((ev("0.5!") - std::f64::consts::PI.sqrt() / 2.0).abs() < 1e-12);
+        assert!((ev("gamma(0.5)") - std::f64::consts::PI.sqrt()).abs() < 1e-12);
+        close(ev("gamma(5)"), 24.0);
+        assert!(evaluate("(-1)!", AngleMode::Deg).is_err());
+        assert!(evaluate("gamma(0)", AngleMode::Deg).is_err());
+        assert!(evaluate("171!", AngleMode::Deg).is_err());
+        close(ev("phi*2"), 3.236_067_977_499_79);
+        close(ev("trunc(-1.7)"), -1.0);
+        close(ev("sign(-42)"), -1.0);
+        assert!((ev("frac(1.25)") - 0.25).abs() < 1e-12);
+        assert!((ev("asinh(sinh(2))") - 2.0).abs() < 1e-12);
+        assert!(evaluate("acosh(0)", AngleMode::Deg).is_err());
+        assert!(evaluate("atanh(1)", AngleMode::Deg).is_err());
+    }
+
+    #[test]
+    fn evaluate_with_variable_x() {
+        let f = |s: &str, x: f64| evaluate_with_x(s, AngleMode::Rad, x).unwrap();
+        close(f("x^2+2x+1", 3.0), 16.0);
+        close(f("3(x-1)", 4.0), 9.0);
+        close(f("exp(x)", 0.0), 1.0);
+        close(f("sin(x)", 0.0), 0.0);
+        assert!(evaluate_with_x("1/x", AngleMode::Rad, 0.0).is_err());
+        // Without a variable, x stays multiplication / unknown.
+        close(ev("2x3"), 6.0);
     }
 }
