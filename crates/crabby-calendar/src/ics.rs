@@ -5,7 +5,13 @@
 //! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
 //! BYMONTHDAY/BYMONTH), EXDATE / RDATE (multi-value), and `VALARM`
-//! with ACTION + relative TRIGGER. Line unfolding and text escaping
+//! with ACTION + relative (`TRIGGER:-PT15M`, `RELATED=END`) or
+//! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER. An absolute
+//! trigger is converted to the model's start-relative
+//! `minutes_before` (negative when it fires after the start, which
+//! the model and reminder engine already support); export always
+//! writes the equivalent relative TRIGGER, so absolute imports
+//! round-trip. Line unfolding and text escaping
 //! follow the RFC. Unknown properties/components are skipped, not
 //! fatal; malformed known values produce an error naming the line.
 //!
@@ -639,37 +645,149 @@ fn build_event(
             .map(|p| ReminderAction::from_ics_name(&p.value))
             .unwrap_or(ReminderAction::Display);
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
-            let related_end = trigger
-                .param("RELATED")
-                .map(|v| v.eq_ignore_ascii_case("END"))
-                .unwrap_or(false);
-            if let Some(secs) = parse_ics_duration(&trigger.value) {
-                // TRIGGER:-PT15M = 15 min before start. A trigger
-                // relative to END is converted to start-relative
-                // using this event's duration.
-                let minutes_before = if related_end {
-                    (event.duration_seconds() - secs) / 60
-                } else {
-                    -secs / 60
-                };
+            if let Some(minutes_before) = trigger_minutes_before(trigger, &event, warnings) {
                 event.reminders.push(Reminder {
                     minutes_before,
                     action,
                 });
-            } else if parse_ics_datetime(&trigger.value).is_some() {
-                warnings.push(format!(
-                    "line {}: absolute TRIGGER times are not supported; reminder skipped",
-                    trigger.line
-                ));
-            } else {
-                warnings.push(format!(
-                    "line {}: unparseable TRIGGER {:?}; reminder skipped",
-                    trigger.line, trigger.value
-                ));
             }
         }
     }
     Ok(event)
+}
+
+/// Resolve one VALARM `TRIGGER` to start-relative `minutes_before`
+/// (positive fires before the start, 0 at the start, negative after
+/// it). Relative durations keep their historical conversion.
+/// Absolute date-times (`VALUE=DATE-TIME`, or a bare date-time value
+/// from producers that omit the parameter) are differenced against
+/// the event start in a common frame:
+///
+/// - a `Z` (UTC) or resolvable-`TZID` trigger is converted to a UTC
+///   instant and compared with the start's UTC instant — impossible
+///   when DTSTART is floating or in an unresolved zone, in which
+///   case the reminder is skipped with a warning rather than
+///   guessed;
+/// - a floating trigger (no `Z`, no `TZID`) is read as wall time in
+///   the event's own zone, and an unresolved-`TZID` trigger naming
+///   the event's zone is differenced wall-to-wall (exact, since
+///   both share the unknown offset).
+///
+/// The model is minute-granular, so a sub-minute remainder rounds
+/// to the nearest minute with a warning. Malformed values warn and
+/// skip, never abort the import.
+fn trigger_minutes_before(
+    trigger: &Prop,
+    event: &Event,
+    warnings: &mut Vec<String>,
+) -> Option<i64> {
+    let value_kind = trigger.param("VALUE").map(|v| v.to_ascii_uppercase());
+    match value_kind.as_deref() {
+        None | Some("DURATION") | Some("DATE-TIME") => {}
+        Some(other) => {
+            warnings.push(format!(
+                "line {}: unsupported TRIGGER VALUE={other}; reminder skipped",
+                trigger.line
+            ));
+            return None;
+        }
+    }
+    if value_kind.as_deref() != Some("DATE-TIME") {
+        if let Some(secs) = parse_ics_duration(&trigger.value) {
+            // TRIGGER:-PT15M = 15 min before start. A trigger
+            // relative to END is converted to start-relative
+            // using this event's duration.
+            let related_end = trigger
+                .param("RELATED")
+                .map(|v| v.eq_ignore_ascii_case("END"))
+                .unwrap_or(false);
+            return Some(if related_end {
+                // Fire time = end + secs = start + duration + secs,
+                // so minutes_before = -(duration + secs) / 60.
+                // (TRIGGER;RELATED=END:-PT15M on a 1h event fires
+                // 45 min after start: minutes_before = -45.)
+                -(event.duration_seconds() + secs) / 60
+            } else {
+                -secs / 60
+            });
+        }
+        if value_kind.as_deref() == Some("DURATION") {
+            warnings.push(format!(
+                "line {}: unparseable TRIGGER {:?}; reminder skipped",
+                trigger.line, trigger.value
+            ));
+            return None;
+        }
+    }
+    // Absolute date-time trigger.
+    let Some((wall, date_only, is_utc)) = parse_ics_datetime(&trigger.value) else {
+        warnings.push(format!(
+            "line {}: unparseable TRIGGER {:?}; reminder skipped",
+            trigger.line, trigger.value
+        ));
+        return None;
+    };
+    if date_only {
+        warnings.push(format!(
+            "line {}: absolute TRIGGER {:?} has no time of day; reminder skipped",
+            trigger.line, trigger.value
+        ));
+        return None;
+    }
+    if trigger.param("RELATED").is_some() {
+        warnings.push(format!(
+            "line {}: RELATED ignored for absolute TRIGGER",
+            trigger.line
+        ));
+    }
+    // `None` = trigger wall time is already in the event's frame.
+    let trigger_utc: Option<DateTime> = if is_utc {
+        Some(wall)
+    } else if let Some(tzid) = trigger.param("TZID") {
+        let zone = TimeZone::named(tzid);
+        match zone.resolve_wall(wall) {
+            Some(resolved) => Some(resolved.utc()),
+            None if zone.id == event.timezone.id => None,
+            None => {
+                warnings.push(format!(
+                    "line {}: absolute TRIGGER timezone {tzid:?} is unresolved and differs from the event zone {:?}; reminder skipped",
+                    trigger.line, event.timezone.id
+                ));
+                return None;
+            }
+        }
+    } else {
+        None // floating: wall time in the event's zone
+    };
+    let diff_secs = match trigger_utc {
+        None => wall.seconds_until(event.start),
+        Some(trigger_utc) => match event.timezone.resolve_wall(event.start) {
+            Some(start) => trigger_utc.seconds_until(start.utc()),
+            None => {
+                warnings.push(format!(
+                    "line {}: absolute TRIGGER cannot be related to a DTSTART in {} zone {:?}; reminder skipped",
+                    trigger.line,
+                    if event.timezone.kind == TzKind::Floating {
+                        "floating"
+                    } else {
+                        "unresolved"
+                    },
+                    event.timezone.id
+                ));
+                return None;
+            }
+        },
+    };
+    if diff_secs % 60 != 0 {
+        warnings.push(format!(
+            "line {}: absolute TRIGGER is not a whole number of minutes from the event start; rounded to the nearest minute",
+            trigger.line
+        ));
+        // Round half away from zero (truncating division).
+        Some((diff_secs + if diff_secs >= 0 { 30 } else { -30 }) / 60)
+    } else {
+        Some(diff_secs / 60)
+    }
 }
 
 /// Fold a content line to <= 75 octets per RFC 5545, never splitting
@@ -874,6 +992,9 @@ fn write_ics_method(
             }
         }
         for reminder in &event.reminders {
+            // Reminders always export as relative TRIGGERs; an
+            // imported absolute trigger round-trips as the
+            // equivalent start-relative duration.
             push_prop(&mut out, "BEGIN:VALARM".into());
             push_prop(&mut out, format!("ACTION:{}", reminder.action.ics_name()));
             push_prop(
@@ -1048,6 +1169,183 @@ END:VCALENDAR\r\n";
         assert_eq!(imp.events[0].title, "A very long title folded");
         assert_eq!(escape_text("a;b,c\\d\ne"), "a\\;b\\,c\\\\d\\ne");
         assert_eq!(unescape_text("a\\;b\\,c\\\\d\\ne"), "a;b,c\\d\ne");
+    }
+
+    /// One event (09:00-10:00 in whatever frame `dtstart` declares,
+    /// via the given DTSTART/DTEND lines) with one VALARM.
+    fn import_trigger(dtstart: &str, dtend: &str, trigger: &str) -> IcsImport {
+        let doc = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:abs-1\n{dtstart}\n{dtend}\n\
+             SUMMARY:Absolute reminder\nBEGIN:VALARM\nACTION:DISPLAY\n{trigger}\n\
+             END:VALARM\nEND:VEVENT\nEND:VCALENDAR\n"
+        );
+        parse_ics(&doc, "c", "Cal", "#2563EB").unwrap()
+    }
+
+    #[test]
+    fn relative_trigger_related_end_converts_from_end() {
+        // 09:00-10:00 UTC event; RELATED=END:-PT15M fires 09:45,
+        // i.e. 45 minutes after start (minutes_before = -45).
+        let imp = import_trigger(
+            "DTSTART:20261216T090000Z",
+            "DTEND:20261216T100000Z",
+            "TRIGGER;RELATED=END:-PT15M",
+        );
+        assert_eq!(imp.events[0].reminders[0].minutes_before, -45);
+        // RELATED=END:PT30M fires 30 min after the end: -90.
+        let imp = import_trigger(
+            "DTSTART:20261216T090000Z",
+            "DTEND:20261216T100000Z",
+            "TRIGGER;RELATED=END:PT30M",
+        );
+        assert_eq!(imp.events[0].reminders[0].minutes_before, -90);
+    }
+
+    #[test]
+    fn absolute_trigger_before_at_and_after_start() {
+        let start = "DTSTART:20261216T150000Z";
+        let end = "DTEND:20261216T160000Z";
+        // 30 minutes before.
+        let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T143000Z");
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        // Exactly at start.
+        let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T150000Z");
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(0)]);
+        assert_eq!(imp.events[0].reminders[0].label(), "At start");
+        // After start: negative minutes_before, which the model,
+        // label and reminder engine already support.
+        let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T153000Z");
+        let reminder = imp.events[0].reminders[0];
+        assert_eq!(reminder, Reminder::display(-30));
+        assert_eq!(reminder.label(), "30 minutes after start");
+        assert_eq!(
+            reminder.trigger_for(imp.events[0].start).iso(),
+            "2026-12-16 15:30"
+        );
+        // Bare date-time value (no VALUE parameter) also works.
+        let imp = import_trigger(start, end, "TRIGGER:20261216T140000Z");
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(60)]);
+        // Relative triggers are unchanged.
+        let imp = import_trigger(start, end, "TRIGGER:-PT15M");
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(15)]);
+    }
+
+    #[test]
+    fn absolute_trigger_across_zones() {
+        // New York in December is EST (UTC-5): 10:00 local = 15:00Z.
+        let start = "DTSTART;TZID=America/New_York:20261216T100000";
+        let end = "DTEND;TZID=America/New_York:20261216T110000";
+        // UTC trigger against a zoned start.
+        let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T143000Z");
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        // TZID trigger in the event's own zone.
+        let imp = import_trigger(
+            start,
+            end,
+            "TRIGGER;VALUE=DATE-TIME;TZID=America/New_York:20261216T093000",
+        );
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        // Fixed-offset TZID trigger: 20:00 at UTC+05:30 = 14:30Z.
+        let imp = import_trigger(
+            "DTSTART:20261216T150000Z",
+            "DTEND:20261216T160000Z",
+            "TRIGGER;VALUE=DATE-TIME;TZID=\"UTC+05:30\":20261216T200000",
+        );
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        // Floating trigger is wall time in the event's zone.
+        let imp = import_trigger(
+            "DTSTART:20261216T090000",
+            "DTEND:20261216T100000",
+            "TRIGGER;VALUE=DATE-TIME:20261216T084500",
+        );
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(15)]);
+        // Unresolved zone shared by DTSTART and TRIGGER: exact
+        // wall-to-wall difference.
+        let imp = import_trigger(
+            "DTSTART;TZID=Custom/Zone:20261216T090000",
+            "DTEND;TZID=Custom/Zone:20261216T100000",
+            "TRIGGER;VALUE=DATE-TIME;TZID=Custom/Zone:20261216T083000",
+        );
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+    }
+
+    #[test]
+    fn absolute_trigger_unrelatable_or_malformed_warns_and_skips() {
+        // UTC trigger vs floating start: no honest conversion.
+        let imp = import_trigger(
+            "DTSTART:20261216T090000",
+            "DTEND:20261216T100000",
+            "TRIGGER;VALUE=DATE-TIME:20261216T083000Z",
+        );
+        assert!(imp.events[0].reminders.is_empty());
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("floating")),
+            "{:?}",
+            imp.warnings
+        );
+        // Unresolved trigger zone differing from the event zone.
+        let imp = import_trigger(
+            "DTSTART:20261216T150000Z",
+            "DTEND:20261216T160000Z",
+            "TRIGGER;VALUE=DATE-TIME;TZID=Custom/Zone:20261216T093000",
+        );
+        assert!(imp.events[0].reminders.is_empty());
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("unresolved")),
+            "{:?}",
+            imp.warnings
+        );
+        // Malformed absolute values still warn and skip.
+        for trigger in [
+            "TRIGGER;VALUE=DATE-TIME:not-a-time",
+            "TRIGGER;VALUE=DATE-TIME:20261216",
+            "TRIGGER;VALUE=DATE:20261216",
+            "TRIGGER:garbage",
+        ] {
+            let imp = import_trigger(
+                "DTSTART:20261216T150000Z",
+                "DTEND:20261216T160000Z",
+                trigger,
+            );
+            assert!(imp.events[0].reminders.is_empty(), "{trigger}");
+            assert!(
+                imp.warnings.iter().any(|w| w.contains("TRIGGER")),
+                "{trigger}: {:?}",
+                imp.warnings
+            );
+        }
+        // Sub-minute remainder rounds to the nearest minute, warned.
+        let imp = import_trigger(
+            "DTSTART:20261216T150000Z",
+            "DTEND:20261216T160000Z",
+            "TRIGGER;VALUE=DATE-TIME:20261216T142940Z",
+        );
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("rounded")),
+            "{:?}",
+            imp.warnings
+        );
+    }
+
+    #[test]
+    fn absolute_trigger_exports_as_equivalent_relative() {
+        let imp = import_trigger(
+            "DTSTART:20261216T150000Z",
+            "DTEND:20261216T160000Z",
+            "TRIGGER;VALUE=DATE-TIME:20261216T153000Z",
+        );
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        // After-start absolute trigger exports as a positive
+        // relative duration and re-imports identically.
+        assert!(text.contains("TRIGGER:PT30M"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders, vec![Reminder::display(-30)]);
     }
 
     #[test]

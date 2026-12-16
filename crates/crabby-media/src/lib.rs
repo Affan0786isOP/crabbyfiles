@@ -46,7 +46,9 @@
 //! Motion JPEG and raw (RGB/YUV) frames decode to images, and a
 //! decodable audio track (PCM/ADPCM/MP3) plays through the same
 //! engine. Inter-frame codecs (H.264 etc.) are indexed only and
-//! say so. Session state (playlists, recent, queue/position, volume,
+//! say so. Matroska/WebM ([`matroska`]) demux at probe level:
+//! container/track/chapter/duration metadata is real, cluster
+//! payloads are not extracted and no enclosed codec decodes. Session state (playlists, recent, queue/position, volume,
 //! shuffle/repeat) persists locally via [`persist`]. The demo catalog keeps [`player::StubOutput`]; real
 //! folders use the engine. The binary (`src/main.rs`) renders the library +
 //! now-playing UI (with decoded waveform) over the demo catalog,
@@ -61,6 +63,7 @@ pub mod decoder;
 pub mod demo;
 pub mod flac;
 pub mod library;
+pub mod matroska;
 pub mod mp3;
 pub mod mp3_l3_tables;
 pub mod mp3_synth;
@@ -89,6 +92,10 @@ pub use celt::{
 pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
+pub use matroska::{
+    codec_label as matroska_codec_label, looks_like_ebml, parse_matroska, Chapter, DocType,
+    MatroskaError, MatroskaInfo, MatroskaTrack, TrackKind as MatroskaTrackKind,
+};
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,
     OggDecoder, OggDemux, OggDemuxInfo, OggFile, OggIndex, OggPacket, OggStreamInfo,

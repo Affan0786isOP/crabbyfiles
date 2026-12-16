@@ -28,8 +28,14 @@
 //! MPEG-4 Part 2/DivX/Xvid/Theora/WMV...) are demuxed and
 //! indexed, and reported `Unsupported` naming the codec — never
 //! faked with a placeholder frame. AAC audio in MP4 is likewise
-//! named, not decoded. Matroska/WebM demux is not implemented
-//! yet. Those are the remaining video gaps; see
+//! named, not decoded.
+//! - **Matroska/WebM** (EBML, [`crate::matroska`]): probe-level
+//!   demux — container, track list (codec/language/flags/dims/
+//!   rate), chapters and duration are real; cluster payloads
+//!   are not extracted into frames/samples and no enclosed
+//!   codec decodes, which the info says plainly.
+//!
+//! Those are the remaining video gaps; see
 //! `docs/MEDIA_VIDEO.md`.
 
 use std::path::Path;
@@ -56,7 +62,7 @@ pub struct VideoAudioInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoInfo {
-    /// "AVI" or "MP4/MOV".
+    /// "AVI", "MP4/MOV", "Matroska" or "WebM".
     pub container: &'static str,
     /// Human codec label, e.g. "Motion JPEG", "H.264".
     pub codec: String,
@@ -71,6 +77,11 @@ pub struct VideoInfo {
     pub decodable: bool,
     pub unsupported_reason: Option<String>,
     pub audio: Option<VideoAudioInfo>,
+    /// Full Matroska/WebM probe (track list, chapters, title)
+    /// when the container is EBML; `None` for AVI/MP4. The
+    /// scalar fields above mirror its primary video/audio
+    /// tracks. Frame count stays 0: clusters are not indexed.
+    pub matroska: Option<crate::matroska::MatroskaInfo>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,7 +250,8 @@ impl VideoDecoder {
     }
 }
 
-/// Sniff and open a video file (AVI or MP4/MOV) from disk.
+/// Sniff and open a video file (AVI, MP4/MOV, Matroska/WebM)
+/// from disk.
 pub fn open_video(path: &Path) -> DecodeResult<VideoDecoder> {
     let data = std::fs::read(path)?;
     VideoDecoder::new(data)
@@ -255,6 +267,7 @@ pub fn probe_video(path: &Path) -> DecodeResult<VideoInfo> {
 pub fn looks_like_video_container(head: &[u8]) -> bool {
     (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"AVI ")
         || (head.len() >= 8 && &head[4..8] == b"ftyp")
+        || crate::matroska::looks_like_ebml(head)
 }
 
 impl VideoDecoder {
@@ -265,15 +278,106 @@ impl VideoDecoder {
         if data.len() >= 8 && &data[4..8] == b"ftyp" {
             return parse_mp4(data);
         }
-        if data.len() >= 4 && &data[0..4] == b"\x1a\x45\xdf\xa3" {
-            return Err(DecodeError::Unsupported(
-                "Matroska/WebM demux is not implemented yet".into(),
-            ));
+        if crate::matroska::looks_like_ebml(&data) {
+            return parse_matroska_video(data);
         }
         Err(DecodeError::Invalid(
-            "not an AVI or MP4/MOV video file".into(),
+            "not an AVI, MP4/MOV or Matroska/WebM video file".into(),
         ))
     }
+}
+
+/// Matroska/WebM: probe-level demux via [`crate::matroska`].
+/// The scalar [`VideoInfo`] fields mirror the primary video
+/// and audio tracks; no frames are indexed and nothing
+/// decodes, which `unsupported_reason` states plainly.
+fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
+    use crate::matroska::{DocType, MatroskaError};
+    let mkv = crate::matroska::parse_matroska(&data).map_err(|e| match e {
+        MatroskaError::Unsupported(m) => DecodeError::Unsupported(m),
+        MatroskaError::Invalid(m) => DecodeError::Invalid(format!("Matroska/WebM demux: {m}")),
+    })?;
+    if mkv.tracks.is_empty() {
+        return Err(DecodeError::Invalid(
+            "Matroska/WebM file declares no tracks".into(),
+        ));
+    }
+    let container = match mkv.doc_type {
+        DocType::Matroska => "Matroska",
+        DocType::WebM => "WebM",
+    };
+    let video = mkv.first_video_track();
+    let (codec, fourcc, width, height, fps) = match video {
+        Some(track) => {
+            let (w, h) = track
+                .video
+                .map(|v| {
+                    (
+                        v.pixel_width.min(u32::MAX as u64) as u32,
+                        v.pixel_height.min(u32::MAX as u64) as u32,
+                    )
+                })
+                .unwrap_or((0, 0));
+            (
+                track.codec_label(),
+                track.codec_id.clone(),
+                w,
+                h,
+                track.fps().unwrap_or(0.0),
+            )
+        }
+        None => ("no video track".to_string(), String::new(), 0, 0, 0.0),
+    };
+    let audio = mkv.first_audio_track().map(|track| VideoAudioInfo {
+        codec: track.codec_label(),
+        sample_rate: track
+            .audio
+            .map(|a| a.sampling_rate.round().clamp(0.0, u32::MAX as f64) as u32)
+            .unwrap_or(0),
+        channels: track
+            .audio
+            .map(|a| a.channels.min(u16::MAX as u64) as u16)
+            .unwrap_or(0),
+        // Cluster payloads are not extracted, so even a codec
+        // the audio side decodes elsewhere is not decodable
+        // from inside Matroska yet.
+        decodable: false,
+    });
+    let reason = match video {
+        Some(_) => format!(
+            "{container} container demuxed at probe level ({} track(s)); \
+             {codec} video decoding is not implemented yet and \
+             Matroska cluster extraction is not implemented yet",
+            mkv.tracks.len()
+        ),
+        None => format!(
+            "{container} container demuxed at probe level ({} track(s), no video track); \
+             Matroska cluster extraction is not implemented yet",
+            mkv.tracks.len()
+        ),
+    };
+    let info = VideoInfo {
+        container,
+        codec,
+        fourcc,
+        width,
+        height,
+        fps,
+        duration_secs: mkv.duration_secs.unwrap_or(0.0),
+        frame_count: 0,
+        decodable: false,
+        unsupported_reason: Some(reason),
+        audio,
+        matroska: Some(mkv),
+    };
+    Ok(VideoDecoder {
+        data,
+        info,
+        frames: Vec::new(),
+        pix: PixFmt::Unsupported,
+        palette: Vec::new(),
+        audio: None,
+    })
 }
 
 fn check_dims(w: u32, h: u32) -> DecodeResult<()> {
@@ -679,6 +783,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             unsupported_reason(&codec, &fourcc_s)
         },
         audio: audio.as_ref().map(|a| a.info.clone()),
+        matroska: None,
     };
     Ok(VideoDecoder {
         data,
@@ -1046,6 +1151,7 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             unsupported_reason(&codec, &fourcc_s)
         },
         audio: audio.as_ref().map(|a| a.info.clone()),
+        matroska: None,
     };
     Ok(VideoDecoder {
         data,
@@ -1463,12 +1569,49 @@ mod tests {
     }
 
     #[test]
-    fn garbage_and_matroska_are_honest_errors() {
+    fn garbage_and_broken_matroska_are_honest_errors() {
         assert!(VideoDecoder::new(b"not a video file at all".to_vec()).is_err());
+        // EBML magic with garbage after it: a demux error naming
+        // Matroska, never a panic or a fake success.
         match VideoDecoder::new(b"\x1a\x45\xdf\xa3rest".to_vec()) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("Matroska"), "{m}"),
-            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+            Err(DecodeError::Invalid(m)) => assert!(m.contains("Matroska"), "{m}"),
+            other => panic!("expected Invalid, got {:?}", other.map(|_| ())),
         }
         assert!(VideoDecoder::new(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn matroska_probe_reports_tracks_without_claiming_decode() {
+        let dec = VideoDecoder::new(crate::matroska::test_fixtures::sample_mkv()).unwrap();
+        let info = dec.info();
+        assert_eq!(info.container, "Matroska");
+        assert_eq!(info.codec, "H.264");
+        assert_eq!(info.fourcc, "V_MPEG4/ISO/AVC");
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert!((info.fps - 23.976).abs() < 0.01, "{}", info.fps);
+        assert_eq!(info.duration_secs, 5400.0);
+        assert_eq!(info.frame_count, 0);
+        assert!(!info.decodable);
+        let reason = info.unsupported_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("video decoding is not implemented yet"),
+            "{reason}"
+        );
+        let audio = info.audio.as_ref().expect("AAC audio track");
+        assert_eq!(audio.codec, "AAC");
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.channels, 6);
+        assert!(!audio.decodable);
+        assert!(dec.audio_decoder().is_none());
+        let mkv = info.matroska.as_ref().expect("matroska probe");
+        assert_eq!(mkv.tracks.len(), 5);
+        assert_eq!(mkv.subtitle_tracks().count(), 2);
+        assert_eq!(mkv.chapters.len(), 2);
+        // No frames are indexed, so frame access is an honest
+        // error, not a placeholder image.
+        assert!(dec.decode_frame(0).is_err());
+        assert!(looks_like_video_container(
+            &crate::matroska::test_fixtures::sample_mkv()[..16]
+        ));
     }
 }
