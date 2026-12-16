@@ -1,0 +1,180 @@
+# Crabby Browser service workers design
+
+Status: **design + pure model implemented** (`src/service_worker.rs`:
+registration validation, lifecycle state machine, longest-scope
+controller matching, fetch-interception decision, Cache Storage
+entry model, all unit-tested). **Nothing is wired yet**:
+`navigator.serviceWorker` does not exist in the JS subset, no
+worker script is fetched or run, and no fetch is intercepted.
+Pages feature-detect (`'serviceWorker' in navigator`) and degrade
+honestly, which is the correct behavior until the wiring below
+lands as coherent slices. This document is that wiring plan, so
+the model does not drift into a fake.
+
+## Why this is a big slice, in dependency order
+
+A service worker is a second JS realm with a different global
+scope, a persistent registration store, a programmable cache, and
+a hook in front of every fetch. Crabby has pieces of all four
+(JS subset interpreter, profile persistence, HTTP cache, engine
+fetch), but each needs a deliberate extension; landing any one
+alone produces a worker that registers and does nothing, which
+is worse than no worker (sites then assume offline support).
+
+### 1. Worker global scope in the JS subset (`src/js.rs`)
+
+- A worker runs in its own `Interp` instance with no DOM:
+  `self`/`globalThis` is a `ServiceWorkerGlobalScope`, and
+  `document`/`window` must be absent (scripts feature-detect on
+  this). `install_globals` needs a realm parameter instead of
+  unconditionally installing `window`/`document`/`location`.
+- Events: `install`, `activate`, `fetch`, `message`, plus
+  `ExtendableEvent.waitUntil(promise)` and
+  `FetchEvent.respondWith(promise)` / `request` / `clientId`.
+  The interpreter already drains timers/promises after load;
+  `waitUntil` extends that drain for the event being dispatched.
+- APIs the scope needs before real workers run: `caches`
+  (Cache Storage, below), `clients` (`matchAll`, `claim`,
+  `get`), `registration` (`scope`, `update`, `unregister`,
+  `navigationPreload`), `skipWaiting()`, `fetch()` (already in
+  the subset, synchronous -- see limits), `importScripts()`
+  (synchronous subresource fetch + evaluate in scope),
+  `location` (script URL), `navigator` (userAgent/language),
+  `console`, timers. `push`/`sync`/`periodicsync` are later;
+  registering for them without permission UX would be a lie.
+- Lifetime: workers are event-driven and terminable. The model
+  keeps `Worker` records, not live interpreters; the wired
+  version spins an `Interp` per event dispatch (script
+  re-evaluated, top-level state lost -- which matches the spec's
+  "workers can be killed at any time" contract and is how sites
+  are supposed to write them). Step/depth caps from the JS
+  subset apply per dispatch.
+
+### 2. Registration + persistence
+
+- `navigator.serviceWorker.register(script, {scope})` in the
+  page realm: validate with `service_worker::validate_registration`
+  (secure context, same-origin, scope rules incl.
+  `Service-Worker-Allowed`), fetch the script through the engine
+  fetch with cache bypass (`updateViaCache` honored: `imports`
+  default, `all`, `none`), hash it, and drive
+  `Registry::register` + install/activate events.
+- Update checks: on navigation to a controlled page, on
+  `registration.update()`, and at most once per 24h per
+  registration in the background (spec). Byte-compare via the
+  stored `script_hash`; identical script is `Unchanged`.
+- Persistence: registrations + script bytes under the profile
+  dir (`src/profile.rs` conventions: atomic tmp+rename, corrupt
+  lines skipped and counted), e.g. `service-workers/` with one
+  directory per origin+scope hash. Nothing is written before
+  the shell opens a profile, matching the cookie/cache rule.
+  Clear-data (`src/tools.rs` `ClearSelection`) gains a
+  service-workers/cache-storage selection; clearing cookies for
+  an origin must also drop its registrations (spec storage
+  partitioning), or a "cleared" site keeps a worker.
+- Clients: each tab/document under a scope is a client with an
+  id; `controller` is set at navigation time from
+  `Registry::controller_for_url` (a page that registers a
+  worker is not controlled until reload or `clients.claim()`).
+  Waiting workers promote when their scope's client count hits
+  zero (`Registry::promote_waiting`) or on `skipWaiting()`.
+
+### 3. Fetch interception (`src/engine.rs`)
+
+- The single choke point is `fetch_kind`: document navigations,
+  subresources (CSS/JS/images/webfonts), form submissions and
+  JS `fetch()` all pass through it. Before the network/cache
+  path, ask `service_worker::decide_fetch` for the document's
+  controller; on `Intercept`, dispatch the `fetch` event with a
+  `Request` (url, method, headers, mode, destination,
+  credentials) and let `respondWith` supply a `Response`.
+  No `respondWith` (or a rejected promise) falls through to
+  the normal fetch -- never to a synthetic error page, except
+  navigations where a rejected `respondWith` is a network
+  error per spec.
+- The worker's own script update fetch and `importScripts`
+  bypass interception (`is_worker_script_update`), as do
+  `file:`/`data:`/`crabby:` URLs (secure-context check inside
+  `decide_fetch`).
+- Responses from a worker re-enter the existing pipeline:
+  content-type checks in `fetched_from_parts`, gzip decoding,
+  cookie storage from `Set-Cookie` only for network responses
+  (a cache-served response must not re-set cookies), HTTP
+  cache storage only for network responses.
+- Honest limit: engine fetch is synchronous, so a worker's
+  `fetch` handler runs on the navigation thread and
+  `respondWith(fetch(...))` is a nested synchronous fetch.
+  That is functional but blocks the UI exactly like today's
+  fetch does; async fetch is a separate engine slice and must
+  not be faked here.
+
+### 4. Cache Storage
+
+- `caches.open(name)` / `match` / `has` / `delete` / `keys`,
+  `cache.add/addAll/put/match/matchAll/delete/keys`, modeled in
+  `service_worker::Cache` (put validation: GET only, no 206,
+  no `Vary: *`). `addAll` is atomic: all fetches succeed or
+  nothing is stored.
+- Storage: per-origin directories under the profile, entries as
+  hash-named files (same containment discipline as the HTTP
+  cache disk store in `netstate.rs`), with a quota (start at
+  64 MiB per origin, matching the HTTP cache cap) and LRU
+  eviction that never evicts a cache an active worker just
+  opened during install. Opaque (cross-origin no-CORS)
+  responses are stored padded in real browsers; until CORS
+  exists in the engine, cross-origin `cache.put` of a fetched
+  response is refused rather than stored unpadded.
+- Cache Storage is *not* the HTTP cache: it is script-visible,
+  survives HTTP cache clears, and is cleared only by
+  clear-data's storage selection or `caches.delete`.
+
+### 5. Security rules (non-negotiable in the wiring)
+
+- Secure contexts only (https, localhost/loopback http);
+  script same-origin; scope no wider than the script directory
+  without `Service-Worker-Allowed`; script served with a JS
+  content type; `Service-Worker-Allowed` and update fetches
+  bypass the HTTP cache per `updateViaCache`.
+- A worker can only intercept its scope's URLs, can only read
+  its own origin's Cache Storage, and gets no DOM, no cookies
+  API (`document.cookie` does not exist in worker scope;
+  credentialed `fetch` still sends cookies via the jar).
+- CSP: `worker-src`/`script-src` governs registration once CSP
+  exists in the engine; until then the page note must not claim
+  CSP enforcement.
+- The agent facade (`src/agent.rs`) gets read-only registration
+  listing behind the history-style grant; unregistering or
+  clearing storage is a confirmed control action, audited like
+  other destructive verbs. Workers must not become a way for
+  page script to act with agent permissions.
+
+## Phased wiring plan
+
+1. **Registry persistence + register()** (no fetch events):
+   page can register, install/activate run, `ready`/`controller`
+   resolve, update/waiting lifecycle observable. Page note says
+   fetch interception is not wired yet.
+2. **Cache Storage** in worker scope + `caches` in page scope
+   (spec allows both), quota + clear-data integration.
+3. **Fetch interception** in `fetch_kind` for navigations and
+   subresources, `respondWith` fallthrough, navigation preload
+   after that.
+4. **Clients/messaging**: `clients.claim/matchAll`, `postMessage`
+   both ways, `controllerchange`.
+5. Later, with permission UX: push, background sync, periodic
+   sync. Not before.
+
+## Test plan for the wiring slices
+
+- Model tests already cover validation/lifecycle/scope/cache
+  rules; wiring adds: local-HTTP fixture registering a worker
+  that caches an offline page, second navigation served from
+  Cache Storage with the server stopped; update flow (v1
+  active, v2 waiting, promotion after tab close and via
+  `skipWaiting`); scope isolation (worker for `/app/` does not
+  intercept `/other/`); insecure/cross-origin registration
+  rejects with the modeled errors; clear-data removes
+  registrations + caches.
+- Screenshot fixture (`--page sw`) only once phase 3 lands,
+  showing the offline-served page labeled as such. Until then
+  no fixture may imply worker support.

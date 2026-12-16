@@ -77,10 +77,28 @@ Real today:
   (`crates/render/src/svg.rs`): shapes, paths (incl. arcs),
   transforms, gradients, `<use>`, fill-rule, opacity,
   supersampled; no text/filters/masks/script/external refs.
-- **Webfonts**: `@font-face` rules are parsed
-  (`src/webfonts.rs`) and `font-family` stacks reach paint, with
-  an honest banner note; fetching/decoding is designed in
-  `WEBFONTS.md`, not landed yet.
+- **Webfonts**: `@font-face` WOFF/TTF/OTF sources are fetched
+  as subresources (16 faces, 2 MiB each; relative sources
+  resolve against their stylesheet), WOFF is unwrapped with
+  the own zlib inflate, and layout measures + the shell
+  rasterizes with the serving face (per-codepoint fallback).
+  WOFF2 (needs Brotli) and `local()`-only faces fail honestly
+  into the fallback stack with a banner note; see
+  `WEBFONTS.md`.
+- **Floats and positioning**: `float` left/right with
+  line-box shortening, stacking and drop-below when the row
+  is full; `clear`; block formatting contexts
+  (`overflow: hidden` etc.) contain floats and narrow beside
+  them; `position: relative/absolute/fixed/sticky` with
+  offsets/`inset`, abspos against the nearest positioned
+  ancestor's padding box (deferred until its height is
+  final), fixed against the viewport, and `z-index` paint
+  order. Legacy `<img align>` floats and `<br clear>` work.
+- **Service workers**: designed, with a pure
+  registry/lifecycle/cache model (`src/service_worker.rs`),
+  but **not wired**: `navigator.serviceWorker` does not exist
+  yet, so pages feature-detect and degrade. See
+  `SERVICE_WORKER.md` for the phased wiring plan.
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
@@ -118,13 +136,18 @@ Real today:
 
 **Engine limits, labeled in an in-page banner:** JavaScript is a
 subset, not a full engine (no generators/proxies/destructuring/
-private fields/import maps; see `JS_ARCHITECTURE.md`); webfonts
-are parsed but not fetched yet (`WEBFONTS.md`); SVG is a static
-subset (no text/filters); flex/grid are subsets (no
-baseline alignment, grid areas/named lines, or true min-content
-sizing -- shrink-to-fit is estimated); no floats/positioning/
-transforms or pseudo/attribute selectors (such rules are
-dropped, content still flows); the file/color pickers are not
+private fields/import maps; see `JS_ARCHITECTURE.md`); WOFF2
+webfonts need Brotli and `local()` faces are unresolved
+(`WEBFONTS.md`); service workers are designed but not wired
+(`SERVICE_WORKER.md`); SVG is a static subset (no
+text/filters); flex/grid are subsets (no baseline alignment,
+grid areas/named lines, or true min-content sizing --
+shrink-to-fit is estimated); floats/positioning are subsets
+(floats as block-container children, sticky without a scroll
+offset, fixed boxes scroll with the document, percentage
+relative top/bottom against container width, no transforms
+or pseudo/attribute selectors -- such rules are dropped,
+content still flows); the file/color pickers are not
 wired (labeled in the status bar, nothing is sent); form
 controls are interactive widgets and GET/POST (urlencoded)
 forms submit through the backend (cookies/cache apply);
@@ -154,7 +177,8 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader
+# (--page posfloat renders the floats/positioning/webfont fixture)
 # (--page layout renders the flex/grid/images/widgets fixture;
 #  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
 # (--page js renders the JS fixture; its heading/list only exist after the script runs)
@@ -172,8 +196,12 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/forms.rs` -- form model, encoding, submission.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/regex.rs` -- own backtracking regex engine (step-capped).
-- `src/webfonts.rs` -- `@font-face` parsing/matching model.
-- `WEBFONTS.md` -- webfont fetch/decode/render design.
+- `src/webfonts.rs` -- `@font-face` parsing/matching, WOFF
+  decode, loaded-face model.
+- `WEBFONTS.md` -- webfont design + remaining WOFF2 decision.
+- `src/service_worker.rs` -- service worker registry/lifecycle/
+  cache model (design slice, not wired).
+- `SERVICE_WORKER.md` -- service worker wiring plan.
 - `src/gzip.rs` -- own DEFLATE inflate, gzip/zlib wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).
 - `src/url.rs` -- address parsing/normalization, internal pages.

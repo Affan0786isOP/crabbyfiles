@@ -1,13 +1,38 @@
 # Crabby Browser webfonts design
 
-Status: design + parsing slice implemented (`src/webfonts.rs`,
-`@font-face` collection in `engine::parse_css`, `font-family`
-stacks carried through computed style into `Paint::Text`).
-Fonts are **not fetched or decoded yet**; a page declaring
-`@font-face` gets a banner note saying so, and text renders in
-the fallback stack. This document is the plan for the fetch /
-decode / render slice so it lands as one coherent change instead
-of three half-wired ones.
+Status: **fetch/decode/render slice implemented** for WOFF and
+TTF/OTF (`src/webfonts.rs` decode + matching,
+`Document::load_webfonts` in `src/engine.rs`, measure/paint
+plumbing through `Paint::Text.webfont`, shell rasterization in
+`src/main.rs`). A page declaring `@font-face` gets its fonts
+fetched as subresources (cookies/cache/third-party rules via
+the binary fetch path), WOFF unwrapped by the own zlib inflate,
+TTF/OTF handed to `crabby-text`, and text measured *and*
+rasterized with the serving face, per-codepoint fallback for
+uncovered glyphs. Caps: 16 faces, 2 MiB encoded each, 8 MiB
+decoded. Failures are recorded per family and noted in the
+page banner; text keeps the fallback stack.
+
+Still not done, labeled in the note when hit:
+
+- **WOFF2**: needs Brotli (options below). WOFF2 sources are
+  skipped by format hint/extension without downloading; a
+  WOFF2-only face fails honestly. Most `@font-face` rules list
+  WOFF/TTF fallbacks, which are used instead.
+- **`local(...)`** sources are not resolved against system
+  fonts yet; a local-only face fails honestly, other sources
+  in the same rule are still tried.
+- **CORS** is not enforced for cross-origin fonts (the engine
+  has no CORS anywhere yet); Google Fonts sends `*`, so this
+  only matters for non-CORS self-hosting that real browsers
+  would block.
+- Variable-font instance selection: a variable face renders at
+  its default instance; weight matching still picks the face.
+- `font-display` is parsed and retained; loading is synchronous
+  before first paint, so there is no FOUT/FOIT window.
+
+The rest of this document is the original design the slice was
+built from, kept for the WOFF2 decision and the reasoning.
 
 ## What already exists to build on
 

@@ -11,13 +11,14 @@
 //! links, reader fallback, a JavaScript subset interpreter
 //! (inline + external scripts, DOM hooks), external stylesheets,
 //! gzip decoding, a real cookie jar + HTTP cache, flex/grid
-//! layout subset, decoded images, interactive form widgets with
-//! GET/POST (urlencoded) submission, and profile persistence.
+//! layout subset, floats/positioning, webfonts (WOFF/TTF),
+//! decoded images, interactive form widgets with GET/POST
+//! (urlencoded) submission, and profile persistence.
 //! Remaining limits are labeled in-page.
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -76,7 +77,9 @@ fn now_secs() -> u64 {
 // ---------- text (same glyph-cache approach as the other apps) ----------
 struct Text {
     font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+    /// Glyph cache keyed by (face identity, char, size):
+    /// 0 = UI font, otherwise the webfont Arc pointer.
+    cache: RefCell<HashMap<(usize, char, u32), (AlphaBitmap, f32)>>,
 }
 impl Text {
     fn load() -> Self {
@@ -92,20 +95,57 @@ impl Text {
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
+        self.width_font(s, size, None)
+    }
+    /// Width with an optional loaded webfont: covered
+    /// codepoints measure with that face, the rest with the
+    /// UI font -- the same split layout measured and paint
+    /// rasterizes.
+    fn width_font(&self, s: &str, size: f32, webfont: Option<&Font>) -> f32 {
+        let scaled = size * crabby_suite_ui::current_density().text();
+        match webfont {
+            Some(font) => s
+                .chars()
+                .map(|ch| {
+                    if font.has_glyph(ch) {
+                        font.measure(&ch.to_string(), scaled)
+                    } else {
+                        self.width(&ch.to_string(), size)
+                    }
+                })
+                .sum(),
+            None => self
+                .font
+                .as_ref()
+                .map(|f| f.measure(s, scaled))
+                .unwrap_or(s.len() as f32 * scaled * 0.55),
+        }
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        self.draw_font(p, s, x, baseline, size, color, None);
+    }
+    fn draw_font(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+        webfont: Option<&Font>,
+    ) {
         let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
+        let Some(ui_font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
         for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
+            // Per-codepoint fallback, mirroring measure.
+            let (font, face_id) = match webfont {
+                Some(font) if font.has_glyph(ch) => (font, font as *const Font as usize),
+                _ => (ui_font, 0usize),
+            };
+            let key = (face_id, ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
@@ -533,6 +573,8 @@ const JS2_DEMO_HTML: &str = include_str!("../tests/fixtures/js2.html");
 const JS2_DEMO_URL: &str = "https://example.com/js2-demo.html";
 const LAYOUT_DEMO_HTML: &str = include_str!("../tests/fixtures/layout.html");
 const LAYOUT_DEMO_URL: &str = "https://example.com/layout.html";
+const POSFLOAT_DEMO_HTML: &str = include_str!("../tests/fixtures/posfloat.html");
+const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
 
 const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
@@ -722,8 +764,9 @@ impl App {
                 let mut script_navigation = None;
                 if fetched.is_html {
                     // External CSS first (document order), then
-                    // scripts against the styled DOM, then images.
+                    // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
+                    doc.load_webfonts();
                     let report = run_document_scripts(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
@@ -786,11 +829,17 @@ impl App {
         self.load_fixture_page(LAYOUT_DEMO_HTML, LAYOUT_DEMO_URL);
     }
 
+    /// Floats/positioning/webfont fixture for screenshot QA.
+    fn load_posfloat_demo_page(&mut self) {
+        self.load_fixture_page(POSFLOAT_DEMO_HTML, POSFLOAT_DEMO_URL);
+    }
+
     fn load_fixture_page(&mut self, html: &str, url: &str) {
         self.page_error = None;
         self.page_scroll = 0.0;
         let mut doc = parse_html(html, url);
         doc.load_external_stylesheets();
+        doc.load_webfonts();
         run_document_scripts(&mut doc);
         doc.load_images();
         let title = doc.title.clone();
@@ -2953,7 +3002,8 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         (page.doc.notes.clone(), page.truncated)
     };
     let mut label =
-        "Engine slice: HTML/CSS flex/grid + JS subset, images, form widgets".to_string();
+        "Engine slice: HTML/CSS flex/grid/floats/positioning + JS subset, webfonts, images, forms"
+            .to_string();
     if truncated {
         label.push_str("  ·  page truncated at 2 MiB");
     } else if let Some(first) = notes.first() {
@@ -2987,15 +3037,20 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         content.height() - banner_h,
     );
     let zoom = app.session.active().zoom;
-    let layout = {
+    let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
-        layout_document_with_state(
+        let layout = layout_document_viewport(
             &page.doc,
             canvas.width(),
+            canvas.height(),
             zoom,
-            &|s, size, bold| text.width(s, size) * if bold { 1.03 } else { 1.0 },
+            &|s, size, bold, webfont| match webfont {
+                Some(font) => font.measure(s, size * crabby_suite_ui::current_density().text()),
+                None => text.width(s, size) * if bold { 1.03 } else { 1.0 },
+            },
             &app.form_state,
-        )
+        );
+        (layout, page.doc.webfonts.clone())
     };
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
     p.fill_rect(canvas, bg);
@@ -3007,7 +3062,9 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     p.push_clip(canvas);
     for item in &layout.items {
         match item {
-            Paint::Fill { x, y, w, h, color } => {
+            Paint::Fill {
+                x, y, w, h, color, ..
+            } => {
                 if *y + *h < scroll || *y > scroll + canvas.height() {
                     continue;
                 }
@@ -3021,20 +3078,24 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 color,
                 bold,
                 underline,
+                webfont,
                 ..
             } => {
                 if *y < scroll - 40.0 || *y > scroll + canvas.height() + 40.0 {
                     continue;
                 }
                 let c = css_color(*color);
-                text.draw(p, run, ox + x, oy + y, *size, c);
-                if *bold {
-                    // Single-weight UI font: fake bold with a
-                    // half-pixel second strike.
-                    text.draw(p, run, ox + x + 0.7, oy + y, *size, c);
+                let loaded = webfont.and_then(|i| webfonts.get(i));
+                let face = loaded.map(|l| l.font.as_ref());
+                text.draw_font(p, run, ox + x, oy + y, *size, c, face);
+                // Synthetic bold only when the serving face is
+                // not already bold-weight.
+                let synthetic_bold = *bold && loaded.is_none_or(|l| l.face.weight.1 < 600);
+                if synthetic_bold {
+                    text.draw_font(p, run, ox + x + 0.7, oy + y, *size, c, face);
                 }
                 if *underline {
-                    let w = text.width(run, *size);
+                    let w = text.width_font(run, *size, face);
                     p.line(
                         Point::new(ox + x, oy + y + 2.5),
                         Point::new(ox + x + w, oy + y + 2.5),
@@ -3050,6 +3111,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 h,
                 alt,
                 image,
+                ..
             } => {
                 if *y + *h < scroll || *y > scroll + canvas.height() {
                     continue;
@@ -3089,6 +3151,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 checked,
                 disabled,
                 focused,
+                ..
             } => {
                 if *y + *h < scroll || *y > scroll + canvas.height() {
                     continue;
@@ -3559,7 +3622,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -3620,6 +3683,7 @@ fn apply_page(app: &mut App, page: &str) {
         "js" => app.load_js_demo_page(),
         "js2" => app.load_js2_demo_page(),
         "layout" => app.load_layout_demo_page(),
+        "posfloat" => app.load_posfloat_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

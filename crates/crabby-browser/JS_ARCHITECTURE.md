@@ -91,10 +91,13 @@ Rejected alternatives:
   `render::decode_image` sniffing so `<img>` SVG and
   `data:image/svg+xml` just work. No text/filters/masks/script/
   external references; caps on bytes/elements/output size.
-- **Webfonts**: `@font-face` parsed into `src/webfonts.rs`
-  records, `font-family` stacks carried to paint, banner note
-  labels that fonts are not fetched yet. Design for the fetch
-  slice: `WEBFONTS.md`.
+- **Webfonts**: `@font-face` WOFF/TTF/OTF fetched and decoded
+  (`src/webfonts.rs`, `Document::load_webfonts`), measured and
+  rasterized as the serving face; WOFF2/`local()` fail honestly
+  in the banner note. See `WEBFONTS.md`.
+- **Service workers**: registry/lifecycle/cache model in
+  `src/service_worker.rs`, not wired into JS yet
+  (`navigator.serviceWorker` absent). Plan: `SERVICE_WORKER.md`.
 
 ## Honest limits (labeled in UI/banner)
 
