@@ -1,13 +1,20 @@
 //! Crabby password vault — encrypted-at-rest credential store.
 //!
-//! Crypto composition (no homebrew primitives, no new dependencies):
-//! - Key derivation: PBKDF2-HMAC-SHA256 (RFC 8018) built on
-//!   `foundation::crypto::hmac_sha256`, which is RustCrypto `hmac` +
-//!   `sha2` (ADR 0002). PBKDF2 itself is the standard iterated-HMAC
-//!   construction and is verified below against the published
-//!   PBKDF2-HMAC-SHA256 test vectors. Default work factor is
-//!   600,000 iterations (OWASP Password Storage Cheat Sheet
-//!   recommendation for PBKDF2-HMAC-SHA256).
+//! Crypto composition (no homebrew primitives):
+//! - Key derivation: Argon2id (RFC 9106, version 0x13) via the
+//!   RustCrypto `argon2` crate, exact-pinned in this crate's
+//!   Cargo.toml (ADR 0002; justification and honest audit status
+//!   in docs/DEPENDENCY_AUDIT.md — widely deployed pure Rust, no
+//!   formal audit is claimed). Defaults are the OWASP Password
+//!   Storage Cheat Sheet Argon2id parameters: 19 MiB memory,
+//!   t=2, p=1. Verified below against vectors cross-checked with
+//!   the reference Argon2 implementation (argon2-cffi bindings).
+//!   Legacy vaults sealed with PBKDF2-HMAC-SHA256 (RFC 8018, over
+//!   RustCrypto `hmac`+`sha2` via `foundation`, 600,000 iterations
+//!   by default) still unlock, are flagged by `needs_rehash`, and
+//!   migrate to Argon2id via `migrate_to_argon2id` /
+//!   `change_password` without a format break for old readers of
+//!   old files (new Argon2id files are format version 2).
 //! - Encryption: ChaCha20-Poly1305 AEAD (RFC 8439) via
 //!   `foundation::crypto::chacha20_poly1305_*` (RustCrypto
 //!   `chacha20poly1305`, NCC Group audited). Fresh random 96-bit
@@ -20,12 +27,13 @@
 //!   generated per vault and regenerated on password change.
 //!
 //! Honest limits (do not over-claim):
-//! - Argon2id would be preferable (memory-hard), but no audited
-//!   Argon2 crate is in the dependency tree yet. The format carries
-//!   a KDF id byte precisely so Argon2id can replace PBKDF2 without
-//!   a format break; until then PBKDF2 at 600k iterations is the
-//!   OWASP-accepted fallback, and `needs_rehash` flags vaults below
-//!   the current default so they can be upgraded on next unlock.
+//! - The `argon2` crate carries no formal-audit statement we can
+//!   cite; it is adopted under ADR 0002's "audited OR widely
+//!   deployed" criterion as the RustCrypto implementation, the
+//!   same basis as `sha2`/`hmac`/`x25519-dalek` in the tree. That
+//!   is a deployment-trust argument, not an audit. Argon2's memory
+//!   blocks are freed (and zeroized via the crate's `zeroize`
+//!   feature) after derivation, but are not `mlock`ed.
 //! - In-memory hygiene is best-effort: keys and entry secrets are
 //!   overwritten on lock/drop, but memory is not `mlock`ed, swap /
 //!   hibernation images are out of scope, and Rust may have copied
@@ -44,15 +52,105 @@ use foundation::crypto::{chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, h
 
 /// File magic, also part of the AEAD additional data.
 pub const VAULT_MAGIC: &[u8; 9] = b"CRABVAULT";
-pub const VAULT_FORMAT_VERSION: u8 = 1;
-/// KDF id 1 = PBKDF2-HMAC-SHA256. Reserved: 2 = Argon2id (not yet
-/// implemented; files claiming it are refused, never guessed at).
+/// Current format version written for new (Argon2id) vaults.
+/// Version 1 is the legacy PBKDF2 layout and remains readable.
+pub const VAULT_FORMAT_VERSION: u8 = 2;
+pub const VAULT_FORMAT_VERSION_PBKDF2: u8 = 1;
+/// KDF id 1 = PBKDF2-HMAC-SHA256 (legacy, read + migrate).
 pub const KDF_PBKDF2_HMAC_SHA256: u8 = 1;
-/// OWASP-recommended PBKDF2-HMAC-SHA256 iteration count.
+/// KDF id 2 = Argon2id (RFC 9106, v0x13), current default.
+pub const KDF_ARGON2ID: u8 = 2;
+/// OWASP-recommended PBKDF2-HMAC-SHA256 iteration count (legacy).
 pub const DEFAULT_ITERATIONS: u32 = 600_000;
 /// Refuse absurd header values before doing any work (a hostile
-/// file must not turn unlock into a CPU denial of service).
+/// file must not turn unlock into a CPU/memory denial of service).
 pub const MAX_ITERATIONS: u32 = 10_000_000;
+/// OWASP Argon2id defaults: 19 MiB, t=2, p=1.
+pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 19 * 1024;
+pub const DEFAULT_ARGON2_T_COST: u32 = 2;
+pub const DEFAULT_ARGON2_P_COST: u32 = 1;
+/// Header sanity caps, enforced before any derivation work.
+pub const MAX_ARGON2_M_COST_KIB: u32 = 256 * 1024;
+pub const MAX_ARGON2_T_COST: u32 = 10;
+pub const MAX_ARGON2_P_COST: u32 = 8;
+
+/// Argon2id work parameters as stored in the v2 header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Argon2Params {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+impl Argon2Params {
+    pub const DEFAULT: Self = Self {
+        m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
+        t_cost: DEFAULT_ARGON2_T_COST,
+        p_cost: DEFAULT_ARGON2_P_COST,
+    };
+    fn validate(&self) -> VaultResult<()> {
+        if self.m_cost_kib == 0
+            || self.m_cost_kib > MAX_ARGON2_M_COST_KIB
+            || self.t_cost == 0
+            || self.t_cost > MAX_ARGON2_T_COST
+            || self.p_cost == 0
+            || self.p_cost > MAX_ARGON2_P_COST
+            || self.m_cost_kib < 8 * self.p_cost
+        {
+            return Err(VaultError::Malformed(format!(
+                "implausible Argon2id parameters m={} KiB t={} p={}",
+                self.m_cost_kib, self.t_cost, self.p_cost
+            )));
+        }
+        Ok(())
+    }
+    fn at_least_default(&self) -> bool {
+        self.m_cost_kib >= DEFAULT_ARGON2_M_COST_KIB
+            && self.t_cost >= DEFAULT_ARGON2_T_COST
+            && self.p_cost >= DEFAULT_ARGON2_P_COST
+    }
+    fn raised_to_default(&self) -> Self {
+        Self {
+            m_cost_kib: self.m_cost_kib.max(DEFAULT_ARGON2_M_COST_KIB),
+            t_cost: self.t_cost.max(DEFAULT_ARGON2_T_COST),
+            p_cost: self.p_cost.max(DEFAULT_ARGON2_P_COST),
+        }
+    }
+}
+
+/// Which KDF (and work factor) seals a vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KdfParams {
+    Pbkdf2 { iterations: u32 },
+    Argon2id(Argon2Params),
+}
+impl KdfParams {
+    pub fn kdf_id(&self) -> u8 {
+        match self {
+            KdfParams::Pbkdf2 { .. } => KDF_PBKDF2_HMAC_SHA256,
+            KdfParams::Argon2id(_) => KDF_ARGON2ID,
+        }
+    }
+    pub fn needs_rehash(&self) -> bool {
+        match self {
+            // Every PBKDF2 vault should migrate to Argon2id.
+            KdfParams::Pbkdf2 { .. } => true,
+            KdfParams::Argon2id(p) => !p.at_least_default(),
+        }
+    }
+    pub fn label(&self) -> String {
+        match self {
+            KdfParams::Pbkdf2 { iterations } => {
+                format!("PBKDF2-HMAC-SHA256, {iterations} iterations (legacy, migrates to Argon2id on unlock)")
+            }
+            KdfParams::Argon2id(p) => format!(
+                "Argon2id, {} MiB memory, t={}, p={}",
+                p.m_cost_kib / 1024,
+                p.t_cost,
+                p.p_cost
+            ),
+        }
+    }
+}
 pub const SALT_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
 pub const KEY_LEN: usize = 32;
@@ -63,7 +161,10 @@ pub const MAX_VAULT_FILE_LEN: usize = 64 * 1024 * 1024;
 /// Default idle auto-lock for an unlocked vault (5 minutes).
 pub const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
 
-const HEADER_LEN: usize = 9 + 1 + 1 + 4 + 1 + SALT_LEN + NONCE_LEN;
+/// v1 (PBKDF2): magic, ver, kdf, iterations u32, salt-len, salt, nonce.
+const HEADER_LEN_V1: usize = 9 + 1 + 1 + 4 + 1 + SALT_LEN + NONCE_LEN;
+/// v2 (Argon2id): magic, ver, kdf, m/t/p u32 each, salt-len, salt, nonce.
+const HEADER_LEN_V2: usize = 9 + 1 + 1 + 12 + 1 + SALT_LEN + NONCE_LEN;
 const PLAINTEXT_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,12 +266,60 @@ pub fn pbkdf2_hmac_sha256(
     out
 }
 
-fn derive_key(password: &[u8], salt: &[u8], iterations: u32) -> [u8; KEY_LEN] {
-    let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN);
+/// Constant-time equality for secret comparisons (migration
+/// password check, reuse detection). Length difference is folded
+/// into the accumulator; the loop always runs to the longer
+/// length, so only the lengths themselves leak through timing —
+/// acceptable here (lengths are not the secret), unlike an
+/// early-exit `==` which leaks the matching prefix.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u32 = (a.len() ^ b.len()) as u32;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u32::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Argon2id (RFC 9106, version 0x13) key derivation via the
+/// RustCrypto `argon2` crate. No secret key / associated data.
+/// Verified in tests against vectors cross-checked with the
+/// reference implementation.
+pub fn argon2id_derive(
+    password: &[u8],
+    salt: &[u8],
+    params: Argon2Params,
+    out: &mut [u8],
+) -> VaultResult<()> {
+    params.validate()?;
+    let argon_params = argon2::Params::new(
+        params.m_cost_kib,
+        params.t_cost,
+        params.p_cost,
+        Some(out.len()),
+    )
+    .map_err(|e| VaultError::Malformed(format!("Argon2id parameters rejected: {e}")))?;
+    argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon_params,
+    )
+    .hash_password_into(password, salt, out)
+    .map_err(|e| VaultError::Malformed(format!("Argon2id derivation failed: {e}")))
+}
+
+fn derive_key(password: &[u8], salt: &[u8], kdf: KdfParams) -> VaultResult<[u8; KEY_LEN]> {
     let mut key = [0u8; KEY_LEN];
-    key.copy_from_slice(&derived);
-    wipe(&mut derived);
-    key
+    match kdf {
+        KdfParams::Pbkdf2 { iterations } => {
+            let mut derived = pbkdf2_hmac_sha256(password, salt, iterations, KEY_LEN);
+            key.copy_from_slice(&derived);
+            wipe(&mut derived);
+        }
+        KdfParams::Argon2id(params) => argon2id_derive(password, salt, params, &mut key)?,
+    }
+    Ok(key)
 }
 
 // ------------------------------------------------------------ entries
@@ -309,48 +458,74 @@ impl std::fmt::Debug for VaultEntry {
 pub struct VaultHeader {
     pub format_version: u8,
     pub kdf_id: u8,
+    /// PBKDF2 iterations, or Argon2id t_cost when `kdf_id` is 2.
     pub iterations: u32,
+    /// Argon2id memory cost in KiB (0 for PBKDF2 vaults).
+    pub m_cost_kib: u32,
+    /// Argon2id parallelism (0 for PBKDF2 vaults).
+    pub p_cost: u32,
     pub salt: [u8; SALT_LEN],
     pub nonce: [u8; NONCE_LEN],
+    /// Header length in bytes; the header is the AEAD additional
+    /// data, so this also locates the ciphertext.
+    pub header_len: usize,
     /// Total sealed file size the header came from.
     pub file_len: usize,
 }
 
 impl VaultHeader {
-    pub fn kdf_label(&self) -> String {
+    pub fn kdf_params(&self) -> KdfParams {
         match self.kdf_id {
-            KDF_PBKDF2_HMAC_SHA256 => {
-                format!("PBKDF2-HMAC-SHA256, {} iterations", self.iterations)
-            }
-            other => format!("unknown KDF id {other}"),
+            KDF_ARGON2ID => KdfParams::Argon2id(Argon2Params {
+                m_cost_kib: self.m_cost_kib,
+                t_cost: self.iterations,
+                p_cost: self.p_cost,
+            }),
+            _ => KdfParams::Pbkdf2 {
+                iterations: self.iterations,
+            },
         }
     }
-    /// True when the stored work factor is below today's default
-    /// and the vault should be re-sealed after unlock.
+    pub fn kdf_label(&self) -> String {
+        self.kdf_params().label()
+    }
+    /// True when the vault should be re-sealed after unlock:
+    /// any legacy PBKDF2 vault, or Argon2id below today's defaults.
     pub fn needs_rehash(&self) -> bool {
-        self.kdf_id == KDF_PBKDF2_HMAC_SHA256 && self.iterations < DEFAULT_ITERATIONS
+        self.kdf_params().needs_rehash()
     }
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN);
+        let mut out = Vec::with_capacity(self.header_len);
         out.extend_from_slice(VAULT_MAGIC);
         out.push(self.format_version);
         out.push(self.kdf_id);
-        out.extend_from_slice(&self.iterations.to_be_bytes());
+        if self.kdf_id == KDF_ARGON2ID {
+            out.extend_from_slice(&self.m_cost_kib.to_be_bytes());
+            out.extend_from_slice(&self.iterations.to_be_bytes());
+            out.extend_from_slice(&self.p_cost.to_be_bytes());
+        } else {
+            out.extend_from_slice(&self.iterations.to_be_bytes());
+        }
         out.push(SALT_LEN as u8);
         out.extend_from_slice(&self.salt);
         out.extend_from_slice(&self.nonce);
+        debug_assert_eq!(out.len(), self.header_len);
         out
     }
 }
 
-/// Parse (but do not decrypt) a sealed vault's header.
+/// Parse (but do not decrypt) a sealed vault's header. All KDF
+/// parameters are range-checked here, before any derivation, so a
+/// hostile file cannot force unbounded CPU/memory work; the
+/// header bytes are also the AEAD additional data, so in-range
+/// tampering still fails authentication at unlock.
 pub fn parse_header(bytes: &[u8]) -> VaultResult<VaultHeader> {
     if bytes.len() > MAX_VAULT_FILE_LEN {
         return Err(VaultError::Malformed(format!(
             "file exceeds {MAX_VAULT_FILE_LEN} bytes"
         )));
     }
-    if bytes.len() < HEADER_LEN + 16 {
+    if bytes.len() < HEADER_LEN_V1 + 16 {
         return Err(VaultError::Malformed(
             "file too short for header + AEAD tag".into(),
         ));
@@ -361,39 +536,61 @@ pub fn parse_header(bytes: &[u8]) -> VaultResult<VaultHeader> {
         ));
     }
     let format_version = bytes[9];
-    if format_version != VAULT_FORMAT_VERSION {
-        return Err(VaultError::Unsupported(format!(
-            "vault format version {format_version} (this build reads {VAULT_FORMAT_VERSION})"
-        )));
-    }
     let kdf_id = bytes[10];
-    if kdf_id != KDF_PBKDF2_HMAC_SHA256 {
-        return Err(VaultError::Unsupported(format!(
-            "KDF id {kdf_id} (this build implements PBKDF2-HMAC-SHA256 only)"
-        )));
-    }
-    let iterations = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
-    if iterations == 0 || iterations > MAX_ITERATIONS {
-        return Err(VaultError::Malformed(format!(
-            "implausible PBKDF2 iteration count {iterations}"
-        )));
-    }
-    if bytes[15] as usize != SALT_LEN {
+    let (iterations, m_cost_kib, p_cost, header_len) = match (format_version, kdf_id) {
+        (VAULT_FORMAT_VERSION_PBKDF2, KDF_PBKDF2_HMAC_SHA256) => {
+            let iterations = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
+            if iterations == 0 || iterations > MAX_ITERATIONS {
+                return Err(VaultError::Malformed(format!(
+                    "implausible PBKDF2 iteration count {iterations}"
+                )));
+            }
+            (iterations, 0, 0, HEADER_LEN_V1)
+        }
+        (VAULT_FORMAT_VERSION, KDF_ARGON2ID) => {
+            if bytes.len() < HEADER_LEN_V2 + 16 {
+                return Err(VaultError::Malformed(
+                    "file too short for v2 header + AEAD tag".into(),
+                ));
+            }
+            let m_cost_kib = u32::from_be_bytes(bytes[11..15].try_into().unwrap());
+            let t_cost = u32::from_be_bytes(bytes[15..19].try_into().unwrap());
+            let p_cost = u32::from_be_bytes(bytes[19..23].try_into().unwrap());
+            Argon2Params {
+                m_cost_kib,
+                t_cost,
+                p_cost,
+            }
+            .validate()?;
+            (t_cost, m_cost_kib, p_cost, HEADER_LEN_V2)
+        }
+        _ => {
+            return Err(VaultError::Unsupported(format!(
+                "vault format version {format_version} / KDF id {kdf_id} \
+                 (this build reads v1 PBKDF2 and v2 Argon2id)"
+            )))
+        }
+    };
+    let salt_len_at = header_len - SALT_LEN - NONCE_LEN - 1;
+    if bytes[salt_len_at] as usize != SALT_LEN {
         return Err(VaultError::Malformed(format!(
             "unexpected salt length {}",
-            bytes[15]
+            bytes[salt_len_at]
         )));
     }
     let mut salt = [0u8; SALT_LEN];
-    salt.copy_from_slice(&bytes[16..16 + SALT_LEN]);
+    salt.copy_from_slice(&bytes[salt_len_at + 1..salt_len_at + 1 + SALT_LEN]);
     let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&bytes[16 + SALT_LEN..HEADER_LEN]);
+    nonce.copy_from_slice(&bytes[header_len - NONCE_LEN..header_len]);
     Ok(VaultHeader {
         format_version,
         kdf_id,
         iterations,
+        m_cost_kib,
+        p_cost,
         salt,
         nonce,
+        header_len,
         file_len: bytes.len(),
     })
 }
@@ -540,7 +737,7 @@ pub struct UnlockedVault {
     next_id: u64,
     key: [u8; KEY_LEN],
     salt: [u8; SALT_LEN],
-    iterations: u32,
+    kdf: KdfParams,
     last_activity_unix: u64,
     pub auto_lock_secs: u64,
 }
@@ -549,7 +746,7 @@ impl std::fmt::Debug for UnlockedVault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnlockedVault")
             .field("entries", &self.entries.len())
-            .field("iterations", &self.iterations)
+            .field("kdf", &self.kdf)
             .field("key", &"<redacted>")
             .finish()
     }
@@ -565,17 +762,48 @@ impl Drop for UnlockedVault {
 }
 
 impl UnlockedVault {
-    /// Create a fresh empty vault with the default work factor.
+    /// Create a fresh empty vault: Argon2id at the OWASP defaults.
     pub fn create(password: &[u8], rng: &mut dyn RandomSource, now_unix: u64) -> VaultResult<Self> {
-        Self::create_with_iterations(password, DEFAULT_ITERATIONS, rng, now_unix)
+        Self::create_with_kdf(
+            password,
+            KdfParams::Argon2id(Argon2Params::DEFAULT),
+            rng,
+            now_unix,
+        )
     }
 
-    /// Create with an explicit work factor. Values below
-    /// [`DEFAULT_ITERATIONS`] exist for tests and legacy migration;
-    /// production callers should use [`UnlockedVault::create`].
+    /// Create a legacy PBKDF2 vault. Exists for migration tests
+    /// and reading old fixtures; production callers should use
+    /// [`UnlockedVault::create`] (Argon2id).
     pub fn create_with_iterations(
         password: &[u8],
         iterations: u32,
+        rng: &mut dyn RandomSource,
+        now_unix: u64,
+    ) -> VaultResult<Self> {
+        if iterations == 0 || iterations > MAX_ITERATIONS {
+            return Err(VaultError::Validation(format!(
+                "iterations must be 1..={MAX_ITERATIONS}"
+            )));
+        }
+        Self::create_with_kdf(password, KdfParams::Pbkdf2 { iterations }, rng, now_unix)
+    }
+
+    /// Create with explicit Argon2id parameters (tests use small
+    /// memory; production callers should use
+    /// [`UnlockedVault::create`]).
+    pub fn create_with_argon2_params(
+        password: &[u8],
+        params: Argon2Params,
+        rng: &mut dyn RandomSource,
+        now_unix: u64,
+    ) -> VaultResult<Self> {
+        Self::create_with_kdf(password, KdfParams::Argon2id(params), rng, now_unix)
+    }
+
+    fn create_with_kdf(
+        password: &[u8],
+        kdf: KdfParams,
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<Self> {
@@ -584,19 +812,14 @@ impl UnlockedVault {
                 "master password must not be empty".into(),
             ));
         }
-        if iterations == 0 || iterations > MAX_ITERATIONS {
-            return Err(VaultError::Validation(format!(
-                "iterations must be 1..={MAX_ITERATIONS}"
-            )));
-        }
         let mut salt = [0u8; SALT_LEN];
         rng.fill(&mut salt)?;
         Ok(Self {
             entries: Vec::new(),
             next_id: 1,
-            key: derive_key(password, &salt, iterations),
+            key: derive_key(password, &salt, kdf)?,
             salt,
-            iterations,
+            kdf,
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
         })
@@ -607,9 +830,10 @@ impl UnlockedVault {
     /// never as a definite "wrong password".
     pub fn unlock(bytes: &[u8], password: &[u8], now_unix: u64) -> VaultResult<Self> {
         let header = parse_header(bytes)?;
-        let mut key = derive_key(password, &header.salt, header.iterations);
-        let aad = &bytes[..HEADER_LEN];
-        let plaintext = chacha20_poly1305_decrypt(&key, &header.nonce, &bytes[HEADER_LEN..], aad);
+        let mut key = derive_key(password, &header.salt, header.kdf_params())?;
+        let aad = &bytes[..header.header_len];
+        let plaintext =
+            chacha20_poly1305_decrypt(&key, &header.nonce, &bytes[header.header_len..], aad);
         let Some(mut plaintext) = plaintext else {
             wipe(&mut key);
             return Err(VaultError::WrongPasswordOrCorrupt);
@@ -628,7 +852,7 @@ impl UnlockedVault {
             next_id: next_id.max(1),
             key,
             salt: header.salt,
-            iterations: header.iterations,
+            kdf: header.kdf_params(),
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
         })
@@ -639,12 +863,27 @@ impl UnlockedVault {
     pub fn seal(&self, rng: &mut dyn RandomSource) -> VaultResult<Vec<u8>> {
         let mut nonce = [0u8; NONCE_LEN];
         rng.fill(&mut nonce)?;
+        let (format_version, iterations, m_cost_kib, p_cost, header_len) = match self.kdf {
+            KdfParams::Pbkdf2 { iterations } => {
+                (VAULT_FORMAT_VERSION_PBKDF2, iterations, 0, 0, HEADER_LEN_V1)
+            }
+            KdfParams::Argon2id(p) => (
+                VAULT_FORMAT_VERSION,
+                p.t_cost,
+                p.m_cost_kib,
+                p.p_cost,
+                HEADER_LEN_V2,
+            ),
+        };
         let header = VaultHeader {
-            format_version: VAULT_FORMAT_VERSION,
-            kdf_id: KDF_PBKDF2_HMAC_SHA256,
-            iterations: self.iterations,
+            format_version,
+            kdf_id: self.kdf.kdf_id(),
+            iterations,
+            m_cost_kib,
+            p_cost,
             salt: self.salt,
             nonce,
+            header_len,
             file_len: 0,
         };
         let header_bytes = header.to_bytes();
@@ -656,8 +895,9 @@ impl UnlockedVault {
         Ok(out)
     }
 
-    /// Change the master password: new salt, re-derived key, work
-    /// factor raised to at least the current default. Entries are
+    /// Change the master password: new salt, re-derived key, and
+    /// the KDF becomes Argon2id at (at least) today's defaults —
+    /// a legacy PBKDF2 vault migrates here too. Entries are
     /// untouched; the caller must re-seal and persist.
     pub fn change_password(
         &mut self,
@@ -670,26 +910,76 @@ impl UnlockedVault {
                 "master password must not be empty".into(),
             ));
         }
+        let params = match self.kdf {
+            KdfParams::Argon2id(p) => p.raised_to_default(),
+            KdfParams::Pbkdf2 { .. } => Argon2Params::DEFAULT,
+        };
+        self.rekey(new_password, KdfParams::Argon2id(params), rng, now_unix)
+    }
+
+    /// Migrate a legacy PBKDF2 vault (or below-default Argon2id)
+    /// to Argon2id at today's defaults, keeping the same master
+    /// password. The supplied password is verified against the
+    /// current key in constant time first, so a wrong password
+    /// changes nothing instead of re-sealing entries under a key
+    /// nobody knows. Returns `true` if migration happened,
+    /// `false` if the vault was already at/above defaults.
+    /// Caller must re-seal and persist after `true`.
+    pub fn migrate_to_argon2id(
+        &mut self,
+        password: &[u8],
+        rng: &mut dyn RandomSource,
+        now_unix: u64,
+    ) -> VaultResult<bool> {
+        if !self.needs_rehash() {
+            return Ok(false);
+        }
+        let mut candidate = derive_key(password, &self.salt, self.kdf)?;
+        let matches = ct_eq(&candidate, &self.key);
+        wipe(&mut candidate);
+        if !matches {
+            return Err(VaultError::WrongPasswordOrCorrupt);
+        }
+        let params = match self.kdf {
+            KdfParams::Argon2id(p) => p.raised_to_default(),
+            KdfParams::Pbkdf2 { .. } => Argon2Params::DEFAULT,
+        };
+        self.rekey(password, KdfParams::Argon2id(params), rng, now_unix)?;
+        Ok(true)
+    }
+
+    fn rekey(
+        &mut self,
+        password: &[u8],
+        kdf: KdfParams,
+        rng: &mut dyn RandomSource,
+        now_unix: u64,
+    ) -> VaultResult<()> {
         let mut salt = [0u8; SALT_LEN];
         rng.fill(&mut salt)?;
-        let iterations = self.iterations.max(DEFAULT_ITERATIONS);
-        let new_key = derive_key(new_password, &salt, iterations);
+        let new_key = derive_key(password, &salt, kdf)?;
         wipe(&mut self.key);
         self.key = new_key;
         self.salt = salt;
-        self.iterations = iterations;
+        self.kdf = kdf;
         self.touch(now_unix);
         Ok(())
     }
 
-    /// True when this vault's work factor is below the current
-    /// default; re-sealing after `change_password` (or a future
-    /// KDF migration) upgrades it.
+    /// True when this vault is legacy PBKDF2 or Argon2id below
+    /// today's defaults; `migrate_to_argon2id` upgrades it.
     pub fn needs_rehash(&self) -> bool {
-        self.iterations < DEFAULT_ITERATIONS
+        self.kdf.needs_rehash()
     }
+    pub fn kdf(&self) -> KdfParams {
+        self.kdf
+    }
+    /// PBKDF2 iterations, or Argon2id t_cost. Prefer [`Self::kdf`].
     pub fn iterations(&self) -> u32 {
-        self.iterations
+        match self.kdf {
+            KdfParams::Pbkdf2 { iterations } => iterations,
+            KdfParams::Argon2id(p) => p.t_cost,
+        }
     }
 
     // ---- auto-lock ----
@@ -794,7 +1084,7 @@ impl UnlockedVault {
             let mut placed = false;
             for group in &mut groups {
                 if let Some(first) = self.get(group[0]) {
-                    if first.secret == entry.secret {
+                    if ct_eq(first.secret.as_bytes(), entry.secret.as_bytes()) {
                         group.push(entry.id);
                         placed = true;
                         break;
@@ -1335,36 +1625,200 @@ mod tests {
             parse_header(&future),
             Err(VaultError::Unsupported(_))
         ));
+        // v1 layout claiming the Argon2id KDF id, and an unknown
+        // KDF id, are both refused rather than guessed at.
         let mut argon_claim = sealed.clone();
-        argon_claim[10] = 2; // reserved Argon2id id, not implemented
+        argon_claim[10] = 2;
         assert!(matches!(
             parse_header(&argon_claim),
+            Err(VaultError::Unsupported(_))
+        ));
+        let mut unknown_kdf = sealed.clone();
+        unknown_kdf[10] = 3;
+        assert!(matches!(
+            parse_header(&unknown_kdf),
             Err(VaultError::Unsupported(_))
         ));
     }
 
     #[test]
-    fn change_password_resalts_and_upgrades_work_factor() {
-        let mut vault = sample_vault();
+    fn change_password_migrates_legacy_vault_to_argon2id() {
+        let mut vault = sample_vault(); // legacy PBKDF2, 1k iterations
         assert!(vault.needs_rehash());
         let mut rng = SeqRandom(42);
-        // Note: upgrades to DEFAULT_ITERATIONS, so this test pays
-        // one real 600k-iteration derivation on unlock below.
         vault
             .change_password(b"new master passphrase", &mut rng, 300)
             .unwrap();
-        assert_eq!(vault.iterations(), DEFAULT_ITERATIONS);
+        assert_eq!(vault.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
         assert!(!vault.needs_rehash());
         let sealed = vault.seal(&mut rng).unwrap();
-        assert_eq!(
-            parse_header(&sealed).unwrap().iterations,
-            DEFAULT_ITERATIONS
-        );
-        // One full-strength unlock proves the re-derived key works;
-        // wrong-password rejection is covered at low iterations
-        // above (each 600k derivation is slow in debug builds).
+        let header = parse_header(&sealed).unwrap();
+        assert_eq!(header.format_version, VAULT_FORMAT_VERSION);
+        assert_eq!(header.kdf_id, KDF_ARGON2ID);
+        assert_eq!(header.m_cost_kib, DEFAULT_ARGON2_M_COST_KIB);
+        assert_eq!(header.iterations, DEFAULT_ARGON2_T_COST);
+        assert_eq!(header.p_cost, DEFAULT_ARGON2_P_COST);
+        assert!(!header.needs_rehash());
+        // Full-strength unlock proves the re-derived key works;
+        // wrong-password rejection is covered at small parameters
+        // below to keep debug-build test time sane.
         let unlocked = UnlockedVault::unlock(&sealed, b"new master passphrase", 0).unwrap();
         assert_eq!(unlocked.entries().len(), 2);
+        assert_eq!(unlocked.entries()[0].secret, "s3cret!bank");
+    }
+
+    #[test]
+    fn argon2id_matches_reference_vectors() {
+        // Cross-checked 2026-12-16 against the reference Argon2
+        // implementation via argon2-cffi `hash_secret_raw`
+        // (Type.ID, version 19, no secret/AD), independent of the
+        // RustCrypto crate under test.
+        let cases: [(&[u8], &[u8], Argon2Params, &str); 3] = [
+            (
+                b"password",
+                b"somesalt12345678",
+                Argon2Params {
+                    m_cost_kib: 4096,
+                    t_cost: 3,
+                    p_cost: 1,
+                },
+                "c79904062429dcd823d69757b85eb8ea210176d4934bb7d87b81352cb85bb30d",
+            ),
+            (
+                b"correct horse battery",
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                Argon2Params::DEFAULT,
+                "aaecaeb1f79eb8019ba62c34f62fa3e15289f88ff98779ae81de07821992ff1f",
+            ),
+            (
+                b"password",
+                b"salt1234salt1234",
+                Argon2Params {
+                    m_cost_kib: 32,
+                    t_cost: 3,
+                    p_cost: 4,
+                },
+                "fcff5b7b4bc96a8577a865b082d47ace511fa975358bd113ba31ac4021046d67",
+            ),
+        ];
+        for (password, salt, params, expected) in cases {
+            let mut out = [0u8; 32];
+            argon2id_derive(password, salt, params, &mut out).unwrap();
+            assert_eq!(hex(&out), expected, "params {params:?}");
+        }
+        // Implausible parameters are refused before any work.
+        let mut out = [0u8; 32];
+        assert!(argon2id_derive(
+            b"pw",
+            b"somesalt12345678",
+            Argon2Params {
+                m_cost_kib: u32::MAX,
+                t_cost: 2,
+                p_cost: 1
+            },
+            &mut out
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn argon2_vault_round_trip_wrong_password_and_tamper() {
+        let small = Argon2Params {
+            m_cost_kib: 4096,
+            t_cost: 3,
+            p_cost: 1,
+        };
+        let mut rng = SeqRandom(5);
+        let mut vault =
+            UnlockedVault::create_with_argon2_params(b"master pw", small, &mut rng, 100).unwrap();
+        vault
+            .add(
+                VaultEntry::new_login("Mail", "u@example.com", "hunter2!", 100),
+                100,
+            )
+            .unwrap();
+        assert!(vault.needs_rehash(), "below-default params flag rehash");
+        let sealed = vault.seal(&mut rng).unwrap();
+        let header = parse_header(&sealed).unwrap();
+        assert_eq!(header.kdf_id, KDF_ARGON2ID);
+        assert_eq!(header.header_len, HEADER_LEN_V2);
+        assert!(header.kdf_label().contains("Argon2id"));
+        let unlocked = UnlockedVault::unlock(&sealed, b"master pw", 0).unwrap();
+        assert_eq!(unlocked.entries()[0].secret, "hunter2!");
+        assert_eq!(
+            UnlockedVault::unlock(&sealed, b"wrong", 0).unwrap_err(),
+            VaultError::WrongPasswordOrCorrupt
+        );
+        // Tamper m_cost within caps: different key + AAD mismatch.
+        let mut weakened = sealed.clone();
+        weakened[14] ^= 1;
+        assert_eq!(
+            UnlockedVault::unlock(&weakened, b"master pw", 0).unwrap_err(),
+            VaultError::WrongPasswordOrCorrupt
+        );
+        // Tamper m_cost beyond the cap: refused as malformed
+        // before any derivation (hostile-file DoS guard).
+        let mut hostile = sealed.clone();
+        hostile[11..15].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            parse_header(&hostile),
+            Err(VaultError::Malformed(_))
+        ));
+        // Tamper ciphertext.
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            UnlockedVault::unlock(&tampered, b"master pw", 0).unwrap_err(),
+            VaultError::WrongPasswordOrCorrupt
+        );
+    }
+
+    #[test]
+    fn pbkdf2_vault_migrates_to_argon2id_on_unlock() {
+        let vault = sample_vault(); // legacy PBKDF2
+        let mut rng = SeqRandom(9);
+        let sealed = vault.seal(&mut rng).unwrap();
+        assert_eq!(
+            parse_header(&sealed).unwrap().kdf_id,
+            KDF_PBKDF2_HMAC_SHA256
+        );
+        let mut unlocked = UnlockedVault::unlock(&sealed, b"correct horse battery", 0).unwrap();
+        assert!(unlocked.needs_rehash());
+        // Wrong password: migration refuses and changes nothing.
+        assert_eq!(
+            unlocked.migrate_to_argon2id(b"wrong", &mut rng, 0),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        );
+        assert_eq!(unlocked.kdf(), KdfParams::Pbkdf2 { iterations: 1_000 });
+        // Correct password: migrates, same password still unlocks.
+        assert!(unlocked
+            .migrate_to_argon2id(b"correct horse battery", &mut rng, 0)
+            .unwrap());
+        assert_eq!(unlocked.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
+        assert!(!unlocked.needs_rehash());
+        // Second migration is a no-op.
+        assert!(!unlocked
+            .migrate_to_argon2id(b"correct horse battery", &mut rng, 0)
+            .unwrap());
+        let resealed = unlocked.seal(&mut rng).unwrap();
+        let header = parse_header(&resealed).unwrap();
+        assert_eq!(header.kdf_id, KDF_ARGON2ID);
+        let reopened = UnlockedVault::unlock(&resealed, b"correct horse battery", 0).unwrap();
+        assert_eq!(reopened.entries().len(), 2);
+        assert_eq!(reopened.entries()[0].secret, "s3cret!bank");
+    }
+
+    #[test]
+    fn create_defaults_to_argon2id_and_ct_eq() {
+        let mut rng = SeqRandom(1);
+        let vault = UnlockedVault::create(b"master pw", &mut rng, 0).unwrap();
+        assert_eq!(vault.kdf(), KdfParams::Argon2id(Argon2Params::DEFAULT));
+        assert!(!vault.needs_rehash());
+        assert!(ct_eq(b"same secret", b"same secret"));
+        assert!(!ct_eq(b"same secret", b"same secreu"));
+        assert!(!ct_eq(b"short", b"shorter"));
+        assert!(ct_eq(b"", b""));
     }
 
     #[test]

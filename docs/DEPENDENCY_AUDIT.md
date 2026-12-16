@@ -29,6 +29,7 @@ so there is no build that silently prefers hand-rolled crypto:
 | ristretto255 group (nearby PAKE) | `curve25519-dalek =5.1.0` | Direct dep added for the SPAKE2-style PAKE; already in the tree at this version as the x25519/ed25519 backend, so no new package (lockfile diff is one line under `foundation`). Features `alloc,precomputed-tables,zeroize` — the set already enabled transitively; no `digest`/`rand_core`/`group` |
 | AES block cipher (under our CMAC/CCM) | `aes =0.9.4` | Added 2026-12-16; already in the tree as the `aes-gcm` backend, so no new package. No features; AES-NI where available, fixslicing software otherwise, replacing our non-constant-time S-box implementation in the SMB signing/encryption path. CMAC/CCM constructions remain ours, dual-run tested against the reference |
 | P-256 ECDH (TLS secp256r1) | `p256 =0.14.0` | Added 2026-12-16, feature `ecdh` only (no `getrandom`/`ecdsa`/`pkcs8`/`pem`); replaces our variable-time double-and-add secret scalar multiplication. Brings the RustCrypto elliptic-curve tree (elliptic-curve, primefield, primeorder, ff, group, crypto-bigint, sec1/der/const-oid/base16ct, wnaf, num-traits, autocfg) — the same versions the quarantined rustls prototype already resolved. ECDSA/RSA *verification* remain ours (public-key-only) until step 2 |
+| Argon2id vault KDF | `argon2 =0.6.0` | Added 2026-12-16 as a direct dep of `crates/crabby-security` (not `foundation`: vault is its only consumer). `default-features = false`, features `alloc,zeroize` only — no `password-hash` PHC surface, no `getrandom` (salt from our OS RNG), no `rayon`. Built transitive additions: `blake2 =0.11.0`, `base64ct =1.8.3` (plus already-present `digest`/`block-buffer`/`crypto-common`/`cpufeatures`); `password-hash 0.6.1`/`phc 0.6.1` appear in `Cargo.lock` as optional-feature metadata only and are never built (verified `cargo tree --target all`). **Audit status, honestly: no formal audit statement found in the crate README/repo; adopted under ADR 0002's "audited or widely deployed" criterion as the RustCrypto implementation, same basis as `sha2`/`hmac`/`x25519-dalek` above — deployment trust, not an audit.** Pure Rust, MIT/Apache-2.0, no `links`, no C. Replaces PBKDF2-HMAC-SHA256 as the vault default (OWASP Argon2id params 19 MiB/t=2/p=1); PBKDF2 retained read/migrate-only for legacy v1 vaults. Derivation verified against vectors cross-checked with the reference Argon2 implementation (argon2-cffi) |
 
 - Our own implementations are kept, clearly labeled
   reference/fallback only: `foundation::crypto::reference`,
@@ -41,7 +42,10 @@ so there is no build that silently prefers hand-rolled crypto:
   signature equality + rejection cases). The duplicate hand-rolled
   SHA-256 in `crabby-core` was removed; it delegates to
   `foundation::crypto` now.
-- Full tree: 10 direct + 46 transitive = 56 external crates, all
+- Full tree: 61 external crates in `Cargo.lock` (56 before the
+  2026-12-16 Argon2id addition: `argon2` direct, `blake2`/
+  `base64ct` built transitive, `password-hash`/`phc` lockfile
+  metadata only), all
   exact-pinned in `Cargo.lock`, all named at exact versions in the
   CI allowlist (`.github/workflows/ci.yml`), with `cargo audit
   --deny warnings` in the same job — replacing the old
@@ -171,6 +175,7 @@ accident via default features — `default-features = false` always.
 | X25519 (`crypto.rs`) | ~150 | `x25519-dalek` / `curve25519-dalek` | Yes | No audit statement in README; dalek widely deployed, reviewed | BSD-3-Clause | **Adopt** |
 | Ed25519 sign/verify (`verify.rs`, updates) | part | `ed25519-dalek` | Yes | No audit statement; widely deployed; use `verify_strict` | BSD-3-Clause | **Adopt** |
 | P-256 ECDH/ECDSA (`p256.rs`) | 317 | `p256` (RustCrypto) | Yes | No audit statement; part of RustCrypto elliptic-curves | MIT/Apache-2.0 | **Adopt** |
+| Vault KDF (PBKDF2-HMAC-SHA256, `crabby-security/vault.rs`) | part | `argon2` (RustCrypto) | Yes | No formal audit statement; widely deployed RustCrypto password-hashes implementation | MIT/Apache-2.0 | **Adopted 2026-12-16** (=0.6.0, alloc+zeroize only; see Step 1 table) |
 | RSA verify (`verify.rs`) | part | `rsa` (RustCrypto) | Yes | One audit (Include Security, minor finding addressed); timing side-channel history (Marvin) — verify-only use lowers risk | MIT/Apache-2.0 | **Adopt, verify-only**, watch |
 | ECDSA verify | part | `p256`/`p384` + `ecdsa` | Yes | As p256 | MIT/Apache-2.0 | **Adopt** |
 | DEFLATE/gzip (`archive.rs`, `tar.rs`) | part | `flate2` + `miniz_oxide` backend (`rust_backend`) | Yes with rust_backend; **default backend is C zlib — must opt out** | miniz_oxide `forbid(unsafe)`, ubiquitous | MIT/Apache-2.0, miniz MIT/Zlib/Apache | **Adopt** (feature-pinned) |

@@ -1765,7 +1765,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            "ChaCha20-Poly1305 AEAD  ·  PBKDF2-HMAC-SHA256, 600,000 iterations  ·  128-bit salt  ·  fresh nonce per save  ·  auto-lock 5 min",
+            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-lock 5 min",
             12.5,
             card.width() - 48.0,
         ),
@@ -2163,7 +2163,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             } else if vl.create_btn.contains(pt) || vl.unlock_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
                     title: "Vault password entry not wired yet".into(),
-                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, PBKDF2-HMAC-SHA256 at 600,000 iterations, fresh salt and nonce, auto-lock, health checks). What is missing is the master-password entry UI in this window, so creating or unlocking a vault from here is not offered yet rather than simulated.".into(),
+                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, Argon2id at 19 MiB/t=2/p=1 with legacy PBKDF2 vaults migrating on unlock, fresh salt and nonce, auto-lock, health checks). What is missing is the master-password entry UI in this window, so creating or unlocking a vault from here is not offered yet rather than simulated.".into(),
                 });
             } else if vl.passkey_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
