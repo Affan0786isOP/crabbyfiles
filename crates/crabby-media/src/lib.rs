@@ -16,9 +16,9 @@
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`]: pure-Rust
 //!   decoding. WAV/PCM, FLAC, and Ogg FLAC (RFC 5334 packets
 //!   reassembled into the FLAC decoder) decode to f32 PCM with
-//!   sample-accurate seek; MP3 and Ogg Vorbis/Opus are
-//!   demuxed/indexed (exact duration/seek map/tags) but not
-//!   synthesized yet, and say so precisely.
+//!   sample-accurate seek; MPEG Layers I/II synthesize PCM,
+//!   Layer III (MP3) and Ogg Vorbis/Opus are indexed (exact
+//!   duration/tags/seek map) but not synthesized yet, and say so.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -40,6 +40,7 @@ pub mod demo;
 pub mod flac;
 pub mod library;
 pub mod mp3;
+pub mod mp3_synth;
 pub mod ogg;
 pub mod output;
 pub mod player;
