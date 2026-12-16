@@ -702,7 +702,11 @@ fn trigger_minutes_before(
                 .map(|v| v.eq_ignore_ascii_case("END"))
                 .unwrap_or(false);
             return Some(if related_end {
-                (event.duration_seconds() - secs) / 60
+                // Fire time = end + secs = start + duration + secs,
+                // so minutes_before = -(duration + secs) / 60.
+                // (TRIGGER;RELATED=END:-PT15M on a 1h event fires
+                // 45 min after start: minutes_before = -45.)
+                -(event.duration_seconds() + secs) / 60
             } else {
                 -secs / 60
             });
@@ -1176,6 +1180,25 @@ END:VCALENDAR\r\n";
              END:VALARM\nEND:VEVENT\nEND:VCALENDAR\n"
         );
         parse_ics(&doc, "c", "Cal", "#2563EB").unwrap()
+    }
+
+    #[test]
+    fn relative_trigger_related_end_converts_from_end() {
+        // 09:00-10:00 UTC event; RELATED=END:-PT15M fires 09:45,
+        // i.e. 45 minutes after start (minutes_before = -45).
+        let imp = import_trigger(
+            "DTSTART:20261216T090000Z",
+            "DTEND:20261216T100000Z",
+            "TRIGGER;RELATED=END:-PT15M",
+        );
+        assert_eq!(imp.events[0].reminders[0].minutes_before, -45);
+        // RELATED=END:PT30M fires 30 min after the end: -90.
+        let imp = import_trigger(
+            "DTSTART:20261216T090000Z",
+            "DTEND:20261216T100000Z",
+            "TRIGGER;RELATED=END:PT30M",
+        );
+        assert_eq!(imp.events[0].reminders[0].minutes_before, -90);
     }
 
     #[test]

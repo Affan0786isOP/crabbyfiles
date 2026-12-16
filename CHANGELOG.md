@@ -7,6 +7,37 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite gap round, 2026-12-16)
+- **Calendar**: ICS absolute `TRIGGER;VALUE=DATE-TIME` reminders
+  import (before/at/after start, TZID and floating forms,
+  honest warn-and-skip for unrelatable zones; export round-trips
+  as the equivalent relative trigger). `RELATED=END` conversion
+  sign fixed (fires relative to event end, not start).
+- **Explorer**: FTP folder delete (RMD) and rename (RNFR/RNTO)
+  in the core client and wired in the app; empty folders only,
+  server errors surfaced honestly. Mock-server tested.
+- **Browser**: paint-time `overflow:hidden/auto/scroll/clip`
+  clipping to the padding box (nested intersection, per-axis
+  values, hit boxes shrunk to the clip). Scrollable overflow
+  clips for painting only; no scrollbars or offsets invented.
+- **Media**: Matroska/WebM EBML probe demux — container, tracks
+  (codec/language/flags/dimensions), chapters, duration, and
+  embedded subtitle track listing. Cluster extraction and
+  enclosed-codec decoding remain unclaimed in the UI.
+- **Paint**: text tool rasterizing into the active layer (size
+  12-96, primary colour, synthetic bold, multi-line, one undo
+  step, Esc cancels). Committed text is pixels, not an editable
+  text layer; single UI font, no IME composition claimed.
+- **CI fix**: suite-ui fit/wrap tests hold the density test lock
+  (process-global density race failed Windows CI).
+- **Evidence**: `cargo fmt` clean; `cargo test --workspace`
+  3,019 passed, 0 failed, 5 ignored on the integration VM (one
+  transient EINTR flake in crabby-mail socket tests on the first
+  run, green on rerun; not real-Windows/Mac proof).
+  Screenshots 904 to 916, index recounted against disk, sha256
+  audit finds no exact duplicates. Remaining ranked gaps in
+  `docs/CORE_SUITE_GAPS.md`.
+
 ### Added / Fixed (core-suite depth-first integration, 2026-12-16)
 - **Nine core-app finish branches integrated into main**: Explorer
   type-ahead + Browser select/color/file pickers; Mail + Calendar

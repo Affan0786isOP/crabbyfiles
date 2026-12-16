@@ -1958,6 +1958,14 @@ mod tests {
 
     #[test]
     fn fit_never_overflows_its_box() {
+        // Density is process-global and scales text width: hold
+        // the shared test lock at default density so a parallel
+        // test's large preset cannot widen text mid-assertion
+        // (Windows CI failure, 2026-12-16).
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
         let text = Text::load();
         for max in [0.0, 1.0, 5.0, 12.0, 30.0, 64.0, 120.0] {
             let fitted = text.fit("A very long suite window title here", 14.0, max);
@@ -1971,6 +1979,11 @@ mod tests {
 
     #[test]
     fn wrap_breaks_long_words_and_marks_truncation() {
+        // Same density-global race as fit_never_overflows_its_box.
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
         let text = Text::load();
         let lines = text.wrap(
             "/home/user/a/very/long/path/that/keeps/going/file.txt and more words here",
