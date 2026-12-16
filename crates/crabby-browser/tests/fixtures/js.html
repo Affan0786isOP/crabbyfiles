@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<title>Crabby JS Subset Demo</title>
+<style>
+  body { background: #fdfaf3; color: #223; }
+  .card { background: #ffffff; border: 1px solid #d8d2c4; padding: 18px; max-width: 640px; margin: 12px auto; }
+  .card h1 { color: navy; font-size: 28px; }
+  #status { background: rgb(255, 243, 214); padding: 10px; }
+  .ready { color: #14632e; font-weight: bold; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="headline">JavaScript has not run yet</h1>
+  <p id="status">Waiting for the script below to run in the Crabby JS subset.</p>
+  <ul id="features"></ul>
+  <p id="summary"></p>
+</div>
+<script>
+  const features = [
+    "variables, functions and closures",
+    "template literals and array methods",
+    "DOM query and text updates",
+    "createElement and appendChild",
+    "classList and inline style writes",
+    "DOMContentLoaded handlers and timers"
+  ];
+  function greet(name) { return `Hello from ${name}`; }
+  document.getElementById("headline").textContent = greet("the Crabby JS subset");
+  const list = document.querySelector("#features");
+  features.forEach(function (feature, index) {
+    const item = document.createElement("li");
+    item.textContent = (index + 1) + ". " + feature;
+    list.appendChild(item);
+  });
+  const status = document.getElementById("status");
+  status.textContent = "Script ran: this text, the heading and the list were all set by JavaScript.";
+  status.classList.add("ready");
+  const total = features.map(f => f.length).reduce((a, b) => a + b, 0);
+  document.getElementById("summary").textContent =
+    `Rendered ${features.length} features (${total} characters) with no webview and no C engine.`;
+  console.log("js demo rendered", features.length, "features");
+  document.addEventListener("DOMContentLoaded", function () {
+    document.title = "Crabby JS Subset Demo (script ran)";
+  });
+</script>
+</body>
+</html>
