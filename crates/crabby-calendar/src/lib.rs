@@ -1,6 +1,7 @@
 //! Crabby Calendar core: event model, recurrence expansion,
 //! month/week/day/agenda view models, reminders, multiple coloured
-//! calendars, search, ICS import/export, and a semantic agent
+//! calendars, search, ICS import/export, local persistence
+//! (`persist`: atomic, lossless store file), and a semantic agent
 //! facade (`agent`: permissions, confirmation, audit).
 //!
 //! Pure std (no new dependencies); the binary (`main.rs`) renders
@@ -17,6 +18,7 @@ pub mod datetime;
 pub mod demo;
 pub mod ics;
 pub mod model;
+pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod views;
 
@@ -30,5 +32,6 @@ pub use model::{
     Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
     ReminderAction, ReminderDue, WeekdayRule,
 };
+pub use persist::{deserialize_store, load_store, save_store, serialize_store, StoreError};
 pub use png::encode_png_argb;
 pub use views::{agenda_view, day_view, month_view, week_view, ViewKind};

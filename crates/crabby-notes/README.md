@@ -45,15 +45,21 @@ not an image or emoji.
 
 - `model` — `Store`, `Note`, `Notebook`, `Attachment` metadata,
   views, lifecycle, tag normalisation, checklist progress,
-  seeded `demo_store` (every note labelled demo).
+  revision history (auto-snapshot before each edit session,
+  coalesced over 120 s so typing mints one revision, capped at
+  50 per note; restore snapshots the pre-restore state so it is
+  itself undoable; LCS line diff), seeded `demo_store` (every
+  note labelled demo).
 - `markdown` — subset parser to structured `Block`/`Span`
   (headings, paragraphs, bullet/ordered/checkbox lists, fenced
   code, quotes, rules; bold/italic/code/strike/links inline),
   plain-text/excerpt/word-count, checkbox toggling in source.
 - `search` — inverted index with field-weighted ranking and
   snippets; trashed notes excluded, archived flagged.
-- `persist` — strict line-oriented store format with atomic
-  save/load; markdown export with front matter and import that
+- `persist` — strict line-oriented store format (v2, with
+  revision records and exact per-tag records; v1 files still
+  load) with atomic save/load; markdown export with front
+  matter and import that
   also accepts plain markdown (first `# heading` or file name
   as title), single-note and whole-directory.
 - `agent` — semantic facade: metadata reads, audited body reads
@@ -73,6 +79,13 @@ and no attachment/import/export verbs (filesystem stays
 user-only). Library facade only, not a network service or MCP
 endpoint, until a suite agent bus with caller authentication
 exists.
+
+## Not yet (honest stubs)
+
+- Revision history is core + persistence only: no history panel
+  in the GUI and no agent history/restore verbs yet (restoring
+  is a content overwrite, so it needs the same permission +
+  confirmation design as other control verbs first).
 
 ## Tests
 

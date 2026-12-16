@@ -11,13 +11,18 @@ search card are opaque overlays.
 ```sh
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --theme light
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --ics my.ics
+cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --store ~/calendar.crabby
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --render out.png
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --once
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --export-ics out.ics
 ```
 
-Without `--ics` it opens clearly-labelled demo data (badge in the
-header) anchored to `--date` (default today, UTC).
+Without `--ics`/`--store` it opens clearly-labelled demo data
+(badge in the header) anchored to `--date` (default today, UTC).
+With `--store PATH` calendars and events persist to that local
+file (atomic save on every create/delete/visibility change; a
+missing file starts a fresh store with one Personal calendar).
+`--ics` and `--store` are mutually exclusive for now.
 
 ## Core (`src/lib.rs`, pure std)
 
@@ -39,12 +44,18 @@ header) anchored to `--date` (default today, UTC).
 - `agent` — semantic facade: occurrence/summary reads, audited
   details reads, create/update/delete behind permissions +
   confirmation.
+- `persist` — lossless local store file (`crabby-calendar-store
+  v1`, line-oriented, strict load, atomic write-temp-fsync-rename):
+  every calendar/event field round-trips, including recurrence,
+  EXDATE/RDATE, reminders, attendees, status and timezone kind
+  (named-unresolved zones stay unresolved, never converted).
 - `demo` — labelled sample data; `png` — headless screenshot writer.
 
 ## Not yet (honest stubs)
 
-- No persistence: new/deleted events live in memory; use
-  `--export-ics` to save. No CalDAV/Google sync, no invitations
+- Demo and `--ics` sessions are in-memory only (use `--store` to
+  persist, `--export-ics` to export); importing ICS *into* a store
+  is not wired yet. No CalDAV/Google sync, no invitations
   sending, no OS notifications for reminders (they are computed and
   listed in the sidebar), no tz database, no event editing beyond
   create/delete-series, week start fixed to Monday in the GUI

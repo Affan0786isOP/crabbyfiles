@@ -1,5 +1,6 @@
 //! Note model and in-memory store: notebooks, tags, pin / archive /
-//! trash lifecycle, checklist state and attachment metadata.
+//! trash lifecycle, checklist state, attachment metadata and
+//! revision history (see [`NoteRevision`]).
 //!
 //! Timestamps are Unix seconds (`i64`) supplied by the caller, so
 //! the core stays deterministic and unit-testable; the GUI passes
@@ -123,6 +124,120 @@ impl Note {
     }
 }
 
+/// Most revisions kept per note; older ones are pruned on snapshot.
+pub const MAX_REVISIONS_PER_NOTE: usize = 50;
+
+/// Edits closer together than this (seconds) are one edit session:
+/// only the state before the session is snapshotted, so typing in
+/// the editor does not mint a revision per keystroke.
+pub const REVISION_COALESCE_SECONDS: i64 = 120;
+
+/// A point-in-time copy of a note's content (title, body, notebook,
+/// tags), taken before an edit session or explicitly via
+/// [`Store::snapshot_revision`]. Pin/archive/trash state and
+/// attachments are lifecycle/metadata, not content, and are not
+/// versioned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteRevision {
+    pub id: Id,
+    pub note_id: Id,
+    pub title: String,
+    pub body: String,
+    pub notebook_id: Option<Id>,
+    pub tags: Vec<String>,
+    pub saved_at: i64,
+}
+
+/// Line-level difference between a revision body and the current
+/// body (or any two bodies via [`diff_bodies`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevisionDiff {
+    pub title_changed: bool,
+    /// Lines present in the newer body but not the older, in order.
+    pub added: Vec<String>,
+    /// Lines present in the older body but not the newer, in order.
+    pub removed: Vec<String>,
+    pub unchanged: usize,
+}
+
+impl RevisionDiff {
+    pub fn is_empty(&self) -> bool {
+        !self.title_changed && self.added.is_empty() && self.removed.is_empty()
+    }
+    /// `+3 -1 lines` style one-liner for a history list.
+    pub fn summary(&self) -> String {
+        format!("+{} -{} lines", self.added.len(), self.removed.len())
+    }
+}
+
+/// Line diff (LCS-based, so moved/edited lines show as remove+add).
+/// Common prefix/suffix are trimmed first; if the differing middle
+/// is huge the middle is reported wholesale (still a correct diff,
+/// just not minimal) rather than allocating a giant DP table.
+pub fn diff_bodies(old: &str, new: &str) -> RevisionDiff {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let mut diff = RevisionDiff {
+        title_changed: false,
+        added: Vec::new(),
+        removed: Vec::new(),
+        unchanged: prefix + suffix,
+    };
+    const MAX_DP_CELLS: usize = 4_000_000;
+    if old_mid.len().saturating_mul(new_mid.len()) > MAX_DP_CELLS {
+        diff.removed = old_mid.iter().map(|l| l.to_string()).collect();
+        diff.added = new_mid.iter().map(|l| l.to_string()).collect();
+        return diff;
+    }
+    // LCS lengths table over the middles.
+    let (n, m) = (old_mid.len(), new_mid.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_mid[i] == new_mid[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old_mid[i] == new_mid[j] {
+            diff.unchanged += 1;
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            diff.removed.push(old_mid[i].to_string());
+            i += 1;
+        } else {
+            diff.added.push(new_mid[j].to_string());
+            j += 1;
+        }
+    }
+    diff.removed
+        .extend(old_mid[i..].iter().map(|l| l.to_string()));
+    diff.added
+        .extend(new_mid[j..].iter().map(|l| l.to_string()));
+    diff
+}
+
 /// Normalise a user-typed tag: trim, strip `#`, lowercase, collapse
 /// inner whitespace to `-`. Empty result means "not a tag".
 pub fn normalize_tag(raw: &str) -> String {
@@ -181,6 +296,7 @@ impl View {
 pub struct Store {
     pub notebooks: Vec<Notebook>,
     pub notes: Vec<Note>,
+    pub revisions: Vec<NoteRevision>,
     pub next_id: Id,
 }
 
@@ -189,6 +305,7 @@ impl Store {
         Self {
             notebooks: Vec::new(),
             notes: Vec::new(),
+            revisions: Vec::new(),
             next_id: 1,
         }
     }
@@ -236,6 +353,11 @@ impl Store {
                 note.notebook_id = None;
             }
         }
+        for revision in &mut self.revisions {
+            if revision.notebook_id == Some(id) {
+                revision.notebook_id = None;
+            }
+        }
         true
     }
 
@@ -281,6 +403,12 @@ impl Store {
     }
 
     pub fn set_title(&mut self, id: Id, title: &str, now: i64) -> bool {
+        let Some(note) = self.note(id) else {
+            return false;
+        };
+        if note.title != title.trim() {
+            self.maybe_snapshot_before_edit(id, now);
+        }
         match self.note_mut(id) {
             Some(n) => {
                 n.title = title.trim().to_string();
@@ -292,6 +420,12 @@ impl Store {
     }
 
     pub fn set_body(&mut self, id: Id, body: &str, now: i64) -> bool {
+        let Some(note) = self.note(id) else {
+            return false;
+        };
+        if note.body != body {
+            self.maybe_snapshot_before_edit(id, now);
+        }
         match self.note_mut(id) {
             Some(n) => {
                 n.body = body.to_string();
@@ -300,6 +434,123 @@ impl Store {
             }
             None => false,
         }
+    }
+
+    // ----- revision history -----
+
+    /// Snapshot the note's current content as a revision, unless it
+    /// is identical to the newest existing revision. Returns the
+    /// revision id, or `None` for a missing note / no-op snapshot.
+    /// Prunes to [`MAX_REVISIONS_PER_NOTE`] per note (oldest first).
+    pub fn snapshot_revision(&mut self, note_id: Id, now: i64) -> Option<Id> {
+        let note = self.note(note_id)?.clone();
+        if let Some(latest) = self
+            .revisions
+            .iter()
+            .filter(|r| r.note_id == note_id)
+            .max_by_key(|r| r.id)
+        {
+            if latest.title == note.title
+                && latest.body == note.body
+                && latest.notebook_id == note.notebook_id
+                && latest.tags == note.tags
+            {
+                return None;
+            }
+        }
+        let id = self.alloc_id();
+        self.revisions.push(NoteRevision {
+            id,
+            note_id,
+            title: note.title,
+            body: note.body,
+            notebook_id: note.notebook_id,
+            tags: note.tags,
+            saved_at: now,
+        });
+        // Prune oldest beyond the cap for this note.
+        let mut mine: Vec<Id> = self
+            .revisions
+            .iter()
+            .filter(|r| r.note_id == note_id)
+            .map(|r| r.id)
+            .collect();
+        if mine.len() > MAX_REVISIONS_PER_NOTE {
+            mine.sort_unstable();
+            let drop: Vec<Id> = mine[..mine.len() - MAX_REVISIONS_PER_NOTE].to_vec();
+            self.revisions.retain(|r| !drop.contains(&r.id));
+        }
+        Some(id)
+    }
+
+    /// Pre-edit auto-snapshot, coalesced per edit session (see
+    /// [`REVISION_COALESCE_SECONDS`]).
+    fn maybe_snapshot_before_edit(&mut self, note_id: Id, now: i64) {
+        let latest_saved = self
+            .revisions
+            .iter()
+            .filter(|r| r.note_id == note_id)
+            .map(|r| r.saved_at)
+            .max();
+        let in_same_session =
+            latest_saved.is_some_and(|t| now >= t && now - t < REVISION_COALESCE_SECONDS);
+        if !in_same_session {
+            self.snapshot_revision(note_id, now);
+        }
+    }
+
+    /// Revisions of a note, newest first.
+    pub fn revisions_for(&self, note_id: Id) -> Vec<&NoteRevision> {
+        let mut out: Vec<&NoteRevision> = self
+            .revisions
+            .iter()
+            .filter(|r| r.note_id == note_id)
+            .collect();
+        out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then(b.id.cmp(&a.id)));
+        out
+    }
+
+    pub fn revision(&self, revision_id: Id) -> Option<&NoteRevision> {
+        self.revisions.iter().find(|r| r.id == revision_id)
+    }
+
+    /// Restore a note's content from one of its revisions. The
+    /// pre-restore state is snapshotted first (forced, not
+    /// coalesced), so a restore is itself undoable. A revision
+    /// whose notebook has since been deleted restores as Unfiled.
+    pub fn restore_revision(&mut self, note_id: Id, revision_id: Id, now: i64) -> bool {
+        let Some(revision) = self.revision(revision_id).cloned() else {
+            return false;
+        };
+        if revision.note_id != note_id || self.note(note_id).is_none() {
+            return false;
+        }
+        self.snapshot_revision(note_id, now);
+        let notebook_id = revision
+            .notebook_id
+            .filter(|nb| self.notebook(*nb).is_some());
+        let Some(note) = self.note_mut(note_id) else {
+            return false;
+        };
+        note.title = revision.title;
+        note.body = revision.body;
+        note.tags = revision.tags;
+        note.notebook_id = notebook_id;
+        note.updated_at = now;
+        true
+    }
+
+    /// What changed between a revision and the note's current
+    /// content. `None` if the revision is not this note's.
+    pub fn diff_revision(&self, note_id: Id, revision_id: Id) -> Option<RevisionDiff> {
+        let revision = self.revision(revision_id)?;
+        let note = self.note(note_id)?;
+        if revision.note_id != note_id {
+            return None;
+        }
+        let mut diff = diff_bodies(&revision.body, &note.body);
+        diff.title_changed = revision.title != note.title;
+        Some(diff)
     }
 
     pub fn set_notebook(&mut self, id: Id, notebook_id: Option<Id>, now: i64) -> bool {
@@ -419,15 +670,27 @@ impl Store {
     pub fn purge(&mut self, id: Id) -> bool {
         let before = self.notes.len();
         self.notes.retain(|n| !(n.id == id && n.trashed));
-        self.notes.len() != before
+        if self.notes.len() == before {
+            return false;
+        }
+        self.revisions.retain(|r| r.note_id != id);
+        true
     }
 
     pub fn empty_trash(&mut self) -> usize {
-        let before = self.notes.len();
+        let purged: Vec<Id> = self
+            .notes
+            .iter()
+            .filter(|n| n.trashed)
+            .map(|n| n.id)
+            .collect();
         self.notes.retain(|n| !n.trashed);
-        before - self.notes.len()
+        self.revisions.retain(|r| !purged.contains(&r.note_id));
+        purged.len()
     }
 
+    /// Duplicate a note's current content. Revision history is not
+    /// copied: the duplicate starts with a clean history.
     pub fn duplicate_note(&mut self, id: Id, now: i64) -> Option<Id> {
         let mut copy = self.note(id)?.clone();
         copy.id = self.alloc_id();
@@ -683,6 +946,78 @@ mod tests {
         assert_eq!(s.count(&View::Archived), 1);
         assert_eq!(s.count(&View::Trash), 1);
         assert_eq!(s.count(&View::Pinned), 1);
+    }
+
+    #[test]
+    fn revision_history_sessions_restore_and_diff() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 0x2f6fed);
+        let id = s.create_note("Draft", "alpha\nbeta\n", Some(nb), 1_000);
+        s.add_tag(id, "x", 1_000);
+
+        // First edit session snapshots the original; rapid follow-up
+        // edits inside the coalesce window do not mint more.
+        s.set_body(id, "alpha\ngamma\n", 1_010);
+        s.set_body(id, "alpha\ngamma\ndelta\n", 1_020);
+        s.set_title(id, "Draft v2", 1_030);
+        let revs = s.revisions_for(id);
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].body, "alpha\nbeta\n");
+        assert_eq!(revs[0].title, "Draft");
+        assert_eq!(revs[0].tags, vec!["x".to_string()]);
+        let original = revs[0].id;
+
+        // A later session snapshots the state before it.
+        s.set_body(id, "rewritten\n", 1_000 + REVISION_COALESCE_SECONDS + 500);
+        assert_eq!(s.revisions_for(id).len(), 2);
+        assert_eq!(s.revisions_for(id)[0].body, "alpha\ngamma\ndelta\n");
+
+        // Diff revision -> current.
+        let diff = s.diff_revision(id, original).unwrap();
+        assert!(diff.title_changed);
+        assert_eq!(diff.removed, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(diff.added, vec!["rewritten".to_string()]);
+        assert_eq!(diff.summary(), "+1 -2 lines");
+
+        // Restore is undoable: pre-restore state is snapshotted.
+        assert!(s.restore_revision(id, original, 5_000));
+        assert_eq!(s.note(id).unwrap().body, "alpha\nbeta\n");
+        assert_eq!(s.note(id).unwrap().title, "Draft");
+        assert_eq!(s.revisions_for(id)[0].body, "rewritten\n");
+        // Restoring another note's revision is refused.
+        let other = s.create_note("Other", "x", None, 5_100);
+        assert!(!s.restore_revision(other, original, 5_200));
+        assert!(s.diff_revision(other, original).is_none());
+    }
+
+    #[test]
+    fn revision_snapshot_dedupes_prunes_and_purges() {
+        let mut s = Store::new();
+        let id = s.create_note("N", "v0", None, 0);
+        assert!(s.snapshot_revision(id, 10).is_some());
+        assert!(s.snapshot_revision(id, 20).is_none(), "identical snapshot");
+        assert!(s.snapshot_revision(9999, 20).is_none(), "missing note");
+        for i in 1..=(MAX_REVISIONS_PER_NOTE + 5) {
+            // Bypass coalescing by spacing sessions out.
+            s.set_body(id, &format!("v{i}"), (i as i64) * 1_000);
+        }
+        assert_eq!(s.revisions_for(id).len(), MAX_REVISIONS_PER_NOTE);
+        // Purging the note drops its history; live notes keep theirs.
+        s.trash(id, 999_999);
+        assert!(s.purge(id));
+        assert!(s.revisions_for(id).is_empty());
+        assert!(s.revisions.is_empty());
+    }
+
+    #[test]
+    fn diff_bodies_cases() {
+        assert!(diff_bodies("a\nb\n", "a\nb\n").is_empty());
+        let d = diff_bodies("a\nb\nc\n", "a\nx\nc\nd\n");
+        assert_eq!(d.removed, vec!["b".to_string()]);
+        assert_eq!(d.added, vec!["x".to_string(), "d".to_string()]);
+        assert_eq!(d.unchanged, 2);
+        let d = diff_bodies("", "new\n");
+        assert_eq!(d.added, vec!["new".to_string()]);
     }
 
     #[test]

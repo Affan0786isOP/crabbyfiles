@@ -767,7 +767,7 @@ pub struct ReminderDue {
 }
 
 /// In-memory collection of calendars and events.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CalendarStore {
     pub calendars: Vec<Calendar>,
     pub events: Vec<Event>,

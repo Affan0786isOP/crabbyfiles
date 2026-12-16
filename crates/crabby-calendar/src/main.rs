@@ -6,10 +6,13 @@
 //! calendars, recurrence, reminders, search, new-event and
 //! event-detail dialogs (opaque overlays even in the Glass theme,
 //! where only the chrome is translucent), and ICS import/export.
-//! Without `--ics` it opens clearly-labelled demo data.
+//! Without `--ics`/`--store` it opens clearly-labelled demo data.
+//! With `--store PATH` calendars/events persist to that local file
+//! (atomic save on every change; a missing file starts a fresh
+//! store with one Personal calendar).
 //!
 //!   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
-//!                   [--date YYYY-MM-DD] [--ics file.ics]
+//!                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
 //!   crabby-calendar --render out.png    (headless screenshot)
 //!   crabby-calendar --once              (agenda text, then exit)
 //!   crabby-calendar --export-ics out.ics
@@ -158,6 +161,9 @@ struct App {
     status: String,
     demo: bool,
     next_id: u32,
+    /// Local store file to autosave to (`--store`); `None` for
+    /// demo / ICS-import sessions, which stay in memory.
+    store_path: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -226,6 +232,18 @@ impl App {
         }));
     }
 
+    /// Autosave after a mutation when running on a `--store` file.
+    /// A failed save is surfaced in the status line, never silent:
+    /// the in-memory change stands but the user knows it is not on
+    /// disk yet.
+    fn persist(&mut self) {
+        if let Some(path) = &self.store_path {
+            if let Err(e) = save_store(&self.store, path) {
+                self.status = format!("Could not save {}: {e}", path.display());
+            }
+        }
+    }
+
     fn save_new_event(&mut self) {
         let Some(Dialog::New(form)) = &self.dialog else {
             return;
@@ -262,6 +280,7 @@ impl App {
         } else {
             format!("Added with warnings: {}", problems.join(", "))
         };
+        self.persist();
     }
 }
 
@@ -1818,6 +1837,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 cal.name,
                 if cal.visible { "shown" } else { "hidden" }
             );
+            app.persist();
             return;
         }
     }
@@ -2047,6 +2067,7 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                 let id = event_id.clone();
                 if app.store.remove_event(&id) {
                     app.status = "Event series deleted".into();
+                    app.persist();
                 }
                 app.dialog = None;
             }
@@ -2061,13 +2082,16 @@ Crabby Calendar — month/week/day/agenda calendar on the Crabby UI engine
 
 USAGE:
   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
-                  [--date YYYY-MM-DD] [--ics file.ics]
+                  [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
   crabby-calendar --render out.png     headless screenshot, then exit
   crabby-calendar --once               print the next 14 days, then exit
   crabby-calendar --export-ics out.ics export calendars to ICS, then exit
 
-Without --ics the app opens clearly-labelled demo data anchored to
---date (default: today, UTC). With --ics it imports that calendar.
+Without --ics/--store the app opens clearly-labelled demo data
+anchored to --date (default: today, UTC). With --ics it imports
+that calendar (in memory). With --store PATH it loads that local
+store file (creating a fresh one with a Personal calendar if the
+file does not exist yet) and autosaves every change to it.
 Multiple calendars export as out-<calendar-id>.ics files.
 Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW.
 Keys: arrows move the selected day, PgUp/PgDn change period,
@@ -2079,6 +2103,7 @@ struct Args {
     view: Option<ViewKind>,
     date: Option<Date>,
     ics: Option<String>,
+    store: Option<String>,
     render: Option<String>,
     export_ics: Option<String>,
     once: bool,
@@ -2119,6 +2144,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         view: None,
         date: None,
         ics: None,
+        store: None,
         render: None,
         export_ics: None,
         once: false,
@@ -2156,6 +2182,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
                 );
             }
             "--ics" => out.ics = Some(value("--ics", inline)?),
+            "--store" => out.store = Some(value("--store", inline)?),
             // Screenshot-QA helpers: open a dialog / prefill search.
             "--dialog" => out.dialog = Some(value("--dialog", inline)?),
             "--search" => out.search = Some(value("--search", inline)?),
@@ -2177,25 +2204,56 @@ fn theme_from(choice: ThemeChoice) -> Theme {
 
 fn build_app(args: &Args) -> Result<App, String> {
     let today = args.date.unwrap_or_else(today_utc);
-    let (store, demo, status) = match &args.ics {
+    if args.ics.is_some() && args.store.is_some() {
+        return Err("--ics and --store are mutually exclusive (import or open a store)".into());
+    }
+    let (store, demo, status) = match &args.store {
         Some(path) => {
-            let text =
-                std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-            let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
-                .map_err(|e| format!("{path}: {e}"))?;
-            for warning in &imp.warnings {
-                eprintln!("crabby-calendar: {warning}");
+            let path = std::path::Path::new(path);
+            if path.exists() {
+                let store = load_store(path)
+                    .map_err(|e| format!("cannot load store {}: {e}", path.display()))?;
+                let n = store.events.len();
+                (
+                    store,
+                    false,
+                    format!("Loaded {n} events from {}", path.display()),
+                )
+            } else {
+                // First run on a fresh store file: one Personal
+                // calendar, written immediately so the file the
+                // user named exists and is a valid store.
+                let mut store = CalendarStore::new();
+                store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+                save_store(&store, path)
+                    .map_err(|e| format!("cannot create store {}: {e}", path.display()))?;
+                (
+                    store,
+                    false,
+                    format!("New calendar store at {}", path.display()),
+                )
             }
-            let mut store = CalendarStore::new();
-            let name = imp.calendar.name.clone();
-            let n = imp.events.len();
-            store.add_calendar(imp.calendar);
-            for event in imp.events {
-                store.add_event(event);
-            }
-            (store, false, format!("Imported {n} events from {name}"))
         }
-        None => (demo_store(today), true, String::new()),
+        None => match &args.ics {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {path}: {e}"))?;
+                let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+                    .map_err(|e| format!("{path}: {e}"))?;
+                for warning in &imp.warnings {
+                    eprintln!("crabby-calendar: {warning}");
+                }
+                let mut store = CalendarStore::new();
+                let name = imp.calendar.name.clone();
+                let n = imp.events.len();
+                store.add_calendar(imp.calendar);
+                for event in imp.events {
+                    store.add_event(event);
+                }
+                (store, false, format!("Imported {n} events from {name}"))
+            }
+            None => (demo_store(today), true, String::new()),
+        },
     };
     let choice = args
         .theme
@@ -2213,6 +2271,22 @@ fn build_app(args: &Args) -> Result<App, String> {
                 .and_then(|v| parse_view(&v))
         })
         .unwrap_or(ViewKind::Month);
+    // Continue past any `crabby-<n>@...` ids already in the store,
+    // so a reloaded --store session never reuses an id and silently
+    // replaces an existing event.
+    let next_id = store
+        .events
+        .iter()
+        .filter_map(|e| {
+            e.id.strip_prefix("crabby-")?
+                .split('@')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(1000)
+        .max(1000);
     let mut app = App {
         theme: theme_from(choice),
         store,
@@ -2224,7 +2298,8 @@ fn build_app(args: &Args) -> Result<App, String> {
         dialog: None,
         status,
         demo,
-        next_id: 1000,
+        next_id,
+        store_path: args.store.as_ref().map(std::path::PathBuf::from),
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
