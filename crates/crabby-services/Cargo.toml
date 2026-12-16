@@ -1,6 +1,6 @@
 [package]
 name = "crabby-services"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Services: standalone service manager (systemd / SysV init, Windows SCM FFI, macOS launchd) on the Crabby UI engine"

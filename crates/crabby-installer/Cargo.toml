@@ -1,6 +1,6 @@
 [package]
 name = "crabby-installer"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Installer: Calamares-style distro installer prototype, live persistence enable design and first-boot wizard (dry-run only, never writes disks)"

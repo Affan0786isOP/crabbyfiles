@@ -316,6 +316,13 @@ pub fn current() -> UiDensity {
     });
     *global().read().unwrap_or_else(|e| e.into_inner())
 }
+/// Serializes tests that mutate the process-global density:
+/// parallel test threads otherwise reset each other's preset
+/// mid-assertion (the Nix flake build caught exactly that in
+/// the chrome chip-width test).
+#[cfg(test)]
+pub(crate) static TEST_DENSITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn set_current(d: UiDensity) {
     // Explicit set wins over the lazy file load.
     LOADED.call_once(|| {});
@@ -362,6 +369,7 @@ mod density_tests {
 
     #[test]
     fn presets_clamp_and_metrics() {
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(UiDensity::default().preset_name(), "default");
         assert_eq!(
             UiDensity::preset("compact").unwrap().preset_name(),

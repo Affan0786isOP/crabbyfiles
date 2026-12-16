@@ -30,11 +30,13 @@
 //!      framebuffer console, prints the smoke-test markers, halts.
 //!
 //! Honest limits (see ../../README.md for the full matrix): BSP
-//! only, cooperative scheduling subset (no preemption), heap
-//! subset (no GlobalAlloc, no locking), no userspace, identity
-//! map is RW (no W^X yet), PCI drivers probe but do not operate
-//! devices (no DMA/IRQ policy grant yet). We own the CPU state
-//! and can see the bus now; we are still not an operating system.
+//! only, kernel not preemptible (ring-3 processes are), heap
+//! subset (no GlobalAlloc, no locking), userspace subset (static
+//! ELF, int 0x80, no fork/signals/IPC/FS), identity map is RW
+//! supervisor (user pages W^X), PCI drivers probe but do not
+//! operate devices (no DMA/IRQ policy grant yet). We own the CPU
+//! state, can see the bus, and run isolated processes now; we are
+//! still not an operating system.
 //!
 //! UEFI bindings are hand-written raw structs (zero external
 //! dependencies, per the product dependency policy). The layouts
@@ -66,6 +68,7 @@ mod uefi {
     mod pci_hw;
     mod ps2_hw;
     mod sched_hw;
+    mod user_hw;
 
     use core::ffi::c_void;
     use core::fmt::Write as _;
@@ -499,6 +502,11 @@ mod uefi {
         pci: pci_hw::PciSummary,
         heap_base: u64,
         heap_len: usize,
+        kernel_stack_phys: u64,
+        df_stack_phys: u64,
+        nmi_stack_phys: u64,
+        user_pool_base: u64,
+        user_pool_pages: u64,
         identity_gib: u64,
         tables_used: u64,
         frames_allocated: u64,
@@ -643,6 +651,16 @@ mod uefi {
             let _ = writeln!(serial, "FATAL: heap arena frames unavailable");
             halt_forever();
         });
+
+        // Userspace frame pool: 1 MiB for per-process page tables,
+        // ELF image pages, user stacks, brk. Bump-allocated in
+        // user_hw; no reclaim this rung (docs/USERSPACE.md).
+        const USER_POOL_PAGES: u64 = 256;
+        let user_pool_base =
+            cpu::alloc_contiguous(&mut frames, USER_POOL_PAGES).unwrap_or_else(|| {
+                let _ = writeln!(serial, "FATAL: user pool frames unavailable");
+                halt_forever();
+            });
 
         let mut store = cpu::HwTableStore {
             frames: &mut frames,
@@ -802,6 +820,11 @@ mod uefi {
                 pci,
                 heap_base,
                 heap_len: (HEAP_PAGES * 4096) as usize,
+                kernel_stack_phys,
+                df_stack_phys,
+                nmi_stack_phys,
+                user_pool_base,
+                user_pool_pages: USER_POOL_PAGES,
                 identity_gib,
                 tables_used: identity.tables_used,
                 frames_allocated,
@@ -971,6 +994,34 @@ mod uefi {
         }
         let _ = writeln!(serial, "CRABBY-KERNEL-SCHED-OK");
 
+        // ---- Userspace: ELF load + syscalls + preemption ----
+        let user_cfg = user_hw::UserTestConfig {
+            pool_base: state.user_pool_base,
+            pool_pages: state.user_pool_pages,
+            identity_gib: state.identity_gib,
+            kernel_stack_phys: state.kernel_stack_phys,
+            df_stack_phys: state.df_stack_phys,
+            nmi_stack_phys: state.nmi_stack_phys,
+            lapic_addr: state.madt.lapic_address,
+            ioapic_addr: state
+                .madt
+                .ioapics
+                .iter()
+                .flatten()
+                .next()
+                .map(|i| i.address)
+                .unwrap_or(crabby_kernel_core::apic::DEFAULT_IOAPIC_BASE),
+        };
+        if !user_hw::run_self_test(&user_cfg, &mut serial) {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL userspace self-test");
+            cpu::cli();
+            halt_forever();
+        }
+        let _ = writeln!(serial, "CRABBY-KERNEL-USER-OK");
+        let _ = writeln!(serial, "CRABBY-KERNEL-ELF-OK");
+        let _ = writeln!(serial, "CRABBY-KERNEL-SYSCALL-OK");
+        let _ = writeln!(serial, "CRABBY-KERNEL-PREEMPT-OK");
+
         // Phase B: wait for 50 ticks total (~0.5 s at 100 Hz) and a
         // decoded keyboard key press, bounded by TSC. The QEMU
         // smoke script injects a key via the monitor after seeing
@@ -1071,7 +1122,11 @@ mod uefi {
         );
         let _ = writeln!(
             log,
-            "status: BSP only (madt_found={}); cooperative sched subset, no preemption/userspace; identity RW (no W^X yet)",
+            "userspace: init-a/init-b ELF processes preempted to completion, rogue killed on kernel-page fault (see serial)"
+        );
+        let _ = writeln!(
+            log,
+            "status: BSP only (madt_found={}); ring-3 userspace subset (ELF/syscall/preempt), kernel not preemptible; identity RW supervisor (user pages W^X)",
             state.madt_found
         );
 

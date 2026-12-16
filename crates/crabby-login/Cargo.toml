@@ -1,6 +1,6 @@
 [package]
 name = "crabby-login"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Login: greeter/login-screen preview and auth/power/locale model on the Crabby UI engine (preview only: does not log you in)"

@@ -77,6 +77,13 @@ class WingetGeneratorTests(unittest.TestCase):
         ).read_text()
         self.assertNotIn("zero-dependency", locale_yaml)
         self.assertNotIn("zero dependency", locale_yaml)
+        # Suite-honest description: Full default stated, shell layer
+        # excluded, core-only switch and unsigned status disclosed.
+        self.assertIn("14 suite apps and 15 system tools", locale_yaml)
+        self.assertIn("Crabby Shell layer is", locale_yaml)
+        self.assertIn("/TYPE=compact", locale_yaml)
+        self.assertIn("unsigned", locale_yaml)
+        self.assertIn("releases/tag/v0.1.4", locale_yaml)
 
     def test_refuses_missing_installer(self):
         self.assertEqual(

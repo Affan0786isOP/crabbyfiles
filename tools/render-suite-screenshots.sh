@@ -14,8 +14,12 @@ OUT=screenshots/apps
 mkdir -p "$OUT"
 fail=0
 
-# app:env-prefix[:extra-args]  (store takes --theme/--render args instead)
+# app:env-prefix[:extra-args]  (store takes --theme/--render args
+# instead; agent-host takes --theme/--render/--demo and keeps its
+# agent-host-approval-<theme>.png names; installer is the dry-run
+# distro installer prototype)
 APPS="
+agent-host:
 archive:CRABBY_ARCHIVE
 backup:CRABBY_BACKUP
 browser:CRABBY_BROWSER
@@ -28,6 +32,7 @@ diskmgr:CRABBY_DISKMGR
 eventviewer:CRABBY_EV
 firewall:CRABBY_FW
 image-viewer:CRABBY_IMAGE:--demo
+installer:CRABBY_INSTALLER
 launcher:CRABBY_LAUNCHER
 lock:CRABBY_LOCK
 login:CRABBY_LOGIN
@@ -74,9 +79,12 @@ for entry in $APPS; do
     mkdir -p "$OUT/$app"
     for theme in light dark glass; do
         dest="$OUT/$app/$app-$theme.png"
+        [ "$app" = agent-host ] && dest="$OUT/$app/agent-host-approval-$theme.png"
         tmp=$(mktemp /tmp/crabby-shot-XXXXXX)
         if [ "$app" = store ]; then
             timeout 30 "$BIN/crabby-store" --theme "$theme" --render "$tmp" >/dev/null 2>&1
+        elif [ "$app" = agent-host ]; then
+            timeout 30 "$BIN/crabby-agent-host" --theme "$theme" --demo --render "$tmp" >/dev/null 2>&1
         else
             # shellcheck disable=SC2086
             extra_env=""

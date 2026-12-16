@@ -1,0 +1,36 @@
+# DRAFT ONLY - DO NOT SUBMIT. Generated shape for v0.2.0 packaging prep;
+# InstallerUrl/InstallerSha256 are placeholders because no
+# crabbyfiles-0.2.0-setup.exe release asset exists yet. Regenerate from
+# the real published asset with tools/signing/generate-winget-manifest.py
+# (see ../README.md) and delete this header before any winget-pkgs PR.
+PackageIdentifier: RoshanKumarSingh.CrabbyFiles
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: Roshan Kumar Singh
+PublisherUrl: https://crabbyfiles.com
+PublisherSupportUrl: https://github.com/crabbyfiles/crabbyfiles/issues
+PackageName: CrabbyFiles
+PackageUrl: https://crabbyfiles.com
+License: MIT
+LicenseUrl: https://github.com/crabbyfiles/crabbyfiles/blob/main/LICENSE
+ShortDescription: Fast cross-platform file explorer and suite in pure Rust with its own UI engine
+Description: >-
+  CrabbyFiles is a polished file explorer with a familiar Windows
+  feel, built in pure Rust on its own UI engine (own platform layer,
+  CPU renderer, and text engine; audited pure-Rust crypto crates, no
+  C or UI frameworks). Tabs, search, previews, and nearby sharing,
+  with no telemetry. The default install is the Full type:
+  CrabbyFiles core plus 14 suite apps and 15 system tools, each
+  with its own Start Menu entry; the opt-in Crabby Shell layer is
+  not included and never replaces the Windows shell. For
+  CrabbyFiles core only, install with --custom "/TYPE=compact".
+  The installer is currently unsigned, so SmartScreen will warn.
+  Free and MIT-licensed.
+ReleaseNotesUrl: https://github.com/crabbyfiles/crabbyfiles/releases/tag/v0.2.0
+Moniker: crabbyfiles
+Tags:
+- file-explorer
+- file-manager
+- rust
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

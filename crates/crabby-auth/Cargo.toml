@@ -1,6 +1,6 @@
 [package]
 name = "crabby-auth"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Shared login/lock model: length-only masked entry, lockout/backoff, fail-closed authenticator boundary, notification privacy (no real credential handling)"

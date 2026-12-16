@@ -12,7 +12,7 @@ zero-dependency; don't revive that claim in package descriptions.
 | Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
 | Linux (per-user) | `packaging/linux/install.sh` | Working; `--suite`/`--apps` selection |
 | Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Suite components (Full/Compact/Custom), unsigned |
-| Windows (winget) | `packaging/windows/winget/` | Not submitted; needs a published setup.exe asset + hash (see there) |
+| Windows (winget) | `packaging/windows/winget/` | Draft for 0.2.0 in `draft-0.2.0/` (placeholders, do not submit); needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized; `--suite` builds one `.app` per app |
 
 Signing status/blockers for every platform: `docs/SIGNING.md`
@@ -72,7 +72,7 @@ namcap PKGBUILD *.pkg.tar.zst        # lint recipe and package
 
 # 3. Publish:
 git add PKGBUILD .SRCINFO
-git commit -m "Initial import: crabbyfiles 0.1.3-1"
+git commit -m "Initial import: crabbyfiles 0.2.0-1"
 git push
 ```
 
@@ -83,10 +83,13 @@ both files to the AUR repo, commit, push. The tag `v$pkgver` must
 exist on GitHub before pushing the AUR update, or user builds will
 fail to fetch the source.
 
-Note on versions: `pkgver=0.1.3` pins the latest tagged release.
-The audited-crypto migration (ADR 0002 step 1) landed in v0.1.2,
-so the packaged source contains the RustCrypto/dalek primitives
-the package description describes.
+Note on versions: `pkgver=0.2.0` is the v0.2 packaging-prep
+version on `release/v0.2-packaging`. It pins tag `v0.2.0`, which
+does not exist until the release is cut, so do not push the AUR
+recipe until that tag is published (the latest published release
+is still v0.1.3). The audited-crypto migration (ADR 0002 step 1)
+landed in v0.1.2, so the packaged source contains the
+RustCrypto/dalek primitives the package description describes.
 
 ## Nix / NixOS
 

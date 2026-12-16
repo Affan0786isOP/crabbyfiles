@@ -1,6 +1,6 @@
 [package]
 name = "crabby-wm"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Window Management: tiling layouts, snap zones, workspaces, Alt-Tab MRU switcher, multi-monitor placement and a guarded semantic agent API on the Crabby UI engine"

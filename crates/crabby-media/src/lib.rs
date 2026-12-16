@@ -20,8 +20,10 @@
 //!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II synthesize
 //!   PCM. Layer III (MP3) and Ogg Opus are indexed (exact
 //!   duration/tags/seek map) but not synthesized yet, and say
-//!   so; [`opus`] is packet framing only, ahead of the CELT
-//!   design in `docs/OPUS_CELT_DESIGN.md`.
+//!   so; [`opus`] is packet framing, and [`celt`] decodes
+//!   CELT range-coded header/energies/allocation ahead of
+//!   PVQ/IMDCT synthesis (design: `docs/OPUS_CELT_DESIGN.md`).
+//!   Neither makes Opus decodable yet.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -38,6 +40,7 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod agent;
+pub mod celt;
 pub mod decoder;
 pub mod demo;
 pub mod flac;
@@ -55,6 +58,10 @@ pub mod track;
 pub mod vorbis;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use celt::{
+    celt_end_band, finalise_energies, CeltAllocation, CeltEnergyState, CeltFrameAnalysis,
+    CeltHeader, RangeDecoder,
+};
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use ogg::{

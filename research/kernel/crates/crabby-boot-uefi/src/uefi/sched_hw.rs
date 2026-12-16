@@ -9,8 +9,10 @@
 //!   that never yields/sleeps/exits keeps the CPU. Preemptive
 //!   switching on IRQ return needs an IRQ-stack + FPU-state design
 //!   first (docs/SCHED_HEAP.md).
-//! * Kernel tasks only (ring 0, shared address space). No
-//!   userspace, no per-task page tables, no syscall boundary.
+//! * Kernel tasks only (ring 0, shared address space) in this
+//!   file. Ring-3 processes with per-process page tables and
+//!   timer preemption live in user_hw.rs, reusing the same core
+//!   scheduler policy.
 //! * Task stacks come from the heap arena (16 KiB, canary at the
 //!   bottom, checked on exit). Heap stacks have no guard page —
 //!   overflow corrupts the neighbouring heap block and is caught

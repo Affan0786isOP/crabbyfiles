@@ -42,7 +42,8 @@ self-contained executable, no telemetry, no ads, no account.
 
 ## Status — read this before downloading
 
-Pre-release **0.1.3**. **620 tests green**, ~120k lines of Rust
+Pre-release **0.2.0** (packaging prep; latest published release
+is 0.1.3 — see `docs/releases/v0.2.0-draft-notes.md`). **620 tests green**, ~120k lines of Rust
 across 8 workspace crates plus 10 direct audited pure-Rust crypto
 crates (56 with transitive deps, all pinned and CI-allowlisted),
 developed spec-first

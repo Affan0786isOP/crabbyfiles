@@ -1,0 +1,474 @@
+//! Userspace process model + syscall surface, subset: address-space
+//! regions (VMAs), the saved ring-3 context, syscall numbers/ABI,
+//! and the pure dispatch decision. The shell (`uefi/user_hw.rs`)
+//! owns page tables, CR3 switches, the `int 0x80` gate, and I/O;
+//! this module decides *whether a request is well-formed* so that
+//! decision is host-tested.
+//!
+//! Syscall ABI (our own, deliberately small; not Linux-compatible):
+//! `int 0x80`, number in RAX, args RDI/RSI/RDX, result in RAX
+//! (negative errno on failure). All other registers are preserved
+//! across the call — the interrupt-frame path restores them, so
+//! user code may rely on it. Numbers:
+//!
+//! | # | name      | args                  | result              |
+//! |---|-----------|-----------------------|---------------------|
+//! | 0 | exit      | code                  | never returns       |
+//! | 1 | write     | fd, buf, len          | bytes written       |
+//! | 2 | yield     | —                     | 0                   |
+//! | 3 | getpid    | —                     | pid                 |
+//! | 4 | uptime    | —                     | timer ticks (100Hz) |
+//! | 5 | brk       | new_break (0 = query) | current break       |
+//!
+//! `write` accepts fd 1/2 (serial console) only; there is no file
+//! system yet, and pretending otherwise would be dishonest. Buffer
+//! pointers are validated against the caller's VMAs (readable) and
+//! length-capped before the shell copies a single byte; a bad
+//! pointer is `-EFAULT`, never a kernel dereference of trust.
+//!
+//! Capability posture: deny-by-default, like the driver registry
+//! and the agent API. A process gets exactly the syscalls above;
+//! unknown numbers are `-ENOSYS`, and there is no ambient authority
+//! (no port I/O — TSS iomap is empty; no kernel memory — identity
+//! map is supervisor-only; no other process's pages — per-process
+//! CR3). Future syscalls (open, IPC, spawn) arrive with a
+//! capability grant design, not as ambient additions.
+
+use crate::elf::{pf, ElfImage, PAGE_SIZE, USER_VA_MAX, USER_VA_MIN};
+use crate::x86::{SEL_USER_CODE, SEL_USER_DATA};
+
+pub const MAX_VMAS: usize = 20;
+/// User stack: 8 pages mapped under a guard page, top fixed for
+/// every process (ASLR is a later rung, stated plainly).
+pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_0000;
+pub const USER_STACK_PAGES: u64 = 8;
+/// Program break ceiling: brk may grow this far past the image end.
+pub const BRK_MAX_GROWTH: u64 = 1024 * 1024;
+/// Cap on one write syscall (serial console; longer writes loop).
+pub const WRITE_MAX: u64 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmaKind {
+    Image,
+    Stack,
+    Brk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vma {
+    pub start: u64, // page-aligned
+    pub end: u64,   // page-aligned, exclusive
+    pub flags: u32, // pf::R/W/X
+    pub kind: VmaKind,
+}
+
+impl Vma {
+    pub fn contains_range(&self, addr: u64, len: u64) -> bool {
+        match addr.checked_add(len) {
+            Some(end) => addr >= self.start && end <= self.end,
+            None => false,
+        }
+    }
+}
+
+/// The regions of one address space the kernel will vouch for.
+/// Syscall pointer validation consults this list; the page tables
+/// are built from the same source, and the shell additionally walks
+/// the tables before copying (defense in depth — if the two ever
+/// disagree, the copy does not happen).
+#[derive(Debug, Clone, Copy)]
+pub struct AddressSpace {
+    pub vmas: [Option<Vma>; MAX_VMAS],
+    pub vma_count: usize,
+    pub brk_start: u64,
+    pub brk_current: u64,
+    pub brk_max: u64,
+}
+
+impl AddressSpace {
+    pub fn from_image(image: &ElfImage) -> Self {
+        let mut space = AddressSpace {
+            vmas: [None; MAX_VMAS],
+            vma_count: 0,
+            brk_start: image.map_end,
+            brk_current: image.map_end,
+            brk_max: image.map_end + BRK_MAX_GROWTH,
+        };
+        for seg in image.segments.iter().flatten() {
+            space.push(Vma {
+                start: seg.page_start(),
+                end: seg.page_end(),
+                flags: seg.flags,
+                kind: VmaKind::Image,
+            });
+        }
+        space.push(Vma {
+            start: USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE,
+            end: USER_STACK_TOP,
+            flags: pf::R | pf::W,
+            kind: VmaKind::Stack,
+        });
+        space
+    }
+
+    fn push(&mut self, vma: Vma) {
+        if self.vma_count < MAX_VMAS {
+            self.vmas[self.vma_count] = Some(vma);
+            self.vma_count += 1;
+        }
+    }
+
+    /// Is `[addr, addr+len)` fully inside one VMA with `need`
+    /// permissions? Zero-length is allowed anywhere in user space
+    /// (write of 0 bytes), matching POSIX-ish expectations.
+    pub fn validate_range(&self, addr: u64, len: u64, need: u32) -> bool {
+        if len == 0 {
+            return (USER_VA_MIN..USER_VA_MAX).contains(&addr) || addr == 0;
+        }
+        if !(USER_VA_MIN..USER_VA_MAX).contains(&addr) {
+            return false;
+        }
+        self.vmas
+            .iter()
+            .flatten()
+            .any(|v| v.flags & need == need && v.contains_range(addr, len))
+    }
+
+    /// brk decision: returns the new break, or `None` to keep the
+    /// current one (query, shrink below start, or grow past the
+    /// ceiling — Linux brk semantics: failure returns old break).
+    /// The shell maps/unmaps pages to match `brk_current` after a
+    /// successful change; page granularity is the shell's concern.
+    pub fn brk(&mut self, requested: u64) -> u64 {
+        if requested == 0 {
+            return self.brk_current;
+        }
+        if requested < self.brk_start || requested > self.brk_max {
+            return self.brk_current;
+        }
+        self.brk_current = requested;
+        // Keep the Brk VMA in sync so pointer validation follows.
+        let page_end = requested.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let mut found = false;
+        for v in self.vmas.iter_mut().flatten() {
+            if v.kind == VmaKind::Brk {
+                v.end = page_end;
+                found = true;
+            }
+        }
+        if !found && page_end > self.brk_start {
+            self.push(Vma {
+                start: self.brk_start,
+                end: page_end,
+                flags: pf::R | pf::W,
+                kind: VmaKind::Brk,
+            });
+        }
+        self.brk_current
+    }
+}
+
+// ---- saved ring-3 context ----
+
+/// RFLAGS bits user code may have: IF is forced on (a process that
+/// could clear IF could stall preemption forever), IOPL forced 0,
+/// reserved bit 1 forced 1, everything else (DF, arithmetic flags)
+/// preserved as the process left it.
+pub const RFLAGS_IF: u64 = 1 << 9;
+pub const RFLAGS_RESERVED: u64 = 1 << 1;
+const RFLAGS_IOPL: u64 = 0b11 << 12;
+const RFLAGS_VM_RF: u64 = (1 << 17) | (1 << 16);
+
+pub fn sanitize_user_rflags(rflags: u64) -> u64 {
+    (rflags & !RFLAGS_IOPL & !RFLAGS_VM_RF) | RFLAGS_IF | RFLAGS_RESERVED
+}
+
+/// Full ring-3 register state, saved on every trap into the kernel
+/// and restored by `iretq`. FPU/SSE state is *not* here: this rung
+/// forbids user FP by policy (CR0.TS story is a later rung; the
+/// init programs are integer-only and the docs say so plainly —
+/// a process that executes SSE today shares kernel FP state,
+/// which is a known isolation hole to close before untrusted code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct UserContext {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl UserContext {
+    pub const fn zeroed() -> Self {
+        UserContext {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rdi: 0,
+            rsi: 0,
+            rbp: 0,
+            rbx: 0,
+            rdx: 0,
+            rcx: 0,
+            rax: 0,
+            rip: 0,
+            cs: 0,
+            rflags: 0,
+            rsp: 0,
+            ss: 0,
+        }
+    }
+
+    /// Initial context for a freshly loaded image.
+    pub fn for_entry(entry: u64, rsp: u64) -> Self {
+        UserContext {
+            rip: entry,
+            cs: SEL_USER_CODE as u64,
+            rflags: sanitize_user_rflags(0),
+            rsp,
+            ss: SEL_USER_DATA as u64,
+            ..UserContext::zeroed()
+        }
+    }
+
+    /// Validate before `iretq` back to ring 3. The frame lives on
+    /// the kernel stack, so user code cannot forge it directly —
+    /// but a kernel bug that corrupts it must fault here, in a
+    /// check, instead of returning to ring 0 with user selectors
+    /// or to a kernel RIP with ring-3 selectors.
+    pub fn validate(&self) -> bool {
+        self.cs == SEL_USER_CODE as u64
+            && self.ss == SEL_USER_DATA as u64
+            && (USER_VA_MIN..USER_VA_MAX).contains(&self.rip)
+            && self.rsp >= USER_VA_MIN
+            && self.rsp <= USER_VA_MAX
+            && self.rflags & RFLAGS_IF != 0
+            && self.rflags & RFLAGS_IOPL == 0
+    }
+
+    pub fn from_user(&self) -> bool {
+        self.cs & 0b11 == 3
+    }
+}
+
+// ---- syscall dispatch decision ----
+
+pub mod sys {
+    pub const EXIT: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const YIELD: u64 = 2;
+    pub const GETPID: u64 = 3;
+    pub const UPTIME: u64 = 4;
+    pub const BRK: u64 = 5;
+}
+
+pub mod errno {
+    pub const EFAULT: i64 = -14;
+    pub const EINVAL: i64 = -22;
+    pub const ENOSYS: i64 = -38;
+    pub const EBADF: i64 = -9;
+}
+
+/// What the shell should do with a syscall. `Write` is pre-validated
+/// (fd, range, length); the shell still page-walks before copying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallAction {
+    Return(i64),
+    Write {
+        ptr: u64,
+        len: u64,
+    },
+    Yield,
+    Exit(i32),
+    /// brk changed (or queried): shell syncs mappings, returns value.
+    Brk(u64),
+}
+
+pub struct SyscallContext<'a> {
+    pub pid: u64,
+    pub ticks: u64,
+    pub space: &'a mut AddressSpace,
+}
+
+/// Pure dispatch: decode + validate. I/O and scheduling side
+/// effects are returned as actions for the shell to perform.
+pub fn dispatch(number: u64, a0: u64, a1: u64, a2: u64, ctx: &mut SyscallContext) -> SyscallAction {
+    match number {
+        sys::EXIT => SyscallAction::Exit(a0 as i32),
+        sys::WRITE => {
+            let (fd, ptr, len) = (a0, a1, a2);
+            if fd != 1 && fd != 2 {
+                return SyscallAction::Return(errno::EBADF);
+            }
+            if len > WRITE_MAX {
+                return SyscallAction::Return(errno::EINVAL);
+            }
+            if !ctx.space.validate_range(ptr, len, pf::R) {
+                return SyscallAction::Return(errno::EFAULT);
+            }
+            SyscallAction::Write { ptr, len }
+        }
+        sys::YIELD => SyscallAction::Yield,
+        sys::GETPID => SyscallAction::Return(ctx.pid as i64),
+        sys::UPTIME => SyscallAction::Return(ctx.ticks as i64),
+        sys::BRK => SyscallAction::Brk(ctx.space.brk(a0)),
+        _ => SyscallAction::Return(errno::ENOSYS),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf;
+
+    fn image() -> elf::ElfImage {
+        // Reuse the elf test layout via a tiny inline image: parse
+        // is tested there; here construct directly.
+        let mut segments = [None; elf::MAX_LOAD_SEGMENTS];
+        segments[0] = Some(elf::LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        segments[1] = Some(elf::LoadSegment {
+            vaddr: 0x401000,
+            memsz: 0x80,
+            file_offset: 0x1000,
+            filesz: 0x10,
+            flags: pf::R | pf::W,
+        });
+        elf::ElfImage {
+            entry: 0x400078,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 2,
+            map_start: 0x400000,
+            map_end: 0x402000,
+            phdr_vaddr: 0x400040,
+            phent_size: 56,
+            phnum: 2,
+        }
+    }
+
+    #[test]
+    fn pointer_validation() {
+        let space = AddressSpace::from_image(&image());
+        assert!(space.validate_range(0x401000, 16, pf::R));
+        assert!(space.validate_range(0x400000, 16, pf::R));
+        assert!(!space.validate_range(0x400000, 16, pf::W)); // text not writable
+        assert!(!space.validate_range(0x401000, 16, pf::X)); // data not executable
+        assert!(!space.validate_range(0, 16, pf::R)); // null page
+        assert!(!space.validate_range(0xFFFF_8000_0000_0000, 16, pf::R)); // kernel
+        assert!(!space.validate_range(0x401FF0, 0x20, pf::R)); // runs off the page/VMA
+        assert!(space.validate_range(USER_STACK_TOP - 64, 64, pf::R | pf::W));
+        assert!(!space.validate_range(USER_STACK_TOP, 1, pf::R)); // above stack
+        assert!(space.validate_range(0, 0, pf::R)); // zero-length write
+                                                    // Overflow wraps into validity if unchecked.
+        assert!(!space.validate_range(0x401000, u64::MAX, pf::R));
+    }
+
+    #[test]
+    fn brk_grows_and_validates() {
+        let mut space = AddressSpace::from_image(&image());
+        assert_eq!(space.brk(0), 0x402000);
+        assert_eq!(space.brk(0x403000), 0x403000);
+        assert!(space.validate_range(0x402800, 16, pf::R | pf::W));
+        // Past ceiling / below start: unchanged.
+        assert_eq!(space.brk(0x402000 + BRK_MAX_GROWTH + 0x1000), 0x403000);
+        assert_eq!(space.brk(0x400000), 0x403000);
+        // Shrink back within range.
+        assert_eq!(space.brk(0x402100), 0x402100);
+    }
+
+    #[test]
+    fn dispatch_decisions() {
+        let mut space = AddressSpace::from_image(&image());
+        let mut ctx = SyscallContext {
+            pid: 7,
+            ticks: 42,
+            space: &mut space,
+        };
+        assert_eq!(
+            dispatch(sys::GETPID, 0, 0, 0, &mut ctx),
+            SyscallAction::Return(7)
+        );
+        assert_eq!(
+            dispatch(sys::UPTIME, 0, 0, 0, &mut ctx),
+            SyscallAction::Return(42)
+        );
+        assert_eq!(
+            dispatch(sys::WRITE, 1, 0x401000, 5, &mut ctx),
+            SyscallAction::Write {
+                ptr: 0x401000,
+                len: 5
+            }
+        );
+        assert_eq!(
+            dispatch(sys::WRITE, 3, 0x401000, 5, &mut ctx),
+            SyscallAction::Return(errno::EBADF)
+        );
+        assert_eq!(
+            dispatch(sys::WRITE, 1, 0x1000, 5, &mut ctx),
+            SyscallAction::Return(errno::EFAULT)
+        );
+        assert_eq!(
+            dispatch(sys::WRITE, 1, 0x401000, WRITE_MAX + 1, &mut ctx),
+            SyscallAction::Return(errno::EINVAL)
+        );
+        assert_eq!(
+            dispatch(999, 0, 0, 0, &mut ctx),
+            SyscallAction::Return(errno::ENOSYS)
+        );
+        assert_eq!(
+            dispatch(sys::EXIT, 3, 0, 0, &mut ctx),
+            SyscallAction::Exit(3)
+        );
+        assert_eq!(
+            dispatch(sys::YIELD, 0, 0, 0, &mut ctx),
+            SyscallAction::Yield
+        );
+    }
+
+    #[test]
+    fn context_validation() {
+        let ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
+        assert!(ctx.validate());
+        assert!(ctx.from_user());
+        let mut bad = ctx;
+        bad.cs = crate::x86::SEL_KERNEL_CODE as u64;
+        assert!(!bad.validate());
+        let mut bad = ctx;
+        bad.rip = 0xFFFF_8000_0000_0000;
+        assert!(!bad.validate());
+        let mut bad = ctx;
+        bad.rflags &= !RFLAGS_IF;
+        assert!(!bad.validate());
+        // sanitize forces IF on, IOPL off.
+        let f = sanitize_user_rflags(0b11 << 12);
+        assert!(f & RFLAGS_IF != 0 && f & RFLAGS_IOPL == 0);
+    }
+}

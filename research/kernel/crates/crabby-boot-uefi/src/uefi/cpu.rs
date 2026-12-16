@@ -26,7 +26,7 @@ use crabby_kernel_core::paging::TableStore;
 use crabby_kernel_core::x86::{
     decode_page_fault_error, exception_name, gdt_fixed_entries, gdt_tss_descriptor,
     DescriptorTablePointer, IdtGate, Tss, IST_DOUBLE_FAULT, IST_NMI, SEL_KERNEL_CODE,
-    SEL_KERNEL_DATA, SEL_TSS, VEC_APIC_ERROR, VEC_KEYBOARD, VEC_SPURIOUS, VEC_TIMER,
+    SEL_KERNEL_DATA, SEL_TSS, VEC_APIC_ERROR, VEC_KEYBOARD, VEC_SPURIOUS, VEC_SYSCALL, VEC_TIMER,
 };
 
 use super::Serial;
@@ -64,9 +64,9 @@ static mut TSS: Tss = Tss::new();
 /// must be off (the IDT is not loaded yet).
 pub unsafe fn load_gdt_tss(kernel_stack_top: u64, df_stack_top: u64, nmi_stack_top: u64) {
     let tss = &mut *core::ptr::addr_of_mut!(TSS);
-    tss.rsp[0] = kernel_stack_top;
-    tss.ist[(IST_DOUBLE_FAULT - 1) as usize] = df_stack_top;
-    tss.ist[(IST_NMI - 1) as usize] = nmi_stack_top;
+    tss.set_rsp0(kernel_stack_top);
+    tss.set_ist(IST_DOUBLE_FAULT, df_stack_top);
+    tss.set_ist(IST_NMI, nmi_stack_top);
 
     let gdt = &mut *core::ptr::addr_of_mut!(GDT);
     gdt[..5].copy_from_slice(&gdt_fixed_entries());
@@ -119,7 +119,12 @@ pub unsafe fn load_idt() {
             2 => IST_NMI,
             _ => 0,
         };
-        *gate = IdtGate::interrupt(table[vector], SEL_KERNEL_CODE, ist);
+        *gate = if vector as u8 == VEC_SYSCALL {
+            // The one DPL-3 gate: ring 3 may invoke int 0x80 only.
+            IdtGate::interrupt_user(table[vector], SEL_KERNEL_CODE, ist)
+        } else {
+            IdtGate::interrupt(table[vector], SEL_KERNEL_CODE, ist)
+        };
     }
     let ptr = DescriptorTablePointer::new(
         core::ptr::addr_of!(IDT) as u64,
@@ -160,6 +165,16 @@ pub fn selectors() -> (u16, u16, u16) {
         );
     }
     (cs, ss, tr)
+}
+
+/// Debug readback: TSS RSP0 and the syscall IDT gate, for the
+/// userspace bring-up log (ring transitions trust these blindly).
+pub fn tss_rsp0_and_syscall_gate() -> (u64, u16, u8, u8) {
+    unsafe {
+        let rsp0 = (*core::ptr::addr_of!(TSS)).rsp0();
+        let gate = (*core::ptr::addr_of!(IDT))[VEC_SYSCALL as usize];
+        (rsp0, gate.selector, gate.type_attr, gate.ist)
+    }
 }
 
 pub fn current_rsp() -> u64 {
@@ -230,6 +245,35 @@ pub unsafe fn enable_nxe() {
     if efer & (1 << 11) == 0 {
         wrmsr(EFER, efer | (1 << 11));
     }
+}
+
+/// Enable CR4.SMEP/SMAP when CPUID advertises them (leaf 7 EBX
+/// bits 7/20): ring 0 may not execute user pages, and may touch
+/// user data only inside stac/clac windows. Returns what was
+/// enabled; absent features degrade to the pre-userspace posture
+/// and the caller logs it rather than assuming.
+pub fn enable_smep_smap() -> (bool, bool) {
+    let (max_leaf, _, _, _) = cpuid(0, 0);
+    if max_leaf < 7 {
+        return (false, false);
+    }
+    let (_, ebx, _, _) = cpuid(7, 0);
+    let smep = ebx & (1 << 7) != 0;
+    let smap = ebx & (1 << 20) != 0;
+    if smep || smap {
+        unsafe {
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            if smep {
+                cr4 |= 1 << 20;
+            }
+            if smap {
+                cr4 |= 1 << 21;
+            }
+            core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+        }
+    }
+    (smep, smap)
 }
 
 pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -352,6 +396,7 @@ pub unsafe fn switch_stack_and_call(stack_top: u64, entry: extern "C" fn() -> !)
 /// Layout must match the common stub exactly: GPRs pushed
 /// rax..r15 (so r15 is lowest), then vector, error code, and the
 /// CPU-pushed iret frame.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct InterruptFrame {
     pub r15: u64,
@@ -386,6 +431,12 @@ pub extern "C" fn crabby_interrupt_dispatch(frame: *mut InterruptFrame) {
         VEC_TIMER => {
             TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
             super::apic_hw::eoi();
+            // Preemption point: may rewrite the frame to another
+            // ring-3 process (or leave userspace on watchdog).
+            super::user_hw::on_timer_tick(frame);
+        }
+        VEC_SYSCALL => {
+            super::user_hw::handle_syscall(frame);
         }
         VEC_KEYBOARD => {
             KEYBOARD_IRQS.fetch_add(1, Ordering::Relaxed);
@@ -421,9 +472,19 @@ pub extern "C" fn crabby_interrupt_dispatch(frame: *mut InterruptFrame) {
                 frame.rip += 2;
                 return;
             }
+            if frame.cs & 0b11 == 3 && super::user_hw::is_active() {
+                super::user_hw::handle_user_fault(frame, Some(cr2));
+                return;
+            }
             fatal_exception(frame, Some(cr2));
         }
-        0..=31 => fatal_exception(frame, None),
+        0..=31 => {
+            if frame.cs & 0b11 == 3 && super::user_hw::is_active() {
+                super::user_hw::handle_user_fault(frame, None);
+            } else {
+                fatal_exception(frame, None)
+            }
+        }
         _ => {
             UNEXPECTED_IRQS.fetch_add(1, Ordering::Relaxed);
             super::apic_hw::eoi();

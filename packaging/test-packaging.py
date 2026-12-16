@@ -259,7 +259,14 @@ def test_workflow_wiring():
     script = (ROOT / "packaging/windows/build-installer.ps1").read_text()
     for needle in ["suite-apps.tsv", "ISCC", "/TYPE=compact",
                    "/COMPONENTS=", "unins000.exe", "Get-FileHash",
-                   "refusing to overwrite real binaries"]:
+                   "refusing to overwrite real binaries",
+                   # v0.2 asset prep: stub-marker refusal for real
+                   # builds, exact versioned setup.exe name, and a
+                   # default-Full silent smoke (the winget default).
+                   "holds stub binaries", "AppVersion",
+                   "silent default (full) install",
+                   "crabby-agent-host.exe",
+                   "full excludes opt-in shell layer"]:
         check(needle in script, f"build-installer.ps1 contains {needle!r}")
     distro_wf = (ROOT / ".github/workflows/distro-iso.yml").read_text()
     check("qemu-boot-test.sh" in distro_wf and "qemu-system-x86" in distro_wf,
