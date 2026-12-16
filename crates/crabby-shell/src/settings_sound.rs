@@ -4893,6 +4893,9 @@ mod tests {
         ));
     }
 
+    // Linux ALSA/Pulse fixture; tool detection needs a unix
+    // executable bit on the fake pactl.
+    #[cfg(unix)]
     #[test]
     fn linux_readout_from_fixture_roots() {
         let base = std::env::temp_dir().join(format!("crabby-sound-test-{}", std::process::id()));

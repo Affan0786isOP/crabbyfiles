@@ -2906,6 +2906,9 @@ mod tests {
         assert_eq!(classify_bluetooth("mystery"), BluetoothKind::Unknown);
     }
 
+    // Linux sysfs fixture: entry names contain ':' (1-1:1.0,
+    // hid-aa:bb), which are invalid Windows filenames.
+    #[cfg(unix)]
     #[test]
     fn sysfs_fixture_snapshot() {
         let root = std::env::temp_dir().join(format!("crabby-devices-test-{}", std::process::id()));
