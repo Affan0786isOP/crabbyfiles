@@ -17,8 +17,11 @@
 //! confirmation, even when the host disabled confirmation for
 //! ordinary control actions; the audit entry records enough of
 //! the series (title, calendar, start/end, recurrence) to
-//! recreate it by hand. There is no bulk delete, no calendar
-//! deletion, and no ICS import verb (bulk state replacement).
+//! recreate it by hand. There is no bulk delete and no
+//! calendar deletion. `import_ics` is additive and bounded
+//! (in-band ICS text, capped size/events, existing ids are
+//! skipped never overwritten, always confirms) — it is not
+//! bulk state replacement and never touches the filesystem.
 //! Creating an event never overwrites an existing one: ids are
 //! allocated here and collisions are refused, unlike the raw
 //! store insert-or-replace. Invitations are never sent (no
@@ -27,7 +30,7 @@
 //! MCP endpoint; see README.
 
 use crate::datetime::DateTime;
-use crate::ics::write_ics;
+use crate::ics::{parse_ics, write_ics};
 use crate::model::{Calendar, CalendarStore, Event, Occurrence};
 
 /// Cap on rows returned by one read.
@@ -35,6 +38,9 @@ pub const MAX_RESULTS: usize = 500;
 /// Widest occurrence window one read may expand (days), so a
 /// single call cannot expand years of recurrence.
 pub const MAX_WINDOW_DAYS: i64 = 366;
+/// Caps on one `import_ics` call: input size and events added.
+pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
+pub const MAX_IMPORT_EVENTS: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -391,7 +397,7 @@ impl AgentApi {
                 "Change title/location/description/start/end of an event",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
             ),
             info(
                 "delete_event",
@@ -402,10 +408,14 @@ impl AgentApi {
             ),
             info(
                 "import_ics",
-                "Import an ICS file",
-                false,
-                false,
-                "not available to agents: bulk state replacement is user-only".into(),
+                "Import ICS text additively into a calendar (bounded, never overwrites)",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             info(
                 "send_invitation",
@@ -454,6 +464,85 @@ impl AgentApi {
             return Err("confirmation required for this action".into());
         }
         Ok(())
+    }
+
+    /// Additive ICS import from in-band text (never a path):
+    /// parses with the app's own ICS parser, adds events to an
+    /// existing calendar, skips ids that already exist (never
+    /// overwrites), and caps input size and event count.
+    /// Always confirms. Returns `(imported_ids, skipped,
+    /// warnings)` so the host can undo by deleting exactly the
+    /// imported ids. Attendees in the ICS are kept as data on
+    /// the event; no invitation is ever sent.
+    pub fn import_ics(
+        &mut self,
+        calendar_id: &str,
+        ics_text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(Vec<String>, usize, Vec<String>), String> {
+        self.gate_inner("import_ics", confirmed, now, true)?;
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "import_ics", detail, false, "no state changed");
+            err
+        };
+        if ics_text.len() > MAX_IMPORT_BYTES {
+            return Err(refuse(
+                self,
+                format!("refused import into {calendar_id}: input too large"),
+                format!("ICS input too large (max {MAX_IMPORT_BYTES} bytes)"),
+            ));
+        }
+        let Some(calendar) = self.store.calendar(calendar_id).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no calendar {calendar_id}"),
+                format!("no calendar with id {calendar_id}"),
+            ));
+        };
+        let parsed = match parse_ics(ics_text, calendar_id, &calendar.name, &calendar.color_hex) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return Err(refuse(
+                    self,
+                    format!("refused import into {calendar_id}: unparseable ICS"),
+                    format!("cannot parse ICS: {e:?}"),
+                ))
+            }
+        };
+        if parsed.events.len() > MAX_IMPORT_EVENTS {
+            return Err(refuse(
+                self,
+                format!(
+                    "refused import into {calendar_id}: {} events over cap",
+                    parsed.events.len()
+                ),
+                format!("ICS has too many events (max {MAX_IMPORT_EVENTS} per import)"),
+            ));
+        }
+        let mut imported: Vec<String> = Vec::new();
+        let mut skipped = 0usize;
+        for mut event in parsed.events {
+            event.calendar_id = calendar_id.to_string();
+            if event.id.is_empty() || self.store.event(&event.id).is_some() {
+                skipped += 1;
+                continue;
+            }
+            let id = event.id.clone();
+            self.store.add_event(event);
+            imported.push(id);
+        }
+        self.log(
+            now,
+            "import_ics",
+            format!(
+                "imported {} events into {calendar_id} ({skipped} skipped as duplicates)",
+                imported.len()
+            ),
+            true,
+            "delete the imported events to undo",
+        );
+        Ok((imported, skipped, parsed.warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -808,5 +897,40 @@ mod tests {
         assert!(find("delete_event").requires_confirmation);
         assert!(!find("import_ics").allowed);
         assert!(!find("send_invitation").allowed);
+    }
+
+    #[test]
+    fn import_ics_is_additive_bounded_and_never_overwrites() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:imported-1@example\r\nDTSTART:20261220T090000Z\r\nDTEND:20261220T100000Z\r\nSUMMARY:Imported one\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:imported-2@example\r\nDTSTART:20261221T090000Z\r\nDTEND:20261221T100000Z\r\nSUMMARY:Imported two\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let now = 1_700_000_100;
+        // Default grant cannot import; unconfirmed cannot either.
+        let mut denied = demo_api(AgentPermissions::default());
+        assert!(denied.import_ics("work", ics, true, now).is_err());
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let before = api.store.events.len();
+        assert!(api.import_ics("work", ics, false, now).is_err());
+        assert!(api.import_ics("nope", ics, true, now).is_err());
+        assert!(api.import_ics("work", "not ics at all", true, now).is_err());
+        assert_eq!(api.store.events.len(), before);
+        let (imported, skipped, _warnings) = api.import_ics("work", ics, true, now).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(skipped, 0);
+        assert_eq!(api.store.events.len(), before + 2);
+        assert!(api
+            .store
+            .events
+            .iter()
+            .filter(|e| imported.contains(&e.id))
+            .all(|e| e.calendar_id == "work"));
+        // Re-import skips duplicates instead of overwriting.
+        let (again, skipped, _) = api.import_ics("work", ics, true, now).unwrap();
+        assert!(again.is_empty());
+        assert_eq!(skipped, 2);
+        assert_eq!(api.store.events.len(), before + 2);
     }
 }

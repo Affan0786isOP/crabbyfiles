@@ -38,7 +38,7 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
   17, P1 apps 98, shell/settings/system-tools/shell-adjacent
-  99, auth 5, login 6, lock 7, bus 4 — 269 available, 42
+  99, auth 5, login 6, lock 7, bus 4 — 276 available, 35
   unavailable including the never-grantable credential/unlock/
   sign-in verbs; verified by `facade-audit`, see below).
   MCP `tools/list` and `bus.actions` show only actions granted
@@ -83,8 +83,10 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   substitution, and wrong-session presentation are distinct
   audited errors. See [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
 - **Host-confirmation-only (destructive).** Terminal
-  open/run/close, `task_manager.kill_process`, editor
-  open/save/save-as/close, and viewer open-gallery ignore
+  open/run/close, `task_manager.kill_process` and
+  `task_manager.suspend_process`, editor
+  open/save/save-as/close/rename, and viewer
+  open-gallery/rename ignore
   client-asserted confirmation entirely — `--trust-client-
   confirmation` does not apply to transports, and their MCP
   schemas advertise only `_confirmation_token`, never
@@ -93,15 +95,23 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   (below) is also enabled. Agent arguments never carry
   `actor`/`permissions`/`confirmed` authority; transports
   strip those keys and the bus rejects them in-process.
-- **Sensitive reads.** Terminal screen text, process cmdlines,
-  editor document bodies/search, and image EXIF are excluded
+- **Sensitive reads.** Terminal screen text and scrollback,
+  process cmdlines, editor document bodies/search, note
+  export, and image EXIF are excluded
   from `readonly` and additionally need a host capability flag
   (below, all default off) — a bus grant alone cannot enable
   them. GPS inside EXIF needs its own flag on top. Audit detail
   for sensitive/host-only actions is outcome codes only: never
   argv values, document/screen/cmdline text, or EXIF values.
   Editor-open/viewer-gallery are confined to host read roots,
-  editor save-as/terminal cwd to host write roots.
+  editor save-as/terminal cwd and editor/viewer rename
+  (basename-only, never overwrites) to host write roots.
+  `terminal.read_scrollback` pages bounded history under the
+  same output capability as screen text;
+  `task_manager.suspend_process` (SIGSTOP, exact pid+name,
+  kill capability) undoes via SIGCONT;
+  `text_editor.format_document` is a conservative whitespace
+  formatter applied as one undoable in-memory edit.
 - **Session quota.** Each host session carries a request/
   mutation quota with optional expiry (`SessionQuota`,
   default 100k/10k, host-configurable per session) and a
@@ -187,9 +197,13 @@ archive contents, and searches over them) are flagged
 `sensitive`, excluded from `readonly`, and audit-redacted. That includes
 `browser.start_download`, `browser.set_privacy_settings`,
 `mail.delete_permanently`, `mail.sync_account`,
-`calendar.import_ics`, `calendar.send_invitation`,
-`notes.purge_note`, and `notes.export_notes` — there is no
-permanent-delete verb anywhere in the registry (trash only).
+`calendar.send_invitation`, and `notes.purge_note` — there is
+no permanent-delete verb anywhere in the registry (trash
+only). `calendar.import_ics` is wired as an additive, bounded
+in-band import (existing ids skipped, never overwritten,
+always confirms, undo deletes exactly the imported events);
+`notes.export_notes` is a bounded in-band sensitive read
+(bodies included, notes-body opt-in, writes no files).
 `mail.send_message` dispatches to the facade, which always
 refuses: no SMTP transport/credentials are wired to it, and
 `mail.queue_draft` only queues to the Outbox. `store.install`

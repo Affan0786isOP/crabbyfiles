@@ -167,3 +167,26 @@ agent-policy audit (`src/policy.rs`, `src/audit_export.rs`)
 adds policy evaluation and redacted audit export over the same
 registry. Historical 291 figures above describe the earlier
 snapshot.
+
+## Update: morning5 live facades (2026-12-16)
+
+Seven formerly unavailable verbs are wired to real facade
+state: **311 actions (276 available, 35 unavailable)** per
+`crabby-agent facade-audit`. `terminal.read_scrollback`
+(bounded paging, sensitive, output capability),
+`task_manager.suspend_process` (SIGSTOP, exact pid+name,
+kill capability, host-confirmation-only, undo = SIGCONT),
+`text_editor.format_document` (conservative whitespace
+formatter, one undoable edit), `text_editor.rename_file` and
+`image_viewer.rename_image` (basename-only within the file's
+directory, write-root confined, never overwrites,
+host-confirmation-only, undo renames back),
+`calendar.import_ics` (additive bounded in-band import,
+duplicates skipped, undo deletes imported events), and
+`notes.export_notes` (bounded in-band sensitive export,
+notes-body opt-in, no files written). Remaining unavailable
+verbs are deliberate boundaries (credential/unlock/sign-in,
+permanent delete, shell strings/keystroke injection,
+kill-by-name/all, settings/privacy changes, downloads/sync/
+send with no transport, pixels/memory reads) or lack
+machinery (priority, wallpaper, clipboard copy, image edit).

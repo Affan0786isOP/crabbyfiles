@@ -620,6 +620,11 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
 pub enum KillSignal {
     Term,
     Kill,
+    /// SIGSTOP: suspend (unix only; Windows has no equivalent
+    /// in this app and refuses honestly).
+    Stop,
+    /// SIGCONT: resume a suspended process (unix only).
+    Cont,
 }
 
 impl KillSignal {
@@ -627,6 +632,8 @@ impl KillSignal {
         match self {
             KillSignal::Term => "SIGTERM",
             KillSignal::Kill => "SIGKILL",
+            KillSignal::Stop => "SIGSTOP",
+            KillSignal::Cont => "SIGCONT",
         }
     }
 }
@@ -646,6 +653,13 @@ pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
 pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     kill_guard(pid, std::process::id())?;
     #[cfg(windows)]
+    if matches!(signal, KillSignal::Stop | KillSignal::Cont) {
+        return Err(format!(
+            "{} is not available on Windows in this app (no suspend/resume machinery)",
+            signal.label()
+        ));
+    }
+    #[cfg(windows)]
     let out = {
         let mut cmd = std::process::Command::new("taskkill");
         cmd.args(["/PID", &pid.to_string()]);
@@ -659,6 +673,8 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
         .arg(match signal {
             KillSignal::Term => "-TERM",
             KillSignal::Kill => "-KILL",
+            KillSignal::Stop => "-STOP",
+            KillSignal::Cont => "-CONT",
         })
         .arg(pid.to_string())
         .output();
@@ -667,9 +683,9 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
-                format!("Ending pid {pid} failed (permission?)")
+                format!("Signalling pid {pid} failed (permission?)")
             } else {
-                format!("Ending pid {pid} failed: {err}")
+                format!("Signalling pid {pid} failed: {err}")
             })
         }
         Err(e) => Err(format!("Could not run kill for pid {pid}: {e}")),

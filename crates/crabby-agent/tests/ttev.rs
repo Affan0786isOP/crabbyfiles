@@ -76,7 +76,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
     for id in [
         "terminal.run_argv",
         "task_manager.kill_process",
+        "task_manager.suspend_process",
         "text_editor.save",
+        "text_editor.rename_file",
+        "image_viewer.rename_image",
         "image_viewer.read_exif",
     ] {
         assert_eq!(
@@ -124,7 +127,10 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "terminal.open_tab",
         "terminal.close_tab",
         "task_manager.kill_process",
+        "task_manager.suspend_process",
         "text_editor.save",
+        "text_editor.rename_file",
+        "image_viewer.rename_image",
         "text_editor.save_as",
         "text_editor.open_path",
         "image_viewer.open_gallery",
@@ -146,6 +152,7 @@ fn registry_lists_all_four_apps_with_honest_availability() {
     }
     for id in [
         "terminal.read_output",
+        "terminal.read_scrollback",
         "task_manager.read_cmdline",
         "text_editor.read_document",
         "text_editor.search",
@@ -481,5 +488,243 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
     let reply = mcp::handle_message(&mut host, &session, &call, 101).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn newly_wired_verbs_flow_with_confirmation_and_undo() {
+    let base = temp_workspace("wired");
+    // Editor file with messy whitespace + a gallery image, both
+    // inside the granted write root.
+    std::fs::write(base.join("workspace/messy.txt"), "alpha  \n\n\n\nbeta\t\n").unwrap();
+    std::fs::write(base.join("workspace/pic.jpg"), b"jpeg-bytes").unwrap();
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec![
+            "text_editor.*".into(),
+            "image_viewer.*".into(),
+            "terminal.*".into(),
+            "task_manager.*".into(),
+            "bus.undo".into(),
+        ],
+        allow_editor_body: true,
+        allow_editor_save: true,
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    // Host prompt approves host-confirmation-only verbs.
+    reg.set_prompt(Box::new(|_| true));
+
+    // Scrollback is sensitive and capability-gated: explicit
+    // grant alone (allow_terminal_output off) is not enough.
+    let err = reg
+        .call(
+            "test",
+            "terminal.read_scrollback",
+            &args(vec![("index", Json::Num(0.0))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    // Suspend is host-confirmation-only: client confirmation
+    // (trusted here) must not approve it; the host prompt
+    // denying is what stops the call.
+    reg.set_prompt(Box::new(|_| false));
+    let err = reg
+        .call(
+            "test",
+            "task_manager.suspend_process",
+            &args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+            ]),
+            confirmed(),
+            101,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    reg.set_prompt(Box::new(|_| true));
+
+    // Editor: open, format (undoable), rename (undoable).
+    let opened = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![(
+                "path",
+                Json::s(base.join("workspace/messy.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap();
+    let tab = opened.get("index").unwrap().as_f64().unwrap();
+    let formatted = reg
+        .call(
+            "test",
+            "text_editor.format_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            confirmed(),
+            103,
+        )
+        .unwrap();
+    assert_eq!(formatted.get("changed").and_then(Json::as_bool), Some(true));
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            104,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("alpha\n\nbeta\n")
+    );
+    let undo_id = formatted
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        105,
+    )
+    .unwrap();
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            106,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("alpha  \n\n\n\nbeta\t\n")
+    );
+
+    // Save first: rename refuses a dirty tab.
+    reg.call(
+        "test",
+        "text_editor.save",
+        &args(vec![("tab", Json::Num(tab))]),
+        CallOptions::default(),
+        107,
+    )
+    .unwrap();
+    // Rename refuses path escapes, then succeeds and undoes.
+    let err = reg
+        .call(
+            "test",
+            "text_editor.rename_file",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("new_name", Json::s("../evil.txt")),
+            ]),
+            CallOptions::default(),
+            107,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    let renamed = reg
+        .call(
+            "test",
+            "text_editor.rename_file",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("new_name", Json::s("tidy.txt")),
+            ]),
+            CallOptions::default(),
+            108,
+        )
+        .unwrap();
+    assert!(base.join("workspace/tidy.txt").exists());
+    assert!(!base.join("workspace/messy.txt").exists());
+    let undo_id = renamed
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        109,
+    )
+    .unwrap();
+    assert!(base.join("workspace/messy.txt").exists());
+
+    // Viewer: open gallery on the workspace, rename, undo.
+    reg.call(
+        "test",
+        "image_viewer.open_gallery",
+        &args(vec![(
+            "path",
+            Json::s(base.join("workspace").to_string_lossy()),
+        )]),
+        CallOptions::default(),
+        110,
+    )
+    .unwrap();
+    let images = reg
+        .call(
+            "test",
+            "image_viewer.list_images",
+            &args(vec![]),
+            CallOptions::default(),
+            111,
+        )
+        .unwrap();
+    let index = images
+        .get("images")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|i| i.get("name").and_then(Json::as_str) == Some("pic.jpg"))
+        .and_then(|i| i.get("index").and_then(Json::as_f64))
+        .unwrap();
+    let renamed = reg
+        .call(
+            "test",
+            "image_viewer.rename_image",
+            &args(vec![
+                ("index", Json::Num(index)),
+                ("new_name", Json::s("photo.jpg")),
+            ]),
+            CallOptions::default(),
+            112,
+        )
+        .unwrap();
+    assert!(base.join("workspace/photo.jpg").exists());
+    let undo_id = renamed
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        113,
+    )
+    .unwrap();
+    assert!(base.join("workspace/pic.jpg").exists());
     let _ = std::fs::remove_dir_all(&base);
 }

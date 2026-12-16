@@ -15,8 +15,10 @@
 //!
 //! There is deliberately no purge or empty-trash verb (trash
 //! and restore only, like the file agent API), no notebook
-//! deletion, and no attachment, import or export verbs: those
-//! touch the filesystem and stay user-only. Updating a trashed
+//! deletion, and no attachment or import verbs: those touch
+//! the filesystem and stay user-only. `export_notes` returns
+//! a bounded in-band export (bodies included, so it needs
+//! `can_read_sensitive` and is audited); it writes no files. Updating a trashed
 //! note is refused so an agent cannot quietly rewrite what the
 //! user threw away. Library facade only, not a network service
 //! or MCP endpoint; see README.
@@ -27,6 +29,10 @@ use crate::search::SearchIndex;
 /// Cap on rows returned by one read, so a single call cannot
 /// dump the whole library.
 pub const MAX_RESULTS: usize = 200;
+/// Caps on one `export_notes` call: notes returned and total
+/// body characters, so one call cannot dump the whole library.
+pub const MAX_EXPORT_NOTES: usize = 200;
+pub const MAX_EXPORT_CHARS: usize = 512 * 1024;
 
 /// Shared suite types (crabby-agent-types), re-exported under the
 /// historical names. The body grant is the shared
@@ -239,6 +245,61 @@ impl AgentApi {
         }
     }
 
+    /// Bounded in-band export: full notes (bodies included)
+    /// plus the notebook list, returned as data — no files are
+    /// written. Sensitive: needs `can_read_sensitive`, audited
+    /// with counts only. Trashed notes are excluded unless
+    /// `include_trashed`; `notebook_id` restricts to one
+    /// notebook. Returns `(notebooks, notes, truncated)` where
+    /// `truncated` says the caps cut the export short.
+    pub fn export_notes(
+        &mut self,
+        notebook_id: Option<Id>,
+        include_trashed: bool,
+        now: i64,
+    ) -> Result<(Vec<Notebook>, Vec<Note>, bool), String> {
+        if !self.permissions.can_read_sensitive {
+            self.log(
+                now,
+                "export_notes",
+                "refused export: no body permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read note bodies".into());
+        }
+        let mut notes: Vec<Note> = Vec::new();
+        let mut chars = 0usize;
+        let mut truncated = false;
+        for note in &self.store.notes {
+            if note.trashed && !include_trashed {
+                continue;
+            }
+            if notebook_id.is_some_and(|id| note.notebook_id != Some(id)) {
+                continue;
+            }
+            if notes.len() >= MAX_EXPORT_NOTES
+                || chars + note.body.chars().count() > MAX_EXPORT_CHARS
+            {
+                truncated = true;
+                break;
+            }
+            chars += note.body.chars().count();
+            notes.push(note.clone());
+        }
+        self.log(
+            now,
+            "export_notes",
+            format!(
+                "exported {} notes ({chars} body chars, truncated={truncated})",
+                notes.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((self.store.notebooks.clone(), notes, truncated))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -288,7 +349,7 @@ impl AgentApi {
                 "Read one note body (audited)",
                 p.can_read_sensitive,
                 false,
-                body_reason,
+                body_reason.clone(),
             ),
             info(
                 "create_note",
@@ -369,10 +430,10 @@ impl AgentApi {
             ),
             info(
                 "export_notes",
-                "Export notes to files",
+                "Export notes in-band as structured data (bounded, audited; writes no files)",
+                p.can_read_sensitive,
                 false,
-                false,
-                "not available to agents: filesystem access is user-only".into(),
+                body_reason,
             ),
         ]
     }
@@ -850,5 +911,31 @@ mod tests {
         assert!(!find("read_note").allowed);
         assert!(!find("purge_note").allowed);
         assert!(!find("export_notes").allowed);
+    }
+
+    #[test]
+    fn export_notes_is_sensitive_bounded_and_in_band() {
+        let now = 1_700_000_100;
+        let mut denied = demo_api(AgentPermissions::default());
+        assert!(denied.export_notes(None, false, now).is_err());
+        let perms = AgentPermissions {
+            can_read_sensitive: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let (notebooks, notes, truncated) = api.export_notes(None, false, now).unwrap();
+        assert!(!notebooks.is_empty());
+        assert!(!notes.is_empty());
+        assert!(notes.iter().all(|n| !n.trashed));
+        assert!(!truncated);
+        // Audit carries counts, never bodies.
+        let probe: String = notes[0].body.chars().take(24).collect();
+        if probe.len() > 8 {
+            assert!(api.audit().iter().all(|e| !e.detail.contains(&probe)));
+        }
+        // Notebook filter restricts the export.
+        let nb = notebooks[0].id;
+        let (_, filtered, _) = api.export_notes(Some(nb), false, now).unwrap();
+        assert!(filtered.iter().all(|n| n.notebook_id == Some(nb)));
     }
 }

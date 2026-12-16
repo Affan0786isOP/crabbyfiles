@@ -24,7 +24,12 @@
 //! reads the filesystem, so it needs `can_control` +
 //! `can_read_body` and always confirms. Closing a dirty tab
 //! always confirms and needs an explicit discard flag.
-//! There is no delete/rename/run/format verb.
+//! `format_document` is a conservative whitespace formatter
+//! (trailing-whitespace trim, blank-line collapse, final
+//! newline) applied as one undoable in-memory edit;
+//! `rename_file` renames a file-backed tab's file within its
+//! own directory only (basename, never overwrites, needs
+//! `can_save` + confirmation). There is no delete/run verb.
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
@@ -454,7 +459,7 @@ impl AgentApi {
                 "Save a tab to a new path (never overwrites another file)",
                 p.can_save,
                 true,
-                save_reason,
+                save_reason.clone(),
             ),
             info(
                 "delete_file",
@@ -465,10 +470,10 @@ impl AgentApi {
             ),
             info(
                 "rename_file",
-                "Rename/move a document's file",
-                false,
-                false,
-                "not available to agents: file moves are user-only".into(),
+                "Rename a document's file within its own directory (never overwrites)",
+                p.can_save,
+                true,
+                save_reason.clone(),
             ),
             info(
                 "run_document",
@@ -479,10 +484,10 @@ impl AgentApi {
             ),
             info(
                 "format_document",
-                "Format the document",
-                false,
-                false,
-                "not available to agents: no formatter machinery in this app".into(),
+                "Format whitespace in a tab (trim trailing space, collapse blank runs, final newline; in memory, undoable)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason,
             ),
             info(
                 "change_settings",
@@ -871,6 +876,138 @@ impl AgentApi {
         self.write_tab(tab, path.to_path_buf(), "save_as", now)
     }
 
+    /// Conservative whitespace formatting as one undoable
+    /// in-memory edit: trim trailing whitespace per line,
+    /// collapse runs of 3+ blank lines to one blank line, and
+    /// end a non-empty document with exactly one newline.
+    /// Indentation and content are never rewritten, so this is
+    /// safe for any language. Returns whether text changed;
+    /// a no-op does not dirty the tab or push undo history.
+    pub fn format_document(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("format_document", confirmed, now)?;
+        self.doc_or_err("format_document", tab, now)?;
+        let title = self.editor.tabs[tab].title();
+        let formatted = format_whitespace(&self.editor.tabs[tab].text);
+        if formatted == self.editor.tabs[tab].text {
+            self.log(
+                now,
+                "format_document",
+                format!("tab {tab} {title:?} already formatted"),
+                true,
+                "no state changed",
+            );
+            return Ok(false);
+        }
+        let doc = &mut self.editor.tabs[tab];
+        let caret = doc.cursor.min(formatted.len());
+        doc.select_all();
+        if formatted.is_empty() {
+            doc.backspace();
+        } else {
+            doc.insert(&formatted);
+        }
+        doc.move_to(caret, false);
+        self.log(
+            now,
+            "format_document",
+            format!(
+                "formatted tab {tab} {title:?} ({} chars)",
+                formatted.chars().count()
+            ),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(true)
+    }
+
+    /// Rename a file-backed tab's file within its own
+    /// directory. `new_name` must be a plain basename (no path
+    /// separators, no `.`/`..`, no Windows-illegal characters),
+    /// the target must not exist, and the tab must be clean so
+    /// the rename cannot strand unsaved edits under a new name
+    /// the user did not choose. Needs `can_save` plus explicit
+    /// confirmation on every call. Returns `(old, new)` paths
+    /// so the host can issue an undo that renames back.
+    pub fn rename_file(
+        &mut self,
+        tab: usize,
+        new_name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        self.save_gate("rename_file", confirmed, now)?;
+        self.doc_or_err("rename_file", tab, now)?;
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "rename_file", detail, false, "no state changed");
+            err
+        };
+        if !valid_basename(new_name) {
+            return Err(refuse(
+                self,
+                format!("refused rename of tab {tab}: not a plain file name"),
+                "invalid new_name: must be a plain file name (no separators or illegal characters)"
+                    .into(),
+            ));
+        }
+        let doc = &self.editor.tabs[tab];
+        let Some(old) = doc.path.clone() else {
+            return Err(refuse(
+                self,
+                format!("refused rename of untitled tab {tab}"),
+                "tab has no file yet; use save_as".into(),
+            ));
+        };
+        if doc.dirty {
+            return Err(refuse(
+                self,
+                format!("refused rename of dirty tab {tab}"),
+                "tab has unsaved changes; save before renaming".into(),
+            ));
+        }
+        let new = old.with_file_name(new_name);
+        if new == old {
+            return Err(refuse(
+                self,
+                format!("refused rename of tab {tab}: same name"),
+                "new_name is the current file name".into(),
+            ));
+        }
+        if new.exists() {
+            return Err(refuse(
+                self,
+                format!("refused rename of tab {tab}: target exists"),
+                "target file already exists; rename never overwrites".into(),
+            ));
+        }
+        if let Err(e) = std::fs::rename(&old, &new) {
+            return Err(refuse(
+                self,
+                format!("rename of tab {tab} failed"),
+                format!("rename failed: {e}"),
+            ));
+        }
+        self.editor.tabs[tab].path = Some(new.clone());
+        self.log(
+            now,
+            "rename_file",
+            format!(
+                "renamed tab {tab} {:?} to {:?}",
+                old.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                new_name
+            ),
+            true,
+            "rename back to undo",
+        );
+        Ok((old, new))
+    }
+
     fn write_tab(
         &mut self,
         tab: usize,
@@ -909,6 +1046,48 @@ impl AgentApi {
             }
         }
     }
+}
+
+/// Plain-basename check shared by rename verbs: non-empty, no
+/// separators or Windows-illegal characters, not `.`/`..`, no
+/// trailing dot/space (Windows would strip them silently).
+pub(crate) fn valid_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+}
+
+/// The whitespace rules behind `format_document`, pure so the
+/// adapter/tests can reason about them without a tab.
+pub(crate) fn format_whitespace(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push("");
+            }
+        } else {
+            blank_run = 0;
+            out.push(trimmed);
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
 }
 
 #[cfg(test)]
@@ -1030,5 +1209,68 @@ mod tests {
         assert!(!find("save").allowed && find("save").requires_confirmation);
         assert!(!find("delete_file").allowed);
         assert!(!find("run_document").allowed);
+    }
+
+    #[test]
+    fn format_document_is_conservative_and_undoable() {
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("alpha  \n\n\n\n\n  beta\t\n\n\n"), perms);
+        let now = 1_700_000_100;
+        assert!(api.format_document(0, false, now).is_err());
+        assert!(api.format_document(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "alpha\n\n  beta\n");
+        // Second run is a no-op and pushes no undo step.
+        assert!(!api.format_document(0, true, now).unwrap());
+        assert!(api.undo(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "alpha  \n\n\n\n\n  beta\t\n\n\n");
+        // Whitespace-only document formats to empty, undoably.
+        let mut api = AgentApi::new(editor_with("  \n\n"), perms);
+        assert!(api.format_document(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "");
+        assert!(api.undo(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "  \n\n");
+    }
+
+    #[test]
+    fn rename_file_basename_only_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("crabby-editor-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.txt");
+        std::fs::write(&old, "body\n").unwrap();
+        std::fs::write(dir.join("taken.txt"), "keep").unwrap();
+        let mut editor = Editor::new();
+        editor.tabs[0] = Document::from_path(old.clone(), "body\n".to_string());
+        let perms = AgentPermissions {
+            can_save: true,
+            require_confirmation: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor, perms);
+        let now = 1_700_000_100;
+        assert!(api.rename_file(0, "new.txt", false, now).is_err());
+        for bad in [
+            "../evil.txt",
+            "sub/new.txt",
+            "taken.txt",
+            "old.txt",
+            "",
+            "..",
+        ] {
+            assert!(api.rename_file(0, bad, true, now).is_err(), "{bad}");
+        }
+        assert!(old.exists());
+        let (from, to) = api.rename_file(0, "new.txt", true, now).unwrap();
+        assert_eq!(from, old);
+        assert_eq!(to, dir.join("new.txt"));
+        assert!(!old.exists() && to.exists());
+        assert_eq!(api.editor.tabs[0].path.as_deref(), Some(to.as_path()));
+        // Dirty tab refuses.
+        api.editor.tabs[0].dirty = true;
+        assert!(api.rename_file(0, "again.txt", true, now).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -400,7 +400,7 @@ impl AgentApi {
                 if p.can_control {
                     "allowed with explicit confirmation on every call".into()
                 } else {
-                    control_reason
+                    control_reason.clone()
                 },
             ),
             info(
@@ -412,10 +412,14 @@ impl AgentApi {
             ),
             info(
                 "rename_image",
-                "Rename/move an image file",
-                false,
-                false,
-                "not available to agents: file moves are user-only".into(),
+                "Rename an image file within its own directory (never overwrites)",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             info(
                 "edit_image",
@@ -664,6 +668,110 @@ impl AgentApi {
         );
         Ok((total, index))
     }
+    /// Rename one gallery image within its own directory.
+    /// `new_name` must be a plain basename, the target must not
+    /// exist, and confirmation is required on every call.
+    /// Returns `(old, new)` paths so the host can issue an undo
+    /// that renames back. The gallery entry is updated in
+    /// place; selection and view state are untouched.
+    pub fn rename_image(
+        &mut self,
+        index: usize,
+        new_name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "rename_image",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "rename_image",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "rename_image", detail, false, "no state changed");
+            err
+        };
+        if !valid_basename(new_name) {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: not a plain file name"),
+                "invalid new_name: must be a plain file name (no separators or illegal characters)"
+                    .into(),
+            ));
+        }
+        let Some(old) = self.gallery.paths.get(index).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no image {index}"),
+                format!("no image with index {index}"),
+            ));
+        };
+        let new = old.with_file_name(new_name);
+        if new == old {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: same name"),
+                "new_name is the current file name".into(),
+            ));
+        }
+        if new.exists() {
+            return Err(refuse(
+                self,
+                format!("refused rename of image {index}: target exists"),
+                "target file already exists; rename never overwrites".into(),
+            ));
+        }
+        if let Err(e) = std::fs::rename(&old, &new) {
+            return Err(refuse(
+                self,
+                format!("rename of image {index} failed"),
+                format!("rename failed: {e}"),
+            ));
+        }
+        self.gallery.paths[index] = new.clone();
+        self.log(
+            now,
+            "rename_image",
+            format!(
+                "renamed image {index} {:?} to {:?}",
+                old.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                new_name
+            ),
+            true,
+            "rename back to undo",
+        );
+        Ok((old, new))
+    }
+}
+
+/// Plain-basename check for rename: non-empty, no separators
+/// or Windows-illegal characters, not `.`/`..`, no trailing
+/// dot/space (Windows would strip them silently).
+fn valid_basename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
 }
 
 #[cfg(test)]
@@ -826,5 +934,33 @@ mod tests {
         assert!(!find("delete_image").allowed);
         assert!(!find("edit_image").allowed);
         assert!(!find("read_pixels").allowed);
+    }
+
+    #[test]
+    fn rename_image_basename_only_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("img1.jpg");
+        std::fs::write(&old, b"jpeg").unwrap();
+        std::fs::write(dir.join("taken.jpg"), b"keep").unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Gallery::new(vec![old.clone()], 0), perms);
+        let now = 1_700_000_100;
+        assert!(api.rename_image(0, "new.jpg", false, now).is_err());
+        for bad in ["../evil.jpg", "sub/new.jpg", "taken.jpg", "img1.jpg", ""] {
+            assert!(api.rename_image(0, bad, true, now).is_err(), "{bad}");
+        }
+        assert!(api.rename_image(9, "new.jpg", true, now).is_err());
+        let (from, to) = api.rename_image(0, "new.jpg", true, now).unwrap();
+        assert_eq!(from, old);
+        assert_eq!(to, dir.join("new.jpg"));
+        assert!(!old.exists() && to.exists());
+        assert_eq!(api.gallery.paths[0], to);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

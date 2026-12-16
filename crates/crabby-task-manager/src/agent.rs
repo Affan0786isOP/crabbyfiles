@@ -24,8 +24,10 @@
 //!   name (case-sensitive), so a reused pid or a name-only
 //!   guess cannot kill the wrong process. PID 0/1, kernel
 //!   threads (ppid 0) and the task manager itself are refused
-//!   before the OS is asked. There is no kill-by-name,
-//!   kill-all, suspend/resume or priority verb.
+//!   before the OS is asked. `suspend_process` (SIGSTOP) shares
+//!   the same grant, confirmation and exact pid+name check;
+//!   resuming (SIGCONT) is its undo, not a separate verb.
+//!   There is no kill-by-name, kill-all or priority verb.
 //! - Audit details carry pid, process name and signal. Command
 //!   lines are never written to the audit.
 //!
@@ -439,7 +441,7 @@ impl AgentApi {
                 "End one process by exact pid+name (SIGTERM/SIGKILL)",
                 p.can_kill,
                 true,
-                kill_reason,
+                kill_reason.clone(),
             ),
             info(
                 "kill_by_name",
@@ -457,10 +459,10 @@ impl AgentApi {
             ),
             info(
                 "suspend_process",
-                "Suspend/resume a process",
-                false,
-                false,
-                "not available to agents: no suspend machinery in this app".into(),
+                "Suspend one process by exact pid+name (SIGSTOP; undo resumes with SIGCONT)",
+                p.can_kill,
+                true,
+                kill_reason,
             ),
             info(
                 "set_priority",
@@ -534,21 +536,81 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<String, String> {
+        if matches!(signal, KillSignal::Stop | KillSignal::Cont) {
+            return Err(
+                "kill_process takes SIGTERM/SIGKILL; use suspend_process to suspend".into(),
+            );
+        }
+        self.signal_process("kill_process", pid, expected_name, signal, confirmed, now)
+    }
+
+    /// Suspend one process (SIGSTOP). Same gate as
+    /// [`Self::kill_process`]: `can_kill`, explicit confirmation
+    /// on every call, exact `(pid, expected_name)` in the latest
+    /// snapshot. Undoable by resuming (SIGCONT) via
+    /// [`Self::resume_process`], which the bus wires as this
+    /// verb's undo token; there is no standalone resume verb.
+    pub fn suspend_process(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.signal_process(
+            "suspend_process",
+            pid,
+            expected_name,
+            KillSignal::Stop,
+            confirmed,
+            now,
+        )
+    }
+
+    /// Resume a suspended process (SIGCONT). Not a catalog verb:
+    /// it exists so the bus can undo `suspend_process` with the
+    /// same exact pid+name check. Still gated and audited.
+    pub fn resume_process(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.signal_process(
+            "resume_process",
+            pid,
+            expected_name,
+            KillSignal::Cont,
+            confirmed,
+            now,
+        )
+    }
+
+    fn signal_process(
+        &mut self,
+        action: &str,
+        pid: u32,
+        expected_name: &str,
+        signal: KillSignal,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
         if !self.permissions.can_kill {
             self.log(
                 now,
-                "kill_process",
-                format!("refused kill of pid {pid}: no kill permission"),
+                action,
+                format!("refused {action} of pid {pid}: no kill permission"),
                 false,
                 "no state changed",
             );
-            return Err("permission denied: agent may not kill processes".into());
+            return Err("permission denied: agent may not signal processes".into());
         }
         if !confirmed {
             self.log(
                 now,
-                "kill_process",
-                format!("refused kill of pid {pid}: confirmation required"),
+                action,
+                format!("refused {action} of pid {pid}: confirmation required"),
                 false,
                 "no state changed",
             );
@@ -559,49 +621,57 @@ impl AgentApi {
             self.rows = self.tracker.update(&self.snapshot, 1.0);
         }
         let refuse = |api: &mut Self, detail: String, err: String| {
-            api.log(now, "kill_process", detail, false, "no state changed");
+            api.log(now, action, detail, false, "no state changed");
             err
         };
         if let Err(e) = kill_guard(pid, self.self_pid) {
-            return Err(refuse(self, format!("refused kill of pid {pid}: {e}"), e));
+            return Err(refuse(
+                self,
+                format!("refused {action} of pid {pid}: {e}"),
+                e,
+            ));
         }
         let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
             return Err(refuse(
                 self,
-                format!("refused kill of pid {pid}: not in latest snapshot"),
+                format!("refused {action} of pid {pid}: not in latest snapshot"),
                 format!("no process with pid {pid} in the latest snapshot; refresh and retry"),
             ));
         };
         if row.proc.name != expected_name {
             // Do not echo the actual name back into the error:
-            // the caller must already know it to kill.
+            // the caller must already know it to signal.
             return Err(refuse(
                 self,
-                format!("refused kill of pid {pid}: name mismatch"),
+                format!("refused {action} of pid {pid}: name mismatch"),
                 format!("pid {pid} does not have the expected name; refresh and retry"),
             ));
         }
         if row.proc.ppid == 0 {
             return Err(refuse(
                 self,
-                format!("refused kill of pid {pid} {expected_name:?}: kernel thread"),
-                format!("refusing to end pid {pid} (kernel thread)"),
+                format!("refused {action} of pid {pid} {expected_name:?}: kernel thread"),
+                format!("refusing to signal pid {pid} (kernel thread)"),
             ));
         }
         match (self.killer)(pid, signal) {
             Ok(msg) => {
                 self.log(
                     now,
-                    "kill_process",
+                    action,
                     format!("sent {} to pid {pid} {expected_name:?}", signal.label()),
                     true,
-                    "a killed process cannot be unkilled; restart it to undo",
+                    match signal {
+                        KillSignal::Stop => "resume the process (SIGCONT) to undo",
+                        KillSignal::Cont => "suspend the process (SIGSTOP) to undo",
+                        _ => "a killed process cannot be unkilled; restart it to undo",
+                    },
                 );
                 Ok(msg)
             }
             Err(e) => Err(refuse(
                 self,
-                format!("kill of pid {pid} {expected_name:?} failed"),
+                format!("{action} of pid {pid} {expected_name:?} failed"),
                 e,
             )),
         }
@@ -784,5 +854,46 @@ mod tests {
         assert!(!find("kill_process").allowed && find("kill_process").requires_confirmation);
         assert!(!find("kill_by_name").allowed);
         assert!(!find("start_process").allowed);
+    }
+
+    #[test]
+    fn suspend_and_resume_share_kill_gate_and_exact_name() {
+        use std::sync::Mutex;
+        let signals: std::sync::Arc<Mutex<Vec<(u32, KillSignal)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&signals);
+        let perms = AgentPermissions {
+            can_kill: true,
+            require_confirmation: false, // suspend must still confirm
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_killer(Box::new(move |pid, signal| {
+                recorded.lock().unwrap().push((pid, signal));
+                Ok(format!("sent {} to {pid}", signal.label()))
+            }));
+        let now = 1_700_000_100;
+        assert!(api
+            .suspend_process(4242, "crabbyfiles", false, now)
+            .is_err());
+        assert!(api.suspend_process(4242, "bash", true, now).is_err());
+        assert!(api.suspend_process(1, "init", true, now).is_err());
+        // kill_process refuses suspend/resume signals.
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Stop, true, now)
+            .is_err());
+        assert!(signals.lock().unwrap().is_empty());
+        api.suspend_process(4242, "crabbyfiles", true, now).unwrap();
+        api.resume_process(4242, "crabbyfiles", true, now).unwrap();
+        assert_eq!(
+            *signals.lock().unwrap(),
+            vec![(4242, KillSignal::Stop), (4242, KillSignal::Cont)]
+        );
+        // Without the grant both refuse.
+        let mut denied = AgentApi::new(snapshot(), AgentPermissions::default());
+        assert!(denied
+            .suspend_process(4242, "crabbyfiles", true, now)
+            .is_err());
     }
 }
