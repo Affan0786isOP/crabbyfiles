@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Install Crabby Linux (prototype)
+GenericName=Installer
+Comment=Calamares-style installer prototype (dry-run only, no disk writes)
+Exec=crabby-installer
+Icon=crabbyfiles
+Terminal=false
+Categories=System;Utility;
+Keywords=crabby;installer;setup;first boot;persistence;
+StartupNotify=true
+StartupWMClass=crabby-installer

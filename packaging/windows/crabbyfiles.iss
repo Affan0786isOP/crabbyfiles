@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-agent -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-installer -p crabby-agent -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -113,6 +113,7 @@ Name: "tools\security"; Description: "Crabby Security Center: Protection-status 
 Name: "tools\services"; Description: "Crabby Services: Service manager"; Types: full
 Name: "tools\store"; Description: "Crabby Store: Crabby suite app catalog and updater"; Types: full
 Name: "tools\task_manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
+Name: "tools\installer"; Description: "Crabby Installer: Calamares-style distro installer prototype and first-boot wizard (dry-run only)"; Types: full
 Name: "tools\agent"; Description: "Crabby Agent: Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)"; Types: full
 Name: "tools\agent_mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
 ; The shell layer is opt-in only: in no Type (so unchecked by
@@ -160,6 +161,7 @@ Source: "{#RepoRoot}\target\release\crabby-security.exe"; DestDir: "{app}"; Flag
 Source: "{#RepoRoot}\target\release\crabby-services.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\services
 Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\store
 Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task_manager
+Source: "{#RepoRoot}\target\release\crabby-installer.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\installer
 Source: "{#RepoRoot}\target\release\crabby-agent.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent
 Source: "{#RepoRoot}\target\release\crabby-agent-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent_mcp
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
@@ -277,6 +279,7 @@ begin
     RemoveIfDeselected('tools\services', 'crabby-services.exe', 'Crabby Services');
     RemoveIfDeselected('tools\store', 'crabby-store.exe', 'Crabby Store');
     RemoveIfDeselected('tools\task_manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
+    RemoveIfDeselected('tools\installer', 'crabby-installer.exe', 'Crabby Installer');
     RemoveIfDeselected('tools\agent', 'crabby-agent.exe', 'Crabby Agent');
     RemoveIfDeselected('tools\agent_mcp', 'crabby-agent-mcp.exe', 'Crabby Agent MCP');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');

@@ -1,14 +1,20 @@
 # Crabby Linux live persistence — design (not yet enabled)
 
-Status: **design only.** The prototype ISO is non-persistent today:
-every live boot is a first boot, the first-boot wizard shows each
-time, and nothing the user does is saved. This document fixes the
-decisions an implementation must follow; nothing here is wired
-into `build-iso.sh` yet, and the boot menu must not claim
-otherwise. The read-only checker
-`packaging/distro/check-persistence.py` validates a proposed
-`persistence.conf` against the rules below so the design is
-testable before any destructive setup tool exists.
+Status: **enable design implemented in prototype; destructive
+setup still design only / refused.** The default boot entry is
+non-persistent. The boot-menu hook now derives the opt-in
+"Crabby Linux (persistent, home-only, LUKS)" GRUB/isolinux entry
+below (guarded, idempotent, fixture-tested in
+`validate-distro.sh`), and the plan/validation logic lives in
+`crates/crabby-installer/src/persistence.rs` with
+`crabby-persistence-setup` in the ISO printing the plan and
+refusing setup (no `--yes`). Creating/formatting the partition
+remains disabled until the test plan at the bottom passes; the
+boot menu must not claim persistence works before a
+`persistence` partition actually exists. The read-only checker
+`packaging/distro/check-persistence.py` (and its Rust twin
+`crabby-installer --check-persistence`) validates a proposed
+`persistence.conf` against the rules below.
 
 ## Mechanism: Debian live-boot persistence
 
@@ -60,7 +66,7 @@ the saved home. Therefore:
 - Swap: none on the persistence partition (hibernation with a
   live overlay is out of scope); zram only if added later.
 
-## Setup tool (future, destructive — gated)
+## Setup tool (destructive — gated, refused in prototype)
 
 Creating the partition is destructive, so it is a separate,
 explicit tool, not a first-boot side effect:

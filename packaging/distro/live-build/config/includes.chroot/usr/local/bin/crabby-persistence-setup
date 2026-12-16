@@ -1,0 +1,38 @@
+#!/bin/sh
+# Crabby Linux live-persistence setup (prototype, gated).
+# Design: packaging/distro/PERSISTENCE.md — opt-in, home-only
+# union, LUKS by default, typed-device confirmation, never the
+# boot medium, no --yes.
+#
+# This prototype wrapper only prints the plan and checks a
+# proposed persistence.conf. It REFUSES the destructive step:
+# creating/formatting the persistence partition stays disabled
+# until the QEMU two-boot and real-USB gates pass. There is no
+# flag that enables it.
+set -u
+case "${1:-}" in
+  --check)
+    if command -v crabby-installer >/dev/null 2>&1; then
+      if [ -n "${2:-}" ]; then
+        exec crabby-installer --check-persistence "$2"
+      fi
+      exec crabby-installer --check-persistence
+    fi
+    echo "crabby-installer not found" >&2
+    exit 1
+    ;;
+  --plan|"")
+    if command -v crabby-installer >/dev/null 2>&1; then
+      crabby-installer --persistence-plan
+    else
+      echo "persistence: home-only union (/home/crabby union), LUKS by default, opt-in boot entry"
+    fi
+    echo "setup: REFUSED in this prototype (dry-run only; see PERSISTENCE.md gates)"
+    exit 0
+    ;;
+  *)
+    echo "usage: crabby-persistence-setup [--plan | --check [persistence.conf]]" >&2
+    echo "destructive setup is refused in this prototype; there is no --yes" >&2
+    exit 2
+    ;;
+esac

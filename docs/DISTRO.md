@@ -174,7 +174,7 @@ confirmation dialog are opaque in Light, Dark and Glass. Screenshots:
 ## Suite integration (2026-12-15)
 
 The ISO profile now ships the full suite, not just CrabbyFiles +
-Shell: `packaging/suite-apps.tsv` (36 binaries; the single catalog
+Shell: `packaging/suite-apps.tsv` (37 binaries; the single catalog
 every installer reads, no distro-local manifest) drives the cargo
 build, binary install, and generated `.desktop` launcher registration
 in `build-iso.sh`; `validate-distro.sh` fails if a `crabby-*` binary
@@ -200,7 +200,7 @@ shell-layer/preview apps (Launcher, Notifications, Quick Settings,
 Search, Widgets, Login, Lock, Window Management, all `NoDisplay`).
 Staging is extracted to `packaging/distro/stage-suite.sh`, shared by
 `build-iso.sh` and the validator's dry-run staging test (stub
-binaries in, 36 binaries + desktop entries + mirrored mimeapps out;
+binaries in, 37 binaries + desktop entries + mirrored mimeapps out;
 a missing binary fails loudly). The validator also checks every
 claimed MimeType has a suite default (editor source types added),
 no xterm/Firefox in the package list (xterm removed — Crabby
@@ -255,3 +255,31 @@ run.
   with a confirmed `timedatectl` apply attempt. Choice rows keep
   full option lists; the segmented UI renders a sliding
   4-window (`choice_window`) instead of truncating candidates.
+
+## Installer / persistence / first-boot prototype (2026-12-16, branch)
+
+`crates/crabby-installer` (catalog row `installer`, tools/
+NoDisplay; suite 36 -> 37 binaries) is a Calamares-style GUI
+installer prototype on the own UI engine: Welcome/language +
+requirements, Location, Keyboard, Partitions (erase/alongside/
+manual, layout computation, boot-medium refusal, LUKS/separate
+home/swap options), Users (validation, password strength,
+autologin guard), Summary (erase acknowledgement), Install
+(Calamares-named job plan, destructive jobs flagged, progress
+simulation), Finished. **Dry-run only**: `execute_real` refuses;
+demo disks/requirements are labelled. The live session shows an
+"Install Crabby Linux (prototype)" entry.
+
+Persistence enable design is implemented as code + boot wiring,
+still not destructive: the boot-menu hook derives an opt-in
+"Crabby Linux (persistent, home-only, LUKS)" GRUB/isolinux entry
+(default entry unchanged, idempotent, fixture-tested);
+`crabby-persistence-setup` prints the gated plan and refuses
+setup (no `--yes`); the Rust conf checker twins
+`check-persistence.py`. First-boot is now the OS-level OOBE
+(`crabby-installer --first-boot`: appearance, defaults, privacy
+with telemetry locked off and agent access deny-by-default,
+updates), preferred by the `crabby-first-boot` hook with the
+CrabbyFiles wizard as fallback, once per home as before.
+Detail, screenshots, tests and real-install gates:
+`docs/DISTRO_INSTALLER.md`.

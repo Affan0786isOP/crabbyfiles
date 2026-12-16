@@ -41,4 +41,48 @@ for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
     cat "$grub_cfg"
   } > "$tmp" 2>/dev/null && mv "$tmp" "$grub_cfg" || rm -f "$tmp"
 done
+
+# Opt-in persistent boot entry (packaging/distro/PERSISTENCE.md):
+# the default entry stays non-persistent; this separate entry adds
+# home-only live-boot persistence, LUKS by default because the
+# live session autologins. Derived from the first live entry's
+# kernel/initrd lines so it tracks live-build's paths; guarded
+# and idempotent, a no-op when no live entry is found. It never
+# adds crabby.smoke, and the default entry is never modified.
+for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
+  [ -f "$grub_cfg" ] || continue
+  grep -q 'Crabby Linux (persistent' "$grub_cfg" 2>/dev/null && continue
+  linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
+  [ -n "$linux_line" ] || continue
+  case "$linux_line" in *boot=live*) ;; *) continue ;; esac
+  case "$linux_line" in *persistence*) continue ;; esac
+  initrd_line=$(grep -m1 -E '^[[:space:]]*initrd[[:space:]]' "$grub_cfg" 2>/dev/null) || initrd_line=""
+  {
+    echo ''
+    echo '# Crabby persistence (0910-crabby-boot-menu hook, opt-in)'
+    echo 'menuentry "Crabby Linux (persistent, home-only, LUKS)" {'
+    echo "$linux_line persistence persistence-encryption=luks"
+    [ -n "$initrd_line" ] && echo "$initrd_line"
+    echo '}'
+  } >> "$grub_cfg" 2>/dev/null || true
+done
+
+# isolinux (BIOS) equivalent: a persistent label derived from the
+# first live label's kernel/append lines.
+for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
+  [ -f "$cfg" ] || continue
+  grep -q 'label crabby-persistent' "$cfg" 2>/dev/null && continue
+  kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
+  append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue
+  [ -n "$kernel_line" ] && [ -n "$append_line" ] || continue
+  case "$append_line" in *boot=live*) ;; *) continue ;; esac
+  case "$append_line" in *persistence*) continue ;; esac
+  {
+    echo ''
+    echo 'label crabby-persistent'
+    echo '  menu label Crabby Linux (persistent, home-only, LUKS)'
+    echo "$kernel_line"
+    echo "$append_line persistence persistence-encryption=luks"
+  } >> "$cfg" 2>/dev/null || true
+done
 exit 0

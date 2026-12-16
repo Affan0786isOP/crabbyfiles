@@ -16,7 +16,14 @@
 #  - boot-smoke unit/script gated on crabby.smoke=1 only; the
 #    normal bootappend never carries smoke/persistence flags
 #  - persistence design checker accepts the template and rejects
-#    full-root/bind/outside-home confs (design only, not enabled)
+#    full-root/bind/outside-home confs; opt-in persistent boot
+#    entry (LUKS, home-only) is added by the boot-menu hook while
+#    the default entry stays non-persistent; the setup wrapper
+#    refuses the destructive step (dry-run prototype)
+#  - installer prototype ships in the catalog (NoDisplay) with a
+#    visible live-session "Install Crabby Linux" entry; the
+#    first-boot hook prefers crabby-installer --first-boot and
+#    falls back to the CrabbyFiles wizard
 #  - dry-run staging: stage-suite.sh with stub binaries produces
 #    every binary + .desktop entry exactly as build-iso.sh will,
 #    refuses a partial suite, and the first-boot hook runs once
@@ -117,6 +124,8 @@ for f in \
   "$CFG/includes.chroot/etc/xdg/autostart/crabby-first-boot.desktop" \
   "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
   "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
+  "$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup" \
+  "$CFG/includes.chroot/usr/share/applications/crabby-installer-live.desktop" \
   "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
   "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
   "$CFG/includes.binary/isolinux/splash.png" \
@@ -146,6 +155,16 @@ if grep -RqsE 'Exec=(crabby-login|crabby-lock|crabby-wm)( |$)' \
 fi
 awk -F'\t' '$2 ~ /^crabby-(login|lock|wm)$/ && $7 != "true" {bad=1} END {exit bad}' \
   "$MANIFEST" || err "crabby-login/lock/wm must stay NoDisplay previews"
+# Installer prototype: catalogued NoDisplay (like the agent tools);
+# the live session gets a separate visible entry, honestly labelled.
+awk -F'\t' '$2 == "crabby-installer" && $7 == "true" {found=1} END {exit !found}' \
+  "$MANIFEST" || err "crabby-installer must be a NoDisplay catalog row"
+grep -qx 'Exec=crabby-installer' \
+  "$CFG/includes.chroot/usr/share/applications/crabby-installer-live.desktop" \
+  || err "live installer desktop entry does not Exec crabby-installer"
+grep -q 'prototype' \
+  "$CFG/includes.chroot/usr/share/applications/crabby-installer-live.desktop" \
+  || err "live installer desktop entry must say prototype"
 
 # --- shell syntax ---
 for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suite.sh" \
@@ -153,6 +172,7 @@ for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suit
          "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
          "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
          "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
+         "$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup" \
          "$CFG"/hooks/normal/*.hook.*; do
   sh -n "$f" || err "shell syntax: $f"
 done
@@ -222,20 +242,31 @@ cat > "$STAGE_TMP/stubbin/crabbyfiles" <<'EOS'
 #!/bin/sh
 echo "wizard=$CRABBY_WIZARD" >> "$HOME/first-boot-runs"
 EOS
-chmod 755 "$STAGE_TMP/stubbin/crabbyfiles"
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabbyfiles" "$STAGE_TMP/stubbin/crabby-installer"
 FB="$CFG/includes.chroot/usr/local/bin/crabby-first-boot"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
 sleep 1
 RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
 [ "$RUNS" = "1" ] || err "first-boot ran $RUNS times, want exactly 1"
+grep -qx 'installer --first-boot' "$STAGE_TMP/home/first-boot-runs" \
+  || err "first-boot did not prefer crabby-installer --first-boot"
+# Fallback: without the installer binary, the CrabbyFiles wizard runs.
+rm "$STAGE_TMP/stubbin/crabby-installer" "$STAGE_TMP/home/first-boot-runs"
+rm -rf "$STAGE_TMP/home/.config"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
+sleep 1
 grep -qx 'wizard=1' "$STAGE_TMP/home/first-boot-runs" \
-  || err "first-boot did not launch the wizard (CRABBY_WIZARD=1)"
+  || err "first-boot fallback did not launch the wizard (CRABBY_WIZARD=1)"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_FIRST_BOOT=0 sh "$FB"
 sleep 1
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "CRABBY_FIRST_BOOT=0 opt-out ignored"
-echo "first-boot: once per home, wizard flag set, opt-out honored"
+echo "first-boot: once per home, installer wizard preferred, fallback + opt-out honored"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
@@ -257,9 +288,9 @@ GRUB_TMP=$(mktemp -d)
 mkdir -p "$GRUB_TMP/boot/grub/themes/crabby" "$GRUB_TMP/isolinux"
 cp "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
    "$GRUB_TMP/boot/grub/themes/crabby/"
-printf 'set timeout=5\nmenuentry "Debian GNU/Linux live" { linux /live/vmlinuz boot=live }\n' \
+printf 'set timeout=5\nmenuentry "Debian GNU/Linux live" {\n  linux /live/vmlinuz boot=live components hostname=crabby username=crabby\n  initrd /live/initrd.img\n}\n' \
   > "$GRUB_TMP/boot/grub/grub.cfg"
-printf 'menu title Debian\n' > "$GRUB_TMP/isolinux/live.cfg"
+printf 'menu title Debian\nlabel live\n  kernel /live/vmlinuz\n  append boot=live components hostname=crabby username=crabby\n' > "$GRUB_TMP/isolinux/live.cfg"
 (cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
   && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
 grep -qx 'set theme=/boot/grub/themes/crabby/theme.txt' "$GRUB_TMP/boot/grub/grub.cfg" \
@@ -268,6 +299,21 @@ grep -qx 'set theme=/boot/grub/themes/crabby/theme.txt' "$GRUB_TMP/boot/grub/gru
   || err "boot-menu hook is not idempotent (theme wired twice)"
 grep -q 'Crabby Linux (prototype, based on Debian) live' "$GRUB_TMP/boot/grub/grub.cfg" \
   || err "boot-menu hook did not rebrand GRUB menu entry"
+# Opt-in persistent entry: exactly one, LUKS + home-only wording,
+# derived kernel line; the default entry stays non-persistent.
+grep -qx 'menuentry "Crabby Linux (persistent, home-only, LUKS)" {' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu hook did not add the persistent GRUB entry"
+[ "$(grep -c 'Crabby Linux (persistent' "$GRUB_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "persistent GRUB entry duplicated (hook not idempotent)"
+grep -q 'linux /live/vmlinuz boot=live components hostname=crabby username=crabby persistence persistence-encryption=luks' \
+  "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "persistent GRUB entry lacks persistence LUKS params"
+[ "$(grep -c 'persistence' "$GRUB_TMP/boot/grub/grub.cfg")" = "2" ] \
+  || err "persistence leaked onto the default GRUB entry"
+grep -qx 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg" \
+  || err "boot-menu hook did not add the persistent isolinux label"
+[ "$(grep -c 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
+  || err "persistent isolinux label duplicated (hook not idempotent)"
 # Without the theme file the hook must be a harmless no-op.
 rm -rf "$GRUB_TMP/boot/grub/themes"
 printf 'menuentry "Debian GNU/Linux live" { }\n' > "$GRUB_TMP/boot/grub/grub.cfg"
@@ -275,8 +321,11 @@ printf 'menuentry "Debian GNU/Linux live" { }\n' > "$GRUB_TMP/boot/grub/grub.cfg
 if grep -q 'set theme=' "$GRUB_TMP/boot/grub/grub.cfg"; then
   err "boot-menu hook wired a theme that does not exist"
 fi
+if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
+  err "boot-menu hook added persistence without a live entry to derive from"
+fi
 rm -rf "$GRUB_TMP"
-echo "grub hook: wires theme once, rebrands, no-op without theme"
+echo "grub hook: wires theme once, rebrands, opt-in persistent entry once, no-op without theme/live entry"
 
 # --- boot smoke: gated, wired, never on the normal boot line ---
 grep -qx 'ConditionKernelCommandLine=crabby.smoke=1' \
@@ -320,7 +369,13 @@ python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/good.conf" >/dev/null \
 rm -rf "$PERSIST_TMP"
 grep -q 'design only' "$DISTRO/PERSISTENCE.md" \
   || err "PERSISTENCE.md must state it is design only (not enabled)"
-echo "persistence: home-only template ok, root/bind/outside-home rejected"
+PERSIST_SETUP="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
+sh "$PERSIST_SETUP" --plan | grep -q 'REFUSED' \
+  || err "persistence setup wrapper does not refuse the destructive step"
+if sh "$PERSIST_SETUP" --yes >/dev/null 2>&1; then
+  err "persistence setup wrapper accepted --yes (must not exist)"
+fi
+echo "persistence: home-only template ok, root/bind/outside-home rejected, setup refused (dry-run)"
 
 if [ "$FAIL" != 0 ]; then echo "validate-distro: FAILED" >&2; exit 1; fi
 echo "validate-distro: OK"

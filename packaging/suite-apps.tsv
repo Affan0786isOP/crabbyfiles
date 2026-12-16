@@ -53,6 +53,7 @@ security	crabby-security	Crabby Security Center	tools	System;Security;Utility;	P
 services	crabby-services	Crabby Services	tools	System;Utility;	Service manager	false	Service Manager		services;systemd;daemons;		crabby-services	false
 store	crabby-store	Crabby Store	tools	System;PackageManager;Utility;	Crabby suite app catalog and updater	false	App Store		store;apps;updates;install;		crabby-store	false
 task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;Utility;	CPU, memory and process manager	false	Task Manager		tasks;processes;cpu;memory;		crabby-task-manager	false
+installer	crabby-installer	Crabby Installer	tools	System;Utility;	Calamares-style distro installer prototype and first-boot wizard (dry-run only)	true	Installer		installer;setup;first boot;persistence;		crabby-installer	false
 agent	crabby-agent	Crabby Agent	tools	System;Utility;	Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)	true	Agent CLI		agent;automation;actions;		crabby-agent	true
 agent-mcp	crabby-agent-mcp	Crabby Agent MCP	tools	System;Utility;	MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)	true	MCP Server		mcp;agent;automation;		crabby-agent	true
 shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)	false	Desktop Shell		shell;taskbar;launcher;start menu;		crabby-shell	false

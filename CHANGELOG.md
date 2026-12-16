@@ -30,6 +30,18 @@ version (currently 0.1.3, pre-release).
   `crates/core/src/archive.rs`).
 
 ### Added
+- **Distro installer prototype, persistence enable design,
+  first-boot wizard** (`crates/crabby-installer`, catalog tools/
+  NoDisplay, suite 37 binaries): Calamares-style GUI steps and
+  job plan on the own UI engine, **dry-run only** (`execute_real`
+  refuses, demo data labelled); opt-in home-only LUKS persistent
+  boot entry derived by the boot-menu hook with the default entry
+  unchanged and `crabby-persistence-setup` refusing destructive
+  setup; OS-level first-boot OOBE preferred by the first-boot
+  hook with the CrabbyFiles wizard as fallback. See
+  `docs/DISTRO_INSTALLER.md`.
+
+### Added
 - **Explorer depth: grid thumbnails, preview handlers, network
   depth.** Grid view now renders real image/PDF thumbnails through
   the existing async thumbnail workers (icon fallback while loading

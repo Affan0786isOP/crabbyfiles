@@ -31,6 +31,7 @@ members = [
     "crates/crabby-store",
     "crates/crabby-text-editor",
     "crates/crabby-image-viewer",
+    "crates/crabby-installer",
     "crates/crabby-calculator",
     "crates/crabby-clock",
     "crates/crabby-paint",
