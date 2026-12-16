@@ -4,24 +4,35 @@
 //! notification privacy and avatar initials, plus the shared
 //! clock/date helpers in [`time`].
 //!
-//! SECURITY BOUNDARY (read before integrating): this crate does
-//! NOT handle, store or verify real passwords or PINs, and it
-//! neither logs anyone in nor locks any session.
-//! [`CredentialEntry`] deliberately tracks only the *length* of
-//! what was typed so previews can draw masked dots; characters are
-//! validated for class and discarded at the input boundary. There
-//! is no password buffer, hash, file or log anywhere in this
-//! crate. Real verification belongs to the operating system's
-//! authentication stack (greetd/PAM on Linux, Winlogon credential
-//! providers on Windows, loginwindow on macOS) behind a future
-//! backend trait that owns the secure buffer; see
-//! `docs/LOGIN_LOCK_INTEGRATION.md` for the production design and
-//! why no credential code may be added here without design review.
+//! SECURITY BOUNDARY (read before integrating): with default
+//! features this crate does NOT handle, store or verify real
+//! passwords or PINs, and it neither logs anyone in nor locks
+//! any session. [`CredentialEntry`] deliberately tracks only the
+//! *length* of what was typed so previews can draw masked dots;
+//! characters are validated for class and discarded at the input
+//! boundary. There is no password buffer, hash, file or log in
+//! the default build.
+//!
+//! Two design-implementation subsets sit beside that model,
+//! neither wired into the preview binaries:
+//! - [`session_lock`]: the fail-closed ext-session-lock policy
+//!   machine (when a lock may be claimed / unlock may be sent).
+//!   No protocol or credential code.
+//! - `greetd` (default-off `greetd-ipc` feature, no shipped
+//!   binary enables it): greetd IPC framing/codec, the PAM
+//!   conversation state machine and a Unix-socket transport.
+//!   Verification is PAM inside greetd; the module only relays
+//!   prompts/answers. See its module docs and
+//!   `docs/LOGIN_LOCK_INTEGRATION.md` for the review gates that
+//!   still stand before a greeter binary may enable it.
 //!
 //! Pure Rust, zero dependencies. All state machines take `now`
 //! (Unix seconds) as a parameter so lockout timing is
 //! deterministic in tests.
 
+#[cfg(feature = "greetd-ipc")]
+pub mod greetd;
+pub mod session_lock;
 pub mod time;
 
 // ---------- avatar initials ----------
