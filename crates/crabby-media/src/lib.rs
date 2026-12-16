@@ -13,10 +13,11 @@
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
 //!   language/forced/HI flags, track selection.
-//! - [`decoder`] / [`flac`] / [`mp3`]: pure-Rust decoding. WAV/PCM
-//!   and FLAC decode to f32 PCM with sample-accurate seek; MP3 is
-//!   frame-indexed (exact duration/seek map) but not synthesized
-//!   yet, and says so.
+//! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`]: pure-Rust
+//!   decoding. WAV/PCM and FLAC decode to f32 PCM with
+//!   sample-accurate seek; MP3 and Ogg Vorbis/Opus are
+//!   demuxed/indexed (exact duration/seek map/tags) but not
+//!   synthesized yet, and say so precisely.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -38,6 +39,7 @@ pub mod demo;
 pub mod flac;
 pub mod library;
 pub mod mp3;
+pub mod ogg;
 pub mod output;
 pub mod player;
 pub mod playlist;

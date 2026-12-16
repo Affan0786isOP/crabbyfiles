@@ -25,6 +25,14 @@ pub struct FrameHeader {
     pub sample_rate: u32,
     pub padding: bool,
     pub channels: u16,
+    /// 0 stereo, 1 joint stereo, 2 dual channel, 3 mono.
+    pub channel_mode: u8,
+    /// Mode extension (joint-stereo intensity/MS flags).
+    pub mode_extension: u8,
+    /// CRC-16 present after the header.
+    pub crc_protected: bool,
+    /// 0 none, 1 50/15us, 3 CCITT J.17.
+    pub emphasis: u8,
     pub frame_len: usize,
     pub samples_per_frame: u32,
 }
@@ -82,6 +90,7 @@ pub fn parse_frame_header(b: &[u8]) -> Option<FrameHeader> {
         MpegVersion::V25 => [11025, 12000, 8000][rate_idx],
     };
     let padding = b[2] & 0x02 != 0;
+    let crc_protected = b[1] & 0x01 == 0;
     let channel_mode = (b[3] >> 6) & 0x03;
     let channels = if channel_mode == 3 { 1 } else { 2 };
     let samples_per_frame = match layer {
@@ -119,6 +128,10 @@ pub fn parse_frame_header(b: &[u8]) -> Option<FrameHeader> {
         sample_rate,
         padding,
         channels,
+        channel_mode,
+        mode_extension: (b[3] >> 4) & 0x03,
+        crc_protected,
+        emphasis: b[3] & 0x03,
         frame_len,
         samples_per_frame,
     })
@@ -155,6 +168,13 @@ pub struct Mp3Index {
     /// LAME encoder delay+padding samples trimmed from the total
     /// (0 when no LAME tag). Duration/seek use the trimmed total.
     pub lame_trim_samples: u64,
+    /// VBRI declared frame count, when present instead of Xing.
+    pub vbri_frames: Option<u32>,
+    /// Xing TOC (100 bytes) for byte-offset seek estimates.
+    pub xing_toc: Option<[u8; 100]>,
+    /// First frame byte offset / audio byte length (TOC base).
+    audio_start: usize,
+    audio_len: usize,
     position: u64,
 }
 
@@ -164,7 +184,10 @@ impl Mp3Index {
         let mut frames: Vec<FrameEntry> = Vec::new();
         let mut sample: u64 = 0;
         let mut xing_frames = None;
+        let mut xing_toc = None;
+        let mut vbri_frames = None;
         let mut lame_trim_samples = 0u64;
+        let audio_start = pos;
         // Scan: trust consecutive frame lengths; resync byte-wise on
         // garbage (requires the *next* header to also parse, which
         // keeps false syncs inside payloads out of the index).
@@ -182,10 +205,12 @@ impl Mp3Index {
                 continue;
             }
             if frames.is_empty() {
-                if let Some((frames, trim)) = parse_xing(&data, pos, &header) {
+                if let Some((frames, trim, toc)) = parse_xing(&data, pos, &header) {
                     xing_frames = frames;
                     lame_trim_samples = trim;
+                    xing_toc = toc;
                 }
+                vbri_frames = parse_vbri(&data, pos);
             }
             frames.push(FrameEntry {
                 offset: pos,
@@ -211,6 +236,10 @@ impl Mp3Index {
             total_samples: sample.saturating_sub(lame_trim_samples),
             xing_frames,
             lame_trim_samples,
+            vbri_frames,
+            xing_toc,
+            audio_start,
+            audio_len: data.len().saturating_sub(audio_start),
             position: 0,
         })
     }
@@ -233,7 +262,11 @@ impl Mp3Index {
 /// Xing/Info header lives after the side information in frame 1:
 /// offset depends on version + channel mode (+ CRC). Returns
 /// (declared frame count, LAME delay+padding trim samples).
-fn parse_xing(data: &[u8], frame_at: usize, header: &FrameHeader) -> Option<(Option<u32>, u64)> {
+fn parse_xing(
+    data: &[u8],
+    frame_at: usize,
+    header: &FrameHeader,
+) -> Option<(Option<u32>, u64, Option<[u8; 100]>)> {
     if header.layer != 3 {
         return None;
     }
@@ -259,7 +292,13 @@ fn parse_xing(data: &[u8], frame_at: usize, header: &FrameHeader) -> Option<(Opt
     if flags & 2 != 0 {
         pos += 4; // byte count
     }
+    let mut toc = None;
     if flags & 4 != 0 {
+        if let Some(bytes) = data.get(pos..pos + 100) {
+            let mut table = [0u8; 100];
+            table.copy_from_slice(bytes);
+            toc = Some(table);
+        }
         pos += 100; // TOC
     }
     if flags & 8 != 0 {
@@ -275,7 +314,74 @@ fn parse_xing(data: &[u8], frame_at: usize, header: &FrameHeader) -> Option<(Opt
             trim = delay + padding;
         }
     }
-    Some((frames, trim))
+    Some((frames, trim, toc))
+}
+
+/// VBRI header (Fraunhofer) at fixed offset 36 in frame 1:
+/// "VBRI", version, delay, quality, stream bytes, stream frames.
+fn parse_vbri(data: &[u8], frame_at: usize) -> Option<u32> {
+    let at = frame_at + 36;
+    if data.get(at..at + 4)? != b"VBRI" {
+        return None;
+    }
+    Some(u32::from_be_bytes(
+        data.get(at + 14..at + 18)?.try_into().ok()?,
+    ))
+}
+
+impl Mp3Index {
+    /// (min, max, mean) bitrate kbps across indexed frames; a
+    /// spread means VBR.
+    pub fn bitrate_stats(&self) -> (u32, u32, u32) {
+        if self.frames.is_empty() {
+            return (0, 0, 0);
+        }
+        let mut min = u32::MAX;
+        let mut max = 0u32;
+        let mut sum = 0u64;
+        for frame in &self.frames {
+            min = min.min(frame.header.bitrate_kbps);
+            max = max.max(frame.header.bitrate_kbps);
+            sum += frame.header.bitrate_kbps as u64;
+        }
+        (min, max, (sum / self.frames.len() as u64) as u32)
+    }
+
+    pub fn is_vbr(&self) -> bool {
+        let (min, max, _) = self.bitrate_stats();
+        min != max
+    }
+
+    /// Byte offset estimate for a seek fraction via the Xing TOC
+    /// (linear interpolation between TOC entries), falling back
+    /// to the exact frame index when no TOC exists.
+    pub fn byte_offset_at_fraction(&self, fraction: f64) -> usize {
+        let fraction = fraction.clamp(0.0, 1.0);
+        if let Some(toc) = &self.xing_toc {
+            let scaled = fraction * 100.0;
+            let idx = (scaled as usize).min(99);
+            let lo = toc[idx] as f64 / 256.0;
+            let hi = if idx < 99 {
+                toc[idx + 1] as f64 / 256.0
+            } else {
+                1.0
+            };
+            let frac = lo + (hi - lo) * (scaled - idx as f64);
+            return self.audio_start + (frac * self.audio_len as f64) as usize;
+        }
+        let sample = (fraction * self.total_samples as f64) as u64;
+        self.frame_at_sample(sample)
+            .map(|f| f.offset)
+            .unwrap_or(self.audio_start)
+    }
+
+    pub fn synthesis_gap(&self) -> String {
+        let layer = self.frames.first().map(|f| f.header.layer).unwrap_or(3);
+        format!(
+            "MP3 (MPEG Layer {layer}) is frame-indexed (exact duration/seek map) but PCM \
+             synthesis (Huffman/IMDCT/polyphase) is not implemented yet"
+        )
+    }
 }
 
 impl Decoder for Mp3Index {
@@ -297,10 +403,13 @@ impl Decoder for Mp3Index {
         Ok(())
     }
     fn read_frames(&mut self, _out: &mut Vec<f32>, _max: usize) -> DecodeResult<usize> {
-        Err(DecodeError::Unsupported(
-            "MP3 is frame-indexed (duration/seek map) but PCM synthesis is not implemented yet"
-                .into(),
-        ))
+        Err(DecodeError::Unsupported(self.synthesis_gap()))
+    }
+    fn decodable(&self) -> bool {
+        false
+    }
+    fn unsupported_reason(&self) -> Option<String> {
+        Some(self.synthesis_gap())
     }
 }
 
@@ -371,6 +480,23 @@ mod tests {
             other => panic!("expected Unsupported, got {other:?}"),
         }
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn encoder_fixture_mp3_index() {
+        // ffmpeg 8.1.2 libmp3lame 64k, 440Hz sine 0.25s stereo.
+        let idx = Mp3Index::new(include_bytes!("../tests/fixtures/tone-mp3.mp3").to_vec()).unwrap();
+        assert_eq!(idx.format.sample_rate, 44100);
+        assert_eq!(idx.format.channels, 2);
+        assert!(idx.frame_count() >= 10, "{}", idx.frame_count());
+        let dur = idx.duration_secs().unwrap();
+        assert!((0.20..0.40).contains(&dur), "{dur}");
+        assert!(!idx.decodable());
+        assert!(idx.synthesis_gap().contains("Layer 3"));
+        let (min, max, mean) = idx.bitrate_stats();
+        assert!(min <= mean && mean <= max, "{min} {mean} {max}");
+        assert!(idx.byte_offset_at_fraction(0.5) > 0);
+        assert!(idx.byte_offset_at_fraction(0.0) <= idx.byte_offset_at_fraction(1.0));
     }
 
     #[test]

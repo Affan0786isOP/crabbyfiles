@@ -1,6 +1,7 @@
 //! Pure-Rust audio decoding: WAV/PCM and FLAC decode to interleaved
-//! f32 PCM; MP3 is frame-parsed/indexed (duration + seek map) but
-//! not synthesized yet — that limit is reported, never faked.
+//! f32 PCM; MP3 and Ogg Vorbis/Opus are parsed/indexed (exact
+//! duration, seek map, tags) but not synthesized yet — that limit
+//! is reported precisely, never faked with silence.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -18,6 +19,7 @@ use std::path::Path;
 
 use crate::flac::FlacDecoder;
 use crate::mp3::Mp3Index;
+use crate::ogg::OggIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioFormat {
@@ -82,6 +84,15 @@ pub trait Decoder: Send {
     fn position_frames(&self) -> u64;
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()>;
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize>;
+    /// True when PCM synthesis is implemented for this stream.
+    /// Indexed-only codecs (MP3, Vorbis, Opus) return false and
+    /// name the missing stage in `unsupported_reason`.
+    fn decodable(&self) -> bool {
+        true
+    }
+    fn unsupported_reason(&self) -> Option<String> {
+        None
+    }
 
     fn duration_secs(&self) -> Option<f64> {
         self.total_frames().map(|f| self.format().frames_to_secs(f))
@@ -118,9 +129,10 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(Mp3Index::new(bytes)?));
     }
     if head.starts_with(b"OggS") {
-        return Err(DecodeError::Unsupported(
-            "Ogg Vorbis/Opus decoding is not implemented yet".into(),
-        ));
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        return Ok(Box::new(OggIndex::new(bytes)?));
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
         return Err(DecodeError::Unsupported(
@@ -133,7 +145,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         ));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV and FLAC decode; MP3 is indexed only)",
+        "no decoder for {} (WAV and FLAC decode; MP3/Vorbis/Opus are indexed only)",
         path.display()
     )))
 }
@@ -158,6 +170,8 @@ pub struct AudioInfo {
     pub duration_secs: Option<f64>,
     /// True when PCM synthesis is implemented for this file.
     pub decodable: bool,
+    /// Why synthesis is unavailable, when `decodable` is false.
+    pub unsupported_reason: Option<String>,
 }
 
 pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
@@ -167,7 +181,8 @@ pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
         format: dec.format(),
         total_frames: dec.total_frames(),
         duration_secs: dec.duration_secs(),
-        decodable: dec.codec_name() != "MP3",
+        decodable: dec.decodable(),
+        unsupported_reason: dec.unsupported_reason(),
     })
 }
 

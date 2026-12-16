@@ -6,10 +6,9 @@ C/frameworks/webview, no new external dependencies — path deps into
 the existing Crabby crates only, including read-only reuse of the
 explorer's ID3v2/FLAC preview parsers (`crabby-core`).
 
-This crate is **not yet a workspace member** (own `[workspace]` root,
-same quarantine pattern as `crates/tls-rustls`), so building/testing it
-cannot perturb the shipped workspace lockfile or binary. Integration
-is a deliberate later step: add to root members + CI allowlist review.
+This crate is a workspace member; `--probe <file>` reports exact
+codec/format/duration and, for indexed-only codecs, the precise
+missing synthesis stage.
 
 ## What is real in P1
 
@@ -40,13 +39,13 @@ is a deliberate later step: add to root members + CI allowlist review.
 
 ## What is stubbed (labeled in the UI)
 
-- **Audio/video output**: no decoder, no device. `StubOutput`
-  records transport commands and labels itself
-  "Stub output - no audio device wired yet (P1)"; the now-playing
-  bar shows that label. Position advances on a clock so queue/seek/
-  repeat behavior is exercised for real, but nothing is audible and
-  the UI never claims otherwise. A real backend implements the
-  `AudioOutput` trait.
+- **Decoding**: WAV/PCM and FLAC decode to f32 PCM. MP3 is
+  frame-indexed (Xing/VBRI, LAME trim, bitrate stats, TOC seek)
+  and Ogg Vorbis/Opus are demuxed/indexed (CRC-validated pages,
+  Vorbis headers/setup structure, Opus TOC/pre-skip, tags, exact
+  granule duration) — but MP3/Vorbis/Opus PCM synthesis is not
+  implemented yet and is labeled as such everywhere; no silence
+  is faked. Video has no codec yet.
 - **Embedded subtitle extraction** (MKV/MP4 streams) and **ASS cue
   parsing**: represented in the model, not parsed yet.
 - **Album art**: generated gradient tile, not embedded cover art.
