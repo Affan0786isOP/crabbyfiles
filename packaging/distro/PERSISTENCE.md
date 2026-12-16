@@ -1,20 +1,25 @@
-# Crabby Linux live persistence — design (not yet enabled)
+# Crabby Linux live persistence — opt-in entry + QEMU harness, setup still refused
 
 Status: **enable design implemented in prototype; destructive
-setup still design only / refused.** The default boot entry is
-non-persistent. The boot-menu hook now derives the opt-in
+setup still refused.** The default boot entry is
+non-persistent. The boot-menu hook derives the opt-in
 "Crabby Linux (persistent, home-only, LUKS)" GRUB/isolinux entry
 below (guarded, idempotent, fixture-tested in
-`validate-distro.sh`), and the plan/validation logic lives in
+`validate-distro.sh` over `fixtures/boot-menu/`), and the
+plan/validation logic lives in
 `crates/crabby-installer/src/persistence.rs` with
 `crabby-persistence-setup` in the ISO printing the plan and
-refusing setup (no `--yes`). Creating/formatting the partition
-remains disabled until the test plan at the bottom passes; the
-boot menu must not claim persistence works before a
-`persistence` partition actually exists. The read-only checker
+refusing setup (no `--yes`). The QEMU two-boot harness
+(`qemu-persistence-test.sh`, test plan item 2) is implemented;
+running it green against a built ISO, the LUKS variant, and
+real-USB proof are still owed, so creating/formatting the
+partition remains disabled and the boot menu must not claim
+persistence works before a `persistence` partition actually
+exists. The read-only checker
 `packaging/distro/check-persistence.py` (and its Rust twin
 `crabby-installer --check-persistence`) validates a proposed
-`persistence.conf` against the rules below.
+`persistence.conf` against the rules below; the good and bad
+cases are checked in under `fixtures/persistence/`.
 
 ## Mechanism: Debian live-boot persistence
 
@@ -83,7 +88,10 @@ explicit tool, not a first-boot side effect:
    data unless the user confirms the exact device again after a
    "this erases …" summary. No `--yes` flag in v1.
 4. Until that tool exists and is tested on real hardware,
-   persistence is documented as manual/advanced only.
+   persistence is documented as manual/advanced only. The
+   QEMU harness below creates its own throwaway labelled
+   image; it is not this setup tool and never touches a
+   real disk.
 
 ## Interaction with existing pieces
 
@@ -93,24 +101,44 @@ explicit tool, not a first-boot side effect:
 - **Settings/default apps:** `settings.toml` and
   `~/.config/mimeapps.list` persist; system mimeapps from the
   ISO remains the fallback for a fresh home.
-- **Boot smoke test:** `crabby.smoke=1` must never enable
-  persistence; the QEMU test boots the plain live entry.
+- **Boot smoke test:** `crabby.smoke=1` alone must never
+  enable persistence; the QEMU boot test boots the plain
+  live entry. The persistence harness adds the explicit
+  `persistence` parameter itself, and the guest probe
+  (`crabby.persistprobe=write|check|absent` in
+  `crabby-boot-smoke`) fails write/check without that
+  parameter and fails the absent boot with it.
 - **Updates:** replacing the ISO on the stick keeps the
   persistence partition. Home-only overlay makes this safe;
   settings files are version-tolerant (unknown keys ignored).
 
 ## Test plan before enabling
 
-1. `check-persistence.py` passes the shipped `persistence.conf`
-   template and rejects `/ union`, bind mounts outside home,
-   and malformed lines (validator tests, no root).
-2. QEMU two-boot test: boot with a blank persistence image,
-   write a marker into `/home/crabby`, power off, boot again,
-   assert the marker and the first-boot done-state survived;
-   boot without `persistence` and assert they are absent.
-3. LUKS variant of (2) with a test passphrase; wrong passphrase
-   falls back to a non-persistent session with a clear message,
-   never a half-mounted home.
+1. **Done (validator, no root).** `check-persistence.py`
+   passes `fixtures/persistence/persistence.conf` and rejects
+   the checked-in bad fixtures: `/ union`, bind, outside-home,
+   duplicate, malformed, empty and `..` traversal confs.
+2. **Harness implemented; green run against a built ISO
+   still owed.** `qemu-persistence-test.sh <iso> [log-dir]`
+   builds a blank ext4 image labelled `persistence` from the
+   fixture conf (no root, `mke2fs -d`), attaches it beside
+   the ISO, and boots three times by direct kernel boot:
+   write (marker + first-boot done-marker into
+   `/home/crabby`, `CRABBY_PERSIST_WRITE_OK`), check (both
+   survived, `CRABBY_PERSIST_CHECK_OK`), and absent (image
+   attached but no `persistence` parameter, both absent,
+   `CRABBY_PERSIST_ABSENT_OK` — proving opt-in). The guest
+   probe is fixture-tested in `validate-distro.sh`, and
+   `--dry-run` proves image construction without an ISO;
+   neither is a substitute for the three-boot run. CI runs
+   it only behind the manual `run_persistence` dispatch
+   input on `distro-iso.yml`.
+3. **Not implemented.** LUKS variant of (2) with a test
+   passphrase; wrong passphrase falls back to a
+   non-persistent session with a clear message, never a
+   half-mounted home. It needs interactive passphrase entry
+   on the guest console, so `qemu-persistence-test.sh
+   --luks` refuses instead of faking a pass.
 4. Real USB stick on real hardware, BIOS + UEFI, including
    unclean-shutdown recovery (ext4 journal replay) before any
    public claim.

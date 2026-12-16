@@ -70,31 +70,50 @@ dry-run Calamares-style prototype (see
 - **Persistence**: enable design implemented, destructive setup
   refused — opt-in persistent boot entry (home-only, LUKS)
   derived by the boot-menu hook, default entry unchanged;
-  `crabby-persistence-setup` prints the gated plan only. See
-  `PERSISTENCE.md` and `check-persistence.py`.
+  `crabby-persistence-setup` prints the gated plan only.
+  `qemu-persistence-test.sh` is the three-boot QEMU harness
+  (write/check/absent against a labelled ext4 fixture image
+  built from `fixtures/persistence/`; `--dry-run` proves image
+  construction without an ISO, `--luks` refuses — the LUKS
+  variant is not implemented). A green three-boot run against
+  a built ISO is still owed. See `PERSISTENCE.md` and
+  `check-persistence.py`.
 
 ## Build / validate / test
 
 ```sh
 packaging/distro/validate-distro.sh   # no root: catalog vs every
                                       # binary target, mime/pinned refs,
-                                      # dry-run staging, first-boot test
+                                      # dry-run staging, first-boot test,
+                                      # persistence fixtures/probe,
+                                      # harness dry-run, doc-drift check
+packaging/distro/qemu-persistence-test.sh --dry-run
+                                      # labelled fixture image only,
+                                      # no ISO boot
 apt install live-build xorriso squashfs-tools debootstrap
 sudo packaging/distro/build-iso.sh    # ISO in target/distro-build/*.iso
 qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
+packaging/distro/qemu-persistence-test.sh target/distro-build/*.iso
+                                      # three-boot persistence proof
 ```
 
 CI: `.github/workflows/distro-iso.yml` (manual dispatch) validates the
 profile, builds the suite from the manifest, builds the ISO in a
 Debian trixie container, then QEMU-boot-tests it (serial
-`CRABBY_BOOT_OK` asserted, log uploaded either way). Locally:
-`packaging/distro/qemu-boot-test.sh <iso>` (needs
-qemu-system-x86_64 + xorriso).
+`CRABBY_BOOT_OK` asserted, log uploaded either way). The
+persistence three-boot test runs in CI only when the dispatcher
+sets the `run_persistence` input. Locally:
+`packaging/distro/qemu-boot-test.sh <iso>` and
+`packaging/distro/qemu-persistence-test.sh <iso>` (need
+qemu-system-x86_64 + xorriso + e2fsprogs).
 
 ## Honest gaps
 
 - Installer is dry-run only (no real install), persistence setup
-  is refused, no Crabby update channel inside the image. Login/lock/WM ship as NoDisplay previews only: live
+  is refused, the persistence QEMU harness has not yet run
+  green against a built ISO (LUKS variant not implemented,
+  real-USB proof owed), no Crabby update channel inside the
+  image. Login/lock/WM ship as NoDisplay previews only: live
   autologin via LightDM is still the only login path, there is no
   secure session lock, and Openbox is still the session WM.
 - Per-app icons do not exist yet: every desktop entry uses the shared
@@ -105,7 +124,9 @@ qemu-system-x86_64 + xorriso).
 - GRUB theme is wired by hook and fixture-tested; its on-screen
   rendering on real UEFI firmware is still unverified.
 - Suite integration is validated at staging level (manifest, desktop
-  generation, hooks, first-boot idempotency, GRUB hook fixture,
-  persistence checker); a full ISO build + QEMU boot of this exact
-  profile still needs a privileged host/CI run (the workflow now
-  does both, but a green run has not been observed yet).
+  generation, hooks, first-boot idempotency, GRUB hook fixtures,
+  persistence checker/probe/harness dry-run, doc-drift check);
+  a full ISO build + QEMU boot of this exact profile still needs
+  a privileged host/CI run (the workflow does both, but a green
+  run has not been observed yet), and the persistence three-boot
+  run needs that same built ISO.

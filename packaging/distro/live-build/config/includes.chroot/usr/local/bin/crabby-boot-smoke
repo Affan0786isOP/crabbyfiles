@@ -5,13 +5,119 @@
 # is a no-op). Writes one marker line to the serial console and
 # powers off: CRABBY_BOOT_OK, or CRABBY_BOOT_FAIL + reasons.
 # packaging/distro/qemu-boot-test.sh asserts on the marker.
+#
+# Persistence probe (packaging/distro/PERSISTENCE.md test plan 2,
+# driven by packaging/distro/qemu-persistence-test.sh): when the
+# command line also carries crabby.persistprobe=write|check|absent
+# and crabby.persisttoken=<token>, this script instead exercises
+# the home-only persistence contract and emits
+# CRABBY_PERSIST_WRITE_OK / CRABBY_PERSIST_CHECK_OK /
+# CRABBY_PERSIST_ABSENT_OK, or CRABBY_PERSIST_FAIL + reasons.
+# crabby.smoke=1 alone never enables persistence: write/check
+# additionally require the explicit live-boot `persistence`
+# parameter (the harness adds it; the default boot entry does
+# not), and absent requires that it is NOT present, so a labelled
+# partition sitting next to a plain boot must stay unmounted.
+#
+# Test seams (validator fixtures only; the systemd unit sets
+# none of them): CRABBY_SMOKE_CMDLINE_FILE overrides
+# /proc/cmdline, CRABBY_PERSIST_HOME overrides /home/crabby,
+# CRABBY_SMOKE_SERIAL overrides /dev/ttyS0, and
+# CRABBY_SMOKE_NO_POWEROFF=1 suppresses the poweroff.
 set -u
 
-case " $(cat /proc/cmdline 2>/dev/null) " in
+CMDLINE_FILE="${CRABBY_SMOKE_CMDLINE_FILE:-/proc/cmdline}"
+CMDLINE=" $(cat "$CMDLINE_FILE" 2>/dev/null) "
+SERIAL="${CRABBY_SMOKE_SERIAL:-/dev/ttyS0}"
+
+emit_and_poweroff() { # marker
+  echo "$1"
+  echo "$1" > "$SERIAL" 2>/dev/null || true
+  echo "$1" > /dev/console 2>/dev/null || true
+  sync
+  if [ "${CRABBY_SMOKE_NO_POWEROFF:-0}" != "1" ]; then
+    systemctl poweroff --no-block 2>/dev/null || poweroff -f 2>/dev/null || true
+  fi
+  exit 0
+}
+
+case "$CMDLINE" in
   *" crabby.smoke=1 "*) ;;
   *) echo "crabby-boot-smoke: crabby.smoke=1 not on cmdline; no-op"; exit 0 ;;
 esac
 
+# --- persistence probe mode ---
+PROBE_MODE=""
+PROBE_TOKEN=""
+for tok in $CMDLINE; do
+  case "$tok" in
+    crabby.persistprobe=*) PROBE_MODE="${tok#crabby.persistprobe=}" ;;
+    crabby.persisttoken=*) PROBE_TOKEN="${tok#crabby.persisttoken=}" ;;
+  esac
+done
+
+if [ -n "$PROBE_MODE" ]; then
+  PROBE_HOME="${CRABBY_PERSIST_HOME:-/home/crabby}"
+  MARKER_FILE="$PROBE_HOME/.crabby-persistence-probe"
+  DONE_FILE="$PROBE_HOME/.config/crabby/first-boot-done"
+  PFAIL=""
+  case "$PROBE_MODE" in
+    write|check|absent) ;;
+    *) PFAIL="$PFAIL bad-mode:$PROBE_MODE;" ;;
+  esac
+  case "$PROBE_TOKEN" in
+    ''|*[!A-Za-z0-9-]*) PFAIL="$PFAIL bad-token;" ;;
+  esac
+  case "$CMDLINE" in
+    *" persistence "*)
+      [ "$PROBE_MODE" = "absent" ] && PFAIL="$PFAIL persistence-param-on-absent-boot;" ;;
+    *)
+      [ "$PROBE_MODE" != "absent" ] && PFAIL="$PFAIL persistence-param-missing;" ;;
+  esac
+  # Diagnosis for the serial log: what live-boot actually mounted.
+  grep -i persistence /proc/mounts 2>/dev/null | sed 's/^/persist mount: /' || true
+
+  if [ -z "$PFAIL" ]; then
+    case "$PROBE_MODE" in
+      write)
+        mkdir -p "$PROBE_HOME/.config/crabby" 2>/dev/null \
+          || PFAIL="$PFAIL mkdir-home-config;"
+        printf '%s\n' "$PROBE_TOKEN" > "$MARKER_FILE" 2>/dev/null \
+          || PFAIL="$PFAIL write-marker;"
+        # The first-boot done-marker is the real file whose
+        # survival the design promises (wizard runs once).
+        : > "$DONE_FILE" 2>/dev/null || PFAIL="$PFAIL write-first-boot-done;"
+        # This service runs as root; hand the probe files to the
+        # live user so the persisted home stays user-owned.
+        if id crabby >/dev/null 2>&1; then
+          chown crabby "$MARKER_FILE" "$DONE_FILE" \
+            "$PROBE_HOME/.config" "$PROBE_HOME/.config/crabby" 2>/dev/null || true
+        fi
+        ;;
+      check)
+        GOT="$(cat "$MARKER_FILE" 2>/dev/null)"
+        [ "$GOT" = "$PROBE_TOKEN" ] \
+          || PFAIL="$PFAIL marker-missing-or-token-mismatch;"
+        [ -e "$DONE_FILE" ] || PFAIL="$PFAIL first-boot-done-missing;"
+        ;;
+      absent)
+        [ ! -e "$MARKER_FILE" ] || PFAIL="$PFAIL marker-present-without-persistence;"
+        [ ! -e "$DONE_FILE" ] || PFAIL="$PFAIL first-boot-done-present-without-persistence;"
+        ;;
+    esac
+  fi
+
+  if [ -z "$PFAIL" ]; then
+    case "$PROBE_MODE" in
+      write) emit_and_poweroff "CRABBY_PERSIST_WRITE_OK" ;;
+      check) emit_and_poweroff "CRABBY_PERSIST_CHECK_OK" ;;
+      absent) emit_and_poweroff "CRABBY_PERSIST_ABSENT_OK" ;;
+    esac
+  fi
+  emit_and_poweroff "CRABBY_PERSIST_FAIL:$PFAIL"
+fi
+
+# --- plain boot smoke mode ---
 FAIL=""
 check() { # description command...
   desc="$1"; shift
@@ -36,6 +142,7 @@ check "files default is crabbyfiles" \
 check "desktop entry crabbyfiles" \
   test -f /usr/share/applications/crabbyfiles.desktop
 check "first-boot hook" test -x /usr/local/bin/crabby-first-boot
+check "persistence setup wrapper" test -x /usr/local/bin/crabby-persistence-setup
 # Preview login/lock must not be the session (honest-stub rule).
 if grep -RqsE 'Exec=(crabby-login|crabby-lock|crabby-wm)( |$)' \
     /usr/share/xsessions /etc/xdg/autostart 2>/dev/null; then
@@ -44,15 +151,6 @@ if grep -RqsE 'Exec=(crabby-login|crabby-lock|crabby-wm)( |$)' \
 fi
 
 if [ -z "$FAIL" ]; then
-  MARKER="CRABBY_BOOT_OK"
-else
-  MARKER="CRABBY_BOOT_FAIL:$FAIL"
+  emit_and_poweroff "CRABBY_BOOT_OK"
 fi
-echo "$MARKER"
-# Serial console is the CI assertion channel; /dev/console is the
-# human one. Best-effort both, then power off so QEMU exits.
-echo "$MARKER" > /dev/ttyS0 2>/dev/null || true
-echo "$MARKER" > /dev/console 2>/dev/null || true
-sync
-systemctl poweroff --no-block 2>/dev/null || poweroff -f 2>/dev/null || true
-exit 0
+emit_and_poweroff "CRABBY_BOOT_FAIL:$FAIL"
