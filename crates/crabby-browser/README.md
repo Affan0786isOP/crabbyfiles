@@ -114,6 +114,18 @@ Real today:
   ancestor's padding box (deferred until its height is
   final), fixed against the viewport, and `z-index` paint
   order. Legacy `<img align>` floats and `<br clear>` work.
+- **Overflow**: `overflow: hidden/clip` clip descendants to the
+  padding box (nested clips intersect, clipped links are not
+  clickable). `overflow: auto/scroll` are real scroll boxes:
+  caller-held offsets translate content under the clip, overlay
+  scrollbars (track + proportional thumb, `auto` only on
+  overflow, `scroll` always) paint over the padding-box edge,
+  and wheel (incl. shift+wheel), thumb drag and track paging
+  route to the innermost box that can move. Limits: overlay
+  bars take no layout space, negative (left/top) overflow is
+  not scrollable, overflow on inline boxes and root
+  propagation are not modeled, and `scrollTop` etc. are not
+  exposed to JS yet.
 - **Service workers**: designed, with a pure
   registry/lifecycle/cache model (`src/service_worker.rs`),
   but **not wired**: `navigator.serviceWorker` does not exist
