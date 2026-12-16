@@ -125,6 +125,26 @@ impl RecentlyPlayed {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Raw entries (id, last played, play count), MRU first, for
+    /// session persistence.
+    pub fn entries(&self) -> &[(u64, u64, u32)] {
+        &self.entries
+    }
+
+    /// Replace history from persisted entries (MRU first), capped
+    /// at capacity; duplicate ids keep their first (newest) entry.
+    pub fn restore(&mut self, entries: Vec<(u64, u64, u32)>) {
+        self.entries.clear();
+        for entry in entries {
+            if !self.entries.iter().any(|(id, _, _)| *id == entry.0) {
+                self.entries.push(entry);
+            }
+            if self.entries.len() >= self.capacity {
+                break;
+            }
+        }
+    }
 }
 
 impl Default for RecentlyPlayed {

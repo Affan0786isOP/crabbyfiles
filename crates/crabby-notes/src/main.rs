@@ -15,20 +15,26 @@
 //!
 //! In the window: click a notebook/tag/view, click a note, tick
 //! checkboxes in the editor, type in search to full-text search,
-//! Ctrl+N new note, Ctrl+F search, Ctrl+S save, Up/Down move in
-//! the list, Delete moves the selected note to Trash. Clicking
-//! the title or body edits it (append-style P1 editor).
+//! Ctrl+N new note, Ctrl+D duplicate, Ctrl+F search, Ctrl+S save,
+//! Up/Down move in the list, Delete moves the selected note to
+//! Trash (permanent delete asks for a second click). Clicking the
+//! title or body edits it with a real cursor (arrows/Home/End,
+//! Ctrl+Z/Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the
+//! body shows markdown source while editing and the rendered
+//! preview otherwise. Edits autosave to the store file. The
+//! sidebar "+ Notebook" and editor "+ Tag" chips create notebooks
+//! (type to rename, Enter to finish) and tags.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_notes::markdown::Block;
 use crabby_notes::{
     demo_store, encode_png_argb, export_note_markdown, link_summary, load_store, now_unix,
-    parse_markdown, related_notes, relative_date, save_store, slugify, Id, SearchIndex, Span,
-    Store, View,
+    parse_markdown, related_notes, relative_date, save_store, slugify, EditorBuffer, Id,
+    SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -48,6 +54,21 @@ fn status_h() -> f32 {
 }
 const SIDEBAR_W: f32 = 230.0;
 const LIST_W: f32 = 338.0;
+/// Density-scaled control height (36px at 100% density).
+fn control_h() -> f32 {
+    crabby_suite_ui::density_metrics().control_h
+}
+/// Density-scaled sidebar/nav row height (34px at 100%).
+fn nav_row_h() -> f32 {
+    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled note-card height (104px at 100%): grows with
+/// text scale so title/excerpt/meta never overlap.
+fn card_h() -> f32 {
+    104.0
+        * crabby_suite_ui::current_density().text().max(0.85)
+        * (crabby_suite_ui::density_metrics().row_h / 40.0).sqrt()
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -507,6 +528,10 @@ enum Focus {
     Search,
     Title,
     Body,
+    /// Typing a new tag for the selected note (Enter adds it).
+    Tag,
+    /// Renaming the notebook with this id (Enter/Esc finishes).
+    Notebook(Id),
 }
 
 struct Layout {
@@ -518,7 +543,7 @@ struct Layout {
 }
 fn layout(w: f32, h: f32) -> Layout {
     let body_h = (h - title_h() - status_h()).max(80.0);
-    let sidebar_w = SIDEBAR_W.min(w * 0.3);
+    let sidebar_w = (SIDEBAR_W * crabby_suite_ui::density_metrics().sidebar_w / 232.0).min(w * 0.3);
     let list_w = LIST_W.min((w - sidebar_w) * 0.42);
     Layout {
         title: Rect::new(0.0, 0.0, w, title_h()),
@@ -537,10 +562,25 @@ fn theme_seg_rect(i: usize, w: f32) -> Rect {
     Rect::new(w - 248.0 + i as f32 * 78.0, 11.0, 72.0, 30.0)
 }
 fn new_note_rect(list: Rect) -> Rect {
-    Rect::new(list.right() - 118.0, list.y() + 14.0, 104.0, 34.0)
+    Rect::new(
+        list.right() - 118.0,
+        list.y() + 14.0,
+        104.0,
+        control_h() * 0.94,
+    )
 }
 fn search_rect(list: Rect) -> Rect {
-    Rect::new(list.x() + 14.0, list.y() + 58.0, list.width() - 28.0, 36.0)
+    Rect::new(
+        list.x() + 14.0,
+        list.y() + 14.0 + control_h() + 8.0,
+        list.width() - 28.0,
+        control_h(),
+    )
+}
+/// "+ Notebook" chip at the right of the NOTEBOOKS section label.
+/// `section_y` is the label baseline row top used by draw_sidebar.
+fn new_notebook_rect(sidebar: Rect, section_y: f32) -> Rect {
+    Rect::new(sidebar.right() - 104.0, section_y - 4.0, 92.0, 24.0)
 }
 fn editor_action_rect(i: usize, editor: Rect) -> Rect {
     // Right-aligned Pin / Archive / Trash / Export buttons.
@@ -548,7 +588,7 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
         editor.right() - 18.0 - (4 - i) as f32 * 102.0,
         editor.y() + 16.0,
         94.0,
-        34.0,
+        control_h() * 0.94,
     )
 }
 
@@ -566,17 +606,28 @@ struct App {
     demo: bool,
     list_scroll: usize,
     editor_scroll: f32,
+    // Cursor editing buffers for the selected note.
+    title_buf: EditorBuffer,
+    body_buf: EditorBuffer,
+    buf_note: Option<Id>,
+    /// When the last unsaved edit happened (autosave debounce).
+    dirty_since: Option<Instant>,
+    /// Permanent-delete confirmation armed for this note id.
+    confirm_purge: Option<Id>,
+    tag_input: String,
     // Hit rects recorded during draw.
     nav_rects: Vec<(Rect, View)>,
     card_rects: Vec<(Rect, Id)>,
     checkbox_rects: Vec<(Rect, usize)>,
+    new_notebook_rect: Option<Rect>,
+    add_tag_rect: Option<Rect>,
 }
 
 impl App {
     fn new(theme: Theme, store: Store, store_path: Option<PathBuf>, demo: bool) -> Self {
         let index = SearchIndex::build(&store);
         let selected = store.list(&View::All).first().map(|n| n.id);
-        Self {
+        let mut app = Self {
             theme,
             store,
             index,
@@ -594,9 +645,72 @@ impl App {
             demo,
             list_scroll: 0,
             editor_scroll: 0.0,
+            title_buf: EditorBuffer::new(""),
+            body_buf: EditorBuffer::new(""),
+            buf_note: None,
+            dirty_since: None,
+            confirm_purge: None,
+            tag_input: String::new(),
             nav_rects: Vec::new(),
             card_rects: Vec::new(),
             checkbox_rects: Vec::new(),
+            new_notebook_rect: None,
+            add_tag_rect: None,
+        };
+        app.sync_buffers();
+        app
+    }
+
+    /// Load the selected note into the editing buffers when the
+    /// selection changed (never clobbers in-progress edits).
+    fn sync_buffers(&mut self) {
+        if self.buf_note == self.selected {
+            return;
+        }
+        self.buf_note = self.selected;
+        self.confirm_purge = None;
+        match self.selected.and_then(|id| self.store.note(id)) {
+            Some(note) => {
+                let (title, body) = (note.title.clone(), note.body.clone());
+                self.title_buf.reset(title, true);
+                self.body_buf.reset(body, true);
+            }
+            None => {
+                self.title_buf.reset("", true);
+                self.body_buf.reset("", true);
+            }
+        }
+    }
+
+    /// Write buffers back to the store + search index and arm the
+    /// autosave debounce. Called after every edit keystroke.
+    fn commit_buffers(&mut self) {
+        let Some(id) = self.selected else { return };
+        let now = now_unix();
+        self.store.set_title(id, self.title_buf.text(), now);
+        self.store.set_body(id, self.body_buf.text(), now);
+        self.index = SearchIndex::build(&self.store);
+        if self.demo {
+            self.status =
+                "Demo data — edits are not saved. Use --store PATH for a real notebook.".into();
+        } else {
+            self.dirty_since = Some(Instant::now());
+            self.status = "Editing — autosaves in a moment (Ctrl+S saves now).".into();
+        }
+    }
+
+    /// Autosave when the debounce elapsed; called from the loop.
+    fn autosave_tick(&mut self) {
+        if let Some(since) = self.dirty_since {
+            if since.elapsed() >= Duration::from_millis(700) {
+                self.dirty_since = None;
+                if let Some(path) = &self.store_path {
+                    match save_store(&self.store, path) {
+                        Ok(()) => self.status = format!("Autosaved to {}", path.display()),
+                        Err(e) => self.status = format!("Autosave failed: {e}"),
+                    }
+                }
+            }
         }
     }
 
@@ -625,13 +739,43 @@ impl App {
         if self.selected.map(|id| !ids.contains(&id)).unwrap_or(true) {
             self.selected = ids.first().copied();
         }
+        self.sync_buffers();
     }
 
     fn select(&mut self, id: Id) {
         if self.selected != Some(id) {
             self.selected = Some(id);
             self.editor_scroll = 0.0;
+            self.sync_buffers();
         }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(id) = self.selected else { return };
+        if let Some(new_id) = self.store.duplicate_note(id, now_unix()) {
+            if matches!(self.view, View::Trash | View::Archived) {
+                self.view = View::All;
+            }
+            self.query.clear();
+            self.selected = Some(new_id);
+            self.after_change("Duplicated note.");
+            self.selected = Some(new_id);
+            self.sync_buffers();
+        }
+    }
+
+    fn new_notebook(&mut self) {
+        let n = self.store.notebooks.len() + 1;
+        let colors = [0xf06423u32, 0x1f9d6b, 0x2f6fed, 0x9333ea, 0xd97706];
+        let id = self
+            .store
+            .create_notebook(&format!("Notebook {n}"), colors[(n - 1) % colors.len()]);
+        self.view = View::Notebook(id);
+        self.query.clear();
+        self.focus = Focus::Notebook(id);
+        self.after_change("Notebook created — type its name, Enter to finish.");
+        self.view = View::Notebook(id);
+        self.focus = Focus::Notebook(id);
     }
 
     fn new_note(&mut self) {
@@ -652,6 +796,9 @@ impl App {
         self.editor_scroll = 0.0;
         self.after_change("New note created — type a title, then click the body to write.");
         self.selected = Some(id);
+        self.buf_note = None;
+        self.sync_buffers();
+        self.title_buf.set_cursor(self.title_buf.text().len());
     }
 
     fn move_selection(&mut self, delta: i32) {
@@ -699,8 +846,16 @@ impl App {
             }
             2 => {
                 if note.trashed {
-                    self.store.purge(id);
-                    self.after_change("Deleted permanently.");
+                    if self.confirm_purge == Some(id) {
+                        self.confirm_purge = None;
+                        self.store.purge(id);
+                        self.after_change("Deleted permanently.");
+                    } else {
+                        self.confirm_purge = Some(id);
+                        self.status =
+                            "Click Delete again to permanently delete this note. This cannot be undone."
+                                .into();
+                    }
                 } else {
                     self.store.trash(id, now);
                     self.after_change("Moved to Trash. Restore it from the Trash view.");
@@ -713,7 +868,13 @@ impl App {
                     .as_ref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .unwrap_or_else(|| PathBuf::from("."));
-                let path = dir.join(&file);
+                // Never silently overwrite an earlier export.
+                let mut path = dir.join(&file);
+                let mut n = 2;
+                while path.exists() {
+                    path = dir.join(format!("{}-{n}.md", slugify(note.display_title())));
+                    n += 1;
+                }
                 match std::fs::write(&path, export_note_markdown(&self.store, &note)) {
                     Ok(()) => self.status = format!("Exported markdown to {}", path.display()),
                     Err(e) => self.status = format!("Export failed: {e}"),
@@ -742,6 +903,20 @@ impl App {
             self.focus = Focus::Search;
             return;
         }
+        if self
+            .new_notebook_rect
+            .map(|r| r.contains(pt))
+            .unwrap_or(false)
+        {
+            self.new_notebook();
+            return;
+        }
+        if self.add_tag_rect.map(|r| r.contains(pt)).unwrap_or(false) {
+            self.tag_input.clear();
+            self.focus = Focus::Tag;
+            self.status = "Type a tag, Enter adds it, Esc cancels.".into();
+            return;
+        }
         for (rect, view) in self.nav_rects.clone() {
             if rect.contains(pt) {
                 self.view = view;
@@ -751,6 +926,7 @@ impl App {
                 let ids = self.visible_ids();
                 self.selected = ids.first().copied();
                 self.editor_scroll = 0.0;
+                self.sync_buffers();
                 return;
             }
         }
@@ -772,6 +948,8 @@ impl App {
                 if rect.contains(pt) {
                     if let Some(id) = self.selected {
                         if self.store.toggle_checkbox(id, index, now_unix()) {
+                            // Body changed under the editing buffer.
+                            self.buf_note = None;
                             self.after_change("Checklist updated.");
                             self.selected = Some(id);
                         }
@@ -799,32 +977,47 @@ impl App {
     }
 
     fn type_text(&mut self, s: &str) {
-        let now = now_unix();
         match self.focus {
             Focus::Search => {
                 self.query.push_str(s);
                 self.list_scroll = 0;
                 let ids = self.visible_ids();
                 self.selected = ids.first().copied();
+                self.sync_buffers();
             }
             Focus::Title => {
-                if let Some(id) = self.selected {
-                    if let Some(note) = self.store.note(id) {
-                        let mut title = note.title.clone();
-                        title.push_str(s);
-                        self.store.set_title(id, &title, now);
-                        self.index = SearchIndex::build(&self.store);
-                    }
+                // Titles are single-line.
+                let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\n').collect();
+                if !clean.is_empty() {
+                    self.title_buf.insert(&clean);
+                    self.commit_buffers();
                 }
             }
             Focus::Body => {
-                if let Some(id) = self.selected {
-                    if let Some(note) = self.store.note(id) {
-                        let mut body = note.body.clone();
-                        body.push_str(s);
-                        self.store.set_body(id, &body, now);
-                        self.index = SearchIndex::build(&self.store);
+                self.body_buf.insert(s);
+                self.commit_buffers();
+            }
+            Focus::Tag => {
+                for ch in s.chars() {
+                    if !ch.is_control() && ch != ' ' {
+                        self.tag_input.push(ch);
                     }
+                }
+            }
+            Focus::Notebook(id) => {
+                if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
+                    // First typed character replaces the placeholder name.
+                    if nb.name.starts_with("Notebook ") {
+                        nb.name.clear();
+                    }
+                    for ch in s.chars() {
+                        if !ch.is_control() {
+                            nb.name.push(ch);
+                        }
+                    }
+                }
+                if !self.demo {
+                    self.dirty_since = Some(Instant::now());
                 }
             }
             Focus::None => {}
@@ -832,41 +1025,79 @@ impl App {
     }
 
     fn backspace(&mut self) {
-        let now = now_unix();
         match self.focus {
             Focus::Search => {
                 self.query.pop();
                 let ids = self.visible_ids();
                 self.selected = ids.first().copied();
+                self.sync_buffers();
             }
             Focus::Title => {
-                if let Some(id) = self.selected {
-                    if let Some(note) = self.store.note(id) {
-                        let mut title = note.title.clone();
-                        title.pop();
-                        self.store.set_title(id, &title, now);
-                        self.index = SearchIndex::build(&self.store);
-                    }
+                if self.title_buf.backspace() {
+                    self.commit_buffers();
                 }
             }
             Focus::Body => {
-                if let Some(id) = self.selected {
-                    if let Some(note) = self.store.note(id) {
-                        let mut body = note.body.clone();
-                        body.pop();
-                        self.store.set_body(id, &body, now);
-                        self.index = SearchIndex::build(&self.store);
-                    }
+                if self.body_buf.backspace() {
+                    self.commit_buffers();
+                }
+            }
+            Focus::Tag => {
+                self.tag_input.pop();
+            }
+            Focus::Notebook(id) => {
+                if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
+                    nb.name.pop();
+                }
+                if !self.demo {
+                    self.dirty_since = Some(Instant::now());
                 }
             }
             Focus::None => {}
         }
     }
 
+    /// Enter in the tag / notebook-name fields.
+    fn confirm_field(&mut self) {
+        match self.focus {
+            Focus::Tag => {
+                if let Some(id) = self.selected {
+                    let tag = self.tag_input.trim().trim_start_matches('#').to_string();
+                    if !tag.is_empty() && self.store.add_tag(id, &tag, now_unix()) {
+                        self.after_change(format!("Tag #{tag} added."));
+                        self.selected = Some(id);
+                        self.sync_buffers();
+                    } else {
+                        self.status = "Tag not added (empty or already present).".into();
+                    }
+                }
+                self.tag_input.clear();
+                self.focus = Focus::None;
+            }
+            Focus::Notebook(id) => {
+                let empty = self
+                    .store
+                    .notebook(id)
+                    .map(|nb| nb.name.trim().is_empty())
+                    .unwrap_or(false);
+                if empty {
+                    self.store.rename_notebook(id, "Untitled notebook");
+                }
+                self.focus = Focus::None;
+                self.after_change("Notebook saved.");
+                self.view = View::Notebook(id);
+            }
+            _ => {}
+        }
+    }
+
     fn save_now(&mut self) {
         match &self.store_path {
             Some(path) => match save_store(&self.store, path) {
-                Ok(()) => self.status = format!("Saved to {}", path.display()),
+                Ok(()) => {
+                    self.dirty_since = None;
+                    self.status = format!("Saved to {}", path.display());
+                }
                 Err(e) => self.status = format!("Save failed: {e}"),
             },
             None => {
@@ -935,7 +1166,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let right = if app.demo {
         "Demo data  ·  Ctrl+N new  ·  Ctrl+F search"
     } else {
-        "Saved locally  ·  Ctrl+N new  ·  Ctrl+F search  ·  Ctrl+S save"
+        "Autosaves locally  ·  Ctrl+N new  ·  Ctrl+D duplicate  ·  Ctrl+F search"
     };
     let rw = text.width(right, 12.0);
     text.draw(
@@ -1037,7 +1268,12 @@ fn nav_row(
     icon_kind: Option<Icon>,
     dot: Option<Color>,
 ) {
-    let r = Rect::new(l.sidebar.x() + 10.0, y, l.sidebar.width() - 20.0, 34.0);
+    let r = Rect::new(
+        l.sidebar.x() + 10.0,
+        y,
+        l.sidebar.width() - 20.0,
+        nav_row_h(),
+    );
     let active = app.view == view && app.query.trim().is_empty();
     if active {
         suite::button_surface(
@@ -1119,11 +1355,31 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     for (view, label, ic) in rows {
         let count = app.store.count(&view);
         nav_row(app, text, p, l, y, view, label, count, Some(ic), None);
-        y += 38.0;
+        y += nav_row_h() + 4.0;
     }
 
     y += 12.0;
     section_label(text, p, x, y + 10.0, "NOTEBOOKS");
+    let nb_rect = new_notebook_rect(l.sidebar, y);
+    app.new_notebook_rect = Some(nb_rect);
+    p.rounded_rect(
+        nb_rect,
+        7.0,
+        if nb_rect.contains(app.hover) {
+            Color::WHITE.with_alpha(52)
+        } else {
+            Color::WHITE.with_alpha(28)
+        },
+    );
+    text.draw_styled(
+        p,
+        "+ Notebook",
+        nb_rect.x() + 10.0,
+        nb_rect.center().y + 4.0,
+        11.5,
+        Color::WHITE,
+        true,
+    );
     y += 22.0;
     let notebooks = app.store.notebooks.clone();
     if notebooks.is_empty() {
@@ -1151,7 +1407,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             None,
             Some(hex(nb.color_rgb)),
         );
-        y += 38.0;
+        y += nav_row_h() + 4.0;
     }
 
     y += 12.0;
@@ -1170,7 +1426,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         y += 30.0;
     }
     for (tag, count) in tags.iter().take(6) {
-        if y + 38.0 > l.sidebar.bottom() - 96.0 {
+        if y + nav_row_h() + 4.0 > l.sidebar.bottom() - 96.0 {
             break;
         }
         nav_row(
@@ -1185,11 +1441,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
             Some(Icon::Tag),
             None,
         );
-        y += 38.0;
+        y += nav_row_h() + 4.0;
     }
 
     // Archived / Trash pinned to the bottom of the sidebar.
-    let bottom = l.sidebar.bottom() - 88.0;
+    let bottom = l.sidebar.bottom() - (nav_row_h() * 2.0 + 20.0);
     p.fill_rect(
         Rect::new(
             l.sidebar.x() + 16.0,
@@ -1218,7 +1474,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         text,
         p,
         l,
-        bottom + 40.0,
+        bottom + nav_row_h() + 6.0,
         View::Trash,
         "Trash",
         trash,
@@ -1329,9 +1585,9 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     }
 
     // Cards.
-    let top = l.list.y() + 106.0;
-    let card_h = 104.0;
-    let gap = 10.0;
+    let top = search_rect(l.list).bottom() + 12.0;
+    let card_h = card_h();
+    let gap = crabby_suite_ui::density_metrics().card_gap;
     let visible = (((l.list.bottom() - top - 10.0) / (card_h + gap)).floor() as usize).max(1);
     app.list_scroll = app.list_scroll.min(ids.len().saturating_sub(1));
     if ids.is_empty() {
@@ -1468,6 +1724,7 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     // Editor paper is opaque in every theme, Glass included.
     p.fill_rect(l.editor, pal.paper);
     app.checkbox_rects.clear();
+    app.add_tag_rect = None;
     let Some(note) = app.selected.and_then(|id| app.store.note(id).cloned()) else {
         crab_mark(
             p,
@@ -1501,6 +1758,11 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     }
     let title = text.fit(note.display_title(), 24.0, title_w);
     text.draw_styled(p, &title, x, l.editor.y() + 40.0, 24.0, pal.ink, true);
+    if app.focus == Focus::Title {
+        let before = &app.title_buf.text()[..app.title_buf.cursor()];
+        let cx = x + text.width(before, 24.0).min(title_w);
+        p.fill_rect(Rect::new(cx + 1.0, l.editor.y() + 18.0, 2.0, 26.0), CRAB);
+    }
 
     // Action buttons.
     let actions: [(&str, Icon); 4] = [
@@ -1517,7 +1779,16 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
                 Icon::Archive
             },
         ),
-        (if note.trashed { "Delete" } else { "Trash" }, Icon::Trash),
+        (
+            if note.trashed && app.confirm_purge == Some(note.id) {
+                "Confirm?"
+            } else if note.trashed {
+                "Delete"
+            } else {
+                "Trash"
+            },
+            Icon::Trash,
+        ),
         ("Export", Icon::Export),
     ];
     for (i, (label, ic)) in actions.iter().enumerate() {
@@ -1574,7 +1845,37 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     if app.demo {
         let label = "demo note";
         if chip_x + text.width(label, 11.5) + 18.0 <= x + content_w {
-            chip(text, p, label, chip_x, chip_y, pal);
+            chip_x += chip(text, p, label, chip_x, chip_y, pal) + 8.0;
+        }
+    }
+    // "+ Tag" chip (or the tag being typed).
+    {
+        let label = if app.focus == Focus::Tag {
+            format!("#{}|", app.tag_input)
+        } else {
+            "+ Tag".to_string()
+        };
+        let w = text.width(&label, 11.5) + 18.0;
+        if chip_x + w <= x + content_w {
+            let r = Rect::new(chip_x, chip_y, w, 22.0);
+            app.add_tag_rect = Some(r);
+            p.rounded_rect(
+                r,
+                11.0,
+                if app.focus == Focus::Tag {
+                    CRAB.with_alpha(36)
+                } else if r.contains(app.hover) {
+                    pal.border
+                } else {
+                    pal.chip
+                },
+            );
+            if app.focus == Focus::Tag {
+                p.border(r, 11.0, 1.5, CRAB);
+            }
+            text.draw(p, &label, chip_x + 9.0, chip_y + 15.5, 11.5, pal.ink);
+        } else {
+            app.add_tag_rect = None;
         }
     }
     p.fill_rect(
@@ -1599,24 +1900,58 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         (l.editor.bottom() - body_top - attach_h - link_h).max(40.0),
     );
     p.push_clip(body_rect);
-    let mut y = body_top + 8.0 - app.editor_scroll;
-    for block in parse_markdown(&note.body) {
-        y = draw_block(app, text, p, &block, x, y, content_w, pal, body_rect);
-        if y > body_rect.bottom() + 80.0 {
-            break;
-        }
-    }
     if app.focus == Focus::Body {
-        // Append cursor after the last block.
-        p.fill_rect(Rect::new(x, y + 2.0, 2.0, 18.0), CRAB);
+        // Editing shows the markdown source with a real cursor;
+        // Esc returns to the rendered preview below. Long lines
+        // scroll horizontally to follow the cursor.
+        let line_h = 21.0 * crabby_suite_ui::current_density().text().max(0.85);
+        let cursor_line = app.body_buf.cursor_line();
+        let visible_lines = ((body_rect.height() - 30.0) / line_h).floor().max(1.0) as usize;
+        let first_line = cursor_line.saturating_sub(visible_lines.saturating_sub(2));
+        let mut y = body_top + 22.0;
+        for (i, line) in app.body_buf.text().split('\n').enumerate() {
+            if i < first_line {
+                continue;
+            }
+            if y > body_rect.bottom() - 24.0 {
+                break;
+            }
+            if i == cursor_line {
+                p.rounded_rect(
+                    Rect::new(x - 8.0, y - line_h + 6.0, content_w + 16.0, line_h),
+                    6.0,
+                    CRAB.with_alpha(22),
+                );
+                let before = &app.body_buf.text()[app.body_buf.line_start()..app.body_buf.cursor()];
+                let cursor_x = text.width(before, 14.0);
+                let offset = (cursor_x - (content_w - 24.0)).max(0.0);
+                text.draw(p, line, x - offset, y, 14.0, pal.ink);
+                p.fill_rect(
+                    Rect::new(x + cursor_x - offset + 1.0, y - 15.0, 2.0, 19.0),
+                    CRAB,
+                );
+            } else {
+                let shown = text.fit(line, 14.0, content_w);
+                text.draw(p, &shown, x, y, 14.0, pal.muted);
+            }
+            y += line_h;
+        }
         text.draw(
             p,
-            "typing appends to the note — Esc to stop",
-            x + 10.0,
-            y + 16.0,
+            "Editing markdown source — Esc for preview, Ctrl+Z undo",
+            x,
+            body_rect.bottom() - 8.0,
             12.0,
             pal.faint,
         );
+    } else {
+        let mut y = body_top + 8.0 - app.editor_scroll;
+        for block in parse_markdown(&note.body) {
+            y = draw_block(app, text, p, &block, x, y, content_w, pal, body_rect);
+            if y > body_rect.bottom() + 80.0 {
+                break;
+            }
+        }
     }
     p.pop_clip();
 
@@ -2065,9 +2400,15 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
 
 In the window: click views/notebooks/tags and notes, tick
 checkboxes, type in search for full-text search (#tag filters),
-Ctrl+N new note, Ctrl+F search, Ctrl+S save, Up/Down move in the
-list, Delete trashes the selected note. Click the title or body
-to edit (append-style P1 editor).
+Ctrl+N new note, Ctrl+D duplicate, Ctrl+F search, Ctrl+S save,
+Up/Down move in the list, Delete trashes the selected note
+(permanent delete needs a confirming second click). Click the
+title or body to edit with a cursor (arrows/Home/End, Ctrl+Z /
+Ctrl+Y undo/redo, Ctrl+Backspace deletes a word); the body shows
+markdown source while editing, Esc returns to the preview.
+Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
+\"+ Tag\" adds a tag. Env CRABBY_NOTES_RENDER_STATE=edit|tag renders
+the editing / tag-entry state for screenshots.
 ";
 
 fn main() {
@@ -2130,6 +2471,24 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
     {
+        match std::env::var("CRABBY_NOTES_RENDER_STATE").as_deref() {
+            Ok("edit") => {
+                app.focus = Focus::Body;
+                let mid = app.body_buf.text().len() / 2;
+                app.body_buf.set_cursor(mid);
+                app.status = if app.demo {
+                    "Editing demo note — changes are not saved.".into()
+                } else {
+                    "Editing — autosaves in a moment (Ctrl+S saves now).".into()
+                };
+            }
+            Ok("tag") => {
+                app.focus = Focus::Tag;
+                app.tag_input = "release".into();
+                app.status = "Type a tag, Enter adds it, Esc cancels.".into();
+            }
+            _ => {}
+        }
         let (w, h) = (1440u32, 900u32);
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
@@ -2159,6 +2518,10 @@ fn main() {
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {
+        if app.dirty_since.is_some() {
+            dirty = true;
+        }
+        app.autosave_tick();
         match window.next_event(Duration::from_millis(80)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2208,38 +2571,111 @@ fn main() {
                 let primary = modifiers.primary();
                 match key {
                     Key::Char(c) if primary && c.eq_ignore_ascii_case(&'n') => app.new_note(),
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'d') => {
+                        app.duplicate_selected()
+                    }
                     Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                         app.focus = Focus::Search
                     }
                     Key::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_now(),
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'z') && !modifiers.shift => {
+                        let undone = match app.focus {
+                            Focus::Title => app.title_buf.undo(),
+                            Focus::Body => app.body_buf.undo(),
+                            _ => false,
+                        };
+                        if undone {
+                            app.commit_buffers();
+                            app.status = "Undone.".into();
+                        }
+                    }
+                    Key::Char(c)
+                        if primary
+                            && (c.eq_ignore_ascii_case(&'y')
+                                || (c.eq_ignore_ascii_case(&'z') && modifiers.shift)) =>
+                    {
+                        let redone = match app.focus {
+                            Focus::Title => app.title_buf.redo(),
+                            Focus::Body => app.body_buf.redo(),
+                            _ => false,
+                        };
+                        if redone {
+                            app.commit_buffers();
+                            app.status = "Redone.".into();
+                        }
+                    }
                     Key::Escape => {
                         if app.focus == Focus::Search && !app.query.is_empty() {
                             app.query.clear();
                             let ids = app.visible_ids();
                             app.selected = ids.first().copied();
+                            app.sync_buffers();
                         }
+                        if matches!(app.focus, Focus::Notebook(_)) {
+                            app.confirm_field();
+                        }
+                        app.tag_input.clear();
+                        app.confirm_purge = None;
                         app.focus = Focus::None;
+                    }
+                    Key::Backspace if primary => {
+                        let done = match app.focus {
+                            Focus::Title => app.title_buf.delete_word_back(),
+                            Focus::Body => app.body_buf.delete_word_back(),
+                            _ => false,
+                        };
+                        if done {
+                            app.commit_buffers();
+                        }
                     }
                     Key::Backspace => app.backspace(),
                     Key::Enter => {
-                        if app.focus == Focus::Body {
+                        if matches!(app.focus, Focus::Tag | Focus::Notebook(_)) {
+                            app.confirm_field();
+                        } else if app.focus == Focus::Body {
                             app.type_text("\n");
                         } else if app.focus == Focus::Title {
                             app.focus = Focus::Body;
                         }
                     }
+                    Key::Left if matches!(app.focus, Focus::Title) => app.title_buf.move_left(),
+                    Key::Right if matches!(app.focus, Focus::Title) => app.title_buf.move_right(),
+                    Key::Left if matches!(app.focus, Focus::Body) => app.body_buf.move_left(),
+                    Key::Right if matches!(app.focus, Focus::Body) => app.body_buf.move_right(),
+                    Key::Home if matches!(app.focus, Focus::Title) => app.title_buf.move_home(),
+                    Key::End if matches!(app.focus, Focus::Title) => app.title_buf.move_end(),
+                    Key::Home if matches!(app.focus, Focus::Body) => app.body_buf.move_home(),
+                    Key::End if matches!(app.focus, Focus::Body) => app.body_buf.move_end(),
+                    Key::Down if app.focus == Focus::Body => app.body_buf.move_vertical(1),
+                    Key::Up if app.focus == Focus::Body => app.body_buf.move_vertical(-1),
                     Key::Down if app.focus == Focus::None || app.focus == Focus::Search => {
                         app.move_selection(1)
                     }
                     Key::Up if app.focus == Focus::None || app.focus == Focus::Search => {
                         app.move_selection(-1)
                     }
-                    Key::Delete if app.focus == Focus::None => {
-                        if let Some(id) = app.selected {
-                            app.store.trash(id, now_unix());
-                            app.after_change("Moved to Trash. Restore it from the Trash view.");
+                    Key::Delete if app.focus == Focus::Title => {
+                        if app.title_buf.delete_forward() {
+                            app.commit_buffers();
                         }
                     }
+                    Key::Delete if app.focus == Focus::Body => {
+                        if app.body_buf.delete_forward() {
+                            app.commit_buffers();
+                        }
+                    }
+                    Key::Delete if app.focus == Focus::None => {
+                        if let Some(id) = app.selected {
+                            let trashed = app.store.note(id).map(|n| n.trashed).unwrap_or(false);
+                            if trashed {
+                                app.editor_action(2);
+                            } else {
+                                app.store.trash(id, now_unix());
+                                app.after_change("Moved to Trash. Restore it from the Trash view.");
+                            }
+                        }
+                    }
+                    Key::Tab if app.focus == Focus::Title => app.focus = Focus::Body,
                     _ => {}
                 }
                 dirty = true;

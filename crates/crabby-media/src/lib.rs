@@ -46,7 +46,8 @@
 //! Motion JPEG and raw (RGB/YUV) frames decode to images, and a
 //! decodable audio track (PCM/ADPCM/MP3) plays through the same
 //! engine. Inter-frame codecs (H.264 etc.) are indexed only and
-//! say so. The demo catalog keeps [`player::StubOutput`]; real
+//! say so. Session state (playlists, recent, queue/position, volume,
+//! shuffle/repeat) persists locally via [`persist`]. The demo catalog keeps [`player::StubOutput`]; real
 //! folders use the engine. The binary (`src/main.rs`) renders the library +
 //! now-playing UI (with decoded waveform) over the demo catalog,
 //! or a real folder when given paths. `--probe <file>` decodes a
@@ -66,6 +67,7 @@ pub mod mp3_synth;
 pub mod ogg;
 pub mod opus;
 pub mod output;
+pub mod persist;
 pub mod player;
 pub mod playlist;
 pub mod resample;
@@ -94,6 +96,10 @@ pub use ogg::{
 };
 pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacket};
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
+pub use persist::{
+    apply as apply_media_state, capture as capture_media_state, default_state_path,
+    load as load_media_state, save as save_media_state, MediaState, RestoreReport,
+};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
