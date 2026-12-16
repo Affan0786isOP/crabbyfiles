@@ -1623,7 +1623,23 @@ mod tests {
     fn null_sink_is_honest_and_paces() {
         let sink = NullSink::default();
         assert!(!sink.is_real());
-        assert!(sink.label().contains("no audio device"));
+        // The label names the actual missing piece per OS; pin
+        // each platform's wording so it can never quietly claim
+        // a device search/backend that does not exist there.
+        let expected = if cfg!(target_os = "linux") {
+            "no audio device"
+        } else if cfg!(target_os = "windows") {
+            "WASAPI backend not implemented yet"
+        } else if cfg!(target_os = "macos") {
+            "CoreAudio backend not implemented yet"
+        } else {
+            "no audio backend for this platform yet"
+        };
+        assert!(
+            sink.label().starts_with("Decode only - ") && sink.label().contains(expected),
+            "label {:?} should contain {expected:?}",
+            sink.label()
+        );
         assert!(sink.paces_realtime());
     }
 }

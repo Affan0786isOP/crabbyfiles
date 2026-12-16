@@ -20,6 +20,7 @@
   dejavu_fonts,
   liberation_ttf,
   makeWrapper,
+  util-linux,
 }:
 
 rustPlatform.buildRustPackage {
@@ -44,6 +45,13 @@ rustPlatform.buildRustPackage {
   cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [ makeWrapper ];
+
+  # The agent ttev test renices a real child process through the
+  # task-manager facade, which shells out to `renice`
+  # (util-linux). The sandbox PATH has coreutils (`sleep`) but
+  # not util-linux, so without this the checkPhase fails with
+  # "Could not run renice ... No such file or directory".
+  nativeCheckInputs = [ util-linux ];
 
   buildInputs = [
     libx11
@@ -80,9 +88,13 @@ rustPlatform.buildRustPackage {
     #   XDG_DATA_DIRS; append DejaVu as a last resort so text always
     #   renders even with no system fonts installed. System/profile
     #   fonts (Noto etc.) still win: they come earlier in the path.
+    # - Task Manager set_priority shells out to `renice`
+    #   (util-linux); suffix it onto PATH so the verb works even
+    #   when the user profile does not provide it.
     wrapProgram $out/bin/crabbyfiles \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader ]} \
-      --suffix XDG_DATA_DIRS : ${dejavu_fonts}/share
+      --suffix XDG_DATA_DIRS : ${dejavu_fonts}/share \
+      --suffix PATH : ${lib.makeBinPath [ util-linux ]}
   '';
 
   meta = {

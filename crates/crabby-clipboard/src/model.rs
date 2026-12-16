@@ -126,7 +126,10 @@ impl Entry {
                 }
             }
             EntryKind::Path => {
-                let parent = t.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                // Split on either separator: Windows paths use
+                // `\`, and canonicalized ones arrive verbatim
+                // (`\\?\C:\...`), so `/` alone finds no parent.
+                let parent = t.rsplit_once(['/', '\\']).map(|(p, _)| p).unwrap_or("");
                 facts.push((
                     "Folder",
                     if parent.is_empty() {
@@ -136,7 +139,7 @@ impl Entry {
                     },
                 ));
                 if let Some((_, ext)) = t.rsplit_once('.') {
-                    if !ext.contains('/') && ext.len() <= 8 {
+                    if !ext.contains(['/', '\\']) && ext.len() <= 8 {
                         facts.push(("Extension", format!(".{ext}")));
                     }
                 }
@@ -263,8 +266,28 @@ fn is_path(t: &str) -> bool {
     if t.contains('\n') {
         return false;
     }
-    if t.starts_with('/') || t.starts_with("~/") || t.starts_with("./") || t.starts_with("../") {
+    if t.starts_with('/')
+        || t.starts_with("~/")
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || t.starts_with("~\\")
+        || t.starts_with(".\\")
+        || t.starts_with("..\\")
+    {
         return t.len() > 1;
+    }
+    // Windows verbatim/device and UNC paths. Canonicalized
+    // paths on Windows arrive as `\\?\C:\...` (or
+    // `\\?\UNC\server\share\...`), which starts with neither a
+    // drive letter nor `/`; plain UNC is `\\server\share\...`.
+    // Require a non-empty component after the prefix so a bare
+    // `\\` in prose is not a path.
+    for prefix in ["\\\\?\\", "\\\\.\\", "\\\\"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            return !rest.is_empty()
+                && !rest.starts_with('\\')
+                && (rest.contains('\\') || rest.contains(':'));
+        }
     }
     // Windows drive path: C:\... or C:/...
     let bytes = t.as_bytes();
@@ -275,8 +298,9 @@ fn is_path(t: &str) -> bool {
     {
         return true;
     }
-    // Relative path with a file extension: src/main.rs
-    if !t.contains(char::is_whitespace) && t.contains('/') {
+    // Relative path with a file extension: src/main.rs or
+    // src\main.rs
+    if !t.contains(char::is_whitespace) && (t.contains('/') || t.contains('\\')) {
         if let Some((_, ext)) = t.rsplit_once('.') {
             return (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric());
         }
@@ -1038,7 +1062,34 @@ mod tests {
         assert_eq!(classify("hello@crabbyfiles.com"), EntryKind::Email);
         assert_eq!(classify("/home/user/file.txt"), EntryKind::Path);
         assert_eq!(classify("C:\\Users\\roshan\\notes.txt"), EntryKind::Path);
+        // Windows canonicalize() output (verbatim prefix) is
+        // what the agent image-viewer copy actually hands the
+        // clipboard history on Windows; it must classify as a
+        // path, not text. Same for UNC and backslash-relative.
+        assert_eq!(
+            classify("\\\\?\\C:\\Users\\runner\\Temp\\workspace\\pic.jpg"),
+            EntryKind::Path
+        );
+        assert_eq!(
+            classify("\\\\?\\UNC\\server\\share\\pic.jpg"),
+            EntryKind::Path
+        );
+        assert_eq!(classify("\\\\server\\share\\pic.jpg"), EntryKind::Path);
+        assert_eq!(classify("src\\main.rs"), EntryKind::Path);
+        assert_eq!(classify("..\\notes.txt"), EntryKind::Path);
+        assert_eq!(classify("\\\\"), EntryKind::Text);
         assert_eq!(classify("src/main.rs"), EntryKind::Path);
+        // Detail facts split Windows paths on `\` too. (Short
+        // path: long mixed-case paths are masked as sensitive
+        // by design, which hides detail facts entirely.)
+        let mut h = History::new(10);
+        h.add("C:\\pics\\pic.jpg", Source::Agent, 100);
+        let facts = h.entries[0].detail_facts();
+        assert!(
+            facts.iter().any(|(k, v)| *k == "Folder" && v == "C:\\pics"),
+            "{facts:?}"
+        );
+        assert!(facts.iter().any(|(k, v)| *k == "Extension" && v == ".jpg"));
         assert_eq!(classify("#f06423"), EntryKind::Color);
         assert_eq!(classify("rgb(240, 100, 35)"), EntryKind::Color);
         assert_eq!(classify("42.5"), EntryKind::Number);
