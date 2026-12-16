@@ -8,7 +8,9 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a drawing window on the shared Crabby UI engine.
 //!
-//! Honest limits: no text tool, no layer masks, adjustments are
+//! Layer masks, 12 blend modes, brush dynamics (pressure/velocity/
+//! taper/stabilizer) and gradient fills live in `document`/`paint_ops`.
+//! Honest limits: no text tool, adjustments are
 //! destructive (undoable), PNG export uses the shared suite-ui
 //! encoder (filtered, compressed), and the agent API is a
 //! library facade, not a network endpoint.
@@ -16,6 +18,7 @@
 pub mod agent;
 pub mod canvas;
 pub mod document;
+pub mod paint_ops;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
@@ -24,6 +27,10 @@ pub use canvas::{
     rgb_to_hsv, Canvas, History,
 };
 pub use document::{blend_layer_pixel, BlendMode, DocHistory, Document, Layer, Selection};
+pub use paint_ops::{
+    gradient_color, gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer,
+    StrokePoint,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 
 /// Wall-clock Unix seconds for audit entries.

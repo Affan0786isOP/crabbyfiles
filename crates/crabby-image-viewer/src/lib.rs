@@ -10,6 +10,9 @@
 //! //! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
 //!   adjustments/vignette) with labeled undo/redo, histogram,
 //!   auto-enhance, text sidecar, PPM/BMP export.
+//! - [`filters`]: convolution filters (blur/sharpen/edge/median/
+//!   pixelate/posterize), resampling (nearest/bilinear/bicubic/area),
+//!   and the composed edit->filter->resize->encode export pipeline.
 //! - [`library`]: albums (folder/month/favorites/top-rated/user),
 //!   ratings, tags, favorites, search.
 //!
@@ -19,22 +22,26 @@
 
 pub mod agent;
 pub mod edit;
-pub mod library;
 pub mod exif;
+pub mod filters;
 pub mod gallery;
+pub mod library;
 pub mod view;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     ExifReport, ImageSummary, ViewState,
 };
+pub use edit::{
+    auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
+    EditStack, ExportFormat, Histogram,
+};
 pub use exif::{
     apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
     parse_orientation,
 };
-pub use edit::{
-    auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
-    EditStack, ExportFormat, Histogram,
+pub use filters::{
+    apply_filter, convolve3, fit_dims, gaussian_blur, render_export, resize_image, Filter, Resample,
 };
 pub use gallery::{is_image_path, scan_gallery, Gallery};
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
