@@ -791,8 +791,18 @@ mod tests {
         assert_eq!(got.health, PrefixHealth::Initialized);
         assert_eq!(got.arch, Some(PrefixArch::Win64));
         assert_eq!(got.windows_version.as_deref(), Some("win10"));
-        assert_eq!(got.drive_mappings.len(), 2);
-        assert!(got.warnings.iter().any(|w| w.contains("z:")));
+        // dosdevices/<letter>: entries are Unix symlinks whose
+        // names contain a colon, which no Windows filesystem can
+        // hold, so a prefix inspected on Windows honestly reports
+        // zero drive mappings; the fixture only creates them on
+        // Unix (make_wine_prefix).
+        #[cfg(unix)]
+        {
+            assert_eq!(got.drive_mappings.len(), 2);
+            assert!(got.warnings.iter().any(|w| w.contains("z:")));
+        }
+        #[cfg(not(unix))]
+        assert_eq!(got.drive_mappings.len(), 0);
 
         let compat = home.join("compatdata");
         make_wine_prefix(&compat.join("pfx"), true);
@@ -915,9 +925,15 @@ mod tests {
         std::fs::create_dir_all(&games).unwrap();
         let plan = plan_add_drive_mapping(&pfx, 'D', &games).unwrap();
         assert!(plan.path.ends_with("dosdevices/d:"));
-        // c: and existing z: are refused; missing target refused.
+        // c: is always refused; existing z: is refused where the
+        // fixture could create the dosdevices symlink (Unix only,
+        // see inspects_wine_and_proton_prefixes); missing target
+        // refused.
         assert!(plan_add_drive_mapping(&pfx, 'c', &games).is_err());
+        #[cfg(unix)]
         assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_err());
+        #[cfg(not(unix))]
+        assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_ok());
         assert!(plan_add_drive_mapping(&pfx, 'e', &home.join("nope")).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }

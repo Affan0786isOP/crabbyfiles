@@ -221,22 +221,43 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
         })
         .collect();
     for i in 0..plans.len() {
-        let target = plans[i]
+        // Explorer semantics: target names compare case-insensitively
+        // on every platform, so a batch planned on Linux cannot
+        // collide when applied on Windows/macOS. Scan the parent
+        // directory instead of `target.exists()`: on a
+        // case-insensitive filesystem a case-only rename (B.txt ->
+        // b.txt) makes the target "exist" because it is the source
+        // file itself, which is not a conflict, while on Linux a
+        // distinct b.txt sitting beside B.txt is one. An entry is a
+        // conflict only when its name matches the target
+        // case-insensitively and it is not the source entry itself.
+        let old_name = plans[i]
             .from
-            .parent()
-            .map(|p| p.join(&plans[i].new_name))
-            .unwrap_or_else(|| PathBuf::from(&plans[i].new_name));
-        let mut conflict = target.exists() && target != plans[i].from;
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = plans[i].from.parent().map(|p| p.to_path_buf());
+        let mut conflict = match parent.as_deref().and_then(|p| std::fs::read_dir(p).ok()) {
+            Some(entries) => entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name != old_name && name.to_lowercase() == plans[i].new_name.to_lowercase()
+            }),
+            // Parent unreadable: fall back to an existence probe,
+            // exempting a case-only rename of the source itself.
+            None => {
+                let target = parent
+                    .as_deref()
+                    .map(|p| p.join(&plans[i].new_name))
+                    .unwrap_or_else(|| PathBuf::from(&plans[i].new_name));
+                target.exists() && plans[i].new_name.to_lowercase() != old_name.to_lowercase()
+            }
+        };
         for (j, other) in plans.iter().enumerate() {
-            if i != j {
-                let other_target = other
-                    .from
-                    .parent()
-                    .map(|p| p.join(&other.new_name))
-                    .unwrap_or_else(|| PathBuf::from(&other.new_name));
-                if other_target == target {
-                    conflict = true;
-                }
+            if i != j
+                && other.from.parent() == plans[i].from.parent()
+                && other.new_name.to_lowercase() == plans[i].new_name.to_lowercase()
+            {
+                conflict = true;
             }
         }
         plans[i].conflict = conflict;
@@ -671,6 +692,15 @@ mod tests {
         assert_eq!(previews[0].status, RenameStatus::ConflictExisting);
         assert_eq!(previews[1].status, RenameStatus::Ready);
         assert_eq!(summary.conflicts, 1);
+        // Case-insensitive existing target: a -> TAKEN.txt collides
+        // with taken.txt even on a case-sensitive filesystem
+        // (Explorer semantics, same as the in-batch check below).
+        let spec = RenameSpec {
+            pattern: "TAKEN.txt".into(),
+            ..Default::default()
+        };
+        let (previews, _) = analyze_batch_rename(std::slice::from_ref(&a), &spec);
+        assert_eq!(previews[0].status, RenameStatus::ConflictExisting);
         assert!(!summary.can_apply());
         // In-batch duplicate differing only by case.
         let spec = RenameSpec {
