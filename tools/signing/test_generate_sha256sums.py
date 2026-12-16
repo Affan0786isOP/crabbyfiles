@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Tests for generate-sha256sums.py (stdlib unittest).
+
+Run: python3 tools/signing/test_generate_sha256sums.py
+Known-answer hashes, deterministic ordering/format, --check
+tamper/missing/extra detection, and the refusal rails (empty
+set, duplicate basenames, symlinks, whitespace names, listing
+the sums file in itself, overwrite without --force). Also
+cross-checks the generated file with verify-release.sh, the
+verifier users/CI already run, when sh is available.
+"""
+import hashlib
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+SCRIPT = HERE / "generate-sha256sums.py"
+VERIFY = HERE / "verify-release.sh"
+
+
+class GenerateSha256SumsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(
+            prefix="crabby-sha256sums-")
+        self.dir = pathlib.Path(self.tmp.name) / "dist"
+        self.dir.mkdir()
+        self.setup = self.dir / "crabbyfiles-0.2.0-setup.exe"
+        self.setup.write_bytes(b"MZ fixture installer bytes")
+        self.zip = self.dir / "crabbyfiles-0.2.0-windows-x64.zip"
+        self.zip.write_bytes(b"PK\x03\x04 fixture zip bytes")
+        self.sums = self.dir / "SHA256SUMS.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_gen(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            text=True, capture_output=True)
+
+    def test_dir_mode_sorted_known_hashes_and_self_excluded(self):
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = self.sums.read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        expected = sorted(
+            (hashlib.sha256(p.read_bytes()).hexdigest(), p.name)
+            for p in (self.setup, self.zip))
+        # Sorted by asset name, '<hash>  <name>' two-space format.
+        self.assertEqual(
+            lines,
+            [f"{h}  {n}" for h, n in
+             sorted(expected, key=lambda hn: hn[1])])
+        self.assertNotIn("SHA256SUMS.txt",
+                         self.sums.read_text().split("  ")[-1])
+
+    def test_generated_file_passes_verify_release(self):
+        self.assertEqual(self.run_gen("--dir", str(self.dir))
+                         .returncode, 0)
+        proc = subprocess.run(["sh", str(VERIFY), str(self.dir)],
+                              text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("all listed assets match", proc.stdout)
+
+    def test_check_detects_tamper_missing_and_extra(self):
+        self.assertEqual(self.run_gen("--dir", str(self.dir))
+                         .returncode, 0)
+        self.assertEqual(self.run_gen("--dir", str(self.dir),
+                                      "--check").returncode, 0)
+        self.setup.write_bytes(b"MZ tampered")
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("hash mismatch", proc.stderr)
+        self.setup.write_bytes(b"MZ fixture installer bytes")
+        extra = self.dir / "unlisted.txt"
+        extra.write_text("surprise")
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not listed", proc.stderr)
+        extra.unlink()
+        self.zip.unlink()
+        proc = self.run_gen("--dir", str(self.dir), "--check")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("listed but asset not present", proc.stderr)
+
+    def test_no_overwrite_without_force_then_force_regenerates(self):
+        self.assertEqual(self.run_gen("--dir", str(self.dir))
+                         .returncode, 0)
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--force", proc.stderr)
+        self.setup.write_bytes(b"MZ newer installer")
+        self.assertEqual(self.run_gen("--dir", str(self.dir),
+                                      "--force").returncode, 0)
+        self.assertEqual(self.run_gen("--dir", str(self.dir),
+                                      "--check").returncode, 0)
+
+    def test_explicit_files_and_refusals(self):
+        out = pathlib.Path(self.tmp.name) / "out.txt"
+        proc = self.run_gen("--out", str(out), str(self.zip),
+                            str(self.setup))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(out.read_text().splitlines()), 2)
+        # Empty set, duplicate basenames, whitespace names,
+        # symlinks, and listing the sums file in itself refuse.
+        empty = pathlib.Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        self.assertEqual(self.run_gen("--dir", str(empty))
+                         .returncode, 2)
+        other = pathlib.Path(self.tmp.name) / "other"
+        other.mkdir()
+        dupe = other / self.setup.name
+        dupe.write_bytes(b"MZ dupe")
+        proc = self.run_gen("--out", str(out), "--force",
+                            str(self.setup), str(dupe))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("duplicate", proc.stderr)
+        spaced = self.dir / "has space.zip"
+        spaced.write_bytes(b"PK")
+        proc = self.run_gen("--out", str(out), "--force",
+                            str(spaced))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("whitespace", proc.stderr)
+        link = self.dir / "link.exe"
+        link.symlink_to(self.setup)
+        proc = self.run_gen("--out", str(out), "--force", str(link))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("symlink", proc.stderr)
+        proc = self.run_gen("--out", str(out), "--force", str(out))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("cannot list itself", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

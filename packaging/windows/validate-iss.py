@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Static validation of packaging/windows/crabbyfiles.iss (Linux/CI).
+
+This is compile *preparation*, not a compile. It catches, on any
+OS and without Inno Setup, the classes of mistake that otherwise
+only surface as a cryptic ISCC failure on Windows:
+
+- section structure (known sections, no duplicates, [Code] last),
+  #define expansion (unknown defines are errors), and entry
+  parameter parsing (quoted strings, ``;`` separators, ``\\`` line
+  continuations);
+- [Setup] identity/version/scope values (AppId GUID shape,
+  AppVersion == crates/app/Cargo.toml, per-user default, x64,
+  output name) and that LicenseFile / SetupIconFile resolve to
+  real repo files (the icon must carry ICO magic);
+- every non-build [Files] Source: path exists in the repo;
+  build-output sources (target/release/*.exe|dll) are checked
+  against packaging/suite-apps.tsv and only required to exist
+  with --require-binaries (a fresh checkout has none);
+- cross-references: Types/Components/Tasks named by [Files],
+  [Icons], [Registry], [Run]/[UninstallRun] entries exist,
+  component parents exist, [Icons]/[Run] targets are files the
+  installer actually installs, [Code] deselect-sweep entries name
+  real components/exes, duplicate names/destinations rejected;
+- flag spelling per section (a typo'd flag is an ISCC error),
+  HKCU-only registry writes (per-user install policy), and the
+  silent-install contract documented in the .iss header plus
+  skipifsilent on the post-install launch.
+
+What this cannot prove: that ISCC compiles the script, that the
+Pascal [Code] is semantically correct, or that install/upgrade/
+uninstall behave on Windows. That still needs the Windows CI job
+(.github/workflows/packaging.yml windows-installer) observed
+green and real-hardware smoke; see installer-notes.md and
+docs/INSTALLER_VERIFICATION.md. Stdlib only, no network/telemetry.
+
+Usage: validate-iss.py [--root DIR] [--iss FILE]
+                       [--require-binaries]
+Exit 1 with one line per problem.
+"""
+import argparse
+import pathlib
+import re
+import sys
+
+KNOWN_SECTIONS = [
+    "Setup", "Languages", "Types", "Components", "Tasks", "Files",
+    "Icons", "Registry", "UninstallRun", "UninstallDelete", "Run",
+    "Code",
+]
+# Flags this script is allowed to use, per section. Deliberately
+# the subset CrabbyFiles needs: a new flag is a reviewable diff
+# here, and a typo fails on Linux instead of in ISCC.
+ALLOWED_FLAGS = {
+    "Types": {"iscustom"},
+    "Components": {"fixed"},
+    "Tasks": {"unchecked", "checkedonce"},
+    "Files": {"ignoreversion", "restartreplace", "recursesubdirs",
+               "createallsubdirs", "onlyifdoesntexist"},
+    "Icons": {"createonlyiffileexists", "dontcloseonexit"},
+    "Registry": {"uninsdeletekey", "uninsdeletevalue",
+                 "createvalueifdoesntexist", "preservekey"},
+    "Run": {"nowait", "postinstall", "skipifsilent", "runhidden",
+            "shellexec", "waituntilterminated"},
+    "UninstallRun": {"runhidden", "skipifdoesntexist", "nowait",
+                     "shellexec", "waituntilterminated"},
+}
+KNOWN_CONSTANTS = {"app", "group", "autodesktop", "autopf", "cm",
+                   "compiler", "win", "sys", "tmp", "commonappdata",
+                   "userappdata", "localappdata", "uninstallexe"}
+SILENT_CONTRACT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                   "/TYPE=compact", "/COMPONENTS=", "/TASKS=",
+                   "/CURRENTUSER", "/ALLUSERS", "unins000.exe"]
+
+
+def logical_lines(text):
+    """Join Inno ``\\`` line continuations, keeping line numbers."""
+    out, buf, start = [], "", 1
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.rstrip()
+        if not buf:
+            start = lineno
+        if line.endswith("\\") and not line.endswith("\\\\"):
+            buf += line[:-1].rstrip() + " "
+            continue
+        out.append((start, buf + line))
+        buf = ""
+    if buf:
+        out.append((start, buf))
+    return out
+
+
+def split_params(line):
+    """Split an Inno entry on ';' outside double quotes."""
+    parts, buf, in_quote = [], "", False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == '"':
+            if in_quote and line[i + 1:i + 2] == '"':
+                buf += '""'
+                i += 2
+                continue
+            in_quote = not in_quote
+            buf += ch
+        elif ch == ";" and not in_quote:
+            parts.append(buf)
+            buf = ""
+        else:
+            buf += ch
+        i += 1
+    parts.append(buf)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('""', '"')
+    return value
+
+
+def parse_entry(line):
+    """'Name: \"x\"; Flags: fixed' -> {'name': 'x', 'flags': 'fixed'}"""
+    params = {}
+    for part in split_params(line):
+        if ":" not in part:
+            return None, part
+        key, value = part.split(":", 1)
+        params[key.strip().lower()] = unquote(value)
+    return params, None
+
+
+class Validator:
+    def __init__(self, root, iss_path, require_binaries):
+        self.root = root.resolve()
+        self.iss_path = iss_path.resolve()
+        self.require_binaries = require_binaries
+        self.problems = []
+        self.defines = {}
+        self.sections = {}      # name -> [(lineno, line)]
+        self.section_order = []
+        self.build_outputs = []  # repo-relative target/release paths
+        self.repo_files = []     # repo-relative checked-in paths
+        self.installed = set()   # lower-case {app}-relative dest paths
+
+    def err(self, msg):
+        self.problems.append(msg)
+
+    # -- parsing -------------------------------------------------
+    def parse(self, text):
+        current = None
+        for lineno, line in logical_lines(text):
+            stripped = line.strip()
+            if current == "Code":
+                self.sections["Code"].append((lineno, line))
+                continue
+            if not stripped or stripped.startswith(";"):
+                continue
+            if stripped.startswith("#define"):
+                m = re.match(r'#define\s+([A-Za-z_]\w*)\s+(.+)$', stripped)
+                if not m:
+                    self.err(f"line {lineno}: malformed #define")
+                    continue
+                name, value = m.group(1), unquote(m.group(2))
+                if name in self.defines:
+                    self.err(f"line {lineno}: duplicate #define {name}")
+                self.defines[name] = value
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                current = stripped[1:-1]
+                if current not in KNOWN_SECTIONS:
+                    self.err(f"line {lineno}: unknown section [{current}]")
+                if current in self.sections:
+                    self.err(f"line {lineno}: duplicate section [{current}]")
+                self.sections.setdefault(current, [])
+                self.section_order.append(current)
+                continue
+            if current is None:
+                self.err(f"line {lineno}: entry outside any section: "
+                         f"{stripped!r}")
+                continue
+            self.sections[current].append((lineno, stripped))
+        for required in ("Setup", "Types", "Components", "Files"):
+            if required not in self.sections:
+                self.err(f"missing required section [{required}]")
+        if "Code" in self.section_order and \
+                self.section_order[-1] != "Code":
+            self.err("[Code] must be the last section")
+
+    def expand(self, value, lineno):
+        for _ in range(10):
+            m = re.search(r"\{#([A-Za-z_]\w*)\}", value)
+            if not m:
+                return value
+            if m.group(1) not in self.defines:
+                self.err(f"line {lineno}: unknown define "
+                         f"{{#{m.group(1)}}}")
+                return value
+            value = value[:m.start()] + self.defines[m.group(1)] + \
+                value[m.end():]
+        self.err(f"line {lineno}: #define expansion does not terminate")
+        return value
+
+    def entries(self, section):
+        """Parsed param dicts for a section, defines expanded."""
+        out = []
+        for lineno, line in self.sections.get(section, []):
+            params, bad = parse_entry(line)
+            if params is None:
+                self.err(f"[{section}] line {lineno}: parameter "
+                         f"without ':' : {bad!r}")
+                continue
+            out.append((lineno, {k: self.expand(v, lineno)
+                                 for k, v in params.items()}))
+        return out
+
+    def check_constants(self, section, lineno, params):
+        for value in params.values():
+            for name in re.findall(r"\{([a-z]+)(?::[^}]*)?\}", value):
+                if name not in KNOWN_CONSTANTS:
+                    self.err(f"[{section}] line {lineno}: unknown "
+                             f"Inno constant {{{name}}}")
+
+    def check_flags(self, section, lineno, params):
+        for flag in params.get("flags", "").split():
+            if flag not in ALLOWED_FLAGS.get(section, set()):
+                self.err(f"[{section}] line {lineno}: flag {flag!r} "
+                         f"not in the allowed {section} set "
+                         f"{sorted(ALLOWED_FLAGS.get(section, ()))}")
+
+    def resolve_repo_path(self, section, lineno, raw):
+        """Inno source path -> repo-relative posix path or None."""
+        if re.match(r"^[A-Za-z]:", raw) or raw.startswith("\\\\"):
+            self.err(f"[{section}] line {lineno}: absolute source "
+                     f"path {raw!r} (must be repo-relative)")
+            return None
+        if "*" in raw or "?" in raw:
+            self.err(f"[{section}] line {lineno}: wildcard source "
+                     f"{raw!r} cannot be statically verified")
+            return None
+        path = (self.iss_path.parent / raw.replace("\\", "/")).resolve()
+        try:
+            rel = path.relative_to(self.root)
+        except ValueError:
+            self.err(f"[{section}] line {lineno}: source {raw!r} "
+                     f"escapes the repo root")
+            return None
+        return rel.as_posix()
+
+    # -- checks --------------------------------------------------
+    def check_setup(self, text):
+        setup = {}
+        for lineno, line in self.sections.get("Setup", []):
+            if "=" not in line:
+                self.err(f"[Setup] line {lineno}: not Key=Value: {line!r}")
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key in setup:
+                self.err(f"[Setup] line {lineno}: duplicate key {key}")
+            setup[key] = (lineno, self.expand(value.strip(), lineno))
+        for key in ("AppId", "AppName", "AppVersion", "AppPublisher",
+                    "DefaultDirName", "LicenseFile", "OutputDir",
+                    "OutputBaseFilename", "PrivilegesRequired",
+                    "ArchitecturesAllowed", "SetupIconFile",
+                    "UninstallDisplayIcon"):
+            if key not in setup:
+                self.err(f"[Setup] missing required key {key}")
+        if self.problems and "AppVersion" not in setup:
+            return setup
+        version = setup.get("AppVersion", (0, ""))[1]
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            self.err(f"[Setup] AppVersion {version!r} is not X.Y.Z")
+        manifest = self.root / "crates/app/Cargo.toml"
+        if manifest.is_file():
+            m = re.search(r'^version\s*=\s*"([^"]+)"',
+                          manifest.read_text(), re.M)
+            if m and m.group(1) != version:
+                self.err(f"[Setup] AppVersion {version} != "
+                         f"crates/app/Cargo.toml {m.group(1)}")
+        app_id = setup.get("AppId", (0, ""))[1]
+        if not re.fullmatch(
+                r"\{\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+                r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}", app_id):
+            self.err(f"[Setup] AppId {app_id!r} is not an Inno "
+                     f"{{{{GUID}}}} identity")
+        if setup.get("PrivilegesRequired", (0, ""))[1] != "lowest":
+            self.err("[Setup] PrivilegesRequired must stay 'lowest' "
+                     "(per-user default; overrides are opt-in)")
+        if "x64compatible" not in \
+                setup.get("ArchitecturesAllowed", (0, ""))[1]:
+            self.err("[Setup] ArchitecturesAllowed must include "
+                     "x64compatible")
+        expected_out = f"crabbyfiles-{version}-setup"
+        if setup.get("OutputBaseFilename", (0, ""))[1] != expected_out:
+            self.err(f"[Setup] OutputBaseFilename must be "
+                     f"{expected_out!r} (winget/SHA256SUMS naming)")
+        for key in ("LicenseFile", "SetupIconFile"):
+            if key not in setup:
+                continue
+            lineno, raw = setup[key]
+            rel = self.resolve_repo_path("Setup", lineno, raw)
+            if rel is None:
+                continue
+            self.repo_files.append(rel)
+            path = self.root / rel
+            if not path.is_file():
+                self.err(f"[Setup] {key}={raw!r} -> {rel} does not exist")
+            elif key == "SetupIconFile" and \
+                    path.read_bytes()[:4] != b"\x00\x00\x01\x00":
+                self.err(f"[Setup] SetupIconFile {rel} lacks ICO magic")
+        if "OutputDir" in setup:
+            lineno, raw = setup["OutputDir"]
+            rel = self.resolve_repo_path("Setup", lineno, raw)
+            if rel is not None and rel != "dist":
+                self.err(f"[Setup] OutputDir resolves to {rel!r}, "
+                         f"expected 'dist'")
+        for needle in SILENT_CONTRACT:
+            if needle not in text:
+                self.err(f".iss header silent-install contract is "
+                         f"missing {needle!r} (see installer-notes.md)")
+        return setup
+
+    def named_entries(self, section):
+        names = {}
+        for lineno, params in self.entries(section):
+            self.check_constants(section, lineno, params)
+            self.check_flags(section, lineno, params)
+            name = params.get("name", "")
+            if not name:
+                self.err(f"[{section}] line {lineno}: entry without Name")
+                continue
+            if name in names:
+                self.err(f"[{section}] line {lineno}: duplicate "
+                         f"Name {name!r}")
+            if not params.get("description"):
+                self.err(f"[{section}] line {lineno}: {name!r} has "
+                         f"no Description")
+            names[name] = (lineno, params)
+        return names
+
+    def check_refs(self, section, lineno, params, types, components,
+                   tasks):
+        for type_name in params.get("types", "").split():
+            if type_name not in types:
+                self.err(f"[{section}] line {lineno}: unknown Type "
+                         f"{type_name!r}")
+        for comp in re.split(r"[\s,]+", params.get("components", "")):
+            if comp and comp not in components:
+                self.err(f"[{section}] line {lineno}: unknown "
+                         f"Component {comp!r}")
+        for task in re.split(r"[\s,]+", params.get("tasks", "")):
+            if task and task not in tasks:
+                self.err(f"[{section}] line {lineno}: unknown Task "
+                         f"{task!r}")
+
+    def check_files(self, types, components, tasks):
+        dests = {}
+        for lineno, params in self.entries("Files"):
+            self.check_constants("Files", lineno, params)
+            self.check_flags("Files", lineno, params)
+            self.check_refs("Files", lineno, params, types,
+                            components, tasks)
+            source, dest = params.get("source", ""), \
+                params.get("destdir", "")
+            if not source or not dest:
+                self.err(f"[Files] line {lineno}: Source and DestDir "
+                         f"are both required")
+                continue
+            if dest != "{app}" and not dest.startswith("{app}\\"):
+                self.err(f"[Files] line {lineno}: DestDir {dest!r} "
+                         f"must be under {{app}}")
+            rel = self.resolve_repo_path("Files", lineno, source)
+            if rel is None:
+                continue
+            dest_rel = (dest[len("{app}"):].strip("\\") + "\\" +
+                        pathlib.PurePosixPath(rel).name).strip("\\")
+            key = dest_rel.lower()
+            if key in dests:
+                self.err(f"[Files] line {lineno}: duplicate install "
+                         f"destination {dest_rel!r} (line {dests[key]})")
+            dests[key] = lineno
+            self.installed.add(key)
+            if rel.startswith("target/release/"):
+                if pathlib.PurePosixPath(rel).suffix not in (".exe",
+                                                             ".dll"):
+                    self.err(f"[Files] line {lineno}: build output "
+                             f"{rel} is not an .exe/.dll")
+                self.build_outputs.append(rel)
+                if self.require_binaries:
+                    path = self.root / rel
+                    if not path.is_file() or path.stat().st_size == 0:
+                        self.err(f"[Files] line {lineno}: required "
+                                 f"build output {rel} missing/empty "
+                                 f"(--require-binaries)")
+            else:
+                self.repo_files.append(rel)
+                if not (self.root / rel).is_file():
+                    self.err(f"[Files] line {lineno}: Source {source!r} "
+                             f"-> {rel} does not exist in the repo")
+        # Build outputs must be exactly the catalog binaries + DLL:
+        # an exe the catalog does not know would ship unlisted, and
+        # a catalog binary missing here would not ship on Windows.
+        tsv = self.root / "packaging/suite-apps.tsv"
+        if tsv.is_file():
+            catalog = {line.split("\t")[1] + ".exe"
+                       for line in tsv.read_text().splitlines()
+                       if line and not line.startswith("#")
+                       and not line.startswith("id\t")}
+            shipped = {pathlib.PurePosixPath(p).name
+                       for p in self.build_outputs}
+            for name in sorted(catalog - shipped):
+                self.err(f"[Files] catalog binary {name} has no "
+                         f"[Files] entry")
+            for name in sorted(shipped - catalog - {"crabby_shell.dll"}):
+                self.err(f"[Files] {name} is not in suite-apps.tsv")
+            if "crabby_shell.dll" not in shipped:
+                self.err("[Files] crabby_shell.dll (core) is missing")
+
+    def check_installed_target(self, section, lineno, filename):
+        if not filename.startswith("{app}\\"):
+            self.err(f"[{section}] line {lineno}: Filename "
+                     f"{filename!r} must be under {{app}}")
+            return
+        rel = filename[len("{app}\\"):].lower()
+        if rel not in self.installed:
+            self.err(f"[{section}] line {lineno}: Filename "
+                     f"{filename!r} is not installed by [Files]")
+
+    def check_rest(self, types, components, tasks):
+        icon_names = set()
+        for lineno, params in self.entries("Icons"):
+            self.check_constants("Icons", lineno, params)
+            self.check_flags("Icons", lineno, params)
+            self.check_refs("Icons", lineno, params, types,
+                            components, tasks)
+            name = params.get("name", "")
+            if name in icon_names:
+                self.err(f"[Icons] line {lineno}: duplicate Name {name!r}")
+            icon_names.add(name)
+            self.check_installed_target("Icons", lineno,
+                                        params.get("filename", ""))
+        for lineno, params in self.entries("Registry"):
+            self.check_constants("Registry", lineno, params)
+            self.check_flags("Registry", lineno, params)
+            self.check_refs("Registry", lineno, params, types,
+                            components, tasks)
+            if params.get("root") != "HKCU":
+                self.err(f"[Registry] line {lineno}: Root must be "
+                         f"HKCU (per-user install policy), got "
+                         f"{params.get('root')!r}")
+            if not params.get("subkey"):
+                self.err(f"[Registry] line {lineno}: missing Subkey")
+        for section in ("Run", "UninstallRun"):
+            for lineno, params in self.entries(section):
+                self.check_constants(section, lineno, params)
+                self.check_flags(section, lineno, params)
+                self.check_refs(section, lineno, params, types,
+                                components, tasks)
+                self.check_installed_target(
+                    section, lineno, params.get("filename", ""))
+                if section == "Run" and \
+                        "skipifsilent" not in params.get("flags", ""):
+                    self.err(f"[Run] line {lineno}: post-install "
+                             f"launch must be skipifsilent (silent/"
+                             f"winget installs never open the app)")
+        for lineno, params in self.entries("UninstallDelete"):
+            self.check_constants("UninstallDelete", lineno, params)
+            if params.get("type") not in ("dirifempty", "files",
+                                          "filesandordirs"):
+                self.err(f"[UninstallDelete] line {lineno}: unknown "
+                         f"Type {params.get('type')!r}")
+            if not params.get("name", "").startswith("{app}"):
+                self.err(f"[UninstallDelete] line {lineno}: Name "
+                         f"must be under {{app}}")
+        for lineno, params in self.entries("Languages"):
+            messages = params.get("messagesfile", "")
+            if not messages.startswith("compiler:"):
+                rel = self.resolve_repo_path("Languages", lineno,
+                                             messages)
+                if rel is not None and not (self.root / rel).is_file():
+                    self.err(f"[Languages] line {lineno}: "
+                             f"MessagesFile {messages!r} not found")
+
+    def check_code(self, components):
+        code = "\n".join(line for _n, line in
+                         self.sections.get("Code", []))
+        if not code:
+            return
+        begins = len(re.findall(r"\bbegin\b", code))
+        ends = len(re.findall(r"\bend\b", code))
+        if begins != ends:
+            self.err(f"[Code] begin/end imbalance: {begins} begin, "
+                     f"{ends} end (ISCC would reject this)")
+        shipped = {pathlib.PurePosixPath(p).name
+                   for p in self.build_outputs}
+        for comp, exe in re.findall(
+                r"RemoveIfDeselected\('([^']+)',\s*'([^']+)'", code):
+            if comp not in components:
+                self.err(f"[Code] sweep names unknown component "
+                         f"{comp!r}")
+            if exe not in shipped:
+                self.err(f"[Code] sweep names {exe!r}, which [Files] "
+                         f"does not install")
+
+    def run(self):
+        if not self.iss_path.is_file():
+            self.err(f"{self.iss_path} does not exist")
+            return 1
+        text = self.iss_path.read_text()
+        self.parse(text)
+        self.check_setup(text)
+        types = self.named_entries("Types")
+        components = self.named_entries("Components")
+        tasks = self.named_entries("Tasks")
+        for name, (lineno, params) in components.items():
+            if "\\" in name and name.rsplit("\\", 1)[0] not in components:
+                self.err(f"[Components] line {lineno}: parent of "
+                         f"{name!r} is not a component")
+            for type_name in params.get("types", "").split():
+                if type_name not in types:
+                    self.err(f"[Components] line {lineno}: {name!r} "
+                             f"names unknown Type {type_name!r}")
+        self.check_files(types, components, tasks)
+        self.check_rest(types, components, tasks)
+        self.check_code(components)
+        if self.problems:
+            print("validate-iss: FAILED (static check only; ISCC "
+                  "was not run)")
+            for problem in self.problems:
+                print(f"  - {problem}")
+            return 1
+        deferred = "" if self.require_binaries else \
+            " (existence deferred: pass --require-binaries after " \
+            "building the suite)"
+        print(f"validate-iss: OK static validation of "
+              f"{self.iss_path.relative_to(self.root)}: "
+              f"{len(self.sections)} sections, "
+              f"{len(components)} components, {len(types)} types, "
+              f"{len(tasks)} tasks, {len(set(self.repo_files))} repo "
+              f"files exist, {len(self.build_outputs)} build "
+              f"outputs match the catalog{deferred}. "
+              f"ISCC compile and Windows install NOT proven.")
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=pathlib.Path, default=None,
+                        help="repo root (default: two levels above "
+                             "this script)")
+    parser.add_argument("--iss", type=pathlib.Path, default=None,
+                        help="crabbyfiles.iss path (default under "
+                             "--root)")
+    parser.add_argument("--require-binaries", action="store_true",
+                        help="also require every target/release "
+                             "build output to exist and be non-empty")
+    args = parser.parse_args()
+    root = args.root or pathlib.Path(__file__).resolve().parents[2]
+    iss = args.iss or root / "packaging/windows/crabbyfiles.iss"
+    return Validator(root, iss, args.require_binaries).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
