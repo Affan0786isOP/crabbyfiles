@@ -17,7 +17,7 @@
 
 pub mod agent;
 pub mod model;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod shortcuts;
 

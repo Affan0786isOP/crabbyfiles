@@ -157,6 +157,73 @@ pub fn execute(plan: &LaunchPlan) -> Result<LaunchOutcome, String> {
     })
 }
 
+/// Program basename used for running-process matching: path and
+/// `.exe` stripped, lower-cased. Linux `comm` truncates to 15
+/// chars, so matching also accepts that truncation.
+pub fn program_basename(program: &str) -> String {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Which registry apps are running, given live process names
+/// (basenames). Pure, so it is testable on every platform; the
+/// caller supplies names from `/proc` on Linux. An app matches
+/// when a process name equals its program basename (or its
+/// 15-char `comm` truncation). URL/empty argv never matches.
+pub fn running_ids_from_process_names<'a>(
+    entries: impl IntoIterator<Item = &'a AppEntry>,
+    process_names: &[String],
+) -> std::collections::HashSet<String> {
+    let names: std::collections::HashSet<String> =
+        process_names.iter().map(|n| program_basename(n)).collect();
+    entries
+        .into_iter()
+        .filter(|e| match e.program() {
+            Some(prog) if !prog.contains("://") => {
+                let base = program_basename(prog);
+                names.contains(&base) || (base.len() > 15 && names.contains(&base[..15]))
+            }
+            _ => false,
+        })
+        .map(|e| e.id.clone())
+        .collect()
+}
+
+/// Live process basenames on Linux via `/proc/<pid>/comm`.
+/// Other platforms return empty: there the running indicator
+/// reflects apps launched from this launcher session only
+/// (stated in the launcher help/status, not hidden).
+pub fn live_process_names() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) {
+                    let comm = comm.trim();
+                    if !comm.is_empty() {
+                        out.push(comm.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +257,30 @@ mod tests {
         // Metacharacters stay inert argv data.
         let plan = plan_for(files, &["; rm -rf /".to_string()]).unwrap();
         assert_eq!(plan.args, vec!["; rm -rf /"]);
+    }
+
+    #[test]
+    fn running_match_by_basename_and_comm_truncation() {
+        let reg = Registry::with_suite();
+        let names = vec![
+            "crabbyfiles".to_string(),
+            "/usr/bin/crabby-terminal".to_string(),
+            "firefox".to_string(),
+        ];
+        let running = running_ids_from_process_names(reg.apps.iter(), &names);
+        assert!(running.contains("suite:files"));
+        assert!(running.contains("suite:terminal"));
+        assert!(!running.contains("suite:browser"));
+        assert_eq!(program_basename("C:\\Apps\\CrabbyFiles.EXE"), "crabbyfiles");
+        // 15-char comm truncation of a longer program name.
+        let long = entry(vec!["crabby-notifications"], true);
+        let names = vec!["crabby-notifica".to_string()];
+        assert!(running_ids_from_process_names([&long], &names).contains("desktop:test"));
+        // Settings and Shell share the crabby-shell binary: both
+        // light up, which is honest (same process).
+        let names = vec!["crabby-shell".to_string()];
+        let running = running_ids_from_process_names(reg.apps.iter(), &names);
+        assert!(running.contains("suite:shell") && running.contains("suite:settings"));
     }
 
     #[test]

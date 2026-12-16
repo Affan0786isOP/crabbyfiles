@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="PDF Reader">
+<title>PDF Reader</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#2e6fb8"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M20 10h16l9 9v35H20z"/><path d="M36 10v9h9M26 30h13M26 39h13"/></g>
+</svg>

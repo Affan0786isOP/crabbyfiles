@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Settings">
+<title>Settings</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M14 22h36M14 42h36"/><circle cx="25" cy="22" r="5" fill="#ffffff"/><circle cx="40" cy="42" r="5" fill="#ffffff"/></g>
+</svg>

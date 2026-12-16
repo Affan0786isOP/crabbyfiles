@@ -18,7 +18,7 @@
 pub mod agent;
 pub mod calc;
 pub mod model;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod providers;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, ResultView};

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Terminal">
+<title>Terminal</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="12" y="16" width="40" height="32" rx="5"/><path d="M20 26l8 6-8 6M32 40h12"/></g>
+</svg>

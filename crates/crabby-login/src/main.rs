@@ -21,7 +21,7 @@
 //! `--demo` (or an empty readout) selects the labelled sample
 //! data. See docs/LOGIN_SCREEN.md.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

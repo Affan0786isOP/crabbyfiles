@@ -15,7 +15,7 @@
 //! toast and macOS bridges are designed stubs with tested
 //! payload conversion. Banners are drawn by this window.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -501,6 +501,20 @@ fn app_color(app_id: &str) -> Color {
 }
 
 fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, cy: f32, r: f32) {
+    // Suite apps show their shared per-app tile icon (same as
+    // the launcher); other apps keep the initial-letter disc.
+    if let Some(icon) = crabby_suite_ui::icons::suite_icon_for_app_id(app_id) {
+        crabby_suite_ui::icons::draw_app_tile_icon(
+            text,
+            p,
+            icon.glyph,
+            None,
+            icon.tint(),
+            Point::new(cx, cy),
+            r * 2.0,
+        );
+        return;
+    }
     p.circle(Point::new(cx, cy), r, app_color(app_id));
     let initial = app_name.chars().next().unwrap_or('?').to_string();
     text.draw_center(p, &initial, cx, cy + r * 0.38, r * 1.05, Color::WHITE, true);
