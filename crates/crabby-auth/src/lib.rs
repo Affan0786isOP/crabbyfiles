@@ -18,6 +18,13 @@
 //! - [`session_lock`]: the fail-closed ext-session-lock policy
 //!   machine (when a lock may be claimed / unlock may be sent).
 //!   No protocol or credential code.
+//! - [`passkey`]: WebAuthn/passkey ceremony options,
+//!   authenticator-data and client-data parsing, credential
+//!   registry with clone detection, and a fail-closed backend
+//!   seam. No CTAP2/platform authenticator and no signature
+//!   verification yet; every ceremony returns
+//!   `BackendUnavailable` and verification returns
+//!   `NotImplemented`, never success.
 //! - `greetd` (default-off `greetd-ipc` feature, no shipped
 //!   binary enables it): greetd IPC framing/codec, the PAM
 //!   conversation state machine and a Unix-socket transport.
@@ -32,6 +39,7 @@
 
 #[cfg(feature = "greetd-ipc")]
 pub mod greetd;
+pub mod passkey;
 pub mod session_lock;
 pub mod time;
 
