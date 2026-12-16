@@ -82,7 +82,7 @@ first-run verification on those OSes is still owed.
 
 ## System-plan rows (bound 2026-12-16)
 
-Eleven formerly stored-only rows now execute a confirmation-gated
+Nineteen formerly stored-only rows now execute a confirmation-gated
 backend plan (`Effect::SystemPlan` -> `settings::system_plan_suffix`,
 shared by the GUI dialog path and the agent API; agents also need
 `apply_system_writes`, otherwise the status says stored). Every row
@@ -102,6 +102,14 @@ outcome, never a bare "(stored)" claim in the base status:
 | Battery saver | `powerprofilesctl set power-saver/balanced` | stored | `pmset -a lowpowermode` |
 | Bluetooth discoverable | `bluetoothctl discoverable` | stored | `blueutil --discoverable` when installed |
 | Two-sided / Color | `lpoptions -o sides=...` / `print-color-mode=...` (allowlisted) | stored | `lpoptions` (CUPS) |
+| Lid close action | `gsettings` GNOME power plugin (AC+battery; sleep/lock/hibernate/nothing) | `powercfg` LIDACTION AC+DC + SETACTIVE (lock has no powercfg value: stored) | stored |
+| Lock screen after | `gsettings` GNOME screensaver `lock-enabled`+`lock-delay` | stored | `defaults` askForPassword(+Delay) |
+| Require password on wake | `gsettings` GNOME screensaver `lock-enabled` | stored | `defaults` askForPassword |
+| Location access | `gsettings` `org.gnome.system.location enabled` | stored | stored |
+| Reduce motion | `gsettings` `enable-animations` (inverse) | stored | `defaults` universalaccess reduceMotion |
+| Large cursor | `gsettings` `cursor-size` 48/24 | stored | stored |
+| Sticky keys | `gsettings` a11y keyboard `stickykeys-enable` | stored | stored |
+| Screen reader | `gsettings` a11y applications `screen-reader-enabled` | stored | stored |
 
 The Bluetooth radio toggle (`bluetooth.enabled`) also now carries
 `Effect::Bluetooth` in the GUI generic-toggle path (it previously
@@ -116,11 +124,11 @@ returned `Effect::None` there; only the agent path applied it).
   default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
   reads use sysfs + tool text only.
-- Still stored-only (labelled as such in-row): display scale,
-  lid action, lock-after, auto-login/require-password, privacy
-  sensor toggles, gaming toggles, update channel/auto, storage
-  sense/cleanup schedule, Bluetooth auto-connect, accessibility
-  toggles beyond Crabby-internal high contrast/text scale.
+- Still stored-only (labelled as such in-row): display scale
+  (stepper UX + no exact fractional CLI), auto-login, privacy
+  microphone/camera/activity toggles, gaming toggles, update
+  channel/auto, storage sense/cleanup schedule, Bluetooth
+  auto-connect. High contrast/text scale apply inside Crabby.
 
 ## Tests
 

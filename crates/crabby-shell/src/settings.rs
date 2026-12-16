@@ -2422,7 +2422,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 choice(
                     "power.lid_action",
                     "Lid close action",
-                    "Stored preference",
+                    "Applied via gsettings/powercfg when present, else stored; asks first",
                     &LID_ACTIONS,
                     &s.lid_action,
                 ),
@@ -2979,14 +2979,14 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 minutes_choice(
                     "accounts.lock_after",
                     "Lock screen after",
-                    "Stored; idle lock wiring pending",
+                    "Applied via gsettings/defaults when present, else stored; asks first",
                     &LOCK_AFTER_MINS,
                     s.lock_after_min,
                 ),
                 toggle(
                     "accounts.require_password_on_wake",
                     "Require password on wake",
-                    "Stored preference",
+                    "Applied via gsettings/defaults when present, else stored; asks first",
                     s.require_password_on_wake,
                 ),
             ]
@@ -3151,7 +3151,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             toggle(
                 "privacy.location",
                 "Location access",
-                "Stored; per-app prompts pending",
+                "Applied via gsettings (GNOME) when present, else stored; asks first",
                 s.location,
             ),
             toggle(
@@ -3210,25 +3210,25 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             toggle(
                 "accessibility.reduce_motion",
                 "Reduce motion",
-                "Stored; animations honor it as they land",
+                "Applied via gsettings/defaults when present, else stored; asks first",
                 s.reduce_motion,
             ),
             toggle(
                 "accessibility.large_cursor",
                 "Large cursor",
-                "Stored; compositor cursor pending",
+                "Applied via gsettings (GNOME) when present, else stored; asks first",
                 s.large_cursor,
             ),
             toggle(
                 "accessibility.sticky_keys",
                 "Sticky keys",
-                "Stored; input wiring pending",
+                "Applied via gsettings (GNOME) when present, else stored; asks first",
                 s.sticky_keys,
             ),
             toggle(
                 "accessibility.screen_reader",
                 "Screen reader",
-                "Stored; accessibility bridge wiring pending",
+                "Applied via gsettings (GNOME) when present, else stored; asks first",
                 s.screen_reader,
             ),
         ],
@@ -3281,6 +3281,14 @@ pub fn is_system_plan_id(id: &str) -> bool {
             | "bluetooth.discoverable"
             | "printers.duplex"
             | "printers.color"
+            | "power.lid_action"
+            | "accounts.lock_after"
+            | "accounts.require_password_on_wake"
+            | "privacy.location"
+            | "accessibility.reduce_motion"
+            | "accessibility.large_cursor"
+            | "accessibility.sticky_keys"
+            | "accessibility.screen_reader"
     )
 }
 
@@ -3634,14 +3642,6 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
             *v
         })
     }
-    let mins_status = |label: &str, v: Option<u16>, cur: u16| {
-        let v = v.unwrap_or(cur);
-        if v == 0 {
-            format!("{label}: never (stored)")
-        } else {
-            format!("{label}: {v} min (stored)")
-        }
-    };
     // Backend-plan rows: the caller appends the applied/stored
     // suffix, so the base status carries no "(stored)".
     let mins_plan_status = |label: &str, v: Option<u16>, cur: u16| {
@@ -3721,8 +3721,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         "power.lid_action" => {
             set_str(&mut s.lid_action, &LID_ACTIONS, i);
             (
-                Effect::None,
-                format!("Lid close: {} (stored)", title_case(&s.lid_action)),
+                Effect::SystemPlan,
+                format!("Lid close: {}", title_case(&s.lid_action)),
             )
         }
         "power.screen_off" => {
@@ -3742,8 +3742,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         "accounts.lock_after" => {
             let v = set_mins(&mut s.lock_after_min, &LOCK_AFTER_MINS, i);
             (
-                Effect::None,
-                mins_status("Lock screen after", v, s.lock_after_min),
+                Effect::SystemPlan,
+                mins_plan_status("Lock screen after", v, s.lock_after_min),
             )
         }
         "storage.cleanup_schedule" => {
@@ -4115,6 +4115,43 @@ pub fn confirmation_for(
             "Change printer color default?",
             "The CUPS default for your printer will be set via lpoptions when available; otherwise the preference is only stored.".into(),
             "Set default",
+            false,
+        ),
+        ("power.lid_action", Action::Choice(_)) => c(
+            "Change lid-close action?",
+            "Crabby will set the system lid-close action via gsettings/powercfg when available. If no backend answers, the choice is only stored.".into(),
+            "Set action",
+            false,
+        ),
+        ("accounts.lock_after", Action::Choice(_)) => c(
+            "Change lock-screen delay?",
+            "Crabby will set the system lock delay via gsettings/defaults when available. If no backend answers, the choice is only stored.".into(),
+            "Set delay",
+            false,
+        ),
+        ("accounts.require_password_on_wake", Action::Toggle) => c(
+            if s.require_password_on_wake {
+                "Stop requiring a password on wake?"
+            } else {
+                "Require a password on wake?"
+            },
+            "Applied via gsettings/defaults when available; otherwise the preference is only stored.".into(),
+            "Apply",
+            s.require_password_on_wake,
+        ),
+        ("privacy.location", Action::Toggle) => c(
+            if s.location { "Turn location access off?" } else { "Turn location access on?" },
+            "Applied via gsettings (GNOME location services) when available; otherwise the preference is only stored. Per-app prompts are not wired yet.".into(),
+            "Apply",
+            false,
+        ),
+        ("accessibility.reduce_motion", Action::Toggle)
+        | ("accessibility.large_cursor", Action::Toggle)
+        | ("accessibility.sticky_keys", Action::Toggle)
+        | ("accessibility.screen_reader", Action::Toggle) => c(
+            "Change accessibility option?",
+            "Applied via gsettings/defaults when available; otherwise the preference is only stored.".into(),
+            "Apply",
             false,
         ),
         _ if id.starts_with("default_apps.") && id != "default_apps.terminal" && matches!(action, Action::Choice(_)) => c(
@@ -4558,6 +4595,23 @@ pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bo
                 Ok(plan) => plan,
                 Err(e) => return format!(" (stored; {e})"),
             }
+        }
+        "power.lid_action" => match pb::plan_lid_action_for(platform, &caps, &s.lid_action) {
+            Ok(plan) => plan,
+            Err(e) => return format!(" (stored; {e})"),
+        },
+        "accounts.lock_after" => pb::plan_lock_after_for(platform, &caps, s.lock_after_min as u32),
+        "accounts.require_password_on_wake" => {
+            pb::plan_require_password_for(platform, &caps, s.require_password_on_wake)
+        }
+        "privacy.location" => pb::plan_location_for(platform, &caps, s.location),
+        "accessibility.reduce_motion" => {
+            pb::plan_reduce_motion_for(platform, &caps, s.reduce_motion)
+        }
+        "accessibility.large_cursor" => pb::plan_large_cursor_for(platform, &caps, s.large_cursor),
+        "accessibility.sticky_keys" => pb::plan_sticky_keys_for(platform, &caps, s.sticky_keys),
+        "accessibility.screen_reader" => {
+            pb::plan_screen_reader_for(platform, &caps, s.screen_reader)
         }
         _ => return String::new(),
     };
@@ -5642,6 +5696,14 @@ mod tests {
             ("power.battery_saver", Action::Toggle),
             ("bluetooth.discoverable", Action::Toggle),
             ("printers.duplex", Action::Toggle),
+            ("power.lid_action", Action::Choice(1)),
+            ("accounts.lock_after", Action::Choice(2)),
+            ("accounts.require_password_on_wake", Action::Toggle),
+            ("privacy.location", Action::Toggle),
+            ("accessibility.reduce_motion", Action::Toggle),
+            ("accessibility.large_cursor", Action::Toggle),
+            ("accessibility.sticky_keys", Action::Toggle),
+            ("accessibility.screen_reader", Action::Toggle),
         ] {
             assert!(is_system_plan_id(id), "{id}");
             assert!(id_requires_confirmation(id), "{id}");
@@ -5674,6 +5736,9 @@ mod tests {
             Category::Bluetooth,
             Category::Printers,
             Category::TimeLanguage,
+            Category::Users,
+            Category::Privacy,
+            Category::Accessibility,
         ] {
             for row in rows(cat, &s, &snap) {
                 if is_system_plan_id(&row.id) {
@@ -5787,7 +5852,7 @@ mod tests {
         assert!(confirmation_for("privacy.agent_access", Action::Toggle, &s, &snap).is_some());
         s.agent_access = true;
         assert!(confirmation_for("privacy.agent_access", Action::Toggle, &s, &snap).is_none());
-        assert!(confirmation_for("privacy.location", Action::Toggle, &s, &snap).is_none());
+        assert!(confirmation_for("privacy.location", Action::Toggle, &s, &snap).is_some());
         assert!(confirmation_for("personalization.theme", Action::Choice(0), &s, &snap).is_none());
     }
 
