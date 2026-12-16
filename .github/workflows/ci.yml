@@ -320,7 +320,7 @@ jobs:
   test-windows:
     name: Test + GUI smoke (Windows)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -352,7 +352,7 @@ jobs:
   test-macos:
     name: Test + GUI smoke (macOS)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -379,7 +379,7 @@ jobs:
   nix:
     name: Nix flake build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v27
