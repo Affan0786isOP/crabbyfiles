@@ -1396,6 +1396,24 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Remove a directory with RMD. Servers refuse non-empty
+    /// directories (typically 550); that error is surfaced as-is,
+    /// no recursive delete is attempted.
+    pub fn remove_dir(&mut self, path: &str) -> Result<()> {
+        self.expect(&format!("RMD {path}"), &[250])?;
+        Ok(())
+    }
+
+    /// Rename (or move) `from` to `to` with the RNFR/RNTO pair.
+    /// RNTO is only sent after the server accepts RNFR with 350;
+    /// a refused RNFR surfaces its error and leaves the session
+    /// usable for the next command.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.expect(&format!("RNFR {from}"), &[350])?;
+        self.expect(&format!("RNTO {to}"), &[250])?;
+        Ok(())
+    }
+
     pub fn quit(mut self) {
         let _ = self.command("QUIT");
     }
@@ -1895,6 +1913,16 @@ mod tests {
                     let _ = data.read_to_end(&mut buf);
                     *uploaded_c.lock().unwrap() = buf;
                     reply("226 done\r\n");
+                } else if line.starts_with("RMD ") {
+                    reply("250 directory removed\r\n");
+                } else if line.starts_with("RNFR ") {
+                    if line.contains("missing") {
+                        reply("550 no such file\r\n");
+                    } else {
+                        reply("350 ready for RNTO\r\n");
+                    }
+                } else if line.starts_with("RNTO ") {
+                    reply("250 renamed\r\n");
                 } else if line == "QUIT" {
                     reply("221 bye\r\n");
                     break;
@@ -1920,11 +1948,33 @@ mod tests {
         assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
         ftp.stor("upload.bin", b"\x00\x01\x02").unwrap();
         assert_eq!(*uploaded.lock().unwrap(), vec![0, 1, 2]);
+        ftp.remove_dir("Photos").unwrap();
+        ftp.rename("hello.txt", "hello-renamed.txt").unwrap();
+        // A refused RNFR surfaces the server error and must not be
+        // followed by RNTO; the session stays usable afterwards.
+        let err = ftp.rename("missing.txt", "whatever.txt").unwrap_err();
+        assert!(err.to_string().contains("550"), "{err}");
+        ftp.remove_dir("Empty").unwrap();
         ftp.quit();
         let commands = commands.lock().unwrap();
         assert!(commands.iter().any(|c| c == "USER roshan"));
         assert!(commands.iter().any(|c| c == "PASV"));
         assert!(commands.iter().any(|c| c == "STOR upload.bin"));
+        assert!(commands.iter().any(|c| c == "RMD Photos"));
+        // Rename success: RNTO immediately follows its RNFR.
+        let rnfr = commands
+            .iter()
+            .position(|c| c == "RNFR hello.txt")
+            .expect("RNFR sent");
+        assert_eq!(commands[rnfr + 1], "RNTO hello-renamed.txt");
+        // Rename refused: no RNTO for the missing source, and the
+        // next command on the session is the later RMD.
+        let refused = commands
+            .iter()
+            .position(|c| c == "RNFR missing.txt")
+            .expect("refused RNFR sent");
+        assert_eq!(commands[refused + 1], "RMD Empty");
+        assert!(!commands.iter().any(|c| c == "RNTO whatever.txt"));
     }
     #[test]
     fn multistatus_propstat_statuses() {
