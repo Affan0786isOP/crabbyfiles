@@ -57,12 +57,17 @@ use crate::search::{
     parse_query, read_text_file, text_matches_phrases, IndexEntry, MAX_CONTENT_BYTES,
 };
 
-/// Access level granted for one root directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Access {
-    ReadOnly,
-    ReadWrite,
-}
+/// Access level granted for one root directory: the shared suite
+/// [`crabby_agent_types::PermissionLevel`] under its historical name.
+/// File grants use `Deny` (explicit carve-out inside a broader grant),
+/// `ReadOnly`, and `ReadWrite`; `Operator`/`Admin` also satisfy
+/// `ReadWrite` if a host grants them.
+pub type Access = crabby_agent_types::PermissionLevel;
+
+/// Shared plan/audit/error vocabulary (crabby-agent-types),
+/// re-exported under the historical names.
+pub type AgentPlan = crabby_agent_types::Plan;
+pub use crabby_agent_types::{AgentError, AuditEntry, AuditOutcome, SessionQuota};
 
 /// One granted root directory. Construct via [`AgentPolicy`] helpers or
 /// directly; the path is canonicalized when the [`Agent`] is created and
@@ -124,6 +129,16 @@ pub struct AgentPolicy {
     /// Optional append-only JSON-lines audit sink. Keep it outside the
     /// granted roots so the agent cannot tamper with its own trail.
     pub audit_file: Option<PathBuf>,
+    /// Host override: allow reading credential-named files (`.env`,
+    /// `*.pem`, `id_rsa*`, ...) that are denied by default even under
+    /// a read grant. Default false.
+    pub allow_sensitive_read: bool,
+    /// Per-session request/mutation caps and optional grant expiry.
+    pub quota: SessionQuota,
+    /// In-memory audit retention cap (oldest entries dropped, `seq`
+    /// keeps increasing). Default 10,000; 0 = unbounded. The JSONL
+    /// sink, when configured, still receives every entry.
+    pub max_audit_entries: usize,
 }
 
 impl Default for AgentPolicy {
@@ -138,6 +153,9 @@ impl Default for AgentPolicy {
             max_copy_files: 10_000,
             max_read_bytes: 1 << 20,
             audit_file: None,
+            allow_sensitive_read: false,
+            quota: SessionQuota::default(),
+            max_audit_entries: 10_000,
         }
     }
 }
@@ -169,6 +187,22 @@ impl AgentPolicy {
 
     pub fn with_content_search(mut self, allow: bool) -> AgentPolicy {
         self.allow_content_search = allow;
+        self
+    }
+
+    pub fn with_sensitive_read(mut self, allow: bool) -> AgentPolicy {
+        self.allow_sensitive_read = allow;
+        self
+    }
+
+    pub fn with_quota(mut self, quota: SessionQuota) -> AgentPolicy {
+        self.quota = quota;
+        self
+    }
+
+    /// Grant expiry: every request at/after `unix_time` is `Expired`.
+    pub fn with_expiry(mut self, unix_time: i64) -> AgentPolicy {
+        self.quota.expires_at_unix = Some(unix_time);
         self
     }
 
@@ -377,152 +411,6 @@ pub enum AgentResponse {
     },
 }
 
-/// A validated, not-yet-executed request: what *would* happen.
-/// Hosts show this in an approval prompt, then call
-/// [`Agent::execute`] with the same request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentPlan {
-    pub kind: &'static str,
-    pub description: String,
-    pub mutates: bool,
-    /// Resolved (canonical) paths the request would touch.
-    pub paths: Vec<PathBuf>,
-}
-
-/// Outcome recorded for every audited attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuditOutcome {
-    Completed,
-    Denied,
-    Failed,
-    DryRun,
-}
-
-impl AuditOutcome {
-    pub fn label(self) -> &'static str {
-        match self {
-            AuditOutcome::Completed => "completed",
-            AuditOutcome::Denied => "denied",
-            AuditOutcome::Failed => "failed",
-            AuditOutcome::DryRun => "dry_run",
-        }
-    }
-}
-
-/// One append-only audit record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditEntry {
-    /// Monotonic sequence number within this agent, starting at 1.
-    pub seq: u64,
-    pub unix_time: i64,
-    pub actor: String,
-    pub kind: &'static str,
-    pub paths: Vec<PathBuf>,
-    pub outcome: AuditOutcome,
-    pub detail: String,
-}
-
-impl AuditEntry {
-    /// One JSON object (no trailing newline), for JSON-lines sinks.
-    pub fn to_json(&self) -> String {
-        let paths: Vec<String> = self
-            .paths
-            .iter()
-            .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
-            .collect();
-        format!(
-            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\"}}",
-            self.seq,
-            self.unix_time,
-            json_escape(&self.actor),
-            self.kind,
-            paths.join(","),
-            self.outcome.label(),
-            json_escape(&self.detail),
-        )
-    }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Typed failure. `PermissionDenied` / `OutsideRoot` mean the policy
-/// said no and nothing was touched; hosts can surface these to the
-/// agent so it can adjust instead of retrying blindly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AgentError {
-    /// Canonical path is not inside any granted root.
-    OutsideRoot {
-        path: PathBuf,
-    },
-    /// Inside a root, but the grant does not allow this (read-only
-    /// root, missing trash/content grant, mutating a root itself).
-    PermissionDenied {
-        reason: String,
-    },
-    NotFound {
-        path: PathBuf,
-    },
-    Conflict {
-        path: PathBuf,
-    },
-    InvalidInput {
-        reason: String,
-    },
-    LimitExceeded {
-        reason: String,
-    },
-    NothingToUndo,
-    NothingToRedo,
-    Io {
-        reason: String,
-    },
-}
-
-impl AgentError {
-    fn is_denial(&self) -> bool {
-        matches!(
-            self,
-            AgentError::OutsideRoot { .. } | AgentError::PermissionDenied { .. }
-        )
-    }
-}
-
-impl std::fmt::Display for AgentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AgentError::OutsideRoot { path } => {
-                write!(f, "outside granted roots: {}", path.display())
-            }
-            AgentError::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
-            AgentError::NotFound { path } => write!(f, "not found: {}", path.display()),
-            AgentError::Conflict { path } => {
-                write!(f, "destination already exists: {}", path.display())
-            }
-            AgentError::InvalidInput { reason } => write!(f, "invalid input: {reason}"),
-            AgentError::LimitExceeded { reason } => write!(f, "limit exceeded: {reason}"),
-            AgentError::NothingToUndo => write!(f, "nothing to undo"),
-            AgentError::NothingToRedo => write!(f, "nothing to redo"),
-            AgentError::Io { reason } => write!(f, "io error: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for AgentError {}
-
 impl From<OpError> for AgentError {
     fn from(e: OpError) -> AgentError {
         match e {
@@ -532,14 +420,6 @@ impl From<OpError> for AgentError {
             other => AgentError::Io {
                 reason: other.to_string(),
             },
-        }
-    }
-}
-
-impl From<std::io::Error> for AgentError {
-    fn from(e: std::io::Error) -> AgentError {
-        AgentError::Io {
-            reason: e.to_string(),
         }
     }
 }
@@ -656,9 +536,11 @@ impl Validated {
             Validated::Redo => ("Redo last undone mutation".to_string(), Vec::new()),
         };
         AgentPlan {
-            kind,
+            action: kind.to_string(),
             description,
             mutates,
+            // Mutations are what a host approval prompt exists for.
+            requires_confirmation: mutates,
             paths,
         }
     }
@@ -677,6 +559,8 @@ pub struct Agent {
     trash_dir: PathBuf,
     audit: Vec<AuditEntry>,
     next_seq: u64,
+    requests_done: u64,
+    mutations_done: u64,
     undo_stack: Vec<Record>,
     redo_stack: Vec<Record>,
 }
@@ -811,6 +695,8 @@ impl Agent {
             trash_dir,
             audit: Vec::new(),
             next_seq: 1,
+            requests_done: 0,
+            mutations_done: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
@@ -857,10 +743,22 @@ impl Agent {
     /// Validate a request and describe its effect, without mutating
     /// anything. Audited as a dry run (including denials).
     pub fn plan(&mut self, request: &AgentRequest) -> AgentResult<AgentPlan> {
+        if let Err(e) = self.charge_quota(false) {
+            self.record_audit(request, AuditOutcome::Denied, e.to_string());
+            return Err(e);
+        }
         match self.validate(request) {
             Ok(validated) => {
                 let plan = validated.plan(request.kind(), request.is_mutation());
-                self.record_audit(request, AuditOutcome::DryRun, plan.description.clone());
+                // Audit action+paths only: the plan description can
+                // embed free-text query content (e.g. `content:`
+                // phrases) that must not leak into the trail. The
+                // approver still sees the full description in `plan`.
+                self.record_audit(
+                    request,
+                    AuditOutcome::DryRun,
+                    format!("dry-run {}", request.kind()),
+                );
                 Ok(plan)
             }
             Err(e) => {
@@ -877,6 +775,10 @@ impl Agent {
 
     /// Validate and execute a request. Every attempt is audited.
     pub fn execute(&mut self, request: AgentRequest) -> AgentResult<AgentResponse> {
+        if let Err(e) = self.charge_quota(request.is_mutation()) {
+            self.record_audit(&request, AuditOutcome::Denied, e.to_string());
+            return Err(e);
+        }
         let result = self.validate(&request).and_then(|v| self.run(v));
         match &result {
             Ok(response) => {
@@ -919,15 +821,37 @@ impl Agent {
         result
     }
 
+    /// Charge one request against the session quota/expiry. Charged
+    /// before validation so refused probing also counts.
+    fn charge_quota(&mut self, mutating: bool) -> AgentResult<()> {
+        // Request cap/expiry first, and the request is charged even
+        // if the mutation cap then refuses it, so probing the
+        // mutation cap is not free.
+        self.policy
+            .quota
+            .check(self.requests_done, 0, false, now_unix())?;
+        self.requests_done += 1;
+        self.policy
+            .quota
+            .check(0, self.mutations_done, mutating, now_unix())?;
+        if mutating {
+            self.mutations_done += 1;
+        }
+        Ok(())
+    }
+
     fn record_audit(&mut self, request: &AgentRequest, outcome: AuditOutcome, detail: String) {
         let entry = AuditEntry {
             seq: self.next_seq,
-            unix_time: now_unix(),
+            at_unix: now_unix(),
             actor: self.actor.clone(),
-            kind: request.kind(),
+            action: request.kind().to_string(),
+            target: String::new(),
             paths: request.audit_paths(),
             outcome,
+            ok: matches!(outcome, AuditOutcome::Completed | AuditOutcome::DryRun),
             detail,
+            undo_note: String::new(),
         };
         self.next_seq += 1;
         if let Some(file) = &self.policy.audit_file {
@@ -939,6 +863,11 @@ impl Agent {
             }
         }
         self.audit.push(entry);
+        let cap = self.policy.max_audit_entries;
+        if cap > 0 && self.audit.len() > cap {
+            let excess = self.audit.len() - cap;
+            self.audit.drain(..excess);
+        }
     }
 
     // -- policy resolution -------------------------------------------------
@@ -958,7 +887,10 @@ impl Agent {
             None => Err(AgentError::OutsideRoot {
                 path: canonical.to_path_buf(),
             }),
-            Some(granted) if granted >= needed => Ok(()),
+            Some(granted) if granted.allows(needed) => Ok(()),
+            Some(Access::Deny) => Err(AgentError::PermissionDenied {
+                reason: format!("{} is in a denied root", canonical.display()),
+            }),
             Some(_) => Err(AgentError::PermissionDenied {
                 reason: format!("{} is in a read-only root", canonical.display()),
             }),
@@ -978,6 +910,7 @@ impl Agent {
             path: path.to_path_buf(),
         })?;
         self.require(&canonical, needed)?;
+        self.check_windows_names(&canonical)?;
         Ok(canonical)
     }
 
@@ -1004,8 +937,18 @@ impl Agent {
                 ),
             });
         }
+        let name_str = name.to_string_lossy();
+        if let Some(reason) = crabby_agent_types::windows_unsafe_name_reason(&name_str) {
+            return Err(AgentError::InvalidInput {
+                reason: format!("unsafe destination name {name_str:?}: {reason}"),
+            });
+        }
         let resolved = canonical_parent.join(name);
         self.require(&resolved, Access::ReadWrite)?;
+        self.check_windows_names(&resolved)?;
+        // Planting/renaming-into a credential name is gated like
+        // reading one, so copy/rename cannot launder a secret.
+        self.check_not_sensitive(&resolved)?;
         Ok(resolved)
     }
 
@@ -1014,6 +957,79 @@ impl Agent {
             return Err(AgentError::PermissionDenied {
                 reason: format!(
                     "cannot {verb} a granted root itself: {}",
+                    canonical.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reject Windows-unsafe components (ADS colon, reserved device
+    /// names, trailing dot/space) below the matched grant root, on
+    /// every platform. The root itself is host-chosen and exempt.
+    fn check_windows_names(&self, canonical: &Path) -> AgentResult<()> {
+        let root = self
+            .roots
+            .iter()
+            .filter(|g| canonical.starts_with(&g.path))
+            .max_by_key(|g| g.path.as_os_str().len());
+        if let Some(root) = root {
+            if let Ok(rel) = canonical.strip_prefix(&root.path) {
+                for component in rel.components() {
+                    let name = component.as_os_str().to_string_lossy();
+                    if let Some(reason) = crabby_agent_types::windows_unsafe_name_reason(&name) {
+                        return Err(AgentError::InvalidInput {
+                            reason: format!("unsafe name {name:?}: {reason}"),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Credential-named paths are denied to read/copy/move/rename
+    /// even under a grant, unless the host opted in. Any component
+    /// counts (`credentials/aws.json` is as sensitive as `.env`).
+    /// Trash is exempt: removing a secret into the agent trash is
+    /// undoable and does not expose its contents.
+    fn check_not_sensitive(&self, canonical: &Path) -> AgentResult<()> {
+        if self.policy.allow_sensitive_read {
+            return Ok(());
+        }
+        let rel = self
+            .roots
+            .iter()
+            .filter(|g| canonical.starts_with(&g.path))
+            .max_by_key(|g| g.path.as_os_str().len())
+            .and_then(|g| canonical.strip_prefix(&g.path).ok())
+            .unwrap_or(canonical);
+        for component in rel.components() {
+            let name = component.as_os_str().to_string_lossy();
+            if crabby_agent_types::is_sensitive_file_name(&name) {
+                return Err(AgentError::PermissionDenied {
+                    reason: format!(
+                        "sensitive file name {name:?} is denied by default;                          host must grant sensitive read"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// A mutation must not relocate a nested grant boundary: moving,
+    /// renaming, or trashing an ancestor of a nested root (e.g. a
+    /// read-only vault or the audit/trash carve-out inside a
+    /// read-write root) would move the protected subtree with it.
+    fn reject_ancestor_of_nested_root(&self, canonical: &Path, verb: &str) -> AgentResult<()> {
+        if self
+            .roots
+            .iter()
+            .any(|g| g.path != canonical && g.path.starts_with(canonical))
+        {
+            return Err(AgentError::PermissionDenied {
+                reason: format!(
+                    "cannot {verb} {}: it contains a nested granted root",
                     canonical.display()
                 ),
             });
@@ -1035,6 +1051,24 @@ impl Agent {
         let mut bytes: u64 = 0;
         let mut stack = vec![src.to_path_buf()];
         while let Some(path) = stack.pop() {
+            // A denied subtree inside the tree blocks copy/move/trash
+            // of the whole tree (its contents must not be relocated
+            // or materialized elsewhere).
+            if self.access_for(&path) == Some(Access::Deny) {
+                return Err(AgentError::PermissionDenied {
+                    reason: format!("{} is in a denied root", path.display()),
+                });
+            }
+            if path != src {
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy();
+                    if let Some(reason) = crabby_agent_types::windows_unsafe_name_reason(&name) {
+                        return Err(AgentError::InvalidInput {
+                            reason: format!("unsafe name {name:?}: {reason}"),
+                        });
+                    }
+                }
+            }
             let meta = fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
                 let target = fs::canonicalize(&path)
@@ -1093,9 +1127,11 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
-            AgentRequest::Stat { path } => Ok(Validated::Stat {
-                path: self.resolve_existing(path, Access::ReadOnly)?,
-            }),
+            AgentRequest::Stat { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                Ok(Validated::Stat { path })
+            }
             AgentRequest::Search {
                 root,
                 query,
@@ -1128,6 +1164,7 @@ impl Agent {
             }
             AgentRequest::ReadText { path, max_bytes } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
                 if !path.is_file() {
                     // Also rejects FIFOs/devices, whose read could block
                     // or stream unboundedly past the cap.
@@ -1149,6 +1186,7 @@ impl Agent {
                 conflict,
             } => {
                 let src = self.resolve_existing(src, Access::ReadOnly)?;
+                self.check_not_sensitive(&src)?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "copy")?;
                 self.preflight_tree(&src, true)?;
@@ -1164,7 +1202,9 @@ impl Agent {
                 conflict,
             } => {
                 let src = self.resolve_existing(src, Access::ReadWrite)?;
+                self.check_not_sensitive(&src)?;
                 self.reject_root_itself(&src, "move")?;
+                self.reject_ancestor_of_nested_root(&src, "move")?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "move")?;
                 self.preflight_tree(&src, false)?;
@@ -1185,13 +1225,21 @@ impl Agent {
                         reason: format!("bad name: {new_name:?}"),
                     });
                 }
+                if let Some(reason) = crabby_agent_types::windows_unsafe_name_reason(new_name) {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("unsafe name {new_name:?}: {reason}"),
+                    });
+                }
                 let path = self.resolve_existing(path, Access::ReadWrite)?;
+                self.check_not_sensitive(&path)?;
                 self.reject_root_itself(&path, "rename")?;
+                self.reject_ancestor_of_nested_root(&path, "rename")?;
                 let dest = path
                     .parent()
                     .map(|p| p.join(new_name))
                     .unwrap_or_else(|| PathBuf::from(new_name));
                 self.require(&dest, Access::ReadWrite)?;
+                self.check_not_sensitive(&dest)?;
                 if fs::symlink_metadata(&dest).is_ok() {
                     return Err(AgentError::Conflict { path: dest });
                 }
@@ -1216,6 +1264,7 @@ impl Agent {
                 }
                 let path = self.resolve_existing(path, Access::ReadWrite)?;
                 self.reject_root_itself(&path, "trash")?;
+                self.reject_ancestor_of_nested_root(&path, "trash")?;
                 self.preflight_tree(&path, false)?;
                 Ok(Validated::Trash { path })
             }
@@ -1275,6 +1324,15 @@ impl Agent {
                     .entries
                     .iter()
                     .filter(|e| include_hidden || !e.is_hidden)
+                    // Denied subtrees, credential names, and
+                    // Windows-unsafe names are invisible, not just
+                    // unreadable (existence is information).
+                    .filter(|e| self.access_for(&e.path) != Some(Access::Deny))
+                    .filter(|e| {
+                        self.policy.allow_sensitive_read
+                            || !crabby_agent_types::is_sensitive_file_name(&e.name)
+                    })
+                    .filter(|e| crabby_agent_types::windows_unsafe_name_reason(&e.name).is_none())
                     .map(AgentEntry::from)
                     .collect();
                 entries.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
@@ -1440,8 +1498,23 @@ impl Agent {
                 // outside file bodies as a match oracle.
                 if meta.file_type().is_symlink() {
                     match fs::canonicalize(&path) {
-                        Ok(target) if self.access_for(&target).is_some() => {}
+                        Ok(target)
+                            if self
+                                .access_for(&target)
+                                .is_some_and(|a| a.allows(Access::ReadOnly)) => {}
                         _ => continue,
+                    }
+                }
+                if self.access_for(&path) == Some(Access::Deny) {
+                    continue;
+                }
+                {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if (!self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name))
+                        || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+                    {
+                        continue;
                     }
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
@@ -2025,7 +2098,7 @@ mod tests {
         let log = agent.audit_log();
         assert_eq!(log.len(), 3);
         assert_eq!(log[0].seq, 1);
-        assert_eq!(log[2].kind, "trash");
+        assert_eq!(log[2].action, "trash");
         assert_eq!(log[1].outcome, AuditOutcome::Denied);
         let jsonl = agent.audit_jsonl();
         assert_eq!(jsonl.lines().count(), 3);
@@ -2303,5 +2376,305 @@ mod tests {
             }),
             Err(AgentError::NotFound { .. })
         ));
+    }
+
+    // -- adversarial suite (agent-types unification) -------------------
+
+    #[test]
+    fn ancestor_of_nested_root_cannot_be_moved_renamed_or_trashed() {
+        let f = fixture("agent-ancestor");
+        let vault = f.root.join("sub/vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("keep.txt"), b"k").unwrap();
+        let policy = AgentPolicy::read_write(&f.root)
+            .grant(&vault, Access::ReadOnly)
+            .with_trash(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        for req in [
+            AgentRequest::Move {
+                src: f.root.join("sub"),
+                dest: f.root.join("sub2"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Rename {
+                path: f.root.join("sub"),
+                new_name: "sub2".into(),
+            },
+            AgentRequest::Trash {
+                path: f.root.join("sub"),
+            },
+        ] {
+            assert!(
+                matches!(agent.execute(req), Err(AgentError::PermissionDenied { .. })),
+                "ancestor mutation must be denied"
+            );
+        }
+        assert!(vault.join("keep.txt").exists(), "vault must not relocate");
+    }
+
+    #[test]
+    fn deny_root_carves_out_subtree_from_broader_grant() {
+        let f = fixture("agent-deny");
+        let secret = f.root.join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("s.txt"), b"s").unwrap();
+        fs::write(f.root.join("ok.txt"), b"ok").unwrap();
+        let policy = AgentPolicy::read_write(&f.root)
+            .grant(&secret, Access::Deny)
+            .with_trash(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        // Direct read/stat/list of the denied subtree.
+        assert!(matches!(
+            agent.execute(AgentRequest::ReadText {
+                path: secret.join("s.txt"),
+                max_bytes: None
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        assert!(agent.execute(list(&secret)).is_err());
+        // Invisible in the parent listing and in search.
+        let AgentResponse::Listing { entries, .. } = agent.execute(list(&f.root)).unwrap() else {
+            panic!("listing")
+        };
+        assert!(entries.iter().all(|e| e.name != "secret"));
+        let AgentResponse::SearchResults { entries, .. } = agent
+            .execute(AgentRequest::Search {
+                root: f.root.clone(),
+                query: "s.txt".into(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("search")
+        };
+        assert!(entries.is_empty(), "denied subtree leaked into search");
+        // Copying the ancestor would materialize the denied subtree.
+        assert!(agent
+            .execute(AgentRequest::Copy {
+                src: f.root.clone(),
+                dest: f.root.join("clone"),
+                conflict: AgentConflict::Fail,
+            })
+            .is_err());
+        // Trashing the ancestor relocates it: denied too.
+        assert!(agent
+            .execute(AgentRequest::Trash {
+                path: f.root.clone()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn sensitive_names_denied_by_default_host_can_override() {
+        let f = fixture("agent-sensitive");
+        for name in [".env", "server.pem", "id_rsa", "credentials.json"] {
+            fs::write(f.root.join(name), b"SECRET").unwrap();
+        }
+        fs::write(f.root.join("id_rsa.pub"), b"public").unwrap();
+        fs::write(f.root.join("ok.txt"), b"ok").unwrap();
+        let mut agent = rw_agent(&f);
+        for name in [".env", "server.pem", "id_rsa", "credentials.json"] {
+            assert!(
+                matches!(
+                    agent.execute(AgentRequest::ReadText {
+                        path: f.root.join(name),
+                        max_bytes: None
+                    }),
+                    Err(AgentError::PermissionDenied { .. })
+                ),
+                "{name} readable under plain grant"
+            );
+            // Copy/rename laundering to a benign name is denied too.
+            assert!(agent
+                .execute(AgentRequest::Copy {
+                    src: f.root.join(name),
+                    dest: f.root.join("laundered.txt"),
+                    conflict: AgentConflict::Fail,
+                })
+                .is_err());
+            assert!(agent
+                .execute(AgentRequest::Rename {
+                    path: f.root.join(name),
+                    new_name: "laundered.txt".into(),
+                })
+                .is_err());
+        }
+        // Public half and ordinary files still read; sensitive names
+        // are invisible in listings even with hidden files shown.
+        assert!(agent
+            .execute(AgentRequest::ReadText {
+                path: f.root.join("id_rsa.pub"),
+                max_bytes: None
+            })
+            .is_ok());
+        let AgentResponse::Listing { entries, .. } = agent
+            .execute(AgentRequest::List {
+                path: f.root.clone(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("listing")
+        };
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.contains(&".env") && !names.contains(&"id_rsa"),
+            "{names:?}"
+        );
+        // Content search must not act as an oracle over secrets.
+        let policy = AgentPolicy::read_write(&f.root).with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        let AgentResponse::SearchResults { entries, .. } = agent
+            .execute(AgentRequest::Search {
+                root: f.root.clone(),
+                query: "content:SECRET".into(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("search")
+        };
+        assert!(entries.is_empty(), "content search leaked secret file");
+        // Host override re-enables.
+        let policy = AgentPolicy::read_only(&f.root).with_sensitive_read(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::ReadText {
+                path: f.root.join(".env"),
+                max_bytes: None
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn windows_unsafe_names_rejected_on_all_platforms() {
+        let f = fixture("agent-win-names");
+        fs::write(f.root.join("ok.txt"), b"ok").unwrap();
+        // Names that can exist on Linux but are ADS/device aliases on
+        // Windows must be refused for read and creation alike.
+        #[cfg(unix)]
+        {
+            fs::write(f.root.join("file.txt:stream"), b"x").unwrap();
+            fs::write(f.root.join("CON"), b"x").unwrap();
+            let mut agent = rw_agent(&f);
+            for name in ["file.txt:stream", "CON"] {
+                assert!(
+                    matches!(
+                        agent.execute(AgentRequest::ReadText {
+                            path: f.root.join(name),
+                            max_bytes: None
+                        }),
+                        Err(AgentError::InvalidInput { .. })
+                    ),
+                    "{name} readable"
+                );
+            }
+        }
+        let mut agent = rw_agent(&f);
+        for bad in [
+            "dest.txt:stream",
+            "NUL",
+            "com1.txt",
+            "trailing.",
+            "trailing ",
+        ] {
+            assert!(
+                agent
+                    .execute(AgentRequest::Copy {
+                        src: f.root.join("ok.txt"),
+                        dest: f.root.join(bad),
+                        conflict: AgentConflict::Fail,
+                    })
+                    .is_err(),
+                "copy to {bad:?} allowed"
+            );
+            assert!(
+                agent
+                    .execute(AgentRequest::Rename {
+                        path: f.root.join("ok.txt"),
+                        new_name: bad.into(),
+                    })
+                    .is_err(),
+                "rename to {bad:?} allowed"
+            );
+            assert!(
+                agent
+                    .execute(AgentRequest::CreateDir {
+                        path: f.root.join(bad),
+                    })
+                    .is_err(),
+                "mkdir {bad:?} allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn session_quota_expiry_and_audit_retention_caps() {
+        let f = fixture("agent-quota");
+        fs::write(f.root.join("a.txt"), b"a").unwrap();
+        let quota = SessionQuota {
+            max_requests: 3,
+            max_mutations: 1,
+            expires_at_unix: None,
+        };
+        let mut policy = AgentPolicy::read_write(&f.root).with_quota(quota);
+        policy.max_audit_entries = 2;
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(agent.execute(list(&f.root)).is_ok());
+        assert!(agent
+            .execute(AgentRequest::CreateDir {
+                path: f.root.join("d1")
+            })
+            .is_ok());
+        // Second mutation exceeds the mutation cap.
+        assert!(matches!(
+            agent.execute(AgentRequest::CreateDir {
+                path: f.root.join("d2")
+            }),
+            Err(AgentError::QuotaExceeded { .. })
+        ));
+        // Fourth request exceeds the request cap (plans count too).
+        assert!(matches!(
+            agent.plan(&list(&f.root)),
+            Err(AgentError::QuotaExceeded { .. })
+        ));
+        // Audit retention is bounded; seq keeps increasing.
+        assert_eq!(agent.audit_log().len(), 2);
+        assert_eq!(agent.audit_log().last().unwrap().seq, 4);
+        // Expired grant refuses everything.
+        let policy = AgentPolicy::read_only(&f.root).with_expiry(1);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(matches!(
+            agent.execute(list(&f.root)),
+            Err(AgentError::Expired)
+        ));
+    }
+
+    #[test]
+    fn audit_trail_does_not_leak_search_query_text() {
+        let f = fixture("agent-audit-redact");
+        fs::write(f.root.join("a.txt"), b"hunter2").unwrap();
+        let policy = AgentPolicy::read_only(&f.root).with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        let req = AgentRequest::Search {
+            root: f.root.clone(),
+            query: "content:hunter2".into(),
+            include_hidden: false,
+            limit: None,
+        };
+        let plan = agent.plan(&req).unwrap();
+        assert!(plan.description.contains("hunter2"), "approver sees query");
+        agent.execute(req).unwrap();
+        for entry in agent.audit_log() {
+            assert!(
+                !entry.detail.contains("hunter2"),
+                "query leaked into audit detail: {}",
+                entry.detail
+            );
+            assert!(!entry.to_json().contains("hunter2"));
+        }
     }
 }

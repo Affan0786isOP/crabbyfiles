@@ -388,9 +388,8 @@ impl CalculatorApp {
             api: crabby_calculator::AgentApi::new(
                 calc,
                 crabby_calculator::AgentPermissions {
-                    can_read: true,
                     can_control: true,
-                    require_confirmation: true,
+                    ..crabby_calculator::AgentPermissions::default()
                 },
             ),
         }

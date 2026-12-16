@@ -23,7 +23,7 @@ request is validated, bounded, audited, and (for mutations) undoable.
 
 ## Model
 
-- **`AgentPolicy`** — the grant. Roots with `Access::ReadOnly` or
+- **`AgentPolicy`** — the grant. Roots with `Access::Deny`, `Access::ReadOnly`, or
   `Access::ReadWrite`, plus separate opt-ins for trash and content
   search, plus caps (listing size, search walk, copy bytes/files, read
   size) and an optional JSON-lines audit file.
@@ -143,13 +143,17 @@ a thin, host-owned shell over this API:
   (a crash mid-mutation can leave an effect with no record), sequence
   numbers restart per session, and the actor name is an unauthenticated
   host-supplied string. Treat the log as a review trail, not proof.
-- **No deny grant.** Access is `ReadOnly` or `ReadWrite`; there is no
-  way to carve a no-access subfolder out of a granted root (a nested
-  read-only root is still readable, including via search). Grant the
-  narrowest root instead. Likewise there is no per-verb grant beyond
-  trash/content-search, no sensitive-name denylist (`.env` inside a
-  read root is readable), and no cumulative quota/rate limit — caps
-  are per request.
+- **Deny carve-outs, sensitive names, quotas.** `Access::Deny`
+  carves a no-access subfolder out of a broader grant (unreadable and
+  invisible in list/search; ancestors containing it cannot be
+  copied/moved/trashed). Credential-named files (`.env`, `*.pem`,
+  `id_rsa*`, ...) are denied by default even under a grant — host
+  override `with_sensitive_read(true)` — and Windows-unsafe names
+  (ADS colons, reserved device names) are rejected on all platforms.
+  Sessions have request/mutation quotas and optional grant expiry
+  (`with_quota` / `with_expiry`). See
+  `docs/AGENT_SECURITY_MODEL.md`. There is still no per-verb grant
+  beyond trash/content-search/sensitive-read.
 - Paths in responses are canonical (symlinks resolved).
 
 ## Host integration guidance
