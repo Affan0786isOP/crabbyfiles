@@ -25,6 +25,7 @@ pub mod bootinfo;
 pub mod console;
 pub mod driver;
 pub mod elf;
+pub mod frame_alloc;
 pub mod heap;
 pub mod log;
 pub mod memmap;
