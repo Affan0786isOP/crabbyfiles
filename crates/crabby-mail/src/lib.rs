@@ -41,6 +41,11 @@ pub use protocol::{
 };
 
 pub mod oauth;
+pub mod productivity;
+pub use productivity::{
+    snooze_until, PendingSend, RenderedTemplate, ReplyTemplate, SavedSearch, Signature,
+    SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, UNDO_SEND_WINDOW_SECS,
+};
 
 pub mod wiring;
 pub use wiring::{
@@ -3163,6 +3168,7 @@ pub enum ViewChoice {
     Inbox,
     Compose,
     Account,
+    Smart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3209,12 +3215,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                 a.render = Some(it.next().ok_or("--render needs a .png path")?);
             }
             "--view" => {
-                let v = it.next().ok_or("--view needs inbox|compose|account")?;
+                let v = it.next().ok_or("--view needs inbox|compose|account|smart")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
                     "account" => ViewChoice::Account,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account)")),
+                    "smart" => ViewChoice::Smart,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account|smart)")),
                 };
             }
             other if other.starts_with("--theme=") => {
@@ -3230,7 +3237,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
                     "account" => ViewChoice::Account,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account)")),
+                    "smart" => ViewChoice::Smart,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account|smart)")),
                 };
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -3242,7 +3250,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
-Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose|account]
+Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose|account|smart]
                    [--render out.png] [--once]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
