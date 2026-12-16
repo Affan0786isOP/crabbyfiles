@@ -1033,12 +1033,12 @@ impl PersistentAuditLog {
         // 0600 with no window; fall back to opening the existing
         // file (still O_NOFOLLOW on Unix).
         let mut create_opts = secure_options();
-        create_opts.read(true).append(true).create_new(true);
+        create_opts.read(true).write(true).create_new(true);
         let (mut file, created) = match create_opts.open(&path) {
             Ok(f) => (f, true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let mut opts = secure_options();
-                opts.read(true).append(true);
+                opts.read(true).write(true);
                 let f = opts
                     .open(&path)
                     .map_err(io_err(format!("open audit log {}", path.display())))?;
@@ -1280,6 +1280,12 @@ impl PersistentAuditLog {
 
     fn write_entry(&mut self, entry: StoredEntry) -> AuditResult<StoredEntry> {
         let line = entry_to_line(&entry);
+        // Not append-mode: Windows denies set_len (torn-tail
+        // truncation) on append handles. The sidecar lock plus
+        // the size check in append_inner make seek-to-end safe.
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(io_err("seek audit log end"))?;
         self.file
             .write_all(line.as_bytes())
             .map_err(io_err("append audit entry"))?;
@@ -1367,7 +1373,7 @@ impl PersistentAuditLog {
         // Reopen the new segment (the sidecar lock was held
         // throughout; assigning drops the anchor placeholder).
         let mut opts = secure_options();
-        opts.read(true).append(true);
+        opts.read(true).write(true);
         let file = opts.open(&self.path).map_err(io_err(format!(
             "open new audit segment {}",
             self.path.display()
