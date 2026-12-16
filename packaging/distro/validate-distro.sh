@@ -11,6 +11,12 @@
 #  - session/autostart/first-boot files present; preview login/lock/wm
 #    are NOT wired as session components (honest stubs stay labeled)
 #  - shell syntax of every script/hook; splash is a 640x480 PNG
+#  - GRUB theme present/well-formed, boot-menu hook wires it
+#    idempotently on a fixture tree and stays a no-op without it
+#  - boot-smoke unit/script gated on crabby.smoke=1 only; the
+#    normal bootappend never carries smoke/persistence flags
+#  - persistence design checker accepts the template and rejects
+#    full-root/bind/outside-home confs (design only, not enabled)
 #  - dry-run staging: stage-suite.sh with stub binaries produces
 #    every binary + .desktop entry exactly as build-iso.sh will,
 #    refuses a partial suite, and the first-boot hook runs once
@@ -114,6 +120,13 @@ for f in \
   "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
   "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
   "$CFG/includes.binary/isolinux/splash.png" \
+  "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
+  "$CFG/includes.binary/boot/grub/themes/crabby/background.png" \
+  "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
+  "$CFG/includes.chroot/etc/systemd/system/crabby-boot-smoke.service" \
+  "$DISTRO/qemu-boot-test.sh" \
+  "$DISTRO/check-persistence.py" \
+  "$DISTRO/PERSISTENCE.md" \
   "$CFG/package-lists/crabby.list.chroot"; do
   [ -f "$f" ] || err "missing $f"
 done
@@ -136,6 +149,8 @@ awk -F'\t' '$2 ~ /^crabby-(login|lock|wm)$/ && $7 != "true" {bad=1} END {exit ba
 
 # --- shell syntax ---
 for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suite.sh" \
+         "$DISTRO/qemu-boot-test.sh" \
+         "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
          "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
          "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
          "$CFG"/hooks/normal/*.hook.*; do
@@ -221,6 +236,91 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 sleep 1
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "CRABBY_FIRST_BOOT=0 opt-out ignored"
 echo "first-boot: once per home, wizard flag set, opt-out honored"
+
+# --- GRUB theme + boot-menu hook (fixture, idempotent) ---
+python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
+import pathlib, re, struct, sys
+theme_dir = pathlib.Path(sys.argv[1])
+text = (theme_dir / "theme.txt").read_text()
+assert text.count("{") == text.count("}"), "theme.txt braces unbalanced"
+assert 'desktop-image: "background.png"' in text, "theme has no background"
+assert "Crabby Linux (prototype, based on Debian)" in text, "theme title dishonest/missing"
+for ref in re.findall(r'"([A-Za-z0-9_.-]+\.png)"', text):
+    assert (theme_dir / ref).is_file(), f"theme references missing {ref}"
+data = (theme_dir / "background.png").read_bytes()[:24]
+assert data[:8] == b"\x89PNG\r\n\x1a\n", "GRUB background is not a PNG"
+w, h = struct.unpack(">II", data[16:24])
+assert (w, h) == (1024, 768), f"GRUB background is {w}x{h}, want 1024x768"
+print("grub theme: theme.txt balanced, background 1024x768 PNG, refs present")
+PYEOF
+GRUB_TMP=$(mktemp -d)
+mkdir -p "$GRUB_TMP/boot/grub/themes/crabby" "$GRUB_TMP/isolinux"
+cp "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
+   "$GRUB_TMP/boot/grub/themes/crabby/"
+printf 'set timeout=5\nmenuentry "Debian GNU/Linux live" { linux /live/vmlinuz boot=live }\n' \
+  > "$GRUB_TMP/boot/grub/grub.cfg"
+printf 'menu title Debian\n' > "$GRUB_TMP/isolinux/live.cfg"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
+  && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+grep -qx 'set theme=/boot/grub/themes/crabby/theme.txt' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu hook did not wire GRUB theme"
+[ "$(grep -c 'themes/crabby/theme.txt' "$GRUB_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "boot-menu hook is not idempotent (theme wired twice)"
+grep -q 'Crabby Linux (prototype, based on Debian) live' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu hook did not rebrand GRUB menu entry"
+# Without the theme file the hook must be a harmless no-op.
+rm -rf "$GRUB_TMP/boot/grub/themes"
+printf 'menuentry "Debian GNU/Linux live" { }\n' > "$GRUB_TMP/boot/grub/grub.cfg"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+if grep -q 'set theme=' "$GRUB_TMP/boot/grub/grub.cfg"; then
+  err "boot-menu hook wired a theme that does not exist"
+fi
+rm -rf "$GRUB_TMP"
+echo "grub hook: wires theme once, rebrands, no-op without theme"
+
+# --- boot smoke: gated, wired, never on the normal boot line ---
+grep -qx 'ConditionKernelCommandLine=crabby.smoke=1' \
+  "$CFG/includes.chroot/etc/systemd/system/crabby-boot-smoke.service" \
+  || err "boot-smoke unit is not gated on crabby.smoke=1"
+[ -L "$CFG/includes.chroot/etc/systemd/system/multi-user.target.wants/crabby-boot-smoke.service" ] \
+  || err "boot-smoke unit not enabled (multi-user.target.wants symlink missing)"
+grep -q 'CRABBY_BOOT_OK' "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
+  || err "boot-smoke script has no CRABBY_BOOT_OK marker"
+grep -q 'CRABBY_BOOT_OK' "$DISTRO/qemu-boot-test.sh" \
+  || err "qemu-boot-test.sh does not assert CRABBY_BOOT_OK"
+# The smoke script itself must no-op without the flag (it powers off!).
+SMOKE_OUT=$(sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>&1)
+case "$SMOKE_OUT" in
+  *"no-op"*) ;;
+  *) err "boot-smoke script did not no-op without crabby.smoke=1: $SMOKE_OUT" ;;
+esac
+if grep -q 'crabby.smoke' "$DISTRO/build-iso.sh"; then
+  err "build-iso.sh puts crabby.smoke on the normal boot line"
+fi
+if grep -Eq 'bootappend-live.*persistence' "$DISTRO/build-iso.sh"; then
+  err "build-iso.sh enables persistence by default (design is opt-in only)"
+fi
+echo "boot smoke: gated on crabby.smoke=1, enabled, normal boot untouched"
+
+# --- persistence design checker (read-only) ---
+python3 "$DISTRO/check-persistence.py" >/dev/null \
+  || err "persistence template rejected by its own checker"
+PERSIST_TMP=$(mktemp -d)
+printf '/ union\n' > "$PERSIST_TMP/root.conf"
+printf '/home/crabby bind\n' > "$PERSIST_TMP/bind.conf"
+printf '/etc union\n' > "$PERSIST_TMP/etc.conf"
+printf '/home/crabby union\n' > "$PERSIST_TMP/good.conf"
+for bad in root bind etc; do
+  if python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad.conf" >/dev/null 2>&1; then
+    err "persistence checker accepted $bad.conf"
+  fi
+done
+python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/good.conf" >/dev/null \
+  || err "persistence checker rejected the home-only conf"
+rm -rf "$PERSIST_TMP"
+grep -q 'design only' "$DISTRO/PERSISTENCE.md" \
+  || err "PERSISTENCE.md must state it is design only (not enabled)"
+echo "persistence: home-only template ok, root/bind/outside-home rejected"
 
 if [ "$FAIL" != 0 ]; then echo "validate-distro: FAILED" >&2; exit 1; fi
 echo "validate-distro: OK"

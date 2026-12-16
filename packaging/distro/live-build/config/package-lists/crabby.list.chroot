@@ -1,7 +1,10 @@
 # Minimal X11 session: the Crabby suite is the point, not the desktop.
+# x11-xserver-utils provides xrandr, the Settings > Display backend
+# for resolution/orientation apply (stored-only without it).
 xserver-xorg-core
 xserver-xorg-video-all
 xserver-xorg-input-all
+x11-xserver-utils
 openbox
 lightdm
 network-manager

@@ -654,6 +654,7 @@ impl Shell {
                         self.settings.default_browser.clear();
                         self.settings.default_mail.clear();
                         self.settings.default_files.clear();
+                        self.settings.default_terminal.clear();
                         "Default apps reset (mimeapps.list entries removed)".into()
                     }
                     Err(e) => format!("Could not reset default apps: {e}"),
@@ -770,6 +771,14 @@ impl Shell {
                             },
                         );
                     }
+                    Effect::DisplayMode => {
+                        if settings::apply_display_mode(&self.snapshot, &self.settings) {
+                            status.push_str(" (applied via xrandr)");
+                            self.snapshot = settings::snapshot();
+                        } else {
+                            status.push_str(" (stored; xrandr unavailable)");
+                        }
+                    }
                     Effect::None => {}
                 }
                 if id == "bluetooth.enabled" {
@@ -789,32 +798,12 @@ impl Shell {
         self.status = status;
     }
 
-    /// System write behind a confirmed dynamic choice.
+    /// System write behind a confirmed dynamic choice. Shared
+    /// implementation in settings.rs so GUI and agent writes
+    /// (mimeapps multi-key, timedatectl, xrandr, lpoptions)
+    /// cannot drift apart.
     fn dynamic_backend_status(&self, id: &str, value: &str) -> String {
-        match id {
-            "printers.default" => {
-                let args = settings::lpoptions_default_args(value);
-                if run_ok(args[0], &args[1..]) {
-                    " (applied via lpoptions)".into()
-                } else {
-                    " (stored; lpoptions unavailable)".into()
-                }
-            }
-            "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
-                let mime = self
-                    .snapshot
-                    .default_apps
-                    .iter()
-                    .find(|r| format!("default_apps.{}", r.role) == id)
-                    .map(|r| r.mime)
-                    .unwrap_or("");
-                match settings::set_default_app(mime, value) {
-                    Ok(()) => " (written to mimeapps.list)".into(),
-                    Err(e) => format!(" (stored; mimeapps write failed: {e})"),
-                }
-            }
-            _ => String::new(),
-        }
+        settings::dynamic_backend_status(&self.snapshot, &self.settings, id, value)
     }
 }
 
@@ -3776,8 +3765,9 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         );
         let control_w = match &row.kind {
             RowKind::Toggle { .. } => 84.0,
-            RowKind::Choice { options, .. } => {
-                SettingsLayout::choice_total(r, options.len()) + 24.0
+            RowKind::Choice { options, selected } => {
+                let (a, b) = settings::choice_window(options.len(), *selected, 4);
+                SettingsLayout::choice_total(r, b - a) + 24.0
             }
             RowKind::Stepper { .. } => 268.0,
             RowKind::Button { .. } => 182.0,
@@ -3849,7 +3839,16 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 }
             }
             RowKind::Choice { options, selected } => {
-                for (j, seg) in lay.choice_segments(r, options.len()).iter().enumerate() {
+                // Full option list in the model; render a sliding
+                // window of 4 around the selection (hit-testing
+                // uses the same window, so they cannot disagree).
+                let (win_start, win_end) = settings::choice_window(options.len(), *selected, 4);
+                for (off, seg) in lay
+                    .choice_segments(r, win_end - win_start)
+                    .iter()
+                    .enumerate()
+                {
+                    let j = win_start + off;
                     p.rounded_rect(
                         *seg,
                         9.0,
@@ -4516,8 +4515,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             act(shell, Action::Toggle, None);
                         }
                     }
-                    RowKind::Choice { options, .. } => {
-                        for (j, seg) in lay.choice_segments(rr, options.len()).iter().enumerate() {
+                    RowKind::Choice { options, selected } => {
+                        let (win_start, win_end) =
+                            settings::choice_window(options.len(), *selected, 4);
+                        for (off, seg) in lay
+                            .choice_segments(rr, win_end - win_start)
+                            .iter()
+                            .enumerate()
+                        {
+                            let j = win_start + off;
                             if seg.contains(pt) {
                                 let value = if ext || settings::is_dynamic_choice(&row.id) {
                                     Some(options[j].clone())

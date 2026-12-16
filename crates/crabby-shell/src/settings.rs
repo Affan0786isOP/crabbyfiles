@@ -38,6 +38,9 @@ use std::path::{Path, PathBuf};
 
 use foundation::{Config, ConfigValue};
 
+use crate::settings_display::{MonitorInfo, Orientation, Resolution};
+use crate::settings_time_language;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Category {
     Display,
@@ -142,6 +145,10 @@ pub struct Settings {
     pub brightness_pct: u8,
     pub night_light: bool,
     pub display_scale_pct: u16,
+    /// Preferred mode "1920x1080"; empty = monitor preferred.
+    pub display_resolution: String,
+    /// `landscape` | `portrait` | `landscape-flipped` | `portrait-flipped`
+    pub display_orientation: String,
     pub volume_pct: u8,
     pub muted: bool,
     pub system_sounds: bool,
@@ -205,6 +212,8 @@ impl Default for Settings {
             brightness_pct: 80,
             night_light: false,
             display_scale_pct: 100,
+            display_resolution: String::new(),
+            display_orientation: "landscape".into(),
             volume_pct: 60,
             muted: false,
             system_sounds: true,
@@ -267,7 +276,7 @@ impl Default for Settings {
 pub const THEMES: [&str; 3] = ["light", "dark", "glass"];
 pub const ACCENTS: [&str; 4] = ["orange", "blue", "green", "purple"];
 pub const WALLPAPERS: [&str; 4] = ["deep-sea", "sunset", "forest", "mono"];
-pub const DISPLAY_SCALES: [u16; 3] = [100, 125, 150];
+pub const DISPLAY_SCALES: [u16; 6] = [75, 100, 125, 150, 175, 200];
 pub const TEXT_SCALES: [u16; 3] = [100, 115, 130];
 pub const POWER_PLANS: [&str; 3] = ["power-saver", "balanced", "performance"];
 pub const SCREEN_OFF_MINS: [u16; 6] = [0, 1, 5, 10, 15, 30];
@@ -300,18 +309,40 @@ pub const DATE_FORMATS: [(&str, &str); 3] = [
 ];
 pub const FIRST_DAYS: [&str; 2] = ["monday", "sunday"];
 pub const UPDATE_CHANNELS: [&str; 2] = ["stable", "beta"];
-/// Common zones offered as a stored preference; applying a system
-/// timezone needs admin (timedatectl), so this never writes silently.
-pub const TIMEZONES: [&str; 8] = [
-    "UTC",
-    "America/New_York",
-    "America/Chicago",
-    "America/Denver",
-    "America/Los_Angeles",
-    "Europe/London",
-    "Europe/Berlin",
-    "Asia/Kolkata",
-];
+/// Zones offered in the UI: the curated catalog in
+/// `settings_time_language` (single source; do not fork a second
+/// list here). Applying a system timezone goes through
+/// `timedatectl` after confirmation (see `timedatectl_args`); a
+/// failed/absent backend leaves an honestly-labelled stored
+/// preference. `Etc/GMT+n`/`Etc/GMT-n` fixed offsets are also accepted by
+/// `apply_choice_value` via the same catalog validator.
+pub fn timezone_ids() -> Vec<&'static str> {
+    settings_time_language::TIMEZONES
+        .iter()
+        .map(|z| z.id)
+        .collect()
+}
+
+/// A desktop-entry id safe to write into mimeapps.list: a plain
+/// file stem, never a path. Rejects `/`, `\\`, `..`, whitespace
+/// and control characters so a preference can never become a path.
+pub fn valid_desktop_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+fn clean_desktop_id(value: Option<&str>) -> String {
+    let v = clean_free(value);
+    if valid_desktop_id(&v) {
+        v
+    } else {
+        String::new()
+    }
+}
 
 fn pick<'a>(value: Option<&str>, allowed: &[&'a str], fallback: &'a str) -> String {
     match value {
@@ -382,6 +413,17 @@ impl Settings {
                 &DISPLAY_SCALES,
                 d.display_scale_pct,
             ),
+            display_resolution: cfg
+                .get_string("display.resolution")
+                .and_then(Resolution::parse)
+                .filter(|r| r.is_valid())
+                .map(|r| r.to_string())
+                .unwrap_or_default(),
+            display_orientation: Orientation::from_name(
+                cfg.get_string("display.orientation").unwrap_or("landscape"),
+            )
+            .map(|o| o.name().to_string())
+            .unwrap_or_else(|| "landscape".into()),
             volume_pct: pct(cfg.get_int("sound.volume_pct"), d.volume_pct),
             muted: b("sound.muted", d.muted),
             system_sounds: b("sound.system_sounds", d.system_sounds),
@@ -409,10 +451,10 @@ impl Settings {
             default_printer: clean_free(cfg.get_string("printers.default")),
             printer_duplex: b("printers.duplex", d.printer_duplex),
             printer_color: pick(cfg.get_string("printers.color"), &PRINTER_COLORS, "color"),
-            default_browser: clean_free(cfg.get_string("default_apps.browser")),
-            default_mail: clean_free(cfg.get_string("default_apps.mail")),
-            default_files: clean_free(cfg.get_string("default_apps.files")),
-            default_terminal: clean_free(cfg.get_string("default_apps.terminal")),
+            default_browser: clean_desktop_id(cfg.get_string("default_apps.browser")),
+            default_mail: clean_desktop_id(cfg.get_string("default_apps.mail")),
+            default_files: clean_desktop_id(cfg.get_string("default_apps.files")),
+            default_terminal: clean_desktop_id(cfg.get_string("default_apps.terminal")),
             theme: pick(cfg.get_string("personalization.theme"), &THEMES, "glass"),
             accent: pick(cfg.get_string("personalization.accent"), &ACCENTS, "orange"),
             wallpaper: pick(
@@ -439,7 +481,12 @@ impl Settings {
                 "accounts.require_password_on_wake",
                 d.require_password_on_wake,
             ),
-            timezone: clean_free(cfg.get_string("time.timezone")),
+            timezone: cfg
+                .get_string("time.timezone")
+                .map(str::trim)
+                .filter(|z| settings_time_language::valid_timezone(z))
+                .map(str::to_string)
+                .unwrap_or_default(),
             language: pick_pair(cfg.get_string("time.language"), &LANGUAGES, "en-us"),
             keyboard_layout: pick_pair(
                 cfg.get_string("time.keyboard_layout"),
@@ -479,6 +526,8 @@ impl Settings {
         set("display.brightness_pct", i(self.brightness_pct as u16));
         set("display.night_light", ConfigValue::Bool(self.night_light));
         set("display.scale_pct", i(self.display_scale_pct));
+        set("display.resolution", s(&self.display_resolution));
+        set("display.orientation", s(&self.display_orientation));
         set("sound.volume_pct", i(self.volume_pct as u16));
         set("sound.muted", ConfigValue::Bool(self.muted));
         set("sound.system_sounds", ConfigValue::Bool(self.system_sounds));
@@ -690,12 +739,37 @@ pub struct DefaultAppRole {
     /// `browser` | `mail` | `files` | `terminal`
     pub role: &'static str,
     pub label: &'static str,
-    /// mimeapps.list key, empty for terminal (no freedesktop standard).
+    /// Primary mimeapps.list key, empty for terminal (no
+    /// freedesktop standard). Kept for callers that need one key;
+    /// writes use `mimes` (every key the role owns).
     pub mime: &'static str,
-    /// Current default desktop id from mimeapps.list, if set.
+    /// Every mimeapps.list key this role owns, e.g. browser owns
+    /// http + https + text/html: setting only http left https
+    /// links opening the old browser.
+    pub mimes: &'static [&'static str],
+    /// Current default desktop id for the primary key, if set.
     pub current: Option<String>,
+    /// Per-key current defaults; divergence between keys (http
+    /// set, https not) is shown in the row description instead of
+    /// pretending the role has one clean default.
+    pub current_by_mime: Vec<(String, Option<String>)>,
     /// Installed candidate desktop ids.
     pub candidates: Vec<String>,
+}
+
+/// Every mimeapps.list key a default-app role owns (single source
+/// for snapshot, row text, writes and reset).
+pub fn default_app_mimes(role: &str) -> &'static [&'static str] {
+    match role {
+        "browser" => &[
+            "x-scheme-handler/http",
+            "x-scheme-handler/https",
+            "text/html",
+        ],
+        "mail" => &["x-scheme-handler/mailto"],
+        "files" => &["inode/directory"],
+        _ => &[],
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -706,6 +780,9 @@ pub struct Snapshot {
     pub uptime_secs: u64,
     /// e.g. "1920x1080 (card0-HDMI-A-1)"; empty when no DRM connector.
     pub displays: Vec<String>,
+    /// Connected monitors from the display model (DRM sysfs on
+    /// Linux; empty elsewhere). Drives resolution/orientation rows.
+    pub monitors: Vec<MonitorInfo>,
     /// (percent, device name) when a backlight exists.
     pub backlight: Option<(u8, String)>,
     pub audio_cards: Vec<String>,
@@ -1271,27 +1348,20 @@ pub fn statvfs_usage(path: &str) -> Option<(u64, u64)> {
 
 pub fn snapshot() -> Snapshot {
     let platform = platform_name();
-    let mut displays = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
-        let mut names: Vec<_> = rd.flatten().collect();
-        names.sort_by_key(|e| e.file_name());
-        for e in names {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.contains('-') {
-                continue; // card0 itself, not a connector
-            }
-            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
-            if status.trim() != "connected" {
-                continue;
-            }
-            if let Some(mode) = std::fs::read_to_string(e.path().join("modes"))
-                .ok()
-                .and_then(|m| parse_display_mode(&m))
-            {
-                displays.push(format!("{mode} ({name})"));
-            }
-        }
-    }
+    // Connected monitors via the display model (DRM sysfs: modes,
+    // EDID name/manufacturer). `displays` is the legacy string
+    // readout derived from the same data, kept for other rows.
+    let monitors: Vec<MonitorInfo> = crate::settings_display::read_system_monitors()
+        .into_iter()
+        .filter(|m| m.connected)
+        .collect();
+    let displays: Vec<String> = monitors
+        .iter()
+        .filter_map(|m| {
+            m.preferred_mode()
+                .map(|mode| format!("{} ({})", mode.resolution, m.id))
+        })
+        .collect();
     let mut backlight = None;
     if let Ok(rd) = std::fs::read_dir("/sys/class/backlight") {
         for e in rd.flatten() {
@@ -1400,12 +1470,12 @@ pub fn snapshot() -> Snapshot {
         .map(|t| parse_mimeapps(&t))
         .unwrap_or_default();
     let apps = crate::discover_apps();
-    let candidates = |mime: &str, category: &str, name_key: &str| -> Vec<String> {
+    let candidates = |mimes: &[&str], category: &str, name_key: &str| -> Vec<String> {
         let mut out: Vec<String> = apps
             .iter()
             .filter(|a| !a.id.is_empty())
             .filter(|a| {
-                (!mime.is_empty() && a.mime_types.split(';').any(|m| m.trim() == mime))
+                a.mime_types.split(';').any(|m| mimes.contains(&m.trim()))
                     || a.categories.split(';').any(|c| c.trim() == category)
                     || (!name_key.is_empty() && a.name.to_lowercase().contains(name_key))
             })
@@ -1415,42 +1485,59 @@ pub fn snapshot() -> Snapshot {
         out.dedup();
         out
     };
-    let role = |role: &'static str, label: &'static str, mime: &'static str, cands: Vec<String>| {
+    let role = |role: &'static str,
+                label: &'static str,
+                mimes: &'static [&'static str],
+                cands: Vec<String>| {
+        let current_by_mime: Vec<(String, Option<String>)> = mimes
+            .iter()
+            .map(|mime| {
+                (
+                    mime.to_string(),
+                    mime_defaults
+                        .iter()
+                        .find(|(m, _)| m == mime)
+                        .map(|(_, id)| id.clone()),
+                )
+            })
+            .collect();
         DefaultAppRole {
             role,
             label,
-            mime,
-            current: mime_defaults
-                .iter()
-                .find(|(m, _)| m == mime)
-                .map(|(_, id)| id.clone()),
+            mime: mimes.first().copied().unwrap_or(""),
+            mimes,
+            current: current_by_mime.first().and_then(|(_, id)| id.clone()),
+            current_by_mime,
             candidates: cands,
         }
     };
+    // Role -> every mimeapps.list key it owns. Browser must cover
+    // https + text/html too, or half the links keep the old app.
+    let browser_mimes: &[&str] = default_app_mimes("browser");
     let default_apps = vec![
         role(
             "browser",
             "Web browser",
-            "x-scheme-handler/http",
-            candidates("x-scheme-handler/http", "WebBrowser", ""),
+            browser_mimes,
+            candidates(browser_mimes, "WebBrowser", ""),
         ),
         role(
             "mail",
             "Email",
-            "x-scheme-handler/mailto",
-            candidates("x-scheme-handler/mailto", "Email", ""),
+            &["x-scheme-handler/mailto"],
+            candidates(&["x-scheme-handler/mailto"], "Email", ""),
         ),
         role(
             "files",
             "File manager",
-            "inode/directory",
-            candidates("inode/directory", "FileManager", ""),
+            &["inode/directory"],
+            candidates(&["inode/directory"], "FileManager", ""),
         ),
         role(
             "terminal",
             "Terminal",
-            "",
-            candidates("", "TerminalEmulator", "terminal"),
+            &[],
+            candidates(&[], "TerminalEmulator", "terminal"),
         ),
     ];
     // Time / language.
@@ -1584,6 +1671,7 @@ pub fn snapshot() -> Snapshot {
             .map(|t| parse_uptime(&t))
             .unwrap_or(0),
         displays,
+        monitors,
         backlight,
         audio_cards: std::fs::read_to_string("/proc/asound/cards")
             .map(|t| parse_asound_cards(&t))
@@ -1717,18 +1805,12 @@ fn choice_labeled(
     }
 }
 /// Choice whose options are runtime values (printer names, desktop
-/// ids, timezones); the shell passes the chosen value back.
+/// ids, timezones, resolutions); the shell passes the chosen value
+/// back. Options are NEVER truncated here: an earlier 4-option cap
+/// made every candidate past the fourth unreachable in the UI and
+/// invisible to the agent API. The segmented control renders a
+/// sliding window instead (see [`choice_window`]).
 fn choice_dynamic(id: &str, label: &str, desc: &str, options: Vec<String>, selected: &str) -> Row {
-    // Segmented controls stay readable: at most 4 options, with the
-    // selected one always present.
-    let mut options = options;
-    if options.len() > 4 {
-        let mut capped: Vec<String> = options.iter().take(4).cloned().collect();
-        if !capped.iter().any(|o| o == selected) {
-            capped[3] = selected.to_string();
-        }
-        options = capped;
-    }
     let sel = options.iter().position(|o| o == selected).unwrap_or(0);
     Row {
         id: id.into(),
@@ -1739,6 +1821,21 @@ fn choice_dynamic(id: &str, label: &str, desc: &str, options: Vec<String>, selec
             selected: sel,
         },
     }
+}
+
+/// Visible window `[start, end)` of a segmented choice control:
+/// at most `max` segments, always containing `selected`, sliding
+/// as the selection moves so every option is reachable by clicking
+/// toward an edge. Pure, so draw and hit-testing share it exactly.
+pub fn choice_window(len: usize, selected: usize, max: usize) -> (usize, usize) {
+    if len <= max || max == 0 {
+        return (0, len);
+    }
+    let selected = selected.min(len - 1);
+    // Keep one neighbour on the left when possible so the user can
+    // step back as well as forward.
+    let start = selected.saturating_sub(1).min(len - max);
+    (start, start + max)
 }
 fn minutes_choice(id: &str, label: &str, desc: &str, options: &[u16], selected: u16) -> Row {
     Row {
@@ -1787,14 +1884,27 @@ fn title_case(s: &str) -> String {
 pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
     match cat {
         Category::Display => {
-            let disp = if snap.displays.is_empty() {
-                if snap.is_linux() {
-                    "No DRM display detected".into()
-                } else {
-                    snap.unavailable()
+            // Bound to the display model: connected monitors and
+            // their real DRM modes. Refresh rate is deliberately
+            // NOT a choice row: sysfs modes carry no rate (the
+            // model fills a 60 Hz placeholder), so offering rates
+            // would present a guess as hardware fact.
+            let primary = snap.monitors.first();
+            let monitor_desc = match primary {
+                Some(m) => format!(
+                    "{} mode(s) from DRM; refresh not exposed by sysfs",
+                    m.modes.len()
+                ),
+                None if snap.is_linux() => "From /sys/class/drm".into(),
+                None => snap.unavailable(),
+            };
+            let monitor_value = match primary {
+                Some(m) if snap.monitors.len() > 1 => {
+                    format!("{} +{} more", m.label(), snap.monitors.len() - 1)
                 }
-            } else {
-                snap.displays.join(", ")
+                Some(m) => m.label(),
+                None if snap.is_linux() => "No DRM display detected".into(),
+                None => snap.unavailable(),
             };
             let (bright, bdesc) = match &snap.backlight {
                 Some((p, dev)) => (*p, format!("Backlight {dev}; applied when writable")),
@@ -1803,36 +1913,108 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "No backlight device; preference stored".into(),
                 ),
             };
-            vec![
-                info(
+            let mut v = vec![info(
+                "display.monitor",
+                "Monitor",
+                &monitor_desc,
+                monitor_value,
+            )];
+            // Resolution: every mode of the primary monitor, full
+            // list (UI windows it). Selected = stored preference
+            // when the monitor supports it, else preferred mode.
+            let resolutions: Vec<String> = primary
+                .map(|m| {
+                    let mut out: Vec<String> = Vec::new();
+                    for mode in &m.modes {
+                        let r = mode.resolution.to_string();
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default();
+            if resolutions.is_empty() {
+                v.push(info(
                     "display.resolution",
                     "Resolution",
                     "Connected displays (DRM)",
-                    disp,
-                ),
-                Row {
-                    id: "display.brightness".into(),
-                    label: "Brightness".into(),
-                    desc: bdesc,
-                    kind: RowKind::Stepper {
-                        label: format!("{bright}%"),
-                        frac: bright as f32 / 100.0,
+                    if snap.displays.is_empty() {
+                        if snap.is_linux() {
+                            "No DRM display detected".into()
+                        } else {
+                            snap.unavailable()
+                        }
+                    } else {
+                        snap.displays.join(", ")
                     },
+                ));
+            } else {
+                let preferred = primary
+                    .and_then(|m| m.preferred_mode())
+                    .map(|m| m.resolution.to_string())
+                    .unwrap_or_else(|| resolutions[0].clone());
+                let selected = if resolutions.contains(&s.display_resolution) {
+                    s.display_resolution.clone()
+                } else {
+                    preferred
+                };
+                let desc = if !s.display_resolution.is_empty() && s.display_resolution != selected {
+                    format!(
+                        "Stored {} not supported by this monitor; applies via xrandr when present, asks first",
+                        s.display_resolution
+                    )
+                } else {
+                    "Applies via xrandr when present, else stored; asks first".into()
+                };
+                v.push(choice_dynamic(
+                    "display.resolution",
+                    "Resolution",
+                    &desc,
+                    resolutions,
+                    &selected,
+                ));
+            }
+            let orientation =
+                Orientation::from_name(&s.display_orientation).unwrap_or(Orientation::Landscape);
+            v.push(Row {
+                id: "display.orientation".into(),
+                label: "Orientation".into(),
+                desc: "Applies via xrandr when present, else stored; asks first".into(),
+                kind: RowKind::Choice {
+                    options: Orientation::ALL
+                        .iter()
+                        .map(|o| o.label().to_string())
+                        .collect(),
+                    selected: Orientation::ALL
+                        .iter()
+                        .position(|o| *o == orientation)
+                        .unwrap_or(0),
                 },
-                choice(
-                    "display.scale",
-                    "Scale",
-                    "Stored for next session",
-                    &["100%", "125%", "150%"],
-                    &format!("{}%", s.display_scale_pct),
-                ),
-                toggle(
-                    "display.night_light",
-                    "Night light",
-                    "Stored; warm filter pending compositor support",
-                    s.night_light,
-                ),
-            ]
+            });
+            v.push(Row {
+                id: "display.brightness".into(),
+                label: "Brightness".into(),
+                desc: bdesc,
+                kind: RowKind::Stepper {
+                    label: format!("{bright}%"),
+                    frac: bright as f32 / 100.0,
+                },
+            });
+            v.push(choice_dynamic(
+                "display.scale",
+                "Scale",
+                "Stored for next session",
+                DISPLAY_SCALES.iter().map(|v| format!("{v}%")).collect(),
+                &format!("{}%", s.display_scale_pct),
+            ));
+            v.push(toggle(
+                "display.night_light",
+                "Night light",
+                "Stored; warm filter pending compositor support",
+                s.night_light,
+            ));
+            v
         }
         Category::Sound => {
             let out = if snap.audio_cards.is_empty() {
@@ -2213,29 +2395,62 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                             .unwrap_or_else(|| "System default".into()),
                     ));
                 } else {
-                    let selected = if !stored.is_empty() {
-                        stored.as_str()
+                    // Selected shows the SYSTEM default when one is
+                    // set (that is what actually opens links), not
+                    // a stale stored preference. Divergence between
+                    // stored/system and between the role's own
+                    // mime keys is named in the description.
+                    let selected = role
+                        .current
+                        .clone()
+                        .filter(|c| role.candidates.contains(c))
+                        .or_else(|| {
+                            (!stored.is_empty() && role.candidates.contains(stored))
+                                .then(|| stored.clone())
+                        })
+                        .unwrap_or_else(|| role.candidates[0].clone());
+                    let mut notes: Vec<String> = Vec::new();
+                    if role.mimes.is_empty() {
+                        notes.push("Stored preference (no freedesktop standard)".into());
                     } else {
-                        role.current.as_deref().unwrap_or(&role.candidates[0])
-                    };
-                    let desc = if role.mime.is_empty() {
-                        "Stored preference (no freedesktop standard)".to_string()
-                    } else {
-                        format!("Writes {} in mimeapps.list; asks first", role.mime)
-                    };
+                        notes.push(format!(
+                            "Writes {} in mimeapps.list; asks first",
+                            role.mimes.join(", ")
+                        ));
+                        let divergent: Vec<String> = role
+                            .current_by_mime
+                            .iter()
+                            .filter(|(_, cur)| cur.as_deref() != role.current.as_deref())
+                            .map(|(mime, cur)| {
+                                format!("{mime}={}", cur.as_deref().unwrap_or("unset"))
+                            })
+                            .collect();
+                        if !divergent.is_empty() {
+                            notes.push(format!("currently split: {}", divergent.join(", ")));
+                        }
+                    }
+                    if !stored.is_empty() && role.current.as_deref() != Some(stored.as_str()) {
+                        if role.mimes.is_empty() {
+                            // Terminal: stored IS the setting.
+                        } else {
+                            notes.push(format!(
+                                "stored preference {stored} differs from system default"
+                            ));
+                        }
+                    }
                     v.push(choice_dynamic(
                         &id,
                         role.label,
-                        &desc,
+                        &notes.join("; "),
                         role.candidates.clone(),
-                        selected,
+                        &selected,
                     ));
                 }
             }
             v.push(button(
                 "default_apps.reset",
                 "Reset defaults",
-                "Removes Crabby-written mimeapps.list defaults",
+                "Removes Crabby-written mimeapps.list defaults (browser incl. https/text/html)",
                 "Reset",
                 false,
             ));
@@ -2471,31 +2686,46 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             ]
         }
         Category::TimeLanguage => {
+            // Bound to the settings_time_language catalog (21
+            // zones, full list; UI windows it). Selected = stored
+            // preference, else the system zone when catalogued,
+            // else UTC -- and the description says which, instead
+            // of silently showing UTC for an uncatalogued zone.
             let system_zone = snap.timezone.as_deref().unwrap_or("unknown");
-            let selected_zone = if s.timezone.is_empty() {
-                // Show the system zone when it is one of the choices.
-                if TIMEZONES.contains(&system_zone) {
-                    system_zone
+            let catalog = timezone_ids();
+            let selected_zone: String =
+                if settings_time_language::valid_timezone(&s.timezone) && !s.timezone.is_empty() {
+                    s.timezone.clone()
+                } else if catalog.contains(&system_zone) {
+                    system_zone.to_string()
                 } else {
-                    "UTC"
-                }
-            } else {
-                &s.timezone
-            };
+                    "UTC".to_string()
+                };
+            let offset = settings_time_language::timezone_offset_min(&selected_zone)
+                .map(settings_time_language::format_utc_offset)
+                .unwrap_or_default();
+            let mut tz_desc = format!(
+                "System zone: {system_zone}; {offset} standard; applies via timedatectl, asks first"
+            );
+            if !s.timezone.is_empty() && s.timezone != system_zone {
+                tz_desc.push_str("; stored preference differs from system");
+            }
+            if !catalog.contains(&system_zone) && system_zone != "unknown" {
+                tz_desc.push_str("; system zone not in catalog");
+            }
+            // A stored fixed-offset zone (Etc/GMT+n) is valid but
+            // not a catalog row; keep it selectable/visible.
+            let mut tz_options: Vec<String> = catalog.iter().map(|z| z.to_string()).collect();
+            if !tz_options.contains(&selected_zone) {
+                tz_options.insert(0, selected_zone.clone());
+            }
             vec![
                 choice_dynamic(
                     "time.timezone",
                     "Time zone",
-                    &format!("System zone: {system_zone}; stored, admin applies it"),
-                    // Four zones around the selection (segmented UI);
-                    // the agent API accepts any listed zone value.
-                    {
-                        let all: Vec<String> = TIMEZONES.iter().map(|z| z.to_string()).collect();
-                        let idx = all.iter().position(|z| z == selected_zone).unwrap_or(0);
-                        let start = idx.saturating_sub(1).min(all.len() - 4);
-                        all[start..start + 4].to_vec()
-                    },
-                    selected_zone,
+                    &tz_desc,
+                    tz_options,
+                    &selected_zone,
                 ),
                 choice_labeled(
                     "time.language",
@@ -2715,6 +2945,8 @@ pub enum Effect {
     Wifi,
     Bluetooth,
     Airplane,
+    /// Resolution/orientation changed; shell tries xrandr.
+    DisplayMode,
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -3021,6 +3253,15 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
                 format!("Display scale {}% (stored)", s.display_scale_pct),
             )
         }
+        "display.orientation" => {
+            if let Some(o) = Orientation::ALL.get(i) {
+                s.display_orientation = o.name().to_string();
+            }
+            let label = Orientation::from_name(&s.display_orientation)
+                .unwrap_or(Orientation::Landscape)
+                .label();
+            (Effect::DisplayMode, format!("Orientation: {label}"))
+        }
         "accessibility.text_scale" => {
             if let Some(v) = TEXT_SCALES.get(i) {
                 s.text_scale_pct = *v;
@@ -3134,31 +3375,43 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
 /// confirmation and reports honestly whether it landed.
 pub fn apply_choice_value(s: &mut Settings, id: &str, value: &str) -> String {
     let value = clean_free(Some(value));
+    // Default-app values become mimeapps.list entries: only a
+    // plain desktop id may be stored, never a path-shaped string.
+    let desktop = |field: &mut String, label: &str| -> String {
+        if valid_desktop_id(&value) {
+            *field = value.clone();
+            format!("{label}: {value}")
+        } else {
+            format!("Unknown app id: {value}")
+        }
+    };
     match id {
         "printers.default" => {
             s.default_printer = value.clone();
             format!("Default printer: {value}")
         }
-        "default_apps.browser" => {
-            s.default_browser = value.clone();
-            format!("Default browser: {value}")
-        }
-        "default_apps.mail" => {
-            s.default_mail = value.clone();
-            format!("Default email app: {value}")
-        }
-        "default_apps.files" => {
-            s.default_files = value.clone();
-            format!("Default file manager: {value}")
-        }
+        "default_apps.browser" => desktop(&mut s.default_browser, "Default browser"),
+        "default_apps.mail" => desktop(&mut s.default_mail, "Default email app"),
+        "default_apps.files" => desktop(&mut s.default_files, "Default file manager"),
         "default_apps.terminal" => {
-            s.default_terminal = value.clone();
-            format!("Default terminal: {value} (stored)")
+            let status = desktop(&mut s.default_terminal, "Default terminal");
+            if valid_desktop_id(&value) {
+                format!("{status} (stored)")
+            } else {
+                status
+            }
         }
+        "display.resolution" => match Resolution::parse(&value).filter(|r| r.is_valid()) {
+            Some(r) => {
+                s.display_resolution = r.to_string();
+                format!("Resolution: {r}")
+            }
+            None => format!("Unknown resolution: {value}"),
+        },
         "time.timezone" => {
-            if TIMEZONES.contains(&value.as_str()) {
+            if settings_time_language::valid_timezone(&value) {
                 s.timezone = value.clone();
-                format!("Time zone preference: {value} (stored; admin applies it)")
+                format!("Time zone preference: {value}")
             } else {
                 format!("Unknown time zone: {value}")
             }
@@ -3166,7 +3419,6 @@ pub fn apply_choice_value(s: &mut Settings, id: &str, value: &str) -> String {
         _ => String::new(),
     }
 }
-
 /// Direct percent set for steppers (agent API).
 pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Effect> {
     match id {
@@ -3279,6 +3531,19 @@ pub fn confirmation_for(
             "Set default",
             false,
         ),
+        ("time.timezone", Action::Choice(_)) => c(
+            "Change time zone?",
+            "Crabby will ask the system to set this time zone via timedatectl (may need admin approval). If that fails, the choice is only stored.".into(),
+            "Set time zone",
+            false,
+        ),
+        ("display.resolution", Action::Choice(_))
+        | ("display.orientation", Action::Choice(_)) => c(
+            "Change display mode?",
+            "Crabby will try to apply this via xrandr. The screen may flicker or go blank briefly; if xrandr is unavailable the choice is only stored.".into(),
+            "Apply",
+            false,
+        ),
         _ if id.starts_with("default_apps.") && id != "default_apps.terminal" && matches!(action, Action::Choice(_)) => c(
             "Change default app?",
             "This writes the default handler in ~/.config/mimeapps.list for your account.".into(),
@@ -3319,6 +3584,9 @@ pub fn id_requires_confirmation(id: &str) -> bool {
             | "privacy.agent_access"
             | "accounts.require_password_on_wake"
             | "power.plan"
+            | "time.timezone"
+            | "display.resolution"
+            | "display.orientation"
     ) || is_sensitive(id)
         || (id.starts_with("default_apps.") && id != "default_apps.terminal")
         || id.starts_with("startup.entry:")
@@ -3330,7 +3598,13 @@ pub fn id_requires_confirmation(id: &str) -> bool {
 /// rows are not resettable preferences).
 pub fn category_setting_ids(cat: Category) -> &'static [&'static str] {
     match cat {
-        Category::Display => &["display.brightness", "display.scale", "display.night_light"],
+        Category::Display => &[
+            "display.brightness",
+            "display.scale",
+            "display.night_light",
+            "display.resolution",
+            "display.orientation",
+        ],
         Category::Sound => &["sound.volume", "sound.muted", "sound.system_sounds"],
         Category::Network => &["network.wifi", "network.airplane", "network.metered"],
         Category::Power => &[
@@ -3407,6 +3681,8 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "display.brightness" => s.brightness_pct = d.brightness_pct,
         "display.scale" => s.display_scale_pct = d.display_scale_pct,
         "display.night_light" => s.night_light = d.night_light,
+        "display.resolution" => s.display_resolution = d.display_resolution,
+        "display.orientation" => s.display_orientation = d.display_orientation,
         "sound.volume" => s.volume_pct = d.volume_pct,
         "sound.muted" => s.muted = d.muted,
         "sound.system_sounds" => s.system_sounds = d.system_sounds,
@@ -3483,7 +3759,20 @@ pub fn reset_all(s: &mut Settings) {
 
 /// Write one mimeapps.list default for the current user.
 pub fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
-    if mime.is_empty() || desktop_id.is_empty() || desktop_id.contains('/') {
+    set_default_app_mimes(&[mime], desktop_id)
+}
+
+/// Write every mimeapps.list key a role owns in one read/write, so
+/// browser http/https/text/html can never half-apply.
+pub fn set_default_app_mimes(mimes: &[&str], desktop_id: &str) -> std::io::Result<()> {
+    if mimes.is_empty()
+        || !valid_desktop_id(desktop_id)
+        || mimes.iter().any(|m| {
+            m.is_empty()
+                || !m.contains('/')
+                || m.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "bad mime type or desktop id",
@@ -3493,25 +3782,136 @@ pub fn set_default_app(mime: &str, desktop_id: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, mimeapps_set(&text, mime, Some(desktop_id)))
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    for mime in mimes {
+        text = mimeapps_set(&text, mime, Some(desktop_id));
+    }
+    std::fs::write(&path, text)
 }
 
-/// Remove the browser/mail/files defaults Crabby can write.
+/// Remove every default Crabby can write (all role keys, including
+/// browser https/text/html, not just the primary http key).
 pub fn reset_default_apps() -> std::io::Result<()> {
     let path = mimeapps_path();
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-    for mime in [
-        "x-scheme-handler/http",
-        "x-scheme-handler/mailto",
-        "inode/directory",
-    ] {
-        text = mimeapps_set(&text, mime, None);
+    for role in ["browser", "mail", "files"] {
+        for mime in default_app_mimes(role) {
+            text = mimeapps_set(&text, mime, None);
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&path, text)
+}
+
+/// Command the shell runs to set the system time zone. The zone
+/// must already be catalog-validated; argv form, never a shell.
+pub fn timedatectl_args(zone: &str) -> Option<Vec<String>> {
+    settings_time_language::valid_timezone(zone).then(|| {
+        vec![
+            "timedatectl".to_string(),
+            "set-timezone".to_string(),
+            zone.to_string(),
+        ]
+    })
+}
+
+/// Command the shell runs to apply resolution/orientation on X11
+/// (the distro session). Connector/resolution/orientation are
+/// validated values from the display model, argv form only.
+/// Returns None when there is nothing safe to apply.
+pub fn xrandr_args(connector: &str, resolution: &str, orientation: &str) -> Option<Vec<String>> {
+    let res = Resolution::parse(resolution).filter(|r| r.is_valid())?;
+    let rotate = match Orientation::from_name(orientation)? {
+        Orientation::Landscape => "normal",
+        Orientation::Portrait => "left",
+        Orientation::LandscapeFlipped => "inverted",
+        Orientation::PortraitFlipped => "right",
+    };
+    if connector.is_empty()
+        || !connector
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    Some(vec![
+        "xrandr".to_string(),
+        "--output".to_string(),
+        connector.to_string(),
+        "--mode".to_string(),
+        res.to_string(),
+        "--rotate".to_string(),
+        rotate.to_string(),
+    ])
+}
+
+fn run_argv(argv: &[String]) -> bool {
+    !argv.is_empty()
+        && std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+}
+
+/// System write behind a confirmed dynamic choice; returns a
+/// status suffix saying honestly whether it landed or the choice
+/// is only stored. Shared by the GUI (main.rs) and AgentApi so
+/// both paths write identically. Callers gate confirmation and
+/// (for agents) `apply_system_writes` before calling.
+pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &str) -> String {
+    match id {
+        "printers.default" => {
+            let args = lpoptions_default_args(value);
+            if run_argv(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()) {
+                " (applied via lpoptions)".into()
+            } else {
+                " (stored; lpoptions unavailable)".into()
+            }
+        }
+        "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
+            let role = id.trim_start_matches("default_apps.");
+            match set_default_app_mimes(default_app_mimes(role), value) {
+                Ok(()) => " (written to mimeapps.list)".into(),
+                Err(e) => format!(" (stored; mimeapps write failed: {e})"),
+            }
+        }
+        "time.timezone" => match timedatectl_args(value) {
+            Some(argv) if run_argv(&argv) => " (applied via timedatectl)".into(),
+            _ => " (stored; timedatectl unavailable or needs admin)".into(),
+        },
+        "display.resolution" => {
+            let connector = snap.monitors.first().map(|m| m.id.0.as_str()).unwrap_or("");
+            match xrandr_args(connector, value, &s.display_orientation) {
+                Some(argv) if run_argv(&argv) => " (applied via xrandr)".into(),
+                _ => " (stored; xrandr unavailable)".into(),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Apply stored resolution/orientation via xrandr (orientation and
+/// scale choices are static rows, so they arrive as an Effect).
+pub fn apply_display_mode(snap: &Snapshot, s: &Settings) -> bool {
+    let Some(monitor) = snap.monitors.first() else {
+        return false;
+    };
+    let resolution = if s.display_resolution.is_empty() {
+        monitor
+            .preferred_mode()
+            .map(|m| m.resolution.to_string())
+            .unwrap_or_default()
+    } else {
+        s.display_resolution.clone()
+    };
+    xrandr_args(&monitor.id.0, &resolution, &s.display_orientation)
+        .map(|argv| run_argv(&argv))
+        .unwrap_or(false)
 }
 
 /// Enable/disable one user autostart entry by file name. The name
@@ -3975,6 +4375,13 @@ impl AgentApi {
                         .iter()
                         .find(|o| o.eq_ignore_ascii_case(value.trim()))
                         .cloned()
+                        // Fixed-offset zones are valid settings even
+                        // though they are not catalog picker rows.
+                        .or_else(|| {
+                            (id == "time.timezone"
+                                && settings_time_language::valid_timezone(value.trim()))
+                            .then(|| value.trim().to_string())
+                        })
                         .ok_or_else(|| {
                             format!(
                                 "{value} is not an option for {id}: {}",
@@ -4023,37 +4430,9 @@ impl AgentApi {
     /// System write behind a confirmed dynamic choice; returns a
     /// status suffix saying honestly whether it landed.
     fn dynamic_backend(&self, id: &str, value: &str) -> String {
-        match id {
-            "printers.default" => {
-                let args = lpoptions_default_args(value);
-                let ok = std::process::Command::new(args[0])
-                    .args(&args[1..])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map(|st| st.success())
-                    .unwrap_or(false);
-                if ok {
-                    " (applied via lpoptions)".into()
-                } else {
-                    " (stored; lpoptions unavailable)".into()
-                }
-            }
-            "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
-                let mime = self
-                    .snapshot
-                    .default_apps
-                    .iter()
-                    .find(|r| format!("default_apps.{}", r.role) == id)
-                    .map(|r| r.mime)
-                    .unwrap_or("");
-                match set_default_app(mime, value) {
-                    Ok(()) => " (written to mimeapps.list)".into(),
-                    Err(e) => format!(" (stored; mimeapps write failed: {e})"),
-                }
-            }
-            _ => String::new(),
-        }
+        // Shared with the GUI path in main.rs: same writes, same
+        // honest suffixes. Only called when apply_system_writes.
+        dynamic_backend_status(&self.snapshot, &self.settings, id, value)
     }
 
     /// Reset one setting (`Some(id)`), one category
@@ -4152,6 +4531,7 @@ pub fn is_dynamic_choice(id: &str) -> bool {
     matches!(
         id,
         "printers.default"
+            | "display.resolution"
             | "default_apps.browser"
             | "default_apps.mail"
             | "default_apps.files"
@@ -4218,28 +4598,40 @@ mod tests {
                     role: "browser",
                     label: "Web browser",
                     mime: "x-scheme-handler/http",
+                    mimes: default_app_mimes("browser"),
                     current: Some("firefox".into()),
+                    current_by_mime: vec![
+                        ("x-scheme-handler/http".into(), Some("firefox".into())),
+                        ("x-scheme-handler/https".into(), Some("firefox".into())),
+                        ("text/html".into(), None),
+                    ],
                     candidates: vec!["firefox".into(), "chromium".into()],
                 },
                 DefaultAppRole {
                     role: "mail",
                     label: "Email",
                     mime: "x-scheme-handler/mailto",
+                    mimes: default_app_mimes("mail"),
                     current: None,
+                    current_by_mime: vec![("x-scheme-handler/mailto".into(), None)],
                     candidates: vec!["thunderbird".into()],
                 },
                 DefaultAppRole {
                     role: "files",
                     label: "File manager",
                     mime: "inode/directory",
+                    mimes: default_app_mimes("files"),
                     current: Some("crabbyfiles".into()),
+                    current_by_mime: vec![("inode/directory".into(), Some("crabbyfiles".into()))],
                     candidates: vec!["crabbyfiles".into(), "nautilus".into()],
                 },
                 DefaultAppRole {
                     role: "terminal",
                     label: "Terminal",
                     mime: "",
+                    mimes: &[],
                     current: None,
+                    current_by_mime: vec![],
                     candidates: vec!["xterm".into()],
                 },
             ],
@@ -4686,5 +5078,182 @@ mod tests {
         let (_, status) = apply(&mut s, "privacy.explode", Action::Toggle);
         assert_eq!(s, before);
         assert!(status.contains("Unknown setting"));
+    }
+    #[test]
+    fn choice_window_slides_and_never_truncates() {
+        assert_eq!(choice_window(3, 1, 4), (0, 3));
+        assert_eq!(choice_window(21, 0, 4), (0, 4));
+        assert_eq!(choice_window(21, 10, 4), (9, 13));
+        assert_eq!(choice_window(21, 20, 4), (17, 21));
+        // Every option is inside some window reachable by stepping
+        // the selection toward an edge.
+        for sel in 0..21 {
+            let (a, b) = choice_window(21, sel, 4);
+            assert!(a <= sel && sel < b && b - a == 4, "sel {sel}");
+        }
+        // Rows keep the full candidate list (no 4-cap).
+        let mut snap = test_snapshot();
+        snap.default_apps[0].candidates = (0..9).map(|i| format!("browser{i}")).collect();
+        snap.default_apps[0].current = Some("browser8".into());
+        let rws = rows(Category::DefaultApps, &Settings::default(), &snap);
+        let browser = rws.iter().find(|r| r.id == "default_apps.browser").unwrap();
+        assert!(
+            matches!(&browser.kind, RowKind::Choice { options, selected: 8 } if options.len() == 9),
+            "full candidate list, system default selected: {:?}",
+            browser.kind
+        );
+        // Split http/https/text-html defaults are named, not hidden.
+        assert!(browser.desc.contains("text/html=unset"), "{}", browser.desc);
+        assert!(
+            browser.desc.contains("x-scheme-handler/https"),
+            "{}",
+            browser.desc
+        );
+    }
+
+    #[test]
+    fn timezone_bound_to_catalog_and_backend_args() {
+        let snap = test_snapshot(); // system America/New_York
+        let rws = rows(Category::TimeLanguage, &Settings::default(), &snap);
+        let tz = rws.iter().find(|r| r.id == "time.timezone").unwrap();
+        match &tz.kind {
+            RowKind::Choice { options, selected } => {
+                assert_eq!(options.len(), timezone_ids().len());
+                assert!(options.len() > 8, "catalog, not the old 8-zone list");
+                assert_eq!(options[*selected], "America/New_York");
+            }
+            other => panic!("timezone row not a choice: {other:?}"),
+        }
+        assert!(tz.desc.contains("timedatectl"), "{}", tz.desc);
+        // Catalog + fixed-offset zones accepted, typos rejected,
+        // and a stored typo in config falls back instead of
+        // silently displaying UTC as the preference.
+        let mut s = Settings::default();
+        apply_choice_value(&mut s, "time.timezone", "Asia/Tokyo");
+        assert_eq!(s.timezone, "Asia/Tokyo");
+        apply_choice_value(&mut s, "time.timezone", "Etc/GMT+5");
+        assert_eq!(s.timezone, "Etc/GMT+5");
+        apply_choice_value(&mut s, "time.timezone", "Mars/Olympus");
+        assert_eq!(s.timezone, "Etc/GMT+5", "invalid zone must not store");
+        let bad = Config::parse("[time]\ntimezone = \"Mars/Olympus\"\n").unwrap();
+        assert_eq!(Settings::from_config(&bad).timezone, "");
+        // Backend argv is validated, never shell-shaped.
+        assert_eq!(
+            timedatectl_args("Europe/Berlin").unwrap(),
+            ["timedatectl", "set-timezone", "Europe/Berlin"]
+        );
+        assert!(timedatectl_args("Europe/Berlin; rm -rf /").is_none());
+        // System write asks first.
+        assert!(confirmation_for("time.timezone", Action::Choice(0), &s, &snap).is_some());
+        assert!(id_requires_confirmation("time.timezone"));
+    }
+
+    #[test]
+    fn display_bound_to_monitor_modes() {
+        use crate::settings_display::{ConnectorKind, DisplayMode, MonitorId, RefreshRate};
+        let mut snap = test_snapshot();
+        snap.monitors = vec![MonitorInfo {
+            id: MonitorId::new("HDMI-A-1"),
+            connector: ConnectorKind::Hdmi,
+            connected: true,
+            display_name: Some("DELL U2723QE".into()),
+            manufacturer: Some("DEL".into()),
+            modes: vec![
+                DisplayMode {
+                    resolution: Resolution::new(3840, 2160),
+                    refresh: RefreshRate::from_hz(60),
+                    preferred: true,
+                    interlaced: false,
+                },
+                DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+                DisplayMode::new(Resolution::new(1280, 720), RefreshRate::from_hz(60)),
+            ],
+            diagonal_inches: None,
+        }];
+        let mut s = Settings::default();
+        s.display_resolution = "1920x1080".into();
+        let rws = rows(Category::Display, &s, &snap);
+        assert!((4..=8).contains(&rws.len()), "{} rows", rws.len());
+        let res = rws.iter().find(|r| r.id == "display.resolution").unwrap();
+        assert!(
+            matches!(&res.kind, RowKind::Choice { options, selected: 1 }
+                if options == &vec!["3840x2160".to_string(), "1920x1080".into(), "1280x720".into()]),
+            "{:?}",
+            res.kind
+        );
+        let monitor = rws.iter().find(|r| r.id == "display.monitor").unwrap();
+        assert!(matches!(&monitor.kind, RowKind::Info(v) if v.contains("DELL")));
+        // Unsupported stored resolution: preferred mode shown, note named.
+        s.display_resolution = "800x600".into();
+        let rws = rows(Category::Display, &s, &snap);
+        let res = rws.iter().find(|r| r.id == "display.resolution").unwrap();
+        assert!(res.desc.contains("800x600"), "{}", res.desc);
+        // Apply + validation + xrandr argv.
+        apply_choice_value(&mut s, "display.resolution", "1280x720");
+        assert_eq!(s.display_resolution, "1280x720");
+        apply_choice_value(&mut s, "display.resolution", "12x9");
+        assert_eq!(s.display_resolution, "1280x720");
+        let (fx, _) = apply(&mut s, "display.orientation", Action::Choice(1));
+        assert_eq!(fx, Effect::DisplayMode);
+        assert_eq!(s.display_orientation, "portrait");
+        assert_eq!(
+            xrandr_args("HDMI-A-1", "1920x1080", "portrait").unwrap(),
+            [
+                "xrandr",
+                "--output",
+                "HDMI-A-1",
+                "--mode",
+                "1920x1080",
+                "--rotate",
+                "left"
+            ]
+        );
+        assert!(xrandr_args("HDMI-A-1;evil", "1920x1080", "landscape").is_none());
+        assert!(confirmation_for("display.resolution", Action::Choice(0), &s, &snap).is_some());
+        // Round-trip + corrupt fallback.
+        let back = Settings::from_config(&Config::parse(&s.to_config().serialize()).unwrap());
+        assert_eq!(back.display_resolution, "1280x720");
+        assert_eq!(back.display_orientation, "portrait");
+        let bad = Config::parse(
+            "[display]\nresolution = \"huge\"\norientation = \"sideways\"\nscale_pct = 175\n",
+        )
+        .unwrap();
+        let s = Settings::from_config(&bad);
+        assert_eq!(s.display_resolution, "");
+        assert_eq!(s.display_orientation, "landscape");
+        assert_eq!(s.display_scale_pct, 175, "expanded scale steps persist");
+    }
+
+    #[test]
+    fn default_apps_multi_mime_and_id_validation() {
+        assert_eq!(
+            default_app_mimes("browser"),
+            [
+                "x-scheme-handler/http",
+                "x-scheme-handler/https",
+                "text/html"
+            ]
+        );
+        // One write covers every role key; reset removes every key.
+        let text = "[Default Applications]\nx-scheme-handler/http=old.desktop;\n";
+        let mut out = text.to_string();
+        for mime in default_app_mimes("browser") {
+            out = mimeapps_set(&out, mime, Some("crabby-browser"));
+        }
+        let parsed = parse_mimeapps(&out);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.iter().all(|(_, id)| id == "crabby-browser"));
+        // Path-shaped ids never store.
+        let mut s = Settings::default();
+        apply_choice_value(&mut s, "default_apps.browser", "../evil");
+        assert_eq!(s.default_browser, "");
+        apply_choice_value(&mut s, "default_apps.browser", "org.example.Browser");
+        assert_eq!(s.default_browser, "org.example.Browser");
+        assert!(valid_desktop_id("crabby-browser"));
+        assert!(!valid_desktop_id("a/b"));
+        assert!(!valid_desktop_id("a b"));
+        assert!(!valid_desktop_id(""));
+        let bad = Config::parse("[default_apps]\nbrowser = \"a/b\"\n").unwrap();
+        assert_eq!(Settings::from_config(&bad).default_browser, "");
     }
 }

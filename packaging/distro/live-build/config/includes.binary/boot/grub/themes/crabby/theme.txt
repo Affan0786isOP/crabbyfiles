@@ -1,0 +1,37 @@
+# Crabby Linux GRUB theme (UEFI boot menu).
+# Deliberately minimal: background + title + menu colours only.
+# No custom fonts (GRUB falls back to its built-in unicode font,
+# so a missing .pf2 can never break the menu), no pixmap styles
+# that need sliced images. Wired by the guarded binary hook
+# 0910-crabby-boot-menu, which only sets `theme=` when this file
+# actually landed in the ISO tree; menu entries stay live-build's.
+title-text: "Crabby Linux (prototype, based on Debian)"
+title-color: "#ffffff"
+desktop-image: "background.png"
+desktop-color: "#171a21"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
++ boot_menu {
+  left = 22%
+  top = 42%
+  width = 56%
+  height = 38%
+  item_height = 28
+  item_padding = 8
+  item_spacing = 4
+  item_color = "#c8cdd6"
+  selected_item_color = "#ffffff"
+}
+
++ label {
+  left = 22%
+  top = 84%
+  width = 56%
+  align = "center"
+  color = "#8a919e"
+  text = "Live session: nothing is installed or saved unless you set up persistence"
+}

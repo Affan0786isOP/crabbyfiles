@@ -1,0 +1,15 @@
+[Unit]
+Description=Crabby boot smoke test (CI only, crabby.smoke=1)
+# Inert on every normal boot: the unit only starts when the QEMU
+# boot test puts crabby.smoke=1 on the kernel command line, and
+# the script re-checks before doing anything (it powers off).
+ConditionKernelCommandLine=crabby.smoke=1
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/crabby-boot-smoke
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

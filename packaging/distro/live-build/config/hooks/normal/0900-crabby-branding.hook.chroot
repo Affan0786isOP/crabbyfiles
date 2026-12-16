@@ -24,6 +24,7 @@ autologin-session=crabby
 LDM
 chmod +x /etc/skel/.config/openbox/autostart || true
 chmod +x /usr/local/bin/crabby-first-boot || true
+chmod +x /usr/local/bin/crabby-boot-smoke || true
 # Register the suite desktop entries + icon with freedesktop caches so
 # launchers (Crabby Shell reads the .desktop files directly; others use
 # the cache) and mime defaults resolve on first boot.
