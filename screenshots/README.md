@@ -2,18 +2,18 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**301 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**310 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
 - [accessibility-i18n](#accessibility-i18n) — 6 shots. Accessibility themes and internationalization (Arabic, Spanish)
 - [apps/browser](#appsbrowser) — 11 shots. Crabby Browser engine, reader and JavaScript pages
-- [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
+- [apps/image-viewer](#appsimage-viewer) — 6 shots. Crabby Image Viewer and EXIF
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 6 shots. Crabby Media player
 - [apps/task-manager](#appstask-manager) — 3 shots. Crabby Task Manager
-- [apps/terminal](#appsterminal) — 2 shots. Crabby Terminal
-- [apps/text-editor](#appstext-editor) — 1 shots. Crabby Text Editor
+- [apps/terminal](#appsterminal) — 5 shots. Crabby Terminal
+- [apps/text-editor](#appstext-editor) — 4 shots. Crabby Text Editor
 - [density](#density) — 24 shots. Size/density presets (Compact/Default/Spacious/Large) x Light/Dark/Glass, desktop + Settings sliders
 - [file-explorer/archive](#file-explorerarchive) — 4 shots. Archive browsing, creation and compression
 - [file-explorer/file-operations](#file-explorerfile-operations) — 4 shots. Copy/move progress, conflicts, organize and compare
@@ -110,6 +110,15 @@ Crabby Image Viewer and EXIF
 ### crabby-image-viewer.png
 <img src="apps/image-viewer/crabby-image-viewer.png" width="720" alt="crabby-image-viewer.png">
 
+### viewer-exif-dark.png
+<img src="apps/image-viewer/viewer-exif-dark.png" width="720" alt="viewer-exif-dark.png">
+
+### viewer-exif-glass.png
+<img src="apps/image-viewer/viewer-exif-glass.png" width="720" alt="viewer-exif-glass.png">
+
+### viewer-exif-light.png
+<img src="apps/image-viewer/viewer-exif-light.png" width="720" alt="viewer-exif-light.png">
+
 ## apps/mail
 
 Crabby Mail inbox, compose and account setup
@@ -186,12 +195,30 @@ Crabby Terminal
 ### crabby-terminal.png
 <img src="apps/terminal/crabby-terminal.png" width="720" alt="crabby-terminal.png">
 
+### terminal-find-dark.png
+<img src="apps/terminal/terminal-find-dark.png" width="720" alt="terminal-find-dark.png">
+
+### terminal-find-glass.png
+<img src="apps/terminal/terminal-find-glass.png" width="720" alt="terminal-find-glass.png">
+
+### terminal-find-light.png
+<img src="apps/terminal/terminal-find-light.png" width="720" alt="terminal-find-light.png">
+
 ### terminal.png
 <img src="apps/terminal/terminal.png" width="720" alt="terminal.png">
 
 ## apps/text-editor
 
 Crabby Text Editor
+
+### editor-goto-dark.png
+<img src="apps/text-editor/editor-goto-dark.png" width="720" alt="editor-goto-dark.png">
+
+### editor-goto-glass.png
+<img src="apps/text-editor/editor-goto-glass.png" width="720" alt="editor-goto-glass.png">
+
+### editor-goto-light.png
+<img src="apps/text-editor/editor-goto-light.png" width="720" alt="editor-goto-light.png">
 
 ### text-editor.png
 <img src="apps/text-editor/text-editor.png" width="720" alt="text-editor.png">

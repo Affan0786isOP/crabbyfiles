@@ -248,6 +248,56 @@ impl TabSession {
         true
     }
 
+    /// Every line find can see, oldest scrollback first and the
+    /// live screen last, as plain text (trailing blanks trimmed).
+    /// Absolute line `i` here is what `search::SearchMatch::line`
+    /// and [`Self::reveal_line`] speak in.
+    pub fn search_lines(&self) -> Vec<String> {
+        let total = self.grid.scrollback_len() + self.grid.rows;
+        (0..total)
+            .map(|idx| {
+                // Pick a scroll offset whose visible window
+                // contains absolute line `idx`.
+                let offset = (total - self.grid.rows)
+                    .saturating_sub(idx)
+                    .min(self.grid.scrollback_len());
+                let start = total - self.grid.rows - offset;
+                self.grid
+                    .visible_line(offset, idx - start)
+                    .map(|line| {
+                        line.iter()
+                            .map(|c| c.ch)
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Scroll so absolute line `idx` (see [`Self::search_lines`])
+    /// is visible, a third of the way down the pane when it is
+    /// in scrollback; live-screen lines snap back to the bottom.
+    pub fn reveal_line(&mut self, idx: usize) {
+        let total = self.grid.scrollback_len() + self.grid.rows;
+        if idx + self.grid.rows >= total {
+            self.scroll_offset = 0;
+            return;
+        }
+        let desired_start = idx.saturating_sub(self.grid.rows / 3);
+        self.scroll_offset = (total - self.grid.rows)
+            .saturating_sub(desired_start)
+            .min(self.grid.scrollback_len());
+    }
+
+    /// Absolute line index of the top visible row, for mapping
+    /// find matches onto painted rows.
+    pub fn top_line(&self) -> usize {
+        (self.grid.scrollback_len() + self.grid.rows)
+            .saturating_sub(self.grid.rows + self.scroll_offset)
+    }
+
     pub fn scroll_by(&mut self, lines: isize) {
         let max = self.grid.scrollback_len() as isize;
         self.scroll_offset = (self.scroll_offset as isize + lines).clamp(0, max) as usize;
@@ -857,6 +907,30 @@ mod tests {
         assert!(tab.exited);
         let text = tab.grid.screen_text().join("\n");
         assert!(text.contains("not installed"), "{text}");
+    }
+
+    #[test]
+    fn search_lines_cover_scrollback_and_reveal() {
+        // 10x4 grid, no shell: feed numbered lines so early ones
+        // land in scrollback.
+        let mut tab = TabSession::spawn(ProfileKind::Bash, None, Path::new("/"), 20, 4);
+        tab.grid.feed(b"\x1b[2J\x1b[H");
+        for i in 0..12 {
+            tab.grid.feed(format!("line-{i} crabby\r\n").as_bytes());
+        }
+        let lines = tab.search_lines();
+        assert_eq!(lines.len(), tab.scrollback_len() + tab.rows());
+        let matches = crate::search::find_matches(&lines, "crabby");
+        assert!(matches.len() >= 10, "{lines:?}");
+        assert_eq!(lines[matches[0].line].trim(), "line-0 crabby");
+        // Revealing the oldest match scrolls it into the window.
+        tab.reveal_line(matches[0].line);
+        let top = tab.top_line();
+        assert!(top <= matches[0].line && matches[0].line < top + tab.rows());
+        assert!(tab.scroll_offset > 0);
+        // Revealing a live-screen line snaps back to the bottom.
+        tab.reveal_line(lines.len() - 1);
+        assert_eq!(tab.scroll_offset, 0);
     }
 
     /// Real PTY round-trip on Unix CI: bash echoes a marker.

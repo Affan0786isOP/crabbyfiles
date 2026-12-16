@@ -103,6 +103,7 @@ enum Focus {
     Find,
     Replace,
     Path,
+    Goto,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +131,7 @@ enum Action {
     ToggleCase,
     ToggleWord,
     CloseFind,
+    Goto,
 }
 
 struct App {
@@ -144,6 +146,8 @@ struct App {
     whole_word: bool,
     path_mode: Option<PathMode>,
     path_text: String,
+    goto_open: bool,
+    goto_text: String,
     status: String,
     font_size: f32,
     pending_close: Option<usize>,
@@ -167,6 +171,8 @@ impl App {
             whole_word: false,
             path_mode: None,
             path_text: String::new(),
+            goto_open: false,
+            goto_text: String::new(),
             status: "Ready".into(),
             font_size: 14.0,
             pending_close: None,
@@ -254,6 +260,23 @@ impl App {
         }
     }
 
+    fn submit_goto(&mut self) {
+        let raw = self.goto_text.clone();
+        match crabby_text_editor::Document::parse_goto(&raw) {
+            Some((line, col)) => {
+                let (l, c) = self.editor.doc_mut().goto_line_col(line, col);
+                self.status = format!("Line {}, column {}", l + 1, c + 1);
+                self.goto_open = false;
+                self.focus = Focus::Editor;
+            }
+            None => {
+                self.status = format!(
+                    "Go to line: \u{201c}{raw}\u{201d} is not a line number (try 42 or 42:7)"
+                );
+            }
+        }
+    }
+
     fn request_close(&mut self, idx: usize) -> bool {
         if self.editor.tabs[idx].dirty && self.pending_close != Some(idx) {
             self.pending_close = Some(idx);
@@ -305,16 +328,16 @@ impl App {
             }
             Action::Duplicate => self.editor.doc_mut().duplicate_line(),
             Action::Theme => {
-                self.dark = !self.dark;
-                self.theme = if self.dark {
-                    Theme::dark()
-                } else {
-                    Theme::light()
+                self.theme = match self.theme.kind {
+                    ui::ThemeKind::Light => Theme::dark(),
+                    ui::ThemeKind::Dark => Theme::glass(),
+                    ui::ThemeKind::Glass => Theme::light(),
                 };
-                self.status = if self.dark {
-                    "Dark theme"
-                } else {
-                    "Light theme"
+                self.dark = self.theme.kind != ui::ThemeKind::Light;
+                self.status = match self.theme.kind {
+                    ui::ThemeKind::Light => "Light theme",
+                    ui::ThemeKind::Dark => "Dark theme",
+                    ui::ThemeKind::Glass => "Glass theme",
                 }
                 .into();
             }
@@ -357,6 +380,16 @@ impl App {
                 self.find_open = false;
                 self.focus = Focus::Editor;
             }
+            Action::Goto => {
+                self.goto_open = true;
+                let (line, _) = self.editor.doc().line_col(self.editor.doc().cursor);
+                self.goto_text = format!("{}", line + 1);
+                self.focus = Focus::Goto;
+                self.status = format!(
+                    "Go to line (1\u{2013}{}) \u{2014} type a line, or line:column, Enter to jump",
+                    self.editor.doc().line_count()
+                );
+            }
         }
     }
 }
@@ -394,7 +427,7 @@ fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
 }
 
 fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
-    let items: [(Action, &str, f32); 7] = [
+    let items: [(Action, &str, f32); 8] = [
         (Action::New, "New", 52.0),
         (Action::Open, "Open", 58.0),
         (Action::Save, "Save", 54.0),
@@ -402,6 +435,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
         (Action::Replace, "Replace", 72.0),
         (Action::Comment, "Comment", 78.0),
         (Action::Duplicate, "Duplicate line", 108.0),
+        (Action::Goto, "Go to line", 84.0),
     ];
     let mut out = Vec::new();
     let mut x = 10.0;
@@ -961,14 +995,58 @@ fn draw(
         }
     }
 
+    // ---- go-to-line card
+    if app.goto_open {
+        let cw = 380.0f32.min(w - 24.0);
+        let card = Rect::new((w - cw) / 2.0, TAB_H + TOOL_H + 14.0, cw, 76.0);
+        let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        ui_text.draw(
+            &mut p,
+            &format!(
+                "Go to line (1\u{2013}{}) \u{2014} line or line:column, Enter to jump, Esc to cancel",
+                doc.line_count()
+            ),
+            card.x() + 14.0,
+            card.y() + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        ui_text.draw(
+            &mut p,
+            &app.goto_text,
+            field.x() + 10.0,
+            field.center().y + 4.5,
+            13.5,
+            t.text,
+        );
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&app.goto_text, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+    }
+
     // ---- status bar
     let sy = h - STATUS_H;
     p.fill_rect(
         Rect::new(0.0, sy, w, STATUS_H),
-        if app.dark {
-            hex(0x1e1e1e)
-        } else {
-            hex(0xe8e8e8)
+        match app.theme.kind {
+            ui::ThemeKind::Glass => hex(0x162c47),
+            ui::ThemeKind::Dark => hex(0x1e1e1e),
+            ui::ThemeKind::Light => hex(0xe8e8e8),
         },
     );
     p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
@@ -1098,7 +1176,7 @@ fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Crabby Text Editor\n\nUsage: crabby-text-editor [FILE...]\n\nShortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,\nCtrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line,\nCtrl+Shift+K delete line, Ctrl+Tab cycle tabs, Ctrl+=/- font size.");
+        println!("Crabby Text Editor\n\nUsage: crabby-text-editor [FILE...]\n\nShortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,\nCtrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,\nCtrl+Shift+K delete line, Ctrl+Tab cycle tabs, Ctrl+=/- font size.");
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -1108,6 +1186,15 @@ fn main() {
     let dark = std::env::var("CRABBY_EDIT_THEME").as_deref() != Ok("light");
     let demo = std::env::var("CRABBY_EDIT_DEMO").is_ok() || args.iter().any(|a| a == "--demo");
     let mut app = if demo { demo_app(dark) } else { App::new(dark) };
+    if std::env::var("CRABBY_EDIT_THEME").as_deref() == Ok("glass") {
+        app.theme = Theme::glass();
+        app.dark = true;
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_GOTO").is_some() {
+        app.find_open = false;
+        app.run_action(Action::Goto);
+        app.goto_text = "12:5".into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             if let Err(e) = app.editor.open_path(PathBuf::from(arg)) {
@@ -1209,6 +1296,7 @@ fn main() {
                     Focus::Find => app.find_query.push_str(s.trim()),
                     Focus::Replace => app.replace_text.push_str(s.trim()),
                     Focus::Path => app.path_text.push_str(s.trim()),
+                    Focus::Goto => app.goto_text.push_str(s.trim()),
                 }
                 dirty = true;
             }
@@ -1233,6 +1321,7 @@ fn main() {
                         }
                         Focus::Replace => app.replace_text.push_str(&clean),
                         Focus::Path => app.path_text.push_str(&clean),
+                        Focus::Goto => app.goto_text.push_str(&clean),
                     }
                     app.pending_quit = false;
                     dirty = true;
@@ -1324,7 +1413,7 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             return;
         }
     }
-    if app.path_mode.is_some() {
+    if app.path_mode.is_some() || app.goto_open {
         return; // modal-ish: Esc/Enter only
     }
     if let Some(off) = offset_at(app, mono, w, h, pt.x, pt.y) {
@@ -1358,6 +1447,7 @@ fn handle_key(
             Focus::Find => &mut app.find_query,
             Focus::Replace => &mut app.replace_text,
             Focus::Path => &mut app.path_text,
+            Focus::Goto => &mut app.goto_text,
             Focus::Editor => unreachable!(),
         };
         match key {
@@ -1373,6 +1463,7 @@ fn handle_key(
                     Focus::Find => app.do_find(!m.shift),
                     Focus::Replace => app.run_action(Action::ReplaceOne),
                     Focus::Path => app.submit_path(),
+                    Focus::Goto => app.submit_goto(),
                     Focus::Editor => {}
                 }
                 return false;
@@ -1380,6 +1471,8 @@ fn handle_key(
             Key::Escape => {
                 if app.focus == Focus::Path {
                     app.path_mode = None;
+                } else if app.focus == Focus::Goto {
+                    app.goto_open = false;
                 } else {
                     app.find_open = false;
                 }
@@ -1427,6 +1520,7 @@ fn handle_key(
                 }
             }
             Key::Char('f') => app.run_action(Action::Find),
+            Key::Char('g') => app.run_action(Action::Goto),
             Key::Char('h') => app.run_action(Action::Replace),
             Key::Char('z') if m.shift => {
                 app.editor.doc_mut().redo();

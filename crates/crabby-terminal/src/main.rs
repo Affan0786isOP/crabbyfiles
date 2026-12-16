@@ -9,10 +9,14 @@
 //! Usage: crabby-terminal [--profile powershell|bash] [--cwd DIR]
 //! Keys: Ctrl+Shift+T new tab · Ctrl+Shift+W close tab ·
 //!       Ctrl+Tab / Ctrl+Shift+Tab cycle · Alt+1..9 jump ·
+//!       Ctrl+Shift+F find in scrollback (Enter/Shift+Enter step,
+//!       Esc closes) · Ctrl+Shift+L cycle Light/Dark/Glass theme ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
-//! tabs and runs a demo command in the active one.
+//! tabs and runs a demo command in the active one;
+//! CRABBY_TERMINAL_THEME=light|dark|glass and
+//! CRABBY_TERMINAL_FIND=<query> seed theme/find for screenshots.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,6 +24,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
+use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::TabSet;
 use crabby_terminal::{CELL_H, FONT_SIZE};
@@ -27,7 +32,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::Theme;
+use ui::{Theme, ThemeKind};
 
 // ---------- text (same pattern as crabby-shell / the explorer) ----------
 struct Text {
@@ -134,6 +139,11 @@ struct App {
     hover: Point,
     blink_on: bool,
     last_blink: Instant,
+    find_open: bool,
+    find_query: String,
+    find_matches: Vec<SearchMatch>,
+    find_current: Option<usize>,
+    find_tab: usize,
 }
 
 impl App {
@@ -145,6 +155,11 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             blink_on: true,
             last_blink: Instant::now(),
+            find_open: false,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: None,
+            find_tab: 0,
         };
         app.open_tab(initial, 100, 30);
         app
@@ -158,8 +173,62 @@ impl App {
         self.tabs.close(index);
         !self.tabs.is_empty()
     }
+    /// Recompute find matches for the active tab. With `jump`,
+    /// land on the first match at/after the visible window and
+    /// scroll it into view; without, keep the current index
+    /// (clamped) so streaming output does not yank the view.
+    fn refresh_find(&mut self, jump: bool) {
+        let Some(tab) = self.tabs.active() else {
+            self.find_matches.clear();
+            self.find_current = None;
+            return;
+        };
+        let top = tab.top_line();
+        self.find_matches = find_matches(&tab.search_lines(), &self.find_query);
+        if jump {
+            self.find_current = first_at_or_after(&self.find_matches, top);
+            if let Some(m) = self
+                .find_current
+                .and_then(|i| self.find_matches.get(i).copied())
+            {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.reveal_line(m.line);
+                }
+            }
+        } else if self.find_matches.is_empty() {
+            self.find_current = None;
+        } else {
+            self.find_current = Some(
+                self.find_current
+                    .unwrap_or(0)
+                    .min(self.find_matches.len() - 1),
+            );
+        }
+    }
+    fn step_find(&mut self, forward: bool) {
+        self.find_current = step(&self.find_matches, self.find_current, forward);
+        if let Some(m) = self
+            .find_current
+            .and_then(|i| self.find_matches.get(i).copied())
+        {
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.reveal_line(m.line);
+            }
+        }
+    }
+    fn cycle_theme(&mut self) {
+        self.theme = match self.theme.kind {
+            ThemeKind::Dark => Theme::glass(),
+            ThemeKind::Glass => Theme::light(),
+            ThemeKind::Light => Theme::dark(),
+        };
+    }
     fn poll_all(&mut self, cols: usize, rows: usize) -> bool {
         let mut dirty = false;
+        if self.find_open && self.find_tab != self.tabs.active_index() {
+            self.find_tab = self.tabs.active_index();
+            self.refresh_find(false);
+        }
         // Only the active tab tracks window geometry; background
         // tabs keep draining so long-running output is not lost.
         let active = self.tabs.active_index();
@@ -171,6 +240,9 @@ impl App {
                 let (c, r) = (tab.cols(), tab.rows());
                 tab.poll(c, r);
             }
+        }
+        if dirty && self.find_open && !self.find_query.is_empty() {
+            self.refresh_find(false);
         }
         if self.last_blink.elapsed() > Duration::from_millis(530) {
             self.last_blink = Instant::now();
@@ -206,6 +278,33 @@ fn profile_rect(i: usize, w: f32) -> Rect {
     // Right-aligned PowerShell / bash launchers.
     Rect::new(w - 252.0 + i as f32 * 122.0, 8.0, 114.0, 32.0)
 }
+/// Pane background per theme: the grid stays a dark terminal
+/// surface in every theme (Windows Terminal does the same in
+/// light mode); Glass gets a deep-blue tint under its
+/// translucent chrome.
+fn pane_bg(theme: &Theme) -> Color {
+    match theme.kind {
+        ThemeKind::Glass => Color::rgb(0x0e, 0x1e, 0x36),
+        ThemeKind::Light => Color::rgb(0x10, 0x14, 0x1b),
+        ThemeKind::Dark => BODY_BG,
+    }
+}
+
+/// Find card geometry: (card, prev, next, close).
+fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect) {
+    let cw = 430.0f32.min(w - 24.0);
+    let card = Rect::new(w - cw - 12.0, TAB_BAR_H + 10.0, cw, 48.0);
+    let btn = |i: f32| {
+        Rect::new(
+            card.right() - 12.0 - (3.0 - i) * 38.0,
+            card.y() + 8.0,
+            32.0,
+            32.0,
+        )
+    };
+    (card, btn(0.0), btn(1.0), btn(2.0))
+}
+
 fn grid_size(text: &Text, w: f32, h: f32) -> (usize, usize) {
     let cell_w = text.mono_cell_w(FONT_SIZE);
     let cols = (((w - 24.0) / cell_w).floor() as usize).max(10);
@@ -217,7 +316,17 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), BODY_BG);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), pane_bg(t));
+    if t.kind == ThemeKind::Glass {
+        // Soft accent glow so translucent chrome has something
+        // to composite over (opaque framebuffer, no real blur).
+        p.circle(Point::new(w * 0.82, -120.0), 300.0, ACCENT.with_alpha(14));
+        p.circle(
+            Point::new(w * 0.08, h + 140.0),
+            280.0,
+            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(12),
+        );
+    }
     // Tab bar.
     p.fill_rect(Rect::new(0.0, 0.0, w, TAB_BAR_H), t.surface);
     p.fill_rect(Rect::new(0.0, TAB_BAR_H - 1.0, w, 1.0), t.border);
@@ -230,7 +339,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             r,
             8.0,
             if active {
-                BODY_BG
+                pane_bg(t)
             } else if hov {
                 t.surface_hover
             } else {
@@ -265,7 +374,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             r.x() + 28.0,
             r.center().y + 5.0,
             13.5,
-            if active { t.text } else { t.text_muted },
+            if active {
+                Color::rgb(0xe6, 0xed, 0xf3)
+            } else {
+                t.text_muted
+            },
         );
         let cr = tab_close_rect(i, w, count);
         if cr.contains(app.hover) {
@@ -313,6 +426,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 t.control
             },
         );
+        p.border(r, 8.0, 1.0, t.border);
         let label = format!("+ {}", kind.label());
         let color = if installed { t.text } else { t.text_faint };
         text.draw(
@@ -335,6 +449,26 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 continue;
             };
             let y = origin_y + row as f32 * CELL_H;
+            // Find highlights under the glyphs.
+            if app.find_open {
+                let abs_line = tab.top_line() + row;
+                for (mi, m) in app.find_matches.iter().enumerate() {
+                    if m.line != abs_line {
+                        continue;
+                    }
+                    let hx = origin_x + m.col as f32 * cell_w;
+                    let current = app.find_current == Some(mi);
+                    p.rounded_rect(
+                        Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, CELL_H - 2.0),
+                        3.0,
+                        if current {
+                            Color::rgb(0xf0, 0x64, 0x23)
+                        } else {
+                            Color::rgba(0xf2, 0xc9, 0x4c, 110)
+                        },
+                    );
+                }
+            }
             for (col, cell) in line.iter().enumerate() {
                 let x = origin_x + col as f32 * cell_w;
                 if x > w - 12.0 {
@@ -346,9 +480,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 if cell.ch != ' ' {
                     let mut buf = [0u8; 4];
                     let s = cell.ch.encode_utf8(&mut buf);
-                    text.draw_mono(&mut p, s, x, y + CELL_H - 4.0, FONT_SIZE, cell.fg);
+                    let on_current = app.find_open
+                        && app
+                            .find_current
+                            .and_then(|i| app.find_matches.get(i))
+                            .is_some_and(|m| {
+                                m.line == tab.top_line() + row
+                                    && col >= m.col
+                                    && col < m.col + m.len
+                            });
+                    let fg = if on_current { Color::WHITE } else { cell.fg };
+                    text.draw_mono(&mut p, s, x, y + CELL_H - 4.0, FONT_SIZE, fg);
                     if cell.bold {
-                        text.draw_mono(&mut p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, cell.fg);
+                        text.draw_mono(&mut p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, fg);
                     }
                 }
             }
@@ -411,13 +555,93 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 t.text,
             );
         }
+        // Find card (Windows Terminal style, top-right).
+        if app.find_open {
+            let (card, prev, next, close) = find_layout(w);
+            p.shadow(
+                card,
+                10.0,
+                Point::new(0.0, 4.0),
+                14.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect(card, 10.0, t.dialog_surface());
+            p.border(card, 10.0, 1.0, t.border);
+            let field = Rect::new(
+                card.x() + 10.0,
+                card.y() + 8.0,
+                prev.x() - card.x() - 18.0,
+                32.0,
+            );
+            p.rounded_rect(field, 6.0, t.content);
+            p.border(field, 6.0, 2.0, ACCENT);
+            let shown = if app.find_query.is_empty() {
+                "Find in scrollback".to_string()
+            } else {
+                text.fit(&app.find_query, 13.5, field.width() - 92.0)
+            };
+            text.draw(
+                &mut p,
+                &shown,
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                if app.find_query.is_empty() {
+                    t.text_faint
+                } else {
+                    t.text
+                },
+            );
+            if app.blink_on {
+                let cx = field.x() + 11.0 + text.width(&shown, 13.5);
+                if cx < field.right() - 86.0 {
+                    p.fill_rect(
+                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                        ACCENT,
+                    );
+                }
+            }
+            let count = if app.find_query.trim().is_empty() {
+                String::new()
+            } else if app.find_matches.is_empty() {
+                "No results".to_string()
+            } else {
+                format!(
+                    "{} of {}",
+                    app.find_current.map(|i| i + 1).unwrap_or(0),
+                    app.find_matches.len()
+                )
+            };
+            let cw2 = text.width(&count, 12.0);
+            text.draw(
+                &mut p,
+                &count,
+                field.right() - cw2 - 10.0,
+                field.center().y + 4.0,
+                12.0,
+                t.text_muted,
+            );
+            for (r, label) in [(prev, "\u{2039}"), (next, "\u{203a}"), (close, "\u{d7}")] {
+                if r.contains(app.hover) {
+                    p.rounded_rect(r, 6.0, t.surface_hover);
+                }
+                text.draw(
+                    &mut p,
+                    label,
+                    r.center().x - 4.0,
+                    r.center().y + 6.0,
+                    17.0,
+                    t.text,
+                );
+            }
+        }
         // Status bar.
         p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
         let status = text.fit(&tab.status, 12.0, (w - 430.0).max(80.0));
         text.draw(&mut p, &status, 12.0, h - 9.0, 12.0, t.text_muted);
         let right = format!(
-            "{}×{} · Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Tab cycle",
+            "{}\u{d7}{} \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+T new tab \u{b7} Ctrl+Shift+L theme",
             tab.cols(),
             tab.rows()
         );
@@ -428,6 +652,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, cols: usize, rows: usize) -> bool {
     let pt = Point::new(x, y);
+    if app.find_open {
+        let (card, prev, next, close) = find_layout(w);
+        if prev.contains(pt) {
+            app.step_find(false);
+            return true;
+        }
+        if next.contains(pt) {
+            app.step_find(true);
+            return true;
+        }
+        if close.contains(pt) {
+            app.find_open = false;
+            return true;
+        }
+        if card.contains(pt) {
+            return true;
+        }
+    }
     let count = app.tabs.len();
     for i in 0..count {
         if tab_close_rect(i, w, count).contains(pt) {
@@ -490,6 +732,11 @@ fn main() {
     let (w0, h0) = (1100u32, 700u32);
     let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32);
     let mut app = App::new(cwd, profile);
+    app.theme = match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
+        Ok("light") => Theme::light(),
+        Ok("glass") => Theme::glass(),
+        _ => Theme::dark(),
+    };
     app.poll_all(cols, rows);
 
     if std::env::var_os("CRABBY_TERMINAL_DEMO").is_some() {
@@ -524,6 +771,11 @@ fn main() {
             std::thread::sleep(Duration::from_millis(30));
         }
         app.blink_on = true;
+        if let Ok(q) = std::env::var("CRABBY_TERMINAL_FIND") {
+            app.find_open = true;
+            app.find_query = q;
+            app.refresh_find(true);
+        }
     }
 
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
@@ -590,7 +842,13 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if let Some(tab) = app.tabs.active_mut() {
+                if app.find_open {
+                    let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
+                    if !clean.is_empty() {
+                        app.find_query.push_str(&clean);
+                        app.refresh_find(true);
+                    }
+                } else if let Some(tab) = app.tabs.active_mut() {
                     tab.send_text(&s);
                 }
                 dirty = true;
@@ -601,24 +859,58 @@ fn main() {
                 modifiers,
             }) => {
                 let shortcut = modifiers.ctrl && modifiers.shift;
-                match key {
-                    Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'t') => {
-                        app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
-                    }
-                    Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'w') => {
-                        if !app.close_tab(app.tabs.active_index()) {
-                            break;
+                let mut handled = false;
+                if app.find_open && !shortcut {
+                    match key {
+                        Key::Backspace => {
+                            app.find_query.pop();
+                            app.refresh_find(true);
+                            handled = true;
                         }
+                        Key::Enter => {
+                            app.step_find(!modifiers.shift);
+                            handled = true;
+                        }
+                        Key::Escape => {
+                            app.find_open = false;
+                            handled = true;
+                        }
+                        Key::F(3) => {
+                            app.step_find(!modifiers.shift);
+                            handled = true;
+                        }
+                        _ => {}
                     }
-                    Key::Tab if modifiers.ctrl => {
-                        app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
-                    }
-                    Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
-                        app.tabs.activate(c as usize - '1' as usize);
-                    }
-                    _ => {
-                        if let Some(tab) = app.tabs.active_mut() {
-                            tab.send_key(key, modifiers);
+                }
+                if !handled {
+                    match key {
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'f') => {
+                            app.find_open = !app.find_open;
+                            if app.find_open {
+                                app.refresh_find(true);
+                            }
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'l') => {
+                            app.cycle_theme();
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'t') => {
+                            app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'w') => {
+                            if !app.close_tab(app.tabs.active_index()) {
+                                break;
+                            }
+                        }
+                        Key::Tab if modifiers.ctrl => {
+                            app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
+                        }
+                        Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
+                            app.tabs.activate(c as usize - '1' as usize);
+                        }
+                        _ => {
+                            if let Some(tab) = app.tabs.active_mut() {
+                                tab.send_key(key, modifiers);
+                            }
                         }
                     }
                 }

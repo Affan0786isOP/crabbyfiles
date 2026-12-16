@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod profiles;
+pub mod search;
 pub mod session;
 pub mod tabs;
 
