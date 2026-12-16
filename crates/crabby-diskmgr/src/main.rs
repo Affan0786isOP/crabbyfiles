@@ -735,7 +735,9 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text_muted,
     );
 
-    // Health placeholder card (honest, not fabricated).
+    // Drive health card: real kernel signals from sysfs, labelled
+    // as such. No SMART verdict is claimed (health logs need
+    // privileged ioctls this tool does not perform).
     let r = l.cards[3];
     panel(app, p, r, t.radius_lg);
     text.draw(
@@ -746,23 +748,50 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.0,
         t.text_muted,
     );
-    text.draw(p, "Unknown", r.x() + 16.0, r.y() + 62.0, 30.0, t.text);
+    let disks = &app.mgr.snapshot.disks;
+    let attention = disks.iter().find(|d| d.health.needs_attention());
+    let with_signals = disks
+        .iter()
+        .filter(|d| matches!(d.health, Health::Signals(_)))
+        .count();
+    let (headline, sub) = if let Some(d) = attention {
+        (
+            "Attention".to_string(),
+            format!("{}: {}", d.name, d.health.label()),
+        )
+    } else if with_signals > 0 {
+        (
+            "Signals only".to_string(),
+            format!("Kernel signals: {with_signals} disks, no SMART verdict"),
+        )
+    } else {
+        (
+            "Unknown".to_string(),
+            "No kernel health signals readable; SMART not read".to_string(),
+        )
+    };
+    text.draw(p, &headline, r.x() + 16.0, r.y() + 62.0, 30.0, t.text);
     text.draw(
         p,
-        "SMART / NVMe health logs not read yet",
+        &text.fit(&sub, 12.0, r.width() - 32.0),
         r.x() + 16.0,
         r.y() + 86.0,
         12.0,
         t.text_muted,
     );
-    draw_warning_icon(
-        p,
-        r.right() - 30.0,
-        r.y() + 42.0,
-        15.0,
-        Color::rgb(0xf5, 0x9e, 0x0b),
-        Color::WHITE,
-    );
+    // Warning triangle only when something actually needs
+    // attention (or nothing could be read) — not for the normal
+    // "kernel signals, no SMART verdict" state.
+    if attention.is_some() || with_signals == 0 {
+        draw_warning_icon(
+            p,
+            r.right() - 30.0,
+            r.y() + 42.0,
+            15.0,
+            Color::rgb(0xf5, 0x9e, 0x0b),
+            Color::WHITE,
+        );
+    }
 }
 
 fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -978,7 +1007,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         bx,
         by,
-        "Health: unknown (SMART not read yet)",
+        &format!("Health: {}", disk.health.short_label()),
         t.text_muted,
         t.control_hover,
     );
@@ -1271,7 +1300,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Rect::new(
                     area.x() + area.width() * 0.62,
                     y - 9.0,
-                    area.width() * 0.20,
+                    area.width() * 0.14,
                     9.0,
                 ),
                 u,
@@ -1347,10 +1376,11 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 .unwrap_or_default(),
         ),
         (Some(d), None) => format!(
-            "{}  ·  {}  ·  {}  ·  health unknown (SMART/NVMe logs not read yet)",
+            "{}  ·  {}  ·  {}  ·  {}",
             d.display_name(),
             human_bytes(d.size_bytes),
-            d.kind.label()
+            d.kind.label(),
+            d.health.label()
         ),
         _ => "No disk selected.".into(),
     };

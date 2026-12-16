@@ -563,6 +563,38 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
                 Color::WHITE,
             );
         }
+        Category::KernelHardening => {
+            // CPU chip: body + pins + core.
+            for i in -1..=1 {
+                let o = i as f32 * 7.0;
+                p.line(
+                    Point::new(cx + o, cy - 14.0),
+                    Point::new(cx + o, cy - 10.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx + o, cy + 10.0),
+                    Point::new(cx + o, cy + 14.0),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx - 14.0, cy + o),
+                    Point::new(cx - 10.0, cy + o),
+                    2.2,
+                    color,
+                );
+                p.line(
+                    Point::new(cx + 10.0, cy + o),
+                    Point::new(cx + 14.0, cy + o),
+                    2.2,
+                    color,
+                );
+            }
+            p.rounded_rect(Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), 3.0, color);
+            p.rounded_rect(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 2.0, Color::WHITE);
+        }
         Category::MalwareScan => {
             icon_shield(p, cx, cy, 13.0, color);
             p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
@@ -999,7 +1031,10 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     // Check rows.
     let list_y = top.bottom() + 16.0;
-    let row_h = 64.0;
+    // Fit every check row above the footer instead of overflowing
+    // as probes are added (64px rows at the original check count).
+    let avail = (l.content.height() - list_y - 52.0).max(0.0);
+    let row_h = (avail / app.report.checks.len().max(1) as f32).clamp(46.0, 64.0);
     let list = Rect::new(
         c.x(),
         list_y,
