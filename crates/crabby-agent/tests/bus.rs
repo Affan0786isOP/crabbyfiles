@@ -293,59 +293,54 @@ fn suite_actions_and_registry_listing() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5
-    // + terminal 12 + task_manager 12 + text_editor 19
-    // + image_viewer 17 + P1 apps 94 (browser 16, mail 13,
-    // calendar 10, notes 16, media 9, pdf 9, archive 6,
-    // backup 9, store 6)
-    // + shell 12 + settings 7 + devmgr 4 + diskmgr 4 + eventviewer 6
-    // + services 4 + firewall 6 + security 5 + recovery 5
-    // + notifications 13 + search 4 + quicksettings 8 + launcher 5
-    // + widgets 8 + wm 11 + auth 5 + login 6 + lock 7 + bus 3
-    assert_eq!(list.len(), 309);
-    // Auth/login/lock: only status/actions/policy are available;
-    // every control verb is listed unavailable and ungranted.
-    for a in list.iter() {
-        let id = a.get("id").and_then(Json::as_str).unwrap_or("");
-        if id.starts_with("auth.") || id.starts_with("login.") || id.starts_with("lock.") {
-            let verb = id.rsplit('.').next().unwrap_or("");
+    // bus.actions is granted-actions-only discovery: the full
+    // 310-action catalog stays host-side (registry.descriptors),
+    // and ungranted/sensitive/unavailable verbs are not
+    // disclosed to this caller.
+    assert_eq!(reg.descriptors().len(), 310);
+    assert!(list.len() < 310);
+    assert!(list
+        .iter()
+        .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
+    let ids: Vec<&str> = list
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Json::as_str))
+        .collect();
+    // Granted: readonly reads + the two explicit mutations +
+    // bus.actions itself + bus.undo (a granted mutation exists).
+    assert!(ids.contains(&"files.list"));
+    assert!(ids.contains(&"clipboard.add"));
+    assert!(ids.contains(&"bus.actions"));
+    assert!(ids.contains(&"bus.undo"));
+    assert!(ids.contains(&"bus.session"));
+    // Not disclosed: ungranted mutation, sensitive status reads
+    // (readonly excludes them), unavailable control verbs, and
+    // bus.audit (sensitive, no explicit grant).
+    assert!(!ids.contains(&"files.trash"));
+    assert!(!ids.contains(&"auth.status"));
+    assert!(!ids.contains(&"bus.audit"));
+    assert!(list
+        .iter()
+        .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
+    // Host-side catalog (310): auth/login/lock control verbs
+    // are unavailable honest stubs; status verbs are sensitive
+    // and excluded from `readonly`.
+    for (desc, allowed, _) in reg.descriptors() {
+        if desc.id.starts_with("auth.")
+            || desc.id.starts_with("login.")
+            || desc.id.starts_with("lock.")
+        {
+            let verb = desc.id.rsplit('.').next().unwrap_or("");
             if matches!(verb, "status" | "actions" | "policy") {
-                assert_eq!(
-                    a.get("available").and_then(Json::as_bool),
-                    Some(true),
-                    "{id}"
-                );
+                assert!(desc.available, "{}", desc.id);
             } else {
-                assert_eq!(
-                    a.get("available").and_then(Json::as_bool),
-                    Some(false),
-                    "{id}"
-                );
-                assert_eq!(
-                    a.get("allowed").and_then(Json::as_bool),
-                    Some(false),
-                    "{id}"
-                );
+                assert!(!desc.available && !allowed, "{}", desc.id);
             }
             if verb == "status" {
-                assert_eq!(
-                    a.get("sensitive").and_then(Json::as_bool),
-                    Some(true),
-                    "{id}"
-                );
-                // Sensitive: the readonly grant must not cover it.
-                assert_eq!(
-                    a.get("allowed").and_then(Json::as_bool),
-                    Some(false),
-                    "{id}"
-                );
+                assert!(desc.sensitive && !allowed, "{}", desc.id);
             }
         }
     }
-    assert!(list.iter().any(|a| {
-        a.get("id").and_then(Json::as_str) == Some("files.trash")
-            && a.get("allowed").and_then(Json::as_bool) == Some(false)
-    }));
 
     // Clipboard add (no confirmation needed) + undo.
     let added = reg
@@ -636,8 +631,9 @@ fn persistent_audit_survives_registry_rebuild_and_detects_truncation() {
     }
     {
         // Rebuilt registry: sequence continues from the verified
-        // tail instead of resetting to 1.
-        let mut reg = registry(&base, &["readonly"]);
+        // tail instead of resetting to 1. bus.audit needs its
+        // explicit sensitive grant (readonly never covers it).
+        let mut reg = registry(&base, &["readonly", "bus.audit"]);
         reg.set_audit_file(&audit_file).unwrap();
         reg.call(
             "test",

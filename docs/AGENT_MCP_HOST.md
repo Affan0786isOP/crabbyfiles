@@ -104,7 +104,8 @@ Distinct stable error codes: `needs_confirmation` (pending),
 `confirmation_denied`, `confirmation_expired`,
 `confirmation_replayed`, `confirmation_plan_mismatch`,
 `confirmation_wrong_session`, `confirmation_unknown`,
-`too_many_pending_confirmations`, `session_revoked`,
+`too_many_pending_confirmations`, `quota_exceeded`,
+`session_revoked`,
 `unknown_session`, plus the bus codes (`permission_denied`,
 …). Every rejection is audited.
 
@@ -113,8 +114,25 @@ consulting the approver. Ungated reads and mutations execute
 immediately under session grants. `bus.undo` is gated like the
 original action: planning resolves the original descriptor,
 so the session must hold that grant, and undo needs its own
-approved token. `bus.actions` / `bus.audit` are always
-available to a live session (grant state and audit trail only).
+approved token, and only by the actor that created the undo
+id (session `*` excepted). `bus.actions` lists only actions
+granted to the session (zero grants, empty list; MCP
+`tools/list` likewise); `bus.audit` is a sensitive read
+needing an explicit grant and returns only the session
+actor's entries unless both grant layers are `*`. Sessions
+carry a request/mutation quota with optional expiry and a
+per-session pending-prompt cap, so a looping agent cannot
+fatigue the approver or exhaust the global pending pool.
+`bus.session` is answered by the host gate with
+session-effective grant state (registry ∩ session), never the
+registry's wider grants: it returns the session's actor, its
+own grant patterns, allowed-action list and counts
+(total/available/allowed/readonly/mutating/confirmation-gated/
+sensitive), per-app totals, the confirmation TTL, and this
+session's pending/approved/denied confirmation counts. It
+echoes no other session, no token, and no registry grant
+patterns, and unknown/revoked sessions are refused. Meta reads
+charge the session quota like any other request.
 
 ## Operator postures
 

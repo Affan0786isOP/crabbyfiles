@@ -339,10 +339,6 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
     )
 }
 
-fn is_meta_read(action_id: &str) -> bool {
-    matches!(action_id, "bus.actions" | "bus.audit")
-}
-
 /// Pure simulation over a descriptor snapshot. `desc` is `None`
 /// for an unknown action id. `undo_desc` is the resolved
 /// original-action descriptor for `bus.undo`. `arguments` is
@@ -525,19 +521,52 @@ pub fn simulate_descriptor(
         desc
     };
 
-    if is_meta_read(action_id) && ctx.session_grants.is_some() {
+    if action_id == "bus.actions" {
+        // Filtered discovery: any caller may list the actions
+        // it is granted (zero grants, empty list). Ungranted,
+        // sensitive, host-only, and unavailable verbs are not
+        // disclosed, so no grant is needed to ask.
         checks.push(PolicyCheck::new(
             "meta_read",
             CheckStatus::Info,
-            "bus.actions/bus.audit are readable by any live session (grant \
-             state and audit trail only); no grant needed",
+            "bus.actions lists granted actions only; a zero-grant caller \
+             sees an empty list, never the full catalog",
         ));
         facade_unknown(&mut checks);
         return finish(
             PolicyDecision::Allow,
-            format!("{action_id} is a meta read available to any live session"),
+            "bus.actions is filtered discovery of granted actions".into(),
             checks,
         );
+    }
+    if action_id == "bus.session" {
+        // Own-session introspection: echoes only the caller's
+        // grants and allowed actions; no grant needed, and it
+        // cannot widen grants or read another session.
+        checks.push(PolicyCheck::new(
+            "meta_read",
+            CheckStatus::Info,
+            "bus.session introspects only the caller's own session; \
+             bus.audit still needs an explicit grant",
+        ));
+        facade_unknown(&mut checks);
+        return finish(
+            PolicyDecision::Allow,
+            "bus.session is own-session introspection".into(),
+            checks,
+        );
+    }
+    if action_id == "bus.audit" {
+        // Sensitive read: falls through to the grant checks
+        // below (`readonly` never covers it), and the real
+        // gate returns only the caller's own entries unless
+        // both grant layers are `*`.
+        checks.push(PolicyCheck::new(
+            "meta_read",
+            CheckStatus::Info,
+            "bus.audit is a sensitive read: explicit grant required, \
+             own audit entries only unless both layers grant `*`",
+        ));
     }
 
     // Registry grants, then session grants: intersection.
