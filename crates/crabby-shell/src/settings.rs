@@ -749,6 +749,14 @@ pub struct Snapshot {
     pub reboot_required: bool,
     /// e.g. "apt lists synced 2026-12-14"; None when unknown.
     pub package_sync: Option<String>,
+    /// Live backend readouts (settings_backends); None when the
+    /// platform tool is absent or did not answer. Rows must say
+    /// "stored" rather than invent a value when these are None.
+    pub audio_live: Option<String>,
+    pub radio_live: Option<String>,
+    pub display_modes_live: Option<String>,
+    pub battery_detail: Option<String>,
+    pub time_locale_live: Option<String>,
 }
 
 impl Snapshot {
@@ -1526,6 +1534,57 @@ pub fn snapshot() -> Snapshot {
             crate::format_date_style(secs, 0, "iso")
         ))
     });
+    // Live backend readouts: argv-only platform tools with a short
+    // timeout, gated on the tool existing (and, for display modes,
+    // on a graphical session) so headless snapshots stay fast and
+    // honest. Absent tool = None = row says stored/unavailable.
+    let (audio_live, radio_live, display_modes_live, battery_detail, time_locale_live) =
+        if platform == "Linux" {
+            use crate::settings_backends as backends;
+            let caps = backends::Capabilities::probe(&backends::path_dirs());
+            let runner = backends::SystemRunner {
+                timeout: std::time::Duration::from_millis(700),
+            };
+            let audio = backends::read_audio_state(&runner, &caps).map(|a| a.label());
+            let radio = backends::read_radio_state(&runner, &caps).map(|r| {
+                let on_off = |v: Option<bool>| match v {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unknown",
+                };
+                format!("Wi-Fi {}, airplane {}", on_off(r.wifi), on_off(r.airplane))
+            });
+            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            let display = if wayland || std::env::var_os("DISPLAY").is_some() {
+                let outs = backends::read_display_outputs(&runner, &caps, wayland);
+                let labels: Vec<String> = outs
+                    .iter()
+                    .filter(|o| o.connected)
+                    .map(|o| o.label())
+                    .collect();
+                (!labels.is_empty()).then(|| labels.join(", "))
+            } else {
+                None
+            };
+            let battery = backends::read_battery_detail(Path::new("/sys/class/power_supply"))
+                .map(|b| b.label());
+            let time_locale = backends::read_time_locale(&runner, &caps).and_then(|s| {
+                let mut parts = Vec::new();
+                if let Some(z) = &s.timezone {
+                    parts.push(z.clone());
+                }
+                if let Some(ntp) = s.ntp {
+                    parts.push(format!("NTP {}", if ntp { "on" } else { "off" }));
+                }
+                if let Some(l) = &s.locale {
+                    parts.push(l.clone());
+                }
+                (!parts.is_empty()).then(|| parts.join(", "))
+            });
+            (audio, radio, display, battery, time_locale)
+        } else {
+            (None, None, None, None, None)
+        };
     let info = crate::sys_info();
     let accounts = std::fs::read_to_string("/etc/passwd")
         .map(|t| parse_passwd(&t))
@@ -1633,6 +1692,11 @@ pub fn snapshot() -> Snapshot {
             .unwrap_or_default(),
         reboot_required: Path::new("/var/run/reboot-required").exists(),
         package_sync,
+        audio_live,
+        radio_live,
+        display_modes_live,
+        battery_detail,
+        time_locale_live,
     }
 }
 
@@ -1787,7 +1851,9 @@ fn title_case(s: &str) -> String {
 pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
     match cat {
         Category::Display => {
-            let disp = if snap.displays.is_empty() {
+            let disp = if let Some(live) = &snap.display_modes_live {
+                live.clone()
+            } else if snap.displays.is_empty() {
                 if snap.is_linux() {
                     "No DRM display detected".into()
                 } else {
@@ -1797,7 +1863,10 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 snap.displays.join(", ")
             };
             let (bright, bdesc) = match &snap.backlight {
-                Some((p, dev)) => (*p, format!("Backlight {dev}; applied when writable")),
+                Some((p, dev)) => (
+                    *p,
+                    format!("Backlight {dev}; applied when writable (0% is dimmest, never black)"),
+                ),
                 None => (
                     s.brightness_pct,
                     "No backlight device; preference stored".into(),
@@ -1807,7 +1876,11 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 info(
                     "display.resolution",
                     "Resolution",
-                    "Connected displays (DRM)",
+                    if snap.display_modes_live.is_some() {
+                        "Connected displays (xrandr/wlr-randr)"
+                    } else {
+                        "Connected displays (DRM)"
+                    },
                     disp,
                 ),
                 Row {
@@ -1854,7 +1927,10 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 Row {
                     id: "sound.volume".into(),
                     label: "Volume".into(),
-                    desc: "Applied via wpctl/pactl when present, else stored".into(),
+                    desc: match &snap.audio_live {
+                        Some(live) => format!("Live output {live}; applied via wpctl/pactl/amixer"),
+                        None => "Applied via wpctl/pactl/amixer when present, else stored".into(),
+                    },
                     kind: RowKind::Stepper {
                         label: if s.muted {
                             "Muted".into()
@@ -1868,7 +1944,12 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                         },
                     },
                 },
-                toggle("sound.muted", "Mute", "Silence output", s.muted),
+                toggle(
+                    "sound.muted",
+                    "Mute",
+                    "Applied via wpctl/pactl/amixer when present, else stored",
+                    s.muted,
+                ),
                 toggle(
                     "sound.system_sounds",
                     "System sounds",
@@ -1890,6 +1971,10 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     .map(|(n, st)| format!("{n} ({st})"))
                     .collect::<Vec<_>>()
                     .join(", ")
+            };
+            let wifi_desc = match &snap.radio_live {
+                Some(live) => format!("Radio now: {live}; toggling asks first"),
+                None => "Applied via nmcli/rfkill when present, else stored; asks first".into(),
             };
             vec![
                 info(
@@ -1914,16 +1999,11 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                         snap.dns.join(", ")
                     },
                 ),
-                toggle(
-                    "network.wifi",
-                    "Wi-Fi",
-                    "Stored; radio control pending NetworkManager wiring",
-                    s.wifi,
-                ),
+                toggle("network.wifi", "Wi-Fi", &wifi_desc, s.wifi),
                 toggle(
                     "network.airplane",
                     "Airplane mode",
-                    "Stored preference",
+                    "Applied via nmcli/rfkill when present, else stored; asks first",
                     s.airplane_mode,
                 ),
                 toggle(
@@ -1957,7 +2037,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "power.battery",
                     "Battery",
                     "From /sys/class/power_supply",
-                    battery,
+                    snap.battery_detail.clone().unwrap_or(battery),
                 ),
                 choice(
                     "power.plan",
@@ -2486,7 +2566,14 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 choice_dynamic(
                     "time.timezone",
                     "Time zone",
-                    &format!("System zone: {system_zone}; stored, admin applies it"),
+                    &match &snap.time_locale_live {
+                        Some(live) => format!(
+                            "System (timedatectl/localectl): {live}; choice stored, admin applies it"
+                        ),
+                        None => {
+                            format!("System zone: {system_zone}; stored, admin applies it")
+                        }
+                    },
                     // Four zones around the selection (segmented UI);
                     // the agent API accepts any listed zone value.
                     {
@@ -2869,16 +2956,22 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         }
         ("network.wifi", Action::Toggle) => {
             s.wifi = !s.wifi;
-            (Effect::None, format!("Wi-Fi {} (stored)", on_off(s.wifi)))
+            if s.wifi {
+                s.airplane_mode = false;
+            }
+            // Same backend path as the Quick Settings tile: the
+            // shell runs nmcli/rfkill and reports applied vs stored.
+            (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
         }
         ("network.airplane", Action::Toggle) => {
             s.airplane_mode = !s.airplane_mode;
             if s.airplane_mode {
                 s.wifi = false;
+                s.bluetooth_enabled = false;
             }
             (
-                Effect::None,
-                format!("Airplane mode {} (stored)", on_off(s.airplane_mode)),
+                Effect::Airplane,
+                format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
         }
         ("personalization.theme", Action::Choice(i)) => {
@@ -3251,6 +3344,26 @@ pub fn confirmation_for(
             "Reset all",
             true,
         ),
+        ("network.wifi", Action::Toggle) => c(
+            if s.wifi { "Turn Wi-Fi off?" } else { "Turn Wi-Fi on?" },
+            if s.wifi {
+                "You will disconnect from Wi-Fi networks. The radio is switched via nmcli/rfkill when available; otherwise the preference is only stored.".into()
+            } else {
+                "The Wi-Fi radio will be switched on via nmcli/rfkill when available; otherwise the preference is only stored.".into()
+            },
+            if s.wifi { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("network.airplane", Action::Toggle) => c(
+            if s.airplane_mode { "Turn airplane mode off?" } else { "Turn airplane mode on?" },
+            if s.airplane_mode {
+                "Radios will be switched back on via nmcli/rfkill when available.".into()
+            } else {
+                "Wi-Fi and Bluetooth will turn off. Radios are switched via nmcli/rfkill when available; otherwise the preference is only stored.".into()
+            },
+            if s.airplane_mode { "Turn off" } else { "Turn on" },
+            false,
+        ),
         ("bluetooth.enabled", Action::Toggle) => c(
             if s.bluetooth_enabled { "Turn Bluetooth off?" } else { "Turn Bluetooth on?" },
             if s.bluetooth_enabled {
@@ -3316,6 +3429,8 @@ pub fn id_requires_confirmation(id: &str) -> bool {
             | "default_apps.reset"
             | "privacy.reset_all"
             | "bluetooth.enabled"
+            | "network.wifi"
+            | "network.airplane"
             | "privacy.agent_access"
             | "accounts.require_password_on_wake"
             | "power.plan"
@@ -3950,6 +4065,23 @@ impl AgentApi {
                     ));
                 }
                 let (effect, mut status) = apply(&mut self.settings, id, Action::Toggle);
+                if self.apply_system_writes && matches!(id, "network.wifi" | "network.airplane") {
+                    // Confirmed above via requires_confirmation; run
+                    // the same nmcli/rfkill plan the UI effect uses.
+                    use crate::settings_backends as backends;
+                    let caps = backends::Capabilities::probe(&backends::path_dirs());
+                    let plan = if id == "network.wifi" {
+                        backends::plan_wifi(&caps, self.settings.wifi)
+                    } else {
+                        backends::plan_airplane(&caps, self.settings.airplane_mode)
+                    };
+                    let outcome = backends::execute_plan(
+                        &backends::SystemRunner::default(),
+                        &plan,
+                        confirmed,
+                    );
+                    status.push_str(&outcome.suffix());
+                }
                 if id == "bluetooth.enabled" && self.apply_system_writes {
                     let args = rfkill_bluetooth_args(want);
                     let ok = std::process::Command::new(args[0])
@@ -4014,7 +4146,30 @@ impl AgentApi {
                     .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
                 let effect = set_stepper_value(&mut self.settings, id, pct_value)
                     .ok_or_else(|| format!("{id} is not a stepper"))?;
-                Ok((effect, format!("{}: {pct_value}%", desc.label)))
+                let mut status = format!("{}: {pct_value}%", desc.label);
+                if self.apply_system_writes {
+                    use crate::settings_backends as backends;
+                    let outcome = match id {
+                        "sound.volume" => {
+                            let caps = backends::Capabilities::probe(&backends::path_dirs());
+                            let plan = backends::plan_volume(
+                                &caps,
+                                self.settings.volume_pct,
+                                self.settings.muted,
+                            );
+                            backends::execute_plan(&backends::SystemRunner::default(), &plan, true)
+                        }
+                        "display.brightness" => backends::apply_brightness(
+                            Path::new("/sys/class/backlight"),
+                            self.settings.brightness_pct,
+                        ),
+                        _ => backends::ApplyOutcome::StoredOnly {
+                            reason: "no backend".into(),
+                        },
+                    };
+                    status.push_str(&outcome.suffix());
+                }
+                Ok((effect, status))
             }
             _ => Err(format!("{id} is not writable")),
         }
@@ -4463,8 +4618,19 @@ mod tests {
         s.muted = true;
         let (fx, _) = apply(&mut s, "sound.volume", Action::Step(1));
         assert_eq!((fx, s.volume_pct, s.muted), (Effect::Volume, 100, false));
-        apply(&mut s, "network.airplane", Action::Toggle);
+        let (fx, status) = apply(&mut s, "network.airplane", Action::Toggle);
         assert!(s.airplane_mode && !s.wifi);
+        // Radio rows are backend-applied (nmcli/rfkill via Effect),
+        // not stored-only, and both are confirmation-gated.
+        assert_eq!(fx, Effect::Airplane);
+        assert!(!status.contains("stored"));
+        assert!(confirmation_for("network.airplane", Action::Toggle, &s, &snap).is_some());
+        assert!(confirmation_for("network.wifi", Action::Toggle, &s, &snap).is_some());
+        assert!(id_requires_confirmation("network.wifi"));
+        assert!(id_requires_confirmation("network.airplane"));
+        let (fx, _) = apply(&mut s, "network.wifi", Action::Toggle);
+        assert_eq!(fx, Effect::Wifi);
+        assert!(s.wifi && !s.airplane_mode, "wifi on clears airplane");
         // Choices validate.
         apply(&mut s, "personalization.theme", Action::Choice(99));
         assert_eq!(s.theme, "glass");
