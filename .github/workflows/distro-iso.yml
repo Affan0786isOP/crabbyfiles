@@ -17,7 +17,7 @@ jobs:
         run: sh packaging/distro/validate-distro.sh
       - name: Build Crabby suite (release)
         run: |
-          PKGS=$(awk -F'|' '$1 !~ /^#/ && NF {printf " -p %s", $1}' packaging/distro/suite-apps.tsv)
+          PKGS=$(awk -F'|' '$1 !~ /^#/ && NF && !seen[$1]++ {printf " -p %s", $1}' packaging/distro/suite-apps.tsv)
           echo "building:$PKGS"
           cargo build --release $PKGS
       - name: Build ISO in Debian container

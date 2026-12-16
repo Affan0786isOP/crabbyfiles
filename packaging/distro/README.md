@@ -7,17 +7,25 @@ yet (Calamares is step 2), no update channel.**
 
 ## What is in the image
 
-- **Full suite** (`suite-apps.tsv` is the single source of truth, 26
-  apps): CrabbyFiles, Crabby Shell, Terminal, Text Editor, Image
-  Viewer, Task Manager, Archive, Backup, Browser, Calculator,
-  Calendar, Clipboard, Clock, Device Manager, Disk Management, Event
-  Viewer, Firewall, Mail, Media, Notes, Paint, PDF, Recovery,
-  Security Center, Services, Store. `build-iso.sh` builds every
-  package, installs binaries to `/usr/local/bin`, and generates a
-  `.desktop` entry per app in `/usr/share/applications`, so the Crabby
-  Shell launcher (which discovers `.desktop` files) and any other
-  freedesktop launcher see the whole suite. Crabby Shell's own entry
-  is `NoDisplay` (it is the session, not a launchable app).
+- **Full suite** (`suite-apps.tsv` is the single source of truth, 36
+  binaries = every workspace binary target): CrabbyFiles, Crabby
+  Shell, Terminal, Text Editor, Image Viewer, Task Manager, Archive,
+  Backup, Browser, Calculator, Calendar, Clipboard, Clock, Device
+  Manager, Disk Management, Event Viewer, Firewall, Mail, Media,
+  Notes, Paint, PDF, Recovery, Security Center, Services, Store,
+  plus the shell-layer apps (Launcher, Notifications, Quick Settings,
+  Search, Widgets) and previews (Login, Lock, Window Management),
+  plus the `crabby-agent` / `crabby-agent-mcp` CLIs. `build-iso.sh`
+  builds every package (deduplicated: one package can ship two
+  binaries) and `stage-suite.sh` installs binaries to
+  `/usr/local/bin` and generates a `.desktop` entry per binary in
+  `/usr/share/applications`, so the Crabby Shell launcher (which
+  discovers `.desktop` files) and any other freedesktop launcher see
+  the whole suite. Shell/session/preview/CLI entries are `NoDisplay`
+  (the agent CLIs also get `Terminal=true`); Login/Lock/WM are
+  previews only — not the greeter, not a secure lock, not the
+  session WM (Openbox still is), and the validator fails if anything
+  wires them up as such.
 - **Session**: LightDM autologins the live user into the registered
   `Crabby` xsessions entry (`openbox-session`; Openbox is only the WM
   underneath). The skel Openbox autostart starts `crabby-shell`
@@ -45,8 +53,9 @@ yet (Calamares is step 2), no update channel.**
 ## Build / validate / test
 
 ```sh
-packaging/distro/validate-distro.sh   # no root: manifest vs crates,
-                                      # mime/pinned refs, syntax, splash
+packaging/distro/validate-distro.sh   # no root: manifest vs every
+                                      # binary target, mime/pinned refs,
+                                      # dry-run staging, first-boot test
 apt install live-build xorriso squashfs-tools debootstrap
 sudo packaging/distro/build-iso.sh    # ISO in target/distro-build/*.iso
 qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
@@ -59,7 +68,9 @@ Debian trixie container.
 ## Honest gaps
 
 - No installer, no persistence setup, no Crabby update channel inside
-  the image, login/lock screen still planned (live autologin only).
+  the image. Login/lock/WM ship as NoDisplay previews only: live
+  autologin via LightDM is still the only login path, there is no
+  secure session lock, and Openbox is still the session WM.
 - Per-app icons do not exist yet: every desktop entry uses the shared
   CrabbyFiles icon.
 - Crabby Browser is a browser shell (own web engine is long-term) and

@@ -21,7 +21,7 @@ command -v lb >/dev/null || { echo "live-build not installed (apt install live-b
 PKGS=""
 while IFS="|" read -r pkg bin _rest; do
   case "$pkg" in ''|'#'*) continue ;; esac
-  PKGS="$PKGS -p $pkg"
+  case " $PKGS " in *" -p $pkg "*) ;; *) PKGS="$PKGS -p $pkg" ;; esac
 done < "$MANIFEST"
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
@@ -34,52 +34,10 @@ echo "== staging profile in $WORK =="
 mkdir -p "$WORK"
 cp -r "$PROFILE/config" "$WORK/"
 INC="$WORK/config/includes.chroot"
-mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
-         "$INC/usr/share/icons/hicolor/256x256/apps" \
-         "$INC/etc/skel/.config"
-
-MISSING=""
-while IFS="|" read -r pkg bin name generic comment cats mime keywords args nodisplay; do
-  case "$pkg" in ''|'#'*) continue ;; esac
-  if [ ! -x "$ROOT/target/release/$bin" ]; then
-    MISSING="$MISSING $bin"
-    continue
-  fi
-  install -m755 "$ROOT/target/release/$bin" "$INC/usr/local/bin/$bin"
-  # Generated desktop entry: launcher registration for the whole suite.
-  {
-    echo "[Desktop Entry]"
-    echo "Type=Application"
-    echo "Version=1.0"
-    echo "Name=$name"
-    echo "GenericName=$generic"
-    echo "Comment=$comment"
-    if [ -n "$args" ]; then echo "Exec=$bin $args"; else echo "Exec=$bin"; fi
-    echo "Icon=crabbyfiles"
-    echo "Terminal=false"
-    echo "Categories=$cats"
-    [ -n "$mime" ] && echo "MimeType=$mime"
-    [ -n "$keywords" ] && echo "Keywords=$keywords"
-    echo "StartupNotify=true"
-    echo "StartupWMClass=$bin"
-    [ "$nodisplay" = "true" ] && echo "NoDisplay=true"
-  } > "$INC/usr/share/applications/$bin.desktop"
-  chmod 644 "$INC/usr/share/applications/$bin.desktop"
-done < "$MANIFEST"
-if [ -n "$MISSING" ]; then
-  echo "missing suite binaries in target/release:$MISSING" >&2
+if ! sh "$ROOT/packaging/distro/stage-suite.sh" "$ROOT/target/release" "$INC"; then
   echo "build them first (cargo build --release$PKGS) or unset SKIP_CARGO" >&2
   exit 1
 fi
-
-install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
-        "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
-# Default applications: checked-in skel mimeapps.list is the source;
-# mirror it system-wide so defaults hold for any user, not just skel.
-install -m644 "$INC/etc/skel/.config/mimeapps.list" \
-        "$INC/usr/share/applications/mimeapps.list"
-chmod 755 "$INC/usr/local/bin/crabby-first-boot" \
-          "$INC/etc/skel/.config/openbox/autostart"
 
 cd "$WORK"
 lb config \
