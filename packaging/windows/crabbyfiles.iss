@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-widgets -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -97,6 +97,7 @@ Name: "apps\paint"; Description: "Crabby Paint: Lightweight raster drawing"; Typ
 Name: "apps\pdf"; Description: "Crabby PDF: PDF reader and editor-lite"; Types: full
 Name: "apps\terminal"; Description: "Crabby Terminal: Tabbed terminal"; Types: full
 Name: "apps\text-editor"; Description: "Crabby Text Editor: Tabbed text editor with syntax highlighting and find/replace"; Types: full
+Name: "apps\widgets"; Description: "Crabby Widgets: Widget board: clock, calendar, weather, system, notes and media"; Types: full
 Name: "tools"; Description: "System tools"; Types: full
 Name: "tools\backup"; Description: "Crabby Backup: Local snapshot backup with verify and restore"; Types: full
 Name: "tools\devmgr"; Description: "Crabby Device Manager: Hardware and device manager"; Types: full
@@ -142,6 +143,7 @@ Source: "{#RepoRoot}\target\release\crabby-paint.exe"; DestDir: "{app}"; Flags: 
 Source: "{#RepoRoot}\target\release\crabby-pdf.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\pdf
 Source: "{#RepoRoot}\target\release\crabby-terminal.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\terminal
 Source: "{#RepoRoot}\target\release\crabby-text-editor.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\text-editor
+Source: "{#RepoRoot}\target\release\crabby-widgets.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\widgets
 Source: "{#RepoRoot}\target\release\crabby-backup.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\backup
 Source: "{#RepoRoot}\target\release\crabby-devmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\devmgr
 Source: "{#RepoRoot}\target\release\crabby-diskmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\diskmgr
@@ -172,6 +174,7 @@ Name: "{group}\Crabby Paint"; Filename: "{app}\crabby-paint.exe"; WorkingDir: "{
 Name: "{group}\Crabby PDF"; Filename: "{app}\crabby-pdf.exe"; WorkingDir: "{app}"; Comment: "PDF reader and editor-lite"; Components: apps\pdf
 Name: "{group}\Crabby Terminal"; Filename: "{app}\crabby-terminal.exe"; WorkingDir: "{app}"; Comment: "Tabbed terminal"; Components: apps\terminal
 Name: "{group}\Crabby Text Editor"; Filename: "{app}\crabby-text-editor.exe"; WorkingDir: "{app}"; Comment: "Tabbed text editor with syntax highlighting and find/replace"; Components: apps\text-editor
+Name: "{group}\Crabby Widgets"; Filename: "{app}\crabby-widgets.exe"; WorkingDir: "{app}"; Comment: "Widget board: clock, calendar, weather, system, notes and media"; Components: apps\widgets
 Name: "{group}\Crabby Backup"; Filename: "{app}\crabby-backup.exe"; WorkingDir: "{app}"; Comment: "Local snapshot backup with verify and restore"; Components: tools\backup
 Name: "{group}\Crabby Device Manager"; Filename: "{app}\crabby-devmgr.exe"; WorkingDir: "{app}"; Comment: "Hardware and device manager"; Components: tools\devmgr
 Name: "{group}\Crabby Disk Management"; Filename: "{app}\crabby-diskmgr.exe"; WorkingDir: "{app}"; Comment: "Disks, partitions and volumes tool"; Components: tools\diskmgr
@@ -247,6 +250,7 @@ begin
     RemoveIfDeselected('apps\pdf', 'crabby-pdf.exe', 'Crabby PDF');
     RemoveIfDeselected('apps\terminal', 'crabby-terminal.exe', 'Crabby Terminal');
     RemoveIfDeselected('apps\text-editor', 'crabby-text-editor.exe', 'Crabby Text Editor');
+    RemoveIfDeselected('apps\widgets', 'crabby-widgets.exe', 'Crabby Widgets');
     RemoveIfDeselected('tools\backup', 'crabby-backup.exe', 'Crabby Backup');
     RemoveIfDeselected('tools\devmgr', 'crabby-devmgr.exe', 'Crabby Device Manager');
     RemoveIfDeselected('tools\diskmgr', 'crabby-diskmgr.exe', 'Crabby Disk Management');

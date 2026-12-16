@@ -4,10 +4,17 @@
 //! drawn vector shapes).
 //!
 //!   crabby-widgets [--theme light|dark|glass] [--demo]
-//!                  [--store PATH] [--offset-min N] [--now UNIX]
-//!                  [--edit] [--view board|add|configure|confirm]
+//!                  [--store PATH] [--session-only]
+//!                  [--notes-store PATH] [--clock-store PATH]
+//!                  [--calendar-ics PATH] [--offset-min N]
+//!                  [--now UNIX] [--edit]
+//!                  [--view board|add|configure|confirm]
 //!   crabby-widgets --render out.png   (headless screenshot)
-//! Env equivalents: CRABBY_WIDGETS_THEME / _RENDER / _STORE.
+//! Env equivalents: CRABBY_WIDGETS_THEME / _RENDER / _STORE /
+//! _NOTES_STORE / _CLOCK_STORE / _CALENDAR_ICS. Without
+//! --store the board persists in the Crabby config directory
+//! (see `persist::default_store_path`); sibling suite files
+//! are read-only and only when a path is given.
 //!
 //! Honest limits, labelled in the window: weather and media
 //! have no provider/session backend connected yet and show a
@@ -25,10 +32,13 @@ use std::time::{Duration, Instant};
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_widgets::media::{MediaProvider, MediaState, StubMediaProvider};
 use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
+use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
 use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSnapshot};
 use crabby_widgets::time::{discover_offset_min, OffsetSource};
 use crabby_widgets::weather::{StubWeatherProvider, WeatherProvider, WeatherState};
-use crabby_widgets::{encode_png_argb, load_board, save_board};
+use crabby_widgets::{
+    default_store_path, encode_png_argb, load_board_or_recover, save_board, BoardLoad,
+};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -79,6 +89,9 @@ struct App {
     prev_cpu: Option<CpuTimes>,
     cpu_percent: Option<f32>,
     last_snapshot: Instant,
+    suite_paths: SuitePaths,
+    suite: SuiteData,
+    last_suite_refresh: Instant,
 }
 
 impl App {
@@ -89,6 +102,7 @@ impl App {
         offset_source: OffsetSource,
         store_path: Option<PathBuf>,
         frozen_now: Option<i64>,
+        suite_paths: SuitePaths,
     ) -> Self {
         let mut board = Board::starter();
         let status: String;
@@ -96,20 +110,39 @@ impl App {
             seed_demo(&mut board);
             status = "Demo board: frozen clock and seeded notes; system readouts are live.".into();
         } else if let Some(path) = &store_path {
-            match load_board(path) {
-                Ok(loaded) => {
+            match load_board_or_recover(path, crabby_widgets::now_unix()) {
+                BoardLoad::Loaded(loaded) => {
                     board = loaded;
                     status = format!("Board loaded from {}.", path.display());
                 }
-                Err(_) => {
+                BoardLoad::Fresh(fresh) => {
+                    board = fresh;
                     status = format!(
                         "No board store yet; changes will be saved to {}.",
                         path.display()
                     );
                 }
+                BoardLoad::Recovered {
+                    board: fresh,
+                    quarantined_to,
+                    error,
+                } => {
+                    board = fresh;
+                    status = match quarantined_to {
+                        Some(q) => format!(
+                            "Board store was unreadable ({error}); original kept at {}, started fresh.",
+                            q.display()
+                        ),
+                        None => format!(
+                            "Board store was unreadable ({error}) and could not be moved aside; started fresh."
+                        ),
+                    };
+                }
             }
         } else {
-            status = "Board changes are not saved. Start with --store PATH to persist them.".into();
+            status =
+                "Board changes are not saved this session (--session-only or no config directory)."
+                    .into();
         }
         let selected = board.widgets.first().map(|w| w.id);
         let mut app = Self {
@@ -139,7 +172,11 @@ impl App {
             prev_cpu: None,
             cpu_percent: None,
             last_snapshot: Instant::now() - Duration::from_secs(2),
+            suite: SuiteData::default(),
+            suite_paths,
+            last_suite_refresh: Instant::now(),
         };
+        app.suite = load_suite_data(&app.suite_paths, app.now_unix(), app.offset_min);
         app.refresh_snapshot(true);
         app
     }
@@ -178,12 +215,20 @@ impl App {
     /// Refresh live readouts once a second; returns whether
     /// anything changed (so the window can skip redraws).
     fn tick(&mut self) -> bool {
+        let mut changed = false;
         if self.last_snapshot.elapsed() >= Duration::from_secs(1) {
             self.refresh_snapshot(false);
-            true
-        } else {
-            false
+            changed = true;
         }
+        // Sibling suite data (notes/clock/calendar) is
+        // re-read periodically so edits in those apps show
+        // up without restarting the board.
+        if self.last_suite_refresh.elapsed() >= Duration::from_secs(30) {
+            self.suite = load_suite_data(&self.suite_paths, self.now_unix(), self.offset_min);
+            self.last_suite_refresh = Instant::now();
+            changed = true;
+        }
+        changed
     }
 
     fn persist(&mut self) {
@@ -577,6 +622,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             weather: &weather,
             media: &media,
             calendar_month_offset: app.calendar_month_offset,
+            suite: &app.suite,
             edit_mode: app.edit_mode,
             selected: app.selected == Some(widget.id),
             hover: app.hover,
@@ -622,7 +668,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else if app.store_path.is_some() {
         "Board saved to store file"
     } else {
-        "Not saved: use --store PATH"
+        "Not saved this session"
     };
     chrome::draw_statusbar(
         text,
@@ -1153,6 +1199,10 @@ struct Args {
     edit: bool,
     view: Option<String>,
     store: Option<PathBuf>,
+    session_only: bool,
+    notes_store: Option<PathBuf>,
+    clock_store: Option<PathBuf>,
+    calendar_ics: Option<PathBuf>,
     offset_min: Option<i32>,
     now: Option<i64>,
 }
@@ -1166,6 +1216,10 @@ fn parse_args() -> Result<Args, String> {
         edit: false,
         view: None,
         store: None,
+        session_only: false,
+        notes_store: None,
+        clock_store: None,
+        calendar_ics: None,
         offset_min: None,
         now: None,
     };
@@ -1202,6 +1256,16 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--session-only" => a.session_only = true,
+            "--notes-store" => {
+                a.notes_store = Some(PathBuf::from(value(&mut it, "--notes-store")?))
+            }
+            "--clock-store" => {
+                a.clock_store = Some(PathBuf::from(value(&mut it, "--clock-store")?))
+            }
+            "--calendar-ics" => {
+                a.calendar_ics = Some(PathBuf::from(value(&mut it, "--calendar-ics")?))
+            }
             "--offset-min" => {
                 let v = value(&mut it, "--offset-min")?;
                 a.offset_min = Some(
@@ -1226,8 +1290,11 @@ const HELP: &str = "\
 Crabby Widgets — widget board/dashboard
 
 Usage: crabby-widgets [--theme light|dark|glass] [--demo]
-                      [--store PATH] [--offset-min N] [--now UNIX]
-                      [--edit] [--view board|add|configure|confirm]
+                      [--store PATH] [--session-only]
+                      [--notes-store PATH] [--clock-store PATH]
+                      [--calendar-ics PATH] [--offset-min N]
+                      [--now UNIX] [--edit]
+                      [--view board|add|configure|confirm]
                       [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -1235,7 +1302,23 @@ Usage: crabby-widgets [--theme light|dark|glass] [--demo]
   --demo           Frozen demo clock with seeded notes (labelled);
                    system/battery/network readouts stay live
   --store <path>   Persist the board as JSON to this local file
-                   (env CRABBY_WIDGETS_STORE works too)
+                   (env CRABBY_WIDGETS_STORE works too; default:
+                   the Crabby config directory, so the shell
+                   desktop and launcher open the same board)
+  --session-only   Do not load or save any board file
+  --notes-store <path>
+                   Read recent Crabby Notes titles from its
+                   store file (read-only; env
+                   CRABBY_WIDGETS_NOTES_STORE works too)
+  --clock-store <path>
+                   Read the next Crabby Clock alarm from its
+                   alarms file (read-only; env
+                   CRABBY_WIDGETS_CLOCK_STORE works too)
+  --calendar-ics <path>
+                   Read upcoming events from an ICS file, e.g.
+                   a Crabby Calendar export (read-only;
+                   recurring series are counted, not expanded;
+                   env CRABBY_WIDGETS_CALENDAR_ICS works too)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
   --now <unix>     Freeze the clock at this Unix time (QA)
@@ -1284,14 +1367,47 @@ fn main() {
         None if demo => (-300, OffsetSource::Explicit),
         None => discover_offset_min(),
     };
-    let store = if demo {
+    let store = if demo || args.session_only {
         None
     } else {
         args.store
             .clone()
             .or_else(|| std::env::var_os("CRABBY_WIDGETS_STORE").map(PathBuf::from))
+            .or_else(default_store_path)
     };
-    let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
+    // Sibling suite sources: explicit flags always count;
+    // env vars only outside demo/render so screenshots stay
+    // deterministic unless a fixture is named on purpose.
+    let env_path = |name: &str| {
+        if demo {
+            None
+        } else {
+            std::env::var_os(name).map(PathBuf::from)
+        }
+    };
+    let suite_paths = SuitePaths {
+        notes_store: args
+            .notes_store
+            .clone()
+            .or_else(|| env_path("CRABBY_WIDGETS_NOTES_STORE")),
+        clock_store: args
+            .clock_store
+            .clone()
+            .or_else(|| env_path("CRABBY_WIDGETS_CLOCK_STORE")),
+        calendar_ics: args
+            .calendar_ics
+            .clone()
+            .or_else(|| env_path("CRABBY_WIDGETS_CALENDAR_ICS")),
+    };
+    let mut app = App::new(
+        kind,
+        demo,
+        offset_min,
+        offset_source,
+        store,
+        args.now,
+        suite_paths,
+    );
     if args.edit {
         app.edit_mode = true;
     }

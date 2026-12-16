@@ -40,6 +40,6 @@ crabby-lock|crabby-lock|Crabby Lock|Lock Screen|Lock-screen preview and lockout 
 crabby-notifications|crabby-notifications|Crabby Notifications|Notification Center|Notification center with grouping, focus modes and history|System;Utility;||notifications;alerts;history;||true
 crabby-quicksettings|crabby-quicksettings|Crabby Quick Settings|Quick Settings|Quick toggles, brightness/volume, battery and system tray|System;Utility;||quick settings;tray;wifi;bluetooth;||true
 crabby-search|crabby-search|Crabby Search|Search Overlay|Unified search overlay for apps, files, settings and actions|System;Utility;||search;spotlight;find;||true
-crabby-widgets|crabby-widgets|Crabby Widgets|Widget Board|Widget dashboard: clock, calendar, weather, system, notes, media|System;Utility;||widgets;dashboard;clock;weather;||true
+crabby-widgets|crabby-widgets|Crabby Widgets|Widget Board|Widget dashboard: clock, calendar, weather, system, notes, media|Utility;||widgets;dashboard;board;clock;calendar;weather;system;||false
 crabby-login|crabby-login|Crabby Login|Login Screen|Greeter/login-screen preview and auth model (preview only)|System;Utility;||login;greeter;sign in;||true
 crabby-wm|crabby-wm|Crabby Window Management|Window Manager|Tiling layouts, snap zones, workspaces and Alt-Tab switcher|System;Utility;||windows;tiling;workspaces;alt-tab;||true

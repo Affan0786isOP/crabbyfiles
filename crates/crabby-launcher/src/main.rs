@@ -806,6 +806,27 @@ fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Color)
                 );
             }
         }
+        IconGlyph::Widgets => {
+            // Widget board: one tall tile, two stacked tiles.
+            p.border(
+                Rect::new(x - s * 0.9, y - s * 0.85, s * 0.85, s * 1.7),
+                s * 0.16,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.12, y - s * 0.85, s * 0.78, s * 0.78),
+                s * 0.16,
+                w,
+                color,
+            );
+            p.rounded_rect(
+                Rect::new(x + s * 0.12, y + s * 0.12, s * 0.78, s * 0.73),
+                s * 0.16,
+                color,
+            );
+            p.circle(Point::new(x - s * 0.48, y - s * 0.35), s * 0.17, color);
+        }
         IconGlyph::Sliders => {
             for (i, frac) in [0.3f32, 0.7, 0.45].iter().enumerate() {
                 let ly = y - s * 0.55 + i as f32 * s * 0.55;

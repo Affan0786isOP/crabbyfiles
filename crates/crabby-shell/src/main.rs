@@ -202,6 +202,7 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
     ("Notifications", "@notifications"),
     ("Clipboard", "@clipboard"),
     ("Calculator", "@calculator"),
+    ("Widgets", "crabby-widgets"),
     ("Screenshot", "@screenshot"),
     ("All Apps", "@launcher"),
 ];
@@ -765,6 +766,16 @@ fn bar_h(shell: &Shell) -> f32 {
 fn start_rect(h: f32, bh: f32) -> Rect {
     Rect::new(10.0, h - bh + (bh - 40.0) / 2.0, 116.0, 40.0)
 }
+/// Desktop-surface Widgets card, below the clock block.
+/// `None` when the desktop is too short to hold it clear of
+/// the status line and taskbar (never drawn overlapped).
+fn desktop_widgets_rect(w: f32, h: f32, bh: f32) -> Option<Rect> {
+    let card = Rect::new(36.0, 176.0, 264.0f32.min((w - 72.0).max(0.0)), 76.0);
+    if card.width() < 180.0 || card.bottom() > h - bh - 44.0 {
+        return None;
+    }
+    Some(card)
+}
 fn pinned_rect(i: usize, h: f32, bh: f32) -> Rect {
     Rect::new(
         138.0 + i as f32 * 112.0,
@@ -1108,6 +1119,19 @@ fn draw_suite_icon(p: &mut Painter, icon: SuiteIcon, c: Point, r: f32, fg: Color
             line(p, -1.5, 3.0, 4.5, -3.5);
             line(p, -4.5, 7.5, 4.5, 7.5);
         }
+        SuiteIcon::Widgets => {
+            // Widget board: one tall tile, two stacked tiles.
+            rect(p, -12.0, -11.0, 11.0, 22.0);
+            rect(p, 2.0, -11.0, 10.0, 10.0);
+            p.rounded_rect(
+                Rect::new(c.x + 2.0 * u, c.y + 2.0 * u, 10.0 * u, 9.0 * u),
+                2.5 * u,
+                fg,
+            );
+            p.circle(pt(-6.5, -4.0), 2.2 * u, fg);
+            line(p, -9.0, 2.0, -4.0, 2.0);
+            line(p, -9.0, 6.5, -5.5, 6.5);
+        }
         SuiteIcon::Settings => {
             for i in 0..8 {
                 let a = i as f32 / 8.0 * std::f32::consts::TAU;
@@ -1353,6 +1377,45 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             14.0,
             Color::WHITE.with_alpha(210),
         );
+    }
+
+    // Desktop Widgets card: the board is one click from the
+    // desktop surface, not buried in the launcher. Opaque in
+    // every theme (glass is taskbar chrome only) so its text
+    // never fights the wallpaper.
+    if shell.view == View::Desktop {
+        if let Some(card) = desktop_widgets_rect(w, h, bar_h(shell)) {
+            let pal = palette(&shell.theme);
+            let hover = card.contains(shell.hover);
+            p.rounded_rect(card, 14.0, if hover { pal.card_hover } else { pal.card });
+            p.border(card, 14.0, 1.0, pal.border);
+            draw_app_tile(
+                &mut p,
+                text,
+                SuiteIcon::Widgets,
+                0x0f766e,
+                "Widgets",
+                Point::new(card.x() + 34.0, card.center().y),
+                40.0,
+            );
+            text.draw(
+                &mut p,
+                "Widgets",
+                card.x() + 64.0,
+                card.y() + 32.0,
+                16.0,
+                pal.text,
+            );
+            let sub = text.fit("Clock, calendar, system, notes", 12.0, card.width() - 76.0);
+            text.draw(
+                &mut p,
+                &sub,
+                card.x() + 64.0,
+                card.y() + 54.0,
+                12.0,
+                pal.muted,
+            );
+        }
     }
 
     if shell.view != View::Desktop {
@@ -1651,7 +1714,9 @@ fn suite_card_rect(body: Rect, i: usize) -> Rect {
 }
 fn shell_tool_rect(body: Rect, i: usize) -> Rect {
     let card_bottom = suite_card_rect(body, 3).bottom();
-    let tw = (body.width() - 32.0) / SHELL_TOOLS.len() as f32;
+    // Gaps between tiles come out of the width, so the row
+    // fits exactly for any tool count.
+    let tw = (body.width() - (SHELL_TOOLS.len() - 1) as f32 * 8.0) / SHELL_TOOLS.len() as f32;
     Rect::new(
         body.x() + i as f32 * (tw + 8.0),
         card_bottom + 14.0,
@@ -3297,6 +3362,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if shell.view == View::Desktop {
+        if let Some(card) = desktop_widgets_rect(w, h, bh) {
+            if card.contains(pt) {
+                shell.launch("Widgets", "crabby-widgets");
+            }
+        }
         return;
     }
     let r = panel_rect(w, h, bh);
@@ -4282,6 +4352,23 @@ mod layout_tests {
         let pins = pinned_defaults();
         let last = pinned_rect(pins.len() - 1, 800.0, 56.0);
         assert!(last.right() <= tray_rect(0, 1280.0, 800.0, 56.0).x() - 8.0);
+    }
+
+    #[test]
+    fn desktop_widgets_card_never_overlaps_taskbar_or_status() {
+        for (w, h, bh) in [
+            (1280.0, 800.0, 56.0),
+            (900.0, 600.0, 56.0),
+            (640.0, 420.0, 48.0),
+        ] {
+            let card = desktop_widgets_rect(w, h, bh).expect("card fits");
+            assert!(card.x() >= 0.0 && card.right() <= w);
+            assert!(card.y() >= 176.0, "below the clock block");
+            assert!(card.bottom() <= h - bh - 44.0, "clear of status + taskbar");
+        }
+        // Too short / too narrow: no card rather than an overlap.
+        assert!(desktop_widgets_rect(1280.0, 340.0, 56.0).is_none());
+        assert!(desktop_widgets_rect(220.0, 800.0, 56.0).is_none());
     }
 
     #[test]

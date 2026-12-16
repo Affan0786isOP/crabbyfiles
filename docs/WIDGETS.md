@@ -1,15 +1,19 @@
 # Crabby Widgets
 
-Standalone crate: `crates/crabby-widgets/` (empty `[workspace]`,
-path dependencies only, zero new external dependencies). Not yet
-a member of the root workspace; the coordinator integrates it
-(see "Integration" below).
+Crate: `crates/crabby-widgets/`, a root-workspace member
+(path dependencies only, zero new external dependencies),
+registered in the Crabby Launcher and Crabby Shell suite
+registries, on the shell desktop surface (Widgets card),
+and in the packaging catalogs (see "Integration" below).
 
 Binary: `crabby-widgets [--theme light|dark|glass] [--demo]
-[--store PATH] [--offset-min N] [--now UNIX] [--edit]
-[--view board|add|configure|confirm] [--render out.png]`
+[--store PATH] [--session-only] [--notes-store PATH]
+[--clock-store PATH] [--calendar-ics PATH] [--offset-min N]
+[--now UNIX] [--edit] [--view board|add|configure|confirm]
+[--render out.png]`
 (env: `CRABBY_WIDGETS_THEME`, `CRABBY_WIDGETS_RENDER`,
-`CRABBY_WIDGETS_STORE`).
+`CRABBY_WIDGETS_STORE`, `CRABBY_WIDGETS_NOTES_STORE`,
+`CRABBY_WIDGETS_CLOCK_STORE`, `CRABBY_WIDGETS_CALENDAR_ICS`).
 
 ## What it is
 
@@ -20,11 +24,11 @@ no emojis). Eight widget kinds ship in the catalog:
 
 | Kind | Size default | Content | Data source today |
 |---|---|---|---|
-| Clock | Large 2x2 | Analog face + digital time, long date, offset label | Live local time, fixed UTC offset |
-| Calendar | Medium 2x1 | Mini month grid, today highlighted, prev/Today/next | Live local date |
+| Clock | Large 2x2 | Analog face + digital time, long date, offset label, next alarm | Live local time, fixed UTC offset; Crabby Clock alarms file with `--clock-store` |
+| Calendar | Medium 2x1 | Mini month grid, today highlighted, prev/Today/next, next-event strip | Live local date; calendar ICS with `--calendar-ics` |
 | Weather | Medium 2x1 | Place, units, not-connected state | **No provider connected** |
 | System | Medium 2x1 | CPU % meter, memory meter, cores/load/uptime | Live Linux `/proc` |
-| Notes | Medium 2x1 | Note text + checkable to-do list | Stored on the board |
+| Notes | Medium 2x1 | Note text + checkable to-do list, recent suite notes | Board config; Crabby Notes store with `--notes-store` (read-only) |
 | Media | Medium 2x1 | Disc mark, not-connected state, disabled transport | **No media session connected** |
 | Battery | Small 1x1 | Charge %, state, bar — or "No battery found" | Live Linux `/sys` |
 | Network | Small 1x1 | Primary interface, received/sent totals | Live Linux `/proc/net/dev` |
@@ -110,10 +114,36 @@ fields are ignored and missing config fields default
 version, unknown kind/size, duplicate ids or an over-cap
 board are hard errors. `next_id` is repaired above the max
 existing id so hand-edited files cannot cause id reuse.
-Saves are atomic (write temp, then rename) and happen on
-every mutation when `--store PATH` is given; without it the
-board is session-only and the status bar says so. Demo mode
-never writes a store.
+Saves are atomic (unique temp in the same directory, fsync,
+rename, directory fsync on Unix), private (0600 file, 0700
+for a directory the app creates), and happen on every
+mutation. The default store is the Crabby config directory
+(`persist::default_store_path`: XDG/`~/.config/crabby` on
+Linux, Application Support on macOS, `%APPDATA%\Crabby` on
+Windows) so shell desktop, launcher and bare binary share
+one board; `--store PATH` overrides and `--session-only`
+disables persistence. Loads are size-capped (1 MiB) and
+refuse symlinks/non-regular files; saving over a symlink is
+refused too. A corrupt store is quarantined aside to
+`<name>.corrupt-<unix>` untouched and the board restarts
+from the starter layout with the recovery in the status
+line — it is never treated as "no store yet" and overwritten.
+Demo/render never read or write the default store.
+
+## Suite data (read-only)
+
+`src/suite_data.rs` reads sibling suite files when a path is
+given (the sibling apps have no shared default store to
+discover, so nothing is guessed): Crabby Notes store
+(active count, pinned, recent titles; bodies never shown),
+Crabby Clock alarms (next enabled alarm at the board
+offset), and a calendar ICS export (next non-recurring
+events; RRULE series and named-TZID events are counted and
+labelled, never expanded or guessed — that is
+crabby-calendar's job). Reads are capped at 8 MiB, refreshed
+every 30 s, and a configured-but-unreadable source is
+labelled on the card and in its footer. Crabby Media keeps
+no session store on disk, so media stays not-connected.
 
 ## Agent API
 
@@ -140,22 +170,28 @@ dialogs and the status bar stay opaque. `--render` writes a
 notes, live system readout); `--view add|configure|confirm`
 and `--edit` render those states for screenshot QA.
 
-## Integration (coordinator)
+## Integration
 
-1. Add `"crates/crabby-widgets"` to the root `Cargo.toml`
-   workspace members.
-2. Delete the empty `[workspace]` table (and its comment)
-   from `crates/crabby-widgets/Cargo.toml` and remove the
-   crate-local `Cargo.lock` / `target/` if present.
-3. Add the binary to packaging/CI matrices alongside the
-   other suite apps; no new dependencies enter the lockfile
-   (path deps on foundation/platform/render/text/ui only).
-4. Optional shell wiring: a Widgets entry in crabby-shell /
-   crabby-launcher, and a board store path under the user's
-   Crabby config directory passed via `--store`.
-5. Future backends, in honesty order: weather provider
-   (Open-Meteo), media session (MPRIS first), Windows/macOS
-   system readouts, agent-bus exposure with authentication.
+Done: root workspace member; Crabby Launcher registry entry
+(Utilities, drawn tile glyph, completeness test); Crabby
+Shell suite registry entry (Utilities, `SuiteIcon::Widgets`
+glyph, generated `.desktop` checked in), Suite-category
+tools row, settings launch-plan allowlist, and a Widgets
+card on the shell desktop surface that opens the board;
+packaging catalogs (`packaging/suite-apps.tsv` apps group,
+Windows installer component/file/shortcut/removal, distro
+ISO list as a visible app). Linux/macOS installers and the
+distro ISO read those catalogs, and CI tests the whole
+workspace, so no per-app CI matrix entry is needed. No new
+dependencies enter the lockfile (path deps on
+foundation/platform/render/text/ui only; sibling suite data
+is parsed read-only, not linked).
+
+Future backends, in honesty order: weather provider
+(Open-Meteo), media session (MPRIS first), Windows/macOS
+system readouts, agent-bus exposure with authentication,
+and a shared suite config directory so notes/clock/calendar
+paths need no flags.
 
 ## Honest gaps
 

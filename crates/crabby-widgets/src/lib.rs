@@ -20,6 +20,7 @@ pub mod media;
 pub mod model;
 pub mod persist;
 pub mod png;
+pub mod suite_data;
 pub mod system;
 pub mod time;
 pub mod weather;
@@ -32,8 +33,15 @@ pub use model::{
     Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
     BOARD_COLUMNS, MAX_WIDGETS,
 };
-pub use persist::{deserialize_board, load_board, save_board, serialize_board};
+pub use persist::{
+    default_store_path, default_store_path_from, deserialize_board, load_board,
+    load_board_or_recover, save_board, serialize_board, BoardLoad, MAX_STORE_BYTES,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use suite_data::{
+    load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store, CalendarSummary,
+    ClockSummary, NextAlarm, NotesSummary, Source, SuiteData, SuitePaths, UpcomingEvent,
+};
 pub use system::{
     cpu_busy_percent, format_bytes, parse_battery, parse_cpu_count, parse_cpu_times, parse_loadavg,
     parse_meminfo, parse_net_dev, parse_uptime, primary_interface, read_snapshot, BatteryInfo,

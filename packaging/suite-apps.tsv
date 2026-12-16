@@ -23,6 +23,7 @@ paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster
 pdf	crabby-pdf	Crabby PDF	apps	Office;Viewer;	PDF reader and editor-lite
 terminal	crabby-terminal	Crabby Terminal	apps	System;TerminalEmulator;	Tabbed terminal
 text-editor	crabby-text-editor	Crabby Text Editor	apps	Utility;TextEditor;	Tabbed text editor with syntax highlighting and find/replace
+widgets	crabby-widgets	Crabby Widgets	apps	Utility;	Widget board: clock, calendar, weather, system, notes and media
 backup	crabby-backup	Crabby Backup	tools	System;Archiving;	Local snapshot backup with verify and restore
 devmgr	crabby-devmgr	Crabby Device Manager	tools	System;HardwareSettings;	Hardware and device manager
 diskmgr	crabby-diskmgr	Crabby Disk Management	tools	System;Filesystem;	Disks, partitions and volumes tool
