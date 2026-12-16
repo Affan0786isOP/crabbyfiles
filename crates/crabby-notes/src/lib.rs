@@ -5,7 +5,8 @@
 //! (auto-snapshot per edit session, labelled/pinned revisions,
 //! restore, restore-as-new-note, line diff), full-text search,
 //! local persistence,
-//! markdown import/export, and a semantic agent facade (`agent`:
+//! markdown import/export, cursor editing with undo/redo
+//! (`editing`), and a semantic agent facade (`agent`:
 //! permissions, confirmation, audit; bodies behind their own grant).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
@@ -14,6 +15,7 @@
 
 pub mod agent;
 pub mod attachments;
+pub mod editing;
 pub mod links;
 pub mod markdown;
 pub mod model;
@@ -30,6 +32,7 @@ pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
     verify as verify_attachment, AttachmentReport, Integrity,
 };
+pub use editing::EditorBuffer;
 pub use links::{
     backlinks, broken_links, cooccurring_tags, link_summary, orphan_notes, outgoing_links,
     parse_wiki_links, related_notes, resolve_title, Backlink, RelatedNote, Resolution,
