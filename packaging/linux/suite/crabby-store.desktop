@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Store
+GenericName=Store
+Comment=Suite catalog, installs and signed updates
+Exec=crabby-store
+Icon=crabby-store
+Terminal=false
+Categories=System;
+Keywords=crabby;store;install;update;apps;catalog;download;updater;
+StartupNotify=true

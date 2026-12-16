@@ -1,7 +1,7 @@
 //! Crabby Services — standalone service manager on the Crabby UI
 //! engine (own platform/render/text/theme crates, no frameworks, no
 //! new dependencies). Lists systemd services (SysV init fallback;
-//! Windows SCM / launchd parsers ready, bindings stubbed), with
+//! Windows SCM via advapi32 FFI, macOS via launchctl; unverified on hardware), with
 //! search, state filters, a detail pane and start/stop/restart/
 //! enable/disable behind an opaque confirmation dialog. Privilege
 //! failures are reported honestly; nothing runs through sudo.

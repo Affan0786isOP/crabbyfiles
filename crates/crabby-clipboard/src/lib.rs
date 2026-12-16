@@ -15,7 +15,7 @@
 pub mod agent;
 pub mod model;
 pub mod persist;
-pub mod png;
+pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
 pub use model::{

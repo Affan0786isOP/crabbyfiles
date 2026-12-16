@@ -47,7 +47,7 @@
 //! See `docs/AGENT_API.md` for the full guide.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -681,6 +681,44 @@ pub struct Agent {
     redo_stack: Vec<Record>,
 }
 
+/// Resolve a path that may not exist yet: canonicalize the nearest
+/// existing ancestor (following symlinks) and append the remaining
+/// components with `.`/`..` folded lexically. Used to check host-owned
+/// paths (trash, audit file) against the granted roots before creating
+/// anything.
+fn resolve_lexical(path: &Path) -> AgentResult<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut ancestor: &Path = &absolute;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let canonical = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(c) => break c,
+            Err(_) => {
+                let name = ancestor.file_name().ok_or_else(|| AgentError::NotFound {
+                    path: path.to_path_buf(),
+                })?;
+                rest.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or_else(|| AgentError::NotFound {
+                    path: path.to_path_buf(),
+                })?;
+            }
+        }
+    };
+    let mut resolved = canonical;
+    for component in rest.iter().rev() {
+        if component == ".." {
+            resolved.pop();
+        } else if component != "." {
+            resolved.push(component);
+        }
+    }
+    Ok(resolved)
+}
+
 impl Agent {
     /// Create a session. Roots must exist and be directories; they are
     /// canonicalized so later checks compare canonical-to-canonical.
@@ -705,7 +743,65 @@ impl Agent {
                 access: grant.access,
             });
         }
+        // Duplicate grants for one root with different access would make
+        // the longest-match rule order-dependent; reject them outright.
+        for (i, a) in roots.iter().enumerate() {
+            for b in &roots[i + 1..] {
+                if a.path == b.path && a.access != b.access {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!(
+                            "conflicting duplicate grants for root: {}",
+                            a.path.display()
+                        ),
+                    });
+                }
+            }
+        }
+        // The trash and audit sink must live outside every granted root
+        // (enforced, not just documented): otherwise the agent could
+        // trash, move, or read its own trail / trashed items. Overlap in
+        // either direction is rejected for the trash directory.
         let trash_dir = trash_dir.into();
+        let trash_resolved = resolve_lexical(&trash_dir)?;
+        for grant in &roots {
+            if trash_resolved.starts_with(&grant.path) || grant.path.starts_with(&trash_resolved) {
+                return Err(AgentError::InvalidInput {
+                    reason: format!(
+                        "trash directory must be outside granted roots: {}",
+                        trash_dir.display()
+                    ),
+                });
+            }
+        }
+        if let Some(audit_file) = &policy.audit_file {
+            let audit_resolved = resolve_lexical(audit_file)?;
+            if roots.iter().any(|g| audit_resolved.starts_with(&g.path)) {
+                return Err(AgentError::InvalidInput {
+                    reason: format!(
+                        "audit file must be outside granted roots: {}",
+                        audit_file.display()
+                    ),
+                });
+            }
+            // Fail at construction, not silently on every append, when
+            // the sink can never be written.
+            match audit_resolved.parent() {
+                Some(parent) if parent.is_dir() => {}
+                _ => {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!(
+                            "audit file parent does not exist: {}",
+                            audit_file.display()
+                        ),
+                    })
+                }
+            }
+            if audit_resolved.is_dir() {
+                return Err(AgentError::InvalidInput {
+                    reason: format!("audit file is a directory: {}", audit_file.display()),
+                });
+            }
+        }
         fs::create_dir_all(&trash_dir)?;
         let trash_dir = fs::canonicalize(&trash_dir)?;
         Ok(Agent {
@@ -784,9 +880,29 @@ impl Agent {
         let result = self.validate(&request).and_then(|v| self.run(v));
         match &result {
             Ok(response) => {
+                // Record actual effect paths (post conflict-resolution /
+                // trash placement), not just "ok", so the trail alone
+                // can reconstruct what happened.
                 let detail = match response {
                     AgentResponse::Undone { description }
                     | AgentResponse::Redone { description } => description.clone(),
+                    AgentResponse::Copied { src, dest } => match dest {
+                        Some(dest) => format!("Copy {} -> {}", src.display(), dest.display()),
+                        None => format!("Copy {} skipped (conflict)", src.display()),
+                    },
+                    AgentResponse::Moved { src, dest } => match dest {
+                        Some(dest) => format!("Move {} -> {}", src.display(), dest.display()),
+                        None => format!("Move {} skipped (conflict)", src.display()),
+                    },
+                    AgentResponse::Renamed { from, to } => {
+                        format!("Rename {} -> {}", from.display(), to.display())
+                    }
+                    AgentResponse::CreatedDir { path } => {
+                        format!("Create folder {}", path.display())
+                    }
+                    AgentResponse::Trashed { original, trashed } => {
+                        format!("Trash {} -> {}", original.display(), trashed.display())
+                    }
                     _ => "ok".to_string(),
                 };
                 self.record_audit(&request, AuditOutcome::Completed, detail);
@@ -909,7 +1025,12 @@ impl Agent {
     /// reject any descendant symlink whose target escapes the roots
     /// (the copy engine follows file symlinks, so an unchecked link
     /// would leak outside content into the destination).
-    fn preflight_copy(&self, src: &Path) -> AgentResult<()> {
+    /// Walk a tree about to be copied/moved/trashed. With `caps`, also
+    /// enforce the copy size/file limits. Move/trash need the symlink
+    /// check too: their cross-device fallback is copy+delete, which
+    /// would otherwise materialize content from a symlink escaping the
+    /// roots (and delete the original tree).
+    fn preflight_tree(&self, src: &Path, caps: bool) -> AgentResult<()> {
         let mut files: u64 = 0;
         let mut bytes: u64 = 0;
         let mut stack = vec![src.to_path_buf()];
@@ -939,12 +1060,12 @@ impl Agent {
                 files += 1;
                 bytes = bytes.saturating_add(meta.len());
             }
-            if files > self.policy.max_copy_files {
+            if caps && files > self.policy.max_copy_files {
                 return Err(AgentError::LimitExceeded {
                     reason: format!("copy exceeds {} files", self.policy.max_copy_files),
                 });
             }
-            if bytes > self.policy.max_copy_bytes {
+            if caps && bytes > self.policy.max_copy_bytes {
                 return Err(AgentError::LimitExceeded {
                     reason: format!("copy exceeds {} bytes", self.policy.max_copy_bytes),
                 });
@@ -1007,9 +1128,11 @@ impl Agent {
             }
             AgentRequest::ReadText { path, max_bytes } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
-                if path.is_dir() {
+                if !path.is_file() {
+                    // Also rejects FIFOs/devices, whose read could block
+                    // or stream unboundedly past the cap.
                     return Err(AgentError::InvalidInput {
-                        reason: format!("cannot read a directory as text: {}", path.display()),
+                        reason: format!("not a regular file: {}", path.display()),
                     });
                 }
                 let cap = max_bytes
@@ -1028,7 +1151,7 @@ impl Agent {
                 let src = self.resolve_existing(src, Access::ReadOnly)?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "copy")?;
-                self.preflight_copy(&src)?;
+                self.preflight_tree(&src, true)?;
                 Ok(Validated::Copy {
                     src,
                     dest,
@@ -1044,6 +1167,7 @@ impl Agent {
                 self.reject_root_itself(&src, "move")?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "move")?;
+                self.preflight_tree(&src, false)?;
                 Ok(Validated::Move {
                     src,
                     dest,
@@ -1092,6 +1216,7 @@ impl Agent {
                 }
                 let path = self.resolve_existing(path, Access::ReadWrite)?;
                 self.reject_root_itself(&path, "trash")?;
+                self.preflight_tree(&path, false)?;
                 Ok(Validated::Trash { path })
             }
             AgentRequest::Undo => {
@@ -1172,10 +1297,15 @@ impl Agent {
                 limit,
             } => self.run_search(root, &query, include_hidden, limit),
             Validated::ReadText { path, max_bytes } => {
-                let bytes = fs::read(&path)?;
+                // Bounded read: never load more than cap+1 bytes, so a
+                // huge file cannot exhaust memory before truncation.
+                let mut bytes = Vec::new();
+                fs::File::open(&path)?
+                    .take(max_bytes as u64 + 1)
+                    .read_to_end(&mut bytes)?;
                 let truncated = bytes.len() > max_bytes;
-                let text =
-                    String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned();
+                bytes.truncate(max_bytes);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 Ok(AgentResponse::Text {
                     path,
                     text,
@@ -1304,6 +1434,16 @@ impl Agent {
                     Err(_) => continue,
                 };
                 let path = item.path();
+                // A symlink whose target leaves the roots (or is broken)
+                // is invisible to search: returning it would leak the
+                // target's existence, and content-matching it would read
+                // outside file bodies as a match oracle.
+                if meta.file_type().is_symlink() {
+                    match fs::canonicalize(&path) {
+                        Ok(target) if self.access_for(&target).is_some() => {}
+                        _ => continue,
+                    }
+                }
                 let name = item.file_name().to_string_lossy().into_owned();
                 let hidden = name.starts_with('.') && name.len() > 1;
                 // Never descend into symlinked dirs or (unless asked)
@@ -1368,6 +1508,10 @@ impl Agent {
     }
 
     fn move_into_trash(&self, path: &Path) -> AgentResult<PathBuf> {
+        // Re-walk at execution time (undo paths reach here without a
+        // fresh validate): a tree that gained an escaping symlink must
+        // not be copy+deleted into the trash across devices.
+        self.preflight_tree(path, false)?;
         Ok(crate::ops::move_to_trash_in(path, &self.trash_dir)?)
     }
 
@@ -1375,7 +1519,21 @@ impl Agent {
     /// before undo/redo touches it (policy is fixed per session, but
     /// the filesystem may have changed under us).
     fn recheck_writable(&self, path: &Path) -> AgentResult<()> {
-        self.require(path, Access::ReadWrite)
+        // Canonical-aware, not lexical: if a parent component has been
+        // swapped for a symlink escaping the roots since the mutation,
+        // the recorded path now points outside and must be refused.
+        if fs::symlink_metadata(path).is_ok() {
+            let canonical = self.resolve_existing(path, Access::ReadWrite)?;
+            self.reject_root_itself(&canonical, "undo/redo")?;
+            Ok(())
+        } else {
+            // Not-yet-existing destination (or a trash original whose
+            // parent was deleted and will be recreated): resolve the
+            // nearest existing ancestor canonically, so a swapped-in
+            // symlink ancestor still escapes detection.
+            let resolved = resolve_lexical(path)?;
+            self.require(&resolved, Access::ReadWrite)
+        }
     }
 
     fn apply_undo(&self, record: &Record) -> AgentResult<()> {
@@ -1389,6 +1547,7 @@ impl Agent {
             Record::Move { from, to } | Record::Rename { from, to } => {
                 self.recheck_writable(from)?;
                 self.recheck_writable(to)?;
+                self.preflight_tree(to, false)?;
                 move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::CreateDir { path } => {
@@ -1411,6 +1570,10 @@ impl Agent {
                     });
                 }
                 if let Some(parent) = original.parent() {
+                    // Recreated parents must land inside a writable root,
+                    // not through a swapped-in symlink ancestor.
+                    let resolved_parent = resolve_lexical(parent)?;
+                    self.require(&resolved_parent, Access::ReadWrite)?;
                     fs::create_dir_all(parent)?;
                 }
                 move_path(
@@ -1429,12 +1592,17 @@ impl Agent {
         let cancel = AtomicBool::new(false);
         match record {
             Record::Copy { src, dest } => {
+                // Source may have been replaced by an escaping symlink
+                // since the undo; re-validate it like a fresh copy.
+                let src = self.resolve_existing(src, Access::ReadOnly)?;
+                self.preflight_tree(&src, true)?;
                 self.recheck_writable(dest)?;
-                copy_path(src, dest, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+                copy_path(&src, dest, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::Move { from, to } | Record::Rename { from, to } => {
                 self.recheck_writable(from)?;
                 self.recheck_writable(to)?;
+                self.preflight_tree(from, false)?;
                 move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::CreateDir { path } => {
@@ -1443,6 +1611,12 @@ impl Agent {
             }
             Record::Trash { original, trashed } => {
                 self.recheck_writable(original)?;
+                if !trashed.starts_with(&self.trash_dir) {
+                    return Err(AgentError::PermissionDenied {
+                        reason: "trashed path is outside the agent trash".to_string(),
+                    });
+                }
+                self.preflight_tree(original, false)?;
                 move_path(
                     original,
                     trashed,
@@ -1941,6 +2115,179 @@ mod tests {
         ));
         assert!(!f.root.join("tree-copy").exists());
         assert!(!f.outside.join("stolen.txt").exists());
+    }
+
+    #[test]
+    fn trash_and_audit_inside_root_are_rejected_at_construction() {
+        let f = fixture("agent-host-paths");
+        // Trash inside the granted root: agent could reach its own trash.
+        assert!(matches!(
+            Agent::new("a", AgentPolicy::read_write(&f.root), f.root.join("trash")),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        // Audit file inside the root: agent could trash/move its trail.
+        let policy = AgentPolicy::read_write(&f.root).with_audit_file(f.root.join("audit.jsonl"));
+        assert!(matches!(
+            Agent::new("a", policy, &f.trash),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        // Audit parent that does not exist fails fast, not silently.
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_audit_file(f.dir.path().join("missing/audit.jsonl"));
+        assert!(matches!(
+            Agent::new("a", policy, &f.trash),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        // Conflicting duplicate grants for one root are ambiguous.
+        let policy = AgentPolicy::read_write(&f.root).grant(&f.root, Access::ReadOnly);
+        assert!(matches!(
+            Agent::new("a", policy, &f.trash),
+            Err(AgentError::InvalidInput { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_never_returns_or_content_matches_escaping_symlink() {
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-search-symlink");
+        fs::write(f.outside.join("secret.txt"), b"the launch code is crab").unwrap();
+        symlink(f.outside.join("secret.txt"), f.root.join("secret-link.txt")).unwrap();
+        let policy = AgentPolicy::read_write(&f.root).with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        for query in ["content:crab", "secret-link"] {
+            let AgentResponse::SearchResults { entries, .. } = agent
+                .execute(AgentRequest::Search {
+                    root: f.root.clone(),
+                    query: query.into(),
+                    include_hidden: false,
+                    limit: None,
+                })
+                .unwrap()
+            else {
+                panic!("expected search results");
+            };
+            assert!(entries.is_empty(), "query {query} leaked escaping symlink");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_and_trash_of_tree_with_escaping_symlink_are_denied() {
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-move-symlink");
+        fs::write(f.outside.join("secret.txt"), b"s").unwrap();
+        fs::create_dir(f.root.join("tree")).unwrap();
+        fs::write(f.root.join("tree/ok.txt"), b"ok").unwrap();
+        symlink(f.outside.join("secret.txt"), f.root.join("tree/escape.txt")).unwrap();
+        let mut agent = rw_agent(&f);
+        assert!(matches!(
+            agent.execute(AgentRequest::Move {
+                src: f.root.join("tree"),
+                dest: f.root.join("tree-moved"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        assert!(matches!(
+            agent.execute(AgentRequest::Trash {
+                path: f.root.join("tree")
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        assert!(f.root.join("tree/ok.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_and_redo_refuse_swapped_symlink_paths() {
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-undo-swap");
+        fs::create_dir(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("a.txt"), b"data").unwrap();
+        fs::write(f.outside.join("b.txt"), b"sentinel").unwrap();
+        let mut agent = rw_agent(&f);
+        agent
+            .execute(AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("sub/b.txt"),
+                conflict: AgentConflict::Fail,
+            })
+            .unwrap();
+        // Swap the copy's parent for a symlink escaping the root; undo
+        // must not trash the outside file now at that path.
+        fs::rename(f.root.join("sub"), f.root.join("sub-real")).unwrap();
+        symlink(&f.outside, f.root.join("sub")).unwrap();
+        assert!(agent.execute(AgentRequest::Undo).is_err());
+        assert_eq!(fs::read(f.outside.join("b.txt")).unwrap(), b"sentinel");
+        assert!(agent.can_undo(), "failed undo keeps its record");
+
+        // Redo must re-validate the copy source, not copy through a
+        // symlink swapped in after the undo.
+        let f2 = fixture("agent-redo-swap");
+        fs::write(f2.root.join("a.txt"), b"data").unwrap();
+        fs::write(f2.outside.join("secret.txt"), b"s").unwrap();
+        let mut agent = rw_agent(&f2);
+        agent
+            .execute(AgentRequest::Copy {
+                src: f2.root.join("a.txt"),
+                dest: f2.root.join("b.txt"),
+                conflict: AgentConflict::Fail,
+            })
+            .unwrap();
+        agent.execute(AgentRequest::Undo).unwrap();
+        fs::remove_file(f2.root.join("a.txt")).unwrap();
+        symlink(f2.outside.join("secret.txt"), f2.root.join("a.txt")).unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::Redo),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        assert!(!f2.root.join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_conflict_never_writes_through_broken_symlink() {
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-broken-link");
+        fs::write(f.root.join("a.txt"), b"new").unwrap();
+        fs::write(f.root.join("b.txt"), b"old").unwrap();
+        // "b (1).txt" is a broken symlink pointing outside the root.
+        symlink(f.outside.join("evil.txt"), f.root.join("b (1).txt")).unwrap();
+        let mut agent = rw_agent(&f);
+        let AgentResponse::Copied { dest, .. } = agent
+            .execute(AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("b.txt"),
+                conflict: AgentConflict::Rename,
+            })
+            .unwrap()
+        else {
+            panic!("expected copied");
+        };
+        assert_eq!(dest.unwrap().file_name().unwrap(), "b (2).txt");
+        assert!(!f.outside.join("evil.txt").exists());
+    }
+
+    #[test]
+    fn read_text_cap_is_enforced_on_large_file() {
+        let f = fixture("agent-read-cap");
+        fs::write(f.root.join("big.txt"), vec![b'x'; 1 << 20]).unwrap();
+        let policy = AgentPolicy::read_only(&f.root).with_limits(10, 100, 1024, 10, 16);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        let AgentResponse::Text {
+            text, truncated, ..
+        } = agent
+            .execute(AgentRequest::ReadText {
+                path: f.root.join("big.txt"),
+                max_bytes: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected text");
+        };
+        assert_eq!(text.len(), 16);
+        assert!(truncated);
     }
 
     #[test]

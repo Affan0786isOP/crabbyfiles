@@ -1,16 +1,20 @@
 //! Crabby Media — music/video player + library UI on the Crabby UI
 //! engine (own platform/render/text/theme crates, no frameworks).
 //!
-//! Honest P1 scope: library scan, tags, search, playlists, queue,
-//! shuffle/repeat/seek and subtitle selection are real model code
-//! (see the library crate). Audio/video *output* is a labeled stub —
-//! no decoder or device is wired yet, and the transport says so.
-//! With no folder arguments the catalog is built-in demo data and
-//! the title bar labels it "Demo data".
+//! Library scan, tags, search, playlists, queue, shuffle/repeat/
+//! seek and subtitle selection are real model code (see the
+//! library crate). Audio decoding is real for WAV/FLAC (pure Rust)
+//! with ALSA-direct / player-pipe / decode-only output; MP3 is
+//! frame-indexed but not synthesized yet, and video has no codec —
+//! the transport label always says which path is active. With no
+//! folder arguments the catalog is built-in demo data (stub
+//! output) and the title bar labels it "Demo data".
 //!
 //! Usage: crabby-media [folder ...]   (scan real folders)
+//!        crabby-media --probe <file> (decode headlessly, print stats)
 //! Env hooks for screenshots/tests:
 //!   CRABBY_MEDIA_RENDER=/path/out.ppm   headless render, then exit
+//!   CRABBY_MEDIA_RENDER_DELAY_MS=n      let playback advance first
 //!   CRABBY_MEDIA_THEME=light|dark|glass
 //!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent
 
@@ -190,7 +194,11 @@ impl App {
         let mut app = Self {
             library,
             playlists,
-            player: Player::new(now_secs() ^ 0xC0FF_EE15),
+            player: if demo {
+                Player::new(now_secs() ^ 0xC0FF_EE15)
+            } else {
+                Player::with_engine(now_secs() ^ 0xC0FF_EE15)
+            },
             recent: RecentlyPlayed::default(),
             theme,
             view,
@@ -279,7 +287,7 @@ impl App {
                 .play_queue(&self.library, ids, idx, &mut self.recent, now_secs());
             self.selected = Some(id);
             self.status = format!(
-                "Playing (stub output): {}",
+                "Playing: {}",
                 self.library.get(id).map(|t| t.title.as_str()).unwrap_or("")
             );
         }
@@ -796,9 +804,22 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         CRAB,
         Color::WHITE,
     );
+    let (line1, line2, line3) = if app.demo {
+        (
+            "Demo catalog: stub output.",
+            "Open a folder to play",
+            "real WAV/FLAC audio.",
+        )
+    } else {
+        (
+            "WAV/FLAC decode in pure",
+            "Rust; MP3 indexed only.",
+            "Label shows output path.",
+        )
+    };
     text.draw(
         p,
-        "Stub output: no audio",
+        line1,
         card.x() + 12.0,
         card.y() + 52.0,
         12.5,
@@ -806,7 +827,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     );
     text.draw(
         p,
-        "device wired yet. Library,",
+        line2,
         card.x() + 12.0,
         card.y() + 70.0,
         12.5,
@@ -814,7 +835,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     );
     text.draw(
         p,
-        "queue and tags are real.",
+        line3,
         card.x() + 12.0,
         card.y() + 88.0,
         12.5,
@@ -1210,11 +1231,19 @@ fn draw_nowbar(
     };
     text.draw_fit(p, &title, 120.0, h - NOW_H + 48.0, 16.0, 250.0, bar_ink);
     text.draw_fit(p, &artist, 120.0, h - NOW_H + 70.0, 13.0, 250.0, bar_muted);
-    let state_label = match app.player.state {
-        PlaybackState::Playing => "Playing - stub output",
-        PlaybackState::Paused => "Paused - stub output",
-        PlaybackState::Stopped => "Stopped - stub output",
+    let state_word = match app.player.state {
+        PlaybackState::Playing => "Playing",
+        PlaybackState::Paused => "Paused",
+        PlaybackState::Stopped => "Stopped",
     };
+    let state_label = if app.demo {
+        format!("{state_word} - stub output")
+    } else if app.player.output.is_real() {
+        state_word.to_string()
+    } else {
+        format!("{state_word} - decode only")
+    };
+    let state_label = state_label.as_str();
     pill(
         p,
         text,
@@ -1249,18 +1278,53 @@ fn draw_nowbar(
         text.draw(p, "1", cx + 138.0, cy - 8.0, 11.0, CRAB);
     }
 
-    // Progress
+    // Progress: decoded waveform when the engine has one, else a
+    // plain progress track (demo / MP3-indexed / video).
     let prog = progress_rect(w, h);
-    let track_y = prog.y() + 5.0;
-    p.rounded_rect(
-        Rect::new(prog.x(), track_y, prog.width(), 5.0),
-        2.5,
-        bar_muted.with_alpha(90),
-    );
-    if let Some(frac) = app.player.progress(&app.library) {
-        let fill_w = (prog.width() * frac).max(5.0);
-        p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0), 2.5, CRAB);
-        p.circle(Point::new(prog.x() + fill_w, track_y + 2.5), 7.0, CRAB);
+    let frac = app.player.progress(&app.library);
+    match app.player.output.waveform() {
+        Some(peaks) if !peaks.is_empty() => {
+            let mid_y = prog.y() + 7.0;
+            let max_half = 13.0f32;
+            let bar_w = prog.width() / peaks.len() as f32;
+            for (i, (lo, hi)) in peaks.iter().enumerate() {
+                let x = prog.x() + i as f32 * bar_w;
+                let played = frac
+                    .map(|f| (i as f32 / peaks.len() as f32) < f)
+                    .unwrap_or(false);
+                let color = if played {
+                    CRAB
+                } else {
+                    bar_muted.with_alpha(110)
+                };
+                let top = mid_y - hi.clamp(0.0, 1.0) * max_half;
+                let bottom = mid_y - lo.clamp(-1.0, 0.0) * max_half;
+                let height = (bottom - top).max(1.5);
+                p.fill_rect(Rect::new(x, top, (bar_w * 0.7).max(1.0), height), color);
+            }
+            if let Some(f) = frac {
+                let x = prog.x() + prog.width() * f;
+                p.line(
+                    Point::new(x, prog.y() - 6.0),
+                    Point::new(x, prog.y() + 20.0),
+                    2.0,
+                    CRAB,
+                );
+            }
+        }
+        _ => {
+            let track_y = prog.y() + 5.0;
+            p.rounded_rect(
+                Rect::new(prog.x(), track_y, prog.width(), 5.0),
+                2.5,
+                bar_muted.with_alpha(90),
+            );
+            if let Some(frac) = frac {
+                let fill_w = (prog.width() * frac).max(5.0);
+                p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0), 2.5, CRAB);
+                p.circle(Point::new(prog.x() + fill_w, track_y + 2.5), 7.0, CRAB);
+            }
+        }
     }
     text.draw(
         p,
@@ -1315,7 +1379,7 @@ fn draw_nowbar(
     );
     text.draw_fit(
         p,
-        app.player.output.label(),
+        &app.player.output.label(),
         rx,
         h - NOW_H + 98.0,
         11.5,
@@ -1428,7 +1492,107 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Headless decode check: prints codec/format/duration and, for
+/// decodable files, exact decoded frame count + peak/RMS. Exit
+/// code 0 = decoded (or indexed, for MP3), 1 = error.
+fn probe(path: &std::path::Path, dump_pcm: Option<&std::path::Path>) -> i32 {
+    match crabby_media::probe_audio(path) {
+        Ok(info) => {
+            println!(
+                "{}: {} {} Hz {} ch, {} frames, duration {}",
+                path.display(),
+                info.codec,
+                info.format.sample_rate,
+                info.format.channels,
+                info.total_frames
+                    .map(|f| f.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                format_duration(info.duration_secs),
+            );
+            if !info.decodable {
+                println!(
+                    "indexed only: PCM synthesis not implemented for {}",
+                    info.codec
+                );
+                return 0;
+            }
+            match crabby_media::open_decoder(path) {
+                Ok(mut dec) => {
+                    let mut buf: Vec<f32> = Vec::new();
+                    let mut dump: Vec<u8> = Vec::new();
+                    let (mut frames, mut peak, mut sum_sq) = (0u64, 0.0f32, 0.0f64);
+                    loop {
+                        buf.clear();
+                        match dec.read_frames(&mut buf, 16384) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                frames += n as u64;
+                                for &s in &buf {
+                                    peak = peak.max(s.abs());
+                                    sum_sq += (s as f64) * (s as f64);
+                                    if dump_pcm.is_some() {
+                                        dump.extend_from_slice(&s.to_le_bytes());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("decode error after {frames} frames: {e}");
+                                return 1;
+                            }
+                        }
+                    }
+                    let rms = if buf.is_empty() && frames == 0 {
+                        0.0
+                    } else {
+                        (sum_sq / (frames.max(1) * info.format.channels as u64) as f64).sqrt()
+                    };
+                    println!("decoded {frames} frames, peak {peak:.4}, rms {rms:.4}");
+                    if let Some(out) = dump_pcm {
+                        match std::fs::write(out, &dump) {
+                            Ok(()) => println!(
+                                "wrote {} f32le PCM bytes to {}",
+                                dump.len(),
+                                out.display()
+                            ),
+                            Err(e) => {
+                                eprintln!("cannot write {}: {e}", out.display());
+                                return 1;
+                            }
+                        }
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", path.display());
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            1
+        }
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a == "--probe").unwrap_or(false) {
+        match args.get(1) {
+            Some(file) => {
+                let dump = args
+                    .iter()
+                    .position(|a| a == "--dump-pcm")
+                    .and_then(|i| args.get(i + 1))
+                    .map(std::path::Path::new);
+                std::process::exit(probe(std::path::Path::new(file), dump))
+            }
+            None => {
+                eprintln!("usage: crabby-media --probe <file>");
+                std::process::exit(2);
+            }
+        }
+    }
     let view = match std::env::var("CRABBY_MEDIA_VIEW").as_deref() {
         Ok("songs") => View::Songs,
         Ok("videos") => View::Videos,
@@ -1443,11 +1607,26 @@ fn main() {
         Ok("glass") => ThemeKind::Glass,
         _ => ThemeKind::Light,
     };
-    let folders: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    let folders: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     let mut app = App::new(view, kind, &folders);
     let text = Text::load();
 
     if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
+        // Let the engine decode/advance so screenshots show real
+        // position + waveform, not the load instant.
+        if let Ok(ms) = std::env::var("CRABBY_MEDIA_RENDER_DELAY_MS") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                let started = Instant::now();
+                let mut last = Instant::now();
+                while started.elapsed() < Duration::from_millis(ms) {
+                    std::thread::sleep(Duration::from_millis(16));
+                    let dt = last.elapsed().as_secs_f64();
+                    last = Instant::now();
+                    app.player
+                        .tick(&app.library, dt, &mut app.recent, now_secs());
+                }
+            }
+        }
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);

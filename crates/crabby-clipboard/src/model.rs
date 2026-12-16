@@ -247,11 +247,15 @@ pub fn looks_sensitive(text: &str) -> bool {
     if t.contains("-----BEGIN") && t.contains("PRIVATE KEY") {
         return true;
     }
+    // Known token shapes anywhere in the text, not only at the
+    // start: "token is ghp_...", quoted JSON, URLs with embedded
+    // credentials and log lines are common copy sources. The
+    // trailing-length check keeps a bare mention of a prefix
+    // (docs, this comment) from masking.
     for prefix in [
         "ghp_",
         "gho_",
         "github_pat_",
-        "sk-",
         "sk_live_",
         "rk_live_",
         "AKIA",
@@ -262,9 +266,33 @@ pub fn looks_sensitive(text: &str) -> bool {
         "npm_",
         "pypi-",
     ] {
-        if t.starts_with(prefix) && t.len() > prefix.len() + 8 {
+        if let Some(pos) = t.find(prefix) {
+            let rest = &t[pos + prefix.len()..];
+            let token_chars = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count();
+            if token_chars > 8 {
+                return true;
+            }
+        }
+    }
+    // OpenAI-style sk-..., but not the "sk-" inside a word
+    // ("task-force"): require a non-alphanumeric boundary.
+    for (pos, _) in t.match_indices("sk-") {
+        let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let token_chars = t[pos + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .count();
+        if boundary && token_chars > 8 {
             return true;
         }
+    }
+    // Authorization headers and bearer tokens.
+    let lower_early = t.to_ascii_lowercase();
+    if lower_early.contains("bearer ") && t.len() > 24 {
+        return true;
     }
     // JWT: three base64url segments, header starts with eyJ.
     if t.starts_with("eyJ") && t.matches('.').count() == 2 && !t.contains(char::is_whitespace) {
@@ -580,6 +608,21 @@ mod tests {
         assert!(looks_sensitive("api_key = abc123"));
         assert!(!looks_sensitive("hello world this is a normal sentence"));
         assert!(!looks_sensitive("https://example.com/some/long/path/here"));
+        // Embedded tokens (not at offset 0) are still secrets.
+        assert!(looks_sensitive(&format!(
+            "token is {} ok",
+            ["ghp", "_1234567890abcdef"].concat()
+        )));
+        assert!(looks_sensitive(&format!(
+            "{{\"key\": \"{}\"}}",
+            ["sk", "-1234567890abcdef"].concat()
+        )));
+        assert!(looks_sensitive(
+            "Authorization: Bearer abcdefghij0123456789"
+        ));
+        // Bare prefix mentions and words containing sk- are not.
+        assert!(!looks_sensitive("the ghp_ prefix means GitHub token"));
+        assert!(!looks_sensitive("task-force meeting notes for Friday"));
         let mut h = History::default();
         h.add("ghp_1234567890abcdefghij", Source::Captured, 100);
         let entry = &h.entries[0];

@@ -1,0 +1,560 @@
+//! Semantic agent API: a UI-free facade over an open document
+//! for agents and automation, following the suite pattern
+//! (crabby-paint / crabby-clipboard): explicit permissions,
+//! confirmation for destructive/file-writing control actions,
+//! and an audit entry for every control attempt and text read.
+//!
+//! Privacy/safety shape:
+//! - Default is read-only metadata (title/pages/outline).
+//!   Extracted page text and search snippets are document
+//!   content, so they need the separate `can_read_text` grant
+//!   and every such read is audited (query length only, never
+//!   the query or the text itself).
+//! - The PDF file itself is never written. The only file write
+//!   is the annotation sidecar, only to the path the host
+//!   configured at construction (the agent cannot choose an
+//!   arbitrary output path), behind control + confirmation.
+//! - Annotation note text never appears in audit details.
+//!
+//! Library facade only, not a network service / MCP endpoint;
+//! see README. A future MCP transport must authenticate the
+//! caller and map tools onto these methods, not bypass them.
+
+use std::path::PathBuf;
+
+use crate::annotations::{AnnotationStore, HighlightColor, PageRect};
+use crate::document::Document;
+use crate::search::{find_all, SearchHit, SearchOptions};
+use crate::view::ViewState;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    pub can_read: bool,
+    /// Read extracted page text / search snippets. Separate
+    /// from can_read; every such read is audited.
+    pub can_read_text: bool,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_read_text: false,
+            can_control: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentInfo {
+    pub title: String,
+    pub author: Option<String>,
+    pub page_count: usize,
+    pub current_page: usize,
+    pub summary: String,
+    pub searchable_pages: usize,
+    pub annotation_count: usize,
+}
+
+pub struct AgentApi {
+    pub document: Document,
+    pub view: ViewState,
+    pub annotations: AnnotationStore,
+    /// Host-configured sidecar path; `None` = annotations stay
+    /// in memory and `save_annotations` is refused.
+    sidecar: Option<PathBuf>,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(
+        document: Document,
+        annotations: AnnotationStore,
+        sidecar: Option<PathBuf>,
+        permissions: AgentPermissions,
+    ) -> Self {
+        let view = ViewState::new(document.page_count());
+        Self {
+            document,
+            view,
+            annotations,
+            sidecar,
+            permissions,
+            audit: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    pub fn info(&self) -> Result<DocumentInfo, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the document".into());
+        }
+        Ok(DocumentInfo {
+            title: self.document.title.clone(),
+            author: self.document.author.clone(),
+            page_count: self.document.page_count(),
+            current_page: self.view.page,
+            summary: self.document.summary(),
+            searchable_pages: self.document.searchable_pages(),
+            annotation_count: self.annotations.items.len(),
+        })
+    }
+
+    /// Search extracted text. Needs `can_read_text`; audited
+    /// with hit count and query length, never the query text.
+    pub fn search(&mut self, query: &str, now: i64) -> Result<Vec<SearchHit>, String> {
+        if !self.permissions.can_read_text {
+            self.log(
+                now,
+                "search",
+                "refused: can_read_text not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: document text needs can_read_text".into());
+        }
+        if query.is_empty() || query.chars().count() > 200 {
+            self.log(
+                now,
+                "search",
+                "refused: bad query length".into(),
+                false,
+                "no state changed",
+            );
+            return Err("query must be 1..=200 chars".into());
+        }
+        let mut hits = find_all(self.document.page_texts(), query, SearchOptions::default());
+        let total = hits.len();
+        hits.truncate(200);
+        self.log(
+            now,
+            "search",
+            format!(
+                "query {} chars, {total} hits ({} returned)",
+                query.chars().count(),
+                hits.len()
+            ),
+            true,
+            "document text was disclosed to the agent",
+        );
+        Ok(hits)
+    }
+
+    /// One page of extracted text, capped. Needs
+    /// `can_read_text`; audited.
+    pub fn page_text(&mut self, page: usize, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read_text {
+            self.log(
+                now,
+                "page_text",
+                "refused: can_read_text not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: document text needs can_read_text".into());
+        }
+        if page >= self.document.page_count() {
+            self.log(
+                now,
+                "page_text",
+                format!("page {page} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("page {page} out of range"));
+        }
+        let text: String = self.document.page_text(page).chars().take(20_000).collect();
+        self.log(
+            now,
+            "page_text",
+            format!("page {page}, {} chars", text.chars().count()),
+            true,
+            "document text was disclosed to the agent",
+        );
+        Ok(text)
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let read_reason = if self.permissions.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let control_reason = if !self.permissions.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation: confirmation,
+            reason,
+        };
+        vec![
+            mk(
+                "info",
+                "Title/pages/annotation count",
+                self.permissions.can_read,
+                false,
+                read_reason,
+            ),
+            mk(
+                "search",
+                "Search extracted text (audited)",
+                self.permissions.can_read_text,
+                false,
+                if self.permissions.can_read_text {
+                    "allowed, audited".into()
+                } else {
+                    "permission denied: needs can_read_text".into()
+                },
+            ),
+            mk(
+                "page_text",
+                "Read one page of extracted text (audited)",
+                self.permissions.can_read_text,
+                false,
+                if self.permissions.can_read_text {
+                    "allowed, audited".into()
+                } else {
+                    "permission denied: needs can_read_text".into()
+                },
+            ),
+            mk(
+                "goto_page",
+                "Navigate the view",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "add_note",
+                "Add a sticky note annotation",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "remove_annotation",
+                "Delete an annotation",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "clear_annotations",
+                "Delete all annotations",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "save_annotations",
+                "Write the annotation sidecar file",
+                self.permissions.can_control && self.sidecar.is_some(),
+                self.permissions.require_confirmation,
+                if self.sidecar.is_none() {
+                    "no sidecar configured by host".into()
+                } else {
+                    control_reason
+                },
+            ),
+        ]
+    }
+
+    fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    fn gate_control(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        Ok(())
+    }
+
+    pub fn goto_page(&mut self, page: usize, now: i64) -> Result<(), String> {
+        self.gate_control("goto_page", now)?;
+        if page < self.document.page_count() {
+            self.view.goto(page);
+            self.log(
+                now,
+                "goto_page",
+                format!("page {page}"),
+                true,
+                "navigate back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "goto_page",
+                format!("page {page} out of range"),
+                false,
+                "no state changed",
+            );
+            Err(format!("page {page} out of range"))
+        }
+    }
+
+    /// Add a note. Audit records page + length, never the text.
+    pub fn add_note(&mut self, page: usize, text: &str, now: i64) -> Result<u64, String> {
+        self.gate_control("add_note", now)?;
+        if page >= self.document.page_count() {
+            self.log(
+                now,
+                "add_note",
+                format!("page {page} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("page {page} out of range"));
+        }
+        if text.is_empty() || text.chars().count() > 4_000 {
+            self.log(
+                now,
+                "add_note",
+                "refused: bad note length".into(),
+                false,
+                "no state changed",
+            );
+            return Err("note must be 1..=4000 chars".into());
+        }
+        let id = self
+            .annotations
+            .add_note(page, (36.0, 36.0), text.to_string(), now.max(0) as u64);
+        self.log(
+            now,
+            "add_note",
+            format!(
+                "annotation {id} on page {page}, {} chars",
+                text.chars().count()
+            ),
+            true,
+            "remove_annotation to undo",
+        );
+        Ok(id)
+    }
+
+    pub fn add_highlight(&mut self, page: usize, rect: PageRect, now: i64) -> Result<u64, String> {
+        self.gate_control("add_highlight", now)?;
+        if page >= self.document.page_count() {
+            self.log(
+                now,
+                "add_highlight",
+                format!("page {page} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("page {page} out of range"));
+        }
+        let id = self.annotations.add_highlight(
+            page,
+            vec![rect],
+            HighlightColor::Yellow,
+            None,
+            now.max(0) as u64,
+        );
+        self.log(
+            now,
+            "add_highlight",
+            format!("annotation {id} on page {page}"),
+            true,
+            "remove_annotation to undo",
+        );
+        Ok(id)
+    }
+
+    pub fn remove_annotation(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("remove_annotation", confirmed, now)?;
+        if self.annotations.remove(id) {
+            self.log(
+                now,
+                "remove_annotation",
+                format!("annotation {id}"),
+                true,
+                "annotation cannot be restored unless the sidecar was saved earlier",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "remove_annotation",
+                format!("no annotation {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no annotation with id {id}"))
+        }
+    }
+
+    pub fn clear_annotations(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate("clear_annotations", confirmed, now)?;
+        let n = self.annotations.items.len();
+        self.annotations.items.clear();
+        self.log(
+            now,
+            "clear_annotations",
+            format!("removed {n}"),
+            true,
+            "annotations cannot be restored unless the sidecar was saved earlier",
+        );
+        Ok(n)
+    }
+
+    /// Write the sidecar to the host-configured path only.
+    /// The PDF itself is never modified.
+    pub fn save_annotations(&mut self, confirmed: bool, now: i64) -> Result<PathBuf, String> {
+        self.gate("save_annotations", confirmed, now)?;
+        let Some(sidecar) = self.sidecar.clone() else {
+            self.log(
+                now,
+                "save_annotations",
+                "refused: no sidecar configured".into(),
+                false,
+                "no file written",
+            );
+            return Err("no annotation sidecar configured by host".into());
+        };
+        match self.annotations.save(&sidecar, &self.document.title) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "save_annotations",
+                    format!("wrote {}", sidecar.display()),
+                    true,
+                    "delete the sidecar to undo; PDF was not modified",
+                );
+                Ok(sidecar)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "save_annotations",
+                    format!("{}: {e}", sidecar.display()),
+                    false,
+                    "no file written",
+                );
+                Err(format!("cannot write {}: {e}", sidecar.display()))
+            }
+        }
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_needs_separate_grant_and_is_audited() {
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions::default(),
+        );
+        assert_eq!(api.info().unwrap().page_count, 3);
+        assert!(api.search("crabby", 100).is_err());
+        assert!(api.page_text(0, 101).is_err());
+        assert!(api.add_note(0, "hi", 102).is_err());
+        assert_eq!(api.audit().len(), 3);
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn control_flow_and_sidecar_save() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-agent-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_text: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            Some(sidecar.clone()),
+            perms,
+        );
+        let _ = api.search("the", 200).unwrap();
+        assert!(api.audit().last().unwrap().detail.contains("hits"));
+        let id = api.add_note(0, "secret note text", 201).unwrap();
+        // Note text never lands in the audit trail.
+        assert!(!api.audit().last().unwrap().detail.contains("secret"));
+        assert!(api.save_annotations(false, 202).is_err());
+        api.save_annotations(true, 203).unwrap();
+        assert!(sidecar.exists());
+        assert!(api.remove_annotation(id, false, 204).is_err());
+        api.remove_annotation(id, true, 205).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

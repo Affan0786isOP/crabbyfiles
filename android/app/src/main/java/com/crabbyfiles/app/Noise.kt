@@ -17,6 +17,14 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
+ * STALE — protocol v2. The desktop core moved to v3 (SPAKE2-style
+ * PAKE over ristretto255 before the Noise handshake; see
+ * `crates/core/src/nearby.rs` module docs and `docs/ANDROID.md`)
+ * and rejects v2 peers. This file cannot pair with current
+ * desktop builds until the PAKE is ported with a vetted
+ * ristretto255 implementation; do not hand-roll the group
+ * arithmetic here.
+ *
  * Noise-style XXpsk0 handshake, ported 1:1 from
  * `crates/core/src/nearby.rs` (`SymmetricState`,
  * `initiator_handshake`, `responder_handshake`):

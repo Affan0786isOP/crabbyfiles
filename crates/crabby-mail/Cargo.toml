@@ -3,7 +3,7 @@ name = "crabby-mail"
 version = "0.1.3"
 edition = "2021"
 license = "MIT"
-description = "Crabby Mail: local-first mail client core and three-pane UI on the Crabby UI engine (IMAP/SMTP sync stubbed)"
+description = "Crabby Mail: local-first mail client core and three-pane UI on the Crabby UI engine (IMAP/SMTP over TLS, offline outbox queue)"
 
 [[bin]]
 name = "crabby-mail"

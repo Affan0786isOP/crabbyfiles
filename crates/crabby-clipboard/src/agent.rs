@@ -4,10 +4,13 @@
 //! confirmation for destructive control actions, and an audit
 //! entry for every control attempt and sensitive read.
 //!
-//! Privacy: sensitive entries are masked in list/search
-//! results unless the caller holds the separate
-//! `can_read_sensitive` permission, and reading one is always
-//! audited. Library facade only, not a network service.
+//! Privacy: sensitive entries are ALWAYS masked in list/search
+//! results, even for callers holding `can_read_sensitive`;
+//! the only reveal path is `get`, which requires that separate
+//! permission and is always audited. (Previously `list`
+//! unmasked for sensitive-permitted callers with no audit
+//! entry, bypassing that guarantee.) Library facade only,
+//! not a network service.
 
 use crate::model::{masked_preview, AddOutcome, Entry, History, Source};
 
@@ -50,9 +53,10 @@ pub struct ActionInfo {
     pub reason: String,
 }
 
-/// What an agent sees of an entry. `text` is the full content
-/// only when the entry is not sensitive or the caller may read
-/// sensitive entries; otherwise it is the masked preview.
+/// What an agent sees of an entry. In list/search `text` is
+/// the masked preview for sensitive entries regardless of
+/// permissions; only an audited `get` returns full sensitive
+/// content.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntryView {
     pub id: u64,
@@ -88,8 +92,10 @@ impl AgentApi {
         });
     }
 
+    /// List/search view: sensitive entries are masked
+    /// unconditionally; see module docs.
     fn view(&self, entry: &Entry) -> EntryView {
-        let text = if entry.sensitive && !self.permissions.can_read_sensitive {
+        let text = if entry.sensitive {
             masked_preview(&entry.text)
         } else {
             entry.text.clone()
@@ -158,7 +164,12 @@ impl AgentApi {
                 "content was disclosed; rotate the secret if this was unexpected",
             );
         }
-        Ok(self.view(&entry))
+        let mut view = self.view(&entry);
+        if entry.sensitive {
+            // Permitted + audited above; this is the sole reveal.
+            view.text = entry.text.clone();
+        }
+        Ok(view)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -188,7 +199,7 @@ impl AgentApi {
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: if self.permissions.can_read_sensitive {
-                    "allowed, sensitive reads audited".into()
+                    "allowed, sensitive reads via get only and audited".into()
                 } else {
                     "allowed for non-sensitive; sensitive refused".into()
                 },
@@ -342,6 +353,26 @@ mod tests {
         // Control refused.
         assert!(api.add("hello", 101).is_err());
         assert!(api.clear_unpinned(true, 102).is_err());
+    }
+
+    #[test]
+    fn list_never_unmasks_even_with_sensitive_permission() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(demo_history(1_797_372_330), perms);
+        let list = api.list("").unwrap();
+        let sensitive = list.iter().find(|e| e.sensitive).unwrap();
+        assert!(sensitive.text.contains("hidden"));
+        assert!(!sensitive.text.contains("ghp_"));
+        // Listing disclosed nothing, so nothing to audit; the
+        // audited get is the only reveal.
+        assert!(api.audit().is_empty());
+        assert!(api.get(sensitive.id, 300).unwrap().text.contains("ghp_"));
+        assert_eq!(api.audit().len(), 1);
     }
 
     #[test]

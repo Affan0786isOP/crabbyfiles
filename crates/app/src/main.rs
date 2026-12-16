@@ -3448,6 +3448,10 @@ impl App {
                 Key::Enter => Some(MenuKey::Enter),
                 Key::Space => Some(MenuKey::Space),
                 Key::Escape => Some(MenuKey::Escape),
+                // Tab moves through the menu instead of falling
+                // through to focus traversal behind it.
+                Key::Tab if mods.shift => Some(MenuKey::Up),
+                Key::Tab => Some(MenuKey::Down),
                 _ => None,
             };
             if let Some(mk) = mk {
@@ -4205,13 +4209,15 @@ fn main() {
     // Logical size above; framebuffer/scene are device pixels.
     let mut scale = ScaleFactor::new(window.scale_factor());
     let mut phys = scale.physical_size(width, height);
-    // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
-    // a11y bus from a background thread. Graceful when no bus/registry
-    // exists; CRABBY_A11Y_DISABLE=1 opts out entirely.
+    // Accessibility bridges over one shared tree + command queue:
+    // AT-SPI (Unix, background thread), UIA (Windows, WM_GETOBJECT
+    // handler), NSAccessibility (macOS, element tree on the
+    // content view). Graceful when no AT is present;
+    // CRABBY_A11Y_DISABLE=1 opts out entirely.
+    let a11y_enabled = std::env::var_os("CRABBY_A11Y_DISABLE").is_none();
+    let a11y_shared = ui::A11yShared::new();
     #[cfg(unix)]
-    let a11y_shared = ui::atspi_server::SharedTree::new();
-    #[cfg(unix)]
-    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+    let _a11y_server = if a11y_enabled {
         Some(ui::atspi_server::spawn(
             ui::atspi_server::AtspiConfig::from_env("CrabbyFiles"),
             a11y_shared.clone(),
@@ -4219,6 +4225,35 @@ fn main() {
     } else {
         None
     };
+    if a11y_enabled {
+        // Publish an initial tree so bridges answer before the
+        // first redraw, then register the platform bridge.
+        a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
+        #[cfg(windows)]
+        {
+            let shared = a11y_shared.clone();
+            window.set_get_object_handler(Some(std::sync::Arc::new(
+                move |hwnd, w_param, l_param| {
+                    ui::uia::handle_get_object(&shared, hwnd, w_param, l_param)
+                },
+            )));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let mut a11y_ns_bridge = if a11y_enabled {
+        let view = match window.native_handle() {
+            Some(platform::NativeHandle::Cocoa { ns_view, .. }) => ns_view as usize,
+            _ => 0,
+        };
+        Some(ui::ns_accessibility::NsA11yBridge::install(
+            view,
+            a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut a11y_last_focused: Option<String> = None;
     if std::env::var_os("CRABBY_A11Y_DUMP").is_some() {
         print!(
             "{}",
@@ -4242,8 +4277,6 @@ fn main() {
         (0u64, Duration::ZERO, Duration::ZERO, 0f64);
     let (mut perf_quads, mut perf_upload) = (0u64, 0u64);
     let mut last_session_save = Instant::now() - Duration::from_secs(2);
-    #[cfg(unix)]
-    let a11y_enabled = std::env::var_os("CRABBY_A11Y_DISABLE").is_none();
     app.sync_window_title(&mut *window);
     'outer: loop {
         // Coalesce queued events (key repeat / wheel floods) so one
@@ -4471,10 +4504,52 @@ fn main() {
         }
         // Folder/tab may have changed above; deduped inside.
         app.sync_window_title(&mut *window);
+        // Assistive-technology commands (AT-SPI Action/Text/Value/
+        // Selection, UIA patterns, NSAccessibility press) apply on
+        // the UI thread through the keyboard paths.
+        if a11y_enabled {
+            for command in a11y_shared.drain_commands() {
+                if app.apply_a11y_command(&command, width as f32, height as f32, &mut *window) {
+                    dirty = true;
+                }
+            }
+        }
         if dirty {
-            #[cfg(unix)]
             if a11y_enabled {
-                a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
+                let tree = app.build_a11y_tree(width as f32, height as f32);
+                #[cfg(windows)]
+                {
+                    fn deepest_focused_id(node: &ui::A11yNode) -> Option<String> {
+                        for child in &node.children {
+                            if let Some(found) = deepest_focused_id(child) {
+                                return Some(found);
+                            }
+                        }
+                        if node.state.focused {
+                            node.action_id.clone()
+                        } else {
+                            None
+                        }
+                    }
+                    let focused = deepest_focused_id(&tree);
+                    if focused != a11y_last_focused {
+                        a11y_last_focused = focused;
+                        let hwnd = match window.native_handle() {
+                            Some(platform::NativeHandle::Win32 { hwnd, .. }) => hwnd as isize,
+                            _ => 0,
+                        };
+                        a11y_shared.set(tree);
+                        ui::uia::notify_focus_changed(&a11y_shared, hwnd);
+                    } else {
+                        a11y_shared.set(tree);
+                    }
+                }
+                #[cfg(not(windows))]
+                a11y_shared.set(tree);
+                #[cfg(target_os = "macos")]
+                if let Some(bridge) = &mut a11y_ns_bridge {
+                    bridge.update();
+                }
             }
             app.win_w = width as f32;
             let draw_start = Instant::now();

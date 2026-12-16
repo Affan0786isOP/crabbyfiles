@@ -13,8 +13,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y libx11-dev
-      - name: Build CrabbyFiles (release)
-        run: cargo build --release -p crabbyfiles -p crabby-shell
+      - name: Validate distro profile
+        run: sh packaging/distro/validate-distro.sh
+      - name: Build Crabby suite (release)
+        run: |
+          PKGS=$(awk -F'|' '$1 !~ /^#/ && NF {printf " -p %s", $1}' packaging/distro/suite-apps.tsv)
+          echo "building:$PKGS"
+          cargo build --release $PKGS
       - name: Build ISO in Debian container
         run: |
           docker run --privileged --rm -v "$PWD:/work" -w /work \

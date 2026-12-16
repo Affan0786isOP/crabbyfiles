@@ -9,7 +9,11 @@
 //! * `example.com`, `sub.example.co.uk/path`, `localhost:8080`,
 //!   `127.0.0.1:3000` are URLs (https, except localhost/IPs: http).
 //! * Anything with spaces, or a single word, is a search.
-//! * `javascript:` / `data:` typed into the bar are refused, not run.
+//! * `javascript:` typed into the bar is refused, not run.
+//! * `data:text/html,...` / `data:text/plain,...` typed by the user
+//!   are allowed (the engine renders them); page links to `data:`
+//!   are refused by the shell, and other data types are refused.
+//! * Absolute local paths (`/home/user/page.html`) become file://.
 
 /// Pages the browser shell itself renders. These are real UI, not
 /// web content; there is no web engine behind external URLs yet.
@@ -114,8 +118,18 @@ impl ParsedUrl {
 pub enum Address {
     Internal(InternalPage),
     Web(ParsedUrl),
-    Search { query: String, url: ParsedUrl },
-    Invalid { input: String, reason: String },
+    /// User-typed `data:text/html|text/plain,...` URL.
+    Data {
+        url: String,
+    },
+    Search {
+        query: String,
+        url: ParsedUrl,
+    },
+    Invalid {
+        input: String,
+        reason: String,
+    },
 }
 
 impl Address {
@@ -124,6 +138,7 @@ impl Address {
         match self {
             Address::Internal(p) => Some(p.url().to_string()),
             Address::Web(u) => Some(u.display()),
+            Address::Data { url } => Some(url.clone()),
             Address::Search { url, .. } => Some(url.display()),
             Address::Invalid { .. } => None,
         }
@@ -132,6 +147,7 @@ impl Address {
         match self {
             Address::Internal(p) => p.title().to_string(),
             Address::Web(u) => u.host_label().to_string(),
+            Address::Data { .. } => "Data page".to_string(),
             Address::Search { query, .. } => format!("{query} - Search"),
             Address::Invalid { input, .. } => input.clone(),
         }
@@ -363,18 +379,42 @@ pub fn parse_address(input: &str, engine: SearchEngine) -> Address {
             },
         };
     }
-    // Refuse script/data URLs typed or pasted into the bar.
-    for bad in ["javascript:", "data:", "vbscript:"] {
+    // Refuse script URLs typed or pasted into the bar.
+    for bad in ["javascript:", "vbscript:"] {
         if lower.starts_with(bad) {
             return Address::Invalid {
                 input: input.to_string(),
-                reason: "Script and data URLs cannot be opened from the address bar".into(),
+                reason: "Script URLs cannot be opened from the address bar".into(),
             };
+        }
+    }
+    if lower.starts_with("data:") {
+        let meta = lower[5..].split(',').next().unwrap_or("");
+        let mime = meta.split(';').next().unwrap_or("").trim();
+        return if matches!(
+            mime,
+            "" | "text/html" | "text/plain" | "application/xhtml+xml"
+        ) {
+            Address::Data {
+                url: input.to_string(),
+            }
+        } else {
+            Address::Invalid {
+                input: input.to_string(),
+                reason: format!("data:{mime} cannot be rendered; only text/html and text/plain"),
+            }
+        };
+    }
+    // Absolute local path -> file:// (spaces percent-encoded).
+    if input.starts_with('/') {
+        let encoded = input.replace(' ', "%20");
+        if let Some(url) = parse_absolute(&format!("file://{encoded}")) {
+            return Address::Web(url);
         }
     }
     if input.contains("://") {
         return match parse_absolute(input) {
-            Some(url) if matches!(url.scheme.as_str(), "http" | "https" | "file" | "ftp") => {
+            Some(url) if matches!(url.scheme.as_str(), "http" | "https" | "file") => {
                 Address::Web(url)
             }
             Some(url) => Address::Invalid {
@@ -515,7 +555,11 @@ mod tests {
 
     #[test]
     fn dangerous_schemes_refused() {
-        for bad in ["javascript:alert(1)", "data:text/html,hi", "vbscript:x"] {
+        for bad in [
+            "javascript:alert(1)",
+            "data:image/png;base64,xx",
+            "vbscript:x",
+        ] {
             assert!(
                 matches!(
                     parse_address(bad, SearchEngine::DuckDuckGo),
@@ -528,6 +572,18 @@ mod tests {
             parse_address("chrome://settings", SearchEngine::DuckDuckGo),
             Address::Invalid { .. }
         ));
+    }
+
+    #[test]
+    fn data_and_file_paths_from_address_bar() {
+        assert!(matches!(
+            parse_address("data:text/html,<h1>Hi</h1>", SearchEngine::DuckDuckGo),
+            Address::Data { .. }
+        ));
+        assert_eq!(
+            web("/home/user/my page.html").display(),
+            "file:///home/user/my%20page.html"
+        );
     }
 
     #[test]

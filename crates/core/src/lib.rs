@@ -25,9 +25,9 @@
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
 //! - [`rar`]: RAR5 reader (stored entries; compressed entries list
 //!   only, RAR4/encrypted/split are honest `Unsupported`)
-//! - [`nearby`]: nearby sharing (identity, mDNS, Noise-style XXpsk0
-//!   encrypted TCP transfer, PIN as PSK, trusted-device TOFU store,
-//!   pause/resume/cancel transfer control)
+//! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
+//!   + Noise-style XXpsk0 encrypted TCP transfer, trusted-device
+//!   TOFU store, pause/resume/cancel transfer control)
 //! - [`qr`]: QR Code generation from scratch (byte mode, ECC M, v1-10)
 //! - [`loader`]: background directory loading over a channel
 //! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview

@@ -1,0 +1,830 @@
+//! Semantic agent API: a UI-free facade over the gallery and
+//! view state for agents and automation, following the suite
+//! pattern (crabby-clock / crabby-clipboard / crabby-notes):
+//! explicit permissions, confirmation for state-changing
+//! control actions, and an audit entry for every control
+//! attempt and every sensitive read, allowed or refused.
+//!
+//! Privacy: gallery metadata (file names, sizes, position,
+//! view transform) needs only `can_read`. EXIF is the
+//! sensitive surface — camera serials, timestamps, artist and
+//! description fields — so it needs the separate default-off
+//! `can_read_exif` grant and every EXIF read is audited with
+//! the file name and field count only, never field values.
+//! GPS coordinates are more sensitive still: the `GPS` field
+//! is withheld unless the caller also holds the separate
+//! default-off `can_read_location` grant.
+//!
+//! Control (`can_control`) is navigation and view state only:
+//! next/previous/select, view rotation, scale, fit mode and
+//! the slideshow flag the host window applies. Rotation is
+//! view-only and never writes the file. Opening a gallery
+//! scans the filesystem, so it always confirms. There is no
+//! delete/trash, rename/move, edit/crop, clipboard, wallpaper
+//! or share verb, and no pixel/OCR read: the facade does not
+//! expose image contents.
+//!
+//! Library facade only, not a network service or MCP endpoint.
+
+use crate::exif::{format_name, parse_exif_fields, Fields};
+use crate::gallery::{scan_gallery, Gallery};
+use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
+use std::io::Read;
+use std::path::Path;
+
+/// Cap on gallery entries returned by one list read.
+pub const MAX_RESULTS: usize = 200;
+/// Cap on paths held from one gallery scan.
+pub const MAX_GALLERY: usize = 5000;
+/// EXIF lives in file headers; only this prefix is read.
+pub const MAX_EXIF_PREFIX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    /// Gallery metadata and view state.
+    pub can_read: bool,
+    /// EXIF fields (except GPS). Separate from `can_read` on
+    /// purpose; every EXIF read is audited.
+    pub can_read_exif: bool,
+    /// The GPS field inside EXIF. Separate from
+    /// `can_read_exif`; both grants are needed for coordinates.
+    pub can_read_location: bool,
+    /// Navigation, view transform, slideshow flag, open gallery.
+    pub can_control: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_read_exif: false,
+            can_read_location: false,
+            can_control: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageSummary {
+    pub index: usize,
+    pub current: bool,
+    pub name: String,
+    pub path: String,
+    /// Lowercase extension, empty when none.
+    pub extension: String,
+    /// File size when the path is a readable file.
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewState {
+    pub index: usize,
+    pub total: usize,
+    pub current_name: String,
+    pub scale: f32,
+    pub rotation_degrees: u16,
+    pub fit_mode: bool,
+    pub slideshow: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExifReport {
+    pub name: String,
+    /// Container format from magic bytes (JPEG, PNG, ...).
+    pub format: &'static str,
+    pub size_bytes: Option<u64>,
+    /// Label/value fields; GPS present only with the location
+    /// grant.
+    pub fields: Fields,
+    /// True when a GPS field existed but was withheld.
+    pub location_withheld: bool,
+}
+
+pub struct AgentApi {
+    pub gallery: Gallery,
+    pub transform: ViewTransform,
+    pub fit_mode: bool,
+    pub slideshow: bool,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(gallery: Gallery, permissions: AgentPermissions) -> Self {
+        Self {
+            gallery,
+            transform: ViewTransform::default(),
+            fit_mode: true,
+            slideshow: false,
+            permissions,
+            audit: Vec::new(),
+        }
+    }
+
+    pub fn empty(permissions: AgentPermissions) -> Self {
+        Self::new(Gallery::default(), permissions)
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn read_gate(&self) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            Err("permission denied: agent may not read gallery state".into())
+        }
+    }
+
+    fn summary(&self, index: usize, path: &Path) -> ImageSummary {
+        ImageSummary {
+            index,
+            current: index == self.gallery.index && !self.gallery.is_empty(),
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: path.display().to_string(),
+            extension: path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default(),
+            size_bytes: std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len()),
+        }
+    }
+
+    pub fn list_images(&self, limit: usize) -> Result<Vec<ImageSummary>, String> {
+        self.read_gate()?;
+        Ok(self
+            .gallery
+            .paths
+            .iter()
+            .take(limit.clamp(1, MAX_RESULTS))
+            .enumerate()
+            .map(|(i, p)| self.summary(i, p))
+            .collect())
+    }
+
+    pub fn view_state(&self) -> Result<ViewState, String> {
+        self.read_gate()?;
+        Ok(ViewState {
+            index: self.gallery.index,
+            total: self.gallery.len(),
+            current_name: self
+                .gallery
+                .current()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            scale: self.transform.scale,
+            rotation_degrees: match self.transform.rotation {
+                Rotation::Deg0 => 0,
+                Rotation::Deg90 => 90,
+                Rotation::Deg180 => 180,
+                Rotation::Deg270 => 270,
+            },
+            fit_mode: self.fit_mode,
+            slideshow: self.slideshow,
+        })
+    }
+
+    /// Read EXIF for one image (`None` = current). Sensitive:
+    /// needs `can_read_exif`, audited either way; GPS also
+    /// needs `can_read_location`. Audit detail carries the
+    /// file name and field count, never values.
+    pub fn read_exif(&mut self, index: Option<usize>, now: i64) -> Result<ExifReport, String> {
+        let index = index.unwrap_or(self.gallery.index);
+        if !self.permissions.can_read_exif {
+            self.log(
+                now,
+                "read_exif",
+                format!("refused EXIF read of image {index}: no EXIF permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read EXIF".into());
+        }
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                "read_exif",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no image with index {index}"));
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut prefix = Vec::new();
+        let read = std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_EXIF_PREFIX_BYTES).read_to_end(&mut prefix));
+        if let Err(e) = read {
+            self.log(
+                now,
+                "read_exif",
+                format!("EXIF read of {name:?} failed"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("cannot read {}: {e}", path.display()));
+        }
+        let mut fields = parse_exif_fields(&prefix);
+        let has_gps = fields.iter().any(|(label, _)| label == "GPS");
+        let location_withheld = has_gps && !self.permissions.can_read_location;
+        if location_withheld {
+            fields.retain(|(label, _)| label != "GPS");
+        }
+        let report = ExifReport {
+            name: name.clone(),
+            format: format_name(&prefix),
+            size_bytes: std::fs::metadata(&path).ok().map(|m| m.len()),
+            fields,
+            location_withheld,
+        };
+        self.log(
+            now,
+            "read_exif",
+            format!(
+                "read EXIF of {name:?} ({} fields, location_withheld={location_withheld})",
+                report.fields.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let p = self.permissions;
+        let read_reason = if p.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let exif_reason = if p.can_read_exif {
+            if p.can_read_location {
+                "allowed including GPS; every EXIF read is audited".to_string()
+            } else {
+                "allowed except GPS (needs its own grant); audited".to_string()
+            }
+        } else {
+            "permission denied: EXIF needs its own grant".to_string()
+        };
+        let control_reason = if !p.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if p.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation,
+            reason,
+        };
+        vec![
+            info(
+                "list_images",
+                "List gallery image metadata",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "view_state",
+                "Current index, scale, rotation, fit/slideshow",
+                p.can_read,
+                false,
+                read_reason,
+            ),
+            info(
+                "read_exif",
+                "Read EXIF fields (audited; GPS needs location grant)",
+                p.can_read_exif,
+                false,
+                exif_reason,
+            ),
+            info(
+                "next_image",
+                "Advance to the next image (wraps)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "previous_image",
+                "Go to the previous image (wraps)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "select_image",
+                "Select an image by index",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "rotate_view",
+                "Rotate the view 90 degrees (never writes the file)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_scale",
+                "Set view scale (1.0 = 100%)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_fit_mode",
+                "Fit whole image / actual size mode",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_slideshow",
+                "Start/stop slideshow (host window applies it)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "open_gallery",
+                "Open a photo/folder as the gallery (scans the filesystem)",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason
+                },
+            ),
+            info(
+                "delete_image",
+                "Delete/trash the current image",
+                false,
+                false,
+                "not available to agents: file deletion is user-only".into(),
+            ),
+            info(
+                "rename_image",
+                "Rename/move an image file",
+                false,
+                false,
+                "not available to agents: file moves are user-only".into(),
+            ),
+            info(
+                "edit_image",
+                "Crop/filter/save a rotated copy",
+                false,
+                false,
+                "not available to agents: no image-editing machinery; rotation is view-only".into(),
+            ),
+            info(
+                "copy_to_clipboard",
+                "Copy image/path to the clipboard",
+                false,
+                false,
+                "not available to agents: clipboard access is user-only here".into(),
+            ),
+            info(
+                "set_wallpaper",
+                "Set the desktop wallpaper",
+                false,
+                false,
+                "not available to agents: no wallpaper machinery in this app".into(),
+            ),
+            info(
+                "read_pixels",
+                "Read image pixels / OCR text",
+                false,
+                false,
+                "not available to agents: image contents are not exposed by this facade".into(),
+            ),
+        ]
+    }
+
+    fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    fn reset_view(&mut self) {
+        self.transform = ViewTransform::default();
+        self.fit_mode = true;
+    }
+
+    fn navigated(&mut self, action: &str, changed: bool, now: i64) -> Result<bool, String> {
+        if changed {
+            self.reset_view();
+        }
+        let state = self.view_state().unwrap_or(ViewState {
+            index: self.gallery.index,
+            total: self.gallery.len(),
+            current_name: String::new(),
+            scale: self.transform.scale,
+            rotation_degrees: 0,
+            fit_mode: self.fit_mode,
+            slideshow: self.slideshow,
+        });
+        self.log(
+            now,
+            action,
+            format!(
+                "index {} of {} (changed={changed})",
+                state.index, state.total
+            ),
+            true,
+            "navigate back to undo",
+        );
+        Ok(changed)
+    }
+
+    pub fn next_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
+        self.gate("next_image", confirmed, now)?;
+        let changed = self.gallery.next();
+        self.navigated("next_image", changed, now)
+    }
+
+    pub fn previous_image(&mut self, confirmed: bool, now: i64) -> Result<bool, String> {
+        self.gate("previous_image", confirmed, now)?;
+        let changed = self.gallery.prev();
+        self.navigated("previous_image", changed, now)
+    }
+
+    pub fn select_image(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("select_image", confirmed, now)?;
+        if index >= self.gallery.len() {
+            self.log(
+                now,
+                "select_image",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no image with index {index}"));
+        }
+        let changed = self.gallery.select(index);
+        self.navigated("select_image", changed, now)
+    }
+
+    /// Rotate the view only; the file is never written.
+    pub fn rotate_view(&mut self, confirmed: bool, now: i64) -> Result<u16, String> {
+        self.gate("rotate_view", confirmed, now)?;
+        self.transform.rotation = self.transform.rotation.turned();
+        let degrees = self.view_state().map(|s| s.rotation_degrees).unwrap_or(0);
+        self.log(
+            now,
+            "rotate_view",
+            format!("view rotation {degrees} degrees"),
+            true,
+            "rotate again to undo",
+        );
+        Ok(degrees)
+    }
+
+    pub fn set_scale(&mut self, scale: f32, confirmed: bool, now: i64) -> Result<f32, String> {
+        self.gate("set_scale", confirmed, now)?;
+        if !scale.is_finite() || scale <= 0.0 {
+            self.log(
+                now,
+                "set_scale",
+                "refused non-positive scale".into(),
+                false,
+                "no state changed",
+            );
+            return Err("scale must be a positive number".into());
+        }
+        self.transform.scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.fit_mode = false;
+        let applied = self.transform.scale;
+        self.log(
+            now,
+            "set_scale",
+            format!("view scale {applied:.3}"),
+            true,
+            "set fit mode to undo",
+        );
+        Ok(applied)
+    }
+
+    pub fn set_fit_mode(&mut self, fit: bool, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("set_fit_mode", confirmed, now)?;
+        self.fit_mode = fit;
+        if fit {
+            self.transform.pan = foundation::Point::ZERO;
+        }
+        self.log(
+            now,
+            "set_fit_mode",
+            format!("fit_mode={fit}"),
+            true,
+            "toggle fit mode to undo",
+        );
+        Ok(())
+    }
+
+    pub fn set_slideshow(&mut self, on: bool, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("set_slideshow", confirmed, now)?;
+        self.slideshow = on;
+        self.log(
+            now,
+            "set_slideshow",
+            format!("slideshow={on}"),
+            true,
+            "toggle slideshow to undo",
+        );
+        Ok(())
+    }
+
+    /// Open a photo or folder as the gallery. Scans the
+    /// filesystem: needs `can_control` and always confirms.
+    /// Returns `(total, index)`.
+    pub fn open_gallery(
+        &mut self,
+        target: &Path,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "open_gallery",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "open_gallery",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        if !target.exists() {
+            self.log(
+                now,
+                "open_gallery",
+                "refused: target does not exist".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no such photo or folder: {}", target.display()));
+        }
+        let (mut paths, index) = scan_gallery(target);
+        paths.truncate(MAX_GALLERY);
+        let index = if paths.is_empty() {
+            0
+        } else {
+            index.min(paths.len() - 1)
+        };
+        self.gallery = Gallery::new(paths, index);
+        self.reset_view();
+        self.slideshow = false;
+        let total = self.gallery.len();
+        self.log(
+            now,
+            "open_gallery",
+            format!("opened gallery of {total} images at index {index}"),
+            true,
+            "open the previous gallery to undo",
+        );
+        Ok((total, index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn gallery() -> Gallery {
+        Gallery::new(
+            vec![
+                PathBuf::from("/photos/img1.jpg"),
+                PathBuf::from("/photos/img2.png"),
+            ],
+            0,
+        )
+    }
+
+    #[test]
+    fn default_grant_is_read_only_metadata() {
+        let mut api = AgentApi::new(gallery(), AgentPermissions::default());
+        let now = 1_700_000_100;
+        let images = api.list_images(10).unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].name, "img1.jpg");
+        assert!(images[0].current);
+        assert_eq!(api.view_state().unwrap().total, 2);
+        assert!(api.read_exif(None, now).is_err());
+        assert!(api.next_image(true, now).is_err());
+        assert!(api.rotate_view(true, now).is_err());
+        assert!(api.open_gallery(Path::new("/photos"), true, now).is_err());
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn navigation_and_view_control_are_audited() {
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(gallery(), perms);
+        let now = 1_700_000_100;
+        assert!(api.next_image(false, now).is_err());
+        assert!(api.next_image(true, now).unwrap());
+        assert_eq!(api.view_state().unwrap().index, 1);
+        assert!(api.next_image(true, now).unwrap()); // wraps
+        assert_eq!(api.view_state().unwrap().index, 0);
+        assert_eq!(api.rotate_view(true, now).unwrap(), 90);
+        assert_eq!(api.set_scale(2.0, true, now).unwrap(), 2.0);
+        assert!(!api.view_state().unwrap().fit_mode);
+        api.set_fit_mode(true, true, now).unwrap();
+        api.set_slideshow(true, true, now).unwrap();
+        assert!(api.select_image(9, true, now).is_err());
+        assert!(api.audit().iter().filter(|e| e.ok).count() >= 6);
+    }
+
+    /// Little-endian TIFF (IFD0 -> GPS IFD) in a JPEG APP1,
+    /// same layout style as the exif.rs fixture.
+    fn gps_jpeg() -> Vec<u8> {
+        let mut t: Vec<u8> = Vec::new();
+        let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+        let u32le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        t.extend_from_slice(b"II");
+        u16le(&mut t, 42);
+        u32le(&mut t, 8);
+        // IFD0 at 8: one entry (GPS pointer), ends at 26.
+        u16le(&mut t, 1);
+        u16le(&mut t, 0x8825);
+        u16le(&mut t, 4);
+        u32le(&mut t, 1);
+        u32le(&mut t, 26);
+        u32le(&mut t, 0);
+        assert_eq!(t.len(), 26);
+        // GPS IFD at 26: 4 entries, ends at 80; rationals follow.
+        u16le(&mut t, 4);
+        for (tag, reference) in [(1u16, b'N'), (3u16, b'W')] {
+            u16le(&mut t, tag);
+            u16le(&mut t, 2); // ascii
+            u32le(&mut t, 2);
+            t.extend_from_slice(&[reference, 0, 0, 0]);
+            // lat/lon rational entries interleaved below by tag order
+            let (rtag, off) = if tag == 1 {
+                (2u16, 80u32)
+            } else {
+                (4u16, 104u32)
+            };
+            u16le(&mut t, rtag);
+            u16le(&mut t, 5); // rational
+            u32le(&mut t, 3);
+            u32le(&mut t, off);
+        }
+        u32le(&mut t, 0);
+        assert_eq!(t.len(), 80);
+        for (n, d) in [(40u32, 1u32), (36, 1), (0, 1), (75, 1), (12, 1), (0, 1)] {
+            u32le(&mut t, n);
+            u32le(&mut t, d);
+        }
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((2 + 6 + t.len()) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&t);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn exif_gps_withheld_without_location_grant() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("gps.jpg");
+        std::fs::write(&photo, gps_jpeg()).unwrap();
+        let now = 1_700_000_100;
+        // EXIF grant alone: GPS withheld, audit has no coordinates.
+        let perms = AgentPermissions {
+            can_read_exif: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Gallery::new(vec![photo.clone()], 0), perms);
+        let report = api.read_exif(None, now).unwrap();
+        assert_eq!(report.format, "JPEG");
+        assert!(report.location_withheld);
+        assert!(report.fields.iter().all(|(l, _)| l != "GPS"));
+        assert!(api.audit().iter().all(|e| !e.detail.contains("40.6")));
+        // Both grants: coordinates present.
+        api.permissions.can_read_location = true;
+        let report = api.read_exif(None, now).unwrap();
+        assert!(!report.location_withheld);
+        let gps = report.fields.iter().find(|(l, _)| l == "GPS").unwrap();
+        assert!(gps.1.starts_with("40.600000, -75.200000"), "{}", gps.1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_gallery_scans_and_always_confirms() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.jpg"), [0xFFu8, 0xD8]).unwrap();
+        std::fs::write(dir.join("a.png"), [137u8, 80, 78, 71]).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"no").unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::empty(perms);
+        let now = 1_700_000_100;
+        assert!(api.open_gallery(&dir, false, now).is_err());
+        let (total, index) = api.open_gallery(&dir, true, now).unwrap();
+        assert_eq!((total, index), (2, 0));
+        assert_eq!(api.list_images(10).unwrap()[0].name, "a.png");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn actions_catalog_marks_unavailable_verbs() {
+        let api = AgentApi::new(gallery(), AgentPermissions::default());
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert!(find("list_images").allowed);
+        assert!(!find("read_exif").allowed);
+        assert!(!find("delete_image").allowed);
+        assert!(!find("edit_image").allowed);
+        assert!(!find("read_pixels").allowed);
+    }
+}

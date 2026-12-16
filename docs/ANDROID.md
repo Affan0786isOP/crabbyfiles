@@ -24,7 +24,9 @@ no-dependencies-above-the-OS rule):
   encoding, transfer header, chunk encoding, fingerprint, PIN
   generation.
 - `Noise.kt` — the Noise XXpsk0 handshake ported 1:1 from the Rust
-  core (see below), crypto via JCA.
+  core v2 (see below), crypto via JCA. **Stale**: desktop is on
+  protocol v3 (PAKE-first) and rejects v2; this file needs the
+  PAKE port described below before it can pair again.
 - `Transfer.kt` — send/receive flows mirroring core `send_files` /
   `receive_once`: header → accept/reject → 64 KiB chunks → done →
   ACK after per-file SHA-256 verification; partial outputs deleted
@@ -33,20 +35,27 @@ no-dependencies-above-the-OS rule):
 ## Protocol (must stay in lockstep with `crates/core/src/nearby.rs`)
 
 - Discovery: mDNS `_crabby-share._tcp.local`, instance = device name
-  (dots → dashes), TXT `id`/`name`/`platform`/`fp`/`v=2`. Desktop
+  (dots → dashes), TXT `id`/`name`/`platform`/`fp`/`v=3`. Desktop
   peers use raw UDP multicast (224.0.0.251:5353); NSD speaks the
   same wire protocol and should interoperate — **unverified**.
-- Transport: TCP, frames `[version=2][kind][len u32 BE][payload]`.
+- Transport: TCP, frames `[version=3][kind][len u32 BE][payload]`.
   Kinds: header 1, chunk 2, done 3, accept 4, reject 5, ack 6,
-  handshake 0x10/0x11/0x12.
+  PAKE 0x0e/0x0f, handshake 0x10/0x11/0x12.
+- Pairing (v3): a SPAKE2-style PAKE over ristretto255 runs first
+  (`-> kind, pA` / `<- pB, cB`, initiator tag `cA` piggybacked on
+  Noise message 1); its output is the Noise PSK. Full definition
+  (M/N derivation and pinned encodings, transcript, confirmation
+  tags, `w` derivation) is in `crates/core/src/nearby.rs` module
+  docs. Android needs a vetted ristretto255 implementation for
+  this — hand-rolling the group arithmetic in Kotlin would be
+  exactly the unaudited crypto the desktop design avoids.
 - Handshake: `Noise_XXpsk0_25519_ChaChaPoly_SHA256`, prologue
-  `crabby-nearby-v2`, `-> psk, e` / `<- e, ee, s, es` / `-> s, se`.
-  The 6-digit PIN is stretched with 50k iterated SHA-256
-  (`pin_psk`) and mixed as the PSK before message 1, so a wrong
-  PIN fails the handshake before any metadata is exchanged. Each
-  side's identity (id, public key, name, platform) rides as the
-  encrypted payload of its static-key message and must match the
-  decrypted static key.
+  `crabby-nearby-v3-spake2-ristretto255`, `-> psk, e` /
+  `<- e, ee, s, es` / `-> s, se`, PSK = PAKE output. A wrong PIN
+  fails PAKE key confirmation before any metadata is exchanged.
+  Each side's identity (id, public key, name, platform) rides as
+  the encrypted payload of its static-key message and must match
+  the decrypted static key.
 - After Split(), every frame payload is ChaCha20-Poly1305 sealed
   with per-direction counter nonces (32 zero bits || u64 LE
   counter) and the 6-byte frame header as AAD.
@@ -54,14 +63,14 @@ no-dependencies-above-the-OS rule):
   bytes of SHA-256(public key); fingerprint = first 8 bytes as
   `xxxx-xxxx-xxxx-xxxx` hex. Desktop persists the secret (0600
   file); Android should use AndroidKeyStore (see TODOs).
-- Known limit (shared with desktop): a 6-digit PIN is low-entropy;
-  stretching slows offline guessing against a captured handshake.
+- Known limit (shared with desktop): a 6-digit PIN is low-entropy
+  *online* — the PAKE removes the offline guessing test from a
+  captured handshake, so each guess costs one connection.
   Desktop mitigations an Android peer should mirror: PIN/token
   expiry (10 min) with rotation, lockout after 5 failed handshakes
   (5 min, then rotation), accept prompt, and a QR that carries a
   high-entropy expiring `ct1_` pairing token instead of the PIN
-  (payload `tok=`; legacy `pin=` payloads still parse). A PAKE
-  would be needed to eliminate offline PIN guessing entirely.
+  (payload `tok=`; legacy `pin=` payloads still parse).
 
 ## Building (once an SDK is available)
 

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Mail
+GenericName=Mail
+Comment=Local-first mail with three-pane reading
+Exec=crabby-mail
+Icon=crabby-mail
+Terminal=false
+Categories=Network;
+Keywords=crabby;email;inbox;messages;imap;smtp;send;receive;
+StartupNotify=true

@@ -1,0 +1,1567 @@
+//! Crabby Lock — lock-screen preview on the Crabby UI engine
+//! (own platform/render/text/theme crates, no frameworks, no new
+//! dependencies, no emojis: icons are drawn vector shapes).
+//!
+//!   crabby-lock [--theme light|dark|glass] [--demo]
+//!               [--state locked|pin|password|lockout|unlocked]
+//!               [--offset-min N] [--now UNIX]
+//!   crabby-lock --render out.png   (headless screenshot, demo)
+//! Env equivalents: CRABBY_LOCK_THEME / CRABBY_LOCK_RENDER.
+//!
+//! SECURITY: this is a preview window. It does not lock the
+//! session, grab input, or verify any real credential. Without
+//! `--demo` the authenticator is the unavailable-backend stub and
+//! unlock always fails closed; with `--demo` a labelled demo stub
+//! accepts any entry so the flow (including lockout, via the
+//! "Simulate reject" toggle) can be previewed. Typed characters
+//! are discarded at the input boundary; only entry length is
+//! tracked for the masked dots. See docs/LOCK_SCREEN.md.
+
+mod chrome;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_lock::encode_png_argb;
+use crabby_lock::model::{
+    format_media_time, preview_notification, relative_age, AccessibilitySettings, AutoLockPolicy,
+    BatteryState, BatteryStatus, CredentialKind, DemoAuthenticator, LockController,
+    LockNotification, LockPhase, MediaSession, NetworkKind, NetworkStatus, NotificationPrivacy,
+    PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
+};
+use crabby_lock::time::{
+    civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
+    OffsetSource,
+};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+struct TimeSource {
+    base_unix: i64,
+    start: Instant,
+    frozen: bool,
+}
+
+impl TimeSource {
+    fn real() -> Self {
+        Self {
+            base_unix: crabby_lock::now_unix(),
+            start: Instant::now(),
+            frozen: false,
+        }
+    }
+    fn frozen(unix_secs: i64) -> Self {
+        Self {
+            base_unix: unix_secs,
+            start: Instant::now(),
+            frozen: true,
+        }
+    }
+    fn now_unix(&self) -> i64 {
+        if self.frozen {
+            self.base_unix
+        } else {
+            self.base_unix + self.start.elapsed().as_secs() as i64
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SeedState {
+    Locked,
+    Pin,
+    Password,
+    Lockout,
+    Unlocked,
+}
+
+struct App {
+    kind: ThemeKind,
+    hover: Point,
+    hits: Hits,
+    status: String,
+    demo: bool,
+    time: TimeSource,
+    offset_min: i32,
+    offset_source: OffsetSource,
+    hour12: bool,
+    controller: LockController,
+    notifications: Vec<LockNotification>,
+    media: MediaSession,
+    battery: BatteryStatus,
+    network: NetworkStatus,
+    policy: AutoLockPolicy,
+    a11y: AccessibilitySettings,
+    reject_demo: bool,
+    last_media_tick: i64,
+}
+
+impl App {
+    fn new(
+        kind: ThemeKind,
+        demo: bool,
+        offset_min: i32,
+        offset_source: OffsetSource,
+        frozen_now: Option<i64>,
+        seed: SeedState,
+    ) -> Self {
+        let time = match frozen_now {
+            Some(t) => TimeSource::frozen(t),
+            None if demo => TimeSource::frozen(DEMO_NOW_UNIX),
+            None => TimeSource::real(),
+        };
+        let now = time.now_unix();
+        let users = vec![
+            UserAccount::new(
+                "roshan",
+                "Roshan Kumar Singh",
+                "Signed in · 3 apps running",
+                true,
+            ),
+            UserAccount::new("guest", "Guest", "Not signed in", false),
+            UserAccount::new("family", "Family", "Signed in · paused", true),
+        ];
+        let mut app = Self {
+            kind,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status: if demo {
+                "Demo auth stub: any entry is accepted. This does not lock your session.".into()
+            } else {
+                "Preview only: no auth backend wired, unlock fails closed.".into()
+            },
+            demo,
+            time,
+            offset_min,
+            offset_source,
+            hour12: true,
+            controller: LockController::new(users, CredentialKind::Pin),
+            notifications: vec![
+                LockNotification {
+                    id: 1,
+                    app: "Mail".into(),
+                    title: "Design review moved to Thursday".into(),
+                    body: "The review now starts at 10:30 in room 4.".into(),
+                    at_unix: now - 12 * 60,
+                    sensitive: false,
+                },
+                LockNotification {
+                    id: 2,
+                    app: "Messages".into(),
+                    title: "Alex".into(),
+                    body: "Running 10 minutes late, start without me.".into(),
+                    at_unix: now - 47 * 60,
+                    sensitive: false,
+                },
+                LockNotification {
+                    id: 3,
+                    app: "Calendar".into(),
+                    title: "Dentist appointment tomorrow".into(),
+                    body: "9:00 AM, bring your insurance card.".into(),
+                    at_unix: now - 3 * 3600,
+                    sensitive: false,
+                },
+            ],
+            media: MediaSession {
+                title: "Midnight City Lights".into(),
+                artist: "The Paper Cranes".into(),
+                album: "Northbound".into(),
+                state: PlaybackState::Playing,
+                position_secs: 84,
+                duration_secs: 214,
+                volume: 60,
+                can_next: true,
+                can_previous: true,
+            },
+            battery: BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
+            network: NetworkStatus {
+                kind: NetworkKind::Wifi,
+                ssid: Some("HomeNet".into()),
+                signal_bars: 3,
+                vpn_active: true,
+            },
+            policy: AutoLockPolicy::default(),
+            a11y: AccessibilitySettings::default(),
+            reject_demo: false,
+            last_media_tick: now,
+        };
+        app.seed(seed, now);
+        app
+    }
+
+    fn seed(&mut self, seed: SeedState, now: i64) {
+        match seed {
+            SeedState::Locked => {}
+            SeedState::Pin => {
+                for c in "1234".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.announcement =
+                    "PIN entered. Press Unlock, or Backspace to correct.".into();
+            }
+            SeedState::Password => {
+                self.controller.entry.set_kind(CredentialKind::Password);
+                for c in "password".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.announcement =
+                    "Password entered. Press Unlock, or Backspace to correct.".into();
+            }
+            SeedState::Lockout => {
+                self.reject_demo = true;
+                let mut auth = DemoAuthenticator { reject_all: true };
+                for i in 0..4 {
+                    for c in "1234".chars() {
+                        self.controller.entry.push(c);
+                    }
+                    self.controller.submit(&mut auth, now - 4 + i);
+                }
+                // 4th failure at now-1: 5 s lockout, 4 s remaining.
+                self.status =
+                    "Demo lockout preview: entry is throttled after repeated failures.".into();
+            }
+            SeedState::Unlocked => {
+                for c in "1234".chars() {
+                    self.controller.entry.push(c);
+                }
+                let mut auth = DemoAuthenticator { reject_all: false };
+                self.controller.submit(&mut auth, now);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = self.time.now_unix();
+        if now > self.last_media_tick {
+            self.media.tick(now - self.last_media_tick);
+            self.last_media_tick = now;
+        }
+    }
+
+    fn click(&mut self, pt: Point) {
+        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            self.activate(&id);
+        }
+    }
+
+    fn submit(&mut self) {
+        let now = self.time.now_unix();
+        let result = if self.demo {
+            let mut auth = DemoAuthenticator {
+                reject_all: self.reject_demo,
+            };
+            self.controller.submit(&mut auth, now)
+        } else {
+            let mut auth = UnavailableAuthenticator;
+            self.controller.submit(&mut auth, now)
+        };
+        self.status = match result {
+            SubmitResult::AcceptedDemo => {
+                "Demo unlock accepted. Nothing was verified and no session was locked.".into()
+            }
+            SubmitResult::Rejected {
+                failures,
+                lockout_secs,
+            } => {
+                if lockout_secs > 0 {
+                    format!(
+                        "Incorrect entry ({failures} failures). Locked out for {}.",
+                        format_countdown(lockout_secs)
+                    )
+                } else {
+                    format!("Incorrect entry ({failures} failures). Try again.")
+                }
+            }
+            SubmitResult::BackendUnavailable => {
+                "Unlock unavailable: no authentication backend is wired up (stub).".into()
+            }
+            SubmitResult::LockedOut { remaining_secs } => {
+                format!(
+                    "Too many attempts. Try again in {}.",
+                    format_countdown(remaining_secs)
+                )
+            }
+            SubmitResult::EntryTooShort => format!(
+                "Enter at least {} characters first.",
+                self.controller.entry.kind.min_len()
+            ),
+        };
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
+        if let Some(d) = id.strip_prefix("pin:") {
+            match d {
+                "back" => {
+                    self.controller.entry.backspace();
+                }
+                "clear" => self.controller.entry.clear(),
+                _ => {
+                    if let Some(c) = d.chars().next() {
+                        self.controller.entry.push(c);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("user:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.policy.allow_user_switching && self.controller.select_user(i) {
+                    self.status = format!(
+                        "Switched to {}. Entry cleared; lockout counters are per user.",
+                        self.controller
+                            .current_user()
+                            .map(|u| u.display_name.as_str())
+                            .unwrap_or("")
+                    );
+                }
+            }
+            return;
+        }
+        match id {
+            "unlock" => self.submit(),
+            "relock" => {
+                self.controller.relock();
+                self.status = "Locked preview. Demo stub only; no session was locked.".into();
+            }
+            "kind-toggle" => {
+                let next = self.controller.entry.kind.other();
+                self.controller.entry.set_kind(next);
+                self.controller.announcement = format!("{} entry. Type to enter.", next.label());
+            }
+            "hour12" => self.hour12 = !self.hour12,
+            "reject-toggle" => {
+                self.reject_demo = !self.reject_demo;
+                self.status = if self.reject_demo {
+                    "Demo stub will reject entries, to preview lockout.".into()
+                } else {
+                    "Demo stub will accept any entry. It verifies nothing.".into()
+                };
+            }
+            "privacy-cycle" => {
+                self.policy.privacy = self.policy.privacy.next();
+                self.status = format!("Notifications: {}.", self.policy.privacy.label());
+            }
+            "media-prev" => {
+                self.media.previous();
+            }
+            "media-play" => self.media.toggle(),
+            "media-next" => {
+                self.media.next();
+            }
+            "vol-down" => self.media.set_volume(self.media.volume as i32 - 10),
+            "vol-up" => self.media.set_volume(self.media.volume as i32 + 10),
+            "idle-prev" => self.policy.cycle_idle(false),
+            "idle-next" => self.policy.cycle_idle(true),
+            "toggle-suspend" => self.policy.lock_on_suspend = !self.policy.lock_on_suspend,
+            "toggle-lid" => self.policy.lock_on_lid_close = !self.policy.lock_on_lid_close,
+            "grace-cycle" => self.policy.cycle_grace(),
+            "toggle-media" => self.policy.show_media_controls = !self.policy.show_media_controls,
+            "toggle-switching" => {
+                self.policy.allow_user_switching = !self.policy.allow_user_switching
+            }
+            "a11y-large" => self.a11y.large_text = !self.a11y.large_text,
+            "a11y-contrast" => self.a11y.high_contrast = !self.a11y.high_contrast,
+            "a11y-motion" => self.a11y.reduce_motion = !self.a11y.reduce_motion,
+            "a11y-announce" => self.a11y.announcements = !self.a11y.announcements,
+            _ => {}
+        }
+    }
+}
+
+// ---------- drawing ----------
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let mut pal = chrome::palette(app.kind);
+    if app.a11y.high_contrast {
+        pal.muted = pal.ink;
+        pal.faint = pal.muted;
+        pal.border = pal.ink.with_alpha(160);
+    }
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        "Crabby Lock",
+        "Lock screen preview - not a secure session lock",
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+    let cy = TITLE_H + 12.0;
+    let ch = h - STATUS_H - cy - 12.0;
+    let left_w = 540.0f32.min(w * 0.44);
+    draw_lock_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
+    let rx = 16.0 + left_w + 16.0;
+    let rw = w - rx - 16.0;
+    draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
+    if app.controller.phase == LockPhase::UnlockedDemo {
+        draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
+    }
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        "Preview only: does not lock your session",
+        app.kind,
+        &pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lock_panel(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let card = Rect::new(x, y, w, h);
+    chrome::card(p, card, pal, glass);
+    let ts = app.a11y.text_scale();
+    let cx = x + w / 2.0;
+    // Preview chip, top-left.
+    let chip_label = if app.demo {
+        "DEMO AUTH STUB"
+    } else {
+        "PREVIEW"
+    };
+    let cw = text.width(chip_label, 11.0) + 18.0;
+    let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
+    p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
+    p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
+    text.draw_center(
+        p,
+        chip_label,
+        chip.x() + cw / 2.0,
+        y + 27.0,
+        11.0,
+        CRAB,
+        true,
+    );
+    // 12/24h toggle, top-right.
+    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
+    chrome::button(
+        text,
+        p,
+        toggle,
+        if app.hour12 { "12-hour" } else { "24-hour" },
+        Btn::Normal,
+        pal,
+        toggle.contains(app.hover),
+        12.0,
+    );
+    app.hits.push(toggle, "hour12");
+
+    // Clock and date.
+    let now = app.time.now_unix();
+    let local = civil_from_unix(now, app.offset_min);
+    text.draw_center(
+        p,
+        &format_time(&local, app.hour12, false),
+        cx,
+        y + 84.0,
+        58.0 * ts,
+        pal.ink,
+        true,
+    );
+    text.draw_center(
+        p,
+        &format_date_long(&local),
+        cx,
+        y + 112.0,
+        16.0 * ts,
+        pal.muted,
+        false,
+    );
+    text.draw_center(
+        p,
+        &format!("Local time ({})", app.offset_source.label()),
+        cx,
+        y + 132.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+
+    // Avatar, name, hint.
+    let user = app.controller.current_user().cloned();
+    if let Some(user) = &user {
+        let center = Point::new(cx, y + 176.0);
+        p.circle(center, 30.0, chrome::hex(0x10243e));
+        p.circle_border(center, 30.0, 2.0, CRAB);
+        text.draw_center(p, &user.initials(), cx, y + 184.0, 20.0, Color::WHITE, true);
+        text.draw_center(
+            p,
+            &user.display_name,
+            cx,
+            y + 230.0,
+            21.0 * ts,
+            pal.ink,
+            true,
+        );
+        text.draw_center(p, &user.session_hint, cx, y + 250.0, 12.5, pal.muted, false);
+    }
+
+    // Credential field (opaque in every theme).
+    let field = Rect::new(cx - 180.0, y + 264.0, 360.0, 48.0);
+    p.rounded_rect(field, 10.0, pal.paper);
+    p.border(field, 10.0, 1.6, CRAB);
+    // Lock mark: shackle + body.
+    let lx = field.x() + 26.0;
+    let ly = field.y() + 24.0;
+    p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
+    p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
+    p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
+    let entry = &app.controller.entry;
+    if entry.is_empty() {
+        text.draw_center(
+            p,
+            &format!("Enter {}", entry.kind.label()),
+            cx + 14.0,
+            field.y() + 31.0,
+            16.0,
+            pal.faint,
+            false,
+        );
+    } else {
+        // Masked dots are drawn shapes: the UI font has no
+        // bullet glyph, and shapes scale cleanly.
+        let dots = entry.len().min(24);
+        let spacing = 18.0;
+        let start = cx + 14.0 - (dots as f32 - 1.0) * spacing / 2.0;
+        for i in 0..dots {
+            p.circle(
+                Point::new(start + i as f32 * spacing, field.y() + 24.0),
+                5.5,
+                pal.ink,
+            );
+        }
+    }
+    // Kind switch + demo reject toggle.
+    let kind_btn = Rect::new(cx - 180.0, y + 322.0, 170.0, 32.0);
+    chrome::button(
+        text,
+        p,
+        kind_btn,
+        &format!("Use {} instead", entry.kind.other().label()),
+        Btn::Normal,
+        pal,
+        kind_btn.contains(app.hover),
+        13.0,
+    );
+    app.hits.push(kind_btn, "kind-toggle");
+    if app.demo {
+        let r = Rect::new(cx + 0.0, y + 322.0, 180.0, 32.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            if app.reject_demo {
+                "Simulate reject: On"
+            } else {
+                "Simulate reject: Off"
+            },
+            if app.reject_demo {
+                Btn::Selected
+            } else {
+                Btn::Normal
+            },
+            pal,
+            r.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(r, "reject-toggle");
+    } else {
+        text.draw(
+            p,
+            "Auth backend: none (stub)",
+            cx + 12.0,
+            y + 343.0,
+            12.5,
+            pal.faint,
+        );
+    }
+    // Announcement line (screen-reader text, shown when enabled).
+    if app.a11y.announcements {
+        let msg = text.fit(&app.controller.announcement, 13.0 * ts, w - 48.0);
+        text.draw_center(p, &msg, cx, y + 376.0, 13.0 * ts, pal.muted, false);
+    }
+
+    // PIN pad or password keyboard hint.
+    let pad_y = y + 388.0;
+    if entry.kind == CredentialKind::Pin {
+        let labels = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
+        ];
+        let bw = 104.0;
+        let bh = 42.0;
+        let gap = 7.0;
+        let start_x = cx - (bw * 3.0 + gap * 2.0) / 2.0;
+        for (i, label) in labels.iter().enumerate() {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let r = Rect::new(start_x + col * (bw + gap), pad_y + row * (bh + gap), bw, bh);
+            let style = if *label == "Clear" || *label == "Back" {
+                Btn::Op
+            } else {
+                Btn::Normal
+            };
+            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 17.0);
+            let id = match *label {
+                "Clear" => "pin:clear".to_string(),
+                "Back" => "pin:back".to_string(),
+                d => format!("pin:{d}"),
+            };
+            app.hits.push(r, id);
+        }
+    } else {
+        let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0);
+        p.rounded_rect(panel, 10.0, pal.chip);
+        p.border(panel, 10.0, 1.0, pal.border);
+        let lines = [
+            "Type your password on the keyboard.",
+            "Characters are masked and, in this",
+            "preview, discarded immediately:",
+            "only the entry length is tracked.",
+            "",
+            "Backspace corrects, Enter submits,",
+            "Escape clears the entry.",
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            text.draw_center(
+                p,
+                line,
+                cx,
+                pad_y + 42.0 + i as f32 * 22.0,
+                13.5,
+                pal.muted,
+                false,
+            );
+        }
+    }
+
+    // Unlock button, with lockout countdown when throttled.
+    let remaining = app.controller.current_lockout().remaining_secs(now);
+    let unlock = Rect::new(cx - 164.0, y + h - 128.0, 328.0, 46.0);
+    if remaining > 0 {
+        p.rounded_rect(unlock, 9.0, pal.chip);
+        p.border(unlock, 9.0, 1.2, pal.border);
+        text.draw_center(
+            p,
+            &format!("Try again in {}", format_countdown(remaining)),
+            cx,
+            unlock.y() + 29.0,
+            15.0,
+            pal.muted,
+            true,
+        );
+    } else {
+        chrome::button(
+            text,
+            p,
+            unlock,
+            "Unlock",
+            Btn::Accent,
+            pal,
+            unlock.contains(app.hover),
+            16.0,
+        );
+        app.hits.push(unlock, "unlock");
+    }
+
+    // User switching row.
+    let uy = y + h - 68.0;
+    text.draw(p, "Switch user", x + 24.0, uy + 22.0, 13.0, pal.muted);
+    let mut ux = x + 116.0;
+    for (i, u) in app.controller.users.iter().enumerate() {
+        let label = u.display_name.split_whitespace().next().unwrap_or("");
+        let bw = text.width(label, 13.0) + 42.0;
+        let r = Rect::new(ux, uy, bw, 34.0);
+        let selected = i == app.controller.selected;
+        let fill = if selected {
+            pal.card_sel
+        } else if r.contains(app.hover) && app.policy.allow_user_switching {
+            pal.card_sel
+        } else {
+            pal.key
+        };
+        p.rounded_rect(r, 8.0, fill);
+        p.border(
+            r,
+            8.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { CRAB } else { pal.border },
+        );
+        // Avatar dot inside the chip, label left-aligned after it.
+        p.circle(Point::new(ux + 16.0, uy + 17.0), 9.0, chrome::hex(0x10243e));
+        text.draw_center(
+            p,
+            &u.initials(),
+            ux + 16.0,
+            uy + 21.0,
+            8.5,
+            Color::WHITE,
+            true,
+        );
+        text.draw(
+            p,
+            label,
+            ux + 30.0,
+            uy + 22.0,
+            13.0,
+            if app.policy.allow_user_switching || selected {
+                pal.ink
+            } else {
+                pal.faint
+            },
+        );
+        if app.policy.allow_user_switching && !selected {
+            app.hits.push(r, format!("user:{i}"));
+        }
+        ux += bw + 8.0;
+    }
+    text.draw_center(
+        p,
+        "Typed characters are never stored in this preview.",
+        cx,
+        y + h - 14.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_side_cards(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let now = app.time.now_unix();
+    // Notifications.
+    let notif_h = 196.0;
+    let card = Rect::new(x, y, w, notif_h);
+    chrome::card(p, card, pal, glass);
+    chrome::heading(text, p, "Notifications", x + 16.0, y + 28.0, pal);
+    text.draw(
+        p,
+        &format!("{} waiting · sample data", app.notifications.len()),
+        x + 150.0,
+        y + 28.0,
+        12.0,
+        pal.faint,
+    );
+    let priv_label = app.policy.privacy.label();
+    let pw = text.width(priv_label, 12.5) + 28.0;
+    let priv_btn = Rect::new(x + w - 16.0 - pw, y + 12.0, pw, 30.0);
+    chrome::button(
+        text,
+        p,
+        priv_btn,
+        priv_label,
+        Btn::Normal,
+        pal,
+        priv_btn.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(priv_btn, "privacy-cycle");
+    if app.policy.privacy == NotificationPrivacy::HideAll {
+        text.draw_center(
+            p,
+            &format!(
+                "{} notifications hidden by privacy setting",
+                app.notifications.len()
+            ),
+            x + w / 2.0,
+            y + 112.0,
+            15.0,
+            pal.muted,
+            false,
+        );
+        text.draw_center(
+            p,
+            "Unlock to see them. Counts only are exposed to agents.",
+            x + w / 2.0,
+            y + 136.0,
+            12.5,
+            pal.faint,
+            false,
+        );
+    } else {
+        let mut ry = y + 52.0;
+        for n in &app.notifications {
+            let preview = preview_notification(n, app.policy.privacy);
+            let row = Rect::new(x + 12.0, ry, w - 24.0, 42.0);
+            p.rounded_rect(row, 8.0, pal.chip);
+            // App tile with initial.
+            let tile = Rect::new(row.x() + 8.0, ry + 7.0, 28.0, 28.0);
+            p.rounded_rect(tile, 7.0, chrome::hex(0x10243e));
+            let initial = preview
+                .app
+                .as_deref()
+                .and_then(|a| a.chars().next())
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            text.draw_center(
+                p,
+                &initial,
+                tile.x() + 14.0,
+                ry + 27.0,
+                14.0,
+                Color::WHITE,
+                true,
+            );
+            let title = preview.title.clone().unwrap_or_default();
+            text.draw_bold(
+                p,
+                &text.fit(&title, 13.5, w - 220.0),
+                row.x() + 48.0,
+                ry + 19.0,
+                13.5,
+                pal.ink,
+            );
+            let sub = match &preview.body {
+                Some(body) => body.clone(),
+                None => "Content hidden on lock screen".to_string(),
+            };
+            text.draw(
+                p,
+                &text.fit(&sub, 12.0, w - 220.0),
+                row.x() + 48.0,
+                ry + 36.0,
+                12.0,
+                pal.muted,
+            );
+            text.draw_right(
+                p,
+                &relative_age(n.at_unix, now),
+                row.x() + row.width() - 12.0,
+                ry + 19.0,
+                11.5,
+                pal.faint,
+                false,
+            );
+            if let Some(app_name) = &preview.app {
+                text.draw_right(
+                    p,
+                    app_name,
+                    row.x() + row.width() - 12.0,
+                    ry + 36.0,
+                    11.5,
+                    pal.faint,
+                    false,
+                );
+            }
+            ry += 48.0;
+        }
+    }
+
+    // Media.
+    let media_y = y + notif_h + 12.0;
+    let media_h = 150.0;
+    let card = Rect::new(x, media_y, w, media_h);
+    chrome::card(p, card, pal, glass);
+    chrome::heading(text, p, "Media", x + 16.0, media_y + 28.0, pal);
+    if !app.policy.show_media_controls {
+        text.draw(
+            p,
+            "Media controls are hidden by policy.",
+            x + 16.0,
+            media_y + 62.0,
+            13.5,
+            pal.muted,
+        );
+    } else {
+        // Album tile with drawn note.
+        let tile = Rect::new(x + 16.0, media_y + 44.0, 64.0, 64.0);
+        p.rounded_rect(tile, 10.0, chrome::hex(0x10243e));
+        p.circle(Point::new(tile.x() + 26.0, tile.y() + 46.0), 7.0, CRAB);
+        p.line(
+            Point::new(tile.x() + 33.0, tile.y() + 46.0),
+            Point::new(tile.x() + 33.0, tile.y() + 20.0),
+            3.0,
+            CRAB,
+        );
+        p.line(
+            Point::new(tile.x() + 33.0, tile.y() + 20.0),
+            Point::new(tile.x() + 46.0, tile.y() + 26.0),
+            3.0,
+            CRAB,
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&app.media.title, 16.0, w - 360.0),
+            x + 96.0,
+            media_y + 62.0,
+            16.0,
+            pal.ink,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{} · {}", app.media.artist, app.media.album),
+                13.0,
+                w - 360.0,
+            ),
+            x + 96.0,
+            media_y + 84.0,
+            13.0,
+            pal.muted,
+        );
+        // Progress.
+        let bar = Rect::new(x + 96.0, media_y + 98.0, w - 96.0 - 150.0, 7.0);
+        p.rounded_rect(bar, 3.5, pal.chip);
+        let frac = app.media.progress();
+        if frac > 0.0 {
+            p.rounded_rect(
+                Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(7.0), 7.0),
+                3.5,
+                CRAB,
+            );
+        }
+        text.draw(
+            p,
+            &format!(
+                "{} / {}",
+                format_media_time(app.media.position_secs),
+                format_media_time(app.media.duration_secs)
+            ),
+            x + 96.0,
+            media_y + 124.0,
+            12.0,
+            pal.faint,
+        );
+        // Transport controls (drawn shapes).
+        let controls_y = media_y + 52.0;
+        let mut bx = x + w - 16.0 - 52.0 * 3.0 - 16.0;
+        for (id, kind) in [("media-prev", 0), ("media-play", 1), ("media-next", 2)] {
+            let r = Rect::new(bx, controls_y, 52.0, 44.0);
+            chrome::button(
+                text,
+                p,
+                r,
+                "",
+                Btn::Normal,
+                pal,
+                r.contains(app.hover),
+                14.0,
+            );
+            let c = Point::new(bx + 26.0, controls_y + 22.0);
+            match kind {
+                0 => {
+                    p.fill_rect(Rect::new(c.x - 13.0, c.y - 9.0, 3.5, 18.0), pal.ink);
+                    triangle(p, c.x + 2.0, c.y, 11.0, true, pal.ink);
+                }
+                2 => {
+                    triangle(p, c.x - 2.0, c.y, 11.0, false, pal.ink);
+                    p.fill_rect(Rect::new(c.x + 10.0, c.y - 9.0, 3.5, 18.0), pal.ink);
+                }
+                _ => {
+                    if app.media.state == PlaybackState::Playing {
+                        p.fill_rect(Rect::new(c.x - 9.0, c.y - 10.0, 6.0, 20.0), CRAB);
+                        p.fill_rect(Rect::new(c.x + 3.0, c.y - 10.0, 6.0, 20.0), CRAB);
+                    } else {
+                        triangle(p, c.x + 1.0, c.y, 12.0, false, CRAB);
+                    }
+                }
+            }
+            app.hits.push(r, id);
+            bx += 60.0;
+        }
+        // Volume.
+        let vy = media_y + 108.0;
+        let plus = Rect::new(x + w - 52.0, vy, 36.0, 30.0);
+        let minus = Rect::new(x + w - 140.0, vy, 36.0, 30.0);
+        chrome::button(
+            text,
+            p,
+            minus,
+            "-",
+            Btn::Normal,
+            pal,
+            minus.contains(app.hover),
+            15.0,
+        );
+        chrome::button(
+            text,
+            p,
+            plus,
+            "+",
+            Btn::Normal,
+            pal,
+            plus.contains(app.hover),
+            15.0,
+        );
+        app.hits.push(minus, "vol-down");
+        app.hits.push(plus, "vol-up");
+        text.draw_center(
+            p,
+            &format!("{}%", app.media.volume),
+            x + w - 78.0,
+            vy + 20.0,
+            13.0,
+            pal.muted,
+            true,
+        );
+        text.draw_right(
+            p,
+            "Volume",
+            x + w - 148.0,
+            vy + 20.0,
+            12.0,
+            pal.faint,
+            false,
+        );
+    }
+
+    // Status + policy + accessibility.
+    let sy = media_y + media_h + 12.0;
+    let sh = y + h - sy;
+    let card = Rect::new(x, sy, w, sh);
+    chrome::card(p, card, pal, glass);
+    let col_w = (w - 48.0) / 2.0;
+    chrome::heading(text, p, "System status", x + 16.0, sy + 28.0, pal);
+    // Battery bar + label.
+    let by = sy + 48.0;
+    let batt = Rect::new(x + 16.0, by, 64.0, 26.0);
+    p.border(batt, 5.0, 1.6, pal.muted);
+    p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
+    let fill_w = (60.0 * app.battery.percent as f32 / 100.0).max(2.0);
+    let fill_color = if app.battery.is_low() {
+        pal.danger
+    } else if app.battery.state == BatteryState::Charging {
+        pal.good
+    } else {
+        CRAB
+    };
+    p.rounded_rect(
+        Rect::new(batt.x() + 2.0, by + 2.0, fill_w, 22.0),
+        4.0,
+        fill_color,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.battery.label(), 13.0, col_w - 90.0),
+        x + 96.0,
+        by + 18.0,
+        13.0,
+        pal.ink,
+    );
+    // Network: signal bars + label.
+    let ny = by + 44.0;
+    for i in 0..4 {
+        let bh = 6.0 + i as f32 * 5.0;
+        let on = i < app.network.signal_bars;
+        p.rounded_rect(
+            Rect::new(x + 16.0 + i as f32 * 11.0, ny + 24.0 - bh, 7.0, bh),
+            2.0,
+            if on { CRAB } else { pal.chip },
+        );
+    }
+    text.draw(
+        p,
+        &text.fit(&app.network.label(), 13.0, col_w - 70.0),
+        x + 68.0,
+        ny + 18.0,
+        13.0,
+        pal.ink,
+    );
+    text.draw(
+        p,
+        "Status feeds are sample data;",
+        x + 16.0,
+        ny + 52.0,
+        12.0,
+        pal.faint,
+    );
+    text.draw(
+        p,
+        "no OS status source is wired yet.",
+        x + 16.0,
+        ny + 70.0,
+        12.0,
+        pal.faint,
+    );
+    text.draw(
+        p,
+        "Agent API: read-only, no unlock action.",
+        x + 16.0,
+        ny + 96.0,
+        12.0,
+        pal.faint,
+    );
+
+    // Policy column.
+    let px = x + 32.0 + col_w;
+    chrome::heading(text, p, "Auto-lock policy", px, sy + 28.0, pal);
+    let mut ry = sy + 44.0;
+    // Idle timeout stepper.
+    text.draw(p, "Lock after idle", px, ry + 20.0, 13.0, pal.muted);
+    let minus = Rect::new(px + col_w - 150.0, ry, 34.0, 30.0);
+    let plus = Rect::new(px + col_w - 34.0, ry, 34.0, 30.0);
+    chrome::button(
+        text,
+        p,
+        minus,
+        "-",
+        Btn::Normal,
+        pal,
+        minus.contains(app.hover),
+        15.0,
+    );
+    chrome::button(
+        text,
+        p,
+        plus,
+        "+",
+        Btn::Normal,
+        pal,
+        plus.contains(app.hover),
+        15.0,
+    );
+    app.hits.push(minus, "idle-prev");
+    app.hits.push(plus, "idle-next");
+    text.draw_center(
+        p,
+        &app.policy.idle_label(),
+        px + col_w - 75.0,
+        ry + 20.0,
+        13.0,
+        pal.ink,
+        true,
+    );
+    ry += 38.0;
+    for (label, on, id) in [
+        (
+            "Lock on suspend",
+            app.policy.lock_on_suspend,
+            "toggle-suspend",
+        ),
+        (
+            "Lock on lid close",
+            app.policy.lock_on_lid_close,
+            "toggle-lid",
+        ),
+        (
+            "Show media controls",
+            app.policy.show_media_controls,
+            "toggle-media",
+        ),
+        (
+            "Allow user switching",
+            app.policy.allow_user_switching,
+            "toggle-switching",
+        ),
+    ] {
+        text.draw(p, label, px, ry + 20.0, 13.0, pal.muted);
+        draw_switch(
+            app,
+            p,
+            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0),
+            on,
+            pal,
+        );
+        app.hits
+            .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
+        ry += 34.0;
+    }
+    text.draw(p, "Require credential", px, ry + 20.0, 13.0, pal.muted);
+    let grace_label = app.policy.grace_label();
+    let gw = text.width(&grace_label, 12.5) + 24.0;
+    let grace = Rect::new(px + col_w - gw, ry, gw, 30.0);
+    chrome::button(
+        text,
+        p,
+        grace,
+        &grace_label,
+        Btn::Normal,
+        pal,
+        grace.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(grace, "grace-cycle");
+
+    // Accessibility row across the bottom of the card.
+    let ay = sy + sh - 76.0;
+    p.fill_rect(Rect::new(x + 16.0, ay - 14.0, w - 32.0, 1.0), pal.border);
+    chrome::heading(text, p, "Accessibility", x + 16.0, ay + 12.0, pal);
+    text.draw_right(
+        p,
+        "Focus starts on the credential field",
+        x + w - 16.0,
+        ay + 12.0,
+        12.0,
+        pal.faint,
+        false,
+    );
+    let mut ax = x + 16.0;
+    for (label, on, id) in [
+        ("Large text", app.a11y.large_text, "a11y-large"),
+        ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
+        ("Reduce motion", app.a11y.reduce_motion, "a11y-motion"),
+        ("Announcements", app.a11y.announcements, "a11y-announce"),
+    ] {
+        let bw = text.width(label, 12.5) + 30.0;
+        let r = Rect::new(ax, ay + 22.0, bw, 32.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            label,
+            if on { Btn::Selected } else { Btn::Normal },
+            pal,
+            r.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(r, id);
+        ax += bw + 8.0;
+    }
+}
+
+fn draw_switch(app: &App, p: &mut Painter, r: Rect, on: bool, pal: &Pal) {
+    let _ = app;
+    p.rounded_rect(r, 14.0, if on { CRAB } else { pal.chip });
+    p.border(r, 14.0, 1.0, pal.border);
+    let knob_x = if on {
+        r.x() + r.width() - 14.0
+    } else {
+        r.x() + 14.0
+    };
+    p.circle(Point::new(knob_x, r.y() + 14.0), 10.0, Color::WHITE);
+}
+
+/// Filled triangle pointing left or right, centered at (cx, cy).
+fn triangle(p: &mut Painter, cx: f32, cy: f32, half: f32, left: bool, color: Color) {
+    let dir = if left { -1.0 } else { 1.0 };
+    let steps = 14;
+    for i in 0..steps {
+        let t = i as f32 / steps as f32;
+        let x = cx - dir * half + dir * 2.0 * half * t;
+        let hh = half * (1.0 - t);
+        p.line(
+            Point::new(x, cy - hh),
+            Point::new(x, cy + hh),
+            2.0 * half / steps as f32 + 0.6,
+            color,
+        );
+    }
+}
+
+/// Opaque dialog (suite rule: dialogs never use glass).
+fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let _ = pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    let dw = 520.0f32.min(w - 48.0);
+    let dh = 248.0;
+    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
+    p.border(r, 14.0, 1.6, CRAB);
+    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 22.0, CRAB);
+    text.draw_bold(
+        p,
+        "Demo unlock accepted",
+        r.x() + 96.0,
+        r.y() + 52.0,
+        20.0,
+        Color::WHITE,
+    );
+    let lines = [
+        "The demo stub accepted the entry without verifying",
+        "anything. No session was locked, no credential was",
+        "checked, and nothing was stored.",
+        "",
+        "A real unlock must come from the OS authentication",
+        "stack (PAM, Winlogon, loginwindow). See",
+        "docs/LOCK_SCREEN.md.",
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            r.x() + 96.0,
+            r.y() + 82.0 + i as f32 * 20.0,
+            13.5,
+            Color::WHITE.with_alpha(205),
+        );
+    }
+    let relock = Rect::new(r.x() + dw - 16.0 - 150.0, r.y() + dh - 58.0, 150.0, 42.0);
+    // Opaque accent button on the navy dialog.
+    p.rounded_rect(relock, 9.0, CRAB);
+    text.draw_center(
+        p,
+        "Lock again",
+        relock.x() + 75.0,
+        relock.y() + 27.0,
+        15.0,
+        Color::WHITE,
+        true,
+    );
+    app.hits.push(relock, "relock");
+}
+
+// ---------- args + main ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    demo: bool,
+    help: bool,
+    state: SeedState,
+    offset_min: Option<i32>,
+    now: Option<i64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        demo: false,
+        help: false,
+        state: SeedState::Locked,
+        offset_min: None,
+        now: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--state" => {
+                let v = value(&mut it, "--state")?;
+                a.state = match v.to_ascii_lowercase().as_str() {
+                    "locked" => SeedState::Locked,
+                    "pin" => SeedState::Pin,
+                    "password" => SeedState::Password,
+                    "lockout" => SeedState::Lockout,
+                    "unlocked" => SeedState::Unlocked,
+                    _ => return Err(format!("unknown state {v:?}")),
+                };
+                a.demo = true;
+            }
+            "--offset-min" => {
+                let v = value(&mut it, "--offset-min")?;
+                a.offset_min = Some(
+                    v.parse()
+                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
+                );
+            }
+            "--now" => {
+                let v = value(&mut it, "--now")?;
+                a.now = Some(
+                    v.parse()
+                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
+                );
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Lock — lock screen preview (not a secure session lock)
+
+Usage: crabby-lock [--theme light|dark|glass] [--demo]
+                   [--state locked|pin|password|lockout|unlocked]
+                   [--offset-min N] [--now UNIX]
+                   [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_LOCK_THEME works too)
+  --demo           Frozen clock and labelled demo auth stub
+                   (accepts any entry, verifies nothing; the
+                   Simulate reject toggle previews lockout)
+  --state <name>   Seed a preview state (implies --demo)
+  --offset-min <n> Local UTC offset in minutes (default: env
+                   CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
+  --now <unix>     Freeze the clock at this Unix time (QA)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (demo state; env CRABBY_LOCK_RENDER too)
+  --help           This text
+
+Security: this window does not lock your session, grab input,
+or verify any real credential. Typed characters are discarded;
+only entry length is tracked for the masked dots. Without
+--demo, unlock always fails closed (no auth backend wired).
+See docs/LOCK_SCREEN.md for the real platform paths.
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-lock: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_LOCK_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_LOCK_RENDER").ok());
+    let demo = args.demo || render.is_some();
+    let (offset_min, offset_source) = match args.offset_min {
+        Some(n) => (n, OffsetSource::Explicit),
+        None if demo => (-300, OffsetSource::Explicit),
+        None => discover_offset_min(),
+    };
+    let mut app = App::new(kind, demo, offset_min, offset_source, args.now, args.state);
+    let text = Text::load();
+
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 820u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Lock (preview)".into(),
+        width: 1280,
+        height: 820,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-lock: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    loop {
+        match window.next_event(Duration::from_millis(250)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+            }
+            Some(Event::Text(s)) => {
+                // Characters are validated for class, counted for
+                // the masked dots, and discarded. Never stored.
+                if app.controller.phase == LockPhase::Locked {
+                    for c in s.chars() {
+                        app.controller.entry.push(c);
+                    }
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => match key {
+                PKey::Backspace => {
+                    app.controller.entry.backspace();
+                }
+                PKey::Enter => app.submit(),
+                PKey::Escape => {
+                    if app.controller.phase == LockPhase::UnlockedDemo {
+                        app.activate("relock");
+                    } else {
+                        app.controller.entry.clear();
+                    }
+                }
+                PKey::Tab => {
+                    if app.policy.allow_user_switching {
+                        let next =
+                            (app.controller.selected + 1) % app.controller.users.len().max(1);
+                        app.activate(&format!("user:{next}"));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        app.tick();
+        // Clock, media progress and lockout countdown move with
+        // time, so redraw every tick (250 ms).
+        let scale = window.scale_factor();
+        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+        window.present(fb.pixels(), pw, ph);
+    }
+}

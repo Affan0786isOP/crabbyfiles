@@ -33,7 +33,10 @@
 
 use crate::ime::{imm_target_clause, parse_candidate_list, utf16_to_byte, DeadKey};
 use crate::windows_mouse::mouse_button_message;
-use crate::{Composition, CursorShape, Event, Key, Modifiers, PlatformError, Window, WindowConfig};
+use crate::{
+    Composition, CursorShape, Event, GetObjectHandler, Key, Modifiers, PlatformError, Window,
+    WindowConfig,
+};
 use foundation::ScaleFactor;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -193,6 +196,7 @@ const WM_MOUSEMOVE: UINT = 0x0200;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_DROPFILES: UINT = 0x0233;
+const WM_GETOBJECT: UINT = 0x003D;
 const WM_DPICHANGED: UINT = 0x02E0;
 const WM_DEADCHAR: UINT = 0x0103;
 const WM_IME_SETCONTEXT: UINT = 0x0281;
@@ -821,6 +825,9 @@ struct WindowState {
     ctrl_down: bool,
     shift_down: bool,
     alt_down: bool,
+    /// WM_GETOBJECT handler (UIA root provider), registered by
+    /// the app; `None` leaves the message to DefWindowProcW.
+    get_object_handler: Option<GetObjectHandler>,
 }
 
 impl WindowState {
@@ -842,6 +849,7 @@ impl WindowState {
             ctrl_down: false,
             shift_down: false,
             alt_down: false,
+            get_object_handler: None,
         }
     }
 }
@@ -948,6 +956,18 @@ unsafe extern "system" fn wnd_proc(
         return DefWindowProcW(hwnd, msg, w_param, l_param);
     };
     match msg {
+        WM_GETOBJECT => {
+            // UI Automation asks for the root provider here
+            // (l_param == UiaRootObjectId); other object ids
+            // (MSAA) fall through to the default procedure.
+            match &state.get_object_handler {
+                Some(handler) => match handler(hwnd as isize, w_param, l_param) {
+                    Some(result) => result,
+                    None => DefWindowProcW(hwnd, msg, w_param, l_param),
+                },
+                None => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }
         WM_SIZE => {
             let (pw, ph) = (
                 lo_word(l_param).max(0) as u32,
@@ -1495,6 +1515,9 @@ impl WinWindow {
 }
 
 impl Window for WinWindow {
+    fn set_get_object_handler(&mut self, handler: Option<GetObjectHandler>) {
+        self.state().get_object_handler = handler;
+    }
     fn native_handle(&self) -> Option<crate::NativeHandle> {
         Some(crate::NativeHandle::Win32 {
             hwnd: self.hwnd,

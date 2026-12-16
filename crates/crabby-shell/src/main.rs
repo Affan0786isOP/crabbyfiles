@@ -3,39 +3,77 @@
 //! UI engine (own platform/render/text/theme crates, no frameworks).
 //!
 //! Linux-first: apps from `.desktop` files, processes from `/proc`.
-//! Honest placeholders: running-window list needs a WM protocol
-//! (taskbar shows pinned + launched-this-session), sound control is
-//! not wired to PipeWire/ALSA yet.
+//! Shell services (docs/SHELL_SERVICES.md): a real
+//! org.freedesktop.Notifications D-Bus server, portal/X11
+//! screenshots, persistent clipboard + notification history,
+//! Alt-Tab/workspaces model, and Quick Settings wired to
+//! nmcli/rfkill/wpctl/backlight where present. Honest limits:
+//! the window list is launched-this-session until a WM feeds
+//! EWMH client lists in; the shell is not the window manager.
 //!
 //! P0 basics: customizable taskbar/Start (config file, see
 //! `ShellConfig`), crab mark drawn from the same geometry as the
-//! generated SVG, notification center, clipboard history (real
-//! platform clipboard), PNG screenshot, and a calculator.
+//! generated SVG, notification center (with validated action
+//! buttons), clipboard history (real platform clipboard,
+//! sensitive entries masked in the panel), PNG screenshot
+//! (shell framebuffer only today, not other windows; agent
+//! access gated by a separate permission, see `agent`), and a
+//! calculator. Agent API: `crabby_shell::agent` library facade
+//! with permissions/confirmation/audit, not a network/MCP
+//! endpoint.
 //!
+//! Suite registration: every Crabby app/tool is registered once in
+//! `crabby_shell::suite::SUITE_APPS` and surfaces here in the Start
+//! launcher (category chips + search), the taskbar pinned defaults
+//! and the Suite category view, merged with discovered `.desktop`
+//! apps (suite entries de-duplicate their packaged desktop files).
+//! Launch resolves sibling binaries next to the shell executable
+//! first, then `PATH`; Task Manager / Calculator / Clipboard fall
+//! back to the built-in shell views when not installed yet.
+//!
+//! CLI: `crabby-shell [--view=<view>] [--list-suite]`
 //! Env hooks for screenshots/tests:
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities|
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities|suite|
 //!                     notifications|clipboard|calculator
+//!   CRABBY_SHELL_THEME=light|dark|glass   (QA override)
+//!   CRABBY_SHELL_QUERY=<text>             (launcher search seed)
+//!   CRABBY_SHELL_CATEGORY=<category|installed> (launcher chip seed)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
 //!                     seeds demo notifications/clipboard for QA)
 //!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities
-//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|personalization|
-//!     accounts|privacy|accessibility
+//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|power|storage|
+//!     bluetooth|printers|default-apps|startup|personalization|
+//!     gaming|users|time|update|privacy|accessibility
 //!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
+//!   CRABBY_SETTINGS_CONFIRM=<row-id>  (seed the confirmation dialog
+//!                     for screenshot QA, e.g. storage.empty_trash)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
+//!
+//! Semantic agent CLI (same row ids as the UI; writes need
+//! Privacy > Agent access, consequential ones need --confirm):
+//!   crabby-shell settings list [category] | get <id> |
+//!     set <id> <value> [--confirm] |
+//!     reset [id|category:Name] [--confirm] | --json
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crabby_shell::settings::{self, Action, Category, Effect, RowKind, Settings, Snapshot};
+use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
+use crabby_shell::quick;
+use crabby_shell::services::{ServiceCommand, ServiceEvent};
+use crabby_shell::settings::{
+    self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
+    Snapshot,
+};
+use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::Theme;
+use ui::{Theme, ThemeKind};
 
 // ---------- text ----------
 struct Text {
@@ -109,14 +147,17 @@ enum View {
     Notifications,
     Clipboard,
     Calculator,
+    Quick,
 }
 
 struct Shell {
     theme: Theme,
     view: View,
-    apps: Vec<DesktopApp>,
+    apps: Vec<LauncherApp>,
     query: String,
+    filter: LauncherFilter,
     selected: usize,
+    page: usize,
     procs: Vec<ProcInfo>,
     prev_ticks: HashMap<u32, u64>,
     cpu_pct: HashMap<u32, f32>,
@@ -128,54 +169,90 @@ struct Shell {
     calc: Calculator,
     pending_clipboard_set: Option<String>,
     want_clipboard_read: bool,
-    pending_screenshot: bool,
+    pending_screenshot: Option<CaptureMode>,
+    workspaces: WorkspaceManager,
+    alt_tab: Option<AltTabSession>,
+    service_events: Option<std::sync::mpsc::Receiver<ServiceEvent>>,
+    service_cmds: Option<std::sync::mpsc::Sender<ServiceCommand>>,
+    toast: Option<(u64, Instant)>,
+    capture_rx: Option<std::sync::mpsc::Receiver<Result<CaptureOutcome, String>>>,
+    next_window_id: u64,
     settings: Settings,
     category: Category,
     snapshot: Snapshot,
+    pending_confirm: Option<PendingConfirm>,
     status: String,
     last_refresh: Instant,
     hover: Point,
 }
 
-const UTILITIES: &[(&str, &str, &str)] = &[
-    ("File Manager", "CrabbyFiles", "crabbyfiles"),
-    ("Terminal", "xterm", "xterm"),
-    ("Web Browser", "Firefox", "firefox"),
-    ("Task Manager", "Processes, CPU, memory", "@tasks"),
-    ("Settings", "Display, sound, network, privacy", "@control"),
-    ("App Launcher", "All installed apps", "@launcher"),
-    ("Notifications", "Alerts and history", "@notifications"),
-    ("Clipboard", "Copied text history", "@clipboard"),
-    ("Calculator", "Quick arithmetic", "@calculator"),
-    ("Screenshot", "Save PNG to Pictures", "@screenshot"),
+/// A consequential Settings action waiting on the opaque
+/// confirmation dialog. Nothing executes until Confirm is clicked.
+struct PendingConfirm {
+    id: String,
+    action: Action,
+    choice_value: Option<String>,
+    confirmation: Confirmation,
+    reset_category: Option<Category>,
+}
+
+/// Built-in shell tools shown under the Suite category cards.
+/// (Suite apps themselves come from the registry, not this list.)
+const SHELL_TOOLS: &[(&str, &str)] = &[
+    ("Notifications", "@notifications"),
+    ("Clipboard", "@clipboard"),
+    ("Calculator", "@calculator"),
+    ("Screenshot", "@screenshot"),
+    ("All Apps", "@launcher"),
 ];
 
 impl Shell {
     fn new(view: View) -> Self {
         let config = load_config();
-        let clipboard = ClipboardHistory::new(config.clipboard_history_max);
+        let clipboard =
+            ClipboardHistory::load_from(&clipboard_history_path(), config.clipboard_history_max);
         let settings = Settings::load();
-        let theme = theme_for(&settings.theme);
+        let theme = match std::env::var("CRABBY_SHELL_THEME").as_deref() {
+            Ok(name @ ("light" | "dark" | "glass")) => theme_for(name),
+            _ => theme_for(&settings.theme),
+        };
+        let filter = match std::env::var("CRABBY_SHELL_CATEGORY").as_deref() {
+            Ok("installed") => LauncherFilter::Installed,
+            Ok(name) => SuiteCategory::from_name(name)
+                .map(LauncherFilter::Category)
+                .unwrap_or(LauncherFilter::All),
+            _ => LauncherFilter::All,
+        };
         let category = std::env::var("CRABBY_SETTINGS_CATEGORY")
             .ok()
             .and_then(|v| Category::from_name(&v))
             .unwrap_or(Category::Display);
         let mut s = Self {
             config,
-            notifications: NotificationCenter::default(),
+            notifications: NotificationCenter::load_from(&notifications_path(), 50),
             clipboard,
             calc: Calculator::default(),
             pending_clipboard_set: None,
             want_clipboard_read: false,
-            pending_screenshot: false,
+            pending_screenshot: None,
+            workspaces: WorkspaceManager::default(),
+            alt_tab: None,
+            service_events: None,
+            service_cmds: None,
+            toast: None,
+            capture_rx: None,
+            next_window_id: 1000,
             theme,
             settings,
             category,
             snapshot: settings::snapshot(),
+            pending_confirm: None,
             view,
-            apps: discover_apps(),
-            query: String::new(),
+            apps: merge_launcher_apps(&discover_apps()),
+            query: std::env::var("CRABBY_SHELL_QUERY").unwrap_or_default(),
+            filter,
             selected: 0,
+            page: 0,
             procs: Vec::new(),
             prev_ticks: HashMap::new(),
             cpu_pct: HashMap::new(),
@@ -186,6 +263,29 @@ impl Shell {
             hover: Point::new(-100.0, -100.0),
         };
         s.refresh_procs();
+        // Screenshot QA: seed the confirmation dialog for one row.
+        if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
+            let rows = settings::rows(s.category, &s.settings, &s.snapshot);
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                let action = match &row.kind {
+                    RowKind::Toggle { .. } => Action::Toggle,
+                    RowKind::Choice { .. } => Action::Choice(0),
+                    RowKind::Stepper { .. } => Action::Step(1),
+                    RowKind::Button { .. } | RowKind::Info(_) => Action::Press,
+                };
+                if let Some(confirmation) =
+                    settings::confirmation_for(&row.id, action, &s.settings, &s.snapshot)
+                {
+                    s.pending_confirm = Some(PendingConfirm {
+                        id: row.id.clone(),
+                        action,
+                        choice_value: None,
+                        confirmation,
+                        reset_category: None,
+                    });
+                }
+            }
+        }
         s
     }
     fn refresh_procs(&mut self) {
@@ -204,17 +304,48 @@ impl Shell {
         self.procs = procs;
         self.last_refresh = now;
     }
+    fn persist_notifications(&self) {
+        let _ = self.notifications.save_to(&notifications_path());
+    }
+    fn persist_clipboard(&self) {
+        let _ = self.clipboard.save_to(&clipboard_history_path());
+    }
+    fn service_send(&self, cmd: ServiceCommand) {
+        if let Some(tx) = &self.service_cmds {
+            let _ = tx.send(cmd);
+        }
+    }
     fn notify(&mut self, title: &str, body: &str, urgency: Urgency) {
         if self.config.notifications_enabled {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            self.notifications
+            let suppressed = self.settings.do_not_disturb && urgency != Urgency::Critical;
+            let id = self
+                .notifications
                 .push("Crabby Shell", title, body, urgency, now);
+            if suppressed {
+                if let Some(n) = self.notifications.items().iter().find(|n| n.id == id) {
+                    let mut n = n.clone();
+                    n.read = true;
+                    self.notifications.upsert(n);
+                }
+            } else {
+                self.toast = Some((id, Instant::now()));
+            }
+            self.persist_notifications();
         }
     }
+    fn launch_app(&mut self, app: &LauncherApp) {
+        let (name, exec, fallback) = (app.name.clone(), app.exec.clone(), app.fallback);
+        self.launch_inner(&name, &exec, fallback);
+    }
     fn launch(&mut self, name: &str, exec: &str) {
+        let fallback = suite_app_by_exec(exec).and_then(|a| a.fallback);
+        self.launch_inner(name, exec, fallback);
+    }
+    fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
         match exec {
             "@tasks" => {
                 self.view = View::Tasks;
@@ -231,8 +362,13 @@ impl Shell {
                 self.want_clipboard_read = true;
             }
             "@calculator" => self.view = View::Calculator,
+            "@quick" => self.view = View::Quick,
             "@screenshot" => {
-                self.pending_screenshot = true;
+                self.pending_screenshot = Some(CaptureMode::FullScreen);
+                self.view = View::Desktop;
+            }
+            "@screenshot-window" => {
+                self.pending_screenshot = Some(CaptureMode::ActiveWindow);
                 self.view = View::Desktop;
             }
             _ => {
@@ -240,19 +376,35 @@ impl Shell {
                 if argv.is_empty() {
                     return;
                 }
-                match Command::new(&argv[0]).args(&argv[1..]).spawn() {
+                let program = resolve_launch_program(&argv[0], exe_dir().as_deref());
+                match Command::new(&program).args(&argv[1..]).spawn() {
                     Ok(_) => {
                         if !self.launched.iter().any(|n| n == name) {
                             self.launched.push(name.into());
                         }
+                        let wid = self.next_window_id;
+                        self.next_window_id += 1;
+                        let ws = self.workspaces.current;
+                        self.workspaces.add_window(wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
                         self.view = View::Desktop;
                     }
                     Err(e) => {
-                        self.status = format!("Could not launch {name}: {e}");
-                        let msg = self.status.clone();
-                        self.notify("Launch failed", &msg, Urgency::Normal);
+                        // Standalone suite binary not installed yet:
+                        // open the built-in shell view instead of
+                        // dead-ending (Task Manager, Calculator,
+                        // Clipboard).
+                        if let Some(fb) = fallback {
+                            self.status =
+                                format!("{name} is not installed yet; opened the built-in view");
+                            let fb = fb.to_string();
+                            self.launch_inner(name, &fb, None);
+                        } else {
+                            self.status = format!("Could not launch {name}: {e}");
+                            let msg = self.status.clone();
+                            self.notify("Launch failed", &msg, Urgency::Normal);
+                        }
                     }
                 }
             }
@@ -304,36 +456,276 @@ fn wallpaper_colors(s: &Settings) -> (Color, Color) {
 }
 
 impl Shell {
-    /// Persist + apply one Settings interaction, honestly reporting
-    /// whether a real backend took it or it is only stored.
-    fn settings_action(&mut self, id: &str, action: Action) {
-        let (effect, mut status) = settings::apply(&mut self.settings, id, action);
-        match effect {
-            Effect::Theme => self.theme = theme_for(&self.settings.theme),
-            Effect::Volume => {
-                if apply_volume(&self.settings) {
-                    status.push_str(" (applied)");
-                } else {
-                    status.push_str(" (stored; no wpctl/pactl backend)");
-                }
+    /// Entry point for a Settings interaction: consequential writes
+    /// park in the confirmation dialog; everything else executes now.
+    fn settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        if let Some(confirmation) =
+            settings::confirmation_for(id, action, &self.settings, &self.snapshot)
+        {
+            self.pending_confirm = Some(PendingConfirm {
+                id: id.to_string(),
+                action,
+                choice_value,
+                confirmation,
+                reset_category: None,
+            });
+            return;
+        }
+        self.execute_settings_action(id, action, choice_value);
+    }
+
+    fn confirm_pending(&mut self) {
+        let Some(pending) = self.pending_confirm.take() else {
+            return;
+        };
+        if let Some(cat) = pending.reset_category {
+            let n = settings::reset_category(&mut self.settings, cat);
+            self.theme = theme_for(&self.settings.theme);
+            self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
+            if let Err(e) = self.settings.save() {
+                self.status = format!("Could not save settings: {e}");
             }
-            Effect::Brightness => {
-                if apply_brightness(self.settings.brightness_pct) {
-                    status.push_str(" (applied)");
+            return;
+        }
+        self.execute_settings_action(&pending.id, pending.action, pending.choice_value);
+    }
+
+    /// Persist + apply one confirmed (or non-consequential) Settings
+    /// interaction, honestly reporting whether a real backend took
+    /// it or it is only stored.
+    fn execute_settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        let mut status: String;
+        match (id, action) {
+            ("storage.empty_trash", Action::Press) => {
+                status = match settings::empty_trash() {
+                    Ok((items, bytes)) => format!(
+                        "Trash emptied: {items} item(s), {} freed",
+                        settings::human_bytes(bytes)
+                    ),
+                    Err(e) => format!("Could not empty trash: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("storage.clear_thumbnails", Action::Press) => {
+                status = match settings::clear_thumbnail_cache() {
+                    Ok((items, bytes)) => format!(
+                        "Thumbnail cache cleared: {items} file(s), {} freed",
+                        settings::human_bytes(bytes)
+                    ),
+                    Err(e) => format!("Could not clear thumbnail cache: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("printers.test_page", Action::Press) => {
+                status = match settings::test_page_path() {
+                    Some(page) => {
+                        let printer = if !self.settings.default_printer.is_empty() {
+                            Some(self.settings.default_printer.clone())
+                        } else {
+                            self.snapshot.system_default_printer.clone()
+                        };
+                        let mut args: Vec<String> = Vec::new();
+                        if let Some(pr) = &printer {
+                            args.push("-d".into());
+                            args.push(pr.clone());
+                        }
+                        args.push(page.to_string_lossy().into_owned());
+                        let ok = Command::new("lp")
+                            .args(&args)
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|st| st.success())
+                            .unwrap_or(false);
+                        if ok {
+                            "Test page sent to printer".into()
+                        } else {
+                            "Could not print test page (lp unavailable or no printer)".into()
+                        }
+                    }
+                    None => "No CUPS test page found on this system".into(),
+                };
+            }
+            ("default_apps.reset", Action::Press) => {
+                status = match settings::reset_default_apps() {
+                    Ok(()) => {
+                        self.settings.default_browser.clear();
+                        self.settings.default_mail.clear();
+                        self.settings.default_files.clear();
+                        "Default apps reset (mimeapps.list entries removed)".into()
+                    }
+                    Err(e) => format!("Could not reset default apps: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("privacy.reset_all", Action::Press) => {
+                settings::reset_all(&mut self.settings);
+                self.theme = theme_for(&self.settings.theme);
+                status = "All settings reset to defaults".into();
+            }
+            ("startup.open_folder", Action::Press) => {
+                let dir = settings::autostart_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                status = match Command::new("crabbyfiles").arg(&dir).spawn() {
+                    Ok(_) => format!("Opened {}", dir.display()),
+                    Err(e) => format!("Could not open {}: {e}", dir.display()),
+                };
+            }
+            ("update.check", Action::Press) => {
+                self.snapshot = settings::snapshot();
+                status = match &self.snapshot.package_sync {
+                    Some(sync) => format!("Local check only: {sync}. No network check performed."),
+                    None => {
+                        "Local check only: no package metadata found. No network check performed."
+                            .into()
+                    }
+                };
+            }
+            _ if id.starts_with("startup.entry:") => {
+                let file = id.trim_start_matches("startup.entry:").to_string();
+                let entry = self
+                    .snapshot
+                    .autostart
+                    .iter()
+                    .find(|e| e.file == file)
+                    .cloned();
+                status = match entry {
+                    Some(entry) => match settings::set_startup_enabled(&file, !entry.enabled) {
+                        Ok(()) => format!(
+                            "{} {} at login",
+                            entry.name,
+                            if entry.enabled { "disabled" } else { "enabled" }
+                        ),
+                        Err(e) => format!("Could not update {file}: {e}"),
+                    },
+                    None => format!("Startup entry {file} no longer exists"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            _ if settings::is_dynamic_choice(id) => {
+                let value = choice_value.unwrap_or_default();
+                status = settings::apply_choice_value(&mut self.settings, id, &value);
+                status.push_str(&self.dynamic_backend_status(id, &value));
+                self.snapshot = settings::snapshot();
+            }
+            _ => {
+                let (effect, applied_status) = settings::apply(&mut self.settings, id, action);
+                status = applied_status;
+                match effect {
+                    Effect::Theme => self.theme = theme_for(&self.settings.theme),
+                    Effect::Volume => {
+                        if apply_volume(&self.settings) {
+                            status.push_str(" (applied)");
+                        } else {
+                            status.push_str(" (stored; no wpctl/pactl backend)");
+                        }
+                    }
+                    Effect::Brightness => {
+                        if apply_brightness(self.settings.brightness_pct) {
+                            status.push_str(" (applied)");
+                            self.snapshot = settings::snapshot();
+                        } else {
+                            status.push_str(" (stored; backlight not writable)");
+                        }
+                    }
+                    Effect::PowerPlan => {
+                        if settings::apply_power_plan(&self.settings.power_plan) {
+                            status.push_str(" (governor applied)");
+                        } else {
+                            status.push_str(" (stored; governor needs admin)");
+                        }
+                        self.snapshot = settings::snapshot();
+                    }
+                    Effect::DoNotDisturb => {
+                        self.service_send(ServiceCommand::SetDoNotDisturb(
+                            self.settings.do_not_disturb,
+                        ));
+                        status.push_str(" (notification server updated)");
+                    }
+                    Effect::Wifi => {
+                        status.push_str(if run_plan(&quick::wifi_commands(self.settings.wifi)) {
+                            " (applied via nmcli)"
+                        } else {
+                            " (stored; nmcli unavailable)"
+                        });
+                    }
+                    Effect::Bluetooth => {
+                        status.push_str(
+                            if run_plan(&quick::bluetooth_commands(self.settings.bluetooth_enabled))
+                            {
+                                " (applied)"
+                            } else {
+                                " (stored; nmcli/rfkill unavailable)"
+                            },
+                        );
+                    }
+                    Effect::Airplane => {
+                        status.push_str(
+                            if run_plan(&quick::airplane_commands(self.settings.airplane_mode)) {
+                                " (applied)"
+                            } else {
+                                " (stored; nmcli/rfkill unavailable)"
+                            },
+                        );
+                    }
+                    Effect::None => {}
+                }
+                if id == "bluetooth.enabled" {
+                    let args = settings::rfkill_bluetooth_args(self.settings.bluetooth_enabled);
+                    if run_ok(args[0], &args[1..]) {
+                        status.push_str(" (applied via rfkill)");
+                    } else {
+                        status.push_str(" (stored; rfkill unavailable)");
+                    }
                     self.snapshot = settings::snapshot();
-                } else {
-                    status.push_str(" (stored; backlight not writable)");
                 }
             }
-            Effect::None => {}
         }
         if let Err(e) = self.settings.save() {
             status = format!("Could not save settings: {e}");
         }
         self.status = status;
     }
+
+    /// System write behind a confirmed dynamic choice.
+    fn dynamic_backend_status(&self, id: &str, value: &str) -> String {
+        match id {
+            "printers.default" => {
+                let args = settings::lpoptions_default_args(value);
+                if run_ok(args[0], &args[1..]) {
+                    " (applied via lpoptions)".into()
+                } else {
+                    " (stored; lpoptions unavailable)".into()
+                }
+            }
+            "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
+                let mime = self
+                    .snapshot
+                    .default_apps
+                    .iter()
+                    .find(|r| format!("default_apps.{}", r.role) == id)
+                    .map(|r| r.mime)
+                    .unwrap_or("");
+                match settings::set_default_app(mime, value) {
+                    Ok(()) => " (written to mimeapps.list)".into(),
+                    Err(e) => format!(" (stored; mimeapps write failed: {e})"),
+                }
+            }
+            _ => String::new(),
+        }
+    }
 }
 
+/// Try argv plans in order until one exits successfully.
+fn run_plan(plans: &[Vec<String>]) -> bool {
+    plans.iter().any(|argv| {
+        !argv.is_empty()
+            && run_ok(
+                &argv[0],
+                &argv[1..].iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+    })
+}
 fn run_ok(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
         .args(args)
@@ -375,9 +767,9 @@ fn start_rect(h: f32, bh: f32) -> Rect {
 }
 fn pinned_rect(i: usize, h: f32, bh: f32) -> Rect {
     Rect::new(
-        138.0 + i as f32 * 92.0,
+        138.0 + i as f32 * 112.0,
         h - bh + (bh - 40.0) / 2.0,
-        84.0,
+        104.0,
         40.0,
     )
 }
@@ -393,6 +785,29 @@ fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
 }
 fn accent(shell: &Shell) -> Color {
     Color::from_hex(&shell.config.accent).unwrap_or(Color::rgb(0xf0, 0x64, 0x23))
+}
+/// Theme foreground: dark text on Light, white on Dark/Glass.
+/// All panel/taskbar text and translucent chips go through these
+/// so the three themes are real, not a label.
+fn fg(shell: &Shell) -> Color {
+    shell.theme.text
+}
+fn fg_a(shell: &Shell, alpha: u8) -> Color {
+    shell.theme.text.with_alpha(alpha)
+}
+fn panel_bg(shell: &Shell) -> Color {
+    match shell.theme.kind {
+        ThemeKind::Light => Color::rgb(0xf2, 0xf4, 0xf8).with_alpha(242),
+        ThemeKind::Dark => Color::rgb(0x1b, 0x1e, 0x24).with_alpha(242),
+        ThemeKind::Glass => Color::rgb(0x16, 0x2c, 0x47).with_alpha(222),
+    }
+}
+fn bar_bg(shell: &Shell) -> Color {
+    match shell.theme.kind {
+        ThemeKind::Light => Color::rgb(0xe8, 0xec, 0xf2).with_alpha(235),
+        ThemeKind::Dark => Color::rgb(0x14, 0x16, 0x1b).with_alpha(235),
+        ThemeKind::Glass => Color::rgb(0x12, 0x22, 0x38).with_alpha(215),
+    }
 }
 /// Draw the crab mark with painter primitives, mirroring
 /// `crab_svg` geometry/colors (customizable via config).
@@ -475,13 +890,427 @@ fn tz_offset_uncached() -> i64 {
                 .unwrap_or(0)
         })
 }
-fn now_clock() -> (String, String) {
+fn now_clock(shell: &Shell) -> (String, String) {
     let (secs, off) = (unix_now(), tz_offset());
-    (format_clock(secs, off), format_date(secs, off))
+    let clock = if shell.settings.time_format == "12h" {
+        format_clock_12h(secs, off)
+    } else {
+        format_clock(secs, off)
+    };
+    (
+        clock,
+        format_date_style(secs, off, &shell.settings.date_format),
+    )
+}
+
+// ---------- suite icons ----------
+// Vector glyphs drawn with painter primitives on a coloured tile:
+// no emoji, no icon font, no image assets. `r` is the glyph radius,
+// `fg` the stroke colour (white on tiles), `bg` the tile colour
+// used for cut-outs.
+fn icon_arc(p: &mut Painter, c: Point, r: f32, a0: f32, a1: f32, w: f32, fg: Color) {
+    let steps = 20;
+    let mut prev = Point::new(c.x + r * a0.cos(), c.y + r * a0.sin());
+    for i in 1..=steps {
+        let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+        let pt = Point::new(c.x + r * a.cos(), c.y + r * a.sin());
+        p.line(prev, pt, w, fg);
+        prev = pt;
+    }
+}
+fn icon_ellipse(p: &mut Painter, c: Point, rx: f32, ry: f32, w: f32, fg: Color) {
+    let steps = 24;
+    let mut prev = Point::new(c.x + rx, c.y);
+    for i in 1..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let pt = Point::new(c.x + rx * a.cos(), c.y + ry * a.sin());
+        p.line(prev, pt, w, fg);
+        prev = pt;
+    }
+}
+
+fn draw_suite_icon(p: &mut Painter, icon: SuiteIcon, c: Point, r: f32, fg: Color, bg: Color) {
+    let u = r / 14.0;
+    let w = (r * 0.13).max(1.5);
+    let pt = |x: f32, y: f32| Point::new(c.x + x * u, c.y + y * u);
+    let line =
+        |p: &mut Painter, x1: f32, y1: f32, x2: f32, y2: f32| p.line(pt(x1, y1), pt(x2, y2), w, fg);
+    let rect = |p: &mut Painter, x: f32, y: f32, rw: f32, rh: f32| {
+        p.border(
+            Rect::new(c.x + x * u, c.y + y * u, rw * u, rh * u),
+            2.5 * u,
+            w,
+            fg,
+        )
+    };
+    match icon {
+        SuiteIcon::Files => {
+            p.polygon(
+                &[
+                    pt(-12.0, -7.0),
+                    pt(-4.0, -7.0),
+                    pt(-1.5, -3.5),
+                    pt(12.0, -3.5),
+                    pt(12.0, 9.0),
+                    pt(-12.0, 9.0),
+                ],
+                fg,
+            );
+            p.line(pt(-12.0, -1.0), pt(12.0, -1.0), w * 0.7, bg);
+        }
+        SuiteIcon::Terminal => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            line(p, -7.0, -4.0, -2.5, 0.0);
+            line(p, -2.5, 0.0, -7.0, 4.0);
+            line(p, 1.0, 5.0, 7.0, 5.0);
+        }
+        SuiteIcon::Tasks => {
+            icon_arc(
+                p,
+                pt(0.0, 3.0),
+                11.0 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            line(p, -11.0, 3.0, 11.0, 3.0);
+            line(p, 0.0, 3.0, 6.0, -4.0);
+            p.circle(pt(0.0, 3.0), 2.2 * u, fg);
+            line(p, -7.0, 8.5, 7.0, 8.5);
+        }
+        SuiteIcon::Editor => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            for (i, len) in [9.0, 9.0, 6.0].iter().enumerate() {
+                let y = -5.0 + i as f32 * 5.0;
+                line(p, -4.5, y, -4.5 + len, y);
+            }
+        }
+        SuiteIcon::ImageViewer => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            p.circle(pt(6.0, -4.0), 2.6 * u, fg);
+            p.polygon(
+                &[
+                    pt(-12.0, 9.0),
+                    pt(-3.0, -1.0),
+                    pt(3.0, 5.0),
+                    pt(7.0, 1.0),
+                    pt(12.0, 9.0),
+                ],
+                fg,
+            );
+        }
+        SuiteIcon::Browser => {
+            p.circle_border(c, 11.0 * u, w, fg);
+            icon_ellipse(p, c, 5.0 * u, 11.0 * u, w * 0.8, fg);
+            line(p, -11.0, 0.0, 11.0, 0.0);
+        }
+        SuiteIcon::Mail => {
+            rect(p, -12.0, -8.0, 24.0, 16.0);
+            line(p, -12.0, -7.0, 0.0, 2.0);
+            line(p, 12.0, -7.0, 0.0, 2.0);
+        }
+        SuiteIcon::Calendar => {
+            rect(p, -11.0, -9.0, 22.0, 19.0);
+            line(p, -11.0, -3.5, 11.0, -3.5);
+            line(p, -6.0, -12.0, -6.0, -6.0);
+            line(p, 6.0, -12.0, 6.0, -6.0);
+            for x in [-6.0, 0.0, 6.0] {
+                for y in [1.5, 6.5] {
+                    p.circle(pt(x, y), 1.5 * u, fg);
+                }
+            }
+        }
+        SuiteIcon::Notes => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, 3.0, -11.0, 3.0, -6.0);
+            line(p, 3.0, -6.0, 8.0, -6.0);
+            line(p, -4.5, 0.0, 4.5, 0.0);
+            line(p, -4.5, 5.0, 1.5, 5.0);
+        }
+        SuiteIcon::Media => {
+            p.circle_border(c, 11.5 * u, w, fg);
+            p.polygon(&[pt(-3.5, -6.0), pt(-3.5, 6.0), pt(7.0, 0.0)], fg);
+        }
+        SuiteIcon::Pdf => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, 2.0, -11.0, 2.0, -5.0);
+            line(p, 2.0, -5.0, 8.0, -5.0);
+            p.rounded_rect(
+                Rect::new(c.x - 8.0 * u, c.y + 2.0 * u, 16.0 * u, 4.5 * u),
+                1.0,
+                fg,
+            );
+            line(p, -4.5, -2.0, 0.5, -2.0);
+        }
+        SuiteIcon::Archive => {
+            rect(p, -11.0, -6.0, 22.0, 15.0);
+            line(p, -12.0, -6.0, 12.0, -6.0);
+            line(p, -12.0, -10.0, 12.0, -10.0);
+            line(p, -12.0, -10.0, -12.0, -6.0);
+            line(p, 12.0, -10.0, 12.0, -6.0);
+            for y in [-2.0, 2.0, 6.0] {
+                p.circle(pt(0.0, y), 1.4 * u, fg);
+            }
+        }
+        SuiteIcon::Backup => {
+            icon_arc(p, c, 9.5 * u, -0.4, std::f32::consts::TAU - 1.1, w, fg);
+            p.polygon(&[pt(3.0, -13.0), pt(11.0, -10.5), pt(5.5, -4.5)], fg);
+            p.circle(c, 2.4 * u, fg);
+        }
+        SuiteIcon::Store => {
+            line(p, -9.0, -4.0, 9.0, -4.0);
+            line(p, -9.0, -4.0, -7.5, 11.0);
+            line(p, 9.0, -4.0, 7.5, 11.0);
+            line(p, -7.5, 11.0, 7.5, 11.0);
+            icon_arc(
+                p,
+                pt(0.0, -4.0),
+                5.0 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            p.circle(pt(0.0, 3.5), 2.0 * u, fg);
+        }
+        SuiteIcon::Calculator => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, -4.5, -6.0, 4.5, -6.0);
+            for x in [-4.0, 0.0, 4.0] {
+                for y in [-1.0, 3.5, 8.0] {
+                    p.circle(pt(x, y), 1.4 * u, fg);
+                }
+            }
+        }
+        SuiteIcon::Clock => {
+            p.circle_border(c, 11.5 * u, w, fg);
+            line(p, 0.0, 0.0, 0.0, -7.0);
+            line(p, 0.0, 0.0, 5.0, 2.5);
+            p.circle(c, 1.8 * u, fg);
+        }
+        SuiteIcon::Paint => {
+            p.circle_border(pt(-1.0, 0.0), 10.0 * u, w, fg);
+            for (x, y) in [(-6.0, -4.0), (-1.0, -6.5), (3.5, -3.5), (-6.5, 2.0)] {
+                p.circle(pt(x, y), 1.9 * u, fg);
+            }
+            line(p, 6.0, 6.0, 12.0, 12.0);
+            p.circle(pt(5.0, 5.0), 2.4 * u, fg);
+        }
+        SuiteIcon::Clipboard => {
+            rect(p, -8.5, -9.0, 17.0, 20.0);
+            p.rounded_rect(
+                Rect::new(c.x - 4.5 * u, c.y - 12.5 * u, 9.0 * u, 5.0 * u),
+                2.0 * u,
+                fg,
+            );
+            line(p, -4.5, 0.0, -1.5, 3.0);
+            line(p, -1.5, 3.0, 4.5, -3.5);
+            line(p, -4.5, 7.5, 4.5, 7.5);
+        }
+        SuiteIcon::Settings => {
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                p.line(
+                    Point::new(c.x + 7.5 * u * a.cos(), c.y + 7.5 * u * a.sin()),
+                    Point::new(c.x + 11.5 * u * a.cos(), c.y + 11.5 * u * a.sin()),
+                    w * 1.5,
+                    fg,
+                );
+            }
+            p.circle_border(c, 7.5 * u, w, fg);
+            p.circle(c, 3.0 * u, fg);
+        }
+        SuiteIcon::Devices => {
+            rect(p, -7.0, -7.0, 14.0, 14.0);
+            rect(p, -3.0, -3.0, 6.0, 6.0);
+            for t in [-5.0, 0.0, 5.0] {
+                line(p, t, -11.5, t, -7.0);
+                line(p, t, 7.0, t, 11.5);
+                line(p, -11.5, t, -7.0, t);
+                line(p, 7.0, t, 11.5, t);
+            }
+        }
+        SuiteIcon::Disk => {
+            for y in [-6.0, 0.0, 6.0] {
+                icon_ellipse(p, pt(0.0, y), 11.0 * u, 4.2 * u, w, fg);
+            }
+            line(p, -11.0, -6.0, -11.0, 6.0);
+            line(p, 11.0, -6.0, 11.0, 6.0);
+            p.circle(pt(6.5, 6.0), 1.5 * u, fg);
+        }
+        SuiteIcon::Events => {
+            rect(p, -9.0, -11.0, 18.0, 22.0);
+            for (i, y) in [-6.0, -1.0, 4.0].iter().enumerate() {
+                p.circle(pt(-5.0, *y), 1.5 * u, fg);
+                line(p, -1.5, *y, if i == 1 { 3.0 } else { 5.5 }, *y);
+            }
+            line(p, -5.0, 8.5, 5.5, 8.5);
+        }
+        SuiteIcon::Services => {
+            for (y, x) in [(-7.0, 3.0), (0.0, -4.0), (7.0, 5.0)] {
+                line(p, -11.0, y, 11.0, y);
+                p.circle(pt(x, y), 3.2 * u, bg);
+                p.circle_border(pt(x, y), 3.2 * u, w, fg);
+            }
+        }
+        SuiteIcon::Firewall => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            line(p, -12.0, -3.0, 12.0, -3.0);
+            line(p, -12.0, 3.0, 12.0, 3.0);
+            for x in [-4.0, 4.0] {
+                line(p, x, -9.0, x, -3.0);
+                line(p, x, 3.0, x, 9.0);
+            }
+            line(p, 0.0, -3.0, 0.0, 3.0);
+            line(p, -8.0, -3.0, -8.0, 3.0);
+            line(p, 8.0, -3.0, 8.0, 3.0);
+        }
+        SuiteIcon::Security => {
+            let shield = [
+                pt(0.0, -12.0),
+                pt(9.0, -8.5),
+                pt(9.0, 1.0),
+                pt(0.0, 12.0),
+                pt(-9.0, 1.0),
+                pt(-9.0, -8.5),
+            ];
+            p.polygon(&shield, fg.with_alpha(70));
+            for i in 0..shield.len() {
+                p.line(shield[i], shield[(i + 1) % shield.len()], w, fg);
+            }
+            line(p, -4.5, 0.0, -1.0, 3.5);
+            line(p, -1.0, 3.5, 5.0, -4.0);
+        }
+        SuiteIcon::Recovery => {
+            p.circle_border(c, 11.0 * u, w * 1.6, fg);
+            p.circle_border(c, 5.0 * u, w, fg);
+            for a in [0.6f32, 2.2, 3.8, 5.4] {
+                p.line(
+                    Point::new(c.x + 5.0 * u * a.cos(), c.y + 5.0 * u * a.sin()),
+                    Point::new(c.x + 11.0 * u * a.cos(), c.y + 11.0 * u * a.sin()),
+                    w,
+                    fg,
+                );
+            }
+        }
+        SuiteIcon::Generic => {
+            p.circle_border(c, 10.5 * u, w, fg);
+            p.circle(c, 2.2 * u, fg);
+        }
+    }
+}
+
+/// Coloured rounded tile + glyph (or initial letter for
+/// third-party apps), centred at `c` with side `size`.
+fn draw_app_tile(
+    p: &mut Painter,
+    text: &Text,
+    icon: SuiteIcon,
+    tile_rgb: u32,
+    name: &str,
+    c: Point,
+    size: f32,
+) {
+    let tile = Rect::new(c.x - size / 2.0, c.y - size / 2.0, size, size);
+    let bg = Color::rgb(
+        (tile_rgb >> 16) as u8,
+        (tile_rgb >> 8) as u8,
+        tile_rgb as u8,
+    );
+    p.rounded_rect(tile, size * 0.26, bg);
+    p.border(tile, size * 0.26, 1.0, Color::WHITE.with_alpha(46));
+    if icon == SuiteIcon::Generic {
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let fs = size * 0.46;
+        text.draw(
+            p,
+            &initial,
+            c.x - text.width(&initial, fs) / 2.0,
+            c.y + fs * 0.36,
+            fs,
+            Color::WHITE,
+        );
+    } else {
+        draw_suite_icon(p, icon, c, size * 0.36, Color::WHITE, bg);
+    }
+}
+
+// ---------- theme palette ----------
+// The panel is a dialog surface: opaque in every theme, including
+// Glass (translucency is for the taskbar chrome only), so text
+// never fights the wallpaper behind it.
+struct Pal {
+    panel: Color,
+    card: Color,
+    card_hover: Color,
+    selected: Color,
+    text: Color,
+    muted: Color,
+    faint: Color,
+    border: Color,
+    bar: Color,
+    bar_text: Color,
+    bar_muted: Color,
+    bar_card: Color,
+    bar_card_hover: Color,
+}
+fn palette(theme: &Theme) -> Pal {
+    match theme.kind {
+        ThemeKind::Light => Pal {
+            panel: theme.dialog_surface(),
+            card: Color::WHITE,
+            card_hover: Color::rgb(0xee, 0xf2, 0xf7),
+            selected: Color::rgb(0xdb, 0xea, 0xfe),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: theme.border,
+            bar: Color::rgb(0xf7, 0xf7, 0xf7).with_alpha(244),
+            bar_text: theme.text,
+            bar_muted: theme.text_muted,
+            bar_card: Color::BLACK.with_alpha(16),
+            bar_card_hover: Color::BLACK.with_alpha(30),
+        },
+        ThemeKind::Dark => Pal {
+            panel: theme.dialog_surface(),
+            card: Color::rgb(0x36, 0x36, 0x36),
+            card_hover: Color::rgb(0x41, 0x41, 0x41),
+            selected: Color::rgb(0x1e, 0x3a, 0x5f),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: theme.border,
+            bar: Color::rgb(0x1c, 0x1c, 0x1c).with_alpha(246),
+            bar_text: theme.text,
+            bar_muted: theme.text_muted,
+            bar_card: Color::WHITE.with_alpha(22),
+            bar_card_hover: Color::WHITE.with_alpha(40),
+        },
+        ThemeKind::Glass => Pal {
+            panel: theme.dialog_surface(),
+            card: theme.dialog_card(),
+            card_hover: Color::rgb(0x2a, 0x4a, 0x75),
+            selected: Color::rgb(0x2f, 0x5d, 0x8a),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: Color::WHITE.with_alpha(64),
+            bar: Color::rgb(0x12, 0x22, 0x38).with_alpha(218),
+            bar_text: Color::WHITE,
+            bar_muted: Color::WHITE.with_alpha(190),
+            bar_card: Color::WHITE.with_alpha(28),
+            bar_card_hover: Color::WHITE.with_alpha(50),
+        },
+    }
 }
 
 fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let t = &shell.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     // Desktop: deep-sea gradient + brand mark + clock widget.
@@ -497,7 +1326,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         110.0,
         Color::rgb(0x4c, 0xc2, 0xff).with_alpha(28),
     );
-    let (clock, date) = now_clock();
+    let (clock, date) = now_clock(shell);
     text.draw(&mut p, &clock, 36.0, 92.0, 54.0, Color::WHITE);
     text.draw(
         &mut p,
@@ -529,16 +1358,25 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if shell.view != View::Desktop {
         draw_panel(shell, text, &mut p, w, h);
     }
+    if shell.pending_confirm.is_some() {
+        draw_confirm(shell, text, &mut p, w, h);
+    }
 
-    // Taskbar.
+    // Taskbar: theme-aware chrome (glass only in Glass theme;
+    // Light/Dark bars are near-opaque for contrast).
+    let pal = palette(&shell.theme);
     let bh = bar_h(shell);
     let bar = Rect::new(0.0, h - bh, w, bh);
-    p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
+    if shell.theme.is_glass() {
+        p.glass_panel(bar, 0.0, pal.bar, 6.0);
+    } else {
+        p.fill_rect(bar, pal.bar);
+    }
     p.line(
         Point::new(0.0, h - bh),
         Point::new(w, h - bh),
         1.0,
-        Color::WHITE.with_alpha(50),
+        pal.border,
     );
     let sr = start_rect(h, bh);
     let active = shell.view == View::Launcher;
@@ -548,7 +1386,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if active {
             accent(shell)
         } else {
-            Color::WHITE.with_alpha(36)
+            pal.bar_card_hover
         },
     );
     draw_crab(
@@ -561,32 +1399,88 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     text.draw(
         &mut p,
         &shell.config.start_label.clone(),
-        sr.x() + 46.0,
+        sr.x() + 50.0,
         sr.center().y + 6.0,
         16.0,
-        Color::WHITE,
+        if active { Color::WHITE } else { pal.bar_text },
     );
-    for (i, (name, _)) in shell.config.pinned.iter().enumerate() {
+    for (i, (name, exec)) in shell.config.pinned.iter().enumerate() {
         let r = pinned_rect(i, h, bh);
         if r.right() > tray_rect(0, w, h, bh).x() - 8.0 {
             break;
         }
-        let running = shell.launched.iter().any(|n| n == name);
+        let running = shell.launched.iter().any(|n| n == name)
+            || suite_app_by_exec(exec).is_some_and(|a| shell.launched.iter().any(|n| n == a.name));
         let hov = r.contains(shell.hover);
-        p.rounded_rect(r, 10.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+        p.rounded_rect(
+            r,
+            10.0,
+            if hov {
+                pal.bar_card_hover
+            } else {
+                pal.bar_card
+            },
+        );
+        // Suite pins get their registry icon tile; custom pins an
+        // initial-letter tile.
+        let (icon, tile) = suite_app_by_exec(exec)
+            .map(|a| (a.icon, a.tile_rgb))
+            .unwrap_or((SuiteIcon::Generic, 0x64748b));
+        draw_app_tile(
+            &mut p,
+            text,
+            icon,
+            tile,
+            name,
+            Point::new(r.x() + 21.0, r.center().y),
+            28.0,
+        );
+        let label = text.fit(name, 13.5, r.width() - 46.0);
         text.draw(
             &mut p,
-            name,
-            r.center().x - text.width(name, 14.0) / 2.0,
+            &label,
+            r.x() + 41.0,
             r.center().y + 5.0,
-            14.0,
-            Color::WHITE,
+            13.5,
+            pal.bar_text,
         );
         if running {
             p.rounded_rect(
                 Rect::new(r.center().x - 12.0, r.bottom() - 5.0, 24.0, 3.0),
                 1.5,
                 accent(shell),
+            );
+        }
+    }
+    // Workspace chips (click to switch; dot = urgent window).
+    for i in 0..shell.workspaces.count {
+        let r = workspace_chip_rect(i, w, h, bh, shell.workspaces.count);
+        let on = i == shell.workspaces.current;
+        p.rounded_rect(
+            r,
+            9.0,
+            if on {
+                accent(shell)
+            } else if r.contains(shell.hover) {
+                fg_a(shell, 52)
+            } else {
+                fg_a(shell, 26)
+            },
+        );
+        let label = (i + 1).to_string();
+        text.draw(
+            &mut p,
+            &label,
+            r.center().x - text.width(&label, 13.0) / 2.0,
+            r.center().y + 5.0,
+            13.0,
+            if on { Color::WHITE } else { fg(shell) },
+        );
+        if shell.workspaces.urgent_count(i) > 0 {
+            p.circle(
+                Point::new(r.right() - 6.0, r.y() + 6.0),
+                4.0,
+                Color::rgb(0xdc, 0x26, 0x26),
             );
         }
     }
@@ -603,9 +1497,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             if on {
                 accent(shell)
             } else if r.contains(shell.hover) {
-                Color::WHITE.with_alpha(52)
+                pal.bar_card_hover
             } else {
-                Color::WHITE.with_alpha(26)
+                pal.bar_card
             },
         );
         text.draw(
@@ -614,7 +1508,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().x - text.width(label, 11.0) / 2.0,
             r.center().y + 4.0,
             11.0,
-            Color::WHITE,
+            if on { Color::WHITE } else { pal.bar_text },
         );
         if i == 0 && shell.notifications.unread() > 0 {
             let badge = Rect::new(r.right() - 18.0, r.y() + 2.0, 16.0, 16.0);
@@ -626,12 +1520,12 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 badge.center().x - text.width(&n, 10.0) / 2.0,
                 badge.center().y + 3.5,
                 10.0,
-                Color::WHITE,
+                fg(shell),
             );
         }
     }
     // Clock + date right.
-    if shell.config.show_clock {
+    if shell.config.show_clock && shell.settings.show_taskbar_clock {
         let cw = text.width(&clock, 17.0);
         text.draw(
             &mut p,
@@ -639,7 +1533,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - cw - 20.0,
             h - bh + bh / 2.0 - 4.0,
             17.0,
-            Color::WHITE,
+            pal.bar_text,
         );
         let dw = text.width(&date, 12.0);
         text.draw(
@@ -648,10 +1542,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - dw - 20.0,
             h - bh + bh / 2.0 + 15.0,
             12.0,
-            Color::WHITE.with_alpha(180),
+            pal.bar_muted,
         );
     }
-    let _ = t;
 }
 
 fn panel_title(view: View) -> &'static str {
@@ -659,10 +1552,11 @@ fn panel_title(view: View) -> &'static str {
         View::Launcher => "Apps",
         View::Tasks => "Task Manager",
         View::Control => "Settings",
-        View::Utilities => "Utilities",
+        View::Utilities => "Crabby Suite",
         View::Notifications => "Notifications",
         View::Clipboard => "Clipboard",
         View::Calculator => "Calculator",
+        View::Quick => "Quick Settings",
         View::Desktop => "",
     }
 }
@@ -698,8 +1592,188 @@ fn calc_buttons(body: Rect) -> Vec<(&'static str, Rect)> {
     out
 }
 
-fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let r = panel_rect(w, h, bar_h(shell));
+// ---------- launcher / suite layout (shared by draw + click) ----------
+fn launcher_cols(body: Rect) -> usize {
+    if body.width() >= 720.0 {
+        6
+    } else if body.width() >= 540.0 {
+        5
+    } else {
+        4
+    }
+}
+fn launcher_rows(body: Rect) -> usize {
+    // Search (42) + chips (32) + gaps + footer reserve.
+    (((body.height() - 124.0) / 78.0).floor() as i32).clamp(1, 6) as usize
+}
+fn launcher_per_page(body: Rect) -> usize {
+    launcher_cols(body) * launcher_rows(body)
+}
+fn launcher_cell(body: Rect, i: usize) -> Rect {
+    let cols = launcher_cols(body);
+    let cw = body.width() / cols as f32;
+    Rect::new(
+        body.x() + (i % cols) as f32 * cw + 4.0,
+        body.y() + 94.0 + (i / cols) as f32 * 78.0,
+        cw - 8.0,
+        72.0,
+    )
+}
+fn chip_rects(body: Rect) -> Vec<Rect> {
+    const WIDTHS: [f32; 8] = [52.0, 118.0, 86.0, 70.0, 88.0, 76.0, 84.0, 92.0];
+    let total: f32 = WIDTHS.iter().sum::<f32>() + 7.0 * 8.0;
+    let scale = (body.width() / total).min(1.0);
+    let mut x = body.x();
+    WIDTHS
+        .iter()
+        .map(|w| {
+            let r = Rect::new(x, body.y() + 50.0, w * scale, 32.0);
+            x += w * scale + 8.0 * scale;
+            r
+        })
+        .collect()
+}
+fn page_btn_rects(panel: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(panel.right() - 196.0, panel.bottom() - 40.0, 84.0, 30.0),
+        Rect::new(panel.right() - 104.0, panel.bottom() - 40.0, 84.0, 30.0),
+    )
+}
+fn suite_card_rect(body: Rect, i: usize) -> Rect {
+    let cw = (body.width() - 16.0) / 3.0;
+    let ch = ((body.height() - 76.0) / 2.0).min(206.0);
+    Rect::new(
+        body.x() + (i % 3) as f32 * (cw + 8.0),
+        body.y() + (i / 3) as f32 * (ch + 8.0),
+        cw,
+        ch,
+    )
+}
+fn shell_tool_rect(body: Rect, i: usize) -> Rect {
+    let card_bottom = suite_card_rect(body, 3).bottom();
+    let tw = (body.width() - 32.0) / SHELL_TOOLS.len() as f32;
+    Rect::new(
+        body.x() + i as f32 * (tw + 8.0),
+        card_bottom + 14.0,
+        tw,
+        40.0,
+    )
+}
+fn workspace_chip_rect(i: usize, w: f32, h: f32, bh: f32, count: usize) -> Rect {
+    let total = count as f32 * 38.0;
+    Rect::new(
+        tray_rect(0, w, h, bh).x() - total - 14.0 + i as f32 * 38.0,
+        h - bh + (bh - 34.0) / 2.0,
+        32.0,
+        34.0,
+    )
+}
+fn toast_rect(w: f32) -> Rect {
+    Rect::new(w - 396.0, 16.0, 380.0, 120.0)
+}
+fn toast_action_rects(r: Rect, n: usize) -> Vec<Rect> {
+    (0..n.min(3))
+        .map(|i| {
+            Rect::new(
+                r.x() + 16.0 + i as f32 * 118.0,
+                r.bottom() - 40.0,
+                110.0,
+                30.0,
+            )
+        })
+        .collect()
+}
+/// Notification toast (top-right) for the newest alert; action
+/// buttons invoke the sender's actions over D-Bus.
+fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
+    if shell.view == View::Notifications {
+        return; // the panel itself is the notification surface
+    }
+    let Some((id, since)) = shell.toast else {
+        return;
+    };
+    if since.elapsed() > Duration::from_secs(8) {
+        return;
+    }
+    let Some(n) = shell.notifications.get(id) else {
+        return;
+    };
+    let r = toast_rect(w);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 8.0),
+        20.0,
+        Color::BLACK.with_alpha(110),
+    );
+    p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
+    p.border(r, 14.0, 1.0, fg_a(shell, 56));
+    if n.urgency == Urgency::Critical {
+        p.rounded_rect(
+            Rect::new(r.x(), r.y() + 12.0, 4.0, r.height() - 24.0),
+            2.0,
+            Color::rgb(0xdc, 0x26, 0x26),
+        );
+    }
+    text.draw(
+        p,
+        &text.fit(&n.app, 12.0, r.width() - 32.0),
+        r.x() + 16.0,
+        r.y() + 22.0,
+        12.0,
+        fg_a(shell, 170),
+    );
+    text.draw(
+        p,
+        &text.fit(&n.title, 16.0, r.width() - 32.0),
+        r.x() + 16.0,
+        r.y() + 44.0,
+        16.0,
+        fg(shell),
+    );
+    if !n.body.is_empty() {
+        text.draw(
+            p,
+            &text.fit(&n.body, 13.0, r.width() - 32.0),
+            r.x() + 16.0,
+            r.y() + 64.0,
+            13.0,
+            fg_a(shell, 190),
+        );
+    }
+    for (i, action) in n.actions.iter().take(3).enumerate() {
+        let br = toast_action_rects(r, n.actions.len())[i];
+        let primary = action.id == "default";
+        p.rounded_rect(
+            br,
+            8.0,
+            if primary {
+                accent(shell)
+            } else {
+                fg_a(shell, 34)
+            },
+        );
+        let label = text.fit(&action.label, 13.0, br.width() - 12.0);
+        text.draw(
+            p,
+            &label,
+            br.center().x - text.width(&label, 13.0) / 2.0,
+            br.center().y + 5.0,
+            13.0,
+            if primary { Color::WHITE } else { fg(shell) },
+        );
+    }
+}
+fn alt_tab_rect(w: f32, h: f32, count: usize) -> Rect {
+    let pw = (w - 80.0).clamp(320.0, 760.0);
+    let ph = 64.0 + count.min(8) as f32 * 52.0;
+    Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph)
+}
+fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(session) = &shell.alt_tab else {
+        return;
+    };
+    let r = alt_tab_rect(w, h, session.order.len());
     p.shadow(
         r,
         16.0,
@@ -707,22 +1781,117 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         24.0,
         Color::BLACK.with_alpha(120),
     );
-    p.glass_panel(r, 16.0, Color::rgb(0x16, 0x2c, 0x47).with_alpha(238), 8.0);
-    p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(56));
+    p.glass_panel(r, 16.0, panel_bg(shell), 8.0);
+    p.border(r, 16.0, 1.0, fg_a(shell, 56));
+    text.draw(
+        p,
+        "Switch window",
+        r.x() + 24.0,
+        r.y() + 36.0,
+        18.0,
+        fg(shell),
+    );
+    text.draw(
+        p,
+        "Alt+Tab cycles · Enter switches · Esc cancels",
+        r.right() - 24.0 - text.width("Alt+Tab cycles · Enter switches · Esc cancels", 12.0),
+        r.y() + 36.0,
+        12.0,
+        fg_a(shell, 170),
+    );
+    for (i, id) in session.order.iter().take(8).enumerate() {
+        let Some(win) = shell.workspaces.get(*id) else {
+            continue;
+        };
+        let row = Rect::new(
+            r.x() + 16.0,
+            r.y() + 52.0 + i as f32 * 52.0,
+            r.width() - 32.0,
+            44.0,
+        );
+        let selected = i == session.index;
+        p.rounded_rect(
+            row,
+            10.0,
+            if selected {
+                accent(shell)
+            } else {
+                fg_a(shell, 20)
+            },
+        );
+        let fg_row = if selected { Color::WHITE } else { fg(shell) };
+        text.draw(
+            p,
+            &text.fit(&win.title, 15.0, row.width() - 220.0),
+            row.x() + 16.0,
+            row.center().y + 5.0,
+            15.0,
+            fg_row,
+        );
+        let meta = format!(
+            "{} · workspace {}",
+            win.app,
+            win.workspace
+                .map(|ws| (ws + 1).to_string())
+                .unwrap_or_else(|| "all".into())
+        );
+        text.draw(
+            p,
+            &meta,
+            row.right() - 16.0 - text.width(&meta, 12.0),
+            row.center().y + 4.0,
+            12.0,
+            if selected {
+                Color::WHITE.with_alpha(210)
+            } else {
+                fg_a(shell, 170)
+            },
+        );
+    }
+}
+fn quick_tile_rect(body: Rect, i: usize) -> Rect {
+    let cw = body.width() / 3.0;
+    Rect::new(
+        body.x() + (i % 3) as f32 * cw + 5.0,
+        body.y() + (i / 3) as f32 * 104.0,
+        cw - 10.0,
+        94.0,
+    )
+}
+fn notif_action_rect(row: Rect) -> Rect {
+    Rect::new(row.right() - 132.0, row.center().y - 16.0, 116.0, 32.0)
+}
+
+fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = palette(&shell.theme);
+    let r = panel_rect(w, h, bar_h(shell));
+    let t = &shell.theme;
+    let fg = t.text;
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme, Glass included: the
+    // panel never lets the wallpaper bleed through its text.
+    p.rounded_rect(r, 16.0, pal.panel);
+    p.border(r, 16.0, 1.0, pal.border);
     text.draw(
         p,
         panel_title(shell.view),
         r.x() + 24.0,
         r.y() + 42.0,
         24.0,
-        Color::WHITE,
+        pal.text,
     );
     // View tabs.
     for (i, (label, _)) in [
         ("Apps", View::Launcher),
         ("Tasks", View::Tasks),
         ("Settings", View::Control),
-        ("Utilities", View::Utilities),
+        ("Suite", View::Utilities),
     ]
     .iter()
     .enumerate()
@@ -735,22 +1904,14 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         let on = panel_title(shell.view)
             == panel_title([View::Launcher, View::Tasks, View::Control, View::Utilities][i]);
-        p.rounded_rect(
-            tr,
-            9.0,
-            if on {
-                Color::rgb(0xf0, 0x64, 0x23)
-            } else {
-                Color::WHITE.with_alpha(30)
-            },
-        );
+        p.rounded_rect(tr, 9.0, if on { accent(shell) } else { pal.card });
         text.draw(
             p,
             label,
             tr.center().x - text.width(label, 14.0) / 2.0,
             tr.center().y + 5.0,
             14.0,
-            Color::WHITE,
+            if on { Color::WHITE } else { pal.muted },
         );
     }
     let body = Rect::new(
@@ -762,9 +1923,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     match shell.view {
         View::Launcher => {
             let search = Rect::new(body.x(), body.y(), body.width(), 42.0);
-            p.rounded_rect(search, 10.0, Color::WHITE.with_alpha(28));
+            p.rounded_rect(search, 10.0, pal.card);
+            p.border(search, 10.0, 1.0, pal.border);
             let q = if shell.query.is_empty() {
-                "Search apps…"
+                "Search Crabby apps and installed apps..."
             } else {
                 &shell.query
             };
@@ -775,65 +1937,167 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 search.center().y + 6.0,
                 16.0,
                 if shell.query.is_empty() {
-                    Color::WHITE.with_alpha(140)
+                    pal.faint
                 } else {
-                    Color::WHITE
+                    pal.text
                 },
             );
-            let apps = filter_apps(&shell.apps, &shell.query);
-            let cols = 4usize;
-            let cw = body.width() / cols as f32;
-            for (i, app) in apps.iter().take(cols * 6).enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % cols) as f32 * cw + 4.0,
-                    body.y() + 58.0 + (i / cols) as f32 * 76.0,
-                    cw - 8.0,
-                    68.0,
+            // Category chips (hidden meaning while searching: search
+            // always spans suite + installed).
+            for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
+                let cr = chip_rects(body)[i];
+                let on = shell.query.is_empty() && *chip == shell.filter;
+                p.rounded_rect(
+                    cr,
+                    16.0,
+                    if on {
+                        accent(shell)
+                    } else if cr.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
-                let sel = i == shell.selected;
+                if !on {
+                    p.border(cr, 16.0, 1.0, pal.border);
+                }
+                let label = text.fit(chip.label(), 13.0, cr.width() - 10.0);
+                text.draw(
+                    p,
+                    &label,
+                    cr.center().x - text.width(&label, 13.0) / 2.0,
+                    cr.center().y + 4.5,
+                    13.0,
+                    if on { Color::WHITE } else { pal.muted },
+                );
+            }
+            let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+            let per_page = launcher_per_page(body);
+            let pages = apps.len().div_ceil(per_page).max(1);
+            let page = shell.page.min(pages - 1);
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                let cell = launcher_cell(body, i);
+                let sel = page * per_page + i == shell.selected;
                 p.rounded_rect(
                     cell,
                     12.0,
-                    Color::WHITE.with_alpha(if sel {
-                        64
+                    if sel {
+                        pal.selected
                     } else if cell.contains(shell.hover) {
-                        42
+                        pal.card_hover
                     } else {
-                        18
-                    }),
+                        pal.card
+                    },
                 );
-                p.circle(
-                    Point::new(cell.center().x, cell.y() + 24.0),
-                    14.0,
-                    Color::rgb(0xf0, 0x64, 0x23).with_alpha(210),
+                if sel {
+                    p.border(cell, 12.0, 1.5, accent(shell));
+                }
+                draw_app_tile(
+                    p,
+                    text,
+                    app.icon,
+                    app.tile_rgb,
+                    &app.name,
+                    Point::new(cell.center().x, cell.y() + 23.0),
+                    36.0,
                 );
-                let label = text.fit(&app.name, 13.0, cell.width() - 12.0);
+                let label = text.fit(&app.name, 13.0, cell.width() - 8.0);
                 text.draw(
                     p,
                     &label,
                     cell.center().x - text.width(&label, 13.0) / 2.0,
-                    cell.y() + 56.0,
+                    cell.y() + 53.0,
                     13.0,
-                    Color::WHITE,
+                    pal.text,
+                );
+                let cat = text.fit(&app.category_label, 11.0, cell.width() - 8.0);
+                text.draw(
+                    p,
+                    &cat,
+                    cell.center().x - text.width(&cat, 11.0) / 2.0,
+                    cell.y() + 67.0,
+                    11.0,
+                    pal.faint,
                 );
             }
             if apps.is_empty() {
+                let msg = if !shell.query.is_empty() {
+                    "No apps match your search. Try a name or keyword like zip, email or systemd."
+                } else if shell.filter == LauncherFilter::Installed {
+                    "No third-party apps found in the usual .desktop locations."
+                } else {
+                    "No apps in this category yet."
+                };
                 text.draw(
                     p,
-                    "No apps found. Install .desktop apps or clear search.",
+                    &text.fit(msg, 15.0, body.width()),
                     body.x(),
-                    body.y() + 96.0,
+                    body.y() + 140.0,
                     15.0,
-                    Color::WHITE.with_alpha(180),
+                    pal.muted,
                 );
+            }
+            let footer = if !shell.query.is_empty() {
+                format!(
+                    "{} result{} · Enter launches the highlighted app · Esc closes",
+                    apps.len(),
+                    if apps.len() == 1 { "" } else { "s" }
+                )
             } else {
+                match shell.filter {
+                    LauncherFilter::All => format!(
+                        "{} Crabby apps · type to search installed apps too · Tab switches category",
+                        apps.len()
+                    ),
+                    LauncherFilter::Installed => {
+                        format!("{} installed apps · Enter launches · Esc closes", apps.len())
+                    }
+                    LauncherFilter::Category(c) => {
+                        format!("{} {} apps · Enter launches · Esc closes", apps.len(), c.label())
+                    }
+                }
+            };
+            text.draw(
+                p,
+                &text.fit(&footer, 12.0, body.width() - 210.0),
+                body.x(),
+                r.bottom() - 18.0,
+                12.0,
+                pal.faint,
+            );
+            if pages > 1 {
+                let (prev, next) = page_btn_rects(r);
+                for (btn, label, enabled) in [
+                    (prev, "Previous", page > 0),
+                    (next, "Next", page + 1 < pages),
+                ] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if enabled && btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(btn, 9.0, 1.0, pal.border);
+                    text.draw(
+                        p,
+                        label,
+                        btn.center().x - text.width(label, 13.0) / 2.0,
+                        btn.center().y + 4.5,
+                        13.0,
+                        if enabled { pal.text } else { pal.faint },
+                    );
+                }
+                let ind = format!("Page {} of {}", page + 1, pages);
                 text.draw(
                     p,
-                    &format!("{} apps · Enter launches · Esc closes", apps.len()),
-                    body.x(),
-                    r.bottom() - 14.0,
+                    &ind,
+                    prev.x() - text.width(&ind, 12.0) - 14.0,
+                    r.bottom() - 18.0,
                     12.0,
-                    Color::WHITE.with_alpha(150),
+                    pal.faint,
                 );
             }
         }
@@ -853,7 +2117,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 18.0,
                 15.0,
-                Color::WHITE.with_alpha(220),
+                pal.muted,
             );
             // Memory bar.
             let frac = if info.mem_total_kb > 0 {
@@ -864,12 +2128,12 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width(), 8.0),
                 4.0,
-                Color::WHITE.with_alpha(36),
+                pal.card_hover,
             );
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width() * frac, 8.0),
                 4.0,
-                Color::rgb(0xf0, 0x64, 0x23),
+                accent(shell),
             );
             text.draw(
                 p,
@@ -877,7 +2141,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + 8.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -885,7 +2149,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 300.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -893,7 +2157,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 220.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -901,7 +2165,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 120.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                pal.faint,
             );
             for (i, pr) in shell.procs.iter().take(14).enumerate() {
                 let row = Rect::new(
@@ -911,9 +2175,9 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     28.0,
                 );
                 if shell.proc_selected == Some(pr.pid) {
-                    p.rounded_rect(row, 7.0, Color::rgb(0xf0, 0x64, 0x23).with_alpha(90));
+                    p.rounded_rect(row, 7.0, pal.selected);
                 } else if row.contains(shell.hover) {
-                    p.rounded_rect(row, 7.0, Color::WHITE.with_alpha(28));
+                    p.rounded_rect(row, 7.0, pal.card_hover);
                 }
                 text.draw(
                     p,
@@ -921,7 +2185,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 8.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE,
+                    pal.text,
                 );
                 text.draw(
                     p,
@@ -929,7 +2193,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 300.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    pal.muted,
                 );
                 text.draw(
                     p,
@@ -937,7 +2201,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 220.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    pal.muted,
                 );
                 text.draw(
                     p,
@@ -945,7 +2209,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 120.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    pal.muted,
                 );
             }
             let kr = Rect::new(body.right() - 150.0, r.bottom() - 52.0, 150.0, 36.0);
@@ -964,7 +2228,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 kr.center().x - text.width("End task", 14.0) / 2.0,
                 kr.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -972,56 +2236,108 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 r.bottom() - 28.0,
                 12.0,
-                Color::WHITE.with_alpha(150),
+                pal.faint,
             );
         }
         View::Control => draw_settings(shell, text, p, body, r),
         View::Utilities => {
-            for (i, (name, desc, _)) in UTILITIES.iter().enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 112.0,
-                    body.width() / 3.0 - 8.0,
-                    104.0,
-                );
+            // Suite overview: one card per registry category with
+            // its apps; clicking a card opens the launcher filtered
+            // to that category. Built-in shell tools sit below.
+            for (i, cat) in SuiteCategory::ALL.iter().enumerate() {
+                let card = suite_card_rect(body, i);
+                let apps: Vec<&SuiteApp> =
+                    SUITE_APPS.iter().filter(|a| a.category == *cat).collect();
                 p.rounded_rect(
-                    cell,
+                    card,
                     14.0,
-                    Color::WHITE.with_alpha(if cell.contains(shell.hover) { 48 } else { 22 }),
+                    if card.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
-                p.circle(
-                    Point::new(cell.x() + 34.0, cell.y() + 36.0),
-                    16.0,
-                    Color::rgb(0xf0, 0x64, 0x23).with_alpha(215),
-                );
+                p.border(card, 14.0, 1.0, pal.border);
                 text.draw(
                     p,
-                    name,
-                    cell.x() + 20.0,
-                    cell.y() + 76.0,
-                    16.0,
-                    Color::WHITE,
+                    cat.label(),
+                    card.x() + 16.0,
+                    card.y() + 28.0,
+                    17.0,
+                    pal.text,
                 );
+                let count = format!("{} apps", apps.len());
                 text.draw(
                     p,
-                    &text.fit(desc, 13.0, cell.width() - 32.0),
-                    cell.x() + 20.0,
-                    cell.y() + 96.0,
+                    &count,
+                    card.right() - 16.0 - text.width(&count, 12.0),
+                    card.y() + 27.0,
+                    12.0,
+                    pal.faint,
+                );
+                // Two-column app list with mini icon tiles.
+                let col_w = (card.width() - 20.0) / 2.0;
+                for (j, app) in apps.iter().enumerate() {
+                    let x = card.x() + 10.0 + (j % 2) as f32 * col_w;
+                    let y = card.y() + 58.0 + (j / 2) as f32 * 30.0;
+                    if y + 10.0 > card.bottom() - 4.0 {
+                        break;
+                    }
+                    draw_app_tile(
+                        p,
+                        text,
+                        app.icon,
+                        app.tile_rgb,
+                        app.name,
+                        Point::new(x + 11.0, y),
+                        22.0,
+                    );
+                    // Long names fall back to the short label
+                    // rather than truncating mid-word.
+                    let shown = if text.width(app.name, 11.5) > col_w - 30.0 {
+                        app.short_name
+                    } else {
+                        app.name
+                    };
+                    let label = text.fit(shown, 11.5, col_w - 30.0);
+                    text.draw(p, &label, x + 27.0, y + 4.0, 11.5, pal.muted);
+                }
+            }
+            for (i, (name, _)) in SHELL_TOOLS.iter().enumerate() {
+                let tr = shell_tool_rect(body, i);
+                p.rounded_rect(
+                    tr,
+                    10.0,
+                    if tr.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
+                );
+                p.border(tr, 10.0, 1.0, pal.border);
+                let label = text.fit(name, 13.0, tr.width() - 12.0);
+                text.draw(
+                    p,
+                    &label,
+                    tr.center().x - text.width(&label, 13.0) / 2.0,
+                    tr.center().y + 4.5,
                     13.0,
-                    Color::WHITE.with_alpha(170),
+                    pal.text,
                 );
             }
+            let hint = "Click a category to browse its apps in the launcher";
+            text.draw(p, hint, body.x(), r.bottom() - 14.0, 12.0, pal.faint);
         }
         View::Notifications => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            p.rounded_rect(cb, 9.0, pal.card);
             text.draw(
                 p,
                 "Clear all",
                 cb.center().x - text.width("Clear all", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                pal.text,
             );
             text.draw(
                 p,
@@ -1033,7 +2349,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                Color::WHITE.with_alpha(200),
+                pal.muted,
             );
             if shell.notifications.items().is_empty() {
                 text.draw(
@@ -1042,7 +2358,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    Color::WHITE.with_alpha(170),
+                    pal.faint,
                 );
             }
             for (i, n) in shell.notifications.items().iter().take(6).enumerate() {
@@ -1052,11 +2368,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.width(),
                     66.0,
                 );
-                p.rounded_rect(
-                    row,
-                    12.0,
-                    Color::WHITE.with_alpha(if n.read { 16 } else { 34 }),
-                );
+                p.rounded_rect(row, 12.0, if n.read { pal.card } else { pal.card_hover });
                 if !n.read {
                     p.circle(
                         Point::new(row.x() + 18.0, row.y() + 20.0),
@@ -1070,41 +2382,63 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 34.0,
                     row.y() + 26.0,
                     16.0,
-                    Color::WHITE,
+                    pal.text,
                 );
-                let sub = if n.body.is_empty() {
+                if let Some(action) = n
+                    .actions
+                    .iter()
+                    .find(|a| a.id != "default")
+                    .or_else(|| n.actions.first())
+                {
+                    let br = notif_action_rect(row);
+                    p.rounded_rect(br, 8.0, accent(shell));
+                    let label = text.fit(&action.label, 13.0, br.width() - 12.0);
+                    text.draw(
+                        p,
+                        &label,
+                        br.center().x - text.width(&label, 13.0) / 2.0,
+                        br.center().y + 5.0,
+                        13.0,
+                        Color::WHITE,
+                    );
+                }
+                let mut sub = if n.body.is_empty() {
                     n.app.clone()
                 } else {
                     format!("{} · {}", n.app, n.body)
                 };
+                if !n.actions.is_empty() {
+                    let labels: Vec<&str> = n.actions.iter().map(|a| a.label.as_str()).collect();
+                    sub = format!("{sub}  [{}]", labels.join("] ["));
+                }
                 text.draw(
                     p,
                     &text.fit(&sub, 13.0, row.width() - 60.0),
                     row.x() + 34.0,
                     row.y() + 50.0,
                     13.0,
-                    Color::WHITE.with_alpha(170),
+                    pal.faint,
                 );
             }
         }
         View::Clipboard => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            p.rounded_rect(cb, 9.0, pal.card);
             text.draw(
                 p,
                 "Clear",
                 cb.center().x - text.width("Clear", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                pal.text,
             );
             text.draw(
                 p,
-                "Click an entry to copy it back to the clipboard.",
+                "Click an entry to copy it back. Secrets are masked.",
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                Color::WHITE.with_alpha(200),
+                pal.muted,
             );
             if shell.clipboard.entries().is_empty() {
                 text.draw(
@@ -1113,7 +2447,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    Color::WHITE.with_alpha(170),
+                    pal.faint,
                 );
             }
             for (i, e) in shell.clipboard.entries().iter().take(8).enumerate() {
@@ -1126,23 +2460,31 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p.rounded_rect(
                     row,
                     10.0,
-                    Color::WHITE.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
+                    if row.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
-                let one_line = e.replace(['\n', '\r', '\t'], " ");
+                // Sensitive entries are masked in the panel too:
+                // a copied token must not sit readable on screen.
+                // Clicking still copies the real entry back.
+                let one_line = clipboard_preview(e);
                 text.draw(
                     p,
                     &text.fit(&one_line, 14.0, row.width() - 32.0),
                     row.x() + 16.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE,
+                    pal.text,
                 );
             }
         }
         View::Calculator => {
             let gw = body.width().min(440.0);
             let disp = Rect::new(body.x(), body.y(), gw, 92.0);
-            p.rounded_rect(disp, 14.0, Color::BLACK.with_alpha(90));
+            p.rounded_rect(disp, 14.0, pal.card);
+            p.border(disp, 14.0, 1.0, pal.border);
             let shown = if shell.calc.display.is_empty() {
                 "0"
             } else {
@@ -1155,7 +2497,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 disp.right() - 16.0 - text.width(&fitted, 34.0),
                 disp.y() + 46.0,
                 34.0,
-                Color::WHITE,
+                pal.text,
             );
             if let Some(err) = &shell.calc.error {
                 text.draw(
@@ -1164,7 +2506,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     disp.x() + 16.0,
                     disp.y() + 76.0,
                     14.0,
-                    Color::rgb(0xff, 0x8a, 0x80),
+                    shell.theme.danger,
                 );
             }
             for (label, r) in calc_buttons(body) {
@@ -1175,9 +2517,13 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if label == "=" {
                         accent(shell)
                     } else if r.contains(shell.hover) {
-                        Color::WHITE.with_alpha(52)
+                        pal.card_hover
                     } else {
-                        Color::WHITE.with_alpha(if is_op { 38 } else { 22 })
+                        if is_op {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        }
                     },
                 );
                 text.draw(
@@ -1186,7 +2532,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     r.center().x - text.width(label, 18.0) / 2.0,
                     r.center().y + 6.0,
                     18.0,
-                    Color::WHITE,
+                    if label == "=" { Color::WHITE } else { pal.text },
                 );
             }
             text.draw(
@@ -1195,7 +2541,118 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + gw + 28.0,
                 body.y() + 40.0,
                 14.0,
-                Color::WHITE.with_alpha(170),
+                fg_a(shell, 170),
+            );
+        }
+        View::Quick => {
+            let interfaces_up = shell
+                .snapshot
+                .interfaces
+                .iter()
+                .filter(|(_, st)| st == "up")
+                .count();
+            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
+                .iter()
+                .enumerate()
+            {
+                let cell = quick_tile_rect(body, i);
+                p.rounded_rect(
+                    cell,
+                    14.0,
+                    if tile.on {
+                        accent(shell)
+                    } else if cell.contains(shell.hover) {
+                        fg_a(shell, 44)
+                    } else {
+                        fg_a(shell, 20)
+                    },
+                );
+                let fg_tile = if tile.on { Color::WHITE } else { fg };
+                text.draw(
+                    p,
+                    tile.label,
+                    cell.x() + 16.0,
+                    cell.y() + 34.0,
+                    16.0,
+                    fg_tile,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&tile.detail, 13.0, cell.width() - 32.0),
+                    cell.x() + 16.0,
+                    cell.y() + 58.0,
+                    13.0,
+                    if tile.on {
+                        Color::WHITE.with_alpha(215)
+                    } else {
+                        fg_a(shell, 175)
+                    },
+                );
+                text.draw(
+                    p,
+                    if tile.on { "On" } else { "Off" },
+                    cell.x() + 16.0,
+                    cell.y() + 80.0,
+                    12.0,
+                    if tile.on {
+                        Color::WHITE.with_alpha(215)
+                    } else {
+                        fg_a(shell, 150)
+                    },
+                );
+            }
+            // Volume + brightness steppers.
+            for (row_i, (label, pct)) in [
+                ("Volume", shell.settings.volume_pct),
+                ("Brightness", shell.settings.brightness_pct),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = body.y() + 232.0 + row_i as f32 * 64.0;
+                text.draw(p, label, body.x() + 4.0, y + 24.0, 15.0, fg);
+                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
+                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
+                for (btn, glyph) in [(minus, "-"), (plus, "+")] {
+                    p.rounded_rect(btn, 9.0, fg_a(shell, 34));
+                    text.draw(
+                        p,
+                        glyph,
+                        btn.center().x - text.width(glyph, 18.0) / 2.0,
+                        btn.center().y + 6.0,
+                        18.0,
+                        fg,
+                    );
+                }
+                let bar = Rect::new(
+                    minus.right() + 16.0,
+                    y + 16.0,
+                    plus.x() - minus.right() - 32.0,
+                    8.0,
+                );
+                p.rounded_rect(bar, 4.0, fg_a(shell, 36));
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * (*pct as f32 / 100.0), 8.0),
+                    4.0,
+                    accent(shell),
+                );
+                let pct_label = format!("{pct}%");
+                text.draw(
+                    p,
+                    &pct_label,
+                    bar.center().x - text.width(&pct_label, 13.0) / 2.0,
+                    y + 12.0,
+                    13.0,
+                    fg_a(shell, 200),
+                );
+            }
+            text.draw(
+                p,
+                "Tiles apply via nmcli/rfkill/wpctl/backlight when available; otherwise the preference is stored and labelled.",
+                body.x() + 4.0,
+                body.y() + 384.0,
+                12.5,
+                fg_a(shell, 165),
             );
         }
         View::Desktop => {}
@@ -1210,12 +2667,22 @@ struct SettingsLayout {
 }
 impl SettingsLayout {
     fn new(body: Rect, row_count: usize) -> Self {
+        // Sixteen categories share the body height; rows shrink on
+        // short windows instead of scrolling out of sight.
+        let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0);
         let sidebar = (0..Category::ALL.len())
-            .map(|i| Rect::new(body.x(), body.y() + i as f32 * 54.0, 188.0, 46.0))
+            .map(|i| {
+                Rect::new(
+                    body.x(),
+                    body.y() + i as f32 * (side_h + 4.0),
+                    196.0,
+                    side_h,
+                )
+            })
             .collect();
-        let detail_x = body.x() + 206.0;
+        let detail_x = body.x() + 214.0;
         let avail = (body.height() - 30.0).max(120.0);
-        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(40.0, 62.0);
+        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(36.0, 62.0);
         let rows = (0..row_count)
             .map(|i| {
                 Rect::new(
@@ -1235,8 +2702,17 @@ impl SettingsLayout {
     fn toggle_rect(&self, row: Rect) -> Rect {
         Rect::new(row.right() - 68.0, row.center().y - 14.0, 52.0, 28.0)
     }
+    fn choice_total(row: Rect, n: usize) -> f32 {
+        match n {
+            0 | 1 => 180.0,
+            2 => 260.0,
+            3 => (row.width() * 0.52).clamp(240.0, 320.0),
+            4 => (row.width() * 0.58).clamp(280.0, 360.0),
+            _ => (row.width() * 0.68).clamp(360.0, 440.0),
+        }
+    }
     fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
-        let total = (row.width() * 0.52).clamp(180.0, 320.0);
+        let total = Self::choice_total(row, n);
         let w = total / n.max(1) as f32;
         (0..n)
             .map(|i| {
@@ -1249,6 +2725,9 @@ impl SettingsLayout {
             })
             .collect()
     }
+    fn button_rect(&self, row: Rect) -> Rect {
+        Rect::new(row.right() - 166.0, row.center().y - 17.0, 150.0, 34.0)
+    }
     fn stepper_buttons(&self, row: Rect) -> (Rect, Rect) {
         (
             Rect::new(row.right() - 252.0, row.center().y - 16.0, 36.0, 32.0),
@@ -1258,7 +2737,9 @@ impl SettingsLayout {
 }
 
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
+    let pal = palette(&shell.theme);
     let s = &shell.settings;
+    let fg = shell.theme.text;
     let accent = accent_color(s);
     let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
     let rows = settings::rows(shell.category, s, &shell.snapshot);
@@ -1273,69 +2754,83 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             if on {
                 accent
             } else if r.contains(shell.hover) {
-                Color::WHITE.with_alpha(44)
+                pal.card_hover
             } else {
-                Color::WHITE.with_alpha(18)
+                pal.card
             },
         );
+        let compact = r.height() < 38.0;
         p.circle(
-            Point::new(r.x() + 24.0, r.center().y),
-            13.0,
+            Point::new(r.x() + 22.0, r.center().y),
+            if compact { 10.0 } else { 13.0 },
             if on {
-                Color::WHITE.with_alpha(60)
+                fg_a(shell, 60)
             } else {
                 accent.with_alpha(200)
             },
         );
         let initial = &cat.label()[..1];
+        let initial_size = if compact { 11.0 } else { 14.0 };
         text.draw(
             p,
             initial,
-            r.x() + 24.0 - text.width(initial, 14.0) / 2.0,
-            r.center().y + 5.0,
-            14.0,
+            r.x() + 22.0 - text.width(initial, initial_size) / 2.0,
+            r.center().y + initial_size * 0.36,
+            initial_size,
             Color::WHITE,
         );
+        let label_size = if compact { 13.0 } else { 14.5 };
         text.draw(
             p,
             cat.label(),
-            r.x() + 46.0,
-            r.center().y + 5.0,
-            14.5,
-            Color::WHITE,
+            r.x() + 42.0,
+            r.center().y + label_size * 0.36,
+            label_size,
+            if on { Color::WHITE } else { pal.text },
         );
     }
     // Detail rows.
     for (i, row) in rows.iter().enumerate() {
         let r = lay.rows[i];
-        let card_alpha = if s.high_contrast { 72 } else { 24 };
-        p.rounded_rect(r, 12.0, Color::WHITE.with_alpha(card_alpha));
-        if s.high_contrast {
-            p.border(r, 12.0, 1.0, Color::WHITE.with_alpha(120));
-        }
+        p.rounded_rect(r, 12.0, pal.card);
+        p.border(
+            r,
+            12.0,
+            1.0,
+            if s.high_contrast {
+                pal.muted
+            } else {
+                pal.border
+            },
+        );
         let control_w = match &row.kind {
             RowKind::Toggle { .. } => 84.0,
-            RowKind::Choice { .. } => (r.width() * 0.52).clamp(180.0, 320.0) + 24.0,
+            RowKind::Choice { options, .. } => {
+                SettingsLayout::choice_total(r, options.len()) + 24.0
+            }
             RowKind::Stepper { .. } => 268.0,
+            RowKind::Button { .. } => 182.0,
             RowKind::Info(_) => r.width() * 0.46,
         };
-        let label = text.fit(&row.label, 15.0 * ts, r.width() - control_w - 28.0);
+        let label_size = (15.0 * ts).min(r.height() * 0.36);
+        let desc_size = (12.0 * ts).min(r.height() * 0.30);
+        let label = text.fit(&row.label, label_size, r.width() - control_w - 28.0);
         text.draw(
             p,
             &label,
             r.x() + 16.0,
-            r.y() + 25.0 * ts,
-            15.0 * ts,
-            Color::WHITE,
+            r.y() + r.height() * 0.44,
+            label_size,
+            pal.text,
         );
-        let desc = text.fit(&row.desc, 12.0 * ts, r.width() - control_w - 28.0);
+        let desc = text.fit(&row.desc, desc_size, r.width() - control_w - 28.0);
         text.draw(
             p,
             &desc,
             r.x() + 16.0,
-            r.y() + 45.0 * ts,
-            12.0 * ts,
-            Color::WHITE.with_alpha(if s.high_contrast { 235 } else { 165 }),
+            r.y() + r.height() * 0.80,
+            desc_size,
+            if s.high_contrast { pal.text } else { pal.muted },
         );
         match &row.kind {
             RowKind::Info(value) => {
@@ -1346,7 +2841,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     r.right() - 16.0 - text.width(&v, 14.0 * ts),
                     r.center().y + 5.0,
                     14.0 * ts,
-                    Color::WHITE.with_alpha(225),
+                    pal.muted,
                 );
             }
             RowKind::Toggle { on, locked } => {
@@ -1357,7 +2852,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     if *on {
                         accent
                     } else {
-                        Color::WHITE.with_alpha(if *locked { 36 } else { 64 })
+                        if *locked {
+                            pal.card
+                        } else {
+                            pal.card_hover
+                        }
                     },
                 );
                 let kx = if *on {
@@ -1365,6 +2864,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 } else {
                     tr.x() + 15.0
                 };
+                p.circle(Point::new(kx, tr.center().y), 11.5, fg.with_alpha(90));
                 p.circle(Point::new(kx, tr.center().y), 11.0, Color::WHITE);
                 if *locked {
                     text.draw(
@@ -1373,7 +2873,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         tr.x() - 34.0,
                         tr.center().y + 5.0,
                         13.0,
-                        Color::WHITE.with_alpha(180),
+                        pal.muted,
                     );
                 }
             }
@@ -1385,31 +2885,41 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         if j == *selected {
                             accent
                         } else {
-                            Color::WHITE.with_alpha(34)
+                            pal.card_hover
                         },
                     );
-                    let label = text.fit(&options[j], 13.0, seg.width() - 8.0);
+                    let display = options[j]
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&options[j])
+                        .replace('_', " ");
+                    let font = if options.len() >= 5 { 11.5 } else { 12.5 };
+                    let label = text.fit(&display, font, seg.width() - 8.0);
                     text.draw(
                         p,
                         &label,
-                        seg.center().x - text.width(&label, 13.0) / 2.0,
-                        seg.center().y + 5.0,
-                        13.0,
-                        Color::WHITE,
+                        seg.center().x - text.width(&label, font) / 2.0,
+                        seg.center().y + font * 0.36,
+                        font,
+                        if j == *selected {
+                            Color::WHITE
+                        } else {
+                            pal.text
+                        },
                     );
                 }
             }
             RowKind::Stepper { label, frac } => {
                 let (minus, plus) = lay.stepper_buttons(r);
                 for (btn, glyph) in [(minus, "-"), (plus, "+")] {
-                    p.rounded_rect(btn, 9.0, Color::WHITE.with_alpha(40));
+                    p.rounded_rect(btn, 9.0, pal.card_hover);
                     text.draw(
                         p,
                         glyph,
                         btn.center().x - text.width(glyph, 16.0) / 2.0,
                         btn.center().y + 6.0,
                         16.0,
-                        Color::WHITE,
+                        pal.text,
                     );
                 }
                 let bar = Rect::new(
@@ -1418,7 +2928,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     plus.x() - minus.right() - 24.0,
                     8.0,
                 );
-                p.rounded_rect(bar, 4.0, Color::WHITE.with_alpha(40));
+                p.rounded_rect(bar, 4.0, pal.card_hover);
                 p.rounded_rect(
                     Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
                     4.0,
@@ -1430,7 +2940,25 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     bar.center().x - text.width(label, 13.0) / 2.0,
                     bar.y() - 8.0,
                     13.0,
-                    Color::WHITE,
+                    fg,
+                );
+            }
+            RowKind::Button { label, danger } => {
+                let br = lay.button_rect(r);
+                let (fill, text_color) = if *danger {
+                    (shell.theme.danger.with_alpha(255), shell.theme.danger_text)
+                } else {
+                    (accent, Color::WHITE)
+                };
+                p.rounded_rect(br, 9.0, fill);
+                let label = text.fit(label, 13.0, br.width() - 16.0);
+                text.draw(
+                    p,
+                    &label,
+                    br.center().x - text.width(&label, 13.0) / 2.0,
+                    br.center().y + 4.5,
+                    13.0,
+                    text_color,
                 );
             }
         }
@@ -1444,7 +2972,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
         );
         if card.height() >= 64.0 {
-            p.rounded_rect(card, 12.0, Color::WHITE.with_alpha(16));
+            p.rounded_rect(card, 12.0, pal.card);
             p.circle(
                 Point::new(card.x() + 36.0, card.y() + 36.0),
                 20.0,
@@ -1464,7 +2992,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
                 card.y() + 42.0,
                 18.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -1472,7 +3000,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 32.0,
                 17.0,
-                Color::WHITE,
+                pal.text,
             );
             let summary = format!(
                 "Crabby Shell · {} processors · {} memory available of {}",
@@ -1486,7 +3014,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 54.0,
                 13.0,
-                Color::WHITE.with_alpha(175),
+                pal.muted,
             );
             if card.height() >= 100.0 {
                 text.draw(
@@ -1495,13 +3023,13 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     card.x() + 68.0,
                     card.y() + 80.0,
                     12.5,
-                    Color::WHITE.with_alpha(150),
+                    pal.faint,
                 );
             }
         }
     }
     let hint = if shell.status.is_empty() {
-        "Up/Down or 1-7 switches category · preferences save locally".to_string()
+        "Up/Down switches category · R resets category · preferences save locally".to_string()
     } else {
         shell.status.clone()
     };
@@ -1511,18 +3039,228 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         lay.detail_x,
         panel.bottom() - 14.0,
         12.5,
-        Color::WHITE.with_alpha(175),
+        pal.muted,
+    );
+}
+
+// ---------- confirmation dialog (opaque in every theme) ----------
+fn confirm_rect(w: f32, h: f32) -> Rect {
+    let dw = (w * 0.44).clamp(380.0, 520.0);
+    let dh = 248.0;
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0 - 20.0, dw, dh)
+}
+fn confirm_buttons(w: f32, h: f32) -> (Rect, Rect) {
+    let r = confirm_rect(w, h);
+    (
+        Rect::new(r.right() - 268.0, r.bottom() - 64.0, 120.0, 42.0),
+        Rect::new(r.right() - 136.0, r.bottom() - 64.0, 120.0, 42.0),
+    )
+}
+fn wrap_text(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if text.width(&candidate, size) > max_w && !line.is_empty() {
+            lines.push(line);
+            line = word.to_string();
+        } else {
+            line = candidate;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(pending) = &shell.pending_confirm else {
+        return;
+    };
+    let t = &shell.theme;
+    // Dim backdrop, then a fully opaque dialog surface.
+    p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(120));
+    let r = confirm_rect(w, h);
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 12.0),
+        28.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(r, 16.0, t.content.with_alpha(255));
+    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
+    text.draw(
+        p,
+        &pending.confirmation.title,
+        r.x() + 28.0,
+        r.y() + 46.0,
+        20.0,
+        t.text,
+    );
+    for (i, line) in wrap_text(text, &pending.confirmation.body, 14.5, r.width() - 56.0)
+        .iter()
+        .take(5)
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            r.x() + 28.0,
+            r.y() + 82.0 + i as f32 * 22.0,
+            14.5,
+            t.text_muted,
+        );
+    }
+    let (cancel, confirm) = confirm_buttons(w, h);
+    let cancel_fill = match t.kind {
+        ThemeKind::Glass => Color::rgb(0x24, 0x44, 0x6b),
+        _ => t.control.with_alpha(255),
+    };
+    p.rounded_rect(cancel, 10.0, cancel_fill);
+    p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
+    text.draw(
+        p,
+        "Cancel",
+        cancel.center().x - text.width("Cancel", 14.5) / 2.0,
+        cancel.center().y + 5.0,
+        14.5,
+        t.text,
+    );
+    let (fill, text_color) = if pending.confirmation.danger {
+        (t.danger.with_alpha(255), t.danger_text)
+    } else {
+        (accent_color(&shell.settings), Color::WHITE)
+    };
+    p.rounded_rect(confirm, 10.0, fill);
+    let label = text.fit(
+        &pending.confirmation.confirm_label,
+        14.5,
+        confirm.width() - 16.0,
+    );
+    text.draw(
+        p,
+        &label,
+        confirm.center().x - text.width(&label, 14.5) / 2.0,
+        confirm.center().y + 5.0,
+        14.5,
+        text_color,
     );
 }
 
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    if shell.pending_confirm.is_some() {
+        let (cancel, confirm) = confirm_buttons(w, h);
+        if confirm.contains(pt) {
+            shell.confirm_pending();
+        } else if cancel.contains(pt) {
+            shell.pending_confirm = None;
+            shell.status = "Cancelled".into();
+        }
+        return;
+    }
     let bh = bar_h(shell);
+    // Toast: action buttons invoke, body click = default action
+    // (or dismiss when the sender offered none).
+    if let Some((id, since)) = shell.toast {
+        if since.elapsed() <= Duration::from_secs(8) && toast_rect(w).contains(pt) {
+            let actions = shell
+                .notifications
+                .get(id)
+                .map(|n| n.actions.clone())
+                .unwrap_or_default();
+            let mut invoked = None;
+            for (i, action) in actions.iter().take(3).enumerate() {
+                if toast_action_rects(toast_rect(w), actions.len())[i].contains(pt) {
+                    invoked = Some(action.id.clone());
+                }
+            }
+            if invoked.is_none() {
+                invoked = actions
+                    .iter()
+                    .find(|a| a.id == "default")
+                    .map(|a| a.id.clone());
+            }
+            shell.toast = None;
+            match invoked {
+                Some(action) => {
+                    shell.service_send(ServiceCommand::InvokeAction {
+                        id: id as u32,
+                        action,
+                    });
+                    // Local mirror: server Closed event also lands,
+                    // but resident notifications stay.
+                    if !shell.notifications.get(id).is_some_and(|n| n.resident) {
+                        shell.notifications.dismiss(id);
+                        shell.persist_notifications();
+                    }
+                    shell.status = "Notification action sent".into();
+                }
+                None => {
+                    shell.service_send(ServiceCommand::Dismiss { id: id as u32 });
+                    shell.notifications.dismiss(id);
+                    shell.persist_notifications();
+                }
+            }
+            return;
+        }
+    }
+    // Alt-Tab overlay rows commit on click.
+    if let Some(session) = shell.alt_tab.clone() {
+        let r = alt_tab_rect(w, h, session.order.len());
+        if r.contains(pt) {
+            for (i, id) in session.order.iter().take(8).enumerate() {
+                let row = Rect::new(
+                    r.x() + 16.0,
+                    r.y() + 52.0 + i as f32 * 52.0,
+                    r.width() - 32.0,
+                    44.0,
+                );
+                if row.contains(pt) {
+                    shell.workspaces.focus(*id);
+                    shell.alt_tab = None;
+                    shell.status = format!(
+                        "Workspace {} · {}",
+                        shell.workspaces.current + 1,
+                        shell
+                            .workspaces
+                            .get(*id)
+                            .map(|win| win.title.clone())
+                            .unwrap_or_default()
+                    );
+                    return;
+                }
+            }
+            return;
+        }
+        shell.alt_tab = None;
+        return;
+    }
+    for i in 0..shell.workspaces.count {
+        if workspace_chip_rect(i, w, h, bh, shell.workspaces.count).contains(pt) {
+            shell.workspaces.switch_workspace(i);
+            shell.status = format!("Workspace {}", i + 1);
+            return;
+        }
+    }
     if start_rect(h, bh).contains(pt) {
         shell.view = if shell.view == View::Launcher {
             View::Desktop
         } else {
             View::Launcher
+        };
+        return;
+    }
+    if x >= w - 142.0 && y >= h - bh {
+        shell.view = if shell.view == View::Quick {
+            View::Desktop
+        } else {
+            View::Quick
         };
         return;
     }
@@ -1592,23 +3330,40 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     );
     match shell.view {
         View::Launcher => {
-            let apps: Vec<DesktopApp> = filter_apps(&shell.apps, &shell.query)
+            for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
+                if chip_rects(body)[i].contains(pt) {
+                    shell.filter = *chip;
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
+                    return;
+                }
+            }
+            let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
                 .into_iter()
                 .cloned()
                 .collect();
-            let cols = 4usize;
-            let cw = body.width() / cols as f32;
-            for (i, app) in apps.iter().take(cols * 6).enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % cols) as f32 * cw + 4.0,
-                    body.y() + 58.0 + (i / cols) as f32 * 76.0,
-                    cw - 8.0,
-                    68.0,
-                );
-                if cell.contains(pt) {
-                    shell.selected = i;
-                    let (n, e) = (app.name.clone(), app.exec.clone());
-                    shell.launch(&n, &e);
+            let per_page = launcher_per_page(body);
+            let pages = apps.len().div_ceil(per_page).max(1);
+            let page = shell.page.min(pages - 1);
+            if pages > 1 {
+                let (prev, next) = page_btn_rects(r);
+                if prev.contains(pt) && page > 0 {
+                    shell.page = page - 1;
+                    shell.selected = shell.page * per_page;
+                    return;
+                }
+                if next.contains(pt) && page + 1 < pages {
+                    shell.page = page + 1;
+                    shell.selected = shell.page * per_page;
+                    return;
+                }
+            }
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    let app = app.clone();
+                    shell.launch_app(&app);
                     return;
                 }
             }
@@ -1652,13 +3407,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         if *locked {
                             shell.status = "Telemetry is always off in Crabby".into();
                         } else {
-                            shell.settings_action(row.id, Action::Toggle);
+                            shell.settings_action(&row.id, Action::Toggle, None);
                         }
                     }
                     RowKind::Choice { options, .. } => {
                         for (j, seg) in lay.choice_segments(rr, options.len()).iter().enumerate() {
                             if seg.contains(pt) {
-                                shell.settings_action(row.id, Action::Choice(j));
+                                let value = if settings::is_dynamic_choice(&row.id) {
+                                    Some(options[j].clone())
+                                } else {
+                                    None
+                                };
+                                shell.settings_action(&row.id, Action::Choice(j), value);
                                 break;
                             }
                         }
@@ -1666,9 +3426,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     RowKind::Stepper { .. } => {
                         let (minus, plus) = lay.stepper_buttons(rr);
                         if minus.contains(pt) {
-                            shell.settings_action(row.id, Action::Step(-1));
+                            shell.settings_action(&row.id, Action::Step(-1), None);
                         } else if plus.contains(pt) {
-                            shell.settings_action(row.id, Action::Step(1));
+                            shell.settings_action(&row.id, Action::Step(1), None);
+                        }
+                    }
+                    RowKind::Button { .. } => {
+                        if lay.button_rect(rr).contains(pt) {
+                            shell.settings_action(&row.id, Action::Press, None);
                         }
                     }
                     RowKind::Info(_) => {}
@@ -1677,14 +3442,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Utilities => {
-            for (i, (name, _, exec)) in UTILITIES.iter().enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 112.0,
-                    body.width() / 3.0 - 8.0,
-                    104.0,
-                );
-                if cell.contains(pt) {
+            for (i, cat) in SuiteCategory::ALL.iter().enumerate() {
+                if suite_card_rect(body, i).contains(pt) {
+                    shell.filter = LauncherFilter::Category(*cat);
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
+                    shell.view = View::Launcher;
+                    return;
+                }
+            }
+            for (i, (name, exec)) in SHELL_TOOLS.iter().enumerate() {
+                if shell_tool_rect(body, i).contains(pt) {
                     shell.launch(name, exec);
                     return;
                 }
@@ -1692,17 +3461,22 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         View::Notifications => {
             if clear_btn_rect(body).contains(pt) {
+                for n in shell.notifications.items() {
+                    shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                }
                 shell.notifications.clear();
+                shell.toast = None;
+                shell.persist_notifications();
                 return;
             }
-            let ids: Vec<u64> = shell
+            let items: Vec<Notification> = shell
                 .notifications
                 .items()
                 .iter()
                 .take(6)
-                .map(|n| n.id)
+                .cloned()
                 .collect();
-            for (i, id) in ids.iter().enumerate() {
+            for (i, n) in items.iter().enumerate() {
                 let row = Rect::new(
                     body.x(),
                     body.y() + 48.0 + i as f32 * 74.0,
@@ -1710,8 +3484,71 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     66.0,
                 );
                 if row.contains(pt) {
-                    shell.notifications.dismiss(*id);
-                    shell.status = "Notification dismissed".into();
+                    // Action chip first, then default action, else dismiss.
+                    let chip_action = n
+                        .actions
+                        .iter()
+                        .find(|a| a.id != "default")
+                        .or_else(|| n.actions.first());
+                    if notif_action_rect(row).contains(pt) {
+                        if let Some(action) = chip_action {
+                            shell.service_send(ServiceCommand::InvokeAction {
+                                id: n.id as u32,
+                                action: action.id.clone(),
+                            });
+                            if !n.resident {
+                                shell.notifications.dismiss(n.id);
+                            }
+                            shell.persist_notifications();
+                            shell.status = "Notification action sent".into();
+                            return;
+                        }
+                    }
+                    if let Some(action) = n.actions.iter().find(|a| a.id == "default") {
+                        shell.service_send(ServiceCommand::InvokeAction {
+                            id: n.id as u32,
+                            action: action.id.clone(),
+                        });
+                        if !n.resident {
+                            shell.notifications.dismiss(n.id);
+                        }
+                        shell.status = "Notification opened".into();
+                    } else {
+                        shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                        shell.notifications.dismiss(n.id);
+                        shell.status = "Notification dismissed".into();
+                    }
+                    shell.persist_notifications();
+                    return;
+                }
+            }
+        }
+        View::Quick => {
+            let interfaces_up = shell
+                .snapshot
+                .interfaces
+                .iter()
+                .filter(|(_, st)| st == "up")
+                .count();
+            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
+                .iter()
+                .enumerate()
+            {
+                if quick_tile_rect(body, i).contains(pt) {
+                    shell.settings_action(tile.apply_id, Action::Toggle, None);
+                    return;
+                }
+            }
+            for (row_i, id) in ["sound.volume", "display.brightness"].iter().enumerate() {
+                let y = body.y() + 232.0 + row_i as f32 * 64.0;
+                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
+                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
+                if minus.contains(pt) {
+                    shell.settings_action(id, Action::Step(-1), None);
+                    return;
+                }
+                if plus.contains(pt) {
+                    shell.settings_action(id, Action::Step(1), None);
                     return;
                 }
             }
@@ -1719,6 +3556,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         View::Clipboard => {
             if clear_btn_rect(body).contains(pt) {
                 shell.clipboard.clear();
+                shell.persist_clipboard();
+                shell.status = "Clipboard history cleared".into();
                 return;
             }
             let entries: Vec<String> = shell.clipboard.entries().iter().take(8).cloned().collect();
@@ -1749,17 +3588,274 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-fn main() {
-    let view = match std::env::var("CRABBY_SHELL_VIEW").as_deref() {
-        Ok("launcher") => View::Launcher,
-        Ok("tasks") => View::Tasks,
-        Ok("control") | Ok("settings") => View::Control,
-        Ok("utilities") => View::Utilities,
-        Ok("notifications") => View::Notifications,
-        Ok("clipboard") => View::Clipboard,
-        Ok("calculator") => View::Calculator,
-        _ => View::Desktop,
+/// Semantic agent CLI: `crabby-shell settings list|get|set|reset|--json`.
+/// Writes go through AgentApi, so Privacy > Agent access and
+/// per-action confirmation apply exactly as for any other agent.
+fn settings_cli(args: &[String]) -> i32 {
+    let confirmed = args.iter().any(|a| a == "--confirm");
+    let args: Vec<&str> = args
+        .iter()
+        .map(|a| a.as_str())
+        .filter(|a| *a != "--confirm")
+        .collect();
+    let mut api = AgentApi::new(
+        Settings::load(),
+        settings::snapshot(),
+        AgentPermissions {
+            can_read: true,
+            can_write: true,
+            require_confirmation: true,
+        },
+    );
+    let print_desc = |d: &settings::SettingDescriptor| {
+        println!(
+            "{}\t{}\t{}\t{}{}",
+            d.id,
+            d.kind,
+            d.value,
+            if d.writable { "" } else { "\t(read-only)" },
+            if d.requires_confirmation {
+                "\t(confirmation required)"
+            } else {
+                ""
+            }
+        );
     };
+    match args.first().copied() {
+        Some("--json") | Some("json") => {
+            println!("{}", api.to_json());
+            0
+        }
+        Some("list") => match api.list(args.get(1).copied()) {
+            Ok(items) => {
+                for d in &items {
+                    print_desc(d);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Some("get") => match args.get(1) {
+            Some(id) => match api.get(id) {
+                Ok(d) => {
+                    print_desc(&d);
+                    println!("{}\t{}", d.category, d.description);
+                    if !d.options.is_empty() {
+                        println!("options:\t{}", d.options.join(", "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("usage: crabby-shell settings get <id>");
+                2
+            }
+        },
+        Some("set") => match (args.get(1), args.get(2)) {
+            (Some(id), Some(value)) => match api.set(id, value, confirmed) {
+                Ok((_, status)) => match api.settings.save() {
+                    Ok(()) => {
+                        println!("{status}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not save settings: {e}");
+                        1
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            _ => {
+                eprintln!("usage: crabby-shell settings set <id> <value> [--confirm]");
+                2
+            }
+        },
+        Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
+            Ok(status) => match api.settings.save() {
+                Ok(()) => {
+                    println!("{status}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("could not save settings: {e}");
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!(
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | --json"
+            );
+            2
+        }
+    }
+}
+
+#[cfg(unix)]
+fn start_notification_server(shell: &mut Shell) {
+    use crabby_shell::services::{spawn_notification_server, NotificationService};
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let (cmds_tx, cmds_rx) = std::sync::mpsc::channel();
+    let mut service = NotificationService::new(shell.notifications.clone());
+    service.do_not_disturb = shell.settings.do_not_disturb;
+    let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
+    spawn_notification_server(service, events_tx, cmds_rx, replace);
+    shell.service_events = Some(events_rx);
+    shell.service_cmds = Some(cmds_tx);
+}
+#[cfg(not(unix))]
+fn start_notification_server(_shell: &mut Shell) {}
+
+/// Headless notification server: same D-Bus service, events
+/// printed, history persisted. For distro sessions without the
+/// shell window, and for integration tests.
+fn serve_notifications_headless() {
+    #[cfg(unix)]
+    {
+        use crabby_shell::services::{spawn_notification_server, NotificationService};
+        let center = NotificationCenter::load_from(&notifications_path(), 50);
+        let settings = Settings::load();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let (_cmds_tx, cmds_rx) = std::sync::mpsc::channel();
+        let mut service = NotificationService::new(center.clone());
+        service.do_not_disturb = settings.do_not_disturb;
+        let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
+        spawn_notification_server(service, events_tx, cmds_rx, replace);
+        let mut mirror = center;
+        for event in events_rx {
+            match event {
+                ServiceEvent::Posted {
+                    notification,
+                    suppressed,
+                } => {
+                    println!(
+                        "notification {} from {}: {}{}",
+                        notification.id,
+                        notification.app,
+                        notification.title,
+                        if suppressed { " (suppressed)" } else { "" }
+                    );
+                    mirror.upsert(notification);
+                    let _ = mirror.save_to(&notifications_path());
+                }
+                ServiceEvent::Closed { id, reason } => {
+                    println!("notification {id} closed (reason {reason})");
+                    mirror.dismiss(u64::from(id));
+                    let _ = mirror.save_to(&notifications_path());
+                }
+                ServiceEvent::Status(status) => {
+                    println!("{status}");
+                    if status.contains("another server owns") || status.contains("no session bus") {
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("notification server is Unix only");
+        std::process::exit(1);
+    }
+}
+
+fn print_help() {
+    println!(
+        "crabby-shell — Crabby Shell (taskbar, launcher, services)\n\
+         Usage:\n  crabby-shell                     run the shell\n\
+         \x20 crabby-shell --screenshot [full|window]\n\
+         \x20 crabby-shell --serve-notifications   headless notification server\n\
+         Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
+         \x20    CRABBY_NOTIFICATIONS_SERVER=0, CRABBY_NOTIFICATIONS_REPLACE=1,\n\
+         \x20    CRABBY_SCREENSHOT_BACKEND=portal|x11|auto, CRABBY_SCREENSHOT_DIR"
+    );
+}
+
+fn view_from_name(name: &str) -> Option<View> {
+    Some(match name {
+        "launcher" | "apps" => View::Launcher,
+        "tasks" => View::Tasks,
+        "control" | "settings" => View::Control,
+        "utilities" | "suite" => View::Utilities,
+        "notifications" => View::Notifications,
+        "clipboard" => View::Clipboard,
+        "calculator" => View::Calculator,
+        "quick" => View::Quick,
+        "desktop" => View::Desktop,
+        _ => return None,
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--screenshot") {
+        let mode = match args.get(1).map(String::as_str) {
+            Some("window") => CaptureMode::ActiveWindow,
+            _ => CaptureMode::FullScreen,
+        };
+        match capture_to_file(mode, &screenshot_dir(), unix_now(), tz_offset()) {
+            Ok(out) => {
+                println!(
+                    "screenshot saved: {} ({}x{}, {:?})",
+                    out.path.display(),
+                    out.width,
+                    out.height,
+                    out.backend
+                );
+            }
+            Err(e) => {
+                eprintln!("screenshot failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--serve-notifications") {
+        serve_notifications_headless();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("settings") {
+        std::process::exit(settings_cli(&args[1..]));
+    }
+    let mut arg_view: Option<View> = None;
+    for arg in &args {
+        match arg.as_str() {
+            "--list-suite" => {
+                print!("{}", suite_listing());
+                return;
+            }
+            _ => {
+                if let Some(name) = arg.strip_prefix("--view=") {
+                    arg_view = view_from_name(name);
+                }
+            }
+        }
+    }
+    let view = arg_view
+        .or_else(|| {
+            std::env::var("CRABBY_SHELL_VIEW")
+                .ok()
+                .and_then(|v| view_from_name(&v))
+        })
+        .unwrap_or(View::Desktop);
     let mut shell = Shell::new(view);
     let text = Text::load();
 
@@ -1773,19 +3869,55 @@ fn main() {
             Urgency::Normal,
             now,
         );
-        shell.notifications.push(
+        shell.notifications.push_with_actions(
             "Crabby Shell",
             "Screenshot saved",
             "Pictures/crabby-screenshot.png",
             Urgency::Low,
             now,
+            vec![
+                NotificationAction::new("open", "Open").unwrap(),
+                NotificationAction::new("dismiss", "Dismiss").unwrap(),
+            ],
         );
         shell.clipboard.push("https://crabbyfiles.com");
         shell.clipboard.push("cargo test -p crabby-shell");
         shell.clipboard.push("Meeting notes: ship the shell basics");
+        // Fake token: QA seed must show masking, never a real secret.
+        shell.clipboard.push(&format!(
+            "token is {}",
+            ["ghp", "_1234567890abcdef"].concat()
+        ));
         for k in ["1", "2", "8", "+", "6", "4", "*", "2"] {
             shell.calc.press(k);
         }
+        // QA seed: workspaces + Alt-Tab + toast with actions.
+        shell
+            .workspaces
+            .add_window(1, "Files - Documents", "crabbyfiles", Some(0));
+        shell.workspaces.add_window(2, "Terminal", "xterm", Some(0));
+        shell
+            .workspaces
+            .add_window(3, "Browser - CrabbyFiles", "firefox", Some(1));
+        shell.workspaces.focus(1);
+        shell.workspaces.set_urgent(3);
+        if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
+            shell.alt_tab = AltTabSession::begin(&shell.workspaces, false);
+        }
+        let mut toast = Notification::new(
+            900,
+            "CrabbyFiles",
+            "Copy complete",
+            "12 files copied to Documents",
+            Urgency::Normal,
+            now,
+        );
+        toast.actions = vec![
+            NotificationAction::new("default", "Open folder").unwrap(),
+            NotificationAction::new("undo", "Undo").unwrap(),
+        ];
+        shell.notifications.upsert(toast);
+        shell.toast = Some((900, Instant::now()));
     }
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = (1280u32, 800u32);
@@ -1802,6 +3934,12 @@ fn main() {
         std::fs::write(&path, ppm).expect("write render");
         println!("rendered {path}");
         return;
+    }
+
+    // Notification server thread (real org.freedesktop.Notifications
+    // unless another daemon owns the name or it is disabled).
+    if std::env::var("CRABBY_NOTIFICATIONS_SERVER").as_deref() != Ok("0") {
+        start_notification_server(&mut shell);
     }
 
     let config = WindowConfig {
@@ -1833,12 +3971,15 @@ fn main() {
                 ..
             }) => click(&mut shell, x as f32, y as f32, w as f32, h as f32),
             Some(Event::PasteText(s)) => {
-                shell.clipboard.push(&s);
+                if shell.clipboard.push(&s) {
+                    shell.persist_clipboard();
+                }
             }
             Some(Event::Text(s)) => {
                 if shell.view == View::Launcher {
                     shell.query.push_str(&s);
                     shell.selected = 0;
+                    shell.page = 0;
                 } else if shell.view == View::Calculator {
                     for ch in s.chars() {
                         shell.calc.press(&ch.to_string());
@@ -1846,8 +3987,48 @@ fn main() {
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => match key {
+                // Alt-Tab / Super-Tab switcher.
+                Key::Tab if modifiers.alt || modifiers.meta => match &mut shell.alt_tab {
+                    Some(session) => session.cycle(modifiers.shift),
+                    None => {
+                        shell.alt_tab = AltTabSession::begin(&shell.workspaces, modifiers.shift);
+                        if shell.alt_tab.is_none() {
+                            shell.status = "No windows yet. Launch an app first.".into();
+                        }
+                    }
+                },
+                Key::Enter if shell.alt_tab.is_some() => {
+                    if let Some(session) = shell.alt_tab.take() {
+                        if let Some(id) = session.commit(&mut shell.workspaces) {
+                            shell.status = format!(
+                                "Workspace {} · {}",
+                                shell.workspaces.current + 1,
+                                shell
+                                    .workspaces
+                                    .get(id)
+                                    .map(|win| win.title.clone())
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                Key::Escape if shell.alt_tab.is_some() => shell.alt_tab = None,
+                Key::Left if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_relative(-1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
+                Key::Right if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_relative(1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
+                Key::Char(c @ '1'..='9') if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
                 Key::Escape => shell.view = View::Desktop,
                 Key::Down if shell.view == View::Control => {
                     shell.category = shell.category.shifted(1);
@@ -1857,37 +4038,172 @@ fn main() {
                     shell.category = shell.category.shifted(-1);
                     shell.snapshot = settings::snapshot();
                 }
-                Key::Char(c @ '1'..='7') if shell.view == View::Control => {
-                    shell.category = Category::ALL[(c as u8 - b'1') as usize];
-                    shell.snapshot = settings::snapshot();
+                Key::Char('r' | 'R') if shell.view == View::Control => {
+                    let cat = shell.category;
+                    shell.pending_confirm = Some(PendingConfirm {
+                        id: format!("category:{}", cat.label()),
+                        action: Action::Press,
+                        choice_value: None,
+                        confirmation: Confirmation {
+                            title: format!("Reset {} settings?", cat.label()),
+                            body: format!(
+                                "Stored {} preferences return to their defaults. System state is not changed.",
+                                cat.label()
+                            ),
+                            confirm_label: "Reset".into(),
+                            danger: false,
+                        },
+                        reset_category: Some(cat),
+                    });
                 }
                 Key::Backspace if shell.view == View::Launcher => {
                     shell.query.pop();
                     shell.selected = 0;
+                    shell.page = 0;
+                }
+                Key::Tab if shell.view == View::Launcher => {
+                    let i = LauncherFilter::CHIPS
+                        .iter()
+                        .position(|c| *c == shell.filter)
+                        .unwrap_or(0);
+                    shell.filter = LauncherFilter::CHIPS[(i + 1) % LauncherFilter::CHIPS.len()];
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
                 }
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<DesktopApp> = filter_apps(&shell.apps, &shell.query)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if let Some(app) = apps.get(shell.selected) {
-                        let (n, e) = (app.name.clone(), app.exec.clone());
-                        shell.launch(&n, &e);
+                    let apps: Vec<LauncherApp> =
+                        launcher_apps(&shell.apps, shell.filter, &shell.query)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
+                        let app = app.clone();
+                        shell.launch_app(&app);
                     }
                 }
-                Key::Down if shell.view == View::Launcher => shell.selected += 4,
-                Key::Right if shell.view == View::Launcher => shell.selected += 1,
-                Key::Left if shell.view == View::Launcher => {
-                    shell.selected = shell.selected.saturating_sub(1)
-                }
-                Key::Up if shell.view == View::Launcher => {
-                    shell.selected = shell.selected.saturating_sub(4)
+                Key::Down | Key::Right | Key::Left | Key::Up | Key::PageDown | Key::PageUp
+                    if shell.view == View::Launcher =>
+                {
+                    let body = {
+                        let r = panel_rect(w as f32, h as f32, bar_h(&shell));
+                        Rect::new(
+                            r.x() + 24.0,
+                            r.y() + 64.0,
+                            r.width() - 48.0,
+                            r.height() - 88.0,
+                        )
+                    };
+                    let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
+                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    if count > 0 {
+                        let delta: i32 = match key {
+                            Key::Down => cols as i32,
+                            Key::Up => -(cols as i32),
+                            Key::Right => 1,
+                            Key::Left => -1,
+                            Key::PageDown => per_page as i32,
+                            _ => -(per_page as i32),
+                        };
+                        shell.selected =
+                            (shell.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                        shell.page = shell.selected / per_page;
+                    }
                 }
                 _ => dirty = false,
             },
             _ => {}
+        }
+        // Drain notification-server events into the UI mirror.
+        if let Some(rx) = &shell.service_events {
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    ServiceEvent::Posted {
+                        notification,
+                        suppressed,
+                    } => {
+                        let id = notification.id;
+                        shell.notifications.upsert(notification);
+                        if !suppressed {
+                            shell.toast = Some((id, Instant::now()));
+                        }
+                        shell.persist_notifications();
+                        dirty = true;
+                    }
+                    ServiceEvent::Closed { id, .. } => {
+                        shell.notifications.dismiss(u64::from(id));
+                        if shell.toast.is_some_and(|(tid, _)| tid == u64::from(id)) {
+                            shell.toast = None;
+                        }
+                        shell.persist_notifications();
+                        dirty = true;
+                    }
+                    ServiceEvent::Status(status) => {
+                        shell.status = status;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        // Screenshot result from the capture thread.
+        if let Some(rx) = &shell.capture_rx {
+            if let Ok(result) = rx.try_recv() {
+                shell.capture_rx = None;
+                match result {
+                    Ok(out) => {
+                        shell.status = format!(
+                            "Screenshot saved: {} ({}x{}, {:?})",
+                            out.path.display(),
+                            out.width,
+                            out.height,
+                            out.backend
+                        );
+                        let msg = shell.status.clone();
+                        shell.notify("Screenshot saved", &msg, Urgency::Low);
+                    }
+                    Err(e) => {
+                        // Honest fallback: save our own framebuffer
+                        // and label it, never pretend it is the
+                        // whole desktop.
+                        let scale = window.scale_factor();
+                        let (pw, ph) = (
+                            ((w as f32 * scale) as u32).max(1),
+                            ((h as f32 * scale) as u32).max(1),
+                        );
+                        let mut fb = Framebuffer::new(pw, ph);
+                        draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
+                        match save_screenshot_png(
+                            &screenshot_dir(),
+                            pw,
+                            ph,
+                            fb.pixels(),
+                            unix_now(),
+                            tz_offset(),
+                        ) {
+                            Ok(path) => {
+                                shell.status = format!(
+                                    "Screen capture unavailable ({e}); saved shell window instead: {}",
+                                    path.display()
+                                );
+                                let msg = shell.status.clone();
+                                shell.notify(
+                                    "Screenshot saved (shell only)",
+                                    &msg,
+                                    Urgency::Normal,
+                                );
+                            }
+                            Err(e2) => {
+                                shell.status = format!("Screenshot failed: {e}; fallback: {e2}");
+                                let msg = shell.status.clone();
+                                shell.notify("Screenshot failed", &msg, Urgency::Normal);
+                            }
+                        }
+                    }
+                }
+                dirty = true;
+            }
         }
         // Pending platform actions queued by click/key handling.
         if shell.want_clipboard_read {
@@ -1897,35 +4213,21 @@ fn main() {
         if let Some(text_to_copy) = shell.pending_clipboard_set.take() {
             window.set_clipboard_text(text_to_copy);
         }
-        if shell.pending_screenshot {
-            shell.pending_screenshot = false;
-            // Capture the desktop (no open panel) at device pixels.
-            let scale = window.scale_factor();
-            let (pw, ph) = (
-                ((w as f32 * scale) as u32).max(1),
-                ((h as f32 * scale) as u32).max(1),
-            );
-            let mut fb = Framebuffer::new(pw, ph);
-            draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
-            match save_screenshot_png(
-                &screenshot_dir(),
-                pw,
-                ph,
-                fb.pixels(),
-                unix_now(),
-                tz_offset(),
-            ) {
-                Ok(path) => {
-                    shell.status = format!("Screenshot saved: {}", path.display());
-                    let msg = shell.status.clone();
-                    shell.notify("Screenshot saved", &msg, Urgency::Low);
-                }
-                Err(e) => {
-                    shell.status = format!("Screenshot failed: {e}");
-                    let msg = shell.status.clone();
-                    shell.notify("Screenshot failed", &msg, Urgency::Normal);
-                }
-            }
+        if let Some(mode) = shell.pending_screenshot.take() {
+            // Real capture on a thread (portal may show a picker);
+            // the panel is already closed so we are not in the shot
+            // more than the taskbar itself.
+            let (tx, rx) = std::sync::mpsc::channel();
+            shell.capture_rx = Some(rx);
+            shell.status = "Capturing screenshot...".into();
+            std::thread::spawn(move || {
+                let _ = tx.send(capture_to_file(
+                    mode,
+                    &screenshot_dir(),
+                    unix_now(),
+                    tz_offset(),
+                ));
+            });
             dirty = true;
         }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
@@ -1947,11 +4249,58 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn launcher_grid_chips_and_suite_cards_fit() {
+        for (bw, bh) in [(812.0, 532.0), (560.0, 420.0), (472.0, 340.0)] {
+            let body = Rect::new(24.0, 64.0, bw, bh);
+            // Whole suite fits one page at the default panel size.
+            if bw >= 800.0 {
+                assert!(launcher_per_page(body) >= SUITE_APPS.len());
+            }
+            for i in 0..launcher_per_page(body) {
+                let cell = launcher_cell(body, i);
+                assert!(cell.x() >= body.x() && cell.right() <= body.right() + 0.1);
+                assert!(cell.bottom() <= body.bottom() + 0.1, "cell {i} overflows");
+            }
+            let chips = chip_rects(body);
+            assert_eq!(chips.len(), LauncherFilter::CHIPS.len());
+            for w in chips.windows(2) {
+                assert!(w[0].right() <= w[1].x() + 0.1, "chips overlap");
+            }
+            assert!(chips.last().unwrap().right() <= body.right() + 0.1);
+            for i in 0..SuiteCategory::ALL.len() {
+                let card = suite_card_rect(body, i);
+                assert!(card.right() <= body.right() + 0.1);
+                assert!(card.bottom() <= body.bottom() + 0.1);
+            }
+            for i in 0..SHELL_TOOLS.len() {
+                let tr = shell_tool_rect(body, i);
+                assert!(tr.right() <= body.right() + 0.1);
+                assert!(tr.y() >= suite_card_rect(body, 3).bottom());
+            }
+        }
+        // Default pins fit the taskbar at 1280 wide before the tray.
+        let pins = pinned_defaults();
+        let last = pinned_rect(pins.len() - 1, 800.0, 56.0);
+        assert!(last.right() <= tray_rect(0, 1280.0, 800.0, 56.0).x() - 8.0);
+    }
+
+    #[test]
+    fn view_names_roundtrip_for_desktop_entries() {
+        assert_eq!(view_from_name("control"), Some(View::Control));
+        assert_eq!(view_from_name("suite"), Some(View::Utilities));
+        assert_eq!(view_from_name("nope"), None);
+    }
+
+    #[test]
     fn settings_layout_never_overlaps() {
         let body = Rect::new(24.0, 64.0, 812.0, 532.0);
-        for n in 4..=5 {
+        for n in 4..=8 {
             let lay = SettingsLayout::new(body, n);
-            assert_eq!(lay.sidebar.len(), 7);
+            assert_eq!(lay.sidebar.len(), 16);
+            for w in lay.sidebar.windows(2) {
+                assert!(w[0].bottom() <= w[1].y(), "sidebar rows overlap");
+            }
+            assert!(lay.sidebar.last().unwrap().bottom() <= body.bottom() + 0.1);
             for w in lay.rows.windows(2) {
                 assert!(w[0].bottom() <= w[1].y(), "rows overlap");
             }
@@ -1964,6 +4313,8 @@ mod layout_tests {
                 assert!(minus.right() < plus.x() && plus.right() <= row.right());
                 let tr = lay.toggle_rect(*row);
                 assert!(tr.right() <= row.right());
+                let br = lay.button_rect(*row);
+                assert!(br.x() >= row.x() && br.right() <= row.right());
             }
         }
     }

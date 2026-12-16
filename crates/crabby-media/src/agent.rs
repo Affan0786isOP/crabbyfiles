@@ -1,0 +1,528 @@
+//! Semantic agent API: a UI-free facade over the library/player
+//! for agents and automation, following the suite pattern
+//! (crabby-paint / crabby-clipboard): explicit permissions,
+//! confirmation for destructive control actions, and an audit
+//! entry for every control attempt.
+//!
+//! Privacy/safety shape:
+//! - Default is read-only. Track views omit filesystem paths
+//!   (title/artist/album only), so a read grant does not leak the
+//!   user's folder layout.
+//! - Scanning new folders reads arbitrary filesystem roots, so it
+//!   needs its own `can_scan` grant on top of control +
+//!   confirmation, and is audited with the roots named.
+//! - There is no file-deletion verb at all: `remove_from_library`
+//!   only drops the in-memory catalog entry; the media file on
+//!   disk is never touched by this facade.
+//!
+//! Library facade only, not a network service / MCP endpoint;
+//! see README. A future MCP transport must authenticate the
+//! caller and map tools onto these methods, not bypass them.
+
+use std::path::PathBuf;
+
+use crate::library::{Library, Query, ScanOptions, ScanReport};
+use crate::player::Player;
+use crate::playlist::{Playlist, RecentlyPlayed};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    pub can_read: bool,
+    pub can_control: bool,
+    /// Scan new filesystem roots into the library. Separate from
+    /// control because it reads paths the user never added.
+    pub can_scan: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_control: false,
+            can_scan: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+/// What an agent sees of a track: no filesystem path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackView {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub kind: String,
+    pub duration_secs: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerInfo {
+    pub state: String,
+    pub current_id: Option<u64>,
+    pub queue_len: usize,
+    pub position_secs: f64,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+pub struct AgentApi {
+    pub library: Library,
+    pub player: Player,
+    pub playlists: Vec<Playlist>,
+    pub recent: RecentlyPlayed,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(library: Library, permissions: AgentPermissions) -> Self {
+        Self {
+            library,
+            player: Player::default(),
+            playlists: Vec::new(),
+            recent: RecentlyPlayed::new(50),
+            permissions,
+            audit: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn view(t: &crate::track::Track) -> TrackView {
+        TrackView {
+            id: t.id,
+            title: t.title.clone(),
+            artist: t.display_artist().to_string(),
+            album: t.display_album().to_string(),
+            kind: t.kind.label().to_string(),
+            duration_secs: t.duration_secs,
+        }
+    }
+
+    /// Search the catalog. `limit` is clamped to 1..=500 so a
+    /// caller cannot pull the whole library in one call.
+    pub fn search(&self, text: &str, limit: usize) -> Result<Vec<TrackView>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the library".into());
+        }
+        Ok(self
+            .library
+            .search(&Query::text(text))
+            .into_iter()
+            .take(limit.clamp(1, 500))
+            .map(Self::view)
+            .collect())
+    }
+
+    pub fn player_info(&self) -> Result<PlayerInfo, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the player".into());
+        }
+        Ok(PlayerInfo {
+            state: format!("{:?}", self.player.state),
+            current_id: self.player.current_id(),
+            queue_len: self.player.queue.len(),
+            position_secs: self.player.position_secs,
+            volume: self.player.volume,
+            muted: self.player.muted,
+        })
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let read_reason = if self.permissions.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let control_reason = if !self.permissions.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation: confirmation,
+            reason,
+        };
+        vec![
+            mk(
+                "search",
+                "Search catalog (no paths)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "player_info",
+                "Playback state",
+                self.permissions.can_read,
+                false,
+                read_reason,
+            ),
+            mk(
+                "play",
+                "Play a track by id",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "pause",
+                "Pause playback",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "enqueue",
+                "Add a track to the queue",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "clear_queue",
+                "Stop and clear the queue",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "clear_playlist",
+                "Empty a playlist by name",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "remove_from_library",
+                "Drop a catalog entry (file untouched)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "scan",
+                "Scan filesystem roots into the library",
+                self.permissions.can_control && self.permissions.can_scan,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_scan {
+                    "permission denied: scanning needs can_scan".into()
+                } else {
+                    control_reason
+                },
+            ),
+        ]
+    }
+
+    fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    fn gate_control(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        Ok(())
+    }
+
+    pub fn play(&mut self, id: u64, now: i64) -> Result<(), String> {
+        self.gate_control("play", now)?;
+        if self.library.get(id).is_none() {
+            self.log(
+                now,
+                "play",
+                format!("no track {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no track with id {id}"));
+        }
+        let ids: Vec<u64> = self.library.tracks().iter().map(|t| t.id).collect();
+        let start = ids.iter().position(|t| *t == id).unwrap_or(0);
+        self.player.play_queue(
+            &self.library,
+            ids,
+            start,
+            &mut self.recent,
+            now.max(0) as u64,
+        );
+        self.log(
+            now,
+            "play",
+            format!("track {id}"),
+            true,
+            "pause/stop to undo",
+        );
+        Ok(())
+    }
+
+    pub fn pause(&mut self, now: i64) -> Result<(), String> {
+        self.gate_control("pause", now)?;
+        self.player.pause();
+        self.log(now, "pause", "paused".into(), true, "resume to undo");
+        Ok(())
+    }
+
+    pub fn enqueue(&mut self, id: u64, play_next: bool, now: i64) -> Result<(), String> {
+        self.gate_control("enqueue", now)?;
+        if self.library.get(id).is_none() {
+            self.log(
+                now,
+                "enqueue",
+                format!("no track {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no track with id {id}"));
+        }
+        self.player.enqueue(id, play_next);
+        self.log(
+            now,
+            "enqueue",
+            format!("track {id}"),
+            true,
+            "clear_queue to undo",
+        );
+        Ok(())
+    }
+
+    pub fn clear_queue(&mut self, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("clear_queue", confirmed, now)?;
+        let n = self.player.queue.len();
+        self.player.clear_queue();
+        self.log(
+            now,
+            "clear_queue",
+            format!("cleared {n} queued"),
+            true,
+            "queue cannot be restored",
+        );
+        Ok(())
+    }
+
+    pub fn clear_playlist(
+        &mut self,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("clear_playlist", confirmed, now)?;
+        match self.playlists.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                let n = p.track_ids.len();
+                p.clear();
+                self.log(
+                    now,
+                    "clear_playlist",
+                    format!("{name:?}: removed {n}"),
+                    true,
+                    "entries cannot be restored",
+                );
+                Ok(n)
+            }
+            None => {
+                self.log(
+                    now,
+                    "clear_playlist",
+                    format!("no playlist {name:?}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no playlist named {name:?}"))
+            }
+        }
+    }
+
+    /// Drop a catalog entry. The media file itself is never
+    /// deleted or moved by this facade.
+    pub fn remove_from_library(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("remove_from_library", confirmed, now)?;
+        if self.library.remove(id) {
+            self.log(
+                now,
+                "remove_from_library",
+                format!("track {id}"),
+                true,
+                "re-scan the folder to restore the entry; file was not touched",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "remove_from_library",
+                format!("no track {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no track with id {id}"))
+        }
+    }
+
+    /// Scan roots into the library. Needs `can_scan` in addition
+    /// to control + confirmation: this reads filesystem paths the
+    /// user never added to the library.
+    pub fn scan(
+        &mut self,
+        roots: &[PathBuf],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ScanReport, String> {
+        self.gate("scan", confirmed, now)?;
+        if !self.permissions.can_scan {
+            self.log(
+                now,
+                "scan",
+                "refused: can_scan not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: scanning needs can_scan".into());
+        }
+        if roots.is_empty() || roots.len() > 32 {
+            self.log(
+                now,
+                "scan",
+                format!("bad root count {}", roots.len()),
+                false,
+                "no state changed",
+            );
+            return Err("scan needs 1..=32 roots".into());
+        }
+        let report = self.library.scan(roots, &ScanOptions::default());
+        let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+        self.log(
+            now,
+            "scan",
+            format!(
+                "roots {names:?}: +{} audio +{} video, {} errors",
+                report.audio, report.video, report.errors
+            ),
+            true,
+            "remove_from_library / restart without the scan to undo",
+        );
+        Ok(report)
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::demo_library;
+
+    #[test]
+    fn read_only_default_and_no_paths() {
+        let (lib, playlists) = demo_library();
+        let mut api = AgentApi::new(lib, AgentPermissions::default());
+        api.playlists = playlists;
+        let hits = api.search("miles", 10).unwrap();
+        assert!(!hits.is_empty());
+        // Views carry no path field at all; titles only.
+        assert!(hits.iter().all(|h| !h.title.contains('/')));
+        let id = hits[0].id;
+        assert!(api.play(id, 100).is_err());
+        assert!(api.remove_from_library(id, true, 101).is_err());
+        assert!(api.scan(&[PathBuf::from("/tmp")], true, 102).is_err());
+        assert_eq!(api.audit().len(), 3);
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn control_flow_confirmation_and_scan_grant() {
+        let (lib, playlists) = demo_library();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_scan: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(lib, perms);
+        api.playlists = playlists;
+        let id = api.search("", 1).unwrap()[0].id;
+        api.play(id, 200).unwrap();
+        assert_eq!(api.player_info().unwrap().current_id, Some(id));
+        // Destructive: confirmation required.
+        assert!(api.clear_queue(false, 201).is_err());
+        api.clear_queue(true, 202).unwrap();
+        // Scan still refused without can_scan, even confirmed.
+        assert!(api.scan(&[PathBuf::from("/tmp")], true, 203).is_err());
+        // Remove is catalog-only.
+        let before = api.library.len();
+        api.remove_from_library(id, true, 204).unwrap();
+        assert_eq!(api.library.len(), before - 1);
+        assert!(api
+            .audit()
+            .last()
+            .unwrap()
+            .undo_note
+            .contains("not touched"));
+    }
+}

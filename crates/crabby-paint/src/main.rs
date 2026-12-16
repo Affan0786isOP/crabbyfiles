@@ -10,9 +10,9 @@
 //!
 //! Honest limits, labelled in the window: single layer, no
 //! text/selection tool, eraser paints the background colour,
-//! PNG export is stored-deflate (valid but large).
+//! PNG export uses the shared suite-ui encoder.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -468,11 +468,7 @@ impl App {
             Ok(()) => {
                 self.path = path.display().to_string();
                 self.status = if ext == "png" {
-                    format!(
-                        "Saved {} ({} KB; stored-deflate PNG, valid but uncompressed).",
-                        path.display(),
-                        bytes.len() / 1024
-                    )
+                    format!("Saved {} ({} KB PNG).", path.display(), bytes.len() / 1024)
                 } else {
                     format!("Saved {} ({} KB).", path.display(), bytes.len() / 1024)
                 };
@@ -1101,7 +1097,7 @@ fn draw_palette(
     }
     let note_y = y + h - 92.0;
     let lines = text.wrap(
-        "Single layer. Eraser paints the background colour. PNG export is uncompressed (large files).",
+        "Single layer. Eraser paints the background colour. PNG export uses the shared suite-ui encoder.",
         12.0,
         w - 32.0,
         5,
@@ -1178,8 +1174,8 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
 Tools: pencil, brush, eraser, fill, line, rectangle, ellipse,
 picker. Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush
 size. Honest limits: single layer, no text/selection tool,
-eraser paints the background colour, PNG export is
-stored-deflate (valid but large).
+eraser paints the background colour, PNG export uses the shared
+suite-ui encoder (filtered, compressed).
 ";
 
 fn main() {

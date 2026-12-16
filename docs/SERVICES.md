@@ -40,8 +40,8 @@ touching the root workspace; see Integration below.
 | --- | --- | --- | --- | --- |
 | Linux (systemd) | `systemctl list-units` + `list-unit-files` parsing | `systemctl show` parsing | `systemctl start/stop/restart/enable/disable` | Real |
 | Linux (no systemd) | `/etc/init.d` fallback, state honestly Unknown | not available | `service <name> start/stop/restart`; enable/disable reported unsupported | Real, reduced |
-| Windows | `sc.exe query` parser written and tested | — | command previews written | Stub: enumeration/control not wired to SCM yet; UI says so |
-| macOS | `launchctl list` parser written and tested | — | command previews written | Stub: enumeration/control not wired to launchd yet; UI says so |
+| Windows | SCM FFI `EnumServicesStatusExW` + `QueryServiceConfigW` | SCM config/status FFI | `StartServiceW`/`ControlService`/`ChangeServiceConfigW` | Implemented, cross-checked + parser-tested, **unverified on hardware** (see WINMAC_BACKENDS.md) |
+| macOS | `launchctl list` | `launchctl print` (system, then gui domain) | `launchctl kickstart/kill/enable/disable` | Implemented, cross-checked + parser-tested, **unverified on hardware** |
 
 Control commands always run as an argument vector (never a shell)
 and service ids are validated first (no leading `-`, no `/`, no
@@ -105,11 +105,8 @@ cargo test --manifest-path crates/crabby-services/Cargo.toml
    (the root lockfile then covers it; no new dependencies are
    introduced beyond the existing foundation/platform/render/
    crabby-text/ui path deps).
-3. Wire Windows SCM (`OpenSCManager`/`EnumServicesStatusEx`/
-   `StartService`/`ControlService`/`ChangeServiceConfig`) and
-   macOS launchd (`launchctl` via the existing parsers, or the
-   XPC API) behind the existing backend enum; the parsers, command
-   previews, gate and agent API already cover those shapes.
+3. Verify the Windows SCM / macOS launchd backends on real hardware
+   (implemented via FFI / `launchctl`; see WINMAC_BACKENDS.md).
 4. Optional: D-Bus systemd API instead of `systemctl` subprocesses
    for live change notifications; user units (`--user`) as a
    second scope toggle; journal tail in the detail pane.

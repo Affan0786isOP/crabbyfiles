@@ -1,18 +1,32 @@
 #!/bin/sh
 # Branding + autologin for the live prototype. Honest: based on Debian.
 set -e
-cat > /etc/os-release <<'EOF'
+cat > /etc/os-release <<'OSR'
 PRETTY_NAME="Crabby Linux (prototype, based on Debian)"
 NAME="Crabby Linux"
 ID=crabby
 ID_LIKE=debian
 VERSION_ID="0.1-prototype"
 HOME_URL="https://crabbyfiles.com"
-EOF
+OSR
+cat > /etc/issue <<'ISSUE'
+Crabby Linux (prototype, based on Debian) \n \l
+
+ISSUE
 mkdir -p /etc/lightdm/lightdm.conf.d
-cat > /etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf <<'EOF'
+cat > /etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf <<'LDM'
 [Seat:*]
 autologin-user=crabby
-autologin-session=openbox
-EOF
+autologin-session=crabby
+LDM
 chmod +x /etc/skel/.config/openbox/autostart || true
+chmod +x /usr/local/bin/crabby-first-boot || true
+# Register the suite desktop entries + icon with freedesktop caches so
+# launchers (Crabby Shell reads the .desktop files directly; others use
+# the cache) and mime defaults resolve on first boot.
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+fi

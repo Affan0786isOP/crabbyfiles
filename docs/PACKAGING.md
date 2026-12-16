@@ -10,10 +10,13 @@ zero-dependency; don't revive that claim in package descriptions.
 |---|---|---|
 | Arch Linux (AUR) | `packaging/aur/PKGBUILD` + `.SRCINFO` | Ready to submit; not yet on the AUR (see below) |
 | Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
-| Linux (per-user) | `packaging/linux/install.sh` | Working |
-| Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Working, unsigned |
+| Linux (per-user) | `packaging/linux/install.sh` | Working; `--suite`/`--apps` selection |
+| Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Suite components (Full/Compact/Custom), unsigned |
 | Windows (winget) | `packaging/windows/winget/` | Not submitted; needs a published setup.exe asset + hash (see there) |
-| macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized |
+| macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized; `--suite` builds one `.app` per app |
+
+Signing status/blockers for every platform: `docs/SIGNING.md`
+(`tools/signing/check-signing-readiness.sh` for the live report).
 
 Distro ladder and gates: `docs/ROADMAP.md` Phase 3
 (AUR → Nix → Fedora COPR → Debian → Flatpak).
@@ -140,23 +143,52 @@ nixpkgs in `flake.lock`.
 
 ```bash
 cargo build --release
-packaging/linux/install.sh            # ~/.local, no sudo
+packaging/linux/install.sh            # core only, ~/.local, no sudo
+packaging/linux/install.sh --suite    # core + suite apps + system tools
+packaging/linux/install.sh --apps=terminal,text-editor,task-manager
+packaging/linux/install.sh --list-apps
 packaging/linux/install.sh --context-menus   # + Nautilus/Dolphin/Nemo entries
-packaging/linux/install.sh --uninstall
+packaging/linux/install.sh --uninstall       # core + all suite apps
+packaging/linux/install.sh --uninstall --apps=terminal   # just one
 ```
 
-Installs the binary, `crabbyfiles.desktop`, and hicolor icons.
-Needs an X11 session (or XWayland; native Wayland is in progress)
-and a system font (DejaVu/Noto).
+Installs the selected binaries, one `.desktop` entry per app, and
+hicolor icons (suite apps share the CrabbyFiles icon until per-app
+icons exist), and records the selection in
+`~/.local/share/crabbyfiles/installed-apps.txt`. The Crabby Shell
+layer is opt-in only (`--suite=all`, `--suite=shell` or
+`--apps=shell`), matching the Windows installer. Needs an X11
+session (or XWayland; native Wayland is in progress) and a system
+font (DejaVu/Noto).
+
+## Suite app catalog
+
+`packaging/suite-apps.tsv` is the single list of suite apps
+(core / everyday apps / system tools / shell layer) that the
+Linux and macOS scripts read at packaging time and that
+`packaging/check-suite-catalog.py` checks the Windows Inno
+script against. Adding a suite app means adding a catalog row
+plus its Inno component/file/icon entries, then running the
+checker.
 
 ## Windows / macOS
 
-Windows: Inno Setup script in `packaging/windows/` (see
-`installer-notes.md` there); builds are unsigned, SmartScreen will
-warn. Silent install/uninstall switches and the (not yet
-submitted) winget manifest plan are documented in
-`installer-notes.md` and `packaging/windows/winget/README.md`.
-Uninstall also runs `crabbyfiles --unregister-shell` so opt-in
-shell registration does not outlive the app. macOS: `packaging/macos/make-app.sh` builds the unsigned
-`.app`; see `packaging/macos/INSTALL-MACOS.md`. Release zips for
-all three OSes are on GitHub Releases.
+Windows: Inno Setup suite installer in `packaging/windows/` (see
+`installer-notes.md` there) — Full (core + suite apps + tools),
+Compact (core only) or Custom per-app selection, Crabby Shell
+opt-in only, one Start Menu entry per selected app; builds are
+unsigned, SmartScreen will warn. Silent install/uninstall
+switches (`/TYPE`, `/COMPONENTS`, `/TASKS`) and the (not yet
+submitted) winget manifest plan, including what a suite-aware
+draft must decide, are documented in `installer-notes.md` and
+`packaging/windows/winget/README.md`. Uninstall removes every
+installed component and also runs `crabbyfiles
+--unregister-shell` so opt-in shell registration does not
+outlive the app. macOS: `packaging/macos/make-app.sh` builds the
+unsigned `CrabbyFiles.app`, and `--suite`/`--apps` build one
+unsigned `.app` per selected suite app (`package-zip.sh --suite`
+zips them as `crabby-suite-macos-<arch>.zip`); there is no signed
+`.pkg` with a component-choice page yet, so users drag the
+bundles they want to `/Applications` — see
+`packaging/macos/INSTALL-MACOS.md`. Release zips for all three
+OSes are on GitHub Releases.

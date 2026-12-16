@@ -9,18 +9,25 @@
 //!   readable plain-text files under `/var/log`, and the kernel ring
 //!   buffer via `dmesg` (often permission-gated; the error is shown,
 //!   never hidden).
-//! - Windows: Application / System / Security channels are listed as
-//!   unavailable stubs. Reading them needs the Event Log API
-//!   (`EvtQuery`/`EvtRender` via wevtapi) in the platform crate;
-//!   until that lands we say so instead of inventing events.
-//! - macOS: the unified log (`log show`) is a stub for the same
-//!   reason; `/var/log` files that are readable still work.
+//! - Windows: Application / System / Security channels are read via
+//!   wevtapi FFI (`EvtQuery`/`EvtNext`/`EvtRender`, event XML parsed;
+//!   see `winmac`). Security usually needs elevation.
+//! - macOS: the unified log via `log show --style ndjson --last 10m`;
+//!   readable `/var/log` files also work.
+//!   Both are cross-checked and parser-tested, not yet run on real
+//!   Windows/macOS hardware.
 //!
 //! Clearing: the viewer can clear its own in-memory view after an
 //! explicit confirmation. It never truncates or deletes operating
 //! system logs; `request_clear_system_logs` is gated and refuses.
 
 use std::path::{Path, PathBuf};
+
+mod winmac;
+pub use winmac::{
+    days_from_civil, mac_log_level, parse_iso8601_epoch, parse_mac_log_ndjson,
+    parse_windows_event_xml, windows_level, xml_unescape,
+};
 
 // ---------- levels ----------
 
@@ -250,6 +257,7 @@ impl Source {
 }
 
 /// Is `name` on PATH (or an absolute path that exists)?
+#[cfg(target_os = "linux")]
 fn on_path(name: &str) -> bool {
     if name.contains('/') {
         return Path::new(name).exists();
@@ -301,11 +309,13 @@ pub fn discover_sources() -> Vec<Source> {
             &format!("win:{channel}"),
             &format!("{channel} log"),
             SourceKind::WindowsEventLog,
-            "Windows Event Log channel",
+            "Windows Event Log channel (wevtapi EvtQuery)",
         );
-        s.available = false;
-        s.note =
-            "Stub: needs wevtapi EvtQuery in the platform crate; no events are fabricated.".into();
+        s.note = if channel == "Security" {
+            "Usually needs administrator privileges; unverified on hardware.".into()
+        } else {
+            "Read via wevtapi FFI; unverified on hardware.".into()
+        };
         out.push(s);
     }
 
@@ -315,10 +325,9 @@ pub fn discover_sources() -> Vec<Source> {
             "mac:unified",
             "Unified log",
             SourceKind::MacUnifiedLog,
-            "log show",
+            "log show --style ndjson --last 10m",
         );
-        s.available = false;
-        s.note = "Stub: needs `log show --style ndjson` wiring; no events are fabricated.".into();
+        s.note = "Last 10 minutes via log show; unverified on hardware.".into();
         out.push(s);
     }
 
@@ -391,7 +400,27 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
             load_log_file(Path::new(path), &source.id, limit)
         }
         SourceKind::Sample => Ok(sample_events()),
-        SourceKind::WindowsEventLog | SourceKind::MacUnifiedLog => Err(source.note.clone()),
+        SourceKind::WindowsEventLog => {
+            #[cfg(windows)]
+            {
+                let channel = source.id.strip_prefix("win:").unwrap_or("System");
+                winmac::load_windows_channel(channel, limit)
+            }
+            #[cfg(not(windows))]
+            {
+                Err("Windows Event Log is only readable on Windows".into())
+            }
+        }
+        SourceKind::MacUnifiedLog => {
+            #[cfg(target_os = "macos")]
+            {
+                winmac::load_mac_unified(limit)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("macOS unified log is only readable on macOS".into())
+            }
+        }
     }
 }
 
@@ -1154,14 +1183,16 @@ impl AgentApi {
         self.require(Permission::ReadLogs, "query")?;
         let out: Vec<Event> = query_events(&self.events, filter)
             .into_iter()
-            .take(limit.max(1))
+            .take(limit.clamp(1, 20_000))
             .cloned()
             .collect();
+        // Audit the shape, not the text: a query can itself contain
+        // the secret being searched for (token, hostname, username).
         self.record(
             "query",
             format!(
-                "query={:?} levels={:05b} -> {} events",
-                filter.query,
+                "query_len={} levels={:05b} -> {} events",
+                filter.query.len(),
                 filter.levels.0,
                 out.len()
             ),
@@ -1871,6 +1902,15 @@ mod tests {
         assert!(audit.contains("DENY  export"), "{audit}");
         assert!(audit.contains("DENY  clear_system_logs"), "{audit}");
         assert_eq!(api.audit_log().len(), 5);
+        // Query text itself is never written to the audit log.
+        let _ = api.query(
+            &Filter {
+                query: "hunter2-secret".into(),
+                ..Default::default()
+            },
+            5,
+        );
+        assert!(!api.audit_text().contains("hunter2-secret"));
 
         // With permissions, export + clear work; system clear still gated.
         let mut api = AgentApi::with_data(

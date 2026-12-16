@@ -13,12 +13,31 @@
 //!   normalized-subject fallback for reply chains),
 //! - search / filter, compose drafts with autosave state,
 //! - rules / filters (conditions -> move, mark read, flag, label),
-//! - a local JSON store on disk under an app-data-dir abstraction.
+//! - a local JSON store on disk under an app-data-dir abstraction,
+//! - a semantic agent facade (`agent`: permissions, confirmation,
+//!   audit; bodies and queue-to-Outbox behind their own grants).
 //!
-//! Honest stub: IMAP sync and SMTP sending are NOT implemented.
-//! [`sync_account`] and [`send_message`] always return
-//! [`SyncError::NotImplemented`]; the UI shows a "not connected"
-//! state and queued mail lands in the Outbox, never a fake "sent".
+//! Network: IMAP (login, folders, header/body fetch, search,
+//! flags) and SMTP submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
+//! live in [`protocol`], over the foundation TLS 1.3 client, with
+//! a persistent offline outbox queue. Credentials are refused on
+//! plaintext and are never stored in the local JSON store. There
+//! is no account-setup UI yet, so an unconfigured account still
+//! shows the labeled demo mailbox, never a fake "connected".
+
+pub mod protocol;
+pub use protocol::{
+    drain_queue, send_message, send_queued, sync_account, ConnectionState, DrainReport, ImapClient,
+    ImapSearch, MailError, MailResult, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder,
+    RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport,
+};
+
+pub mod agent;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    FolderView, MessageSummary, MessageView,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -211,8 +230,13 @@ pub enum SyncState {
     NotConfigured,
     /// The built-in local sample mailbox.
     DemoLocal,
-    /// Server settings exist but sync is not implemented yet.
+    /// Kept so old store files still load; new code uses Offline.
     OfflineStub,
+    Connecting,
+    Connected,
+    /// No link right now; queued mail waits in the Outbox.
+    Offline,
+    Failed,
 }
 
 impl SyncState {
@@ -220,21 +244,33 @@ impl SyncState {
         match self {
             SyncState::NotConfigured => "Not connected",
             SyncState::DemoLocal => "Demo data - local only",
-            SyncState::OfflineStub => "Not connected - sync not implemented",
+            SyncState::OfflineStub => "Offline - queued mail will retry",
+            SyncState::Connecting => "Connecting...",
+            SyncState::Connected => "Connected",
+            SyncState::Offline => "Offline - queued mail will retry",
+            SyncState::Failed => "Connection failed",
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
             SyncState::NotConfigured => "not-configured",
             SyncState::DemoLocal => "demo-local",
-            SyncState::OfflineStub => "offline-stub",
+            SyncState::OfflineStub => "offline",
+            SyncState::Connecting => "connecting",
+            SyncState::Connected => "connected",
+            SyncState::Offline => "offline",
+            SyncState::Failed => "failed",
         }
     }
     pub fn from_str(s: &str) -> Option<SyncState> {
         match s {
             "not-configured" => Some(SyncState::NotConfigured),
             "demo-local" => Some(SyncState::DemoLocal),
-            "offline-stub" => Some(SyncState::OfflineStub),
+            "offline-stub" => Some(SyncState::Offline),
+            "connecting" => Some(SyncState::Connecting),
+            "connected" => Some(SyncState::Connected),
+            "offline" => Some(SyncState::Offline),
+            "failed" => Some(SyncState::Failed),
             _ => None,
         }
     }
@@ -459,6 +495,9 @@ pub struct MailStore {
     pub messages: Vec<Message>,
     pub drafts: Vec<ComposeDraft>,
     pub rules: Vec<Rule>,
+    /// Persistent offline outbox (envelope + raw message, never
+    /// credentials). Drained by `protocol::send_queued`.
+    pub outbox_queue: Vec<QueuedMessage>,
     next_id: u64,
 }
 
@@ -1557,9 +1596,8 @@ impl ComposeDraft {
         }
     }
 
-    /// Queue for sending. SMTP is not implemented, so this only
-    /// ever produces a `QueuedOfflineStub` Outbox entry - the UI
-    /// must say "queued", never "sent".
+    /// Queue for sending via the offline outbox. The UI must say
+    /// "queued" until SMTP actually accepts the message.
     pub fn queue_outbox(&self, now_unix: i64) -> Result<OutboxEntry, Vec<String>> {
         let errors = self.validate();
         if !errors.is_empty() {
@@ -1568,22 +1606,26 @@ impl ComposeDraft {
         Ok(OutboxEntry {
             draft_id: self.id.clone(),
             queued_unix: now_unix,
-            state: OutboxState::QueuedOfflineStub,
+            state: OutboxState::QueuedOffline,
         })
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboxState {
-    QueuedOfflineStub,
+    QueuedOffline,
+    Sending,
+    FailedRetry,
+    Sent,
 }
 
 impl OutboxState {
     pub fn label(self) -> &'static str {
         match self {
-            OutboxState::QueuedOfflineStub => {
-                "Queued in Outbox - SMTP sending is not implemented yet"
-            }
+            OutboxState::QueuedOffline => "Queued in Outbox - will send when connected",
+            OutboxState::Sending => "Sending...",
+            OutboxState::FailedRetry => "Sending failed - kept in Outbox for retry",
+            OutboxState::Sent => "Sent",
         }
     }
 }
@@ -1741,44 +1783,13 @@ pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
     log
 }
 
-// ---------- sync: honest stub ----------
+// ---------- sync: implemented in protocol ----------
 
-pub const IMAP_IMPLEMENTED: bool = false;
-pub const SMTP_IMPLEMENTED: bool = false;
+pub const IMAP_IMPLEMENTED: bool = true;
+pub const SMTP_IMPLEMENTED: bool = true;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SyncError {
-    UnknownAccount(String),
-    NotImplemented(&'static str),
-}
-
-impl std::fmt::Display for SyncError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SyncError::UnknownAccount(id) => write!(f, "unknown account {id}"),
-            SyncError::NotImplemented(what) => {
-                write!(f, "{what} is not implemented yet in Crabby Mail P1")
-            }
-        }
-    }
-}
-impl std::error::Error for SyncError {}
-
-/// IMAP sync entry point. Always errors in P1 - there is no
-/// network code behind this yet, and pretending otherwise would
-/// be a fake connected state.
-pub fn sync_account(store: &MailStore, account_id: &str) -> Result<(), SyncError> {
-    if store.account(account_id).is_none() {
-        return Err(SyncError::UnknownAccount(account_id.to_string()));
-    }
-    Err(SyncError::NotImplemented("IMAP sync"))
-}
-
-/// SMTP send entry point. Always errors in P1; compose queues to
-/// the Outbox instead (see [`ComposeDraft::queue_outbox`]).
-pub fn send_message(_draft: &ComposeDraft) -> Result<(), SyncError> {
-    Err(SyncError::NotImplemented("SMTP sending"))
-}
+/// Back-compat alias: protocol errors are [`MailError`].
+pub type SyncError = MailError;
 
 // ---------- demo mailbox (clearly labeled sample data) ----------
 
@@ -1952,7 +1963,7 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         &[("Alex Rivera", "alex@example.com")],
         "Notes from today's sync",
         now_unix - 2 * day,
-        "Alex,\n\nQuick recap: Mail P1 is local-first, the folder model and threading are in, and network sync stays stubbed until the IMAP layer is reviewed.\n\nDemo User",
+        "Alex,\n\nQuick recap: Mail is local-first, the folder model and threading are in, and IMAP/SMTP sync runs over TLS with an offline outbox.\n\nDemo User",
         Flags { read: true, ..Flags::default() },
     ));
 
@@ -1963,7 +1974,7 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         &[("Maya Chen", "maya@example.com")],
         "Proposal outline",
         now_unix - 6 * hour,
-        "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP after review",
+        "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP over TLS",
         Flags { read: true, draft: true, ..Flags::default() },
     );
     draft_msg.id = "draft-msg-demo-draft-1".into();
@@ -1971,7 +1982,7 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
     let mut draft = ComposeDraft::new("demo-draft-1", &acc, now_unix - 6 * hour);
     draft.to = vec!["maya@example.com".into()];
     draft.subject = "Proposal outline".into();
-    draft.body = "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP after review".into();
+    draft.body = "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP over TLS".into();
     draft.mark_saved(now_unix - 6 * hour);
     store.drafts.push(draft);
 
@@ -2651,6 +2662,35 @@ impl MailStore {
                         .collect(),
                 ),
             ),
+            (
+                "outbox_queue".into(),
+                Json::Arr(
+                    self.outbox_queue
+                        .iter()
+                        .map(|q| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(q.id.clone())),
+                                ("account_id".into(), Json::Str(q.account_id.clone())),
+                                ("draft_id".into(), Json::Str(q.draft_id.clone())),
+                                ("envelope_from".into(), Json::Str(q.envelope_from.clone())),
+                                ("recipients".into(), strings_json(&q.recipients)),
+                                ("raw_message".into(), Json::Str(q.raw_message.clone())),
+                                ("queued_unix".into(), Json::Num(q.queued_unix as f64)),
+                                ("attempts".into(), Json::Num(q.attempts as f64)),
+                                (
+                                    "next_attempt_unix".into(),
+                                    Json::Num(q.next_attempt_unix as f64),
+                                ),
+                                ("state".into(), Json::Str(q.state.as_str().into())),
+                                (
+                                    "last_error".into(),
+                                    q.last_error.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -2797,6 +2837,32 @@ impl MailStore {
                     .get("stop_processing")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
+            });
+        }
+        for q in j.get("outbox_queue").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.outbox_queue.push(QueuedMessage {
+                id: q.str_or("id", ""),
+                account_id: q.str_or("account_id", ""),
+                draft_id: q.str_or("draft_id", ""),
+                envelope_from: q.str_or("envelope_from", ""),
+                recipients: strings_from_json(q.get("recipients")),
+                raw_message: q.str_or("raw_message", ""),
+                queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
+                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                next_attempt_unix: q
+                    .get("next_attempt_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0),
+                // Sending recovers to Queued (crash mid-send).
+                state: q
+                    .get("state")
+                    .and_then(Json::as_str)
+                    .and_then(QueueState::from_str)
+                    .unwrap_or(QueueState::Queued),
+                last_error: q
+                    .get("last_error")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         Ok(store)
@@ -2987,10 +3053,12 @@ Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose]
   --once           Print a one-shot mailbox summary and exit
   --help           This text
 
-P1 is local-only: the mailbox is demo data stored as JSON under
-the app data dir (CRABBY_MAIL_DATA_DIR overrides it). IMAP sync
-and SMTP sending are not implemented yet; composed mail queues
-in the Outbox and is never shown as sent.
+The mailbox is stored as JSON under the app data dir
+(CRABBY_MAIL_DATA_DIR overrides it). IMAP sync and SMTP sending
+are implemented over TLS with a persistent offline Outbox queue;
+until an account is configured the window shows labeled demo
+data, and composed mail is never shown as sent before the
+server accepts it.
 
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens
@@ -3514,8 +3582,8 @@ mod tests {
         draft.edit_recipients(vec!["maya@example.com".into()], NOW);
         assert!(draft.validate().is_empty());
         let entry = draft.queue_outbox(NOW).unwrap();
-        assert_eq!(entry.state, OutboxState::QueuedOfflineStub);
-        assert!(entry.state.label().contains("not implemented"));
+        assert_eq!(entry.state, OutboxState::QueuedOffline);
+        assert!(entry.state.label().contains("will send when connected"));
 
         let msg = draft.to_message(
             "folder-drafts",
@@ -3606,21 +3674,31 @@ mod tests {
     }
 
     #[test]
-    fn sync_and_send_are_honest_stubs() {
-        let store = demo_mailbox(NOW);
+    fn protocols_implemented_and_unconfigured_account_is_honest() {
+        let mut store = demo_mailbox(NOW);
         let acc = store.accounts[0].id.clone();
-        assert!(!IMAP_IMPLEMENTED && !SMTP_IMPLEMENTED);
+        assert!(IMAP_IMPLEMENTED && SMTP_IMPLEMENTED);
+        // Demo account has no server config: sync/send must say so,
+        // never fake a connection. (Mock-server protocol tests live
+        // in protocol::tests; no real account is contacted here.)
+        let secret = Secret::new("not-a-real-password");
         assert!(matches!(
-            sync_account(&store, &acc),
-            Err(SyncError::NotImplemented(_))
+            sync_account(&mut store, &acc, &secret, NOW),
+            Err(MailError::NotConfigured(_))
         ));
         assert!(matches!(
-            sync_account(&store, "ghost"),
-            Err(SyncError::UnknownAccount(_))
+            sync_account(&mut store, "ghost", &secret, NOW),
+            Err(MailError::UnknownAccount(_))
         ));
-        let draft = ComposeDraft::new("d", &acc, NOW);
-        assert!(send_message(&draft).is_err());
+        assert!(matches!(
+            send_queued(&mut store, &acc, &secret, NOW),
+            Err(MailError::NotConfigured(_))
+        ));
         assert!(SyncState::DemoLocal.label().contains("Demo"));
+        assert_eq!(
+            SyncState::from_str("offline-stub"),
+            Some(SyncState::Offline)
+        );
     }
 
     #[test]

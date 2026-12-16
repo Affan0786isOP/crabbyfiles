@@ -1,0 +1,1037 @@
+//! Remote store manifest fetch, verified artifact download, and
+//! install staging.
+//!
+//! Trust model (mirrors `crabby_core::update`, see `docs/UPDATES.md`
+//! and `docs/SIGNING.md`):
+//! 1. The manifest is fetched over **HTTPS** with the Crabby TLS 1.3
+//!    stack ([`crabby_core::net::HttpClient`]). Plain HTTP is refused
+//!    except to loopback (local fixture / developer servers), and
+//!    every redirect hop is re-validated *before* it is followed, so
+//!    an HTTPS URL cannot be downgraded to plain HTTP off-loopback.
+//! 2. The manifest envelope carries an **Ed25519 signature** over its
+//!    canonical bytes, verified against a caller-pinned public key.
+//!    A compromised server/CDN cannot forge entries without the
+//!    offline signing seed.
+//! 3. Artifact bytes must match the **size + SHA-256** in the signed
+//!    manifest before anything is staged; the staged file is
+//!    re-hashed before install, and the installed copy is re-hashed
+//!    after the move. A mismatch stages/installs nothing.
+//!
+//! Honest current state: **no production store server and no
+//! production signing key exist yet**, so [`STORE_MANIFEST_URL`] is
+//! empty and [`STORE_PUBLIC_KEY`] is `None`. Nothing here invents a
+//! URL, key, or hash. Developers can point a *debug* build at their
+//! own fixture with `CRABBY_STORE_MANIFEST_URL` +
+//! `CRABBY_STORE_PUBKEY` (64 hex chars); in release builds those
+//! environment overrides are inert, and a pinned key always wins.
+//! The CLI also accepts an explicit `--manifest-url`/`--pubkey` pair
+//! typed by the user, which is refused if it disagrees with a pinned
+//! key once one exists.
+//!
+//! Install staging here means: verified bytes land in
+//! `<stage>/<app-id>/<version>/artifact.bin` with a marker, then
+//! [`install_staged`] moves them to
+//! `<install>/<app-id>/<version>/artifact.bin`. It deliberately does
+//! **not** execute an installer or replace a running executable;
+//! self-replace for CrabbyFiles itself is `crabby_core::update`'s
+//! staged-restart flow, and per-OS installer execution stays with
+//! the platform installer (Inno/.app/AppImage) until those are
+//! signed (see `docs/SIGNING.md`).
+
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+use crabby_core::net::{HttpClient, Url};
+
+use crate::{
+    check_updates, hex_decode, hex_encode, DownloadProgress, Manifest, ManifestEntry,
+    ManifestError, SignedManifest, UpdateOffer, Version, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+};
+
+/// Pinned Ed25519 public key for store manifests. `None` until the
+/// first signed store release exists: generate the seed offline
+/// (`crabby-store --generate-signing-key <file>`, see
+/// `docs/SIGNING.md`), keep it off any server, paste only the public
+/// half here.
+pub const STORE_PUBLIC_KEY: Option<[u8; 32]> = None;
+
+/// Default remote manifest location once a store server exists.
+/// Empty for the same reason as [`STORE_PUBLIC_KEY`]; do not fill
+/// this with a guessed URL.
+pub const STORE_MANIFEST_URL: &str = "";
+
+pub const ENV_MANIFEST_URL: &str = "CRABBY_STORE_MANIFEST_URL";
+pub const ENV_PUBKEY: &str = "CRABBY_STORE_PUBKEY";
+
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteError {
+    /// No manifest URL / public key configured (the shipped state).
+    NotConfigured,
+    /// Network or HTTP failure.
+    Network(String),
+    /// URL, manifest, or staging-marker validation failed.
+    Invalid(String),
+    /// Manifest signature did not verify against the pinned key.
+    BadSignature,
+    /// Downloaded/staged bytes did not match the signed size/SHA-256.
+    HashMismatch {
+        expected: String,
+        actual: String,
+    },
+    /// The caller's progress callback asked to stop.
+    Cancelled,
+    Io(String),
+}
+
+impl fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RemoteError::NotConfigured => {
+                write!(f, "no remote store server configured (pre-release build)")
+            }
+            RemoteError::Network(m) => write!(f, "remote store fetch failed: {m}"),
+            RemoteError::Invalid(m) => write!(f, "invalid remote store data: {m}"),
+            RemoteError::BadSignature => {
+                write!(f, "store manifest signature did not verify; refusing")
+            }
+            RemoteError::HashMismatch { expected, actual } => write!(
+                f,
+                "artifact hash mismatch (expected {expected}, got {actual}); refusing"
+            ),
+            RemoteError::Cancelled => write!(f, "download cancelled"),
+            RemoteError::Io(m) => write!(f, "remote store I/O error: {m}"),
+        }
+    }
+}
+impl std::error::Error for RemoteError {}
+
+impl From<ManifestError> for RemoteError {
+    fn from(e: ManifestError) -> Self {
+        match e {
+            ManifestError::BadSignature => RemoteError::BadSignature,
+            ManifestError::Invalid(m) => RemoteError::Invalid(m),
+            ManifestError::Io(m) => RemoteError::Io(m),
+        }
+    }
+}
+impl From<io::Error> for RemoteError {
+    fn from(e: io::Error) -> Self {
+        RemoteError::Io(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, RemoteError>;
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T> {
+    Err(RemoteError::Invalid(msg.into()))
+}
+
+// ------------------------------------------------------------------ config
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConfig {
+    pub manifest_url: String,
+    pub public_key: [u8; 32],
+    /// Where the config came from, shown verbatim in UI/CLI so a
+    /// developer fixture is never mistaken for the production store.
+    pub source_label: String,
+}
+
+/// Pure config resolution, split out for tests.
+///
+/// Rules: a pinned key always wins over an environment key; env
+/// overrides are honored only when `allow_env` (debug builds); URL
+/// and key must both be present or the result is `NotConfigured`
+/// (a URL alone is never trusted, a key alone has nothing to fetch).
+/// A half-set env pair is an error, not a silent fallback, so a typo
+/// cannot quietly repoint trust.
+pub fn resolve_remote_config(
+    pinned_url: &str,
+    pinned_key: Option<[u8; 32]>,
+    env_url: Option<&str>,
+    env_pubkey_hex: Option<&str>,
+    allow_env: bool,
+) -> Result<Option<RemoteConfig>> {
+    let env_url = env_url.map(str::trim).filter(|s| !s.is_empty());
+    let env_key = env_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
+    if allow_env && (env_url.is_some() || env_key.is_some()) {
+        let (Some(url), Some(key_hex)) = (env_url, env_key) else {
+            return invalid(format!(
+                "{ENV_MANIFEST_URL} and {ENV_PUBKEY} must be set together"
+            ));
+        };
+        let key = parse_pubkey_hex(key_hex)?;
+        if let Some(pinned) = pinned_key {
+            if pinned != key {
+                return invalid("environment public key disagrees with the pinned key; refusing");
+            }
+        }
+        require_secure_url(url)?;
+        return Ok(Some(RemoteConfig {
+            manifest_url: url.to_string(),
+            public_key: key,
+            source_label: "Developer fixture manifest (environment override)".to_string(),
+        }));
+    }
+    if pinned_url.trim().is_empty() || pinned_key.is_none() {
+        return Ok(None);
+    }
+    require_secure_url(pinned_url)?;
+    Ok(Some(RemoteConfig {
+        manifest_url: pinned_url.to_string(),
+        public_key: pinned_key.unwrap(),
+        source_label: "Remote store manifest (pinned key)".to_string(),
+    }))
+}
+
+/// Config for this build: pinned constants, plus env overrides in
+/// debug builds only (release env overrides are inert by design).
+pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
+    resolve_remote_config(
+        STORE_MANIFEST_URL,
+        STORE_PUBLIC_KEY,
+        std::env::var(ENV_MANIFEST_URL).ok().as_deref(),
+        std::env::var(ENV_PUBKEY).ok().as_deref(),
+        cfg!(debug_assertions),
+    )
+}
+
+pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
+    let bytes = hex_decode(hex.trim())
+        .ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| RemoteError::Invalid("public key must be 32 bytes (64 hex chars)".into()))
+}
+
+/// HTTPS everywhere; plain HTTP only to loopback. Credentials in the
+/// URL are refused (they would leak into logs/markers).
+pub fn require_secure_url(url: &str) -> Result<Url> {
+    let parsed =
+        Url::parse(url).map_err(|e| RemoteError::Invalid(format!("bad url {url:?}: {e}")))?;
+    if parsed.username.is_some() || parsed.password.is_some() {
+        return invalid("store URLs must not contain credentials");
+    }
+    match parsed.scheme.as_str() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(&parsed.host) => Ok(parsed),
+        _ => invalid(format!(
+            "store URLs must be https (got {}://{}); plain http is loopback-only",
+            parsed.scheme, parsed.host
+        )),
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+}
+
+fn url_to_string(url: &Url) -> String {
+    format!("{}://{}{}", url.scheme, url.host_header(), url.path)
+}
+
+// ------------------------------------------------------------------- fetch
+
+/// GET with manual redirect handling: each hop is validated with
+/// [`require_secure_url`] *before* it is requested, bodies are
+/// capped at `max_bytes`, and only 2xx is success. The underlying
+/// client buffers the whole body (no streaming in `HttpClient`
+/// yet), so callers report progress as start/complete for network
+/// downloads rather than inventing intermediate numbers.
+pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut current = require_secure_url(url)?;
+    // Clone with redirects disabled; we follow them ourselves so a
+    // downgrade hop is refused before any bytes are requested.
+    let mut hop_client = client.clone();
+    hop_client.follow_redirects = false;
+    for _ in 0..=MAX_REDIRECTS {
+        let response = hop_client
+            .get(&url_to_string(&current))
+            .map_err(|e| RemoteError::Network(e.to_string()))?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response.header("Location") else {
+                return Err(RemoteError::Network(format!(
+                    "HTTP {} redirect without Location",
+                    response.status
+                )));
+            };
+            let next = current
+                .resolve(location)
+                .map_err(|e| RemoteError::Invalid(format!("bad redirect: {e}")))?;
+            // Validate the *next* hop before following it. This is
+            // the downgrade guard: https -> http off-loopback dies
+            // here, unfetched.
+            current = require_secure_url(&url_to_string(&next))?;
+            continue;
+        }
+        if !response.is_success() {
+            return Err(RemoteError::Network(format!(
+                "HTTP {} {} for {}",
+                response.status,
+                response.reason,
+                url_to_string(&current)
+            )));
+        }
+        if response.body.len() as u64 > max_bytes {
+            return invalid(format!(
+                "response from {} exceeds {max_bytes} byte cap",
+                url_to_string(&current)
+            ));
+        }
+        return Ok(response.body);
+    }
+    invalid("too many redirects")
+}
+
+/// Fetch + signature-verify the remote manifest. Nothing in the
+/// returned manifest is trusted until this returns `Ok`.
+pub fn fetch_remote_manifest(
+    client: &HttpClient,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+) -> Result<Manifest> {
+    if manifest_url.trim().is_empty() {
+        return Err(RemoteError::NotConfigured);
+    }
+    let body = fetch_bytes(client, manifest_url, MAX_MANIFEST_BYTES as u64)?;
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| RemoteError::Invalid("manifest is not UTF-8".into()))?;
+    let signed = SignedManifest::parse(text)?;
+    signed.verify(public_key)?;
+    Ok(signed.manifest)
+}
+
+/// Fetch the remote manifest and compute update offers for the
+/// installed set. Only strictly newer versions are offered.
+pub fn check_remote_updates(
+    client: &HttpClient,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+) -> Result<(Manifest, Vec<UpdateOffer>)> {
+    let manifest = fetch_remote_manifest(client, &config.manifest_url, &config.public_key)?;
+    let offers = check_updates(installed, &manifest);
+    Ok((manifest, offers))
+}
+
+// ------------------------------------------------------- download + staging
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedInstall {
+    pub app_id: String,
+    pub version: Version,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+    /// `<stage_root>/<app-id>/<version>/artifact.bin`
+    pub staged_path: PathBuf,
+    pub stage_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledArtifact {
+    pub app_id: String,
+    pub version: Version,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+    /// `<install_root>/<app-id>/<version>/artifact.bin`
+    pub installed_path: PathBuf,
+}
+
+/// App ids / versions become path components; refuse anything that
+/// could escape the stage/install root.
+fn safe_component(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains(['/', '\\', '\0'])
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    {
+        return invalid(format!("unsafe path component {s:?}"));
+    }
+    Ok(())
+}
+
+fn stage_dir_for(stage_root: &Path, app_id: &str, version: &Version) -> Result<PathBuf> {
+    safe_component(app_id)?;
+    safe_component(&version.raw)?;
+    Ok(stage_root.join(app_id).join(&version.raw))
+}
+
+fn marker_text(
+    app_id: &str,
+    version: &Version,
+    sha256_hex: &str,
+    size: u64,
+    source: &str,
+) -> String {
+    // Source is informational only; strip newlines so the marker
+    // stays one-field-per-line parseable.
+    let source: String = source
+        .chars()
+        .filter(|c| *c != '\n' && *c != '\r')
+        .collect();
+    format!(
+        "crabby-store-staged v1\napp: {app_id}\nversion: {}\nsha256: {sha256_hex}\nsize: {size}\nsource: {source}\n",
+        version.raw
+    )
+}
+
+fn parse_marker(text: &str) -> Result<(String, Version, String, u64)> {
+    let mut lines = text.lines();
+    if lines.next() != Some("crabby-store-staged v1") {
+        return invalid("bad staged marker header");
+    }
+    let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
+    for line in lines {
+        if let Some(v) = line.strip_prefix("app: ") {
+            app = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("version: ") {
+            version = Version::parse(v);
+        } else if let Some(v) = line.strip_prefix("sha256: ") {
+            sha = Some(v.to_ascii_lowercase());
+        } else if let Some(v) = line.strip_prefix("size: ") {
+            size = v.parse::<u64>().ok();
+        }
+    }
+    match (app, version, sha, size) {
+        (Some(a), Some(v), Some(s), Some(n))
+            if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Ok((a, v, s, n))
+        }
+        _ => invalid("incomplete staged marker"),
+    }
+}
+
+fn verify_bytes(entry: &ManifestEntry, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 != entry.size_bytes {
+        return Err(RemoteError::HashMismatch {
+            expected: format!("{} bytes", entry.size_bytes),
+            actual: format!("{} bytes", bytes.len()),
+        });
+    }
+    let actual = hex_encode(&foundation::crypto::sha256(bytes));
+    if actual != entry.sha256_hex.to_ascii_lowercase() {
+        return Err(RemoteError::HashMismatch {
+            expected: entry.sha256_hex.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
+    let bytes = fs::read(path)?;
+    if bytes.len() as u64 != size {
+        return Err(RemoteError::HashMismatch {
+            expected: format!("{size} bytes"),
+            actual: format!("{} bytes", bytes.len()),
+        });
+    }
+    let actual = hex_encode(&foundation::crypto::sha256(&bytes));
+    if actual != sha256_hex.to_ascii_lowercase() {
+        return Err(RemoteError::HashMismatch {
+            expected: sha256_hex.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Executable images get +x; archives/installers stay 0644.
+        // Nothing here executes the artifact either way.
+        let mode = if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"MZ") {
+            0o755
+        } else {
+            0o644
+        };
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Verify already-downloaded bytes against the signed entry and
+/// stage them. On any mismatch nothing is written.
+pub fn stage_artifact_bytes(
+    entry: &ManifestEntry,
+    bytes: &[u8],
+    stage_root: &Path,
+    source_label: &str,
+) -> Result<StagedInstall> {
+    if entry.size_bytes > MAX_ARTIFACT_BYTES {
+        return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
+    }
+    verify_bytes(entry, bytes)?;
+    let dir = stage_dir_for(stage_root, &entry.app_id, &entry.version)?;
+    let staged_path = dir.join("artifact.bin");
+    write_atomic(&staged_path, bytes)?;
+    write_atomic(
+        &dir.join("staged.txt"),
+        marker_text(
+            &entry.app_id,
+            &entry.version,
+            &entry.sha256_hex.to_ascii_lowercase(),
+            entry.size_bytes,
+            source_label,
+        )
+        .as_bytes(),
+    )?;
+    Ok(StagedInstall {
+        app_id: entry.app_id.clone(),
+        version: entry.version.clone(),
+        sha256_hex: entry.sha256_hex.to_ascii_lowercase(),
+        size_bytes: entry.size_bytes,
+        staged_path,
+        stage_dir: dir,
+    })
+}
+
+/// Read a verified staged install back, re-hashing the artifact.
+/// A tampered/corrupt stage is an error, never silently trusted.
+pub fn pending_staged(
+    stage_root: &Path,
+    app_id: &str,
+    version: &Version,
+) -> Result<Option<StagedInstall>> {
+    let dir = stage_dir_for(stage_root, app_id, version)?;
+    let marker_path = dir.join("staged.txt");
+    if !marker_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&marker_path)?;
+    let (m_app, m_version, sha, size) = parse_marker(&text)?;
+    if m_app != app_id || m_version != *version {
+        return invalid("staged marker does not match requested app/version");
+    }
+    let staged_path = dir.join("artifact.bin");
+    verify_file(&staged_path, &sha, size)?;
+    Ok(Some(StagedInstall {
+        app_id: app_id.to_string(),
+        version: version.clone(),
+        sha256_hex: sha,
+        size_bytes: size,
+        staged_path,
+        stage_dir: dir,
+    }))
+}
+
+pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Result<()> {
+    let dir = stage_dir_for(stage_root, app_id, version)?;
+    let _ = fs::remove_file(dir.join("artifact.bin"));
+    let _ = fs::remove_file(dir.join("staged.txt"));
+    Ok(())
+}
+
+/// Move a verified staged artifact into the install root,
+/// re-hashing before and after. Does not execute anything.
+pub fn install_staged(
+    stage_root: &Path,
+    install_root: &Path,
+    app_id: &str,
+    version: &Version,
+) -> Result<InstalledArtifact> {
+    let staged = pending_staged(stage_root, app_id, version)?.ok_or_else(|| {
+        RemoteError::Invalid(format!("no staged install for {app_id} v{version}"))
+    })?;
+    let dest_dir = {
+        safe_component(app_id)?;
+        safe_component(&version.raw)?;
+        install_root.join(app_id).join(&version.raw)
+    };
+    let dest = dest_dir.join("artifact.bin");
+    let bytes = fs::read(&staged.staged_path)?;
+    // Re-verify the exact bytes being installed (TOCTOU guard).
+    verify_file(&staged.staged_path, &staged.sha256_hex, staged.size_bytes)?;
+    write_atomic(&dest, &bytes)?;
+    verify_file(&dest, &staged.sha256_hex, staged.size_bytes)?;
+    write_atomic(
+        &dest_dir.join("installed.txt"),
+        marker_text(
+            app_id,
+            version,
+            &staged.sha256_hex,
+            staged.size_bytes,
+            "staged",
+        )
+        .replace("crabby-store-staged v1", "crabby-store-installed v1")
+        .as_bytes(),
+    )?;
+    discard_staged(stage_root, app_id, version)?;
+    Ok(InstalledArtifact {
+        app_id: app_id.to_string(),
+        version: version.clone(),
+        sha256_hex: staged.sha256_hex,
+        size_bytes: staged.size_bytes,
+        installed_path: dest,
+    })
+}
+
+/// Download one manifest entry and stage it after verification.
+///
+/// Source resolution: `https://` (or loopback `http://`) entries are
+/// fetched over the network; relative-path entries are read from
+/// under `base_dir` (file-based distribution / local fixtures) with
+/// `..` traversal refused. `progress` returns `false` to cancel;
+/// for network downloads it is called at start and completion only
+/// (the HTTP client buffers the body), for local files per chunk.
+pub fn download_and_stage(
+    client: &HttpClient,
+    entry: &ManifestEntry,
+    stage_root: &Path,
+    base_dir: Option<&Path>,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<StagedInstall> {
+    let mut prog = DownloadProgress::new(entry.size_bytes);
+    if !progress(prog) {
+        return Err(RemoteError::Cancelled);
+    }
+    let bytes = if entry.url.contains("://") {
+        let body = fetch_bytes(client, &entry.url, MAX_ARTIFACT_BYTES)?;
+        prog.advance_to(body.len() as u64);
+        if !progress(prog) {
+            return Err(RemoteError::Cancelled);
+        }
+        body
+    } else {
+        let base = base_dir.ok_or_else(|| {
+            RemoteError::Invalid(format!(
+                "entry {} uses a relative path but no base directory was given",
+                entry.app_id
+            ))
+        })?;
+        let path = resolve_relative(base, &entry.url)?;
+        read_file_with_progress(&path, entry.size_bytes, progress)?
+    };
+    stage_artifact_bytes(entry, &bytes, stage_root, &entry.url)
+}
+
+fn resolve_relative(base: &Path, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return invalid(format!("relative artifact path escapes base: {rel:?}"));
+    }
+    Ok(base.join(rel_path))
+}
+
+fn read_file_with_progress(
+    path: &Path,
+    total: u64,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<Vec<u8>> {
+    let mut file =
+        fs::File::open(path).map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut prog = DownloadProgress::new(total);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() as u64 > MAX_ARTIFACT_BYTES {
+            return invalid("artifact exceeds size cap");
+        }
+        prog.advance_to(out.len() as u64);
+        if !progress(prog) {
+            return Err(RemoteError::Cancelled);
+        }
+    }
+    Ok(out)
+}
+
+// -------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    // Test-only seed; no production key exists (see module docs).
+    const SEED: [u8; 32] = [7u8; 32];
+
+    fn pubkey() -> [u8; 32] {
+        foundation::verify::ed25519_public_key(&SEED)
+    }
+
+    fn entry_for(url: String, bytes: &[u8]) -> ManifestEntry {
+        ManifestEntry {
+            app_id: "com.crabbyfiles.files".into(),
+            version: Version::parse("0.1.4").unwrap(),
+            size_bytes: bytes.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+            url,
+            release_notes: "fixture".into(),
+        }
+    }
+
+    fn manifest_text(entries: Vec<ManifestEntry>) -> String {
+        SignedManifest::sign(
+            Manifest {
+                channel: "stable".into(),
+                generated_at: "2026-12-15T00:00:00Z".into(),
+                entries,
+            },
+            &SEED,
+        )
+        .unwrap()
+        .to_text()
+    }
+
+    /// Loopback HTTP fixture: routes filled after the port is known
+    /// (artifact URLs must be known before signing). Counts hits.
+    struct Fixture {
+        base: String,
+        routes: Arc<Mutex<Vec<(String, u16, Vec<u8>, Option<String>)>>>,
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn fixture(requests: usize) -> Fixture {
+        let routes: Arc<Mutex<Vec<(String, u16, Vec<u8>, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shared, shared_hits) = (routes.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                shared_hits.lock().unwrap().push(path.clone());
+                let (status, body, location) = shared
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _, _, _)| *p == path)
+                    .map(|(_, s, b, l)| (*s, b.clone(), l.clone()))
+                    .unwrap_or((404, Vec::new(), None));
+                let reason = if status == 200 { "OK" } else { "Fixture" };
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                if let Some(loc) = location {
+                    head.push_str(&format!("Location: {loc}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        Fixture {
+            base: format!("http://{addr}"),
+            routes,
+            hits,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-remote-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_resolution_pinned_wins_and_env_is_debug_only() {
+        // Shipped state: nothing configured.
+        assert_eq!(
+            resolve_remote_config("", None, None, None, true).unwrap(),
+            None
+        );
+        // Env pair honored when allowed.
+        let key_hex = hex_encode(&pubkey());
+        let cfg = resolve_remote_config(
+            "",
+            None,
+            Some("https://example.invalid/manifest.txt"),
+            Some(&key_hex),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.public_key, pubkey());
+        assert!(cfg.source_label.contains("Developer fixture"));
+        // Same env in release mode (allow_env=false) is inert.
+        assert_eq!(
+            resolve_remote_config(
+                "",
+                None,
+                Some("https://example.invalid/manifest.txt"),
+                Some(&key_hex),
+                false,
+            )
+            .unwrap(),
+            None
+        );
+        // Half-set env is an error, not a fallback.
+        assert!(resolve_remote_config("", None, Some("https://x.invalid/m"), None, true).is_err());
+        // Env key disagreeing with a pinned key is refused.
+        let other = hex_encode(&foundation::verify::ed25519_public_key(&[9u8; 32]));
+        assert!(resolve_remote_config(
+            "https://example.invalid/m",
+            Some(pubkey()),
+            Some("https://example.invalid/m"),
+            Some(&other),
+            true,
+        )
+        .is_err());
+        // Pinned config alone resolves.
+        let cfg = resolve_remote_config(
+            "https://example.invalid/m",
+            Some(pubkey()),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cfg.source_label.contains("pinned"));
+        // Plain http off-loopback never resolves.
+        assert!(resolve_remote_config(
+            "http://example.invalid/m",
+            Some(pubkey()),
+            None,
+            None,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn secure_url_rules() {
+        assert!(require_secure_url("https://example.invalid/m.txt").is_ok());
+        assert!(require_secure_url("http://127.0.0.1:8080/m.txt").is_ok());
+        assert!(require_secure_url("http://localhost:8080/m.txt").is_ok());
+        assert!(require_secure_url("http://example.invalid/m.txt").is_err());
+        assert!(require_secure_url("ftp://example.invalid/m.txt").is_err());
+        assert!(require_secure_url("https://user:pass@example.invalid/m.txt").is_err());
+    }
+
+    #[test]
+    fn remote_check_download_stage_install_over_loopback() {
+        let artifact = b"\x7fELFfixture-artifact-v0.1.4".to_vec();
+        let fx = fixture(2);
+        let entry = entry_for(format!("{}/artifact.bin", fx.base), &artifact);
+        let text = manifest_text(vec![entry.clone()]);
+        fx.routes.lock().unwrap().extend([
+            ("/manifest.txt".into(), 200, text.into_bytes(), None),
+            ("/artifact.bin".into(), 200, artifact.clone(), None),
+        ]);
+        let config = RemoteConfig {
+            manifest_url: format!("{}/manifest.txt", fx.base),
+            public_key: pubkey(),
+            source_label: "fixture".into(),
+        };
+        let client = HttpClient::default();
+        let installed = vec![(
+            "com.crabbyfiles.files".to_string(),
+            Version::parse("0.1.3").unwrap(),
+        )];
+        let (manifest, offers) = check_remote_updates(&client, &config, &installed).unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].available, Version::parse("0.1.4").unwrap());
+
+        let dir = temp_dir("e2e");
+        let stage_root = dir.join("stage");
+        let install_root = dir.join("install");
+        let mut seen = Vec::new();
+        let staged = download_and_stage(
+            &client,
+            manifest.entry("com.crabbyfiles.files").unwrap(),
+            &stage_root,
+            None,
+            &mut |p| {
+                seen.push(p.percent());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen.last(), Some(&100));
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        assert_eq!(
+            pending_staged(&stage_root, &staged.app_id, &staged.version)
+                .unwrap()
+                .unwrap(),
+            staged
+        );
+        let installed_artifact =
+            install_staged(&stage_root, &install_root, &staged.app_id, &staged.version).unwrap();
+        assert_eq!(
+            fs::read(&installed_artifact.installed_path).unwrap(),
+            artifact
+        );
+        // Stage is consumed by install.
+        assert!(pending_staged(&stage_root, &staged.app_id, &staged.version)
+            .unwrap()
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_remote_manifest_and_wrong_key_refused() {
+        let artifact = b"fixture-bytes";
+        let fx = fixture(2);
+        let entry = entry_for(format!("{}/a.bin", fx.base), artifact);
+        let text = manifest_text(vec![entry]);
+        let tampered = text.replace("0.1.4", "9.9.9");
+        fx.routes.lock().unwrap().extend([
+            ("/manifest.txt".into(), 200, tampered.into_bytes(), None),
+            ("/good.txt".into(), 200, text.into_bytes(), None),
+        ]);
+        let client = HttpClient::default();
+        assert_eq!(
+            fetch_remote_manifest(&client, &format!("{}/manifest.txt", fx.base), &pubkey()),
+            Err(RemoteError::BadSignature)
+        );
+        let other = foundation::verify::ed25519_public_key(&[9u8; 32]);
+        assert_eq!(
+            fetch_remote_manifest(&client, &format!("{}/good.txt", fx.base), &other),
+            Err(RemoteError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn hash_mismatch_stages_nothing_and_cancel_stages_nothing() {
+        let good = b"good-artifact-bytes".to_vec();
+        let mut bad = good.clone();
+        bad[0] ^= 0xff;
+        let fx = fixture(1);
+        let entry = entry_for(format!("{}/a.bin", fx.base), &good);
+        fx.routes
+            .lock()
+            .unwrap()
+            .push(("/a.bin".into(), 200, bad, None));
+        let dir = temp_dir("mismatch");
+        let stage_root = dir.join("stage");
+        let err = download_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &stage_root,
+            None,
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::HashMismatch { .. }), "{err}");
+        assert!(pending_staged(&stage_root, &entry.app_id, &entry.version)
+            .unwrap()
+            .is_none());
+        // Cancel before download.
+        let err = download_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &stage_root,
+            None,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(err, RemoteError::Cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_downgrade_refused_before_fetch_and_loopback_redirect_ok() {
+        let artifact = b"redirected-artifact";
+        let fx = fixture(3);
+        fx.routes.lock().unwrap().extend([
+            // Downgrade attempt: https is not involved here, but
+            // loopback http -> off-loopback http must die unfetched.
+            (
+                "/downgrade".into(),
+                302,
+                Vec::new(),
+                Some("http://example.invalid/evil".into()),
+            ),
+            ("/hop".into(), 302, Vec::new(), Some("/artifact.bin".into())),
+            ("/artifact.bin".into(), 200, artifact.to_vec(), None),
+        ]);
+        let client = HttpClient::default();
+        let err = fetch_bytes(&client, &format!("{}/downgrade", fx.base), 1024).unwrap_err();
+        assert!(matches!(err, RemoteError::Invalid(_)), "{err}");
+        // Only the first hop was ever requested.
+        assert_eq!(fx.hits.lock().unwrap().len(), 1);
+        let body = fetch_bytes(&client, &format!("{}/hop", fx.base), 1024).unwrap();
+        assert_eq!(body, artifact);
+        // Size cap enforced.
+        assert!(fetch_bytes(&client, &format!("{}/artifact.bin", fx.base), 4).is_err());
+    }
+
+    #[test]
+    fn https_url_to_plain_server_fails_tls_not_downgraded() {
+        let fx = fixture(1);
+        let https = fx.base.replacen("http://", "https://", 1);
+        let mut client = HttpClient::default();
+        client.timeout = std::time::Duration::from_secs(5);
+        let err = fetch_remote_manifest(&client, &format!("{https}/manifest.txt"), &pubkey())
+            .unwrap_err();
+        assert!(matches!(err, RemoteError::Network(_)), "{err}");
+    }
+
+    #[test]
+    fn local_relative_artifact_with_progress_and_traversal_guard() {
+        let artifact = vec![0x5au8; 200_000];
+        let dir = temp_dir("local");
+        let base = dir.join("dist");
+        fs::create_dir_all(base.join("artifacts")).unwrap();
+        fs::write(base.join("artifacts/app.bin"), &artifact).unwrap();
+        let entry = entry_for("artifacts/app.bin".into(), &artifact);
+        let mut calls = 0usize;
+        let staged = download_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &dir.join("stage"),
+            Some(&base),
+            &mut |_| {
+                calls += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert!(calls > 2, "local reads report per-chunk progress");
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), artifact);
+        // Traversal outside the base is refused.
+        let evil = entry_for("../secret.bin".into(), &artifact);
+        assert!(download_and_stage(
+            &HttpClient::default(),
+            &evil,
+            &dir.join("stage"),
+            Some(&base),
+            &mut |_| true,
+        )
+        .is_err());
+        // Tampering with the staged file is caught on read-back.
+        fs::write(&staged.staged_path, b"tampered").unwrap();
+        assert!(pending_staged(&dir.join("stage"), &entry.app_id, &entry.version).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

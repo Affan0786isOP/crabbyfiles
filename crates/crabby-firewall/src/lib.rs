@@ -1,8 +1,10 @@
 //! Crabby Firewall core: firewall status + rule model, parsers for the
-//! real Linux backends (ufw / nftables / iptables), honest stubs for
-//! Windows Defender Firewall and macOS pf, gated rule create/delete
-//! planning, search, and a semantic agent API (list / get / actions
-//! with permissions and an audit log).
+//! real Linux backends (ufw / nftables / iptables), Windows Defender
+//! Firewall via `netsh advfirewall` and macOS Application Firewall /
+//! pf via `socketfilterfw` + `pfctl` (see `winmac`; cross-checked and
+//! parser-tested, not yet run on real Windows/macOS hardware), gated
+//! rule create/delete planning, search, and a semantic agent API
+//! (list / get / actions with permissions and an audit log).
 //!
 //! Safety model, in one paragraph: reading is always allowed and never
 //! fabricates state — if a backend binary is missing or the kernel
@@ -17,7 +19,14 @@
 //! No external dependencies; everything here is std + in-tree crates.
 
 use std::collections::BTreeSet;
+
+mod winmac;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+pub use winmac::{
+    parse_netsh_profiles, parse_netsh_rules, parse_pfctl_info, parse_socketfilterfw_apps,
+    parse_socketfilterfw_state, snapshot_from_macos, snapshot_from_netsh, NetshProfile,
+};
 
 // ---------------------------------------------------------------- model
 
@@ -26,9 +35,9 @@ pub enum Backend {
     Ufw,
     Nftables,
     Iptables,
-    /// Windows Defender Firewall (netsh advfirewall). Stub on non-Windows.
+    /// Windows Defender Firewall (netsh advfirewall).
     WindowsDefender,
-    /// macOS pf (pfctl). Stub on non-macOS.
+    /// macOS Application Firewall + pf (socketfilterfw / pfctl).
     MacPf,
     None,
 }
@@ -826,8 +835,7 @@ pub fn parse_iptables_s(text: &str) -> Snapshot {
     snap
 }
 
-/// Parse `pfctl -sr` lines (macOS). Used by the pf stub so the format is
-/// already understood when the backend is wired up for real:
+/// Parse `pfctl -sr` lines (macOS):
 ///   pass in proto tcp from any to any port 22
 ///   block drop in proto udp from 10.0.0.0/8 to any port 53
 pub fn parse_pf_rules(text: &str) -> Snapshot {
@@ -882,8 +890,8 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
     snap
 }
 
-/// Parse one `netsh advfirewall firewall show rule name=all verbose`
-/// record block (Windows). Stub-side parser, ready for the real backend.
+/// Parse one `netsh advfirewall firewall show rule name=all`
+/// record block (Windows).
 pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     let get = |key: &str| -> Option<String> {
         text.lines().find_map(|l| {
@@ -955,7 +963,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
 // ---------------------------------------------------------------- probing
 
 pub fn is_privileged() -> bool {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         // Effective uid from /proc (Linux) — no libc dependency needed.
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -970,7 +978,15 @@ pub fn is_privileged() -> bool {
         }
         std::env::var("USER").map(|u| u == "root").unwrap_or(false)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        winmac::is_privileged_windows()
+    }
+    #[cfg(all(unix, target_os = "macos"))]
+    {
+        winmac::is_privileged_macos()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -994,6 +1010,7 @@ fn which(prog: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(prog)
         .args(args)
@@ -1017,14 +1034,15 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("").trim()
 }
 
 /// Probe the machine. Linux: try ufw, then nftables, then iptables —
 /// first backend that actually answers wins; failures are reported as
-/// warnings, never papered over with invented rules. Windows/macOS
-/// return honest stubs (backend named, state unknown, nothing faked).
+/// warnings, never papered over with invented rules. Windows reads
+/// `netsh advfirewall`; macOS reads `socketfilterfw` + `pfctl`.
 pub fn detect_snapshot() -> Snapshot {
     #[cfg(target_os = "linux")]
     {
@@ -1032,17 +1050,11 @@ pub fn detect_snapshot() -> Snapshot {
     }
     #[cfg(target_os = "windows")]
     {
-        stub_snapshot(
-            Backend::WindowsDefender,
-            "Windows Defender Firewall backend is a stub in this build: status and rules are not read yet (netsh advfirewall parser is ready). Nothing is shown rather than guessing.",
-        )
+        winmac::detect_windows()
     }
     #[cfg(target_os = "macos")]
     {
-        stub_snapshot(
-            Backend::MacPf,
-            "macOS pf backend is a stub in this build: status and rules are not read yet (pfctl parser is ready). Nothing is shown rather than guessing.",
-        )
+        winmac::detect_macos()
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
@@ -1050,7 +1062,7 @@ pub fn detect_snapshot() -> Snapshot {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn stub_snapshot(backend: Backend, detail: &str) -> Snapshot {
     Snapshot {
         status: FirewallStatus {
@@ -1269,15 +1281,33 @@ pub fn demo_snapshot() -> Snapshot {
 /// this argv in a dialog (or an agent with permission + confirmation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedCommand {
-    pub program: String,
-    pub args: Vec<String>,
-    pub summary: String,
-    pub requires_privilege: bool,
-    pub destructive: bool,
-    pub warnings: Vec<String>,
+    program: String,
+    args: Vec<String>,
+    summary: String,
+    requires_privilege: bool,
+    destructive: bool,
+    warnings: Vec<String>,
 }
 
 impl PlannedCommand {
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+    pub fn requires_privilege(&self) -> bool {
+        self.requires_privilege
+    }
+    pub fn destructive(&self) -> bool {
+        self.destructive
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
     pub fn display(&self) -> String {
         let mut s = self.program.clone();
         for a in &self.args {
@@ -1443,10 +1473,25 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
             }
             Ok(mk("netsh", args))
         }
-        Backend::MacPf => Err(
-            "macOS pf backend is a stub: creating rules needs a pf anchor file plus pfctl reload as root, which is not wired up yet. No command was planned."
-                .into(),
-        ),
+        Backend::MacPf => match &rule.app {
+            // Application Firewall rules are per-app; socketfilterfw
+            // is the supported CLI for them.
+            Some(app) => {
+                let verb = if rule.action == Action::Allow {
+                    "--unblockapp"
+                } else {
+                    "--blockapp"
+                };
+                Ok(mk(
+                    "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                    vec![verb.into(), app.clone()],
+                ))
+            }
+            None => Err(
+                "macOS port rules need a pf anchor file plus pfctl reload as root, which is not wired up yet. App rules are supported via socketfilterfw. No command was planned."
+                    .into(),
+            ),
+        },
         Backend::None => Err("No firewall backend detected; cannot plan a rule".into()),
     }
 }
@@ -1518,7 +1563,15 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                 format!("name={}", rule.name),
             ],
         )),
-        Backend::MacPf => Err("macOS pf backend is a stub; deletion is not wired up yet".into()),
+        Backend::MacPf => match &rule.app {
+            Some(app) => Ok(mk(
+                "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                vec!["--remove".into(), app.clone()],
+            )),
+            None => Err(
+                "pf port rules are managed by the system pf.conf/anchors; deletion from here is not wired up yet".into(),
+            ),
+        },
         Backend::None => Err("Rule has no backend; nothing to delete".into()),
     }
 }
@@ -1565,8 +1618,11 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
             ],
         )),
         Backend::MacPf => Ok(mk(
-            "pfctl",
-            vec![if enabled { "-e".into() } else { "-d".into() }],
+            "/usr/libexec/ApplicationFirewall/socketfilterfw",
+            vec![
+                "--setglobalstate".into(),
+                if enabled { "on".into() } else { "off".into() },
+            ],
         )),
         Backend::Nftables | Backend::Iptables => Err(format!(
             "{} has no single on/off switch; rules and chain policies are the state",
@@ -1583,6 +1639,18 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
 pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, String> {
     if !confirmed {
         return Err("Not confirmed: show the exact command and ask first".into());
+    }
+    // Defense in depth: PlannedCommand is sealed (only the planners
+    // above construct it), but never exec anything outside the known
+    // firewall backends even if a future planner regresses.
+    if !matches!(
+        plan.program.as_str(),
+        "ufw" | "nft" | "iptables" | "netsh" | "pfctl"
+    ) {
+        return Err(format!(
+            "Refusing to execute non-firewall program {:?}",
+            plan.program
+        ));
     }
     let (program, args): (String, Vec<String>) =
         if plan.requires_privilege && !is_privileged() && cfg!(target_os = "linux") {
@@ -1664,11 +1732,36 @@ pub struct AgentAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
     pub seq: u64,
+    pub unix: u64,
     pub actor: String,
     pub action: String,
     pub target: String,
     pub outcome: String, // "planned" | "denied" | "needs-confirmation" | "read"
     pub detail: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// Length-prefixed canonical form, so field boundaries can never be
+/// shifted by embedding a separator in e.g. a rule name.
+fn audit_hash(e: &AuditEntry) -> String {
+    let mut canonical = String::from("crabby-firewall-audit-v1");
+    for field in [
+        e.seq.to_string(),
+        e.unix.to_string(),
+        e.actor.clone(),
+        e.action.clone(),
+        e.target.clone(),
+        e.outcome.clone(),
+        e.detail.clone(),
+        e.prev_hash.clone(),
+    ] {
+        canonical.push_str(&format!("|{}:{}", field.len(), field));
+    }
+    foundation::crypto::sha256(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub struct AgentSession {
@@ -1698,14 +1791,47 @@ impl AgentSession {
     }
     fn log(&mut self, action: &str, target: &str, outcome: &str, detail: &str) {
         self.seq += 1;
-        self.audit.push(AuditEntry {
+        let mut entry = AuditEntry {
             seq: self.seq,
+            unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
             actor: self.actor.clone(),
             action: action.into(),
             target: target.into(),
             outcome: outcome.into(),
             detail: detail.into(),
-        });
+            prev_hash: self
+                .audit
+                .last()
+                .map(|e| e.hash.clone())
+                .unwrap_or_else(|| "genesis".into()),
+            hash: String::new(),
+        };
+        entry.hash = audit_hash(&entry);
+        self.audit.push(entry);
+    }
+
+    /// Verify the hash chain: editing, deleting, or reordering an
+    /// entry breaks it. (Tail truncation is only detectable against
+    /// an externally anchored head hash; the log is in-memory until
+    /// a host persists it.)
+    pub fn verify_audit(&self) -> Result<(), String> {
+        let mut prev = "genesis".to_string();
+        for (i, e) in self.audit.iter().enumerate() {
+            if e.seq != i as u64 + 1 {
+                return Err(format!("audit seq gap at entry {}", i + 1));
+            }
+            if e.prev_hash != prev {
+                return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            if audit_hash(e) != e.hash {
+                return Err(format!("audit entry seq {} was modified", e.seq));
+            }
+            prev = e.hash.clone();
+        }
+        Ok(())
     }
 
     pub fn actions(&self) -> Vec<AgentAction> {
@@ -1879,9 +2005,11 @@ impl AgentSession {
             rule_id,
             confirmed,
         )?;
-        let rule = snap
-            .get(rule_id)
-            .ok_or_else(|| format!("No rule with id '{rule_id}' (refresh first)"))?;
+        let Some(rule) = snap.get(rule_id) else {
+            let e = format!("No rule with id '{rule_id}' (refresh first)");
+            self.log("firewall.delete_rule", rule_id, "denied", &e);
+            return Err(e);
+        };
         match plan_delete(rule) {
             Ok(plan) => {
                 self.log("firewall.delete_rule", rule_id, "planned", &plan.display());
@@ -2364,7 +2492,11 @@ table inet filter {
 
         let plan = plan_create(&rule, Backend::Nftables).unwrap();
         assert_eq!(plan.program, "nft");
-        assert!(plan.args.last().unwrap().contains("tcp dport 8080 accept"));
+        assert!(plan
+            .args()
+            .last()
+            .unwrap()
+            .contains("tcp dport 8080 accept"));
 
         let plan = plan_create(&rule, Backend::Iptables).unwrap();
         assert!(plan
@@ -2412,16 +2544,21 @@ table inet filter {
 
     #[test]
     fn execute_refuses_without_confirmation() {
-        let plan = PlannedCommand {
-            program: "true".into(),
-            args: vec![],
-            summary: "noop".into(),
-            requires_privilege: false,
-            destructive: false,
-            warnings: vec![],
-        };
+        // PlannedCommand is sealed: only planners construct one, so an
+        // agent/host cannot hand execute_plan an arbitrary program.
+        let snap = demo_snapshot();
+        let rule = Rule::new_port(
+            "Web",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (8080, 8080),
+            Profile::Home,
+            Backend::Ufw,
+        );
+        let plan = plan_create(&rule, snap.status.backend).unwrap();
+        assert_eq!(plan.program(), "ufw");
         assert!(execute_plan(&plan, false).is_err());
-        assert!(execute_plan(&plan, true).is_ok());
     }
 
     #[test]
@@ -2466,7 +2603,7 @@ table inet filter {
         );
         assert!(w.request_create(&snap, &rule, false).is_err());
         let plan = w.request_create(&snap, &rule, true).unwrap();
-        assert_eq!(plan.program, "ufw");
+        assert_eq!(plan.program(), "ufw");
         let id = snap.rules[0].id.clone();
         assert!(
             w.request_delete(&snap, &id, true).is_err(),
@@ -2484,6 +2621,17 @@ table inet filter {
         );
         assert!(w.audit_log().iter().all(|e| e.actor == "agent-w"));
         assert_eq!(w.actions().len(), 6);
+        // Hash chain verifies; a missing-rule delete is audited too.
+        assert!(w.verify_audit().is_ok());
+        assert!(w.request_delete(&snap, "no-such-rule", true).is_err());
+        let last = w.audit_log().last().unwrap();
+        assert_eq!(last.outcome, "denied");
+        assert!(last.detail.contains("No rule with id"));
+        assert!(w.verify_audit().is_ok());
+        let mut tampered = AgentSession::read_only("agent-x");
+        tampered.audit = w.audit_log().to_vec();
+        tampered.audit[0].detail = "edited".into();
+        assert!(tampered.verify_audit().is_err());
     }
 
     #[test]

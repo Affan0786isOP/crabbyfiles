@@ -789,7 +789,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         } else if !src.available {
             text.draw_right(
                 p,
-                "stub",
+                "unavailable",
                 r.right() - 12.0,
                 r.center().y + 5.0,
                 11.5,

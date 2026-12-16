@@ -1,0 +1,68 @@
+//! Crabby Quick Settings + System Tray core: quick toggles
+//! (Wi-Fi, Bluetooth, airplane, Do Not Disturb, night light,
+//! dark mode), brightness/volume sliders, battery and power
+//! profile, a StatusNotifierItem tray registry model, the
+//! calendar/clock flyout date math, real Linux /proc + /sys
+//! readouts, and a semantic agent API with permissions, audit
+//! and undo.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! is a three-tab window (Quick Settings / Tray / Calendar) on
+//! the shared Crabby UI engine.
+//!
+//! Honest limits: readouts are real where /proc and /sys expose
+//! them and labelled unavailable where they do not (volume,
+//! and battery/backlight/Bluetooth in most VMs). System
+//! mutations are plan + confirm into a labelled stub executor:
+//! the model updates and the exact unprivileged command a real
+//! backend would run is shown, but hardware is not touched and
+//! sudo is never involved. The tray is the SNI registry model;
+//! the D-Bus watcher/host transport is crabby-shell integration.
+
+pub mod agent;
+pub mod model;
+pub mod png;
+pub mod probe;
+pub mod tray;
+
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot};
+pub use model::{
+    add_months, civil_from_unix, days_in_month, month_grid, weekday, Battery, CalCell, Change,
+    Civil, MutationPlan, PowerProfile, QuickState, Slider, Toggle, MONTHS, WEEKDAYS,
+    WEEKDAYS_SHORT,
+};
+pub use png::{encode_png_argb, encode_png_rgba};
+pub use probe::{probe_linux, Probe, Readout};
+pub use tray::{
+    demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE,
+    MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+};
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Local UTC offset in minutes: env CRABBY_TZ_OFFSET_SECS, else
+/// the system `date +%z`, else UTC. (Same approach as
+/// crabby-clock; no timezone database, fixed offset only.)
+pub fn discover_offset_min() -> i32 {
+    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        if let Ok(secs) = v.parse::<i32>() {
+            return secs / 60;
+        }
+    }
+    if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let s = s.trim();
+        if s.len() == 5 {
+            let sign = if s.starts_with('-') { -1 } else { 1 };
+            if let (Ok(h), Ok(m)) = (s[1..3].parse::<i32>(), s[3..5].parse::<i32>()) {
+                return sign * (h * 60 + m);
+            }
+        }
+    }
+    0
+}

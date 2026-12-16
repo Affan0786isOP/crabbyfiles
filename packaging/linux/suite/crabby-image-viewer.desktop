@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Image Viewer
+GenericName=Image Viewer
+Comment=Photos with zoom, gallery and EXIF
+Exec=crabby-image-viewer
+Icon=crabby-image-viewer
+Terminal=false
+Categories=AudioVideo;Graphics;
+Keywords=crabby;photos;pictures;images;gallery;exif;viewer;
+StartupNotify=true

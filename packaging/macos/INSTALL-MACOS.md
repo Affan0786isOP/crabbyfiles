@@ -48,3 +48,30 @@ Settings/data live under `~/Library/Application Support/CrabbyFiles`.
 To uninstall, delete the app; delete that folder too if you want
 your settings gone. License: MIT (see `LICENSE` in this zip and
 inside the app bundle).
+
+## Suite zip (`crabby-suite-macos-*.zip`)
+
+The suite zip contains one `.app` bundle per Crabby suite app
+(CrabbyFiles core plus everyday apps and system tools; the
+Crabby Shell layer only when it was explicitly included at
+packaging time) instead of a single app. There is no `.pkg`
+installer with a component-choice page yet — that needs
+Developer ID signing/notarization — so picking apps is manual:
+
+1. Verify the checksum exactly as above (the suite zip has its
+   own `SHA256SUMS.txt` line).
+2. Unzip and drag only the `.app` bundles you want to
+   `/Applications`. `CrabbyFiles.app` is the core file explorer;
+   the rest are optional and independent.
+3. First launch of **each** bundle needs the same right-click →
+   Open step, because every bundle is unsigned/unnotarized.
+   The `xattr -dr com.apple.quarantine` fallback likewise applies
+   per bundle, and only after its zip checksum matched.
+4. To uninstall an app, delete its bundle from `/Applications`.
+   Settings are left behind; CrabbyFiles settings live under
+   `~/Library/Application Support/CrabbyFiles`.
+
+Suite bundles currently share the CrabbyFiles icon and have no
+Finder document-type associations; per-app icons and file-type
+claims are future work. The macOS backend caveats above apply
+to every suite app, not just CrabbyFiles.

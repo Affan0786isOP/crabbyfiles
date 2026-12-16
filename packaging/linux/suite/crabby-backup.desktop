@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Backup
+GenericName=Backup
+Comment=Local snapshots with verify and restore
+Exec=crabby-backup
+Icon=crabby-backup
+Terminal=false
+Categories=Utility;
+Keywords=crabby;snapshot;restore;incremental;verify;copies;history;
+StartupNotify=true

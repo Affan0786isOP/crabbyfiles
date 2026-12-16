@@ -1,0 +1,915 @@
+//! Unified semantic action registry ("the bus").
+//!
+//! Every suite app exposes typed semantic actions (files via
+//! `crabby_core::agent`, calculator/clock/clipboard/paint via
+//! their `agent` facades). This module unifies them behind one
+//! registry with one security model, so transports (MCP stdio,
+//! local IPC) never re-implement policy:
+//!
+//! - **Deny by default.** A fresh [`Registry`] grants nothing.
+//!   The host explicitly grants action ids (`files.list`), app
+//!   wildcards (`clock.*`), `readonly` (every non-mutating
+//!   action), or `*`. Ungranted calls are refused and audited.
+//! - **Confirmation for mutations.** Actions whose descriptor
+//!   says `requires_confirmation` run only when the host's
+//!   prompt callback approves, or when the host has opted into
+//!   trusting a client-supplied `confirmed: true`
+//!   ([`Registry::set_trust_client_confirmation`]). A client
+//!   cannot self-approve by default: `confirmed` alone does
+//!   nothing until the host opts in, because the grant +
+//!   confirmation policy lives server-side, not in the request.
+//! - **Dry-run.** `dry_run: true` validates/describes without
+//!   executing (files actions use the core agent's real plan).
+//! - **Audit.** Every attempt — completed, denied, dry-run,
+//!   failed — is appended to the audit log with actor, action,
+//!   outcome, and undo id; optionally mirrored as JSON lines.
+//! - **Undo ids.** A mutation that can be undone returns an
+//!   opaque `undo_id`; [`Registry::undo`] (tool `bus.undo`)
+//!   reverses exactly that mutation. Undo itself needs the
+//!   grant for the original action and, when the original
+//!   needed confirmation, confirmation again.
+//!
+//! The per-app facades keep their own permission checks as
+//! defense in depth; adapters construct them permissively only
+//! where the bus gate above is the deciding layer, and pass the
+//! bus-confirmed flag through so the app audit agrees.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use crate::json::Json;
+
+/// Static description of one semantic action, unified across apps.
+#[derive(Clone, Debug)]
+pub struct ActionDescriptor {
+    /// Fully qualified id, e.g. `files.copy`, `clock.add_alarm`.
+    pub id: String,
+    pub app: String,
+    pub name: String,
+    pub description: String,
+    /// True when the action changes state (file, alarm, canvas…).
+    pub mutates: bool,
+    /// True when a human confirmation is required before running.
+    pub requires_confirmation: bool,
+    /// JSON Schema (subset) for the arguments object.
+    pub input_schema: Json,
+}
+
+impl ActionDescriptor {
+    pub fn to_json(&self, allowed: bool, reason: &str) -> Json {
+        Json::obj(vec![
+            ("id", Json::s(&self.id)),
+            ("app", Json::s(&self.app)),
+            ("name", Json::s(&self.name)),
+            ("description", Json::s(&self.description)),
+            ("mutates", Json::Bool(self.mutates)),
+            (
+                "requires_confirmation",
+                Json::Bool(self.requires_confirmation),
+            ),
+            ("allowed", Json::Bool(allowed)),
+            ("reason", Json::s(reason)),
+            ("input_schema", self.input_schema.clone()),
+        ])
+    }
+}
+
+/// What a permission prompt is asked to approve.
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub actor: String,
+    pub action_id: String,
+    pub description: String,
+    /// Human-readable plan when the app can produce one
+    /// (files actions always can).
+    pub plan: Option<String>,
+    pub arguments: Json,
+}
+
+/// Result of executing one action inside an app adapter.
+pub struct CallOutcome {
+    pub result: Json,
+    /// Opaque token the same app can later undo; `None` when
+    /// the mutation is not undoable (or nothing mutated).
+    pub undo: Option<UndoToken>,
+    /// Human note, e.g. how undo would work / why it cannot.
+    pub note: Option<String>,
+}
+
+impl CallOutcome {
+    pub fn read(result: Json) -> CallOutcome {
+        CallOutcome {
+            result,
+            undo: None,
+            note: None,
+        }
+    }
+    pub fn mutated(result: Json, undo: Option<UndoToken>, note: Option<String>) -> CallOutcome {
+        CallOutcome { result, undo, note }
+    }
+}
+
+/// Opaque per-app undo payload, interpreted only by its app.
+#[derive(Clone, Debug)]
+pub struct UndoToken {
+    pub description: String,
+    pub payload: Json,
+}
+
+/// One suite app plugged into the bus.
+pub trait SemanticApp {
+    fn app_id(&self) -> &'static str;
+    fn descriptors(&self) -> Vec<ActionDescriptor>;
+    /// Validate + describe a call without executing it. Default:
+    /// generic description; files overrides with the real plan.
+    fn plan(&mut self, action: &str, _args: &Json) -> Result<String, BusError> {
+        Ok(format!("{}.{action}", self.app_id()))
+    }
+    /// Execute `action` (bare name, e.g. `copy`). `confirmed`
+    /// is the bus-resolved confirmation state.
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now_unix: i64,
+    ) -> Result<CallOutcome, BusError>;
+    /// Reverse a mutation previously returned as an undo token.
+    fn undo(&mut self, token: &UndoToken, now_unix: i64) -> Result<Json, BusError>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BusError {
+    UnknownAction { id: String },
+    PermissionDenied { reason: String },
+    NeedsConfirmation { plan: Option<String> },
+    InvalidInput { reason: String },
+    NotFound { reason: String },
+    Conflict { reason: String },
+    Failed { reason: String },
+}
+
+impl BusError {
+    /// Stable machine-readable code for transports.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BusError::UnknownAction { .. } => "unknown_action",
+            BusError::PermissionDenied { .. } => "permission_denied",
+            BusError::NeedsConfirmation { .. } => "needs_confirmation",
+            BusError::InvalidInput { .. } => "invalid_input",
+            BusError::NotFound { .. } => "not_found",
+            BusError::Conflict { .. } => "conflict",
+            BusError::Failed { .. } => "failed",
+        }
+    }
+    pub fn is_denial(&self) -> bool {
+        matches!(
+            self,
+            BusError::PermissionDenied { .. } | BusError::NeedsConfirmation { .. }
+        )
+    }
+    pub fn to_json(&self) -> Json {
+        let mut pairs = vec![
+            ("code", Json::s(self.code())),
+            ("message", Json::s(self.to_string())),
+        ];
+        if let BusError::NeedsConfirmation { plan: Some(plan) } = self {
+            pairs.push(("plan", Json::s(plan)));
+        }
+        Json::obj(pairs)
+    }
+}
+
+impl std::fmt::Display for BusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BusError::UnknownAction { id } => write!(f, "unknown action: {id}"),
+            BusError::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
+            BusError::NeedsConfirmation { plan } => match plan {
+                Some(plan) => write!(f, "confirmation required: {plan}"),
+                None => write!(f, "confirmation required"),
+            },
+            BusError::InvalidInput { reason } => write!(f, "invalid input: {reason}"),
+            BusError::NotFound { reason } => write!(f, "not found: {reason}"),
+            BusError::Conflict { reason } => write!(f, "conflict: {reason}"),
+            BusError::Failed { reason } => write!(f, "failed: {reason}"),
+        }
+    }
+}
+impl std::error::Error for BusError {}
+
+/// Classify a per-app `String` error into a typed bus error.
+/// The suite facades prefix permission failures consistently.
+pub fn classify(message: String) -> BusError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("outside granted roots") {
+        BusError::PermissionDenied { reason: message }
+    } else if lower.contains("confirmation required") {
+        BusError::NeedsConfirmation { plan: None }
+    } else if lower.contains("not found")
+        || lower.contains("no alarm")
+        || lower.contains("no entry")
+    {
+        BusError::NotFound { reason: message }
+    } else if lower.contains("already exists") {
+        BusError::Conflict { reason: message }
+    } else if lower.contains("invalid") || lower.contains("bad ") || lower.contains("empty") {
+        BusError::InvalidInput { reason: message }
+    } else {
+        BusError::Failed { reason: message }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Completed,
+    Denied,
+    DryRun,
+    Failed,
+}
+
+impl AuditOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuditOutcome::Completed => "completed",
+            AuditOutcome::Denied => "denied",
+            AuditOutcome::DryRun => "dry_run",
+            AuditOutcome::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub unix_time: i64,
+    pub actor: String,
+    pub action_id: String,
+    pub outcome: AuditOutcome,
+    pub detail: String,
+    pub undo_id: Option<String>,
+}
+
+impl AuditEntry {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("seq", Json::Num(self.seq as f64)),
+            ("unix_time", Json::Num(self.unix_time as f64)),
+            ("actor", Json::s(&self.actor)),
+            ("action", Json::s(&self.action_id)),
+            ("outcome", Json::s(self.outcome.label())),
+            ("detail", Json::s(&self.detail)),
+            (
+                "undo_id",
+                self.undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+            ),
+        ])
+    }
+}
+
+/// Options accompanying one call, resolved by the transport.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallOptions {
+    pub dry_run: bool,
+    /// Client asserts a human confirmed. Only honored when the
+    /// host opted into trusting it (see module docs).
+    pub confirmed: bool,
+}
+
+struct UndoRecord {
+    id: String,
+    action_id: String,
+    app: String,
+    token: UndoToken,
+    requires_confirmation: bool,
+    used: bool,
+}
+
+/// The unified registry. One per host process; not `Sync` —
+/// serialize calls (transports do) so audit/undo stay coherent.
+pub struct Registry {
+    apps: Vec<Box<dyn SemanticApp>>,
+    grants: Vec<String>,
+    trust_client_confirmation: bool,
+    prompt: Option<Box<dyn FnMut(&Prompt) -> bool>>,
+    audit: Vec<AuditEntry>,
+    next_seq: u64,
+    undos: Vec<UndoRecord>,
+    next_undo: u64,
+    audit_file: Option<PathBuf>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Registry {
+    /// Empty registry: no apps, **no grants** (deny by default).
+    pub fn new() -> Registry {
+        Registry {
+            apps: Vec::new(),
+            grants: Vec::new(),
+            trust_client_confirmation: false,
+            prompt: None,
+            audit: Vec::new(),
+            next_seq: 1,
+            undos: Vec::new(),
+            next_undo: 1,
+            audit_file: None,
+        }
+    }
+
+    pub fn register(&mut self, app: Box<dyn SemanticApp>) {
+        self.apps.push(app);
+    }
+
+    /// Grant an action id (`files.list`), an app wildcard
+    /// (`clock.*`), `readonly`, or `*`.
+    pub fn grant(&mut self, pattern: impl Into<String>) {
+        self.grants.push(pattern.into());
+    }
+
+    pub fn grants(&self) -> &[String] {
+        &self.grants
+    }
+
+    /// Host opt-in: honor client-supplied `confirmed: true`.
+    /// Appropriate when the client is the user's own MCP host
+    /// that already prompted; never appropriate for an
+    /// unauthenticated caller (there is no such transport here).
+    pub fn set_trust_client_confirmation(&mut self, trust: bool) {
+        self.trust_client_confirmation = trust;
+    }
+
+    /// Host permission prompt, invoked server-side for
+    /// confirmation-gated mutations the client did not (or may
+    /// not) confirm. Returning false denies the call.
+    pub fn set_prompt(&mut self, prompt: Box<dyn FnMut(&Prompt) -> bool>) {
+        self.prompt = Some(prompt);
+    }
+
+    pub fn set_audit_file(&mut self, path: impl Into<PathBuf>) {
+        self.audit_file = Some(path.into());
+    }
+
+    fn is_granted(&self, desc: &ActionDescriptor) -> bool {
+        self.grants.iter().any(|g| {
+            g == "*"
+                || g == &desc.id
+                || (g == "readonly" && !desc.mutates)
+                || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
+        })
+    }
+
+    /// All descriptors across apps, plus the `bus.*` meta
+    /// actions, each annotated with grant state.
+    pub fn descriptors(&self) -> Vec<(ActionDescriptor, bool, String)> {
+        let mut out = Vec::new();
+        for app in &self.apps {
+            for desc in app.descriptors() {
+                let allowed = self.is_granted(&desc);
+                let reason = if allowed {
+                    if desc.requires_confirmation {
+                        "granted; confirmation required".to_string()
+                    } else {
+                        "granted".to_string()
+                    }
+                } else {
+                    "not granted (deny by default)".to_string()
+                };
+                out.push((desc, allowed, reason));
+            }
+        }
+        for desc in bus_descriptors() {
+            // bus.actions/bus.audit are read-only meta; bus.undo
+            // is gated per original action at call time.
+            let allowed = !desc.mutates || self.grants.iter().any(|g| g == "*" || g == "bus.*");
+            let reason = if desc.mutates {
+                "requires the grant of the original action".to_string()
+            } else {
+                "always available".to_string()
+            };
+            out.push((desc, allowed, reason));
+        }
+        out
+    }
+
+    pub fn audit_log(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    fn record(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        outcome: AuditOutcome,
+        detail: String,
+        undo_id: Option<String>,
+        now_unix: i64,
+    ) {
+        let entry = AuditEntry {
+            seq: self.next_seq,
+            unix_time: now_unix,
+            actor: actor.to_string(),
+            action_id: action_id.to_string(),
+            outcome,
+            detail,
+            undo_id,
+        };
+        self.next_seq += 1;
+        if let Some(file) = &self.audit_file {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+            {
+                let _ = writeln!(f, "{}", entry.to_json().to_string_compact());
+            }
+        }
+        self.audit.push(entry);
+    }
+
+    /// Record a transport-level denial (e.g. bad IPC token)
+    /// in the same audit log as action denials.
+    pub fn record_external_denial(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        detail: String,
+        now_unix: i64,
+    ) {
+        self.record(
+            actor,
+            action_id,
+            AuditOutcome::Denied,
+            detail,
+            None,
+            now_unix,
+        );
+    }
+
+    fn find(&self, action_id: &str) -> Option<(usize, ActionDescriptor)> {
+        for (i, app) in self.apps.iter().enumerate() {
+            for desc in app.descriptors() {
+                if desc.id == action_id {
+                    return Some((i, desc));
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve confirmation for a gated mutation. Returns true
+    /// when execution may proceed.
+    fn confirm(
+        &mut self,
+        actor: &str,
+        desc: &ActionDescriptor,
+        args: &Json,
+        opts: CallOptions,
+        app_idx: usize,
+    ) -> Result<bool, BusError> {
+        if !desc.requires_confirmation {
+            return Ok(true);
+        }
+        if opts.confirmed && self.trust_client_confirmation {
+            return Ok(true);
+        }
+        let plan = self.apps[app_idx].plan(&desc.name, args).ok();
+        if let Some(prompt) = &mut self.prompt {
+            let approved = prompt(&Prompt {
+                actor: actor.to_string(),
+                action_id: desc.id.clone(),
+                description: desc.description.clone(),
+                plan: plan.clone(),
+                arguments: args.clone(),
+            });
+            if approved {
+                return Ok(true);
+            }
+            return Err(BusError::PermissionDenied {
+                reason: format!("confirmation declined for {}", desc.id),
+            });
+        }
+        Err(BusError::NeedsConfirmation { plan })
+    }
+
+    /// Execute (or dry-run) one semantic action by qualified id.
+    /// Also serves the `bus.actions` / `bus.audit` / `bus.undo`
+    /// meta actions so every transport gets them for free.
+    pub fn call(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        args: &Json,
+        opts: CallOptions,
+        now_unix: i64,
+    ) -> Result<Json, BusError> {
+        match action_id {
+            "bus.actions" => {
+                let actions: Vec<Json> = self
+                    .descriptors()
+                    .iter()
+                    .map(|(d, allowed, reason)| d.to_json(*allowed, reason))
+                    .collect();
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    format!("{} actions", actions.len()),
+                    None,
+                    now_unix,
+                );
+                return Ok(Json::obj(vec![("actions", Json::Arr(actions))]));
+            }
+            "bus.audit" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(100)
+                    .min(1000) as usize;
+                let entries: Vec<Json> = self
+                    .audit
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .map(AuditEntry::to_json)
+                    .collect();
+                // Not self-audited: reading the log must not
+                // grow it (and bus.audit would recurse in spirit).
+                return Ok(Json::obj(vec![("entries", Json::Arr(entries))]));
+            }
+            "bus.undo" => {
+                let undo_id = args
+                    .get("undo_id")
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "bus.undo requires undo_id".into(),
+                    })?
+                    .to_string();
+                return self.undo(actor, &undo_id, opts, now_unix);
+            }
+            _ => {}
+        }
+
+        let Some((app_idx, desc)) = self.find(action_id) else {
+            let err = BusError::UnknownAction {
+                id: action_id.to_string(),
+            };
+            self.record(
+                actor,
+                action_id,
+                AuditOutcome::Denied,
+                err.to_string(),
+                None,
+                now_unix,
+            );
+            return Err(err);
+        };
+
+        if !self.is_granted(&desc) {
+            let err = BusError::PermissionDenied {
+                reason: format!("{action_id} is not granted to this caller"),
+            };
+            self.record(
+                actor,
+                action_id,
+                AuditOutcome::Denied,
+                err.to_string(),
+                None,
+                now_unix,
+            );
+            return Err(err);
+        }
+
+        if opts.dry_run {
+            return match self.apps[app_idx].plan(&desc.name, args) {
+                Ok(plan) => {
+                    self.record(
+                        actor,
+                        action_id,
+                        AuditOutcome::DryRun,
+                        plan.clone(),
+                        None,
+                        now_unix,
+                    );
+                    Ok(Json::obj(vec![
+                        ("dry_run", Json::Bool(true)),
+                        ("action", Json::s(action_id)),
+                        ("plan", Json::s(plan)),
+                        ("mutates", Json::Bool(desc.mutates)),
+                        (
+                            "requires_confirmation",
+                            Json::Bool(desc.requires_confirmation),
+                        ),
+                    ]))
+                }
+                Err(e) => {
+                    let outcome = if e.is_denial() {
+                        AuditOutcome::Denied
+                    } else {
+                        AuditOutcome::Failed
+                    };
+                    self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
+                    Err(e)
+                }
+            };
+        }
+
+        let confirmed = match self.confirm(actor, &desc, args, opts, app_idx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Denied,
+                    e.to_string(),
+                    None,
+                    now_unix,
+                );
+                return Err(e);
+            }
+        };
+
+        match self.apps[app_idx].call(&desc.name, args, confirmed, now_unix) {
+            Ok(outcome) => {
+                let mut result = outcome.result;
+                let mut undo_id = None;
+                if let Some(token) = outcome.undo {
+                    let id = format!("undo-{}", self.next_undo);
+                    self.next_undo += 1;
+                    self.undos.push(UndoRecord {
+                        id: id.clone(),
+                        action_id: desc.id.clone(),
+                        app: desc.app.clone(),
+                        token,
+                        requires_confirmation: desc.requires_confirmation,
+                        used: false,
+                    });
+                    undo_id = Some(id);
+                }
+                if let Json::Obj(map) = &mut result {
+                    map.insert(
+                        "undo_id".into(),
+                        undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+                    );
+                    if let Some(note) = &outcome.note {
+                        map.insert("note".into(), Json::s(note));
+                    }
+                }
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    outcome.note.unwrap_or_else(|| "ok".into()),
+                    undo_id,
+                    now_unix,
+                );
+                Ok(result)
+            }
+            Err(e) => {
+                let outcome = if e.is_denial() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
+                Err(e)
+            }
+        }
+    }
+
+    /// Reverse one earlier mutation by its undo id.
+    pub fn undo(
+        &mut self,
+        actor: &str,
+        undo_id: &str,
+        opts: CallOptions,
+        now_unix: i64,
+    ) -> Result<Json, BusError> {
+        let Some(pos) = self.undos.iter().position(|u| u.id == undo_id) else {
+            let err = BusError::NotFound {
+                reason: format!("no undo record {undo_id}"),
+            };
+            self.record(
+                actor,
+                "bus.undo",
+                AuditOutcome::Failed,
+                err.to_string(),
+                Some(undo_id.to_string()),
+                now_unix,
+            );
+            return Err(err);
+        };
+        if self.undos[pos].used {
+            let err = BusError::Conflict {
+                reason: format!("{undo_id} was already undone"),
+            };
+            self.record(
+                actor,
+                "bus.undo",
+                AuditOutcome::Failed,
+                err.to_string(),
+                Some(undo_id.to_string()),
+                now_unix,
+            );
+            return Err(err);
+        }
+        // Undo needs the same grant as the original action.
+        let original = self.undos[pos].action_id.clone();
+        let granted = self
+            .find(&original)
+            .is_some_and(|(_, desc)| self.is_granted(&desc))
+            || self.grants.iter().any(|g| g == "*" || g == "bus.*");
+        if !granted {
+            let err = BusError::PermissionDenied {
+                reason: format!("undo of {original} is not granted to this caller"),
+            };
+            self.record(
+                actor,
+                "bus.undo",
+                AuditOutcome::Denied,
+                err.to_string(),
+                Some(undo_id.to_string()),
+                now_unix,
+            );
+            return Err(err);
+        }
+        if self.undos[pos].requires_confirmation
+            && !(opts.confirmed && self.trust_client_confirmation)
+        {
+            let plan = Some(format!(
+                "Undo {} ({})",
+                original, self.undos[pos].token.description
+            ));
+            let approved = match &mut self.prompt {
+                Some(prompt) => prompt(&Prompt {
+                    actor: actor.to_string(),
+                    action_id: "bus.undo".into(),
+                    description: format!("Undo {original}"),
+                    plan: plan.clone(),
+                    arguments: Json::obj(vec![("undo_id", Json::s(undo_id))]),
+                }),
+                None => false,
+            };
+            if !approved {
+                let err = BusError::NeedsConfirmation { plan };
+                self.record(
+                    actor,
+                    "bus.undo",
+                    AuditOutcome::Denied,
+                    err.to_string(),
+                    Some(undo_id.to_string()),
+                    now_unix,
+                );
+                return Err(err);
+            }
+        }
+        let app_id = self.undos[pos].app.clone();
+        let token = self.undos[pos].token.clone();
+        let Some(app_idx) = self.apps.iter().position(|a| a.app_id() == app_id) else {
+            return Err(BusError::Failed {
+                reason: format!("app {app_id} no longer registered"),
+            });
+        };
+        match self.apps[app_idx].undo(&token, now_unix) {
+            Ok(mut result) => {
+                self.undos[pos].used = true;
+                if let Json::Obj(map) = &mut result {
+                    map.insert("undone".into(), Json::s(undo_id));
+                    map.insert("action".into(), Json::s(&original));
+                }
+                self.record(
+                    actor,
+                    "bus.undo",
+                    AuditOutcome::Completed,
+                    format!("undid {original}: {}", token.description),
+                    Some(undo_id.to_string()),
+                    now_unix,
+                );
+                Ok(result)
+            }
+            Err(e) => {
+                let outcome = if e.is_denial() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                self.record(
+                    actor,
+                    "bus.undo",
+                    outcome,
+                    e.to_string(),
+                    Some(undo_id.to_string()),
+                    now_unix,
+                );
+                Err(e)
+            }
+        }
+    }
+}
+
+fn bus_descriptors() -> Vec<ActionDescriptor> {
+    let empty = Json::obj(vec![
+        ("type", Json::s("object")),
+        ("properties", Json::obj(vec![])),
+    ]);
+    vec![
+        ActionDescriptor {
+            id: "bus.actions".into(),
+            app: "bus".into(),
+            name: "actions".into(),
+            description: "List every semantic action with grant state".into(),
+            mutates: false,
+            requires_confirmation: false,
+            input_schema: empty.clone(),
+        },
+        ActionDescriptor {
+            id: "bus.audit".into(),
+            app: "bus".into(),
+            name: "audit".into(),
+            description: "Recent audit entries (newest first)".into(),
+            mutates: false,
+            requires_confirmation: false,
+            input_schema: Json::obj(vec![
+                ("type", Json::s("object")),
+                (
+                    "properties",
+                    Json::obj(vec![(
+                        "limit",
+                        Json::obj(vec![("type", Json::s("integer"))]),
+                    )]),
+                ),
+            ]),
+        },
+        ActionDescriptor {
+            id: "bus.undo".into(),
+            app: "bus".into(),
+            name: "undo".into(),
+            description: "Undo one earlier mutation by undo_id".into(),
+            mutates: true,
+            requires_confirmation: true,
+            input_schema: Json::obj(vec![
+                ("type", Json::s("object")),
+                (
+                    "properties",
+                    Json::obj(vec![(
+                        "undo_id",
+                        Json::obj(vec![("type", Json::s("string"))]),
+                    )]),
+                ),
+                ("required", Json::Arr(vec![Json::s("undo_id")])),
+            ]),
+        },
+    ]
+}
+
+/// Helper for adapters: build a JSON Schema object from
+/// `(name, type, required)` triples.
+pub fn schema(props: &[(&str, &str, bool)]) -> Json {
+    let mut properties = Vec::new();
+    let mut required = Vec::new();
+    for (name, ty, req) in props {
+        properties.push((*name, Json::obj(vec![("type", Json::s(*ty))])));
+        if *req {
+            required.push(Json::s(*name));
+        }
+    }
+    Json::obj(vec![
+        ("type", Json::s("object")),
+        ("properties", Json::obj(properties)),
+        ("required", Json::Arr(required)),
+    ])
+}
+
+/// Adapter argument helpers with typed invalid-input errors.
+pub fn arg_str<'a>(args: &'a Json, key: &str) -> Result<&'a str, BusError> {
+    args.get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("missing string argument {key:?}"),
+        })
+}
+pub fn opt_str<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Json::as_str)
+}
+pub fn opt_bool(args: &Json, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Json::as_bool).unwrap_or(default)
+}
+pub fn opt_u64(args: &Json, key: &str) -> Option<u64> {
+    args.get(key).and_then(Json::as_u64)
+}
+pub fn arg_u64(args: &Json, key: &str) -> Result<u64, BusError> {
+    opt_u64(args, key).ok_or_else(|| BusError::InvalidInput {
+        reason: format!("missing integer argument {key:?}"),
+    })
+}
+pub fn arg_f64(args: &Json, key: &str) -> Result<f64, BusError> {
+    args.get(key)
+        .and_then(Json::as_f64)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("missing number argument {key:?}"),
+        })
+}

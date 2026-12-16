@@ -2,22 +2,29 @@
 //! (own platform/render/text/theme crates, no frameworks, no new
 //! dependencies).
 //!
-//! Honest preview scope: the catalog is a local manifest of Crabby
-//! suite apps (free, MIT; no purchases, no telemetry, no remote
-//! store service). Install/update buttons drive the real state
-//! machine in `crabby_store` with a clearly labeled simulated
-//! download; signed-manifest verification is real Ed25519 (see
-//! `--check-manifest`). Real artifact fetch/install lands with a
-//! release server + pinned signing key, which do not exist yet.
+//! Honest scope: the catalog is a local manifest of Crabby suite
+//! apps (free, MIT; no purchases, no telemetry). Remote manifest
+//! fetch over HTTPS, Ed25519 verification, SHA-256 artifact
+//! verification, and install staging are real (`crabby_store::
+//! remote`), but no production store server or signing key exists
+//! yet, so GUI downloads stay clearly labeled simulated until a
+//! remote manifest is configured (debug env fixture, see
+//! `docs/UPDATES.md` / `docs/SIGNING.md`).
 //!
 //!   crabby-store [--theme light|dark|glass]
 //!   crabby-store --render out.png          (headless screenshot)
 //!   crabby-store --once                    (text catalog, then exit)
-//!   crabby-store --write-test-manifest m.txt
-//!   crabby-store --check-manifest m.txt --pubkey <64 hex>
+//!   crabby-store --check-updates           (configured remote, if any)
+//!   crabby-store --check-remote <url> --pubkey <64 hex>
+//!   crabby-store --download <app-id> --manifest-url <url> --pubkey <hex> --stage-dir <dir>
+//!   crabby-store --generate-signing-key <seed-file>   (offline release tooling)
+//!   crabby-store --sign-manifest <unsigned.txt> --seed-file <f> --out <signed.txt>
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crabby_store::*;
@@ -143,6 +150,30 @@ struct App {
     /// Seconds spent in Verifying/Installing per app (simulated).
     stage_secs: HashMap<String, f64>,
     download_secs: HashMap<String, f64>,
+    /// Remote config when one exists (pinned, or debug env fixture).
+    /// `None` is the shipped state: no store server/key yet.
+    remote_config: Option<RemoteConfig>,
+    /// Last signature-verified remote manifest, if a check ran.
+    remote_manifest: Option<Manifest>,
+    remote_rx: Option<mpsc::Receiver<RemoteMsg>>,
+    real_downloading: HashSet<String>,
+    cancel_download: Arc<AtomicBool>,
+    checking: bool,
+}
+
+enum RemoteMsg {
+    Checked(Result<(Manifest, Vec<UpdateOffer>), String>),
+    Progress(String, u64, u64),
+    Downloaded(String, Result<String, String>),
+}
+
+/// Stage/install roots. `CRABBY_STORE_HOME` overrides; the default
+/// is under the OS temp dir because staging is a verified cache,
+/// not a system install (nothing here executes an installer).
+fn store_home() -> PathBuf {
+    std::env::var_os("CRABBY_STORE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("crabby-store"))
 }
 
 impl App {
@@ -176,6 +207,14 @@ impl App {
                 downloaded: DEMO_TOTAL * 62 / 100,
             },
         );
+        let remote_config = remote_config_from_env().ok().flatten();
+        let status = match &remote_config {
+            Some(cfg) => format!(
+                "{} · Check for updates fetches over HTTPS · no purchases, no telemetry",
+                cfg.source_label
+            ),
+            None => "Local catalog · simulated downloads (no remote store configured) · no purchases, no telemetry".into(),
+        };
         Self {
             theme,
             selected: "com.crabbyfiles.files".to_string(),
@@ -184,9 +223,15 @@ impl App {
             view: View::Home,
             query: String::new(),
             hover: Point::new(-1.0, -1.0),
-            status: "Local catalog · simulated downloads · no purchases, no telemetry".into(),
+            status,
             stage_secs: HashMap::new(),
             download_secs: HashMap::new(),
+            remote_config,
+            remote_manifest: None,
+            remote_rx: None,
+            real_downloading: HashSet::new(),
+            cancel_download: Arc::new(AtomicBool::new(false)),
+            checking: false,
         }
     }
 
@@ -229,6 +274,69 @@ impl App {
                     InstallState::UpdateAvailable { available, .. } => available.clone(),
                     _ => entry.version.clone().unwrap(),
                 };
+                // Real path: a signature-verified remote manifest
+                // has this app. Download + SHA-256 verify + stage +
+                // install on a worker thread; progress and result
+                // come back over the channel polled in `tick`.
+                if let Some(manifest_entry) = self
+                    .remote_manifest
+                    .as_ref()
+                    .and_then(|m| m.entry(app_id))
+                    .filter(|e| e.version == target)
+                    .cloned()
+                {
+                    let _ = self.store.apply(
+                        app_id,
+                        StoreEvent::RequestInstall {
+                            target: target.clone(),
+                            total_bytes: manifest_entry.size_bytes,
+                        },
+                    );
+                    let _ = self.store.apply(app_id, StoreEvent::DownloadStarted);
+                    self.download_secs.insert(app_id.to_string(), 0.0);
+                    self.real_downloading.insert(app_id.to_string());
+                    self.cancel_download.store(false, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    self.remote_rx = Some(rx);
+                    let cancel = self.cancel_download.clone();
+                    let id = app_id.to_string();
+                    std::thread::spawn(move || {
+                        let client = crabby_core::net::HttpClient::default();
+                        let home = store_home();
+                        let tx_progress = tx.clone();
+                        let progress_id = id.clone();
+                        let result = download_and_stage(
+                            &client,
+                            &manifest_entry,
+                            &home.join("stage"),
+                            None,
+                            &mut |p| {
+                                let _ = tx_progress.send(RemoteMsg::Progress(
+                                    progress_id.clone(),
+                                    p.downloaded,
+                                    p.total,
+                                ));
+                                !cancel.load(Ordering::SeqCst)
+                            },
+                        )
+                        .and_then(|staged| {
+                            install_staged(
+                                &home.join("stage"),
+                                &home.join("install"),
+                                &staged.app_id,
+                                &staged.version,
+                            )
+                            .map(|i| i.installed_path.display().to_string())
+                        })
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(RemoteMsg::Downloaded(id, result));
+                    });
+                    self.status = format!(
+                        "Downloading {} v{target} (HTTPS, signature + SHA-256 verified)",
+                        entry.name
+                    );
+                    return;
+                }
                 let _ = self.store.apply(
                     app_id,
                     StoreEvent::RequestInstall {
@@ -244,6 +352,8 @@ impl App {
                 );
             }
             InstallState::Downloading { .. } | InstallState::Queued { .. } => {
+                self.cancel_download.store(true, Ordering::SeqCst);
+                self.real_downloading.remove(app_id);
                 let _ = self.store.apply(app_id, StoreEvent::Cancelled);
                 self.status = format!("Cancelled {}", entry.name);
             }
@@ -270,12 +380,113 @@ impl App {
         }
     }
 
+    /// Fetch the configured remote manifest on a worker thread.
+    /// With no config this is an honest no-op status, never a
+    /// pretend check.
+    fn start_check(&mut self) {
+        let Some(config) = self.remote_config.clone() else {
+            self.status =
+                "No remote store configured yet (no server or pinned signing key); see docs/UPDATES.md"
+                    .into();
+            return;
+        };
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        self.status = format!("Checking {} …", config.manifest_url);
+        let installed: Vec<(String, Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.remote_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = crabby_core::net::HttpClient::default();
+            let result =
+                check_remote_updates(&client, &config, &installed).map_err(|e| e.to_string());
+            let _ = tx.send(RemoteMsg::Checked(result));
+        });
+    }
+
+    fn poll_remote(&mut self) {
+        let Some(rx) = &self.remote_rx else { return };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                RemoteMsg::Checked(Ok((manifest, offers))) => {
+                    self.checking = false;
+                    let known: Vec<String> =
+                        self.catalog.apps.iter().map(|a| a.id.clone()).collect();
+                    apply_update_offers(&mut self.store, &offers, &known);
+                    self.catalog.source_label = format!(
+                        "Remote manifest channel={} generated-at={} (Ed25519 verified)",
+                        manifest.channel, manifest.generated_at
+                    );
+                    self.status = if offers.is_empty() {
+                        "Up to date (remote manifest verified)".into()
+                    } else {
+                        format!(
+                            "{} update(s) available (remote manifest verified)",
+                            offers.len()
+                        )
+                    };
+                    self.remote_manifest = Some(manifest);
+                }
+                RemoteMsg::Checked(Err(e)) => {
+                    self.checking = false;
+                    self.status = format!("Update check failed: {e}");
+                }
+                RemoteMsg::Progress(id, downloaded, _total) => {
+                    let _ = self
+                        .store
+                        .apply(&id, StoreEvent::DownloadProgressed { downloaded });
+                }
+                RemoteMsg::Downloaded(id, result) => {
+                    self.real_downloading.remove(&id);
+                    match result {
+                        Ok(path) => {
+                            // Bytes were SHA-256 verified before
+                            // staging and re-verified on install;
+                            // walk the state machine to match.
+                            let _ = self.store.apply(&id, StoreEvent::DownloadFinished);
+                            let _ = self.store.apply(&id, StoreEvent::VerificationPassed);
+                            let _ = self.store.apply(&id, StoreEvent::InstallFinished);
+                            self.status = format!("Installed verified artifact at {path}");
+                        }
+                        Err(e) => {
+                            let stage = if e.contains("hash mismatch") || e.contains("signature") {
+                                FailStage::Verify
+                            } else {
+                                FailStage::Download
+                            };
+                            let _ = self.store.apply(
+                                &id,
+                                StoreEvent::Failed {
+                                    stage,
+                                    reason: e.clone(),
+                                    retryable: true,
+                                },
+                            );
+                            self.status = format!("Download failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Advance simulated downloads / verify / install stages.
+    /// Real downloads are driven by `poll_remote`, never simulated.
     fn tick(&mut self, dt: f64) {
+        self.poll_remote();
         let ids: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         for id in ids {
             match self.store.state(&id) {
-                InstallState::Downloading { progress, .. } => {
+                InstallState::Downloading { progress, .. }
+                    if !self.real_downloading.contains(&id) =>
+                {
                     *self.download_secs.entry(id.clone()).or_insert(0.0) += dt;
                     let next = progress.downloaded + (DEMO_RATE * dt) as u64;
                     let _ = self
@@ -385,6 +596,7 @@ struct Layout {
     back: Option<Rect>,
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
+    check_updates: Option<Rect>,
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -403,6 +615,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut back = None;
     let mut detail_action = None;
     let mut detail_uninstall = None;
+    let mut check_updates = None;
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
@@ -427,6 +640,9 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         }
     } else {
         // Updates / Library: full-width rows.
+        if app.view == View::Updates {
+            check_updates = Some(Rect::new(cx + cw - 176.0, TOP_H + 12.0, 176.0, 34.0));
+        }
         let top = TOP_H + 14.0 + 44.0;
         for (i, entry) in app.visible().iter().enumerate() {
             let y = top + i as f32 * 78.0;
@@ -445,6 +661,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         back,
         detail_action,
         detail_uninstall,
+        check_updates,
     }
 }
 
@@ -806,11 +1023,30 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     let (title, empty) = match app.view {
         View::Updates => (
             "Updates",
-            "Everything is up to date. Update checks run against a signed local manifest.",
+            if app.remote_config.is_some() {
+                "Everything is up to date. Use Check for updates to fetch the signed remote manifest."
+            } else {
+                "No remote store configured yet (no server or pinned signing key). Local catalog only."
+            },
         ),
         _ => ("Library", "Nothing installed yet."),
     };
     text.draw(p, title, cx, TOP_H + 40.0, 22.0, theme.text);
+    if let Some(btn) = lay.check_updates {
+        draw_button(
+            p,
+            text,
+            theme,
+            btn,
+            if app.checking {
+                "Checking…"
+            } else {
+                "Check for updates"
+            },
+            true,
+            app.hover,
+        );
+    }
     if lay.cards.is_empty() {
         text.draw(p, empty, cx, TOP_H + 84.0, 13.5, theme.text_muted);
     }
@@ -843,7 +1079,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             InstallState::UpdateAvailable {
                 installed,
                 available,
-            } => format!("Installed v{installed}  →  v{available} available"),
+            } => format!("Installed v{installed}  -  v{available} available"),
             _ => format!("{} · {}", state.chip_label(), entry.category.label()),
         };
         text.draw(
@@ -1032,6 +1268,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
+    if let Some(btn) = lay.check_updates {
+        if btn.contains(pt) {
+            app.start_check();
+            return;
+        }
+    }
     for (id, card, btn) in &lay.cards {
         if btn.contains(pt) {
             app.primary_action(id);
@@ -1048,17 +1290,29 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 // --------------------------------------------------------------------- CLI
 
 const HELP: &str = "\
-Crabby Store / Updater (preview: local catalog, simulated downloads)
+Crabby Store / Updater (local catalog; remote fetch is real, no
+production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
   crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail]
   crabby-store --once
-  crabby-store --write-test-manifest <path>
-  crabby-store --check-manifest <path> --pubkey <64 hex chars>
+  crabby-store --check-updates [--installed <app-id>=<version> ...]
+  crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
+  crabby-store --check-manifest <path> --pubkey <64 hex>
+  crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
+               --pubkey <64 hex> --stage-dir <dir> [--base-dir <dir>] [--install-dir <dir>]
+  crabby-store --install-staged <app-id> --version <v> --stage-dir <dir> --install-dir <dir>
+  crabby-store --write-test-manifest <path>          (test key only)
+  crabby-store --generate-signing-key <seed-file>    (offline; refuses overwrite)
+  crabby-store --pubkey-from-seed-file <seed-file>
+  crabby-store --sign-manifest <unsigned.txt> --seed-file <f> --out <signed.txt>
 
-No purchases, no telemetry. Signed-manifest verification is real
-Ed25519; the test manifest key is for local QA only, never releases.
+Remote manifest/artifact URLs must be https (plain http is
+loopback-only for local fixtures). Manifests are Ed25519-verified
+against the given/pinned key; artifacts are SHA-256-verified
+against the signed manifest before staging. Staging/install never
+executes an installer. No purchases, no telemetry.
 ";
 
 /// TEST-ONLY seed for `--write-test-manifest`. A production release
@@ -1076,7 +1330,7 @@ fn demo_manifest() -> Manifest {
             version: Version::parse("0.1.4").unwrap(),
             size_bytes: artifact.len() as u64,
             sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
-            url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+            url: "artifacts/crabbyfiles-0.1.4-demo.zip".into(),
             release_notes: "Demo entry from the test manifest".into(),
         }],
     }
@@ -1095,11 +1349,295 @@ fn print_once() {
             entry.tagline
         );
     }
-    println!("Free (MIT) · no purchases · no telemetry · downloads simulated in preview");
+    println!("Free (MIT) · no purchases · no telemetry · no remote store configured (downloads simulated in GUI)");
+}
+
+// ------------------------------------------------------------- remote CLI
+
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
+    let app = App::new(Theme::light());
+    let mut installed: Vec<(String, Version)> = app
+        .store
+        .installed()
+        .into_iter()
+        .map(|(id, v)| (id.clone(), v.clone()))
+        .collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--installed" {
+            let spec = args
+                .get(i + 1)
+                .ok_or("--installed needs <app-id>=<version>")?;
+            let (id, version) = spec
+                .split_once('=')
+                .ok_or("--installed needs <app-id>=<version>")?;
+            let version =
+                Version::parse(version).ok_or_else(|| format!("bad version in {spec:?}"))?;
+            installed.retain(|(existing, _)| existing != id);
+            installed.push((id.to_string(), version));
+            i += 1;
+        }
+        i += 1;
+    }
+    Ok(installed)
+}
+
+fn cli_pubkey(args: &[String]) -> Result<[u8; 32], String> {
+    let hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
+    let key = parse_pubkey_hex(hex).map_err(|e| e.to_string())?;
+    // Once a production key is pinned, a user-typed key that
+    // disagrees is refused: the pin is the trust anchor.
+    if let Some(pinned) = STORE_PUBLIC_KEY {
+        if pinned != key {
+            return Err("given --pubkey disagrees with the pinned store key; refusing".into());
+        }
+    }
+    Ok(key)
+}
+
+fn print_offers(offers: &[UpdateOffer]) {
+    if offers.is_empty() {
+        println!("no updates for installed apps");
+    }
+    for o in offers {
+        println!(
+            "update: {} v{} -> v{} ({}) {}",
+            o.app_id,
+            o.installed,
+            o.available,
+            format_bytes(o.size_bytes),
+            o.release_notes
+        );
+    }
+}
+
+fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read seed file {path}: {e}"))?;
+    parse_pubkey_hex(text.trim())
+        .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
+}
+
+/// Handle the non-GUI commands. Returns Some(exit code) when the
+/// invocation was a CLI command, None to continue into the GUI.
+fn run_cli(args: &[String]) -> Option<i32> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let result: Result<(), String> = (|| {
+        if has("--check-updates") {
+            let Some(config) = remote_config_from_env().map_err(|e| e.to_string())? else {
+                println!("no remote store configured yet (no server or pinned signing key)");
+                println!("developers: set CRABBY_STORE_MANIFEST_URL + CRABBY_STORE_PUBKEY in a debug build, or use --check-remote");
+                return Ok(());
+            };
+            println!("{}: {}", config.source_label, config.manifest_url);
+            let client = crabby_core::net::HttpClient::default();
+            let (manifest, offers) = check_remote_updates(&client, &config, &installed_set(args)?)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified)",
+                manifest.channel,
+                manifest.generated_at,
+                manifest.entries.len()
+            );
+            print_offers(&offers);
+            return Ok(());
+        }
+        if has("--check-remote") {
+            let url = arg_value(args, "--check-remote").ok_or("--check-remote needs a URL")?;
+            let key = cli_pubkey(args)?;
+            let client = crabby_core::net::HttpClient::default();
+            let manifest = fetch_remote_manifest(&client, url, &key).map_err(|e| e.to_string())?;
+            println!(
+                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified)",
+                manifest.channel,
+                manifest.generated_at,
+                manifest.entries.len()
+            );
+            print_offers(&check_updates(&installed_set(args)?, &manifest));
+            return Ok(());
+        }
+        if has("--download") {
+            let app_id = arg_value(args, "--download").ok_or("--download needs an app id")?;
+            let key = cli_pubkey(args)?;
+            let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
+            let manifest = if let Some(url) = arg_value(args, "--manifest-url") {
+                let client = crabby_core::net::HttpClient::default();
+                fetch_remote_manifest(&client, url, &key).map_err(|e| e.to_string())?
+            } else if let Some(path) = arg_value(args, "--manifest-file") {
+                load_signed_manifest_file(std::path::Path::new(path), &key)
+                    .map_err(|e| e.to_string())?
+            } else {
+                return Err("--manifest-url or --manifest-file is required".into());
+            };
+            let entry = manifest
+                .entry(app_id)
+                .ok_or_else(|| format!("manifest has no entry for {app_id}"))?
+                .clone();
+            println!(
+                "downloading {} v{} ({}) from {}",
+                entry.app_id,
+                entry.version,
+                format_bytes(entry.size_bytes),
+                entry.url
+            );
+            let client = crabby_core::net::HttpClient::default();
+            let base_dir = arg_value(args, "--base-dir").map(std::path::Path::new);
+            let mut last_percent = u32::MAX;
+            let staged = download_and_stage(
+                &client,
+                &entry,
+                std::path::Path::new(stage_dir),
+                base_dir,
+                &mut |p| {
+                    if p.percent() != last_percent {
+                        last_percent = p.percent();
+                        println!("  {}%", p.percent());
+                    }
+                    true
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "staged verified artifact: {} (sha256 {})",
+                staged.staged_path.display(),
+                staged.sha256_hex
+            );
+            if let Some(install_dir) = arg_value(args, "--install-dir") {
+                let installed = install_staged(
+                    std::path::Path::new(stage_dir),
+                    std::path::Path::new(install_dir),
+                    &staged.app_id,
+                    &staged.version,
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "installed verified artifact: {}",
+                    installed.installed_path.display()
+                );
+            }
+            return Ok(());
+        }
+        if has("--install-staged") {
+            let app_id =
+                arg_value(args, "--install-staged").ok_or("--install-staged needs an app id")?;
+            let version = arg_value(args, "--version")
+                .and_then(Version::parse)
+                .ok_or("--version <v> is required")?;
+            let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
+            let install_dir =
+                arg_value(args, "--install-dir").ok_or("--install-dir is required")?;
+            let installed = install_staged(
+                std::path::Path::new(stage_dir),
+                std::path::Path::new(install_dir),
+                app_id,
+                &version,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "installed verified artifact: {} (sha256 {})",
+                installed.installed_path.display(),
+                installed.sha256_hex
+            );
+            return Ok(());
+        }
+        if has("--generate-signing-key") {
+            let path = arg_value(args, "--generate-signing-key")
+                .ok_or("--generate-signing-key needs a seed file path")?;
+            let mut seed = [0u8; 32];
+            foundation::tls::fill_random(&mut seed)
+                .map_err(|_| "OS randomness source unavailable".to_string())?;
+            // create_new: never overwrite an existing seed.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(path).map_err(|e| {
+                format!("cannot create seed file {path} (refusing to overwrite?): {e}")
+            })?;
+            use std::io::Write;
+            writeln!(file, "{}", hex_encode(&seed))
+                .map_err(|e| format!("cannot write seed file: {e}"))?;
+            let pubkey = foundation::verify::ed25519_public_key(&seed);
+            println!(
+                "wrote signing seed to {path} (keep offline, back up like a code-signing key)"
+            );
+            println!(
+                "public key (pin this in the binary): {}",
+                hex_encode(&pubkey)
+            );
+            println!("WARNING: anyone with the seed file can sign store manifests. Never commit or upload it.");
+            return Ok(());
+        }
+        if has("--pubkey-from-seed-file") {
+            let path = arg_value(args, "--pubkey-from-seed-file")
+                .ok_or("--pubkey-from-seed-file needs a path")?;
+            let seed = read_seed_file(path)?;
+            println!(
+                "{}",
+                hex_encode(&foundation::verify::ed25519_public_key(&seed))
+            );
+            return Ok(());
+        }
+        if has("--sign-manifest") {
+            let input = arg_value(args, "--sign-manifest").ok_or("--sign-manifest needs a path")?;
+            let seed_path = arg_value(args, "--seed-file").ok_or("--seed-file is required")?;
+            let out = arg_value(args, "--out").ok_or("--out is required")?;
+            if input == out {
+                return Err("--out must differ from the unsigned input".into());
+            }
+            let seed = read_seed_file(seed_path)?;
+            let text =
+                std::fs::read_to_string(input).map_err(|e| format!("cannot read {input}: {e}"))?;
+            let manifest = SignedManifest::parse_unsigned(&text).map_err(|e| e.to_string())?;
+            let signed = SignedManifest::sign(manifest, &seed).map_err(|e| e.to_string())?;
+            std::fs::write(out, signed.to_text())
+                .map_err(|e| format!("cannot write {out}: {e}"))?;
+            println!("signed manifest written to {out}");
+            println!(
+                "public key: {}",
+                hex_encode(&foundation::verify::ed25519_public_key(&seed))
+            );
+            return Ok(());
+        }
+        Ok(())
+    })();
+    let is_cli = [
+        "--check-updates",
+        "--check-remote",
+        "--download",
+        "--install-staged",
+        "--generate-signing-key",
+        "--pubkey-from-seed-file",
+        "--sign-manifest",
+    ]
+    .iter()
+    .any(|f| has(f));
+    if !is_cli {
+        return None;
+    }
+    match result {
+        Ok(()) => Some(0),
+        Err(e) => {
+            eprintln!("crabby-store: {e}");
+            Some(1)
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = run_cli(&args) {
+        std::process::exit(code);
+    }
     let mut theme_kind = ThemeKind::Light;
     let mut render: Option<String> = None;
     let mut start_view = View::Home;

@@ -2,16 +2,32 @@
 # Build the Crabby Linux prototype live ISO (Debian + live-build).
 # Requires: live-build, xorriso, squashfs-tools, debootstrap; root (lb build).
 # Usage: packaging/distro/build-iso.sh [workdir]
+# Env: SKIP_CARGO=1 reuses target/release binaries (CI builds them first,
+#      outside the Debian container); every suite binary must exist.
+# The full Crabby suite (suite-apps.tsv) is built, installed to
+# /usr/local/bin, and registered with generated .desktop entries so the
+# Crabby Shell launcher discovers all of it. Default apps come from the
+# checked-in skel mimeapps.list, also installed system-wide.
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${1:-$ROOT/target/distro-build}"
 PROFILE="$ROOT/packaging/distro/live-build"
+MANIFEST="$ROOT/packaging/distro/suite-apps.tsv"
 
 command -v lb >/dev/null || { echo "live-build not installed (apt install live-build xorriso squashfs-tools)"; exit 1; }
+[ -f "$MANIFEST" ] || { echo "missing $MANIFEST"; exit 1; }
+
+# Package list for cargo, binary list for staging: from the manifest.
+PKGS=""
+while IFS="|" read -r pkg bin _rest; do
+  case "$pkg" in ''|'#'*) continue ;; esac
+  PKGS="$PKGS -p $pkg"
+done < "$MANIFEST"
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
-  echo "== building CrabbyFiles (release) =="
-  (cd "$ROOT" && cargo build --release -p crabbyfiles -p crabby-shell)
+  echo "== building Crabby suite (release):$PKGS =="
+  # shellcheck disable=SC2086
+  (cd "$ROOT" && cargo build --release $PKGS)
 fi
 
 echo "== staging profile in $WORK =="
@@ -21,18 +37,49 @@ INC="$WORK/config/includes.chroot"
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
          "$INC/etc/skel/.config"
-install -m755 "$ROOT/target/release/crabbyfiles" "$INC/usr/local/bin/crabbyfiles"
-install -m755 "$ROOT/target/release/crabby-shell" "$INC/usr/local/bin/crabby-shell"
-install -m644 "$ROOT/packaging/linux/crabbyfiles.desktop" "$INC/usr/share/applications/"
-install -m644 "$ROOT/packaging/linux/crabby-shell.desktop" "$INC/usr/share/applications/"
+
+MISSING=""
+while IFS="|" read -r pkg bin name generic comment cats mime keywords args nodisplay; do
+  case "$pkg" in ''|'#'*) continue ;; esac
+  if [ ! -x "$ROOT/target/release/$bin" ]; then
+    MISSING="$MISSING $bin"
+    continue
+  fi
+  install -m755 "$ROOT/target/release/$bin" "$INC/usr/local/bin/$bin"
+  # Generated desktop entry: launcher registration for the whole suite.
+  {
+    echo "[Desktop Entry]"
+    echo "Type=Application"
+    echo "Version=1.0"
+    echo "Name=$name"
+    echo "GenericName=$generic"
+    echo "Comment=$comment"
+    if [ -n "$args" ]; then echo "Exec=$bin $args"; else echo "Exec=$bin"; fi
+    echo "Icon=crabbyfiles"
+    echo "Terminal=false"
+    echo "Categories=$cats"
+    [ -n "$mime" ] && echo "MimeType=$mime"
+    [ -n "$keywords" ] && echo "Keywords=$keywords"
+    echo "StartupNotify=true"
+    echo "StartupWMClass=$bin"
+    [ "$nodisplay" = "true" ] && echo "NoDisplay=true"
+  } > "$INC/usr/share/applications/$bin.desktop"
+  chmod 644 "$INC/usr/share/applications/$bin.desktop"
+done < "$MANIFEST"
+if [ -n "$MISSING" ]; then
+  echo "missing suite binaries in target/release:$MISSING" >&2
+  echo "build them first (cargo build --release$PKGS) or unset SKIP_CARGO" >&2
+  exit 1
+fi
+
 install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
         "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
-# Default file manager for directories
-cat > "$INC/etc/skel/.config/mimeapps.list" <<'EOF'
-[Default Applications]
-inode/directory=crabbyfiles.desktop
-x-scheme-handler/file=crabbyfiles.desktop
-EOF
+# Default applications: checked-in skel mimeapps.list is the source;
+# mirror it system-wide so defaults hold for any user, not just skel.
+install -m644 "$INC/etc/skel/.config/mimeapps.list" \
+        "$INC/usr/share/applications/mimeapps.list"
+chmod 755 "$INC/usr/local/bin/crabby-first-boot" \
+          "$INC/etc/skel/.config/openbox/autostart"
 
 cd "$WORK"
 lb config \
@@ -45,7 +92,7 @@ lb config \
   --debian-installer none \
   --archive-areas "main contrib non-free-firmware" \
   --security false \
-  --iso-application "Crabby Linux (prototype)" \
+  --iso-application "Crabby Linux (prototype, based on Debian)" \
   --iso-publisher "CrabbyFiles; https://crabbyfiles.com" \
   --iso-volume "CRABBY_LIVE" \
   --bootappend-live "boot=live components hostname=crabby username=crabby"

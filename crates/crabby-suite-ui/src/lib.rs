@@ -1,0 +1,29 @@
+//! Shared UI for Crabby suite apps, extracted from the per-crate
+//! copies of `chrome.rs` / `png.rs` that Calculator, Clock,
+//! Clipboard and Paint carried byte-identically (plus the PNG-only
+//! copies in Notes, Calendar and Browser).
+//!
+//! * [`chrome`] — glyph-cached text, the navy / crab-orange / paper
+//!   palette in Light, Dark and Glass, drawn crab mark, title bar
+//!   with theme switcher, status bar, buttons, tabs, chips/status
+//!   pills, search bar, modal dialog panel and the click-hit
+//!   registry.
+//! * [`png`] — zero-dependency PNG encoder (per-row filters +
+//!   fixed-Huffman DEFLATE) for screenshot QA and image export.
+//!
+//! Glass rule (suite-wide): only chrome is translucent. Content
+//! surfaces that carry reading material (paper, canvas, display,
+//! dialog) stay opaque in every theme.
+//!
+//! Migration guide for the remaining suite crates:
+//! `docs/SUITE_UI_MIGRATION.md` in the repository root.
+//! Pure Rust, no external dependencies, no emojis (icons are drawn
+//! vector shapes).
+
+pub mod chrome;
+pub mod png;
+
+pub use chrome::{
+    palette, theme_from_str, theme_name, Btn, Hits, Pal, Text, CRAB, NAVY, STATUS_H, TITLE_H,
+};
+pub use png::{encode_png_argb, encode_png_rgba};

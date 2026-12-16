@@ -6,7 +6,75 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Security
+- **Nearby sharing protocol v3: PAKE pairing.** The 6-digit PIN
+  (and QR token) now run through a SPAKE2-style PAKE over
+  ristretto255 (`curve25519-dalek`, already in the tree as the
+  x25519/ed25519 backend — no new package) before the Noise
+  XXpsk0 handshake, whose PSK is the PAKE output. A captured
+  handshake no longer gives an offline PIN-guessing test; each
+  online guess is one connection, bounded by the existing
+  PIN expiry/lockout. v1/v2 peers are rejected (no downgrade).
+  The protocol composition is our own and unaudited; see
+  `crates/core/src/nearby.rs` module docs for the honest limits.
+  The Android companion still speaks v2 and cannot pair until
+  its PAKE port lands.
+- **Archive extraction TOCTOU closed on Linux/macOS**:
+  fd-relative `openat`/`mkdirat` walk from `/` with
+  `O_NOFOLLOW` at every component (destination included),
+  opened-inode verification (regular file, single link) before
+  truncation, hardlink/FIFO final paths refused. Windows and
+  other Unixes keep path-based checks (residual documented in
+  `crates/core/src/archive.rs`).
+
 ### Added
+- **Windows/macOS system-tool backends** (Services, Firewall, Device
+  Manager, Disk Management, Event Viewer, Security Center, Recovery):
+  real enumeration/control via pure-Rust FFI declarations (SCM
+  advapi32, SetupAPI/CfgMgr32, wevtapi, kernel32 volumes) and the
+  platforms' own tools (`launchctl`, `netsh`, `socketfilterfw`/`pfctl`,
+  `system_profiler`, `diskutil`, `log show`, `tmutil`, `vssadmin`),
+  replacing the honest stubs. Cross-checked for windows-gnu and
+  macos-arm64 and fixture-tested on Linux; **not yet run on real
+  Windows/macOS hardware** — see `docs/WINMAC_BACKENDS.md` for the
+  per-tool matrix and known gaps.
+- **Semantic action bus + MCP/IPC** (`crates/crabby-agent`,
+  docs/AGENT_BUS.md): one deny-by-default registry unifying the
+  files/calculator/clock/clipboard/paint semantic actions (35
+  actions incl. `bus.actions`/`bus.audit`/`bus.undo`) with grants,
+  confirmation prompts, dry-run plans, audit, and undo ids;
+  exposed as an MCP stdio server (`crabby-agent-mcp`, tools/call
+  with stable denial codes) and an authenticated Unix-socket IPC
+  (0600 socket + token file, no network listener), plus a
+  `crabby-agent` CLI client/demo. Pure Rust, no new dependencies.
+- **Crabby Settings depth** (shell): the Control Center grows from
+  seven categories to sixteen (adding Power, Storage, Bluetooth,
+  Printers, Default Apps, Startup, Gaming, Time & Language and
+  Update; Accounts becomes Users with account type/groups/lock
+  settings, Privacy gains activity history, nearby discoverable and
+  an Agent access gate). Real Linux readouts (battery/governor,
+  statvfs usage, trash/cache sizes, rfkill, CUPS, mimeapps.list,
+  autostart, GPU/controllers, timezone/locale, package freshness),
+  honest Windows/macOS stubs, and confirmation-gated user-scoped
+  writes (empty trash, clear thumbnail cache, radio toggle, default
+  printer/apps, startup toggles, power plan, reset per
+  setting/category/all). The panel and confirmation dialog are
+  opaque and theme-aware in Light/Dark/Glass. Semantic agent
+  get/set/reset over the UI row ids via `crabby-shell settings
+  list|get|set|reset|--json`, gated by Privacy > Agent access.
+- **Suite installer / packaging selection**: one catalog
+  (`packaging/suite-apps.tsv`: core + 14 everyday apps + 10 system
+  tools + opt-in Crabby Shell layer) drives every platform.
+  Windows Inno installer gains Full/Compact/Custom component
+  selection (core fixed, shell unchecked and in no type), a Start
+  Menu entry per selected app, deselect-on-upgrade cleanup, and
+  documented silent `/TYPE` + `/COMPONENTS` switches; Linux
+  `install.sh` gains `--suite`/`--apps`/`--list-apps` with
+  per-app desktop entries and selective uninstall; macOS
+  `make-app.sh --suite`/`--apps` builds one unsigned `.app` per
+  selected app and `package-zip.sh --suite` zips them. Still
+  unsigned everywhere (SmartScreen/Gatekeeper warnings stand);
+  winget draft needs documented, no manifest submitted.
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
   pinned apps, bar height, clock), Start crab drawn from the brand

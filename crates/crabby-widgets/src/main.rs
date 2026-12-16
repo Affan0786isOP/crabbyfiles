@@ -1,0 +1,1440 @@
+//! Crabby Widgets — a widget board/dashboard on the Crabby UI
+//! engine (own platform/render/text/theme crates, no
+//! frameworks, no new dependencies, no emojis: icons are
+//! drawn vector shapes).
+//!
+//!   crabby-widgets [--theme light|dark|glass] [--demo]
+//!                  [--store PATH] [--offset-min N] [--now UNIX]
+//!                  [--edit] [--view board|add|configure|confirm]
+//!   crabby-widgets --render out.png   (headless screenshot)
+//! Env equivalents: CRABBY_WIDGETS_THEME / _RENDER / _STORE.
+//!
+//! Honest limits, labelled in the window: weather and media
+//! have no provider/session backend connected yet and show a
+//! not-connected state rather than invented data; system,
+//! battery and network readouts are real on Linux (/proc,
+//! /sys) and labelled unavailable elsewhere; times use a
+//! fixed UTC offset (no DST database).
+
+mod chrome;
+mod view;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_widgets::media::{MediaProvider, MediaState, StubMediaProvider};
+use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
+use crabby_widgets::system::{cpu_busy_percent, read_snapshot, CpuTimes, SystemSnapshot};
+use crabby_widgets::time::{discover_offset_min, OffsetSource};
+use crabby_widgets::weather::{StubWeatherProvider, WeatherProvider, WeatherState};
+use crabby_widgets::{encode_png_argb, load_board, save_board};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+const TOOLBAR_H: f32 = 50.0;
+const BOARD_PAD: f32 = 16.0;
+const GAP: f32 = 14.0;
+const ROW_H: f32 = 169.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    None,
+    Add,
+    Configure(u64),
+    ConfirmRemove(u64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Title,
+    Location,
+    Note,
+    Todo,
+}
+
+struct App {
+    kind: ThemeKind,
+    hover: Point,
+    hits: Hits,
+    status: String,
+    demo: bool,
+    frozen_now: Option<i64>,
+    offset_min: i32,
+    offset_source: OffsetSource,
+    board: Board,
+    store_path: Option<PathBuf>,
+    edit_mode: bool,
+    selected: Option<u64>,
+    dialog: Dialog,
+    draft: WidgetConfig,
+    draft_todo: String,
+    focus: Option<Field>,
+    calendar_month_offset: i32,
+    scroll: f32,
+    snapshot: SystemSnapshot,
+    prev_cpu: Option<CpuTimes>,
+    cpu_percent: Option<f32>,
+    last_snapshot: Instant,
+}
+
+impl App {
+    fn new(
+        kind: ThemeKind,
+        demo: bool,
+        offset_min: i32,
+        offset_source: OffsetSource,
+        store_path: Option<PathBuf>,
+        frozen_now: Option<i64>,
+    ) -> Self {
+        let mut board = Board::starter();
+        let status: String;
+        if demo {
+            seed_demo(&mut board);
+            status = "Demo board: frozen clock and seeded notes; system readouts are live.".into();
+        } else if let Some(path) = &store_path {
+            match load_board(path) {
+                Ok(loaded) => {
+                    board = loaded;
+                    status = format!("Board loaded from {}.", path.display());
+                }
+                Err(_) => {
+                    status = format!(
+                        "No board store yet; changes will be saved to {}.",
+                        path.display()
+                    );
+                }
+            }
+        } else {
+            status = "Board changes are not saved. Start with --store PATH to persist them.".into();
+        }
+        let selected = board.widgets.first().map(|w| w.id);
+        let mut app = Self {
+            kind,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status,
+            demo,
+            frozen_now: if demo {
+                Some(frozen_now.unwrap_or(DEMO_NOW_UNIX))
+            } else {
+                frozen_now
+            },
+            offset_min,
+            offset_source,
+            board,
+            store_path: if demo { None } else { store_path },
+            edit_mode: false,
+            selected,
+            dialog: Dialog::None,
+            draft: WidgetConfig::default(),
+            draft_todo: String::new(),
+            focus: None,
+            calendar_month_offset: 0,
+            scroll: 0.0,
+            snapshot: SystemSnapshot::default(),
+            prev_cpu: None,
+            cpu_percent: None,
+            last_snapshot: Instant::now() - Duration::from_secs(2),
+        };
+        app.refresh_snapshot(true);
+        app
+    }
+
+    fn now_unix(&self) -> i64 {
+        self.frozen_now.unwrap_or_else(crabby_widgets::now_unix)
+    }
+
+    /// Re-read /proc + /sys. With `double_sample`, take two CPU
+    /// samples a short interval apart so a real busy percentage
+    /// exists immediately (used at startup and for renders).
+    fn refresh_snapshot(&mut self, double_sample: bool) {
+        if double_sample {
+            let first = read_snapshot();
+            std::thread::sleep(Duration::from_millis(120));
+            let second = read_snapshot();
+            self.cpu_percent = match (first.cpu_times, second.cpu_times) {
+                (Some(a), Some(b)) => cpu_busy_percent(&a, &b),
+                _ => None,
+            };
+            self.prev_cpu = second.cpu_times;
+            self.snapshot = second;
+        } else {
+            let snap = read_snapshot();
+            if let (Some(prev), Some(now)) = (self.prev_cpu, snap.cpu_times) {
+                if let Some(v) = cpu_busy_percent(&prev, &now) {
+                    self.cpu_percent = Some(v);
+                }
+            }
+            self.prev_cpu = snap.cpu_times;
+            self.snapshot = snap;
+        }
+        self.last_snapshot = Instant::now();
+    }
+
+    /// Refresh live readouts once a second; returns whether
+    /// anything changed (so the window can skip redraws).
+    fn tick(&mut self) -> bool {
+        if self.last_snapshot.elapsed() >= Duration::from_secs(1) {
+            self.refresh_snapshot(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn persist(&mut self) {
+        if let Some(path) = &self.store_path.clone() {
+            if let Err(e) = save_board(&self.board, path) {
+                self.status = format!("Could not save board: {e}");
+            }
+        }
+    }
+
+    fn weather_state(&self, widget_id: u64) -> WeatherState {
+        let location = self
+            .board
+            .get(widget_id)
+            .map(|w| w.config.location.clone())
+            .unwrap_or_default();
+        StubWeatherProvider.fetch(&location, self.now_unix())
+    }
+
+    fn media_state(&self) -> MediaState {
+        StubMediaProvider.current()
+    }
+
+    fn click(&mut self, pt: Point) {
+        let Some(id) = self.hits.hit(pt).map(str::to_string) else {
+            if self.dialog == Dialog::None {
+                self.selected = None;
+            }
+            self.focus = None;
+            return;
+        };
+        self.activate(&id);
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
+        match id {
+            "edit-toggle" => {
+                self.edit_mode = !self.edit_mode;
+                self.status = if self.edit_mode {
+                    "Edit mode: move, resize, configure or remove widgets; Add widget for more."
+                        .into()
+                } else {
+                    "Edit mode off.".into()
+                };
+                return;
+            }
+            "add-open" => {
+                self.dialog = Dialog::Add;
+                self.focus = None;
+                return;
+            }
+            "dialog-close" => {
+                self.dialog = Dialog::None;
+                self.focus = None;
+                return;
+            }
+            "confirm-remove" => {
+                if let Dialog::ConfirmRemove(wid) = self.dialog {
+                    match self.board.remove(wid) {
+                        Ok(removed) => {
+                            self.status = format!("Removed {} widget.", removed.kind.title());
+                            if self.selected == Some(wid) {
+                                self.selected = self.board.widgets.first().map(|w| w.id);
+                            }
+                            self.persist();
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+                self.dialog = Dialog::None;
+                return;
+            }
+            "config-save" => {
+                self.save_draft();
+                return;
+            }
+            "todo-add" => {
+                let text = self.draft_todo.trim().to_string();
+                if !text.is_empty() && self.draft.todos.len() < 24 {
+                    self.draft.todos.push(TodoItem { text, done: false });
+                    self.draft_todo.clear();
+                    self.focus = Some(Field::Todo);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(kind_id) = id.strip_prefix("add:") {
+            if let Some(kind) = WidgetKind::from_id(kind_id) {
+                match self.board.add(kind) {
+                    Ok(wid) => {
+                        self.selected = Some(wid);
+                        self.edit_mode = true;
+                        self.status =
+                            format!("Added {} widget at the end of the board.", kind.title());
+                        self.persist();
+                    }
+                    Err(e) => self.status = e,
+                }
+                self.dialog = Dialog::None;
+            }
+            return;
+        }
+        if let Some(field) = id.strip_prefix("field:") {
+            self.focus = match field {
+                "title" => Some(Field::Title),
+                "location" => Some(Field::Location),
+                "note" => Some(Field::Note),
+                "todo" => Some(Field::Todo),
+                _ => None,
+            };
+            return;
+        }
+        if let Some(toggle) = id.strip_prefix("toggle:") {
+            match toggle {
+                "hour12" => self.draft.hour12 = !self.draft.hour12,
+                "seconds" => self.draft.show_seconds = !self.draft.show_seconds,
+                "celsius" => self.draft.units_celsius = !self.draft.units_celsius,
+                _ => {}
+            }
+            self.focus = None;
+            return;
+        }
+        // Widget-scoped actions: "<verb>:<id>".
+        if let Some((verb, rest)) = id.split_once(':') {
+            if verb == "todo-toggle" {
+                if let Some((wid, idx)) = rest.split_once(':') {
+                    if let (Ok(wid), Ok(idx)) = (wid.parse::<u64>(), idx.parse::<usize>()) {
+                        if let Some(w) = self.board.get_mut(wid) {
+                            if let Some(todo) = w.config.todos.get_mut(idx) {
+                                todo.done = !todo.done;
+                                let state = if todo.done { "done" } else { "reopened" };
+                                self.status = format!("To-do {state}: {}", todo.text);
+                            }
+                        }
+                        self.selected = Some(wid);
+                        self.persist();
+                    }
+                }
+                return;
+            }
+            let Ok(wid) = rest.parse::<u64>() else {
+                return;
+            };
+            match verb {
+                "card" => {
+                    self.selected = Some(wid);
+                    self.focus = None;
+                }
+                "w-move-left" | "w-move-right" => {
+                    let delta = if verb == "w-move-left" { -1 } else { 1 };
+                    match self.board.move_by(wid, delta) {
+                        Ok(index) => {
+                            self.selected = Some(wid);
+                            self.status = format!("Widget moved to position {}.", index + 1);
+                            self.persist();
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+                "w-size" => {
+                    if let Some(w) = self.board.get(wid) {
+                        let next = w.size.next();
+                        let _ = self.board.resize(wid, next);
+                        self.selected = Some(wid);
+                        self.status = format!("Widget resized to {}.", next.label());
+                        self.persist();
+                    }
+                }
+                "w-remove" => {
+                    self.dialog = Dialog::ConfirmRemove(wid);
+                    self.focus = None;
+                }
+                "w-config" => self.open_configure(wid),
+                "w-units" => {
+                    if let Some(w) = self.board.get_mut(wid) {
+                        w.config.units_celsius = !w.config.units_celsius;
+                        self.status = format!(
+                            "Weather units: {} (applies once a provider is connected).",
+                            if w.config.units_celsius {
+                                "Celsius"
+                            } else {
+                                "Fahrenheit"
+                            }
+                        );
+                    }
+                    self.selected = Some(wid);
+                    self.persist();
+                }
+                "cal-prev" => {
+                    self.calendar_month_offset -= 1;
+                    self.selected = Some(wid);
+                }
+                "cal-next" => {
+                    self.calendar_month_offset += 1;
+                    self.selected = Some(wid);
+                }
+                "cal-today" => {
+                    self.calendar_month_offset = 0;
+                    self.selected = Some(wid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_configure(&mut self, wid: u64) {
+        if let Some(w) = self.board.get(wid) {
+            self.draft = w.config.clone();
+            self.draft_todo.clear();
+            self.selected = Some(wid);
+            self.dialog = Dialog::Configure(wid);
+            self.focus = Some(Field::Title);
+        }
+    }
+
+    fn save_draft(&mut self) {
+        if let Dialog::Configure(wid) = self.dialog {
+            // A typed-but-not-added to-do is kept, not dropped.
+            let pending = self.draft_todo.trim().to_string();
+            if !pending.is_empty() && self.draft.todos.len() < 24 {
+                self.draft.todos.push(TodoItem {
+                    text: pending,
+                    done: false,
+                });
+                self.draft_todo.clear();
+            }
+            match self.board.configure(wid, self.draft.clone()) {
+                Ok(_) => {
+                    self.status = "Widget configuration saved.".into();
+                    self.persist();
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        self.dialog = Dialog::None;
+        self.focus = None;
+    }
+
+    fn type_text(&mut self, s: &str) {
+        let Some(field) = self.focus else { return };
+        let target = match field {
+            Field::Title => &mut self.draft.title,
+            Field::Location => &mut self.draft.location,
+            Field::Note => &mut self.draft.note,
+            Field::Todo => &mut self.draft_todo,
+        };
+        for c in s.chars() {
+            if !c.is_control() && target.chars().count() < 280 {
+                target.push(c);
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        let Some(field) = self.focus else { return };
+        match field {
+            Field::Title => {
+                self.draft.title.pop();
+            }
+            Field::Location => {
+                self.draft.location.pop();
+            }
+            Field::Note => {
+                self.draft.note.pop();
+            }
+            Field::Todo => {
+                self.draft_todo.pop();
+            }
+        }
+    }
+}
+
+/// Demo board: starter layout, seeded notes/to-dos and a
+/// weather place, all labelled demo in the window. System,
+/// battery and network cards still show live readouts;
+/// weather/media still show their not-connected state.
+fn seed_demo(board: &mut Board) {
+    for w in &mut board.widgets {
+        match w.kind {
+            WidgetKind::Notes => {
+                w.config.note = "Board review before the suite demo.".into();
+                w.config.todos = vec![
+                    TodoItem {
+                        text: "Check widget board in all themes".into(),
+                        done: true,
+                    },
+                    TodoItem {
+                        text: "Wire a weather provider".into(),
+                        done: false,
+                    },
+                    TodoItem {
+                        text: "Connect the media session".into(),
+                        done: false,
+                    },
+                ];
+            }
+            WidgetKind::Weather => {
+                w.config.location = "Bethlehem, PA".into();
+                w.config.units_celsius = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------- drawing ----------
+
+fn board_area(w: f32, h: f32) -> Rect {
+    Rect::new(
+        BOARD_PAD,
+        TITLE_H + TOOLBAR_H + 6.0,
+        w - BOARD_PAD * 2.0,
+        h - STATUS_H - (TITLE_H + TOOLBAR_H + 6.0) - 12.0,
+    )
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let pal = chrome::palette(app.kind);
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        "Crabby Widgets",
+        "Widget board: clock, calendar, weather, system and more",
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+    draw_toolbar(app, text, &mut p, w, &pal);
+
+    let area = board_area(w, h);
+    let layout = app.board.layout(BOARD_COLUMNS);
+    let rows = layout
+        .iter()
+        .map(|pl| pl.row + pl.row_span)
+        .max()
+        .unwrap_or(0);
+    let content_h = rows as f32 * ROW_H + rows.saturating_sub(1) as f32 * GAP;
+    let max_scroll = (content_h - area.height()).max(0.0);
+    app.scroll = app.scroll.clamp(0.0, max_scroll);
+    let col_w = (area.width() - GAP * (BOARD_COLUMNS - 1) as f32) / BOARD_COLUMNS as f32;
+
+    if app.board.widgets.is_empty() {
+        let msg = "The board is empty. Use Add widget to place your first widget.";
+        text.draw_center(
+            &mut p,
+            msg,
+            w / 2.0,
+            area.y() + area.height() / 2.0,
+            15.0,
+            pal.muted,
+            false,
+        );
+    }
+
+    let board_hit_mark = app.hits.mark();
+    p.push_clip(area);
+    for placement in &layout {
+        let Some(widget) = app.board.get(placement.id).cloned() else {
+            continue;
+        };
+        let rect = Rect::new(
+            area.x() + placement.col as f32 * (col_w + GAP),
+            area.y() + placement.row as f32 * (ROW_H + GAP) - app.scroll,
+            col_w * placement.col_span as f32 + GAP * (placement.col_span - 1) as f32,
+            ROW_H * placement.row_span as f32 + GAP * (placement.row_span - 1) as f32,
+        );
+        if rect.y() + rect.height() < area.y() || rect.y() > area.y() + area.height() {
+            continue;
+        }
+        let weather = app.weather_state(widget.id);
+        let media = app.media_state();
+        let ctx = view::CardCtx {
+            now_unix: app.now_unix(),
+            offset_min: app.offset_min,
+            offset_label: app.offset_source.label().to_string(),
+            snapshot: &app.snapshot,
+            cpu_percent: app.cpu_percent,
+            weather: &weather,
+            media: &media,
+            calendar_month_offset: app.calendar_month_offset,
+            edit_mode: app.edit_mode,
+            selected: app.selected == Some(widget.id),
+            hover: app.hover,
+        };
+        view::draw_card(
+            text,
+            &mut p,
+            rect,
+            &widget,
+            &ctx,
+            app.kind,
+            &pal,
+            &mut app.hits,
+        );
+    }
+    p.pop_clip();
+    // Card hits are clipped to the board area exactly like
+    // their drawing; title/toolbar hits (pushed earlier) and
+    // dialog hits (pushed later) are unaffected.
+    app.hits.clip_from(board_hit_mark, area);
+    if max_scroll > 0.0 {
+        // Scrollbar thumb on the board's right edge.
+        let track = Rect::new(w - 9.0, area.y(), 4.0, area.height());
+        p.rounded_rect(track, 2.0, pal.border.with_alpha(120));
+        let thumb_h = (area.height() * area.height() / content_h).max(36.0);
+        let thumb_y = area.y() + (area.height() - thumb_h) * (app.scroll / max_scroll);
+        p.rounded_rect(
+            Rect::new(w - 9.0, thumb_y, 4.0, thumb_h),
+            2.0,
+            CRAB.with_alpha(180),
+        );
+    }
+
+    match app.dialog {
+        Dialog::None => {}
+        Dialog::Add => draw_add_dialog(app, text, &mut p, w, h, &pal),
+        Dialog::Configure(wid) => draw_configure_dialog(app, text, &mut p, w, h, wid, &pal),
+        Dialog::ConfirmRemove(wid) => draw_confirm_dialog(app, text, &mut p, w, h, wid, &pal),
+    }
+
+    let right = if app.demo {
+        "Demo board · live system readout"
+    } else if app.store_path.is_some() {
+        "Board saved to store file"
+    } else {
+        "Not saved: use --store PATH"
+    };
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        right,
+        app.kind,
+        &pal,
+    );
+}
+
+fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
+    let y = TITLE_H + 9.0;
+    let edit_r = Rect::new(BOARD_PAD, y, 118.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        edit_r,
+        if app.edit_mode {
+            "Done editing"
+        } else {
+            "Edit board"
+        },
+        if app.edit_mode {
+            Btn::Accent
+        } else {
+            Btn::Normal
+        },
+        pal,
+        edit_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(edit_r, "edit-toggle");
+    let add_r = Rect::new(BOARD_PAD + 128.0, y, 118.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        add_r,
+        "Add widget",
+        Btn::Normal,
+        pal,
+        add_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(add_r, "add-open");
+    let count = format!(
+        "{} widgets · {} columns",
+        app.board.widgets.len(),
+        BOARD_COLUMNS
+    );
+    text.draw(p, &count, BOARD_PAD + 262.0, y + 22.0, 12.5, pal.muted);
+    if app.demo {
+        let label = "DEMO BOARD";
+        let cw = text.width(label, 11.0) + 18.0;
+        let r = Rect::new(w - BOARD_PAD - cw, y + 6.0, cw, 22.0);
+        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
+        p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
+        text.draw_center(p, label, r.x() + cw / 2.0, y + 21.0, 11.0, CRAB, true);
+    }
+}
+
+/// Dimmed backdrop + opaque dialog panel (dialogs stay opaque
+/// in every theme, Glass included).
+fn dialog_panel(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -> Rect {
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(96));
+    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 5.0),
+        14.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(r, 14.0, pal.paper);
+    p.border(r, 14.0, 1.4, CRAB);
+    r
+}
+
+fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let (dw, dh) = (640.0f32.min(w - 32.0), 592.0f32.min(h - 32.0));
+    let r = dialog_panel(p, w, h, dw, dh, pal);
+    chrome::heading(text, p, "Add a widget", r.x() + 22.0, r.y() + 36.0, pal);
+    text.draw(
+        p,
+        "Data sources are labelled honestly; stubs say so.",
+        r.x() + 22.0,
+        r.y() + 58.0,
+        12.5,
+        pal.muted,
+    );
+    let mut y = r.y() + 72.0;
+    for kind in WidgetKind::ALL {
+        let row = Rect::new(r.x() + 16.0, y, dw - 32.0, 54.0);
+        if row.contains(app.hover) {
+            p.rounded_rect(row, 10.0, pal.chip);
+        }
+        view::draw_icon(
+            p,
+            kind,
+            Point::new(row.x() + 24.0, row.y() + 27.0),
+            CRAB,
+            pal,
+        );
+        text.draw_bold(
+            p,
+            kind.title(),
+            row.x() + 48.0,
+            row.y() + 23.0,
+            14.0,
+            pal.ink,
+        );
+        let desc = text.fit(kind.description(), 12.0, dw - 220.0);
+        text.draw(p, &desc, row.x() + 48.0, row.y() + 42.0, 12.0, pal.muted);
+        let source = text.fit(kind.data_source(), 11.0, 170.0);
+        text.draw_right(
+            p,
+            &source,
+            row.x() + dw - 128.0,
+            row.y() + 23.0,
+            11.0,
+            pal.faint,
+            false,
+        );
+        let add_r = Rect::new(row.x() + dw - 116.0, row.y() + 11.0, 72.0, 32.0);
+        chrome::button(
+            text,
+            p,
+            add_r,
+            "Add",
+            Btn::Accent,
+            pal,
+            add_r.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(add_r, format!("add:{}", kind.id()));
+        y += 58.0;
+    }
+    let close_r = Rect::new(r.x() + dw - 122.0, r.y() + dh - 52.0, 100.0, 36.0);
+    chrome::button(
+        text,
+        p,
+        close_r,
+        "Close",
+        Btn::Normal,
+        pal,
+        close_r.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(close_r, "dialog-close");
+}
+
+fn field_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    field: Field,
+    id: &str,
+    pal: &Pal,
+) {
+    text.draw(p, label, r.x(), r.y() + 14.0, 12.5, pal.muted);
+    let field_r = Rect::new(r.x(), r.y() + 20.0, r.width(), 38.0);
+    let focused = app.focus == Some(field);
+    p.rounded_rect(field_r, 9.0, pal.field);
+    p.border(
+        field_r,
+        9.0,
+        if focused { 1.8 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if value.is_empty() { placeholder } else { value };
+    let shown = text.fit(shown, 14.0, r.width() - 52.0);
+    text.draw(
+        p,
+        &shown,
+        field_r.x() + 12.0,
+        field_r.y() + 24.0,
+        14.0,
+        if value.is_empty() { pal.faint } else { pal.ink },
+    );
+    if focused {
+        let cx = field_r.x() + 14.0 + text.width(&shown, 14.0);
+        p.fill_rect(Rect::new(cx, field_r.y() + 9.0, 2.0, 20.0), CRAB);
+    }
+    app.hits.push(field_r, id);
+}
+
+fn toggle_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    on_label: &str,
+    off_label: &str,
+    on: bool,
+    id: &str,
+    pal: &Pal,
+) {
+    text.draw(p, label, r.x(), r.y() + 20.0, 13.0, pal.ink);
+    let bw = 92.0;
+    for (i, (label2, active)) in [(on_label, on), (off_label, !on)].iter().enumerate() {
+        let br = Rect::new(
+            r.x() + r.width() - bw * 2.0 - 6.0 + i as f32 * (bw + 6.0),
+            r.y(),
+            bw,
+            30.0,
+        );
+        chrome::button(
+            text,
+            p,
+            br,
+            label2,
+            if *active { Btn::Accent } else { Btn::Normal },
+            pal,
+            br.contains(app.hover),
+            12.5,
+        );
+        if !active {
+            app.hits.push(br, id);
+        }
+    }
+}
+
+fn draw_configure_dialog(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    wid: u64,
+    pal: &Pal,
+) {
+    let Some(widget) = app.board.get(wid).cloned() else {
+        return;
+    };
+    let dh: f32 = match widget.kind {
+        WidgetKind::Notes => 500.0,
+        WidgetKind::Clock => 450.0,
+        WidgetKind::Weather => 440.0,
+        _ => 390.0,
+    };
+    let (dw, dh) = (560.0f32.min(w - 32.0), dh.min(h - 32.0));
+    let r = dialog_panel(p, w, h, dw, dh, pal);
+    chrome::heading(
+        text,
+        p,
+        &format!("Configure {}", widget.kind.title()),
+        r.x() + 22.0,
+        r.y() + 36.0,
+        pal,
+    );
+    let source = text.fit(widget.kind.data_source(), 12.0, dw - 44.0);
+    text.draw(p, &source, r.x() + 22.0, r.y() + 58.0, 12.0, pal.muted);
+
+    let inner = Rect::new(r.x() + 22.0, r.y() + 76.0, dw - 44.0, dh - 160.0);
+    let mut y = inner.y();
+    let draft = app.draft.clone();
+    field_row(
+        app,
+        text,
+        p,
+        Rect::new(inner.x(), y, inner.width(), 58.0),
+        "Card title (blank = default)",
+        &draft.title,
+        widget.kind.title(),
+        Field::Title,
+        "field:title",
+        pal,
+    );
+    y += 72.0;
+    match widget.kind {
+        WidgetKind::Clock => {
+            toggle_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width(), 30.0),
+                "Time format",
+                "12-hour",
+                "24-hour",
+                draft.hour12,
+                "toggle:hour12",
+                pal,
+            );
+            y += 44.0;
+            toggle_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width(), 30.0),
+                "Seconds",
+                "Show",
+                "Hide",
+                draft.show_seconds,
+                "toggle:seconds",
+                pal,
+            );
+            y += 44.0;
+            let note = format!(
+                "Offset {} ({}). Fixed offset: daylight saving is not applied.",
+                crabby_widgets::format_offset(app.offset_min),
+                app.offset_source.label()
+            );
+            for line in text.wrap(&note, 12.0, inner.width(), 2) {
+                text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
+                y += 17.0;
+            }
+        }
+        WidgetKind::Weather => {
+            field_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width(), 58.0),
+                "Place",
+                &draft.location,
+                "City, region",
+                Field::Location,
+                "field:location",
+                pal,
+            );
+            y += 72.0;
+            toggle_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width(), 30.0),
+                "Units",
+                "Celsius",
+                "Fahrenheit",
+                draft.units_celsius,
+                "toggle:celsius",
+                pal,
+            );
+            y += 52.0;
+            for line in text.wrap(
+                "No weather provider is connected yet, so no forecast is shown. \
+                 The place and units are stored for when one is.",
+                12.0,
+                inner.width(),
+                3,
+            ) {
+                text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
+                y += 17.0;
+            }
+        }
+        WidgetKind::Notes => {
+            field_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width(), 58.0),
+                "Note",
+                &draft.note,
+                "A short note for this card",
+                Field::Note,
+                "field:note",
+                pal,
+            );
+            y += 72.0;
+            // To-do entry + add button.
+            let todo_value = app.draft_todo.clone();
+            field_row(
+                app,
+                text,
+                p,
+                Rect::new(inner.x(), y, inner.width() - 104.0, 58.0),
+                "New to-do",
+                &todo_value,
+                "What needs doing?",
+                Field::Todo,
+                "field:todo",
+                pal,
+            );
+            let add_r = Rect::new(inner.x() + inner.width() - 92.0, y + 20.0, 92.0, 38.0);
+            chrome::button(
+                text,
+                p,
+                add_r,
+                "Add to-do",
+                Btn::Normal,
+                pal,
+                add_r.contains(app.hover),
+                12.5,
+            );
+            app.hits.push(add_r, "todo-add");
+            y += 74.0;
+            let summary = format!(
+                "{} to-dos on this card ({} done). Tick them on the board.",
+                draft.todos.len(),
+                draft.todos.iter().filter(|t| t.done).count()
+            );
+            text.draw(p, &summary, inner.x(), y + 14.0, 12.0, pal.muted);
+        }
+        WidgetKind::Media => {
+            for line in text.wrap(
+                "No system media session is connected yet (MPRIS on Linux, \
+                 SMTC on Windows, MediaRemote on macOS). The card shows a \
+                 not-connected state and disabled controls until then.",
+                12.0,
+                inner.width(),
+                4,
+            ) {
+                text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
+                y += 17.0;
+            }
+        }
+        _ => {
+            let note = match widget.kind {
+                WidgetKind::System => {
+                    "Read live from /proc on Linux (CPU, memory, load, uptime). \
+                     Nothing to configure yet."
+                }
+                WidgetKind::Battery => {
+                    "Read live from /sys/class/power_supply on Linux. \
+                     Nothing to configure yet."
+                }
+                WidgetKind::Network => {
+                    "Read live from /proc/net/dev on Linux; totals since boot. \
+                     Nothing to configure yet."
+                }
+                _ => "Nothing to configure yet.",
+            };
+            for line in text.wrap(note, 12.0, inner.width(), 3) {
+                text.draw(p, &line, inner.x(), y + 14.0, 12.0, pal.muted);
+                y += 17.0;
+            }
+        }
+    }
+
+    let save_r = Rect::new(r.x() + dw - 242.0, r.y() + dh - 58.0, 104.0, 38.0);
+    chrome::button(
+        text,
+        p,
+        save_r,
+        "Save",
+        Btn::Accent,
+        pal,
+        save_r.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(save_r, "config-save");
+    let cancel_r = Rect::new(r.x() + dw - 126.0, r.y() + dh - 58.0, 104.0, 38.0);
+    chrome::button(
+        text,
+        p,
+        cancel_r,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel_r.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(cancel_r, "dialog-close");
+}
+
+fn draw_confirm_dialog(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    wid: u64,
+    pal: &Pal,
+) {
+    let (dw, dh) = (480.0f32.min(w - 32.0), 220.0);
+    let r = dialog_panel(p, w, h, dw, dh, pal);
+    let title = app
+        .board
+        .get(wid)
+        .map(|widget| widget.display_title().to_string())
+        .unwrap_or_else(|| "widget".into());
+    chrome::heading(text, p, "Remove widget?", r.x() + 22.0, r.y() + 38.0, pal);
+    let body = format!(
+        "Remove the {title} widget from the board? Its configuration \
+         (including any notes and to-dos) goes with it. You can add \
+         a fresh one from Add widget."
+    );
+    for (i, line) in text.wrap(&body, 13.0, dw - 44.0, 4).iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            r.x() + 22.0,
+            r.y() + 68.0 + i as f32 * 18.0,
+            13.0,
+            pal.muted,
+        );
+    }
+    let remove_r = Rect::new(r.x() + dw - 242.0, r.y() + dh - 58.0, 104.0, 38.0);
+    chrome::button(
+        text,
+        p,
+        remove_r,
+        "Remove",
+        Btn::Danger,
+        pal,
+        remove_r.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(remove_r, "confirm-remove");
+    let cancel_r = Rect::new(r.x() + dw - 126.0, r.y() + dh - 58.0, 104.0, 38.0);
+    chrome::button(
+        text,
+        p,
+        cancel_r,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel_r.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(cancel_r, "dialog-close");
+}
+
+// ---------- args + main ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    demo: bool,
+    help: bool,
+    edit: bool,
+    view: Option<String>,
+    store: Option<PathBuf>,
+    offset_min: Option<i32>,
+    now: Option<i64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        demo: false,
+        help: false,
+        edit: false,
+        view: None,
+        store: None,
+        offset_min: None,
+        now: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--edit" => a.edit = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--view" => {
+                let v = value(&mut it, "--view")?;
+                match v.as_str() {
+                    "board" | "add" | "configure" | "confirm" => a.view = Some(v),
+                    _ => return Err(format!("unknown view {v:?}")),
+                }
+            }
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--offset-min" => {
+                let v = value(&mut it, "--offset-min")?;
+                a.offset_min = Some(
+                    v.parse()
+                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
+                );
+            }
+            "--now" => {
+                let v = value(&mut it, "--now")?;
+                a.now = Some(
+                    v.parse()
+                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
+                );
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Widgets — widget board/dashboard
+
+Usage: crabby-widgets [--theme light|dark|glass] [--demo]
+                      [--store PATH] [--offset-min N] [--now UNIX]
+                      [--edit] [--view board|add|configure|confirm]
+                      [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_WIDGETS_THEME works too)
+  --demo           Frozen demo clock with seeded notes (labelled);
+                   system/battery/network readouts stay live
+  --store <path>   Persist the board as JSON to this local file
+                   (env CRABBY_WIDGETS_STORE works too)
+  --offset-min <n> Local UTC offset in minutes (default: env
+                   CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
+  --now <unix>     Freeze the clock at this Unix time (QA)
+  --edit           Start in edit mode (move/resize/remove controls)
+  --view <name>    Start on board, the add picker, a configure
+                   dialog, or a remove confirmation (QA)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (demo state; env CRABBY_WIDGETS_RENDER too)
+  --help           This text
+
+Honest limits: weather and media have no provider/session
+backend connected yet and show a not-connected state rather
+than invented data. System, battery and network readouts are
+real on Linux (/proc, /sys) and labelled unavailable
+elsewhere. Times use a fixed UTC offset (no DST database).
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_WIDGETS_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_WIDGETS_RENDER").ok());
+    let demo = args.demo || render.is_some();
+    let (offset_min, offset_source) = match args.offset_min {
+        Some(n) => (n, OffsetSource::Explicit),
+        None if demo => (-300, OffsetSource::Explicit),
+        None => discover_offset_min(),
+    };
+    let store = if demo {
+        None
+    } else {
+        args.store
+            .clone()
+            .or_else(|| std::env::var_os("CRABBY_WIDGETS_STORE").map(PathBuf::from))
+    };
+    let mut app = App::new(kind, demo, offset_min, offset_source, store, args.now);
+    if args.edit {
+        app.edit_mode = true;
+    }
+    match args.view.as_deref() {
+        Some("add") => app.dialog = Dialog::Add,
+        Some("configure") => {
+            // Configure the weather widget: it exercises place,
+            // units and the honest not-connected note.
+            if let Some(w) = app
+                .board
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::Weather)
+                .map(|w| w.id)
+            {
+                app.open_configure(w);
+            }
+        }
+        Some("confirm") => {
+            if let Some(w) = app
+                .board
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::Media)
+                .map(|w| w.id)
+            {
+                app.dialog = Dialog::ConfirmRemove(w);
+            }
+        }
+        _ => {}
+    }
+    let text = Text::load();
+
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 880u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Widgets".into(),
+        width: 1220,
+        height: 840,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-widgets: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    let mut last_second = app.now_unix();
+    loop {
+        match window.next_event(Duration::from_millis(200)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+                dirty = true;
+            }
+            Some(Event::Wheel { delta_y, .. }) => {
+                if app.dialog == Dialog::None {
+                    app.scroll = (app.scroll + delta_y * 48.0).max(0.0);
+                    dirty = true;
+                }
+            }
+            Some(Event::Text(s)) => {
+                if app.dialog != Dialog::None && app.focus.is_some() {
+                    app.type_text(&s);
+                    dirty = true;
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => {
+                match key {
+                    PKey::Backspace if app.focus.is_some() => app.backspace(),
+                    PKey::Enter if app.focus == Some(Field::Todo) => {
+                        app.activate("todo-add");
+                    }
+                    PKey::Enter if matches!(app.dialog, Dialog::Configure(_)) => {
+                        app.save_draft();
+                    }
+                    PKey::Escape => {
+                        if app.dialog != Dialog::None {
+                            app.dialog = Dialog::None;
+                            app.focus = None;
+                        } else if app.edit_mode {
+                            app.edit_mode = false;
+                        }
+                    }
+                    PKey::Char(c) if app.dialog == Dialog::None && app.focus.is_none() => match c {
+                        'e' | 'E' => app.activate("edit-toggle"),
+                        'a' | 'A' => app.activate("add-open"),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        if app.tick() {
+            dirty = true;
+        }
+        // Clock seconds change with time.
+        let second = app.now_unix();
+        if second != last_second {
+            last_second = second;
+            dirty = true;
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+    app.persist();
+}

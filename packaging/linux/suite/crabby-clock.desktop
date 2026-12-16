@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Clock
+GenericName=Clock
+Comment=World clock, stopwatch, timers and alarms
+Exec=crabby-clock
+Icon=crabby-clock
+Terminal=false
+Categories=Utility;
+Keywords=crabby;time;timer;alarm;stopwatch;countdown;world;clock;
+StartupNotify=true

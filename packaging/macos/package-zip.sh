@@ -1,49 +1,82 @@
 #!/bin/sh
-# Package the macOS distribution zip: CrabbyFiles.app +
+# Package the macOS distribution zip: CrabbyFiles.app (plus, with
+# --suite, one .app per selected Crabby suite app) +
 # INSTALL-MACOS.md + LICENSE, and print its SHA-256 line in
 # SHA256SUMS.txt format for the GitHub release.
 #
 # Usage:
 #   packaging/macos/package-zip.sh [path-to-binary] [arch]
+#   packaging/macos/package-zip.sh --suite[=full|all|apps|tools|shell]
+#                                  [path-to-binary] [arch]
+#   packaging/macos/package-zip.sh --apps=terminal,text-editor
+#                                  [path-to-binary] [arch]
 #
 # Defaults: target/release/crabbyfiles, arch from `uname -m`
 # (arm64 on Apple Silicon / macos CI runners, x86_64 on Intel).
-# The binary may be a native build or the crabbyfiles-macos CI
+# Suite binaries are looked up beside the core binary. The
+# binary may be a native build or the crabbyfiles-macos CI
 # artifact repackaged from Linux. Output:
-#   dist/crabbyfiles-macos-<arch>.zip
-# Unsigned/unnotarized until Developer ID signing exists.
+#   dist/crabbyfiles-macos-<arch>.zip        (core only)
+#   dist/crabby-suite-macos-<arch>.zip       (--suite/--apps)
+# Unsigned/unnotarized until Developer ID signing exists; there
+# is no .pkg installer with a component-choice page yet, users
+# drag the bundles they want to /Applications.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-BIN=${1:-"$ROOT/target/release/crabbyfiles"}
-ARCH=${2:-$(uname -m)}
+BIN="" ARCH="" SUITE_ARG=""
+for arg in "$@"; do
+    case "$arg" in
+        --suite|--suite=full) SUITE_ARG=--suite ;;
+        --suite=all|--suite=apps|--suite=tools|--suite=shell)
+            SUITE_ARG=$arg ;;
+        --apps=*) SUITE_ARG=$arg ;;
+        --help|-h) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
+        *) if [ -z "$BIN" ]; then BIN=$arg
+           elif [ -z "$ARCH" ]; then ARCH=$arg
+           else echo "error: unexpected argument $arg" >&2; exit 1; fi ;;
+    esac
+done
+BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
+ARCH=${ARCH:-$(uname -m)}
 case "$ARCH" in
     arm64|x86_64) ;;
     *) echo "unsupported arch: $ARCH (expected arm64 or x86_64; pass it explicitly when repackaging a CI binary)" >&2; exit 1 ;;
 esac
+if [ -n "$SUITE_ARG" ]; then
+    NAME="crabby-suite-macos-$ARCH"
+else
+    NAME="crabbyfiles-macos-$ARCH"
+fi
 DIST="$ROOT/dist"
-STAGE="$DIST/crabbyfiles-macos-$ARCH"
+STAGE="$DIST/$NAME"
 
 command -v zip >/dev/null 2>&1 || { echo "zip not found in PATH" >&2; exit 1; }
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-"$ROOT/packaging/macos/make-app.sh" "$BIN" "$STAGE"
+if [ -n "$SUITE_ARG" ]; then
+    "$ROOT/packaging/macos/make-app.sh" "$SUITE_ARG" \
+        --bin-dir="$(dirname "$BIN")" --out="$STAGE" "$BIN"
+else
+    "$ROOT/packaging/macos/make-app.sh" "$BIN" "$STAGE"
+fi
 cp "$ROOT/packaging/macos/INSTALL-MACOS.md" "$STAGE/"
 cp "$ROOT/LICENSE" "$STAGE/"
 
 chmod -R a+rX "$STAGE"
-ZIP="$DIST/crabbyfiles-macos-$ARCH.zip"
+ZIP="$DIST/$NAME.zip"
 rm -f "$ZIP"
-# -X: no extra host attributes; unix exec bit on the app binary
+# -X: no extra host attributes; unix exec bit on the app binaries
 # is stored in the entry permissions and restored by unzip/Finder.
-(cd "$STAGE" && zip -qrX "$ZIP" CrabbyFiles.app INSTALL-MACOS.md LICENSE)
+(cd "$STAGE" && zip -qrX "$ZIP" ./*.app INSTALL-MACOS.md LICENSE)
 rm -rf "$STAGE"
 
 echo "Wrote $ZIP"
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$DIST" && sha256sum "crabbyfiles-macos-$ARCH.zip")
+    (cd "$DIST" && sha256sum "$NAME.zip")
 elif command -v shasum >/dev/null 2>&1; then
-    (cd "$DIST" && shasum -a 256 "crabbyfiles-macos-$ARCH.zip")
+    (cd "$DIST" && shasum -a 256 "$NAME.zip")
 fi
 echo "Add that line to the release SHA256SUMS.txt."

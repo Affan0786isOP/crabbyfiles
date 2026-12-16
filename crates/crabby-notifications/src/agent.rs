@@ -1,0 +1,547 @@
+//! Semantic agent API: a UI-free facade over the notification
+//! center for agents and automation, following the suite
+//! pattern (crabby-clock / crabby-services): explicit
+//! permissions, confirmation for destructive control, and an
+//! audit entry for every attempt, allowed or refused.
+//!
+//! Unlike per-app posting (default-allow, OS convention), the
+//! agent API is **deny-by-default**: every capability starts
+//! off and must be granted explicitly. Reading notification
+//! bodies is itself a capability, because bodies can contain
+//! message previews and sign-in alerts.
+//!
+//! Library facade only, not a network service; see README.
+
+use crate::model::{Center, FocusMode, HistoryEntry, Notification};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentPermissions {
+    pub can_read: bool,
+    pub can_dismiss: bool,
+    pub can_snooze: bool,
+    pub can_invoke_actions: bool,
+    pub can_manage_focus: bool,
+    pub can_manage_permissions: bool,
+    /// Destructive calls (clear all, invoke action, permission
+    /// changes) need `confirmed: true` from the caller.
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    /// Deny-by-default: nothing is granted implicitly.
+    fn default() -> Self {
+        Self {
+            can_read: false,
+            can_dismiss: false,
+            can_snooze: false,
+            can_invoke_actions: false,
+            can_manage_focus: false,
+            can_manage_permissions: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+impl AgentPermissions {
+    pub fn read_only() -> Self {
+        Self {
+            can_read: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+/// Counts an agent can act on without reading bodies. Still
+/// gated by `can_read`: even counts leak activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub live: usize,
+    pub unread: usize,
+    pub snoozed: usize,
+    pub critical: usize,
+    pub history: usize,
+    pub focus: FocusMode,
+}
+
+pub struct AgentApi {
+    pub center: Center,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(center: Center, permissions: AgentPermissions) -> Self {
+        Self {
+            center,
+            permissions,
+            audit: Vec::new(),
+        }
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn gate_read(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read notifications".into());
+        }
+        Ok(())
+    }
+
+    fn gate(
+        &mut self,
+        action: &str,
+        granted: bool,
+        capability: &str,
+        destructive: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        if !granted {
+            self.log(
+                now,
+                action,
+                format!("refused: no {capability} permission"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "permission denied: agent may not {capability} notifications"
+            ));
+        }
+        if destructive && self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    pub fn list(&mut self, now: i64) -> Result<&[Notification], String> {
+        self.gate_read("list", now)?;
+        Ok(self.center.items())
+    }
+
+    pub fn search(&mut self, query: &str, now: i64) -> Result<Vec<&Notification>, String> {
+        self.gate_read("search", now)?;
+        Ok(self.center.search(query))
+    }
+
+    pub fn history(&mut self, now: i64) -> Result<&[HistoryEntry], String> {
+        self.gate_read("history", now)?;
+        Ok(self.center.history())
+    }
+
+    pub fn summary(&mut self, now: i64) -> Result<Summary, String> {
+        self.gate_read("summary", now)?;
+        Ok(Summary {
+            live: self.center.items().len(),
+            unread: self.center.unread(now),
+            snoozed: self.center.snoozed_count(now),
+            critical: self.center.critical_count(),
+            history: self.center.history().len(),
+            focus: self.center.effective_focus(),
+        })
+    }
+
+    pub fn dismiss(&mut self, id: u64, now: i64) -> Result<bool, String> {
+        self.gate(
+            "dismiss",
+            self.permissions.can_dismiss,
+            "dismiss",
+            false,
+            false,
+            now,
+        )?;
+        let ok = self.center.dismiss(id, now);
+        self.log(
+            now,
+            "dismiss",
+            format!("id {id}: {}", if ok { "dismissed" } else { "not found" }),
+            ok,
+            "closed item is in history",
+        );
+        Ok(ok)
+    }
+
+    pub fn snooze(&mut self, id: u64, minutes: i64, now: i64) -> Result<i64, String> {
+        self.gate(
+            "snooze",
+            self.permissions.can_snooze,
+            "snooze",
+            false,
+            false,
+            now,
+        )?;
+        match self.center.snooze(id, minutes, now) {
+            Ok(until) => {
+                self.log(
+                    now,
+                    "snooze",
+                    format!("id {id} for {minutes}m"),
+                    true,
+                    "wakes automatically",
+                );
+                Ok(until)
+            }
+            Err(e) => {
+                self.log(now, "snooze", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Invoking an action can trigger app behavior (open, reply,
+    /// approve), so it is destructive-class: confirmation-gated.
+    pub fn invoke_action(
+        &mut self,
+        id: u64,
+        action_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate(
+            "invoke_action",
+            self.permissions.can_invoke_actions,
+            "invoke actions on",
+            true,
+            confirmed,
+            now,
+        )?;
+        match self.center.invoke_action(id, action_id, now) {
+            Ok(action) => {
+                self.log(
+                    now,
+                    "invoke_action",
+                    format!("id {id} action {:?}", action.id),
+                    true,
+                    "app-side effect cannot be undone here",
+                );
+                Ok(action.label)
+            }
+            Err(e) => {
+                self.log(now, "invoke_action", e.clone(), false, "no state changed");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn clear_all(
+        &mut self,
+        include_critical: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate(
+            "clear_all",
+            self.permissions.can_dismiss,
+            "dismiss",
+            true,
+            confirmed,
+            now,
+        )?;
+        let n = self.center.clear_all(now, include_critical);
+        self.log(
+            now,
+            "clear_all",
+            format!("cleared {n} (include_critical={include_critical})"),
+            true,
+            "closed items are in history",
+        );
+        Ok(n)
+    }
+
+    pub fn set_focus(&mut self, mode: FocusMode, now: i64) -> Result<(), String> {
+        self.gate(
+            "set_focus",
+            self.permissions.can_manage_focus,
+            "change focus mode for",
+            false,
+            false,
+            now,
+        )?;
+        self.center.focus = mode;
+        self.log(
+            now,
+            "set_focus",
+            format!("focus = {}", mode.label()),
+            true,
+            "set focus back to Off",
+        );
+        Ok(())
+    }
+
+    /// Change one per-app permission field:
+    /// `allowed`, `banners`, `allow_in_focus`, `keep_history`.
+    pub fn set_app_permission(
+        &mut self,
+        app_id: &str,
+        app_name: &str,
+        field: &str,
+        value: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate(
+            "set_app_permission",
+            self.permissions.can_manage_permissions,
+            "manage app permissions for",
+            true,
+            confirmed,
+            now,
+        )?;
+        let perm = self.center.permission_mut(app_id, app_name);
+        match field {
+            "allowed" => perm.allowed = value,
+            "banners" => perm.banners = value,
+            "allow_in_focus" => perm.allow_in_focus = value,
+            "keep_history" => perm.keep_history = value,
+            other => {
+                let e = format!("unknown permission field {other:?}");
+                self.log(
+                    now,
+                    "set_app_permission",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        }
+        self.log(
+            now,
+            "set_app_permission",
+            format!("{app_id} {field} = {value}"),
+            true,
+            "toggle the same field back",
+        );
+        Ok(())
+    }
+
+    /// Capability catalog for agent discovery, with honest
+    /// allowed/reason per action under current permissions.
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let p = &self.permissions;
+        let reason = |granted: bool, what: &str| -> String {
+            if granted {
+                "allowed".into()
+            } else {
+                format!("permission denied: agent may not {what}")
+            }
+        };
+        let confirm_reason = |granted: bool, what: &str| -> String {
+            if !granted {
+                format!("permission denied: agent may not {what}")
+            } else if p.require_confirmation {
+                "allowed with explicit confirmation".into()
+            } else {
+                "allowed".into()
+            }
+        };
+        vec![
+            ActionInfo {
+                name: "list",
+                description: "List live notifications (app, title, body, urgency, actions)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "summary",
+                description: "Live/unread/snoozed/critical counts and focus mode",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "history",
+                description: "Closed notifications with close reasons",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
+                name: "dismiss",
+                description: "Dismiss one notification by id into history",
+                allowed: p.can_dismiss,
+                requires_confirmation: false,
+                reason: reason(p.can_dismiss, "dismiss notifications"),
+            },
+            ActionInfo {
+                name: "snooze",
+                description: "Snooze one notification for N minutes",
+                allowed: p.can_snooze,
+                requires_confirmation: false,
+                reason: reason(p.can_snooze, "snooze notifications"),
+            },
+            ActionInfo {
+                name: "invoke_action",
+                description: "Invoke a notification action (may trigger app behavior)",
+                allowed: p.can_invoke_actions,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_invoke_actions, "invoke actions"),
+            },
+            ActionInfo {
+                name: "clear_all",
+                description: "Clear all live notifications (critical spared unless asked)",
+                allowed: p.can_dismiss,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_dismiss, "dismiss notifications"),
+            },
+            ActionInfo {
+                name: "set_focus",
+                description: "Set focus mode: off, do not disturb, or focus",
+                allowed: p.can_manage_focus,
+                requires_confirmation: false,
+                reason: reason(p.can_manage_focus, "change focus mode"),
+            },
+            ActionInfo {
+                name: "set_app_permission",
+                description: "Toggle per-app allowed/banners/allow_in_focus/keep_history",
+                allowed: p.can_manage_permissions,
+                requires_confirmation: p.require_confirmation,
+                reason: confirm_reason(p.can_manage_permissions, "manage app permissions"),
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{seed_demo, NewNotification};
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn seeded(perms: AgentPermissions) -> AgentApi {
+        let mut center = Center::default();
+        seed_demo(&mut center, NOW);
+        AgentApi::new(center, perms)
+    }
+
+    #[test]
+    fn deny_by_default_everything_refused_and_audited() {
+        let mut api = seeded(AgentPermissions::default());
+        assert!(api.list(NOW).is_err());
+        assert!(api.summary(NOW).is_err());
+        assert!(api.dismiss(1, NOW).is_err());
+        assert!(api.snooze(1, 15, NOW).is_err());
+        assert!(api.invoke_action(1, "open", true, NOW).is_err());
+        assert!(api.clear_all(true, true, NOW).is_err());
+        assert!(api.set_focus(FocusMode::DoNotDisturb, NOW).is_err());
+        assert!(api
+            .set_app_permission("mail", "Mail", "allowed", false, true, NOW)
+            .is_err());
+        assert_eq!(api.audit().len(), 8);
+        assert!(api.audit().iter().all(|a| !a.ok));
+        assert!(api.actions().iter().all(|a| !a.allowed));
+        // Nothing changed.
+        assert_eq!(api.center.items().len(), 7);
+    }
+
+    #[test]
+    fn read_only_can_list_but_not_control() {
+        let mut api = seeded(AgentPermissions::read_only());
+        assert_eq!(api.list(NOW).unwrap().len(), 7);
+        let s = api.summary(NOW).unwrap();
+        assert_eq!(s.critical, 1);
+        assert!(api.dismiss(1, NOW).is_err());
+    }
+
+    #[test]
+    fn destructive_needs_confirmation() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_dismiss: true,
+            can_invoke_actions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = seeded(perms);
+        assert!(api.clear_all(false, false, NOW).is_err());
+        assert_eq!(api.center.items().len(), 7);
+        let cleared = api.clear_all(false, true, NOW).unwrap();
+        assert_eq!(cleared, 6); // critical spared
+        assert_eq!(api.center.items().len(), 1);
+    }
+
+    #[test]
+    fn invoke_action_flow() {
+        let perms = AgentPermissions {
+            can_invoke_actions: true,
+            ..AgentPermissions::default()
+        };
+        let mut center = Center::default();
+        let id = center
+            .post(
+                NewNotification::new("mail", "Mail", "Hi", "body").action("open", "Open"),
+                NOW,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let mut api = AgentApi::new(center, perms);
+        assert!(api.invoke_action(id, "open", false, NOW).is_err());
+        assert_eq!(api.invoke_action(id, "open", true, NOW).unwrap(), "Open");
+        assert!(api.center.items().is_empty());
+        assert!(api.audit().iter().any(|a| a.ok));
+    }
+
+    #[test]
+    fn focus_and_permission_management() {
+        let perms = AgentPermissions {
+            can_manage_focus: true,
+            can_manage_permissions: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = seeded(perms);
+        api.set_focus(FocusMode::DoNotDisturb, NOW).unwrap();
+        assert_eq!(api.center.focus, FocusMode::DoNotDisturb);
+        assert!(api
+            .set_app_permission("crabby-mail", "Crabby Mail", "bogus", true, true, NOW)
+            .is_err());
+        api.set_app_permission("crabby-mail", "Crabby Mail", "banners", false, true, NOW)
+            .unwrap();
+        assert!(!api.center.permission("crabby-mail").unwrap().banners);
+    }
+}

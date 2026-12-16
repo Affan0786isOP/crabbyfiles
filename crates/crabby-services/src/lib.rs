@@ -10,10 +10,14 @@
 //! - Linux SysV init: fallback listing from `/etc/init.d` when systemd
 //!   is unavailable; start/stop/restart via `service`, enable/disable
 //!   honestly reported as unsupported here.
-//! - Windows SCM and macOS launchd: parsers for `sc.exe query` and
-//!   `launchctl list` output exist and are tested, but enumeration and
-//!   control are cfg stubs that say so instead of faking data. Wiring
-//!   them to the SCM / launchd APIs is the integration step.
+//! - Windows SCM: real enumeration/control via direct advapi32 FFI
+//!   (`EnumServicesStatusExW`, `QueryServiceConfigW`, `StartServiceW`,
+//!   `ControlService`, `ChangeServiceConfigW`; see `winmac` module).
+//! - macOS launchd: real enumeration/control via `launchctl`
+//!   (`list` / `print` / `kickstart` / `kill` / `enable` / `disable`).
+//!   Both are cross-checked for windows-gnu / macos-arm64 and their
+//!   parsers are fixture-tested, but neither has been run on real
+//!   Windows/macOS hardware yet — OS errors surface verbatim.
 //!
 //! Control actions are never executed silently: callers go through
 //! [`ConfirmationGate`] (GUI dialog) or the agent API's
@@ -23,6 +27,12 @@
 //! This crate never runs `sudo`/`pkexec` itself.
 
 use std::collections::HashMap;
+
+mod winmac;
+pub use winmac::{
+    launchd_state, parse_launchctl_print, parse_sc_qc, sc_state_from_code, sc_state_name,
+    startup_from_sc_start_type, LaunchdPrint, ScConfig,
+};
 
 // ---------- model ----------
 
@@ -374,7 +384,7 @@ pub fn services_from_initd(names: &[String]) -> Vec<Service> {
         .collect()
 }
 
-// ---------- Windows SCM / launchd parsers (execution stubbed) ----------
+// ---------- Windows SCM / launchd text parsers (see winmac for execution) ----------
 
 /// Parse `sc.exe query type= service state= all` blocks:
 /// SERVICE_NAME / DISPLAY_NAME / STATE : 4  RUNNING ...
@@ -695,7 +705,8 @@ pub fn describe_action_error(action: Action, id: &str, stderr: &str) -> String {
 }
 
 /// Execute a control action on the native backend. Linux/systemd and
-/// SysV are real; Windows/macOS return an explicit stub error.
+/// SysV are real; Windows goes through the SCM FFI and macOS through
+/// `launchctl` (both unverified on hardware yet, errors verbatim).
 pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, String> {
     validate_service_id(id)?;
     #[cfg(target_os = "linux")]
@@ -725,12 +736,31 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
             ))
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        let _ = (backend, action);
+        if backend != Backend::WindowsScm {
+            return Err(format!(
+                "{} control is not available on Windows; no change was made to {id}",
+                backend.label()
+            ));
+        }
+        winmac::run_action_scm(action, id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if backend != Backend::Launchd {
+            return Err(format!(
+                "{} control is not available on macOS; no change was made to {id}",
+                backend.label()
+            ));
+        }
+        winmac::run_action_launchd(action, id)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = action;
         Err(format!(
-            "{} control is not wired up in this build yet (parser ready, API binding pending); \
-             no change was made to {id}",
+            "{} control is not wired up on this platform; no change was made to {id}",
             backend.label()
         ))
     }
@@ -793,6 +823,22 @@ impl ConfirmationGate {
         self.pending.take()
     }
 
+    /// Audit a control attempt that never executed (permission
+    /// denied, or confirmation not given), so the trail covers
+    /// refusals as well as executions.
+    pub fn record_refusal(&mut self, action: Action, service_id: &str, outcome: &str) {
+        self.next_seq += 1;
+        self.audit.push(AuditEntry {
+            seq: self.next_seq,
+            action,
+            service_id: service_id.to_string(),
+            command: String::new(),
+            outcome: outcome.to_string(),
+            ok: false,
+            undo_note: action.undo_note(service_id),
+        });
+    }
+
     /// Confirm and execute with the supplied runner (real:
     /// [`run_action`]; tests: a fake). Audits either way.
     pub fn confirm_with<F>(&mut self, runner: F) -> Result<String, String>
@@ -836,8 +882,9 @@ pub struct Discovery {
 }
 
 /// List services on this machine. Linux: systemd first, `/etc/init.d`
-/// fallback. Windows/macOS: explicit stub (empty list + note) until
-/// the SCM/launchd bindings land; parsers above are ready for them.
+/// fallback. Windows: SCM enumeration via FFI. macOS: `launchctl list`.
+/// A backend failure yields an empty list plus the OS error in
+/// `source_note` — never invented services.
 pub fn discover() -> Discovery {
     #[cfg(target_os = "linux")]
     {
@@ -899,22 +946,55 @@ pub fn discover() -> Discovery {
             source_note: note,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        match winmac::discover_scm() {
+            Ok(services) => Discovery {
+                services,
+                backend: Backend::WindowsScm,
+                source_note:
+                    "Windows Service Control Manager via advapi32 FFI (unverified on hardware)"
+                        .into(),
+            },
+            Err(e) => Discovery {
+                services: Vec::new(),
+                backend: Backend::WindowsScm,
+                source_note: format!("SCM enumeration failed: {e}"),
+            },
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match winmac::discover_launchd() {
+            Ok(services) => Discovery {
+                services,
+                backend: Backend::Launchd,
+                source_note: "macOS launchd via launchctl list (unverified on hardware)".into(),
+            },
+            Err(e) => Discovery {
+                services: Vec::new(),
+                backend: Backend::Launchd,
+                source_note: format!("launchctl enumeration failed: {e}"),
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let backend = Backend::native();
         Discovery {
             services: Vec::new(),
             backend,
             source_note: format!(
-                "{} enumeration is not wired up in this build yet (output parser ready, API binding pending)",
+                "{} enumeration is not wired up on this platform",
                 backend.label()
             ),
         }
     }
 }
 
-/// Detail for one service. Linux/systemd is real; other backends
-/// return an honest stub error.
+/// Detail for one service. Linux/systemd, Windows SCM (FFI) and
+/// macOS launchd (`launchctl print`) are real; mismatched backends
+/// return an honest error.
 pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, String> {
     validate_service_id(id)?;
     #[cfg(target_os = "linux")]
@@ -938,7 +1018,27 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
         }
         Ok(parse_systemctl_show(&String::from_utf8_lossy(&out.stdout)))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if backend != Backend::WindowsScm {
+            return Err(format!(
+                "detail view is only available for SCM services on Windows, not {}",
+                backend.label()
+            ));
+        }
+        winmac::scm_detail(id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if backend != Backend::Launchd {
+            return Err(format!(
+                "detail view is only available for launchd jobs on macOS, not {}",
+                backend.label()
+            ));
+        }
+        winmac::launchd_detail(id)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = backend;
         Err("detail view is not wired up on this platform yet".into())
@@ -967,7 +1067,15 @@ pub fn is_elevated() -> bool {
             .map(|uid| uid == 0)
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        winmac::is_elevated_windows()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        winmac::is_elevated_macos()
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         false
     }
@@ -1116,11 +1224,15 @@ impl AgentApi {
         F: FnOnce(Action, &str) -> Result<String, String>,
     {
         if !self.permissions.can_control {
+            self.gate
+                .record_refusal(action, id, "permission denied: agent has read-only access");
             return Err("permission denied: agent has read-only access".into());
         }
         let svc = self.get(id)?;
         let pending = self.gate.request(&svc, action)?;
         if self.permissions.require_confirmation && !confirmed {
+            self.gate
+                .record_refusal(action, id, "confirmation required: not executed");
             return Err(format!(
                 "confirmation required: {} (command: {}; {})",
                 pending.consequence, pending.command, pending.undo_note
@@ -1560,6 +1672,9 @@ autovt@.service alias -
         assert!(api
             .request_action_with("cron.service", Action::Stop, true, |_, _| Ok("x".into()))
             .is_err());
+        // The refusal itself is audited.
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
 
         // Control granted, confirmation still required.
         let perms = AgentPermissions {
@@ -1578,18 +1693,19 @@ autovt@.service alias -
             })
             .unwrap_err();
         assert!(err.contains("confirmation required"), "{err}");
-        assert!(
-            api.audit().is_empty(),
-            "unconfirmed request is not an execution"
-        );
+        // Unconfirmed request is audited as a refusal, not executed.
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        assert!(api.audit()[0].outcome.contains("confirmation"));
         let ok = api
             .request_action_with("cron.service", Action::Stop, true, |a, id| {
                 Ok(format!("{} {id} done", a.verb()))
             })
             .unwrap();
         assert_eq!(ok, "stop cron.service done");
-        assert_eq!(api.audit().len(), 1);
-        assert!(api.audit()[0].undo_note.contains("start cron.service"));
+        assert_eq!(api.audit().len(), 2);
+        assert!(api.audit()[1].ok);
+        assert!(api.audit()[1].undo_note.contains("start cron.service"));
     }
 
     #[test]

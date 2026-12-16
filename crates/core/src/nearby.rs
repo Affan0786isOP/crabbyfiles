@@ -3,31 +3,60 @@
 //! Layers: device identity, mDNS/DNS-SD discovery packets (pure encode/decode),
 //! PIN pairing, and an encrypted TCP transfer.
 //!
-//! Transport security (protocol v2): a Noise-style `XXpsk0` handshake
-//! (`Noise_XXpsk0_25519_ChaChaPoly_SHA256` symmetric state, our own framing)
-//! using foundation's X25519, ChaCha20-Poly1305, HMAC/HKDF-SHA256 and
-//! SHA-256. Both sides prove possession of a long-term static X25519 key
-//! (sent encrypted, XX-style), ephemeral keys give forward secrecy, the
-//! transcript hash `h` authenticates every handshake byte, and the pairing
-//! PIN is stretched and mixed in as the PSK before the first message, so a
-//! wrong PIN fails the handshake before any file metadata is exchanged.
-//! After `Split()`, every frame payload is ChaCha20-Poly1305-sealed with a
-//! per-direction counter nonce and the frame header as AAD. Every frame
-//! starts with a protocol-version byte; v1 (plaintext) peers are rejected.
-//! Per-file SHA-256 verification is kept as a second integrity layer.
+//! Transport security (protocol v3): a SPAKE2-style PAKE over
+//! ristretto255 runs first, then a Noise-style `XXpsk0` handshake
+//! (`Noise_XXpsk0_25519_ChaChaPoly_SHA256` symmetric state, our own
+//! framing) with the PAKE output as the PSK. Both sides prove
+//! possession of a long-term static X25519 key (sent encrypted,
+//! XX-style), ephemeral keys give forward secrecy, the transcript
+//! hash `h` authenticates every handshake byte, and a wrong PIN
+//! fails key confirmation before any file metadata is exchanged.
+//! After `Split()`, every frame payload is ChaCha20-Poly1305-sealed
+//! with a per-direction counter nonce and the frame header as AAD.
+//! Every frame starts with a protocol-version byte; v1 (plaintext)
+//! and v2 peers are rejected — accepting v2 would re-open the
+//! offline PIN-guessing hole the PAKE closes, so there is no
+//! downgrade path. Per-file SHA-256 verification is kept as a
+//! second integrity layer.
 //!
-//! Honest limit: a 6-digit PIN is low-entropy. Stretching slows offline
-//! guessing against a captured handshake, but a PAKE would be needed to
-//! eliminate it — that remains an open gap (no audited pure-Rust PAKE
-//! is adopted yet). Online guessing is bounded in core by
-//! [`PinGuard`]: the PIN expires after [`PIN_TTL_SECS`], and
-//! [`PIN_MAX_ATTEMPTS`] failed handshakes lock pairing for
-//! [`PIN_LOCKOUT_SECS`], after which the PIN rotates. The receiver
-//! accept prompt remains the final gate. The pairing QR no longer
-//! carries the PIN: it carries a high-entropy, expiring pairing
-//! token (see [`PairingInfo`]), so a QR photo is only useful until
-//! the token rotates — but until then it *is* a credential and must
-//! be treated like one.
+//! PAKE design (own composition, honestly labeled): the protocol
+//! shape follows RFC 9382 (SPAKE2) — `pA = x*G + w*M`,
+//! `pB = y*G + w*N`, `K = x*(pB - w*N) = y*(pA - w*M)`, transcript
+//! `TT` binding roles, shares, `K`, and `w`, `Ke || Ka = SHA-512(TT)`,
+//! explicit key confirmation tags under `Ka`, and `Ke` fed through
+//! HKDF-SHA256 as the Noise PSK. The group is ristretto255
+//! (RFC 9496, prime order, cofactor 1) instead of an RFC 9382
+//! ciphersuite group; `M`/`N` are nothing-up-my-sleeve points
+//! derived by hashing fixed domain strings to the group
+//! ([`spake2_m`]/[`spake2_n`], encodings pinned by test). Group
+//! arithmetic is `curve25519-dalek` (already in the tree as the
+//! x25519/ed25519 backend) behind `foundation::crypto`; hashes,
+//! HMAC, HKDF, and the AEAD are RustCrypto. What is *ours* and
+//! unaudited is the composition: framing, transcript encoding,
+//! confirmation tags, and the PAKE-to-Noise binding. No audited
+//! pure-Rust PAKE crate is adopted; this closes the offline
+//! dictionary attack against a captured handshake (a passive
+//! capture gives no PIN test: checking a guess requires solving
+//! the ristretto255 Diffie-Hellman problem or interacting online,
+//! one guess per connection), but it has not had external
+//! cryptographic review.
+//!
+//! Honest limits: a 6-digit PIN is still low-entropy *online*.
+//! [`PinGuard`] bounds that in core: the PIN expires after
+//! [`PIN_TTL_SECS`], and [`PIN_MAX_ATTEMPTS`] failed handshakes
+//! lock pairing for [`PIN_LOCKOUT_SECS`], after which the PIN
+//! rotates. The password scalar `w` is derived with iterated
+//! SHA-256 (50k rounds), not a memory-hard function — RFC 9382
+//! recommends an MHF; none is in the audited dependency tree, and
+//! in a PAKE the stretching only raises the per-online-guess cost,
+//! it is not what stops offline guessing. The receiver accept
+//! prompt remains the final gate. The pairing QR carries a
+//! high-entropy, expiring pairing token instead of the PIN (see
+//! [`PairingInfo`]); the token runs through the same PAKE (the
+//! initiator declares PIN-vs-token in the clear so the responder
+//! picks the right secret — that reveals only which credential
+//! type is in use). A QR photo is a credential until the token
+//! rotates and must be treated like one.
 //!
 //! Trusted devices (TOFU): after a user accepts a transfer, the sender's
 //! static key is pinned in a persisted [`TrustStore`]. Later transfers from
@@ -47,8 +76,8 @@
 
 use crate::sha256::Sha256;
 use foundation::crypto::{
-    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256, sha256 as sha256_once,
-    x25519, x25519_base,
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hkdf_sha256, hmac_sha256,
+    sha256 as sha256_once, sha512, x25519, x25519_base, RistrettoPoint,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -61,10 +90,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVICE_TYPE: &str = "_crabby-share._tcp.local";
-/// Wire protocol version, the first byte of every frame. v1 was plaintext
-/// and is no longer accepted.
-pub const PROTOCOL_VERSION: u8 = 2;
-const MAGIC: &[u8; 6] = b"CRABY2";
+/// Wire protocol version, the first byte of every frame. v1 was
+/// plaintext and v2 mixed the stretched PIN directly as the Noise
+/// PSK (offline-guessable from a capture); neither is accepted.
+pub const PROTOCOL_VERSION: u8 = 3;
+const MAGIC: &[u8; 6] = b"CRABY3";
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
@@ -73,7 +103,7 @@ pub enum NearbyError {
     Io(io::Error),
     Invalid(&'static str),
     /// Handshake failed: wrong PIN, tampered handshake bytes, a small-order
-    /// peer key, or an old (plaintext v1) peer. Deliberately undifferentiated
+    /// peer key, or an old (v1/v2) peer. Deliberately undifferentiated
     /// on the wire.
     Handshake(&'static str),
     Rejected,
@@ -791,26 +821,56 @@ pub fn verify_pin(expected: &str, presented: &str) -> bool {
     diff == 0
 }
 
-/// Stretch the pairing secret into the 32-byte PSK mixed into the
-/// handshake. A 6-digit PIN gets iterated SHA-256 (offline guessing
-/// against a captured handshake stays possible; only a PAKE would
-/// eliminate it). A `ct1_` pairing token is already high-entropy, so
-/// a single domain-separated hash suffices.
-fn pin_psk(secret: &str) -> [u8; 32] {
-    if let Some(token) = secret.strip_prefix("ct1_") {
-        return sha256_once(
-            &[b"crabby-nearby-token-psk-v2:".as_slice(), token.as_bytes()].concat(),
+/// Which pairing secret the initiator is using. Declared in the
+/// clear in the first PAKE frame so the responder (which holds
+/// both the PIN and the QR token) runs the PAKE with the matching
+/// secret; with a PAKE there is no trial-decryption to discover
+/// it. Reveals only the credential type, never the secret.
+const SECRET_KIND_PIN: u8 = 0;
+const SECRET_KIND_TOKEN: u8 = 1;
+
+fn secret_kind(secret: &str) -> u8 {
+    if secret.starts_with("ct1_") {
+        SECRET_KIND_TOKEN
+    } else {
+        SECRET_KIND_PIN
+    }
+}
+
+/// Derive the PAKE password scalar input `w` (64 wide bytes,
+/// reduced mod the group order inside foundation) from the
+/// pairing secret. A 6-digit PIN first gets iterated SHA-256 —
+/// in a PAKE this only raises the cost of each *online* guess
+/// (offline guessing is already prevented by the protocol); it
+/// is not a memory-hard function, see the module docs. A `ct1_`
+/// pairing token is already high-entropy and is hashed directly.
+/// The kind byte domain-separates PIN and token scalars even if
+/// the strings could collide.
+fn pake_w_wide(secret: &str) -> [u8; 64] {
+    let kind = secret_kind(secret);
+    let material: Vec<u8> = if kind == SECRET_KIND_TOKEN {
+        secret.as_bytes().to_vec()
+    } else {
+        let mut state = sha256_once(
+            &[
+                b"crabby-nearby-pin-stretch-v3:".as_slice(),
+                secret.as_bytes(),
+            ]
+            .concat(),
         );
-    }
-    let mut state =
-        sha256_once(&[b"crabby-nearby-pin-psk-v2:".as_slice(), secret.as_bytes()].concat());
-    for _ in 0..50_000 {
-        let mut h = Sha256::new();
-        h.update(&state);
-        h.update(secret.as_bytes());
-        state = h.finalize();
-    }
-    state
+        for _ in 0..50_000 {
+            let mut h = Sha256::new();
+            h.update(&state);
+            h.update(secret.as_bytes());
+            state = h.finalize();
+        }
+        state.to_vec()
+    };
+    let mut input = Vec::with_capacity(32 + material.len());
+    input.extend_from_slice(b"crabby-nearby-spake2-w-v3:");
+    input.push(kind);
+    input.extend_from_slice(&material);
+    sha512(&input)
 }
 
 /// Seconds a receiver PIN/token pair stays valid before rotation.
@@ -1369,6 +1429,8 @@ pub const FRAME_DONE: u8 = 3;
 pub const FRAME_ACCEPT: u8 = 4;
 pub const FRAME_REJECT: u8 = 5;
 pub const FRAME_ACK: u8 = 6;
+const FRAME_PAKE_1: u8 = 0x0e;
+const FRAME_PAKE_2: u8 = 0x0f;
 const FRAME_HANDSHAKE_1: u8 = 0x10;
 const FRAME_HANDSHAKE_2: u8 = 0x11;
 const FRAME_HANDSHAKE_3: u8 = 0x12;
@@ -1384,9 +1446,10 @@ fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
     let mut head = [0u8; 6];
     stream.read_exact(&mut head)?;
     if head[0] != PROTOCOL_VERSION {
-        // Includes v1 peers, whose first byte was a plaintext frame kind.
+        // Includes v1 peers (first byte was a plaintext frame kind)
+        // and v2 peers (PIN-as-PSK, offline-guessable): no downgrade.
         return Err(NearbyError::Handshake(
-            "unsupported protocol version (plaintext v1 is rejected)",
+            "unsupported protocol version (v1/v2 peers are rejected)",
         ));
     }
     let len = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
@@ -1415,10 +1478,261 @@ pub fn decode_chunk(payload: &[u8]) -> Result<(u32, u64, &[u8])> {
     Ok((idx, offset, &payload[12..]))
 }
 
+// ---------- SPAKE2-style PAKE (ristretto255) ----------
+//
+// Own composition following RFC 9382's SPAKE2 shape over the
+// ristretto255 prime-order group; see the module docs for what is
+// audited primitive vs. our glue. Pure state machines (no IO) so
+// the negative cases are unit-testable without sockets.
+//
+//   initiator: pA = x*G + w*M        responder: pB = y*G + w*N
+//   K = x*(pB - w*N) = y*(pA - w*M)  (abort if K is identity)
+//   TT = len(A)||A || len(B)||B || len(pA)||pA || len(pB)||pB
+//        || len(K)||K || len(w)||w        (len = u64 little-endian)
+//   Ke || Ka = SHA-512(TT)
+//   cA = HMAC(Ka, confirm-domain-A || SHA-256(TT))
+//   cB = HMAC(Ka, confirm-domain-B || SHA-256(TT))
+//   Noise PSK = HKDF-SHA256(Ke, salt, info)  (32 bytes)
+//
+// A/B are fixed role strings, not device identities: static-key
+// identity is authenticated by the Noise handshake that follows
+// under this PSK, and including device names here would leak them
+// in cleartext before authentication. A verbatim relay between
+// two honest parties therefore still ends with each side
+// authenticating the other's real static key (TOFU/accept prompt
+// decide); a relay that modifies shares or tags fails key
+// confirmation without knowing the PIN.
+
+/// Nothing-up-my-sleeve point M (initiator blinding). Derived by
+/// hashing a fixed domain string to the group; the encoding is
+/// pinned by test so a derivation change is a visible protocol
+/// break, not a silent one.
+fn spake2_m() -> RistrettoPoint {
+    RistrettoPoint::from_uniform_bytes(&sha512(b"crabby-nearby-spake2-M-v3"))
+}
+
+/// Nothing-up-my-sleeve point N (responder blinding). Distinct
+/// from M so a reflected share cannot be replayed across roles.
+fn spake2_n() -> RistrettoPoint {
+    RistrettoPoint::from_uniform_bytes(&sha512(b"crabby-nearby-spake2-N-v3"))
+}
+
+fn pake_transcript(
+    kind: u8,
+    p_a: &[u8; 32],
+    p_b: &[u8; 32],
+    k: &[u8; 32],
+    w_wide: &[u8; 64],
+) -> Vec<u8> {
+    fn field(tt: &mut Vec<u8>, bytes: &[u8]) {
+        tt.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        tt.extend_from_slice(bytes);
+    }
+    let mut tt = Vec::with_capacity(256);
+    field(&mut tt, b"crabby-nearby-spake2-v3");
+    field(&mut tt, &[kind]);
+    field(&mut tt, b"crabby-nearby-initiator");
+    field(&mut tt, b"crabby-nearby-responder");
+    field(&mut tt, p_a);
+    field(&mut tt, p_b);
+    field(&mut tt, k);
+    field(&mut tt, w_wide);
+    tt
+}
+
+/// Derive (Noise PSK, initiator tag cA, responder tag cB) from
+/// the shared group element. Both sides compute all three; each
+/// sends its own tag and verifies the peer's in constant time.
+fn pake_derive(
+    kind: u8,
+    w_wide: &[u8; 64],
+    p_a: &[u8; 32],
+    p_b: &[u8; 32],
+    shared: &RistrettoPoint,
+) -> Result<([u8; 32], [u8; 32], [u8; 32])> {
+    if shared.is_identity() {
+        return Err(NearbyError::Handshake("PAKE shared element is identity"));
+    }
+    let tt = pake_transcript(kind, p_a, p_b, &shared.compress(), w_wide);
+    let ke_ka = sha512(&tt);
+    let (ke, ka) = ke_ka.split_at(32);
+    let tt_hash = sha256_once(&tt);
+    let confirm = |domain: &[u8]| {
+        let mut data = domain.to_vec();
+        data.extend_from_slice(&tt_hash);
+        hmac_sha256(ka, &data)
+    };
+    let c_a = confirm(b"crabby-nearby-pake-confirm-initiator-v3:");
+    let c_b = confirm(b"crabby-nearby-pake-confirm-responder-v3:");
+    let psk_vec = hkdf_sha256(
+        ke,
+        b"crabby-nearby-pake-psk-salt-v3",
+        b"crabby-nearby-noise-psk-v3",
+        32,
+    );
+    let psk: [u8; 32] = psk_vec.try_into().expect("32-byte HKDF output");
+    Ok((psk, c_a, c_b))
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+}
+
+/// Initiator PAKE state. `start` produces the first frame payload
+/// (`kind || pA`); `finish` consumes the responder's payload
+/// (`pB || cB`), verifies `cB`, and returns the Noise PSK plus
+/// the initiator confirmation tag `cA` to piggyback on Noise
+/// message 1.
+struct PakeInitiator {
+    kind: u8,
+    x_wide: [u8; 64],
+    w_wide: [u8; 64],
+    p_a: [u8; 32],
+}
+
+impl PakeInitiator {
+    fn start(secret: &str) -> Result<(Self, Vec<u8>)> {
+        let mut x_wide = [0u8; 64];
+        random_bytes(&mut x_wide)?;
+        Self::start_with_ephemeral(secret, x_wide)
+    }
+
+    fn start_with_ephemeral(secret: &str, x_wide: [u8; 64]) -> Result<(Self, Vec<u8>)> {
+        let w_wide = pake_w_wide(secret);
+        let share = RistrettoPoint::basepoint()
+            .mul_scalar_wide(&x_wide)
+            .add(&spake2_m().mul_scalar_wide(&w_wide));
+        if share.is_identity() {
+            return Err(NearbyError::Handshake("PAKE share is identity"));
+        }
+        let p_a = share.compress();
+        let kind = secret_kind(secret);
+        let mut payload = Vec::with_capacity(33);
+        payload.push(kind);
+        payload.extend_from_slice(&p_a);
+        Ok((
+            Self {
+                kind,
+                x_wide,
+                w_wide,
+                p_a,
+            },
+            payload,
+        ))
+    }
+
+    fn finish(mut self, payload: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+        let result = self.finish_inner(payload);
+        wipe(&mut self.x_wide);
+        wipe(&mut self.w_wide);
+        result
+    }
+
+    fn finish_inner(&self, payload: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+        if payload.len() != 64 {
+            return Err(NearbyError::Handshake("unexpected PAKE message"));
+        }
+        let p_b: [u8; 32] = payload[..32].try_into().unwrap();
+        let c_b: [u8; 32] = payload[32..].try_into().unwrap();
+        let peer = RistrettoPoint::decompress(&p_b)
+            .filter(|point| !point.is_identity())
+            .ok_or(NearbyError::Handshake("invalid PAKE share"))?;
+        let shared = peer
+            .sub(&spake2_n().mul_scalar_wide(&self.w_wide))
+            .mul_scalar_wide(&self.x_wide);
+        let (psk, c_a, expected_c_b) =
+            pake_derive(self.kind, &self.w_wide, &self.p_a, &p_b, &shared)?;
+        if !ct_eq_32(&c_b, &expected_c_b) {
+            return Err(NearbyError::Handshake(
+                "PAKE key confirmation failed (wrong PIN or tampered handshake)",
+            ));
+        }
+        Ok((psk, c_a))
+    }
+}
+
+/// Responder PAKE state. `start` consumes the initiator payload
+/// (`kind || pA`) with the secret matching the declared kind and
+/// produces the reply payload (`pB || cB`); `verify` checks the
+/// initiator tag `cA` piggybacked on Noise message 1.
+struct PakeResponder {
+    expected_c_a: [u8; 32],
+    psk: [u8; 32],
+}
+
+impl PakeResponder {
+    fn start(secret: &str, payload: &[u8]) -> Result<(Self, Vec<u8>)> {
+        let mut y_wide = [0u8; 64];
+        random_bytes(&mut y_wide)?;
+        Self::start_with_ephemeral(secret, payload, y_wide)
+    }
+
+    fn start_with_ephemeral(
+        secret: &str,
+        payload: &[u8],
+        mut y_wide: [u8; 64],
+    ) -> Result<(Self, Vec<u8>)> {
+        let result = Self::start_inner(secret, payload, &y_wide);
+        wipe(&mut y_wide);
+        result
+    }
+
+    fn start_inner(secret: &str, payload: &[u8], y_wide: &[u8; 64]) -> Result<(Self, Vec<u8>)> {
+        if payload.len() != 33 {
+            return Err(NearbyError::Handshake("unexpected PAKE message"));
+        }
+        let kind = payload[0];
+        if kind != secret_kind(secret) {
+            return Err(NearbyError::Handshake("pairing secret kind mismatch"));
+        }
+        let p_a: [u8; 32] = payload[1..].try_into().unwrap();
+        let peer = RistrettoPoint::decompress(&p_a)
+            .filter(|point| !point.is_identity())
+            .ok_or(NearbyError::Handshake("invalid PAKE share"))?;
+        let mut w_wide = pake_w_wide(secret);
+        let share = RistrettoPoint::basepoint()
+            .mul_scalar_wide(y_wide)
+            .add(&spake2_n().mul_scalar_wide(&w_wide));
+        if share.is_identity() {
+            wipe(&mut w_wide);
+            return Err(NearbyError::Handshake("PAKE share is identity"));
+        }
+        let p_b = share.compress();
+        let shared = peer
+            .sub(&spake2_m().mul_scalar_wide(&w_wide))
+            .mul_scalar_wide(y_wide);
+        let derived = pake_derive(kind, &w_wide, &p_a, &p_b, &shared);
+        wipe(&mut w_wide);
+        let (psk, expected_c_a, c_b) = derived?;
+        let mut reply = Vec::with_capacity(64);
+        reply.extend_from_slice(&p_b);
+        reply.extend_from_slice(&c_b);
+        Ok((Self { expected_c_a, psk }, reply))
+    }
+
+    fn verify(&self, c_a: &[u8; 32]) -> Result<[u8; 32]> {
+        if !ct_eq_32(c_a, &self.expected_c_a) {
+            return Err(NearbyError::Handshake(
+                "PAKE key confirmation failed (wrong PIN or tampered handshake)",
+            ));
+        }
+        Ok(self.psk)
+    }
+}
+
 // ---------- Noise-style XXpsk0 handshake ----------
 
 const PROTOCOL_NAME: &[u8] = b"Noise_XXpsk0_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"crabby-nearby-v2";
+const PROLOGUE: &[u8] = b"crabby-nearby-v3-spake2-ristretto255";
 
 /// Noise HKDF (spec §4.3): HMAC-SHA256 chain keyed by the chaining key,
 /// *not* RFC 5869 HKDF. Returns `outputs` 32-byte values.
@@ -1621,22 +1935,48 @@ impl SecureChannel {
     }
 }
 
-/// Initiator (sender) side of the XXpsk0 handshake:
-/// `-> psk, e` / `<- e, ee, s, es` / `-> s, se`, with each side's public
-/// identity as the encrypted payload of its static-key message.
+/// Initiator (sender) side of the handshake: SPAKE2-style PAKE
+/// first (`-> kind, pA` / `<- pB, cB`), then the XXpsk0 handshake
+/// (`-> psk, e` / `<- e, ee, s, es` / `-> s, se`) with the PAKE
+/// output as PSK and the initiator confirmation tag `cA`
+/// piggybacked on message 1. Each side's public identity is the
+/// encrypted payload of its static-key message.
 pub fn initiator_handshake(
     mut stream: TcpStream,
     local: &LocalIdentity,
     pin: &str,
 ) -> Result<SecureChannel> {
-    let mut state = SymmetricState::initialize(&pin_psk(pin));
+    // PAKE: prove knowledge of the pairing secret without giving a
+    // passive capture anything to guess against offline.
+    let (pake, pake_payload) = PakeInitiator::start(pin)?;
+    write_raw_frame(&mut stream, FRAME_PAKE_1, &pake_payload)?;
+    let (kind, pake_reply) = read_raw_frame(&mut stream)?;
+    if kind == FRAME_REJECT {
+        return Err(NearbyError::Rejected);
+    }
+    if kind != FRAME_PAKE_2 {
+        return Err(NearbyError::Handshake("unexpected PAKE message"));
+    }
+    let (psk, c_a) = match pake.finish(&pake_reply) {
+        Ok(pair) => pair,
+        Err(err) => {
+            // Best-effort reject so the responder records a failed
+            // attempt (PinGuard lockout) instead of waiting on EOF.
+            let _ = write_raw_frame(&mut stream, FRAME_REJECT, &[]);
+            return Err(err);
+        }
+    };
+
+    let mut state = SymmetricState::initialize(&psk);
     let (e_secret, e_public) = ephemeral()?;
 
-    // -> psk, e
+    // -> psk, e (plus PAKE confirmation tag cA, verified by the
+    // responder before it sends message 2)
     state.mix_hash(&e_public);
     state.mix_key(&e_public); // PSK patterns also MixKey the ephemeral.
     let mut msg1 = e_public.to_vec();
     msg1.extend_from_slice(&state.encrypt_and_hash(&[]));
+    msg1.extend_from_slice(&c_a);
     write_raw_frame(&mut stream, FRAME_HANDSHAKE_1, &msg1)?;
 
     // <- e, ee, s, es
@@ -1695,9 +2035,10 @@ pub fn responder_handshake(
 }
 
 /// Like [`responder_handshake`], accepting any of `secrets` (the
-/// manual PIN and/or the QR pairing token). The first message is
-/// trial-decrypted against each; exactly the matching secret's
-/// state continues the handshake.
+/// manual PIN and/or the QR pairing token). The initiator
+/// declares which kind it is using in the first PAKE frame; the
+/// matching secret runs the PAKE. A declared kind with no
+/// matching secret is refused.
 pub fn responder_handshake_with_secrets(
     mut stream: TcpStream,
     local: &LocalIdentity,
@@ -1750,33 +2091,34 @@ fn responder_handshake_inner(
     local: &LocalIdentity,
     secrets: &[&str],
 ) -> Result<SecureChannel> {
-    // <- psk, e
+    // <- kind, pA (PAKE). Select the secret of the declared kind;
+    // there is no trial-decryption with a PAKE, and trying the
+    // other secret would give an attacker two guesses per
+    // connection instead of one.
+    let (kind, pake_payload) = read_raw_frame(stream)?;
+    if kind != FRAME_PAKE_1 || pake_payload.len() != 33 {
+        return Err(NearbyError::Handshake("unexpected PAKE message"));
+    }
+    let declared = pake_payload[0];
+    let secret = secrets
+        .iter()
+        .find(|candidate| secret_kind(candidate) == declared)
+        .ok_or(NearbyError::Handshake("no pairing secret of declared kind"))?;
+    let (pake, pake_reply) = PakeResponder::start(secret, &pake_payload)?;
+    write_raw_frame(stream, FRAME_PAKE_2, &pake_reply)?;
+
+    // <- psk, e, cA
     let (kind, msg1) = read_raw_frame(stream)?;
-    if kind != FRAME_HANDSHAKE_1 || msg1.len() != 32 + 16 {
+    if kind != FRAME_HANDSHAKE_1 || msg1.len() != 32 + 16 + 32 {
         return Err(NearbyError::Handshake("unexpected handshake message"));
     }
+    let c_a: [u8; 32] = msg1[48..].try_into().unwrap();
+    let psk = pake.verify(&c_a)?;
+    let mut state = SymmetricState::initialize(&psk);
     let re_public: [u8; 32] = msg1[..32].try_into().unwrap();
-    // Trial-decrypt msg1 under each candidate secret (PIN, QR token).
-    let mut state = None;
-    let mut last_err = None;
-    for secret in secrets {
-        let mut candidate = SymmetricState::initialize(&pin_psk(secret));
-        candidate.mix_hash(&re_public);
-        candidate.mix_key(&re_public);
-        match candidate.decrypt_and_hash(&msg1[32..]) {
-            Ok(_) => {
-                state = Some(candidate);
-                break;
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-    let mut state = match state {
-        Some(state) => state,
-        None => {
-            return Err(last_err.unwrap_or(NearbyError::Handshake("no pairing secret")));
-        }
-    };
+    state.mix_hash(&re_public);
+    state.mix_key(&re_public);
+    state.decrypt_and_hash(&msg1[32..48])?;
 
     // -> e, ee, s, es
     let (e_secret, e_public) = ephemeral()?;
@@ -2119,8 +2461,8 @@ mod tests {
         assert!(verify_pin("123456", "123456"));
         assert!(!verify_pin("123456", "123457"));
         assert!(!verify_pin("123456", "12345"));
-        assert_ne!(pin_psk("123456"), pin_psk("123457"));
-        assert_eq!(pin_psk("123456"), pin_psk("123456"));
+        assert_ne!(pake_w_wide("123456"), pake_w_wide("123457"));
+        assert_eq!(pake_w_wide("123456"), pake_w_wide("123456"));
     }
 
     #[test]
@@ -2186,7 +2528,7 @@ mod tests {
                 assert_eq!(map.get("id"), Some(&identity.id_hex()));
                 assert_eq!(map.get("name").map(String::as_str), Some("Roshan-PC"));
                 assert_eq!(map.get("fp"), Some(&identity.fingerprint()));
-                assert_eq!(map.get("v").map(String::as_str), Some("2"));
+                assert_eq!(map.get("v").map(String::as_str), Some("3"));
             }
             other => panic!("expected TXT, got {other:?}"),
         }
@@ -2213,10 +2555,12 @@ mod tests {
         let (idx, offset, data) = decode_chunk(&chunk).unwrap();
         assert_eq!((idx, offset, data), (2, 4096, b"payload".as_slice()));
         assert!(decode_header(b"NOPE").is_err());
-        // A v1 header is not accepted by the v2 decoder.
-        let mut v1 = encode_header(&header);
-        v1[5] = b'1';
-        assert!(decode_header(&v1).is_err());
+        // v1/v2 headers are not accepted by the v3 decoder.
+        for old in [b'1', b'2'] {
+            let mut legacy = encode_header(&header);
+            legacy[5] = old;
+            assert!(decode_header(&legacy).is_err());
+        }
     }
 
     #[test]
@@ -2293,7 +2637,12 @@ mod tests {
             std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "999999"));
         let sender_id = LocalIdentity::generate("Sender").unwrap();
         let result = send_files(addr, &sender_id, "123456", &[f1]);
-        assert!(matches!(result, Err(NearbyError::Rejected)), "{result:?}");
+        // v3: the initiator itself detects the mismatch at PAKE
+        // key confirmation (cB), before Noise message 1.
+        assert!(
+            matches!(result, Err(NearbyError::Handshake(_))),
+            "{result:?}"
+        );
         assert!(matches!(
             receiver.join().unwrap(),
             Err(NearbyError::Handshake(_))
@@ -2493,7 +2842,7 @@ mod tests {
             addr: Some("192.168.1.42:48123".into()),
         };
         let payload = pairing_payload(&info);
-        assert!(payload.starts_with("crabby-share://pair?v=2&"));
+        assert!(payload.starts_with("crabby-share://pair?v=3&"));
         assert_eq!(parse_pairing_payload(&payload), Some(info));
         // The payload fits a QR symbol comfortably.
         let qr = crate::qr::encode_text(&payload).unwrap();
@@ -2517,9 +2866,211 @@ mod tests {
         let parsed = parse_pairing_payload(&payload).unwrap();
         assert_eq!(parsed.token.as_deref(), Some(token.as_str()));
         assert_eq!(parsed.secret(), token);
-        // Token and PIN derive different PSKs; token PSK is stable.
-        assert_ne!(pin_psk(&token), pin_psk("123456"));
-        assert_eq!(pin_psk(&token), pin_psk(&token));
+        // Token and PIN derive different PAKE scalars; the token
+        // scalar is stable.
+        assert_ne!(pake_w_wide(&token), pake_w_wide("123456"));
+        assert_eq!(pake_w_wide(&token), pake_w_wide(&token));
+    }
+
+    fn hex32(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn pake_m_n_points_are_pinned_and_distinct() {
+        // Nothing-up-my-sleeve points: encodings pinned so any
+        // derivation change is a deliberate, visible protocol
+        // break (and so companion ports can check their M/N).
+        assert_eq!(
+            hex32(&spake2_m().compress()),
+            "6628ec8ff159dd4b0625c20df7f1f29435a5d6c840be9958077c0137445f383d"
+        );
+        assert_eq!(
+            hex32(&spake2_n().compress()),
+            "c85ef7a6177cd138dc0461f204d5501dbea406cd4ccd1ba6a196118e89877037"
+        );
+        assert_ne!(spake2_m(), spake2_n());
+        assert!(!spake2_m().is_identity() && !spake2_n().is_identity());
+    }
+
+    #[test]
+    fn pake_roundtrip_wrong_pin_and_token() {
+        // Deterministic ephemerals: same PIN -> same PSK, mutual
+        // key confirmation verifies.
+        let x = [0x11u8; 64];
+        let y = [0x22u8; 64];
+        let (initiator, payload_a) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        assert_eq!(payload_a.len(), 33);
+        assert_eq!(payload_a[0], SECRET_KIND_PIN);
+        let (responder, payload_b) =
+            PakeResponder::start_with_ephemeral("123456", &payload_a, y).unwrap();
+        let (psk_i, c_a) = initiator.finish(&payload_b).unwrap();
+        assert_eq!(responder.verify(&c_a).unwrap(), psk_i);
+
+        // Fresh ephemerals -> fresh PSK (forward secrecy of the
+        // PAKE layer; the Noise ephemerals add their own).
+        let (initiator, payload_a2) = PakeInitiator::start("123456").unwrap();
+        let (responder, payload_b2) = PakeResponder::start("123456", &payload_a2).unwrap();
+        let (psk_i2, c_a2) = initiator.finish(&payload_b2).unwrap();
+        assert_eq!(responder.verify(&c_a2).unwrap(), psk_i2);
+        assert_ne!(psk_i, psk_i2);
+
+        // Wrong PIN on the responder side: initiator key
+        // confirmation fails. Wrong PIN on the initiator side:
+        // responder confirmation fails. Either way no PSK is
+        // accepted, and each attempt tested exactly one guess.
+        let (initiator, payload_a) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let (_responder, payload_b) =
+            PakeResponder::start_with_ephemeral("999999", &payload_a, y).unwrap();
+        assert!(matches!(
+            initiator.finish(&payload_b),
+            Err(NearbyError::Handshake(_))
+        ));
+        let (initiator, payload_a) = PakeInitiator::start_with_ephemeral("999999", x).unwrap();
+        let (responder, payload_b) =
+            PakeResponder::start_with_ephemeral("123456", &payload_a, y).unwrap();
+        // Initiator with the wrong PIN cannot even produce a tag
+        // the responder accepts: its finish() rejects cB first.
+        assert!(initiator.finish(&payload_b).is_err());
+        assert!(responder.verify(&[0u8; 32]).is_err());
+
+        // QR token runs through the same PAKE, declared by kind.
+        let token = generate_pairing_token();
+        let (initiator, payload_a) = PakeInitiator::start_with_ephemeral(&token, x).unwrap();
+        assert_eq!(payload_a[0], SECRET_KIND_TOKEN);
+        let (responder, payload_b) =
+            PakeResponder::start_with_ephemeral(&token, &payload_a, y).unwrap();
+        let (psk_i, c_a) = initiator.finish(&payload_b).unwrap();
+        assert_eq!(responder.verify(&c_a).unwrap(), psk_i);
+        // Kind mismatch is refused before any group operation on
+        // the share: a token declaration against a PIN-only
+        // responder (and vice versa) never starts.
+        assert!(PakeResponder::start_with_ephemeral("123456", &payload_a, y).is_err());
+        let (_initiator, pin_payload) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        assert!(PakeResponder::start_with_ephemeral(&token, &pin_payload, y).is_err());
+    }
+
+    #[test]
+    fn pake_rejects_tampered_reflected_and_invalid_shares() {
+        let x = [0x33u8; 64];
+        let y = [0x44u8; 64];
+        let (_initiator, payload_a) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let (_responder, payload_b) =
+            PakeResponder::start_with_ephemeral("123456", &payload_a, y).unwrap();
+
+        // Tampered confirmation tag.
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut bad = payload_b.clone();
+        bad[40] ^= 1;
+        assert!(initiator.finish(&bad).is_err());
+        // Tampered share (still canonical length, wrong point/tag).
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut bad = payload_b.clone();
+        bad[0] ^= 1;
+        assert!(initiator.finish(&bad).is_err());
+        // Non-canonical share encoding.
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut bad = payload_b.clone();
+        bad[..32].copy_from_slice(&[0xffu8; 32]);
+        assert!(initiator.finish(&bad).is_err());
+        // Identity share.
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut bad = payload_b.clone();
+        bad[..32].copy_from_slice(&[0u8; 32]);
+        assert!(initiator.finish(&bad).is_err());
+        // Truncated / oversized payloads.
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        assert!(initiator.finish(&payload_b[..63]).is_err());
+        let (initiator, _) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut long = payload_b.clone();
+        long.push(0);
+        assert!(initiator.finish(&long).is_err());
+        // Reflection: pA replayed as pB (with the real cB or a
+        // zero tag) never confirms — M != N role separation.
+        let (initiator, payload_a) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut reflected = payload_a[1..].to_vec();
+        reflected.extend_from_slice(&payload_b[32..]);
+        assert!(initiator.finish(&reflected).is_err());
+
+        // Responder side mirrors: invalid/identity/truncated pA.
+        for bad_a in [
+            {
+                let mut v = vec![SECRET_KIND_PIN];
+                v.extend_from_slice(&[0xffu8; 32]);
+                v
+            },
+            {
+                let mut v = vec![SECRET_KIND_PIN];
+                v.extend_from_slice(&[0u8; 32]);
+                v
+            },
+            vec![SECRET_KIND_PIN, 1, 2, 3],
+            vec![9u8; 33], // unknown kind byte
+        ] {
+            assert!(
+                PakeResponder::start_with_ephemeral("123456", &bad_a, y).is_err(),
+                "accepted bad PAKE payload {bad_a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pake_capture_gives_no_offline_pin_test() {
+        // Shape of the offline-attack argument, as a regression
+        // test: from a captured transcript (pA, pB, cB) an
+        // attacker who guesses a PIN and runs the *responder*
+        // derivation with their own ephemeral gets a PSK/tag pair
+        // that does not match the capture — checking the guess
+        // requires the honest ephemeral (or solving DH), i.e. an
+        // online interaction. This does not prove PAKE security;
+        // it pins that no transcript field is a direct function
+        // of the PIN alone (the v2 failure mode).
+        let (initiator, payload_a) = PakeInitiator::start("123456").unwrap();
+        let (_responder, payload_b) = PakeResponder::start("123456", &payload_a).unwrap();
+        let (real_psk, _c_a) = initiator.finish(&payload_b).unwrap();
+        for guess in ["000000", "123455", "123457", "999999"] {
+            let (_fake, fake_reply) = PakeResponder::start(guess, &payload_a).unwrap();
+            assert_ne!(&fake_reply[32..], &payload_b[32..]);
+        }
+        // Even the correct PIN with a fresh ephemeral does not
+        // reproduce the captured PSK.
+        let (initiator2, payload_a2) = PakeInitiator::start("123456").unwrap();
+        let (_responder2, payload_b2) = PakeResponder::start("123456", &payload_a2).unwrap();
+        let (psk2, _) = initiator2.finish(&payload_b2).unwrap();
+        assert_ne!(real_psk, psk2);
+    }
+
+    #[test]
+    fn handshake_rejects_v2_downgrade_and_pake_skip() {
+        // A v2 peer (PIN-as-PSK) is refused at the version byte:
+        // no downgrade path back to offline-guessable pairing.
+        for version in [1u8, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+            let responder = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                responder_handshake(stream, &receiver_id, "123456").map(|_| ())
+            });
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // Raw legacy frame: [version][kind][len][payload].
+            stream
+                .write_all(&[version, FRAME_HANDSHAKE_1, 0, 0, 0, 0])
+                .unwrap();
+            assert!(responder.join().unwrap().is_err());
+        }
+        // A v3 peer that skips the PAKE and opens with Noise
+        // message 1 is refused.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let responder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            responder_handshake(stream, &receiver_id, "123456").map(|_| ())
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write_raw_frame(&mut stream, FRAME_HANDSHAKE_1, &[0u8; 80]).unwrap();
+        assert!(responder.join().unwrap().is_err());
     }
 
     #[test]

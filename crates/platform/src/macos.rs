@@ -1452,6 +1452,12 @@ unsafe fn install_menu_bar(app: Id) {
 }
 
 impl Window for MacWindow {
+    fn native_handle(&self) -> Option<super::NativeHandle> {
+        Some(super::NativeHandle::Cocoa {
+            ns_window: self.window,
+            ns_view: self.view,
+        })
+    }
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
         let deadline = Instant::now() + timeout;
         loop {

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for suite app bundles; make-app.sh substitutes the
+     __TOKENS__. CrabbyFiles core keeps its own richer Info.plist
+     (folder document type, crabby-share:// scheme, local-network
+     usage). Per-app icons/document types are TODO: every suite
+     bundle currently carries the shared CrabbyFiles icon. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>__DISPLAY__</string>
+	<key>CFBundleDisplayName</key>
+	<string>__DISPLAY__</string>
+	<key>CFBundleIdentifier</key>
+	<string>__BUNDLE_ID__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>__BINARY__</string>
+	<key>CFBundleIconFile</key>
+	<string>crabbyfiles</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

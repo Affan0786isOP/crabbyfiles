@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Disk Management
+GenericName=Disk Management
+Comment=Disks, partitions and volumes
+Exec=crabby-diskmgr
+Icon=crabby-diskmgr
+Terminal=false
+Categories=System;
+Keywords=crabby;disk;partitions;volumes;storage;drives;format;
+StartupNotify=true

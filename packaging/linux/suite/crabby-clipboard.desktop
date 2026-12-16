@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Clipboard
+GenericName=Clipboard
+Comment=Clipboard history with search and pins
+Exec=crabby-clipboard
+Icon=crabby-clipboard
+Terminal=false
+Categories=Utility;
+Keywords=crabby;copy;paste;history;pins;snippets;clipboard;
+StartupNotify=true

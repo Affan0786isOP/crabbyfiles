@@ -1,0 +1,210 @@
+//! Launch plans: an app entry plus optional extra arguments,
+//! validated into an argv vector that is spawned directly with
+//! `std::process::Command`. There is no shell anywhere in the
+//! path, so shell metacharacters in names or arguments are inert
+//! data, and a plan can be shown to the user (or an agent's
+//! caller) for confirmation before anything runs.
+
+use crate::registry::AppEntry;
+
+/// A validated, ready-to-spawn launch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchPlan {
+    pub app_id: String,
+    pub app_name: String,
+    pub program: String,
+    pub args: Vec<String>,
+    /// App asked for a terminal (freedesktop `Terminal=true`).
+    /// The executor wraps it in `$TERMINAL -e` when set; without
+    /// a known terminal it spawns directly and says so.
+    pub needs_terminal: bool,
+}
+
+impl LaunchPlan {
+    /// Display form (quoted where needed). Never re-parsed.
+    pub fn display(&self) -> String {
+        let mut parts = vec![quote(&self.program)];
+        parts.extend(self.args.iter().map(|a| quote(a)));
+        parts.join(" ")
+    }
+
+    /// Full argv including the program.
+    pub fn argv(&self) -> Vec<String> {
+        let mut v = vec![self.program.clone()];
+        v.extend(self.args.iter().cloned());
+        v
+    }
+}
+
+fn quote(s: &str) -> String {
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Programs that are shells. A discovered entry pointing at a
+/// shell with a `-c` style payload is refused: the launcher
+/// spawns apps, it does not evaluate command strings. (A plain
+/// interactive shell entry without command payload is fine, for
+/// example a terminal profile.)
+fn is_shell_program(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        base,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
+fn has_shell_payload(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.to_ascii_lowercase().as_str(),
+            "-c" | "/c" | "-command" | "--command" | "-encodedcommand"
+        )
+    })
+}
+
+/// Build a launch plan for an entry, appending `extra_args`.
+/// Refuses, with a human-readable reason:
+/// - entries marked not launchable (unknown `.lnk` target, URL
+///   shortcuts),
+/// - empty argv / empty program,
+/// - URL-looking programs (those belong to the OS URL handler),
+/// - shell programs carrying a command payload.
+pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, String> {
+    if !app.launchable {
+        return Err(if app.note.is_empty() {
+            format!("{} is not launchable from the launcher", app.name)
+        } else {
+            format!("{}: {}", app.name, app.note)
+        });
+    }
+    let Some(program) = app.argv.first() else {
+        return Err(format!("{} has no program to launch", app.name));
+    };
+    if program.trim().is_empty() {
+        return Err(format!("{} has an empty program", app.name));
+    }
+    if program.contains("://") {
+        return Err(format!(
+            "{} is a web shortcut; it opens through the OS URL handler",
+            app.name
+        ));
+    }
+    let mut args: Vec<String> = app.argv[1..].to_vec();
+    args.extend(extra_args.iter().cloned());
+    if is_shell_program(program) && has_shell_payload(&args) {
+        return Err(format!(
+            "refusing to launch {}: shell command payloads are not spawned by the launcher",
+            app.name
+        ));
+    }
+    Ok(LaunchPlan {
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        program: program.clone(),
+        args,
+        needs_terminal: app.terminal,
+    })
+}
+
+/// Outcome of executing a plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchOutcome {
+    pub pid: Option<u32>,
+    /// How it was spawned (direct, or wrapped in a terminal).
+    pub how: String,
+}
+
+/// Spawn a plan directly (no shell). Terminal apps are wrapped
+/// in `$TERMINAL -e <argv>` when `TERMINAL` is set; otherwise
+/// they spawn directly, which the outcome states honestly.
+pub fn execute(plan: &LaunchPlan) -> Result<LaunchOutcome, String> {
+    if plan.needs_terminal {
+        if let Ok(term) = std::env::var("TERMINAL") {
+            if !term.trim().is_empty() {
+                let child = std::process::Command::new(&term)
+                    .arg("-e")
+                    .arg(&plan.program)
+                    .args(&plan.args)
+                    .spawn()
+                    .map_err(|e| format!("could not launch {} in {term}: {e}", plan.app_name))?;
+                return Ok(LaunchOutcome {
+                    pid: Some(child.id()),
+                    how: format!("spawned in terminal {term}"),
+                });
+            }
+        }
+    }
+    let child = std::process::Command::new(&plan.program)
+        .args(&plan.args)
+        .spawn()
+        .map_err(|e| format!("could not launch {} ({}): {e}", plan.app_name, plan.program))?;
+    Ok(LaunchOutcome {
+        pid: Some(child.id()),
+        how: if plan.needs_terminal {
+            "spawned directly (no TERMINAL set for this terminal app)".into()
+        } else {
+            "spawned directly, no shell".into()
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::{AppSource, Category, IconGlyph, Registry};
+
+    fn entry(argv: Vec<&str>, launchable: bool) -> AppEntry {
+        AppEntry {
+            id: "desktop:test".into(),
+            name: "Test App".into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: argv.into_iter().map(|s| s.to_string()).collect(),
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_argv_no_shell() {
+        let reg = Registry::with_suite();
+        let files = reg.get("suite:files").unwrap();
+        let plan = plan_for(files, &["/tmp/my folder".to_string()]).unwrap();
+        assert_eq!(plan.program, "crabbyfiles");
+        assert_eq!(plan.args, vec!["/tmp/my folder"]);
+        assert_eq!(plan.display(), "crabbyfiles \"/tmp/my folder\"");
+        // Metacharacters stay inert argv data.
+        let plan = plan_for(files, &["; rm -rf /".to_string()]).unwrap();
+        assert_eq!(plan.args, vec!["; rm -rf /"]);
+    }
+
+    #[test]
+    fn plan_refusals() {
+        assert!(plan_for(&entry(vec![], false), &[]).is_err());
+        assert!(plan_for(&entry(vec!["https://example.com"], true), &[]).is_err());
+        assert!(plan_for(&entry(vec!["/bin/sh", "-c", "echo hi"], true), &[]).is_err());
+        assert!(plan_for(&entry(vec!["cmd.exe", "/c", "dir"], true), &[]).is_err());
+        // Interactive shell without payload is allowed.
+        assert!(plan_for(&entry(vec!["/bin/bash"], true), &[]).is_ok());
+        // Extra args cannot smuggle a shell payload either.
+        assert!(plan_for(
+            &entry(vec!["bash"], true),
+            &["-c".to_string(), "id".to_string()]
+        )
+        .is_err());
+    }
+}

@@ -78,3 +78,17 @@ cargo test --manifest-path crates/crabby-backup/Cargo.toml
 - Empty directories are not recorded in the manifest.
 - Screenshot PNGs use stored (uncompressed) zlib blocks: correct but
   ~2.6 MB at 1180x760.
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern):
+default read-only jobs/snapshots/history/verify/restore-plan;
+backup/restore/prune control with confirmation. Restore is
+two-step (plan is stored inside the facade, executed once,
+never agent-fabricated), `Overwrite` restore needs a separate
+`can_overwrite` grant, and retention pruning needs a separate
+`can_prune` grant. Restore refuses symlink destinations,
+out-of-target destinations, and stale plans before writing.
+Every control attempt is audited. Library facade only, not a
+network endpoint/MCP server, until a suite agent bus with
+caller authentication exists.

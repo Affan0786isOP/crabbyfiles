@@ -109,7 +109,9 @@ pub fn unique_destination(dest: &Path) -> PathBuf {
         .unwrap_or_default();
     for n in 1.. {
         let candidate = parent.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        // symlink_metadata, not exists(): a broken symlink candidate is
+        // occupied, and writing through it would follow it outside.
+        if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }

@@ -1,0 +1,17 @@
+[package]
+name = "crabby-search"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Search: Spotlight-like unified search overlay (apps, files, settings, actions, calculator, clipboard) on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-search"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

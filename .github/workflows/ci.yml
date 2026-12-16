@@ -62,7 +62,10 @@ jobs:
           # the same commit, with the justification ADR 0002 requires.
           # Direct deps (crates/foundation/Cargo.toml): sha2, hmac,
           # hkdf, aes-gcm, chacha20poly1305, x25519-dalek,
-          # ed25519-dalek. Everything else is their transitive tree:
+          # ed25519-dalek, curve25519-dalek (ristretto255 for the
+          # nearby PAKE; already in the tree as the dalek backend,
+          # so promoting it added no package). Everything else is
+          # their transitive tree:
           # RustCrypto/dalek trait and backend crates, proc-macro
           # support (syn/quote/proc-macro2/unicode-ident), build-time
           # cfg probes (cpufeatures, rustc_version/semver), and libc

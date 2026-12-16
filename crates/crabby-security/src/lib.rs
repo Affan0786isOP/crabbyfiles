@@ -26,6 +26,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod winmac;
+pub use winmac::{
+    check_from_bitlocker_status, check_from_csrutil, check_from_defender_status,
+    check_from_fdesetup, check_from_hotfix, check_from_netsh_profiles, check_from_socketfilterfw,
+    check_from_softwareupdate_history, check_from_spctl, latest_hotfix_epoch,
+};
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -405,8 +412,17 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
     None
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_firewall() -> Check {
     let cat = Category::Firewall;
+    #[cfg(windows)]
+    {
+        return winmac::probe_firewall_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_firewall_macos();
+    }
     if std::env::consts::OS != "linux" {
         return Check::new(
             "firewall",
@@ -464,8 +480,17 @@ fn probe_firewall() -> Check {
     }
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_updates() -> Check {
     let cat = Category::Updates;
+    #[cfg(windows)]
+    {
+        return winmac::probe_updates_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_updates_macos();
+    }
     if std::env::consts::OS != "linux" {
         return Check::new(
             "updates",
@@ -562,8 +587,17 @@ pub fn crypt_volumes(sys_block: &Path) -> Vec<String> {
     out
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_disk_encryption() -> Check {
     let cat = Category::DiskEncryption;
+    #[cfg(windows)]
+    {
+        return winmac::probe_encryption_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_encryption_macos();
+    }
     if std::env::consts::OS != "linux" {
         let tool = if std::env::consts::OS == "windows" {
             "BitLocker"
@@ -782,6 +816,7 @@ fn probe_agent_api(policy: &AgentPolicy) -> Check {
     )
 }
 
+#[cfg(not(windows))]
 fn probe_malware_scan(engine: &ScanEngine) -> Check {
     match engine {
         ScanEngine::ClamAv { path, version } => Check::new(
@@ -808,16 +843,46 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
 }
 
 /// Run every probe. Read-only; safe to call on refresh.
+/// Windows reports Defender state instead of the ClamAV check (the
+/// file-scan engine is still ClamAV when installed); macOS adds SIP
+/// and Gatekeeper checks and reports XProtect as unverified rather
+/// than claiming a scan engine it did not probe.
 pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport {
-    ProtectionReport::from_checks(vec![
+    let mut checks = vec![
         probe_firewall(),
         probe_updates(),
         probe_disk_encryption(),
         probe_account(),
         probe_app_permissions(),
         probe_agent_api(policy),
-        probe_malware_scan(engine),
-    ])
+    ];
+    #[cfg(windows)]
+    {
+        let _ = engine;
+        checks.push(winmac::probe_malware_windows());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        checks.extend(winmac::extra_checks_macos());
+        if engine.is_available() {
+            checks.push(probe_malware_scan(engine));
+        } else {
+            checks.push(Check::new(
+                "malware-scan",
+                Category::MalwareScan,
+                "Malware protection (XProtect)",
+                Status::Unknown,
+                "macOS ships XProtect, but its state is not probed in this build, so no protection is claimed here. Crabby file scanning needs ClamAV.",
+                "no XProtect probe in this build",
+                Some("Keep macOS updated so XProtect definitions stay current.".into()),
+            ));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        checks.push(probe_malware_scan(engine));
+    }
+    ProtectionReport::from_checks(checks)
 }
 
 // ------------------------------------------------------------------ hashing & scanning
@@ -1516,8 +1581,17 @@ impl AgentPolicy {
                 "agents can never be granted permission to change agent permissions".into(),
             );
         }
-        if let Some(p) = self.permissions.iter_mut().find(|p| p.scope == scope) {
+        // Update every entry for the scope (the vec is public, so a
+        // duplicate could otherwise keep `is_granted` true after a
+        // revoke), and insert when absent instead of silently
+        // reporting success for a grant that never landed.
+        let mut found = false;
+        for p in self.permissions.iter_mut().filter(|p| p.scope == scope) {
             p.granted = granted;
+            found = true;
+        }
+        if !found {
+            self.permissions.push(AgentPermission { scope, granted });
         }
         Ok(())
     }
@@ -1540,6 +1614,32 @@ impl AgentPolicy {
             ));
         }
         Decision::Allow
+    }
+}
+
+impl AgentPolicy {
+    /// Authorize one catalog action (`security.status`, …) and audit
+    /// the decision either way. Unknown actions are denied. Only
+    /// `Decision::Allow` may proceed: `NeedsConfirmation` means a
+    /// human must confirm that exact action first (there is no
+    /// confirmation token yet, so hosts must not treat a prior or
+    /// generic confirmation as covering a different action/target).
+    /// The `api_*` payload renderers below are host-internal: call
+    /// this first, never expose them directly to an agent/MCP tool.
+    pub fn authorize(
+        &self,
+        action_id: &str,
+        agent_api_enabled: bool,
+        actor: &str,
+        target: &str,
+        audit: &mut AuditLog,
+    ) -> Decision {
+        let decision = match AGENT_ACTIONS.iter().find(|a| a.id == action_id) {
+            Some(action) => self.evaluate(action.scope, agent_api_enabled),
+            None => Decision::Deny(format!("unknown action {action_id}")),
+        };
+        audit.append(actor, action_id, target, &decision, decision.reason());
+        decision
     }
 }
 
@@ -1624,7 +1724,19 @@ fn audit_hash(
     detail: &str,
     prev: &str,
 ) -> String {
-    let canonical = format!("{seq}|{unix}|{actor}|{action}|{target}|{decision}|{detail}|{prev}");
+    let mut canonical = String::from("crabby-security-audit-v2");
+    for field in [
+        seq.to_string(),
+        unix.to_string(),
+        actor.to_string(),
+        action.to_string(),
+        target.to_string(),
+        decision.to_string(),
+        detail.to_string(),
+        prev.to_string(),
+    ] {
+        canonical.push_str(&format!("|{}:{}", field.len(), field));
+    }
     hex(&foundation::crypto::sha256(canonical.as_bytes()))
 }
 
@@ -1632,7 +1744,7 @@ fn audit_hash(
 /// entry breaks every later hash, which [`AuditLog::verify`] catches.
 #[derive(Clone, Debug, Default)]
 pub struct AuditLog {
-    pub entries: Vec<AuditEntry>,
+    entries: Vec<AuditEntry>,
 }
 
 impl AuditLog {
@@ -1640,6 +1752,9 @@ impl AuditLog {
         Self {
             entries: Vec::new(),
         }
+    }
+    pub fn entries(&self) -> &[AuditEntry] {
+        &self.entries
     }
     pub fn append(
         &mut self,
@@ -1710,7 +1825,7 @@ impl AuditLog {
         &self.entries[start..]
     }
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# crabby-security audit v1\n");
+        let mut out = String::from("# crabby-security audit v2\n");
         for e in &self.entries {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -2265,6 +2380,24 @@ mod tests {
     }
 
     #[test]
+    fn set_granted_revoke_beats_duplicates_and_missing_scope() {
+        // Duplicate granted entry (public vec) must not survive revoke.
+        let mut policy = AgentPolicy::new();
+        policy.permissions.push(AgentPermission {
+            scope: AgentScope::ReadStatus,
+            granted: true,
+        });
+        policy.set_granted(AgentScope::ReadStatus, false).unwrap();
+        assert!(!policy.is_granted(AgentScope::ReadStatus));
+        // Granting a scope absent from the vec actually lands.
+        let mut policy = AgentPolicy {
+            permissions: Vec::new(),
+        };
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert!(policy.is_granted(AgentScope::ReadStatus));
+    }
+
+    #[test]
     fn audit_chain_detects_tampering() {
         let mut log = AuditLog::new();
         log.append("agent-1", "security.status", "-", &Decision::Allow, "ok");
@@ -2280,7 +2413,7 @@ mod tests {
         assert_eq!(log.tail(2).len(), 2);
 
         let parsed = AuditLog::parse(&log.serialize()).unwrap();
-        assert_eq!(parsed.entries, log.entries);
+        assert_eq!(parsed.entries(), log.entries());
 
         let mut tampered = log.clone();
         tampered.entries[0].detail = "edited".into();
@@ -2289,6 +2422,52 @@ mod tests {
         deleted.entries.remove(1);
         assert!(deleted.verify().is_err());
         assert!(AuditLog::parse(&tampered.serialize()).is_err());
+    }
+
+    #[test]
+    fn authorize_audits_every_decision() {
+        let mut policy = AgentPolicy::new();
+        let mut audit = AuditLog::new();
+        // Master switch off, then ungranted, then unknown: all deny.
+        assert!(matches!(
+            policy.authorize("security.status", false, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.authorize("security.status", true, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.authorize("security.explode", true, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert_eq!(
+            policy.authorize("security.status", true, "agent-1", "-", &mut audit),
+            Decision::Allow
+        );
+        // Granted write still cannot proceed without confirmation.
+        policy
+            .set_granted(AgentScope::ManageQuarantine, true)
+            .unwrap();
+        assert!(matches!(
+            policy.authorize(
+                "security.quarantine.delete",
+                true,
+                "agent-1",
+                "entry-1",
+                &mut audit
+            ),
+            Decision::NeedsConfirmation(_)
+        ));
+        assert_eq!(audit.entries().len(), 5);
+        assert!(audit.verify().is_ok());
+        let decisions: Vec<&str> = audit
+            .entries()
+            .iter()
+            .map(|e| e.decision.as_str())
+            .collect();
+        assert_eq!(decisions, vec!["deny", "deny", "deny", "allow", "confirm"]);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! Enter evaluates, Backspace deletes a token, Esc clears,
 //! Ctrl+C copies the result, Ctrl+V pastes an expression.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::Duration;

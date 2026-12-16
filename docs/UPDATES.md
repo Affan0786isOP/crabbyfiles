@@ -120,6 +120,34 @@ dual-run tests, not used for signing). Keep the seed offline
 regardless; signing is not exposed in the app. Key rotation: ship a release signed by the old key whose
 binary pins the new key; there is no in-band rotation, by design.
 
+## Crabby Store remote manifest
+
+The store (`crates/crabby-store`) has the same trust model with its
+own text manifest format: HTTPS fetch (plain HTTP loopback-only,
+redirect hops re-validated before following so HTTPS cannot be
+downgraded), Ed25519 verification against a pinned key
+(`STORE_PUBLIC_KEY`, currently `None`), then artifact download
+with size + SHA-256 verification before install staging. No
+production store server or key exists yet, so the GUI says so and
+downloads stay labeled simulated. Developers can run a fixture:
+
+```sh
+CRABBY_STORE_MANIFEST_URL=http://127.0.0.1:8080/manifest.txt \
+CRABBY_STORE_PUBKEY=<64 hex chars> \
+crabby-store   # debug build only; release env overrides are inert
+
+crabby-store --check-remote https://example.com/manifest.txt --pubkey <64 hex>
+crabby-store --download com.crabbyfiles.files \
+  --manifest-url https://example.com/manifest.txt --pubkey <64 hex> \
+  --stage-dir ./stage --install-dir ./install
+```
+
+Staging/install writes verified bytes under
+`<root>/<app-id>/<version>/artifact.bin` and never executes an
+installer. Key ceremony and the three kinds of signing
+(Ed25519 manifest vs Authenticode vs Developer ID) are in
+`docs/SIGNING.md`.
+
 ## Crash logs and session restore
 
 Related reliability pieces, documented here because they share the

@@ -1,0 +1,777 @@
+//! Semantic agent API: a UI-free facade over system/process
+//! sampling for agents and automation, following the suite
+//! pattern (crabby-clock / crabby-clipboard / crabby-notes):
+//! explicit permissions, confirmation for state-changing
+//! control actions, and an audit entry for every control
+//! attempt and every sensitive read, allowed or refused.
+//!
+//! Killing a process is, with terminal execution, the
+//! highest-risk verb in the suite, so it is shaped narrowly:
+//!
+//! - Default grant is read-only: system summary and process
+//!   metadata (name, pid, user, state, CPU, memory). Command
+//!   lines are withheld — argv routinely contains paths,
+//!   tokens and document names — behind the separate
+//!   default-off `can_read_cmdline` grant, and every cmdline
+//!   read (including a search that matches on cmdlines) is
+//!   audited. Without that grant, search matches name/user/pid
+//!   only, so it cannot be used as an oracle for argv contents.
+//! - `kill_process` needs the separate default-off `can_kill`
+//!   grant **and** explicit confirmation on every call, even
+//!   when the host disabled confirmation for ordinary control.
+//!   It takes an exact `(pid, expected_name)` pair and refuses
+//!   unless the latest snapshot has that pid with exactly that
+//!   name (case-sensitive), so a reused pid or a name-only
+//!   guess cannot kill the wrong process. PID 0/1, kernel
+//!   threads (ppid 0) and the task manager itself are refused
+//!   before the OS is asked. There is no kill-by-name,
+//!   kill-all, suspend/resume or priority verb.
+//! - Audit details carry pid, process name and signal. Command
+//!   lines are never written to the audit.
+//!
+//! The facade holds a snapshot; `refresh` re-samples. A
+//! `live` facade also re-samples immediately before a kill so
+//! the pid+name check runs against fresh state; an injected
+//! snapshot (tests, hosts with their own sampler) checks
+//! against the snapshot it was given, so hosts should refresh
+//! right before confirming a kill. On non-Linux platforms the
+//! sampler is the honest empty snapshot (see `sample_system`)
+//! and summaries say so instead of inventing numbers.
+//!
+//! Library facade only, not a network service or MCP endpoint.
+
+use crate::{
+    filter_rows, kill_guard, sample_system, sort_rows, KillSignal, ProcRow, SortKey,
+    SystemSnapshot, Tracker,
+};
+
+/// Cap on process rows returned by one read.
+pub const MAX_RESULTS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    /// System summary and process metadata (no command lines).
+    pub can_read: bool,
+    /// Full command lines and cmdline search. Separate from
+    /// `can_read` on purpose; every cmdline read is audited.
+    pub can_read_cmdline: bool,
+    /// Refresh the snapshot. (There is no other ordinary
+    /// control; killing has its own grant.)
+    pub can_control: bool,
+    /// `kill_process`. Separate from `can_control`; always
+    /// requires explicit confirmation and exact pid+name.
+    pub can_kill: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_read_cmdline: false,
+            can_control: false,
+            can_kill: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemSummary {
+    /// False when the platform sampler is the empty stub
+    /// (non-Linux today): numbers are then zeroes, honestly.
+    pub sampler_available: bool,
+    pub cpu_pct: f32,
+    pub core_pct: Vec<f32>,
+    pub mem_used_pct: f32,
+    pub mem_total_kb: u64,
+    pub mem_used_kb: u64,
+    pub swap_used_pct: f32,
+    pub load: (f32, f32, f32),
+    pub uptime_secs: u64,
+    pub process_count: usize,
+    pub thread_count: u64,
+    pub running_count: usize,
+}
+
+/// Process metadata. `cmdline` is empty unless the caller
+/// holds `can_read_cmdline`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessSummary {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub user: String,
+    pub state: char,
+    pub state_label: &'static str,
+    pub cpu_pct: f32,
+    pub cpu_time_secs: f64,
+    pub rss_kb: u64,
+    pub threads: u32,
+    pub cmdline: String,
+}
+
+type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String>>;
+
+pub struct AgentApi {
+    pub snapshot: SystemSnapshot,
+    pub permissions: AgentPermissions,
+    tracker: Tracker,
+    rows: Vec<ProcRow>,
+    self_pid: u32,
+    /// Re-sample immediately before a kill (live facades).
+    resample_before_kill: bool,
+    killer: Killer,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    /// Facade over an injected snapshot (tests, host samplers).
+    /// Kills check pid+name against this snapshot.
+    pub fn new(snapshot: SystemSnapshot, permissions: AgentPermissions) -> Self {
+        let mut tracker = Tracker::new();
+        let rows = tracker.update(&snapshot, 1.0);
+        Self {
+            snapshot,
+            permissions,
+            tracker,
+            rows,
+            self_pid: std::process::id(),
+            resample_before_kill: false,
+            killer: Box::new(crate::kill_process),
+            audit: Vec::new(),
+        }
+    }
+
+    /// Facade over the live system. Re-samples immediately
+    /// before a kill so the pid+name check is fresh.
+    pub fn live(permissions: AgentPermissions) -> Self {
+        let mut api = Self::new(sample_system(), permissions);
+        api.resample_before_kill = true;
+        api
+    }
+
+    /// Override the kill backend (tests, host policy). The
+    /// permission, confirmation and pid+name gates still run
+    /// before it is called.
+    pub fn with_killer(mut self, killer: Killer) -> Self {
+        self.killer = killer;
+        self
+    }
+
+    pub fn with_self_pid(mut self, self_pid: u32) -> Self {
+        self.self_pid = self_pid;
+        self
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn read_gate(&self) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            Err("permission denied: agent may not read process state".into())
+        }
+    }
+
+    fn sampler_available(&self) -> bool {
+        cfg!(target_os = "linux") || !self.snapshot.procs.is_empty()
+    }
+
+    pub fn system_summary(&self) -> Result<SystemSummary, String> {
+        self.read_gate()?;
+        Ok(SystemSummary {
+            sampler_available: self.sampler_available(),
+            cpu_pct: self.tracker.cpu_pct,
+            core_pct: self.tracker.core_pct.clone(),
+            mem_used_pct: self.snapshot.mem.used_pct(),
+            mem_total_kb: self.snapshot.mem.total_kb,
+            mem_used_kb: self.snapshot.mem.used_kb(),
+            swap_used_pct: self.snapshot.mem.swap_used_pct(),
+            load: self.snapshot.load,
+            uptime_secs: self.snapshot.uptime_secs,
+            process_count: self.snapshot.procs.len(),
+            thread_count: self.snapshot.thread_count(),
+            running_count: self.snapshot.running_count(),
+        })
+    }
+
+    fn summary(&self, row: &ProcRow) -> ProcessSummary {
+        let p = &row.proc;
+        ProcessSummary {
+            pid: p.pid,
+            ppid: p.ppid,
+            name: p.name.clone(),
+            user: p.user.clone(),
+            state: p.state,
+            state_label: p.state_label(),
+            cpu_pct: row.cpu_pct,
+            cpu_time_secs: p.cpu_time_secs(),
+            rss_kb: p.rss_kb,
+            threads: p.threads,
+            cmdline: if self.permissions.can_read_cmdline {
+                p.cmdline.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// List processes, optionally filtered and sorted. Without
+    /// `can_read_cmdline` the query matches name/user/pid only
+    /// and cmdlines are withheld; with it, the query may match
+    /// cmdlines and the search is audited (query text is not:
+    /// it may itself be a secret being searched for).
+    pub fn list_processes(
+        &mut self,
+        query: Option<&str>,
+        sort: SortKey,
+        descending: bool,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<ProcessSummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "list_processes",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read process state".into());
+        }
+        let mut rows = self.rows.clone();
+        sort_rows(&mut rows, sort, descending);
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let filtered: Vec<ProcRow> = match query {
+            None => rows,
+            Some(q) if self.permissions.can_read_cmdline => {
+                let hits: Vec<ProcRow> = filter_rows(&rows, q).into_iter().cloned().collect();
+                self.log(
+                    now,
+                    "list_processes",
+                    format!(
+                        "cmdline search ({} chars): {} processes returned",
+                        q.chars().count(),
+                        hits.len().min(limit.clamp(1, MAX_RESULTS))
+                    ),
+                    true,
+                    "read-only",
+                );
+                hits
+            }
+            Some(q) => {
+                let ql = q.to_lowercase();
+                rows.into_iter()
+                    .filter(|r| {
+                        r.proc.name.to_lowercase().contains(&ql)
+                            || r.proc.user.to_lowercase().contains(&ql)
+                            || r.proc.pid.to_string() == q
+                    })
+                    .collect()
+            }
+        };
+        Ok(filtered
+            .iter()
+            .take(limit.clamp(1, MAX_RESULTS))
+            .map(|r| self.summary(r))
+            .collect())
+    }
+
+    pub fn process_detail(&self, pid: u32) -> Result<ProcessSummary, String> {
+        self.read_gate()?;
+        self.rows
+            .iter()
+            .find(|r| r.proc.pid == pid)
+            .map(|r| self.summary(r))
+            .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))
+    }
+
+    /// Read one process's full command line. Sensitive: needs
+    /// `can_read_cmdline`, audited either way, and the audit
+    /// detail never contains the command line.
+    pub fn read_cmdline(&mut self, pid: u32, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read_cmdline {
+            self.log(
+                now,
+                "read_cmdline",
+                format!("refused cmdline read of pid {pid}: no cmdline permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read command lines".into());
+        }
+        match self.rows.iter().find(|r| r.proc.pid == pid) {
+            Some(row) => {
+                let (name, cmdline) = (row.proc.name.clone(), row.proc.cmdline.clone());
+                self.log(
+                    now,
+                    "read_cmdline",
+                    format!(
+                        "read cmdline of pid {pid} {name:?} ({} chars)",
+                        cmdline.chars().count()
+                    ),
+                    true,
+                    "read-only",
+                );
+                Ok(cmdline)
+            }
+            None => {
+                self.log(
+                    now,
+                    "read_cmdline",
+                    format!("no process {pid}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no process with pid {pid} in the latest snapshot"))
+            }
+        }
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let p = self.permissions;
+        let read_reason = if p.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let cmdline_reason = if p.can_read_cmdline {
+            "allowed; every cmdline read is audited".to_string()
+        } else {
+            "permission denied: command lines need their own grant".to_string()
+        };
+        let control_reason = if !p.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if p.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let kill_reason = if p.can_kill {
+            "allowed with explicit confirmation and exact pid+name on every call".to_string()
+        } else {
+            "permission denied: killing needs its own grant".to_string()
+        };
+        let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation,
+            reason,
+        };
+        vec![
+            info(
+                "system_summary",
+                "CPU, memory, load, uptime, counts",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_processes",
+                "List/search process metadata (cmdlines need their grant)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "process_detail",
+                "One process's metadata by pid",
+                p.can_read,
+                false,
+                read_reason,
+            ),
+            info(
+                "read_cmdline",
+                "Read one process's command line (audited)",
+                p.can_read_cmdline,
+                false,
+                cmdline_reason,
+            ),
+            info(
+                "refresh",
+                "Re-sample the system snapshot",
+                p.can_control,
+                p.require_confirmation,
+                control_reason,
+            ),
+            info(
+                "kill_process",
+                "End one process by exact pid+name (SIGTERM/SIGKILL)",
+                p.can_kill,
+                true,
+                kill_reason,
+            ),
+            info(
+                "kill_by_name",
+                "End processes by name",
+                false,
+                false,
+                "not available to agents: names are ambiguous; kill by exact pid+name".into(),
+            ),
+            info(
+                "kill_all",
+                "End many processes at once",
+                false,
+                false,
+                "not available to agents: one exact pid+name per confirmed call".into(),
+            ),
+            info(
+                "suspend_process",
+                "Suspend/resume a process",
+                false,
+                false,
+                "not available to agents: no suspend machinery in this app".into(),
+            ),
+            info(
+                "set_priority",
+                "Change process priority/nice",
+                false,
+                false,
+                "not available to agents: no priority machinery in this app".into(),
+            ),
+            info(
+                "start_process",
+                "Start a program",
+                false,
+                false,
+                "not available to agents here: execution belongs to the terminal facade".into(),
+            ),
+            info(
+                "read_process_memory",
+                "Read process memory/environment",
+                false,
+                false,
+                "not available to agents: no such machinery, and it would expose secrets".into(),
+            ),
+        ]
+    }
+
+    /// Re-sample the live system into the snapshot.
+    pub fn refresh(&mut self, dt_secs: f32, confirmed: bool, now: i64) -> Result<usize, String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "refresh",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                "refresh",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        self.snapshot = sample_system();
+        self.rows = self.tracker.update(&self.snapshot, dt_secs);
+        let count = self.snapshot.procs.len();
+        self.log(
+            now,
+            "refresh",
+            format!("re-sampled: {count} processes"),
+            true,
+            "read-only",
+        );
+        Ok(count)
+    }
+
+    /// End one process. Needs `can_kill`, explicit confirmation
+    /// on every call, and an exact `(pid, expected_name)` match
+    /// in the latest snapshot (re-sampled first on a live
+    /// facade). PID 0/1, kernel threads and this process are
+    /// refused before the OS is asked.
+    pub fn kill_process(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        signal: KillSignal,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        if !self.permissions.can_kill {
+            self.log(
+                now,
+                "kill_process",
+                format!("refused kill of pid {pid}: no kill permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not kill processes".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "kill_process",
+                format!("refused kill of pid {pid}: confirmation required"),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        if self.resample_before_kill {
+            self.snapshot = sample_system();
+            self.rows = self.tracker.update(&self.snapshot, 1.0);
+        }
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "kill_process", detail, false, "no state changed");
+            err
+        };
+        if let Err(e) = kill_guard(pid, self.self_pid) {
+            return Err(refuse(self, format!("refused kill of pid {pid}: {e}"), e));
+        }
+        let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
+            return Err(refuse(
+                self,
+                format!("refused kill of pid {pid}: not in latest snapshot"),
+                format!("no process with pid {pid} in the latest snapshot; refresh and retry"),
+            ));
+        };
+        if row.proc.name != expected_name {
+            // Do not echo the actual name back into the error:
+            // the caller must already know it to kill.
+            return Err(refuse(
+                self,
+                format!("refused kill of pid {pid}: name mismatch"),
+                format!("pid {pid} does not have the expected name; refresh and retry"),
+            ));
+        }
+        if row.proc.ppid == 0 {
+            return Err(refuse(
+                self,
+                format!("refused kill of pid {pid} {expected_name:?}: kernel thread"),
+                format!("refusing to end pid {pid} (kernel thread)"),
+            ));
+        }
+        match (self.killer)(pid, signal) {
+            Ok(msg) => {
+                self.log(
+                    now,
+                    "kill_process",
+                    format!("sent {} to pid {pid} {expected_name:?}", signal.label()),
+                    true,
+                    "a killed process cannot be unkilled; restart it to undo",
+                );
+                Ok(msg)
+            }
+            Err(e) => Err(refuse(
+                self,
+                format!("kill of pid {pid} {expected_name:?} failed"),
+                e,
+            )),
+        }
+    }
+
+    /// Honest stub: name-only killing is ambiguous and refused.
+    pub fn kill_by_name(&mut self, _name: &str, now: i64) -> Result<(), String> {
+        self.log(
+            now,
+            "kill_by_name",
+            "refused: kill by name is not available to agents".into(),
+            false,
+            "no state changed",
+        );
+        Err("not available to agents: kill by exact pid+name".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MemInfo, ProcInfo};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn proc(pid: u32, ppid: u32, name: &str, cmdline: &str) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid,
+            name: name.into(),
+            cmdline: cmdline.into(),
+            user: "roshan".into(),
+            uid: 1000,
+            state: 'S',
+            ticks: 500,
+            rss_kb: 1024,
+            vsize_kb: 4096,
+            swap_kb: 0,
+            threads: 2,
+        }
+    }
+
+    fn snapshot() -> SystemSnapshot {
+        SystemSnapshot {
+            mem: MemInfo {
+                total_kb: 16_000_000,
+                avail_kb: 8_000_000,
+                ..Default::default()
+            },
+            load: (0.5, 0.4, 0.3),
+            uptime_secs: 3600,
+            procs: vec![
+                proc(1, 0, "init", "/sbin/init"),
+                proc(
+                    4242,
+                    1,
+                    "crabbyfiles",
+                    "crabbyfiles --token secret-token-xyz",
+                ),
+                proc(4243, 1, "bash", "bash"),
+                proc(99, 0, "kthreadd", "[kthreadd]"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_grant_reads_metadata_without_cmdlines() {
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default());
+        let now = 1_700_000_100;
+        let summary = api.system_summary().unwrap();
+        assert_eq!(summary.process_count, 4);
+        let rows = api
+            .list_processes(None, SortKey::Pid, false, 10, now)
+            .unwrap();
+        assert!(rows.iter().all(|r| r.cmdline.is_empty()));
+        // Search cannot probe cmdline contents without the grant.
+        assert!(api
+            .list_processes(Some("secret-token-xyz"), SortKey::Pid, false, 10, now)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            api.list_processes(Some("crabby"), SortKey::Pid, false, 10, now)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(api.read_cmdline(4242, now).is_err());
+        assert!(api.refresh(1.0, true, now).is_err());
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api.audit().iter().all(|e| !e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn cmdline_grant_audits_without_cmdline_in_detail() {
+        let perms = AgentPermissions {
+            can_read_cmdline: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms);
+        let now = 1_700_000_100;
+        let cmdline = api.read_cmdline(4242, now).unwrap();
+        assert!(cmdline.contains("secret-token-xyz"));
+        let hits = api
+            .list_processes(Some("secret-token-xyz"), SortKey::Pid, false, 10, now)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(api.audit().iter().all(|e| e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn kill_needs_grant_confirmation_and_exact_pid_name() {
+        static KILLED: AtomicU32 = AtomicU32::new(0);
+        let perms = AgentPermissions {
+            can_kill: true,
+            require_confirmation: false, // kill must still confirm
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_killer(Box::new(|pid, _signal| {
+                KILLED.store(pid, Ordering::SeqCst);
+                Ok(format!("sent to {pid}"))
+            }));
+        let now = 1_700_000_100;
+        // No confirmation, wrong name, unknown pid, pid 1,
+        // kernel thread, self: all refused, killer never runs.
+        assert!(api
+            .kill_process(4242, "crabbyfiles", KillSignal::Term, false, now)
+            .is_err());
+        assert!(api
+            .kill_process(4242, "bash", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(4242, "CrabbyFiles", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(5555, "ghost", KillSignal::Term, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(1, "init", KillSignal::Kill, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(99, "kthreadd", KillSignal::Kill, true, now)
+            .is_err());
+        assert!(api
+            .kill_process(7777, "crabby-task-manager", KillSignal::Term, true, now)
+            .is_err());
+        assert_eq!(KILLED.load(Ordering::SeqCst), 0);
+        // Exact pid+name with confirmation goes through.
+        api.kill_process(4242, "crabbyfiles", KillSignal::Term, true, now)
+            .unwrap();
+        assert_eq!(KILLED.load(Ordering::SeqCst), 4242);
+        assert!(api.kill_by_name("bash", now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn actions_catalog_marks_unavailable_verbs() {
+        let api = AgentApi::new(snapshot(), AgentPermissions::default());
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert!(find("list_processes").allowed);
+        assert!(!find("read_cmdline").allowed);
+        assert!(!find("kill_process").allowed && find("kill_process").requires_confirmation);
+        assert!(!find("kill_by_name").allowed);
+        assert!(!find("start_process").allowed);
+    }
+}

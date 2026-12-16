@@ -6,6 +6,14 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
+ * STALE — protocol v2. The desktop core moved to v3 (SPAKE2-style
+ * PAKE over ristretto255 before the Noise handshake; see
+ * `crates/core/src/nearby.rs` module docs and `docs/ANDROID.md`)
+ * and rejects v2 peers. This file cannot pair with current
+ * desktop builds until the PAKE is ported with a vetted
+ * ristretto255 implementation; do not hand-roll the group
+ * arithmetic here.
+ *
  * Wire constants and codecs mirroring `crates/core/src/nearby.rs`
  * (protocol v2). Keep this file in lockstep with the Rust core:
  * any change there must land here in the same commit.

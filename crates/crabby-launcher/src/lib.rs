@@ -1,0 +1,44 @@
+//! Crabby Launcher core: the Crabby suite app registry plus
+//! discovered system apps (`.desktop` files, Start Menu
+//! entries), pinned / recent / frequent ordering, categories,
+//! ranked search, shell-free launch plans, Start-menu style
+//! preferences, and a semantic agent API with permissions and
+//! audit.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! is a Start-menu window on the shared Crabby UI engine with
+//! switchable Windows-style, Linux-style and Crabby layouts.
+//!
+//! Honest limits: binary `.lnk` shortcut targets are not parsed
+//! yet (listed by name, not launchable), URL shortcuts open
+//! through the OS handler rather than a direct spawn, and the
+//! agent API is a library facade, not a network endpoint.
+
+pub mod agent;
+pub mod discover;
+pub mod launch;
+pub mod persist;
+pub mod png;
+pub mod registry;
+
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use discover::{
+    demo_discovered_fixtures, discover_desktop_apps, discover_desktop_in_dirs,
+    discover_start_menu_apps, discover_start_menu_in_dirs, exec_argv, parse_desktop_entry,
+    parse_shortcut_fixture, parse_url_shortcut,
+};
+pub use launch::{execute, plan_for, LaunchOutcome, LaunchPlan};
+pub use persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
+pub use png::{encode_png_argb, encode_png_rgba};
+pub use registry::{
+    known_suite_slugs, slugify, suite_entries, AppEntry, AppSource, Category, IconGlyph, Registry,
+    Usage, DEFAULT_PINNED,
+};
+
+/// Wall-clock Unix seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,42 @@
+//! Crabby Window Management core: window/workspace/monitor
+//! model, tiling geometry (BSP / grid / master-stack /
+//! floating), snap zones and layouts, focus policies, MRU
+//! Alt-Tab, a shortcut registry, an honest host probe, and a
+//! deny-by-default semantic agent API.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! renders the model on the shared Crabby UI engine.
+//!
+//! Honest limits: this crate does not control real windows on
+//! any compositor yet. `probe` reads real session/DRM/process
+//! state on Linux and documents the X11/EWMH, Wayland
+//! foreign-toplevel, Win32 and macOS Accessibility paths that
+//! would apply placements; until one is wired, windows here
+//! are model windows and the UI labels them as such. There is
+//! no kill/force-close anywhere in the API.
+
+pub mod agent;
+pub mod model;
+pub mod png;
+pub mod probe;
+pub mod shortcuts;
+
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
+};
+pub use model::{
+    cascade_rect, demo_wm, layout_rects, remap_rect, snap_rect, snap_zone_at, AltTabSession,
+    Direction, FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement, SnapLayout,
+    SnapZone, Window, WindowState, Wm, Workspace,
+};
+pub use png::{encode_png_argb, encode_png_rgba};
+pub use probe::{probe_host, SessionKind, SessionProbe};
+pub use shortcuts::{Chord, ShortcutRegistry, WmAction};
+
+/// Wall-clock Unix seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

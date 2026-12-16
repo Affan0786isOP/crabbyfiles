@@ -65,12 +65,24 @@ Scopes: `security.status.read`, `security.checks.list`,
 `security.quarantine.manage`, `security.privacy.change` (write,
 confirm each time); `security.permissions.change` (never
 delegable). `AgentPolicy::evaluate` is the single decision point —
-master switch, grant and confirmation are checked there, and the
-caller audit-logs allow/confirm/deny alike. JSON payloads are
-hand-rolled with tested escaping (`api_status`, `api_list_checks`,
-`api_list_actions`, `api_audit_tail`); there is no socket/IPC
-transport yet — the model and payloads are the contract a transport
-will carry.
+master switch, grant and confirmation are checked there.
+`AgentPolicy::authorize(action_id, …)` is the enforceable gate a
+host/transport must call first: it resolves the catalog action,
+denies unknown actions, and audit-logs allow/confirm/deny alike;
+only `Allow` may proceed (`NeedsConfirmation` is not a token and
+must not be treated as covering a different action/target). The
+JSON payload renderers (`api_status`, `api_list_checks`,
+`api_list_actions`, `api_audit_tail`) are host-internal and do not
+check permissions themselves — never expose them directly as
+agent/MCP tools. There is no socket/IPC/MCP transport yet, and no
+agent execution path for the write catalog actions
+(scan/quarantine/privacy) — they exist as gated catalog entries
+only. Audit entries are SHA-256 hash-chained over a
+length-prefixed canonical form (format v2; v1 logs will not
+verify), append-only through the API, and in-memory in the GUI
+until persistence is wired; tail truncation needs an externally
+anchored head hash to detect. `--json` is a local-user CLI dump,
+not an agent call, and prints status/checks without a grant.
 
 ## Integration
 
@@ -86,8 +98,11 @@ crabby-text, ui).
 
 ## Known stubs / next steps
 
-- Windows/macOS probes (Defender/BitLocker, FileVault, per-app
-  privacy grants) return labeled "not verified" today.
+- Windows probes (netsh firewall, Defender, BitLocker, Get-HotFix)
+  and macOS probes (socketfilterfw, FileVault, SIP, Gatekeeper,
+  softwareupdate history) are implemented and parser-tested but
+  **unverified on hardware** (see WINMAC_BACKENDS.md). Per-app
+  privacy grants still return labeled "not verified".
 - No IPC transport for the agent API yet; no persistence wiring in
   the GUI yet (quarantine/audit/privacy serialize/parse exist and
   are tested; the GUI session is in-memory, quarantine files land

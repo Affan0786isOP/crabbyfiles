@@ -131,14 +131,15 @@ impl RecentFiles {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(file, self.to_json().to_pretty())
+        crate::atomic_write(file, self.to_json().to_pretty().as_bytes())
     }
 
     pub fn load(file: &Path) -> RecentFiles {
         // Recent files are a convenience: any failure (missing,
         // corrupt) degrades to an empty list, never a crash.
-        std::fs::read_to_string(file)
+        crate::read_text_capped(file, 1024 * 1024)
             .ok()
+            .flatten()
             .and_then(|text| Json::parse(&text).ok())
             .map(|json| Self::from_json(&json))
             .unwrap_or_default()

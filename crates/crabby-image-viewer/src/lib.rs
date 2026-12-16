@@ -10,10 +10,15 @@
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, EXIF panel, slideshow, drag-and-drop, paste.
 
+pub mod agent;
 pub mod exif;
 pub mod gallery;
 pub mod view;
 
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    ExifReport, ImageSummary, ViewState,
+};
 pub use exif::{format_name, human_bytes, parse_exif_fields};
 pub use gallery::{is_image_path, scan_gallery, Gallery};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};

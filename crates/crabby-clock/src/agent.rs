@@ -215,6 +215,16 @@ impl AgentApi {
             );
             return Err(format!("invalid alarm time {hour:02}:{minute:02}"));
         }
+        if label.chars().count() > 200 || self.alarms.len() >= 200 {
+            self.log(
+                now,
+                "add_alarm",
+                "label too long or alarm cap".into(),
+                false,
+                "no state changed",
+            );
+            return Err("alarm label too long or too many alarms (cap 200)".into());
+        }
         let id = self.next_id;
         self.next_id += 1;
         let mut alarm = Alarm::new(id, label, hour, minute);
@@ -303,15 +313,23 @@ impl AgentApi {
         now: i64,
     ) -> Result<u64, String> {
         self.gate("add_timer", confirmed, now)?;
-        if duration_ms <= 0 {
+        // Cap at 7 days: an unbounded duration/label/count is a
+        // memory and UI-spam vector once a bus exposes this.
+        if duration_ms <= 0
+            || duration_ms > 7 * 24 * 3600 * 1000
+            || label.chars().count() > 200
+            || self.timers.len() >= 200
+        {
             self.log(
                 now,
                 "add_timer",
-                "non-positive duration".into(),
+                "duration/label/count out of bounds".into(),
                 false,
                 "no state changed",
             );
-            return Err("timer duration must be positive".into());
+            return Err(
+                "timer duration must be 1ms..=7d, label <=200 chars, cap 200 timers".into(),
+            );
         }
         let id = self.next_id;
         self.next_id += 1;

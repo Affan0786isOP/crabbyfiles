@@ -1,11 +1,18 @@
 # Accessibility: status and plan
 
-Honest status as of 2026-12-15 (audit slice; see ranked gaps below): **the AT-SPI bridge now runs** — the
-app connects to the accessibility bus, embeds with the registry, and
-serves its live accessibility tree — but it has **not yet been verified
-with a real screen reader** (Orca/Accerciser), and several interfaces
-assistive tech relies on are still missing. Nothing in this document
-should be read as "accessibility is done."
+Honest status as of 2026-12-15 (accessibility-bridges slice): all three
+platform bridges now exist in code — AT-SPI (Linux, runs on the a11y
+bus), UI Automation (Windows, COM provider behind `WM_GETOBJECT`), and
+NSAccessibility (macOS, element tree on the content view) — and AT can
+**operate** controls, not just browse: Action/Text/EditableText/Value/
+Selection (AT-SPI), Invoke/Toggle/Selection/Value/RangeValue/
+ExpandCollapse patterns (UIA), and press/focus/set-value
+(NSAccessibility) all queue commands the app routes through the same
+paths as keyboard input. But **none of it has been verified with a real
+screen reader** (Orca/Accerciser, Narrator, VoiceOver): the Windows and
+macOS bridges are compile-checked for their targets only and have never
+run on those OSes. Nothing in this document should be read as
+"accessibility is done."
 
 ## What exists
 
@@ -16,6 +23,17 @@ should be read as "accessibility is done."
   bounds. Keyboard focus traversal (Tab/Shift+Tab) with a visible ring
   covers the same controls. `CRABBY_A11Y_DUMP=1` prints the tree with
   its AT-SPI payloads.
+- **Two-way model** (`crates/ui/src/accessibility.rs`): `A11yShared`
+  holds the latest snapshot plus a bounded AT command queue
+  (`A11yCommand`: activate/focus/set-text/set-selection/set-value/
+  select-child/select-all/clear). Nodes carry a stable semantic
+  `action_id` (`nav.back`, `row:/path`, `field.search`, ...) used by
+  commands and exposed as AT-SPI `AccessibleId` / UIA `AutomationId` /
+  NSAccessibility identifier, a `RangeValue` for scroll/progress
+  nodes, and character-offset text selection for fields. The app
+  drains commands each frame and applies them via
+  `activate_kb_focus`/`menu_action`/field editing, so AT activation
+  cannot diverge from keyboard behavior.
 - **Tree types** (`crates/ui/src/accessibility.rs`): roles (including
   toggle button, distinct from check box), names, values, states
   (focused/selected/checked/expanded/disabled/read-only/
@@ -72,8 +90,9 @@ should be read as "accessibility is done."
     file kind/size, place path, field contents, status detail — which
     previously never reached the wire) and `Component`
     (extents/position/size/contains/accessible-at-point/layer/alpha;
-    `GrabFocus`/`Set*` honestly return `false`).
-  - `org.freedesktop.DBus.Properties` Get/GetAll (read-only),
+    geometry `Set*` honestly returns `false`).
+  - `org.freedesktop.DBus.Properties` Get/GetAll (read-only except
+    `Value.CurrentValue`),
     `Introspectable`, `Peer`.
   - Focus signals: `Event.Focus:focus` and
     `Event.Object:StateChanged` (focused) when the focused node
@@ -85,6 +104,51 @@ should be read as "accessibility is done."
   - Tested end-to-end against a fake a11y bus in-process
     (auth/Hello/Embed, then AT-style `GetRole`, `Name`, `GetChildren`,
     `Parent`, `GetExtents` calls, and focus-signal capture).
+  - **Action/Text/EditableText/Value/Selection now answer** and are
+    advertised only where they work: Action on actionable nodes
+    (stable id + enabled; `click`/`toggle`/`activate` names),
+    Text + EditableText on fields (character-offset slicing,
+    caret/selection, insert/delete/set-contents; clipboard
+    copy/cut/paste honestly return `false`), Value on range nodes
+    (the file-list scroll bar; `CurrentValue` is writable),
+    Selection on the file list / places / tab list.
+    `Component.GrabFocus`/`ScrollTo` queue a focus command instead
+    of returning `false`. A `true` reply means "queued"; the next
+    snapshot shows the result.
+- **Windows UIA provider** (`crates/ui/src/uia.rs`): pure-Rust COM
+  FFI declarations (no `windows` crate), following the
+  `platform::windows_com` pattern — vtables and mapping compile and
+  are unit-tested on Linux, only `UiaReturnRawElementProvider` /
+  BSTR / SAFEARRAY / event raising are `cfg(windows)`. The Win32
+  backend answers `WM_GETOBJECT` through a handler the app
+  registers. Served: `IRawElementProviderSimple`/`Fragment`/
+  `FragmentRoot`, Invoke/Toggle/Selection/SelectionItem/Value/
+  RangeValue/ExpandCollapse patterns (same gating as AT-SPI),
+  property mapping (control type, name, automation id, bounding
+  rectangle with client origin, pattern availability, toggle/
+  selection/range state), navigate/runtime-id (hashed from the
+  stable id)/element-from-point/get-focus, and focus-change event
+  raising from the app loop. **Never run on Windows or against
+  Narrator**; the Text pattern is declared but not served.
+- **macOS NSAccessibility bridge** (`crates/ui/src/ns_accessibility.rs`):
+  runtime-registered `CrabbyA11yElement` (`NSAccessibilityElement`
+  subclass) per tree node, installed as the content view's
+  `accessibilityChildren` and rebuilt when the snapshot generation
+  changes; role/subrole/label/value/identifier/frame-in-parent/
+  enabled/focused/selected, `accessibilityPerformPress`,
+  `setAccessibilityFocused:`, `setAccessibilityValue:`, and
+  layout/focus change notifications. The mapping layer is tested
+  on Linux. **Never run on a Mac or against VoiceOver**; frames use
+  `accessibilityFrameInParentSpace` relative to the parent node
+  (flipped-view behavior unverified), element identity churns on
+  rebuild, and there is no text-marker/range support.
+- **Keyboard audit fixes**: Tab/Shift+Tab move through an open
+  context menu instead of falling through to focus traversal behind
+  it; modal overlays (settings, properties, confirm-delete, wizard,
+  compare, organize, global search, tag/batch/network/speed
+  dialogs, quicklook, menu, palette, nearby) suppress the focus
+  ring and block Tab traversal of the controls underneath. The
+  rename field and file-list scroll bar joined the tree.
 
 ## What does not exist yet
 
@@ -92,11 +156,10 @@ should be read as "accessibility is done."
   have not been run against the bridge; role/state choices follow GTK
   conventions but are unproven, and event shapes (especially the
   5-argument event signature) need a real client to confirm.
-- **Action/Text/EditableText/Value/Selection are not implemented**
-  and, per the no-silent-advertising rule, not claimed in
-  `GetInterfaces` either. An AT user can browse the tree but cannot
-  yet activate controls, read/edit text fields, or set selection
-  through AT-SPI.
+- **AT operation is queued, not synchronous.** DoAction/Invoke/press
+  return after queueing; if the app is busy or the node vanished,
+  the command is dropped silently. There is no completion or error
+  channel back to the AT client.
 - **Events are focus-only.** No children-added/removed, text,
   selection, or property-change events, and no `Cache`
   AddAccessible/RemoveAccessible signals. Clients must poll
@@ -108,49 +171,47 @@ should be read as "accessibility is done."
 - **Extents are window coordinates** for every `coord_type`; the app
   does not track its screen position, so screen-coordinate queries
   (magnifiers) will be wrong by the window offset.
-- **No Windows UIA bridge.** The Win32 backend has no
-  `IRawElementProviderSimple`/`Fragment` implementation, no control
-  patterns (Invoke, SelectionItem, Text, Value, ExpandCollapse), and
-  no UIA event raising. Windows runtime behavior in general is still
-  untested on real Windows (compile-checked only).
-- **Tree model gaps**: no description/help text, no heading levels,
-  no table row/column structure, no live-region politeness, no
-  value/min/max for progress and sliders, no text caret/selection
-  ranges. These need fields on `A11yNode` before either bridge can
-  expose them.
+- **UIA/NSAccessibility are unverified skeletons.** Both compile for
+  their targets and their mapping/COM logic is unit-tested on Linux,
+  but neither has run against Narrator/VoiceOver; GUIDs, vtable
+  layouts, frame conversion, and event shapes are from headers/docs,
+  not from a working session. UIA has no Text/Grid/Table patterns;
+  NSAccessibility has no text markers, announcements, or stable
+  element identity across rebuilds.
+- **Tree model gaps**: no description/help text distinct from value,
+  no heading levels, no table row/column structure, no live-region
+  politeness (status changes are not announced). Range values and
+  text caret/selection ranges now exist on `A11yNode`.
 
-## Ranked gaps (2026-12-15 audit)
+## Ranked gaps (2026-12-15, after bridges slice)
 
-1. **No real-AT verification anywhere.** Orca/Accerciser not run (not
-   installed in the dev VM); Windows UIA and macOS VoiceOver have no
-   bridge at all (no `IRawElementProvider*` in `windows.rs`, no
-   `NSAccessibility` in `macos.rs`) — on those platforms a screen
-   reader sees an empty custom-drawn window.
-2. **AT cannot operate anything.** Action/Text/EditableText/Value/
-   Selection unimplemented and unadvertised; `GrabFocus` returns
-   `false`. Needs a command channel from the server thread back into
-   the app (the snapshot is one-way today), reusing keyboard paths.
-3. **Tree coverage is partial.** Context menus, command palette,
-   rename field, breadcrumbs, preview contents (empty group), shelf,
-   operation progress, and every dialog's inner controls are absent;
-   dialogs are single leaf nodes. Menu/palette keyboard handling
-   exists, but AT users cannot discover them.
-4. **Events are focus-only** and node ids are positional (see above);
-   selection/text/children changes are invisible until polled, and a
-   held object path can silently retarget after scrolling/tab changes.
-5. **Keyboard traversal friction.** Tab walks *every* file row (no
-   roving focus: one Tab stop for the list, arrows inside it), arrow
-   keys move selection without moving `kb_focus` (focus ring and the
-   AT focused node go stale), and the ring is only suppressed for
-   menu/palette/nearby — it can paint under other dialogs. The ring
-   itself is 2.5px accent, 4.6–7.5:1 against content/surface/selected
-   in all themes (WCAG non-text minimum is 3:1).
-6. **Extents are window coordinates** for every `coord_type`;
-   magnifiers/screen-coordinate clients are wrong by the window offset.
-7. **Model gaps**: no help text, heading levels, table structure,
-   live regions (status changes are not announced), value ranges,
-   caret/selection ranges; the terminal is exposed as a single-line
-   entry, which misdescribes it.
+1. **No real-AT verification anywhere.** Orca/Accerciser, Narrator,
+   and VoiceOver have not been run against any bridge. This is the
+   top gap: role/state/event choices follow GTK/UIA/AppKit
+   conventions but are unproven, and the Windows/macOS code paths
+   have never executed.
+2. **Events are focus-only** (AT-SPI focus/state, UIA focus-changed,
+   NSAccessibility layout/focus notifications). No children-added/
+   removed, text, selection, or property-change events, and no
+   `Cache` add/remove signals. Clients must poll to see structural
+   changes.
+3. **Tree coverage is partial.** Breadcrumbs, preview contents (empty
+   group), shelf, operation progress, and most dialogs' inner
+   controls are absent; dialogs are single leaf nodes (confirm-delete
+   and the palette/menu/rename/scroll-bar are covered).
+4. **Node ids are only as stable as the tree shape** for object
+   paths/providers without an `action_id`; commands and automation
+   ids use the stable semantic id, but a held AT-SPI object path or
+   UIA fragment for a structural node can still retarget after
+   scrolling/tab changes.
+5. **Extents are window coordinates** at the model level; UIA adds
+   the client origin on Windows, AT-SPI reports window coordinates
+   for every `coord_type` (magnifiers will be wrong by the window
+   offset), and NSAccessibility frame-in-parent conversion is
+   unverified.
+6. **Model gaps**: no help text, heading levels, table structure,
+   live regions; the terminal is exposed as a single-line entry,
+   which misdescribes it (and is not editable through AT).
 
 ## Contrast (WCAG ratios, computed from `crates/ui/src/theme.rs`)
 
@@ -182,23 +243,22 @@ a control boundary.
 
 ## Plan, in order
 
-1. **Verify with Accerciser and Orca** against the sample folder; fix
-   role/state/event mismatches they reveal.
-2. **Stable node ids** in the app tree (identity-keyed, not
-   positional), then children/text/selection/property change events
-   from snapshot diffs, including `Cache` add/remove signals.
-3. **Action/Text/Value/Selection handlers**, wired to the same command
-   paths keyboard input uses, so AT-driven activation cannot diverge
-   from keyboard behavior. Advertise each interface only once it
-   answers.
-4. **Screen-coordinate extents** once the platform layer reports
-   window position.
-5. **UIA bridge (Windows).** Fragment provider over the same tree,
-   control patterns per role, UIA events from the same diff. Requires
-   a real Windows test environment, which we do not have yet.
+1. **Verify with real AT**: Accerciser + Orca on Linux, Narrator +
+   Accessibility Insights on Windows, VoiceOver + Accessibility
+   Inspector on macOS; fix role/state/event mismatches they reveal.
+2. **Change events from snapshot diffs**: children/text/selection/
+   property events (AT-SPI + `Cache` add/remove, UIA structure/
+   property changed, NSAccessibility announcements), so clients
+   stop polling.
+3. **Tree coverage**: dialog inner controls, breadcrumbs, preview
+   contents, operation progress (with range values), shelf.
+4. **Screen-coordinate extents** on AT-SPI once the platform layer
+   reports window position; verify NSAccessibility frames.
+5. **UIA Text pattern** (ITextProvider/ITextRangeProvider) and
+   NSAccessibility text markers, once field editing through AT is
+   proven with real clients.
 6. **Model extensions** as the bridges demand them: descriptions,
-   levels, table structure, value ranges, caret/selection, live
-   regions.
+   levels, table structure, live regions.
 7. **Localized role names** (`GetLocalizedRoleName`) once the i18n
    catalogs carry UI strings.
 

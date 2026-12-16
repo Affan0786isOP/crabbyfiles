@@ -1,0 +1,1200 @@
+//! Crabby Search — Spotlight-like unified search overlay on
+//! the Crabby UI engine (own platform/render/text/theme
+//! crates, no frameworks, no new dependencies, no emojis:
+//! icons are drawn vector shapes).
+//!
+//!   crabby-search [--theme light|dark|glass] [--demo]
+//!                 [--query TEXT] [--select N] [--store PATH]
+//!                 [--scan-root PATH]
+//!   crabby-search --render out.png   (headless screenshot)
+//! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
+//!
+//! Keyboard-first: type to search, Up/Down select, Enter
+//! executes, Tab cycles category, Ctrl+1..9 quick-executes,
+//! Ctrl+Z undoes, Esc clears then closes. Honest labels:
+//! catalog/demo/not-wired providers say so on every result;
+//! only calculator copy, clipboard copy, theme switching and
+//! clear-recents actually act today (see docs/SEARCH_OVERLAY.md).
+
+mod chrome;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
+use crabby_search::{
+    demo_history, demo_providers, encode_png_argb, live_providers, AgentApi, AgentPermissions,
+};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+const DEMO_NOW_UNIX: i64 = 1_797_372_330;
+const CHIPS: [Option<Category>; 7] = [
+    None,
+    Some(Category::App),
+    Some(Category::File),
+    Some(Category::Setting),
+    Some(Category::Action),
+    Some(Category::Calculator),
+    Some(Category::Clipboard),
+];
+
+struct App {
+    kind: ThemeKind,
+    hover: Point,
+    hits: Hits,
+    status: String,
+    demo: bool,
+    frozen_now: Option<i64>,
+    api: AgentApi,
+    query: String,
+    filter: Option<Category>,
+    selected: usize,
+    scroll: usize,
+    pending_confirm: Option<String>,
+    pending_copy: Option<String>,
+    can_undo: bool,
+    store_path: Option<PathBuf>,
+    close_requested: bool,
+}
+
+impl App {
+    fn new(
+        kind: ThemeKind,
+        demo: bool,
+        scan_root: Option<PathBuf>,
+        store_path: Option<PathBuf>,
+        query: String,
+        select: usize,
+    ) -> Self {
+        let now = if demo {
+            DEMO_NOW_UNIX
+        } else {
+            crabby_search::now_unix()
+        };
+        let providers = if demo {
+            demo_providers(now)
+        } else {
+            live_providers(now, scan_root)
+        };
+        let mut engine = Engine::new(providers);
+        if demo {
+            engine.history = demo_history(now);
+        } else if let Some(path) = &store_path {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                engine.history = History::deserialize(&text);
+            }
+        }
+        let perms = AgentPermissions {
+            can_query: true,
+            can_execute: true,
+            can_read_clipboard: true,
+            can_read_sensitive: true,
+            require_confirmation: true,
+        };
+        let status = if demo {
+            "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
+        } else {
+            "Files are a live bounded scan. Apps/settings/actions are catalogs until shell integration lands.".into()
+        };
+        Self {
+            kind,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status,
+            demo,
+            frozen_now: demo.then_some(DEMO_NOW_UNIX),
+            api: AgentApi::new(engine, perms),
+            query,
+            filter: None,
+            selected: select,
+            scroll: 0,
+            pending_confirm: None,
+            pending_copy: None,
+            can_undo: false,
+            store_path,
+            close_requested: false,
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.frozen_now.unwrap_or_else(crabby_search::now_unix)
+    }
+
+    fn results(&self) -> Vec<ScoredItem> {
+        self.api
+            .engine
+            .search(&self.query, self.filter, 60, self.now())
+    }
+
+    fn persist(&mut self) {
+        if self.demo {
+            return;
+        }
+        if let Some(path) = &self.store_path {
+            let _ = std::fs::write(path, self.api.engine.history.serialize());
+        }
+    }
+
+    fn execute_selected(&mut self) {
+        let results = self.results();
+        let Some(scored) = results.get(self.selected) else {
+            self.status = "Nothing to execute. Try a different search.".into();
+            return;
+        };
+        let id = scored.item.id.clone();
+        let destructive = scored.item.action.is_destructive();
+        if destructive && self.pending_confirm.as_deref() != Some(id.as_str()) {
+            self.pending_confirm = Some(id);
+            self.status = "Destructive action: press Enter again to confirm, Esc to cancel.".into();
+            return;
+        }
+        self.pending_confirm = None;
+        match self.api.execute(&id, destructive, self.now()) {
+            Ok(exec) => {
+                if let Some(text) = exec.copy_text {
+                    self.pending_copy = Some(text);
+                }
+                if let Some(theme) = &exec.theme {
+                    if let Some(k) = chrome::theme_from_str(theme) {
+                        self.kind = k;
+                    }
+                }
+                self.can_undo = exec.undoable;
+                self.status = exec.message;
+                self.persist();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn undo(&mut self) {
+        match self.api.undo(self.now()) {
+            Ok(msg) => {
+                self.status = msg;
+                self.can_undo = false;
+                self.persist();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let len = self.results().len();
+        if len == 0 {
+            return;
+        }
+        self.selected = (self.selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.pending_confirm = None;
+    }
+
+    fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.selected = 0;
+        self.scroll = 0;
+        self.pending_confirm = None;
+    }
+
+    fn click(&mut self, pt: Point) {
+        let Some(id) = self.hits.hit(pt).map(str::to_string) else {
+            return;
+        };
+        self.activate(&id);
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("chip:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.filter = CHIPS.get(i).copied().flatten();
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("row:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.selected == i {
+                    self.execute_selected();
+                } else {
+                    self.selected = i;
+                    self.pending_confirm = None;
+                }
+            }
+            return;
+        }
+        match id {
+            "execute" => self.execute_selected(),
+            "undo" => self.undo(),
+            "clear-query" => self.set_query(String::new()),
+            _ => {}
+        }
+    }
+}
+
+// ---------- icons (drawn, never emoji) ----------
+
+fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
+    let (x, y) = (c.x, c.y);
+    match cat {
+        Category::App => {
+            for (dx, dy) in [(-6.0, -6.0), (2.0, -6.0), (-6.0, 2.0), (2.0, 2.0)] {
+                p.rounded_rect(Rect::new(x + dx, y + dy, 6.0, 6.0), 1.5, color);
+            }
+        }
+        Category::File => {
+            p.polygon(
+                &[
+                    Point::new(x - 9.0, y - 5.0),
+                    Point::new(x - 3.0, y - 5.0),
+                    Point::new(x - 1.0, y - 2.0),
+                    Point::new(x + 9.0, y - 2.0),
+                    Point::new(x + 9.0, y + 7.0),
+                    Point::new(x - 9.0, y + 7.0),
+                ],
+                color,
+            );
+        }
+        Category::Setting => {
+            p.circle_border(c, 7.5, 2.4, color);
+            p.circle(c, 2.6, color);
+            for i in 0..4 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
+                p.line(
+                    Point::new(x + a.cos() * 7.0, y + a.sin() * 7.0),
+                    Point::new(x + a.cos() * 10.0, y + a.sin() * 10.0),
+                    2.4,
+                    color,
+                );
+            }
+        }
+        Category::Action => {
+            p.polygon(
+                &[
+                    Point::new(x + 2.0, y - 10.0),
+                    Point::new(x - 6.0, y + 1.0),
+                    Point::new(x - 1.0, y + 1.0),
+                    Point::new(x - 2.0, y + 10.0),
+                    Point::new(x + 6.0, y - 1.0),
+                    Point::new(x + 1.0, y - 1.0),
+                ],
+                color,
+            );
+        }
+        Category::Calculator => {
+            p.border(Rect::new(x - 7.0, y - 9.0, 14.0, 18.0), 2.0, 2.0, color);
+            p.line(
+                Point::new(x - 4.0, y - 5.0),
+                Point::new(x + 4.0, y - 5.0),
+                2.0,
+                color,
+            );
+            for (dx, dy) in [
+                (-4.0, 0.0),
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (-4.0, 5.0),
+                (0.0, 5.0),
+                (4.0, 5.0),
+            ] {
+                p.circle(Point::new(x + dx, y + dy), 1.3, color);
+            }
+        }
+        Category::Clipboard => {
+            p.border(Rect::new(x - 7.0, y - 8.0, 14.0, 17.0), 2.0, 2.0, color);
+            p.rounded_rect(Rect::new(x - 3.5, y - 11.0, 7.0, 5.0), 1.5, color);
+            p.line(
+                Point::new(x - 4.0, y - 1.0),
+                Point::new(x + 4.0, y - 1.0),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x - 4.0, y + 4.0),
+                Point::new(x + 2.0, y + 4.0),
+                1.8,
+                color,
+            );
+        }
+    }
+}
+
+fn search_icon(p: &mut Painter, c: Point, color: Color) {
+    p.circle_border(Point::new(c.x - 2.0, c.y - 2.0), 8.0, 2.6, color);
+    p.line(
+        Point::new(c.x + 4.0, c.y + 4.0),
+        Point::new(c.x + 10.0, c.y + 10.0),
+        2.8,
+        color,
+    );
+}
+
+fn status_color(status: SourceStatus, pal: &Pal) -> Color {
+    match status {
+        SourceStatus::Live => pal.good,
+        SourceStatus::Demo => CRAB,
+        SourceStatus::Catalog => pal.warn,
+        SourceStatus::NotWired => pal.danger,
+    }
+}
+
+// ---------- drawing ----------
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let pal = chrome::palette(app.kind);
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        "Crabby Search",
+        "Apps, files, settings, actions, calculator and clipboard in one place",
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+
+    let x = 28.0;
+    let width = w - 56.0;
+    let mut y = TITLE_H + 18.0;
+
+    // Search field (keyboard focus is always here).
+    let field = Rect::new(x, y, width, 62.0);
+    if glass {
+        p.glass_panel(field, 14.0, pal.field, 7.0);
+    } else {
+        p.shadow(
+            field,
+            14.0,
+            Point::new(0.0, 3.0),
+            8.0,
+            Color::BLACK.with_alpha(22),
+        );
+        p.rounded_rect(field, 14.0, pal.field);
+    }
+    p.border(field, 14.0, 1.8, CRAB);
+    search_icon(&mut p, Point::new(x + 34.0, y + 31.0), CRAB);
+    let placeholder = app.query.is_empty();
+    let shown = if placeholder {
+        "Search apps, files, settings, actions…  try  terminal,  file:report,  >theme,  128*46"
+    } else {
+        &app.query
+    };
+    let badge = if app.demo {
+        "DEMO DATA"
+    } else {
+        "LIVE FILE SCAN"
+    };
+    let badge_w = text.width(badge, 11.0) + 20.0;
+    text.draw(
+        &mut p,
+        &text.fit(shown, 21.0, width - 110.0 - badge_w),
+        x + 64.0,
+        y + 39.0,
+        21.0,
+        if placeholder { pal.faint } else { pal.ink },
+    );
+    if !placeholder {
+        // Caret after the query.
+        let qw = text.width(&app.query, 21.0).min(width - 120.0 - badge_w);
+        p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), CRAB);
+    }
+    let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
+    p.rounded_rect(badge_r, 12.0, CRAB.with_alpha(64));
+    p.border(badge_r, 12.0, 1.0, CRAB.with_alpha(140));
+    text.draw_center(
+        &mut p,
+        badge,
+        badge_r.x() + badge_w / 2.0,
+        y + 35.0,
+        11.0,
+        CRAB,
+        true,
+    );
+    y += 74.0;
+
+    // Provider strip: honest source labels, always visible.
+    let strip: Vec<String> = app
+        .api
+        .engine
+        .provider_notes()
+        .iter()
+        .map(|(label, status, _)| format!("{label}: {}", status.label().to_lowercase()))
+        .collect();
+    text.draw(
+        &mut p,
+        &text.fit(&strip.join("   ·   "), 12.0, width),
+        x + 2.0,
+        y + 12.0,
+        12.0,
+        pal.muted,
+    );
+    y += 26.0;
+
+    // Category chips.
+    let mut cx = x;
+    for (i, chip) in CHIPS.iter().enumerate() {
+        let label = chip.map(|c| c.label()).unwrap_or("All");
+        let cw = text.width(label, 13.0) + 30.0;
+        let r = Rect::new(cx, y, cw, 32.0);
+        let active = app.filter == *chip;
+        if active {
+            p.rounded_rect(r, 16.0, CRAB);
+        } else {
+            p.rounded_rect(r, 16.0, pal.chip);
+            p.border(r, 16.0, 1.0, pal.border);
+        }
+        text.draw_center(
+            &mut p,
+            label,
+            cx + cw / 2.0,
+            y + 21.0,
+            13.0,
+            if active { Color::WHITE } else { pal.muted },
+            active,
+        );
+        app.hits.push(r, format!("chip:{i}"));
+        cx += cw + 8.0;
+    }
+    text.draw_right(
+        &mut p,
+        "Tab cycles category",
+        x + width,
+        y + 21.0,
+        12.0,
+        pal.faint,
+        false,
+    );
+    y += 46.0;
+
+    let results = app.results();
+    if app.selected >= results.len() {
+        app.selected = results.len().saturating_sub(1);
+    }
+    let list_w = (width * 0.545).min(660.0);
+    let main_h = h - STATUS_H - y - 16.0;
+    draw_list(
+        app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
+    );
+    draw_preview(
+        app,
+        text,
+        &mut p,
+        results.get(app.selected),
+        x + list_w + 16.0,
+        y,
+        width - list_w - 16.0,
+        main_h,
+        &pal,
+        glass,
+    );
+
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        "Up/Down select  ·  Enter run  ·  Ctrl+1-9 quick  ·  Esc clear/close",
+        app.kind,
+        &pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_list(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    results: &[ScoredItem],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let heading = if results.is_empty() {
+        "No results"
+    } else if app.query.trim().is_empty() && app.filter.is_none() {
+        "Recents and frequents"
+    } else {
+        "Top results"
+    };
+    chrome::heading(text, p, heading, x + 2.0, y + 16.0, pal);
+    text.draw_right(
+        p,
+        &format!(
+            "{} result{}",
+            results.len(),
+            if results.len() == 1 { "" } else { "s" }
+        ),
+        x + w,
+        y + 16.0,
+        12.0,
+        pal.faint,
+        false,
+    );
+    if results.is_empty() {
+        let panel = Rect::new(x, y + 28.0, w, h - 28.0);
+        chrome::card(p, panel, pal, glass);
+        let lines = text.wrap(
+            "Nothing matches. Try fewer letters, a category prefix like file: or clip:, > for actions, or a calculation like 128*46. Clipboard entries only appear when that provider is wired or in demo mode.",
+            14.0,
+            w - 44.0,
+            6,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                x + 22.0,
+                y + 62.0 + i as f32 * 21.0,
+                14.0,
+                pal.muted,
+            );
+        }
+        return;
+    }
+    let row_h = 60.0;
+    let visible_rows = ((h - 28.0) / row_h).floor().max(1.0) as usize;
+    if app.selected < app.scroll {
+        app.scroll = app.selected;
+    } else if app.selected >= app.scroll + visible_rows {
+        app.scroll = app.selected + 1 - visible_rows;
+    }
+    let now = app.now();
+    let mut cy = y + 28.0;
+    for (i, scored) in results
+        .iter()
+        .enumerate()
+        .skip(app.scroll)
+        .take(visible_rows)
+    {
+        let item = &scored.item;
+        let r = Rect::new(x, cy, w, row_h - 8.0);
+        let selected = i == app.selected;
+        if selected {
+            p.rounded_rect(r, 11.0, pal.card_sel);
+            p.border(r, 11.0, 1.8, CRAB);
+        } else {
+            chrome::card(p, r, pal, glass);
+            if r.contains(app.hover) {
+                p.border(r, 11.0, 1.0, pal.faint);
+            }
+        }
+        // Quick-select number for the first nine rows.
+        if i < 9 {
+            text.draw_center(
+                p,
+                &format!("{}", i + 1),
+                x + 18.0,
+                cy + 32.0,
+                12.0,
+                pal.faint,
+                false,
+            );
+        }
+        let disc = Point::new(x + 52.0, cy + 26.0);
+        p.circle(
+            disc,
+            17.0,
+            if selected {
+                CRAB.with_alpha(40)
+            } else {
+                pal.chip
+            },
+        );
+        category_icon(p, item.category, disc, CRAB);
+        // Title with matched-letter highlighting.
+        let title = text.fit(&item.title, 15.5, w - 300.0);
+        draw_highlighted(
+            text,
+            p,
+            &title,
+            &scored.matched,
+            x + 82.0,
+            cy + 24.0,
+            15.5,
+            pal,
+        );
+        let mut subtitle = item.subtitle.clone();
+        if scored.uses > 0 {
+            subtitle = format!(
+                "{subtitle}  ·  used {}x, {}",
+                scored.uses,
+                relative_time(now, scored.last_used_unix)
+            );
+        }
+        text.draw(
+            p,
+            &text.fit(&subtitle, 12.0, w - 300.0),
+            x + 82.0,
+            cy + 43.0,
+            12.0,
+            pal.muted,
+        );
+        // Right: category + honest status; verb on selection.
+        let right_x = x + w - 16.0;
+        text.draw_right(
+            p,
+            item.category.singular(),
+            right_x,
+            cy + 21.0,
+            12.0,
+            pal.muted,
+            true,
+        );
+        let status = item.status.label();
+        let sw = text.width(status, 11.0);
+        p.circle(
+            Point::new(right_x - sw - 9.0, cy + 36.0),
+            3.5,
+            status_color(item.status, pal),
+        );
+        text.draw_right(
+            p,
+            status,
+            right_x,
+            cy + 40.0,
+            11.0,
+            status_color(item.status, pal),
+            false,
+        );
+        app.hits.push(r, format!("row:{i}"));
+        cy += row_h;
+    }
+    if results.len() > app.scroll + visible_rows {
+        text.draw_center(
+            p,
+            &format!(
+                "{} more below - keep pressing Down",
+                results.len() - app.scroll - visible_rows
+            ),
+            x + w / 2.0,
+            y + h - 4.0,
+            11.5,
+            pal.faint,
+            false,
+        );
+    }
+}
+
+/// Draw a title, matched chars in crab orange bold.
+#[allow(clippy::too_many_arguments)]
+fn draw_highlighted(
+    text: &Text,
+    p: &mut Painter,
+    title: &str,
+    matched: &[usize],
+    x: f32,
+    baseline: f32,
+    size: f32,
+    pal: &Pal,
+) {
+    if matched.is_empty() {
+        text.draw_bold(p, title, x, baseline, size, pal.ink);
+        return;
+    }
+    let mut pen = x;
+    for (i, ch) in title.chars().enumerate() {
+        let s = ch.to_string();
+        if matched.contains(&i) {
+            text.draw_bold(p, &s, pen, baseline, size, CRAB);
+        } else {
+            text.draw_bold(p, &s, pen, baseline, size, pal.ink);
+        }
+        pen += text.width(&s, size);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_preview(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    scored: Option<&ScoredItem>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let panel = Rect::new(x, y, w, h);
+    // Preview paper stays opaque in Glass.
+    if glass {
+        p.shadow(
+            panel,
+            12.0,
+            Point::new(0.0, 3.0),
+            9.0,
+            Color::BLACK.with_alpha(60),
+        );
+        p.rounded_rect(panel, 12.0, pal.paper);
+        p.border(panel, 12.0, 1.0, pal.border);
+    } else {
+        chrome::card(p, panel, pal, glass);
+    }
+    let Some(scored) = scored else {
+        text.draw(
+            p,
+            "Select a result to preview it.",
+            x + 22.0,
+            y + 42.0,
+            14.0,
+            pal.muted,
+        );
+        return;
+    };
+    let item = &scored.item;
+    // Header: icon disc + heading + chips.
+    let disc = Point::new(x + 42.0, y + 44.0);
+    p.circle(disc, 24.0, pal.chip);
+    category_icon(p, item.category, disc, CRAB);
+    let heading = text.fit(&item.preview.heading, 19.0, w - 110.0);
+    text.draw_bold(p, &heading, x + 80.0, y + 42.0, 19.0, pal.ink);
+    text.draw(
+        p,
+        &text.fit(&item.subtitle, 12.5, w - 110.0),
+        x + 80.0,
+        y + 64.0,
+        12.5,
+        pal.muted,
+    );
+    let mut chip_x = x + 22.0;
+    chip_x += chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + 8.0;
+    let status = item.status.label();
+    let sw = text.width(status, 11.5) + 18.0;
+    p.rounded_rect(
+        Rect::new(chip_x, y + 84.0, sw, 22.0),
+        11.0,
+        status_color(item.status, pal).with_alpha(30),
+    );
+    text.draw(
+        p,
+        status,
+        chip_x + 9.0,
+        y + 99.5,
+        11.5,
+        status_color(item.status, pal),
+    );
+    chip_x += sw + 8.0;
+    if scored.uses > 0 {
+        chrome::chip(
+            text,
+            p,
+            &format!("Used {}x", scored.uses),
+            chip_x,
+            y + 84.0,
+            pal,
+        );
+    }
+
+    // Body.
+    let mut cy = y + 140.0;
+    for para in &item.preview.body {
+        for line in text.wrap(para, 14.0, w - 44.0, 4) {
+            if cy > y + h - 210.0 {
+                break;
+            }
+            text.draw(p, &line, x + 22.0, cy, 14.0, pal.ink);
+            cy += 20.0;
+        }
+        cy += 8.0;
+    }
+
+    // Provider note: where this result really came from.
+    let note = app
+        .api
+        .engine
+        .provider_notes()
+        .into_iter()
+        .find(|(label, _, _)| label == &item.provider)
+        .map(|(_, _, note)| note)
+        .unwrap_or_default();
+    if !note.is_empty() && cy < y + h - 230.0 {
+        cy += 10.0;
+        chrome::heading(text, p, "Source", x + 22.0, cy, pal);
+        cy += 22.0;
+        for line in text.wrap(&note, 12.5, w - 44.0, 3) {
+            text.draw(p, &line, x + 22.0, cy, 12.5, pal.muted);
+            cy += 18.0;
+        }
+        cy += 6.0;
+        let rank_note = if crabby_search::parse_query(&app.query).text.is_empty() {
+            if scored.uses > 0 {
+                "Ranked by recency and frequency".to_string()
+            } else {
+                "Suggested".to_string()
+            }
+        } else {
+            format!("Match score: {}", scored.score)
+        };
+        text.draw(
+            p,
+            &format!("Provider: {}  ·  {rank_note}", item.provider),
+            x + 22.0,
+            cy,
+            12.5,
+            pal.faint,
+        );
+    }
+
+    // Metadata.
+    let meta_y = y + h - 188.0;
+    p.fill_rect(
+        Rect::new(x + 22.0, meta_y - 16.0, w - 44.0, 1.0),
+        pal.border,
+    );
+    for (i, (label, value)) in item.preview.meta.iter().take(5).enumerate() {
+        let ry = meta_y + i as f32 * 23.0;
+        text.draw(p, label, x + 22.0, ry, 12.5, pal.faint);
+        text.draw_right(
+            p,
+            &text.fit(value, 12.5, w - 170.0),
+            x + w - 22.0,
+            ry,
+            12.5,
+            pal.muted,
+            false,
+        );
+    }
+
+    // Action button + undo.
+    let by = y + h - 62.0;
+    let confirming = app.pending_confirm.as_deref() == Some(item.id.as_str());
+    let verb = if confirming {
+        format!("Confirm: {}", item.action.verb().to_lowercase())
+    } else if item.action.is_wired() {
+        format!("{}  (Enter)", item.action.verb())
+    } else {
+        format!("{} - not wired yet  (Enter explains)", item.action.verb())
+    };
+    let bw = if app.can_undo {
+        w - 44.0 - 118.0
+    } else {
+        w - 44.0
+    };
+    let button_r = Rect::new(x + 22.0, by, bw, 42.0);
+    chrome::button(
+        text,
+        p,
+        button_r,
+        &verb,
+        if confirming { Btn::Danger } else { Btn::Accent },
+        pal,
+        button_r.contains(app.hover),
+        14.0,
+    );
+    app.hits.push(button_r, "execute");
+    if app.can_undo {
+        let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, 42.0);
+        chrome::button(
+            text,
+            p,
+            undo_r,
+            "Undo",
+            Btn::Normal,
+            pal,
+            undo_r.contains(app.hover),
+            14.0,
+        );
+        app.hits.push(undo_r, "undo");
+    }
+}
+
+// ---------- args + main ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    demo: bool,
+    help: bool,
+    query: String,
+    select: usize,
+    store: Option<PathBuf>,
+    scan_root: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        demo: false,
+        help: false,
+        query: String::new(),
+        select: 0,
+        store: None,
+        scan_root: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--query" => a.query = value(&mut it, "--query")?,
+            "--select" => {
+                a.select = value(&mut it, "--select")?
+                    .parse()
+                    .map_err(|_| "--select needs a number".to_string())?
+            }
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Search — Spotlight-like unified search overlay
+
+Usage: crabby-search [--theme light|dark|glass] [--demo]
+                     [--query TEXT] [--select N]
+                     [--store PATH] [--scan-root PATH]
+                     [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_SEARCH_THEME works too)
+  --demo           Fixture files/clipboard + seeded recents,
+                   labelled (render mode implies demo)
+  --query <text>   Start with this query (also for screenshots)
+  --select <n>     Start with result n selected (screenshots)
+  --store <path>   Persist recents/frequents history here
+  --scan-root <p>  Live-scan this folder instead of home folders
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_SEARCH_RENDER works too)
+  --help           This text
+
+Type to search. Prefixes scope results: app: file: set: act:
+clip:, > for actions, = for calculator (bare math works too).
+Up/Down select, Enter runs, Tab cycles category, Ctrl+1-9
+quick-runs, Ctrl+Z undoes, Esc clears then closes.
+
+Honest limits: apps/settings/system actions are catalogs
+until Crabby Shell integration lands (Enter explains, never
+pretends); files are a bounded live scan of home folders;
+clipboard is demo-only until wired to Crabby Clipboard.
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_SEARCH_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_SEARCH_RENDER").ok());
+    let demo = args.demo || render.is_some();
+    let query = if args.query.is_empty() {
+        std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default()
+    } else {
+        args.query.clone()
+    };
+    let store = if demo { None } else { args.store.clone() };
+    let mut app = App::new(
+        kind,
+        demo,
+        args.scan_root.clone(),
+        store,
+        query,
+        args.select,
+    );
+    let text = Text::load();
+
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 820u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Search".into(),
+        width: 1180,
+        height: 780,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-search: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(100)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+                dirty = true;
+            }
+            Some(Event::Wheel { delta_y, .. }) => {
+                app.move_selection(if delta_y > 0.0 { 1 } else { -1 });
+                dirty = true;
+            }
+            Some(Event::PasteText(s)) => {
+                let mut q = app.query.clone();
+                for c in s.chars() {
+                    if !c.is_control() && q.len() < 120 {
+                        q.push(c);
+                    }
+                }
+                app.set_query(q);
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                let mut q = app.query.clone();
+                for c in s.chars() {
+                    if !c.is_control() && q.len() < 120 {
+                        q.push(c);
+                    }
+                }
+                if q != app.query {
+                    app.set_query(q);
+                }
+                dirty = true;
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                let primary = modifiers.primary();
+                match key {
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => app.undo(),
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'k') => {
+                        app.set_query(String::new())
+                    }
+                    PKey::Char(c) if primary && ('1'..='9').contains(&c) => {
+                        app.selected = c as usize - '1' as usize;
+                        app.execute_selected();
+                    }
+                    PKey::Backspace => {
+                        let mut q = app.query.clone();
+                        q.pop();
+                        app.set_query(q);
+                    }
+                    PKey::Enter => app.execute_selected(),
+                    PKey::Escape => {
+                        if app.pending_confirm.is_some() {
+                            app.pending_confirm = None;
+                            app.status = "Cancelled.".into();
+                        } else if !app.query.is_empty() || app.filter.is_some() {
+                            app.filter = None;
+                            app.set_query(String::new());
+                        } else {
+                            app.close_requested = true;
+                        }
+                    }
+                    PKey::Tab => {
+                        let cur = CHIPS.iter().position(|c| *c == app.filter).unwrap_or(0);
+                        let next = if modifiers.shift {
+                            (cur + CHIPS.len() - 1) % CHIPS.len()
+                        } else {
+                            (cur + 1) % CHIPS.len()
+                        };
+                        app.filter = CHIPS[next];
+                        app.selected = 0;
+                        app.scroll = 0;
+                    }
+                    PKey::Down => app.move_selection(1),
+                    PKey::Up => app.move_selection(-1),
+                    PKey::PageDown => app.move_selection(8),
+                    PKey::PageUp => app.move_selection(-8),
+                    _ => {}
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        if app.close_requested {
+            break;
+        }
+        if let Some(copy) = app.pending_copy.take() {
+            window.set_clipboard_text(copy);
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+    app.persist();
+}

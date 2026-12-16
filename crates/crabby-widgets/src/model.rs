@@ -1,0 +1,553 @@
+//! Widget board model: the catalog of widget kinds, placed
+//! widget instances with per-kind configuration, add / remove /
+//! reorder / resize operations, and the grid packing that turns
+//! board order + sizes into non-overlapping placements.
+//!
+//! The board is plain data. Rendering (main.rs / view.rs), the
+//! agent API (agent.rs) and persistence (persist.rs) all operate
+//! on this model, so every mutation path shares one validation
+//! story.
+
+/// The eight widget kinds shipped in the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WidgetKind {
+    Clock,
+    Calendar,
+    Weather,
+    System,
+    Notes,
+    Media,
+    Battery,
+    Network,
+}
+
+impl WidgetKind {
+    pub const ALL: [WidgetKind; 8] = [
+        WidgetKind::Clock,
+        WidgetKind::Calendar,
+        WidgetKind::Weather,
+        WidgetKind::System,
+        WidgetKind::Notes,
+        WidgetKind::Media,
+        WidgetKind::Battery,
+        WidgetKind::Network,
+    ];
+
+    /// Stable machine name used in persistence and the agent API.
+    pub fn id(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "clock",
+            WidgetKind::Calendar => "calendar",
+            WidgetKind::Weather => "weather",
+            WidgetKind::System => "system",
+            WidgetKind::Notes => "notes",
+            WidgetKind::Media => "media",
+            WidgetKind::Battery => "battery",
+            WidgetKind::Network => "network",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<WidgetKind> {
+        WidgetKind::ALL.iter().copied().find(|k| k.id() == s)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "Clock",
+            WidgetKind::Calendar => "Calendar",
+            WidgetKind::Weather => "Weather",
+            WidgetKind::System => "System",
+            WidgetKind::Notes => "Notes and to-do",
+            WidgetKind::Media => "Media",
+            WidgetKind::Battery => "Battery",
+            WidgetKind::Network => "Network",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "Analog and digital local time with the UTC offset labelled",
+            WidgetKind::Calendar => "Mini month grid with today highlighted",
+            WidgetKind::Weather => "Forecast for a configured place, once a provider is connected",
+            WidgetKind::System => "CPU, memory, load and uptime from the operating system",
+            WidgetKind::Notes => "A short note plus a checkable to-do list",
+            WidgetKind::Media => "Now playing from the system media session, once connected",
+            WidgetKind::Battery => "Charge level and state from the power supply",
+            WidgetKind::Network => "Interface traffic totals from the operating system",
+        }
+    }
+
+    /// Where the data really comes from today. Shown in the
+    /// add-widget picker and on the card, so a stub can never
+    /// pass as live data.
+    pub fn data_source(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "Live local time, fixed UTC offset",
+            WidgetKind::Calendar => "Live local date",
+            WidgetKind::Weather => "No provider connected yet",
+            WidgetKind::System => "Live readout: /proc on Linux",
+            WidgetKind::Notes => "Stored on this board only",
+            WidgetKind::Media => "No media session connected yet",
+            WidgetKind::Battery => "Live readout: /sys on Linux",
+            WidgetKind::Network => "Live readout: /proc/net/dev",
+        }
+    }
+
+    pub fn default_size(self) -> WidgetSize {
+        match self {
+            WidgetKind::Clock => WidgetSize::Large,
+            WidgetKind::Battery | WidgetKind::Network => WidgetSize::Small,
+            _ => WidgetSize::Medium,
+        }
+    }
+}
+
+/// Grid footprint of a widget. The board is a fixed-column grid;
+/// a size is a (columns, rows) span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WidgetSize {
+    /// 1 x 1
+    Small,
+    /// 2 x 1
+    Medium,
+    /// 2 x 2
+    Large,
+    /// 4 x 1 (full board width)
+    Wide,
+}
+
+impl WidgetSize {
+    pub const ALL: [WidgetSize; 4] = [
+        WidgetSize::Small,
+        WidgetSize::Medium,
+        WidgetSize::Large,
+        WidgetSize::Wide,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            WidgetSize::Small => "small",
+            WidgetSize::Medium => "medium",
+            WidgetSize::Large => "large",
+            WidgetSize::Wide => "wide",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<WidgetSize> {
+        WidgetSize::ALL.iter().copied().find(|k| k.id() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WidgetSize::Small => "Small",
+            WidgetSize::Medium => "Medium",
+            WidgetSize::Large => "Large",
+            WidgetSize::Wide => "Wide",
+        }
+    }
+
+    /// (column span, row span) on the board grid.
+    pub fn span(self) -> (usize, usize) {
+        match self {
+            WidgetSize::Small => (1, 1),
+            WidgetSize::Medium => (2, 1),
+            WidgetSize::Large => (2, 2),
+            WidgetSize::Wide => (4, 1),
+        }
+    }
+
+    /// Next size in the cycle the GUI's Size button walks.
+    pub fn next(self) -> WidgetSize {
+        match self {
+            WidgetSize::Small => WidgetSize::Medium,
+            WidgetSize::Medium => WidgetSize::Large,
+            WidgetSize::Large => WidgetSize::Wide,
+            WidgetSize::Wide => WidgetSize::Small,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub done: bool,
+}
+
+/// Per-widget configuration. One struct with kind-relevant
+/// fields (unused fields stay at defaults) keeps persistence
+/// and the agent API simple and forward-compatible: unknown
+/// fields in a store file are ignored, missing fields default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetConfig {
+    /// Custom card title; empty means the kind's default title.
+    pub title: String,
+    /// Clock: 12-hour display when true, 24-hour when false.
+    pub hour12: bool,
+    /// Clock: show seconds.
+    pub show_seconds: bool,
+    /// Weather: place name the forecast would be for.
+    pub location: String,
+    /// Weather: Celsius when true, Fahrenheit when false.
+    pub units_celsius: bool,
+    /// Notes: free-text note shown above the to-do list.
+    pub note: String,
+    /// Notes: the to-do list.
+    pub todos: Vec<TodoItem>,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            hour12: true,
+            show_seconds: false,
+            location: String::new(),
+            units_celsius: true,
+            note: String::new(),
+            todos: Vec::new(),
+        }
+    }
+}
+
+impl WidgetConfig {
+    pub fn for_kind(kind: WidgetKind) -> Self {
+        let mut cfg = WidgetConfig::default();
+        if kind == WidgetKind::Clock {
+            cfg.show_seconds = true;
+        }
+        cfg
+    }
+
+    /// Trim and cap free-text fields so a store file or an agent
+    /// call cannot grow the board without bound.
+    pub fn sanitised(mut self) -> Self {
+        self.title = cap(self.title.trim(), 48);
+        self.location = cap(self.location.trim(), 64);
+        self.note = cap(self.note.trim(), 280);
+        self.todos.truncate(24);
+        for t in &mut self.todos {
+            t.text = cap(t.text.trim(), 96);
+        }
+        self.todos.retain(|t| !t.text.is_empty());
+        self
+    }
+}
+
+fn cap(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetInstance {
+    pub id: u64,
+    pub kind: WidgetKind,
+    pub size: WidgetSize,
+    pub config: WidgetConfig,
+}
+
+impl WidgetInstance {
+    pub fn new(id: u64, kind: WidgetKind) -> Self {
+        Self {
+            id,
+            kind,
+            size: kind.default_size(),
+            config: WidgetConfig::for_kind(kind),
+        }
+    }
+
+    pub fn display_title(&self) -> &str {
+        if self.config.title.trim().is_empty() {
+            self.kind.title()
+        } else {
+            self.config.title.trim()
+        }
+    }
+}
+
+/// One placed widget on the grid, in cell coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub id: u64,
+    pub col: usize,
+    pub row: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+}
+
+/// The board: an ordered list of widgets. Order is the packing
+/// order (first-fit, row-major), so reordering is the layout
+/// control; there are no free-floating positions to overlap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Board {
+    pub widgets: Vec<WidgetInstance>,
+    pub next_id: u64,
+}
+
+/// Board grid width in columns.
+pub const BOARD_COLUMNS: usize = 4;
+/// Hard cap so the board (and its store file) stays bounded.
+pub const MAX_WIDGETS: usize = 24;
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Board {
+    pub fn new() -> Self {
+        Self {
+            widgets: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// The board a fresh install starts with: one of every kind,
+    /// arranged to fill a 4 x 4 grid exactly. Notes start empty;
+    /// nothing here is sample data presented as the user's own.
+    pub fn starter() -> Self {
+        let mut board = Board::new();
+        for kind in WidgetKind::ALL {
+            // Starter order packs to: clock 2x2, weather + system
+            // stacked right, calendar + notes, media + battery +
+            // network on the last row.
+            let _ = board.add(kind);
+        }
+        board
+    }
+
+    pub fn get(&self, id: u64) -> Option<&WidgetInstance> {
+        self.widgets.iter().find(|w| w.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut WidgetInstance> {
+        self.widgets.iter_mut().find(|w| w.id == id)
+    }
+
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.widgets.iter().position(|w| w.id == id)
+    }
+
+    /// Append a widget of `kind` at its default size. Multiple
+    /// widgets of one kind are allowed (two clocks, two note
+    /// boards); ids stay unique.
+    pub fn add(&mut self, kind: WidgetKind) -> Result<u64, String> {
+        if self.widgets.len() >= MAX_WIDGETS {
+            return Err(format!("board is full ({MAX_WIDGETS} widgets)"));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.widgets.push(WidgetInstance::new(id, kind));
+        Ok(id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<WidgetInstance, String> {
+        match self.index_of(id) {
+            Some(pos) => Ok(self.widgets.remove(pos)),
+            None => Err(format!("no widget with id {id}")),
+        }
+    }
+
+    /// Move a widget `delta` places in board order (negative =
+    /// earlier). Clamped at both ends; returns the new index.
+    pub fn move_by(&mut self, id: u64, delta: i64) -> Result<usize, String> {
+        let from = self
+            .index_of(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let to = (from as i64 + delta).clamp(0, self.widgets.len() as i64 - 1) as usize;
+        let w = self.widgets.remove(from);
+        self.widgets.insert(to, w);
+        Ok(to)
+    }
+
+    /// Move a widget to an absolute board-order index (clamped).
+    pub fn move_to(&mut self, id: u64, index: usize) -> Result<usize, String> {
+        let from = self
+            .index_of(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let to = index.min(self.widgets.len() - 1);
+        let w = self.widgets.remove(from);
+        self.widgets.insert(to, w);
+        Ok(to)
+    }
+
+    pub fn resize(&mut self, id: u64, size: WidgetSize) -> Result<WidgetSize, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let before = w.size;
+        w.size = size;
+        Ok(before)
+    }
+
+    /// Replace a widget's configuration (sanitised on the way
+    /// in). Returns the previous configuration for undo notes.
+    pub fn configure(&mut self, id: u64, config: WidgetConfig) -> Result<WidgetConfig, String> {
+        let w = self
+            .get_mut(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let before = std::mem::replace(&mut w.config, config.sanitised());
+        Ok(before)
+    }
+
+    /// First-fit row-major packing into `columns` columns.
+    /// Placements never overlap and never exceed the column
+    /// count (a Wide widget on a narrower grid is clamped).
+    pub fn layout(&self, columns: usize) -> Vec<Placement> {
+        let columns = columns.max(1);
+        // Occupancy rows, grown on demand.
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let mut out = Vec::with_capacity(self.widgets.len());
+        for w in &self.widgets {
+            let (cs, rs) = w.size.span();
+            let cs = cs.min(columns);
+            let placed: Option<(usize, usize)>;
+            let mut row = 0usize;
+            'search: loop {
+                while occupied.len() < row + rs {
+                    occupied.push(vec![false; columns]);
+                }
+                for col in 0..=columns - cs {
+                    let free = (0..rs).all(|dr| (0..cs).all(|dc| !occupied[row + dr][col + dc]));
+                    if free {
+                        placed = Some((col, row));
+                        break 'search;
+                    }
+                }
+                row += 1;
+            }
+            let (col, row) = placed.expect("packing search always terminates");
+            for dr in 0..rs {
+                for dc in 0..cs {
+                    occupied[row + dr][col + dc] = true;
+                }
+            }
+            out.push(Placement {
+                id: w.id,
+                col,
+                row,
+                col_span: cs,
+                row_span: rs,
+            });
+        }
+        out
+    }
+
+    /// Grid rows the current layout needs.
+    pub fn layout_rows(&self, columns: usize) -> usize {
+        self.layout(columns)
+            .iter()
+            .map(|p| p.row + p.row_span)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_board_has_every_kind_and_packs_4x4() {
+        let board = Board::starter();
+        assert_eq!(board.widgets.len(), 8);
+        for kind in WidgetKind::ALL {
+            assert_eq!(board.widgets.iter().filter(|w| w.kind == kind).count(), 1);
+        }
+        let layout = board.layout(BOARD_COLUMNS);
+        assert_eq!(board.layout_rows(BOARD_COLUMNS), 4);
+        // No overlaps, everything inside the grid.
+        let mut cells = std::collections::HashSet::new();
+        for p in &layout {
+            assert!(p.col + p.col_span <= BOARD_COLUMNS);
+            for r in p.row..p.row + p.row_span {
+                for c in p.col..p.col + p.col_span {
+                    assert!(cells.insert((c, r)), "overlap at {c},{r}");
+                }
+            }
+        }
+        // Clock anchors the top-left at 2x2.
+        let clock = &layout[0];
+        assert_eq!(
+            (clock.col, clock.row, clock.col_span, clock.row_span),
+            (0, 0, 2, 2)
+        );
+    }
+
+    #[test]
+    fn add_remove_move_resize() {
+        let mut board = Board::new();
+        let a = board.add(WidgetKind::Clock).unwrap();
+        let b = board.add(WidgetKind::Notes).unwrap();
+        let c = board.add(WidgetKind::Clock).unwrap(); // duplicates allowed
+        assert_ne!(a, c);
+        assert_eq!(board.move_by(c, -2).unwrap(), 0);
+        assert_eq!(board.widgets[0].id, c);
+        // Clamped at the end.
+        assert_eq!(board.move_by(c, 99).unwrap(), 2);
+        assert_eq!(board.move_to(c, 1).unwrap(), 1);
+        assert_eq!(board.widgets[1].id, c);
+        let before = board.resize(b, WidgetSize::Wide).unwrap();
+        assert_eq!(before, WidgetSize::Medium);
+        assert_eq!(board.get(b).unwrap().size, WidgetSize::Wide);
+        let removed = board.remove(a).unwrap();
+        assert_eq!(removed.kind, WidgetKind::Clock);
+        assert!(board.remove(a).is_err());
+        assert!(board.move_by(999, 1).is_err());
+        assert!(board.resize(999, WidgetSize::Small).is_err());
+        // Ids are never reused after removal.
+        let d = board.add(WidgetKind::Media).unwrap();
+        assert!(d > c);
+    }
+
+    #[test]
+    fn board_cap_and_config_sanitising() {
+        let mut board = Board::new();
+        for _ in 0..MAX_WIDGETS {
+            board.add(WidgetKind::Battery).unwrap();
+        }
+        assert!(board.add(WidgetKind::Battery).is_err());
+
+        let mut board = Board::new();
+        let id = board.add(WidgetKind::Notes).unwrap();
+        let cfg = WidgetConfig {
+            title: "  My board  ".into(),
+            note: "x".repeat(500),
+            todos: (0..40)
+                .map(|i| TodoItem {
+                    text: format!(" task {i} "),
+                    done: i % 2 == 0,
+                })
+                .collect(),
+            ..WidgetConfig::default()
+        };
+        board.configure(id, cfg).unwrap();
+        let w = board.get(id).unwrap();
+        assert_eq!(w.display_title(), "My board");
+        assert_eq!(w.config.note.chars().count(), 280);
+        assert_eq!(w.config.todos.len(), 24);
+        assert_eq!(w.config.todos[0].text, "task 0");
+        assert!(board.configure(999, WidgetConfig::default()).is_err());
+    }
+
+    #[test]
+    fn layout_clamps_wide_and_handles_empty() {
+        let empty = Board::new();
+        assert!(empty.layout(4).is_empty());
+        assert_eq!(empty.layout_rows(4), 0);
+        let mut board = Board::new();
+        let id = board.add(WidgetKind::System).unwrap();
+        board.resize(id, WidgetSize::Wide).unwrap();
+        let layout = board.layout(2);
+        assert_eq!(layout[0].col_span, 2);
+        // Kind/size id roundtrips.
+        for k in WidgetKind::ALL {
+            assert_eq!(WidgetKind::from_id(k.id()), Some(k));
+        }
+        for s in WidgetSize::ALL {
+            assert_eq!(WidgetSize::from_id(s.id()), Some(s));
+        }
+        assert_eq!(WidgetKind::from_id("nope"), None);
+        assert_eq!(WidgetSize::Wide.next(), WidgetSize::Small);
+    }
+}

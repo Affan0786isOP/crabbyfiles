@@ -9,8 +9,8 @@
 //! eraser accordingly).
 //!
 //! Honest limits: one layer, no text tool, no selection tool,
-//! PNG export is stored-deflate (valid but uncompressed, so
-//! files are large), BMP export is 32-bit uncompressed.
+//! PNG export uses the shared suite-ui
+//! encoder (filtered, compressed), BMP export is 32-bit uncompressed.
 
 /// Blend `src` over `dst` (both ARGB, non-premultiplied).
 pub fn blend_over(dst: u32, src: u32) -> u32 {

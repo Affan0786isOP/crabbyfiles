@@ -16,7 +16,7 @@ pub mod agent;
 pub mod calc;
 pub mod convert;
 pub mod engine;
-pub mod png;
+pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use calc::{Calculator, HistoryEntry, Key};

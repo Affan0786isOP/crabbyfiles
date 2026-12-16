@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Firewall
+GenericName=Firewall
+Comment=Firewall status and traffic rules
+Exec=crabby-firewall
+Icon=crabby-firewall
+Terminal=false
+Categories=System;Security;
+Keywords=crabby;firewall;network;rules;ports;traffic;block;allow;
+StartupNotify=true

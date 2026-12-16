@@ -135,17 +135,56 @@ utilities|notifications|clipboard|calculator` with
 `CRABBY_SHELL_RENDER=/path/out.ppm` (render mode seeds demo
 notifications/clipboard so panels are not empty).
 (CPU% deltas, RSS, SIGTERM end-task); Settings / Control Center
-with Display, Sound, Network, Personalization, Accounts, Privacy
-and Accessibility basics (`crates/crabby-shell/src/settings.rs`):
-real readouts where the system exposes them (DRM displays,
-backlight, `/proc/asound/cards`, interfaces/gateway/DNS,
-`/etc/passwd` accounts), volume/brightness applied via
-wpctl/pactl/backlight when available, theme/accent/wallpaper and
-accessibility text size/contrast applied live, everything else an
-honestly-labelled stored preference in
-`~/.config/crabby/settings.toml`; telemetry is locked off (Crabby
-collects none). Utilities grid. Rendered with the own UI engine
-(platform/render/text/theme). Screenshots:
+(`crates/crabby-shell/src/settings.rs`) with sixteen categories:
+Display, Sound, Network, Power, Storage, Bluetooth, Printers,
+Default Apps, Startup, Personalization, Gaming, Users,
+Time & Language, Update, Privacy and Accessibility. Real Linux
+readouts where the system exposes them (DRM displays, backlight,
+`/proc/asound/cards`, interfaces/gateway/DNS, battery/AC and CPU
+governor, statvfs drive usage, trash/thumbnail-cache/temp sizes,
+Bluetooth adapters + rfkill state, CUPS printers, mimeapps.list
+defaults, autostart entries, GPU driver, controllers, timezone/
+locale/keymap, package-metadata freshness, `/etc/passwd` + groups);
+on Windows/macOS those rows say "not available yet" instead of
+inventing values. Safe user-scoped writes land for real after an
+opaque confirmation dialog (empty trash, clear thumbnail cache,
+Bluetooth radio via rfkill, default printer via lpoptions, default
+apps via mimeapps.list, startup enable/disable, power-plan governor
+attempt, test page, reset); volume/brightness apply via
+wpctl/pactl/backlight when available; theme/accent/wallpaper,
+taskbar clock, time/date format and accessibility text
+size/contrast apply live; everything else is an honestly-labelled
+stored preference in `~/.config/crabby/settings.toml`. Telemetry is
+locked off (Crabby collects none). Up/Down switches category, R
+resets the category (with confirmation). Semantic agent API:
+`crabby-shell settings list|get <id>|set <id> <value> [--confirm]|
+reset [id|category:Name] [--confirm]|--json`, gated by
+Privacy > Agent access with per-action confirmation and an audit
+trail in the library API. Utilities grid. Rendered with the own UI
+engine (platform/render/text/theme); the Settings panel and
+confirmation dialog are opaque in Light, Dark and Glass. Screenshots:
 `docs/screenshot-crabby-shell.png`,
 `docs/screenshot-crabby-shell-tasks.png`,
-`docs/screenshot-crabby-settings.png`.
+`docs/screenshot-crabby-settings.png`,
+`docs/screenshot-crabby-settings-power-light.png`,
+`docs/screenshot-crabby-settings-storage-dark.png`,
+`docs/screenshot-crabby-settings-bluetooth-glass.png`,
+`docs/screenshot-crabby-settings-confirm-glass.png`.
+
+## Suite integration (2026-12-15)
+
+The ISO profile now ships the full suite, not just CrabbyFiles +
+Shell: `packaging/distro/suite-apps.tsv` (26 apps) drives the cargo
+build, binary install, and generated `.desktop` launcher registration
+in `build-iso.sh`; `validate-distro.sh` fails if a `crabby-*` binary
+crate is missing from the manifest. Session is a registered `Crabby`
+xsessions entry (LightDM autologin, Openbox WM underneath, Crabby
+Shell autostart with suite-pinned taskbar). Defaults via
+`mimeapps.list` (files/text/images/PDF/archives/media/calendar/
+http/mailto → suite apps). First-boot hook `crabby-first-boot` opens
+the CrabbyFiles welcome wizard once per home. Boot branding:
+isolinux splash + guarded menu-title rewrite hook (no custom
+bootloader templates). Still prototype: no installer, no update
+channel, shared icon for all apps, Browser/Mail defaults despite
+shell/stub limits, GRUB splash unthemed. Detail + gaps:
+`packaging/distro/README.md`.

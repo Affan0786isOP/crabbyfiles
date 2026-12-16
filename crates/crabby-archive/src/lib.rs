@@ -30,9 +30,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crabby_core::archive::{
-    detect_format, list_archive, list_zip, read_archive_entry, safe_join, ArchiveError,
-    ArchiveFormat, ZipWriter,
+    contained_join, create_contained_dir, detect_format, list_archive, list_zip, prepare_dest,
+    read_archive_entry, safe_join, write_contained_file, ArchiveError, ArchiveFormat,
+    ExtractionBudget, ZipWriter,
 };
+
+pub mod agent;
 use crabby_core::tar::{gzip, TarWriter};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -284,15 +287,22 @@ impl ArchiveDoc {
 
     /// Extract selected entry indices under `dest`. Safety contract:
     /// *every* selected entry is preflighted before anything is
-    /// written — path-slip via core's `safe_join`, link entries, and
-    /// encrypted entries abort the whole operation unwritten.
+    /// written — path-slip, link entries, encrypted entries,
+    /// duplicate destinations, a pre-existing symlink/junction
+    /// anywhere in a destination chain, a file/dir type clash, an
+    /// `Overwrite::Fail` conflict, and the decompression-bomb
+    /// budget all abort the whole operation unwritten. Writes go
+    /// through core's contained extraction (O_NOFOLLOW on Unix),
+    /// never `fs::write` on a lexically-joined path, so a symlink
+    /// planted in `dest` cannot redirect a write outside it.
     pub fn extract(
         &self,
         indices: &[usize],
         dest: &Path,
         overwrite: Overwrite,
     ) -> Result<ExtractReport> {
-        let mut plan: Vec<(&EntryView, PathBuf)> = Vec::new();
+        // Validate names/types before creating dest at all.
+        let mut entries: Vec<&EntryView> = Vec::new();
         for &index in indices {
             let entry = self
                 .entries
@@ -309,35 +319,65 @@ impl ArchiveDoc {
                     "password-protected entry (decryption not supported yet)",
                 ));
             }
-            let path = safe_join(dest, &entry.name)?;
+            safe_join(dest, &entry.name)?;
+            entries.push(entry);
+        }
+        let dest = prepare_dest(dest)?;
+        let mut plan: Vec<(&EntryView, PathBuf)> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut budget = ExtractionBudget::default();
+        for entry in entries {
+            let path = contained_join(&dest, &entry.name)?;
+            if !seen.insert(path.clone()) {
+                return Err(ArchiveError::Invalid(
+                    "duplicate destination in extraction selection",
+                ));
+            }
+            budget.check_entry(if entry.is_dir { 0 } else { entry.size }, entry.packed_size)?;
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if entry.is_dir && !meta.is_dir() {
+                    return Err(ArchiveError::Invalid(
+                        "destination exists and is not a directory",
+                    ));
+                }
+                if !entry.is_dir && meta.is_dir() {
+                    return Err(ArchiveError::Invalid(
+                        "destination exists and is a directory",
+                    ));
+                }
+                if !entry.is_dir && overwrite == Overwrite::Fail {
+                    return Err(ArchiveError::Invalid("destination file exists"));
+                }
+            }
             plan.push((entry, path));
         }
-        fs::create_dir_all(dest)?;
+        // A file entry that is also an ancestor of another entry
+        // can never extract cleanly; refuse before writing.
+        for (entry, path) in &plan {
+            if !entry.is_dir
+                && plan
+                    .iter()
+                    .any(|(_, other)| other != path && other.starts_with(path))
+            {
+                return Err(ArchiveError::Invalid(
+                    "archive entry is both a file and a parent directory",
+                ));
+            }
+        }
         let mut report = ExtractReport::default();
         for (entry, path) in plan {
             if entry.is_dir {
-                fs::create_dir_all(&path)?;
+                create_contained_dir(&dest, &entry.name)?;
                 continue;
             }
-            if path.exists() {
-                match overwrite {
-                    Overwrite::Fail => {
-                        return Err(ArchiveError::Invalid("destination file exists"));
-                    }
-                    Overwrite::Skip => {
-                        report.skipped.push(path);
-                        continue;
-                    }
-                    Overwrite::Replace => {}
-                }
-            }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            if path.exists() && overwrite == Overwrite::Skip {
+                report.skipped.push(path);
+                continue;
             }
             let bytes = read_archive_entry(&self.data, entry.index)?;
-            fs::write(&path, &bytes)?;
+            let written = write_contained_file(&dest, &entry.name, &bytes)?;
             report.bytes_written += bytes.len() as u64;
-            report.written.push(path);
+            report.written.push(written);
         }
         Ok(report)
     }
@@ -753,10 +793,20 @@ impl DropQueue {
         Ok((out, warnings))
     }
 
+    /// Write a new archive file. Refuses to overwrite an existing
+    /// path (including through a symlink): `create_new` fails if
+    /// anything is already there, so creating an archive can never
+    /// silently destroy an existing file. Callers pick a fresh
+    /// name (the GUI already uniquifies).
     pub fn create_file(&self, spec: CreateSpec, out_path: &Path) -> Result<(u64, Vec<String>)> {
         let (items, warnings) = self.expand()?;
         let bytes = create_archive(spec, &items)?;
-        fs::write(out_path, &bytes)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)?;
+        file.write_all(&bytes)?;
         Ok((bytes.len() as u64, warnings))
     }
 }
@@ -1119,5 +1169,82 @@ mod tests {
     fn unknown_format_is_honest_error() {
         let err = ArchiveDoc::open_bytes("x.bin".into(), b"not an archive".to_vec()).unwrap_err();
         assert!(matches!(err, ArchiveError::Unsupported(_)));
+    }
+}
+
+#[cfg(test)]
+mod agent_audit_tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-audit-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn doc_with(names: &[(&str, &[u8])]) -> ArchiveDoc {
+        let mut w = ZipWriter::new();
+        for (name, data) in names {
+            w.add_file(name, data, false);
+        }
+        ArchiveDoc::open_bytes("t.zip".into(), w.finish()).unwrap()
+    }
+
+    #[test]
+    fn extract_fail_is_preflighted_nothing_written() {
+        let dir = tempdir("fail-preflight");
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("b.txt"), b"existing").unwrap();
+        let doc = doc_with(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        assert!(doc.extract_all(&dest, Overwrite::Fail).is_err());
+        // a.txt sorts/writes first in entry order: preflight must
+        // have stopped it.
+        assert!(!dest.join("a.txt").exists());
+        assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b"existing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_planted_symlink_escape() {
+        let dir = tempdir("symlink");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("evil.txt")).unwrap();
+        let doc = doc_with(&[("good.txt", b"good"), ("evil.txt", b"pwned")]);
+        for mode in [Overwrite::Replace, Overwrite::Skip, Overwrite::Fail] {
+            assert!(doc.extract_all(&dest, mode).is_err(), "{mode:?}");
+            assert_eq!(fs::read(&outside).unwrap(), b"original");
+            assert!(!dest.join("good.txt").exists(), "preflight wrote a file");
+        }
+        // Symlinked parent directory is refused too.
+        let dest2 = dir.join("out2");
+        fs::create_dir_all(&dest2).unwrap();
+        std::os::unix::fs::symlink(&dir, dest2.join("sub")).unwrap();
+        let doc = doc_with(&[("sub/evil2.txt", b"pwned")]);
+        assert!(doc.extract_all(&dest2, Overwrite::Replace).is_err());
+        assert!(!dir.join("evil2.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_never_overwrites() {
+        let dir = tempdir("create-no-overwrite");
+        let src = dir.join("note.txt");
+        fs::write(&src, b"hello").unwrap();
+        let out = dir.join("made.zip");
+        fs::write(&out, b"precious").unwrap();
+        let mut queue = DropQueue::new();
+        queue.add_paths(&[src]);
+        assert!(queue.create_file(CreateSpec::default(), &out).is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
