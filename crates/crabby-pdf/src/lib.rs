@@ -54,7 +54,7 @@ pub use annotations::{
     Annotation, AnnotationKind, AnnotationStore, EditHistory, HighlightColor, PageRect,
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
-pub use document::{Document, OpenError};
+pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
 pub use outline_nav::{
@@ -71,29 +71,55 @@ pub use view::{ViewState, ZoomMode};
 /// Write `bytes` to `path` atomically: write a sibling temp
 /// file, then rename over the destination. Rename replaces a
 /// symlinked destination itself instead of following it (a
-/// planted sidecar symlink cannot redirect the write), and a
-/// crash mid-write leaves the previous file intact instead of
-/// a truncated one.
-pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// planted sidecar/export symlink cannot redirect the write),
+/// and a crash mid-write leaves the previous file intact
+/// instead of a truncated one.
+///
+/// The temp file itself is created with `create_new` under an
+/// unpredictable name (pid + monotonic counter + wall-clock
+/// nanos, retried on collision): a predictable temp name opened
+/// with truncate would follow a planted temp symlink and write
+/// through it before the rename ever happens.
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp_name);
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = None;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp-{}-{nanos}-{seq}", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return result;
     }
-    result
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
+    }))
 }
 
 /// Read a text file with a hard size cap (sidecars/recent lists
@@ -120,4 +146,38 @@ pub(crate) fn read_text_capped(
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::atomic_write;
+
+    #[test]
+    fn atomic_write_replaces_symlink_not_target() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"original").unwrap();
+        let dest = dir.join("export.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&dest, b"placeholder").unwrap();
+        atomic_write(&dest, b"exported").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"exported");
+        #[cfg(unix)]
+        assert!(!std::fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // No temp litter left behind.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
