@@ -2,8 +2,10 @@
 
 Standalone calculator for the Crabby suite: standard and
 scientific keypads over a real expression engine, a history
-tape, memory register, unit converter, and programmer mode
-(bases, word sizes, bitwise ops, clickable bit grid) — on the
+tape, memory register, unit converter, programmer mode
+(bases, word sizes, bitwise ops, clickable bit grid),
+graphing of expressions in x, and a date/statistics/loan
+tab — on the
 shared Crabby UI engine (own platform/render/text/theme
 crates, pure Rust, no frameworks, no webview, no new
 dependencies, no emojis).
@@ -26,8 +28,8 @@ cargo run --manifest-path crates/crabby-calculator/Cargo.toml -- --theme glass -
 
 Light, Dark and Glass themes (display/history content stays
 opaque in Glass). Tabs: Standard, Scientific, Units,
-Programmer. History tape on the right; click an entry to
-reuse its result.
+Programmer, Graphing, Date & Stats. History tape on the
+right; click an entry to reuse its result.
 
 - Type expressions on the keyboard (`2pi`, `sin(30)`,
   `3(1+2)`, `10 mod 3`, `50%`), Enter evaluates, Backspace
@@ -41,10 +43,18 @@ reuse its result.
 - Programmer: HEX/DEC/OCT/BIN, 8/16/32/64-bit words with
   two's-complement DEC display, AND/OR/XOR/NOT/shifts, and a
   64-bit grid you can click to toggle bits in the word.
+- Graphing: type `y = f(x)` (radians, implicit multiplication,
+  presets, zoom); asymptotes break the curve instead of
+  drawing through them.
+- Date & Stats: Gregorian date difference/breakdown, add-days,
+  fixed-rate loan payment, and dataset statistics (mean,
+  median, mode, quartiles, population/sample stdev).
 
 ## Honest limits
 
-- Factorial is integer-only (no gamma approximation).
+- Factorial uses the gamma function for non-integers
+  (Lanczos approximation); negative integers are poles and
+  error. Graphing is single-function `y = f(x)` only.
 - No currency conversion: live exchange rates need a network
   service, and invented rates would be dishonest.
 - The agent API is a library facade with permissions,
@@ -61,6 +71,8 @@ reuse its result.
 - `calc` — keypad state machine: token-wise editing, live
   preview, history tape (capped), memory register.
 - `convert` — unit categories and programmer integer math.
+- `analysis` — dataset statistics, linear regression, date
+  arithmetic, loan/compound-growth maths.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, audit trail.

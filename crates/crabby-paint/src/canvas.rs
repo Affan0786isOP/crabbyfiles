@@ -3,12 +3,12 @@
 //!
 //! Pixels are `0xAARRGGBB`, matching the engine framebuffer.
 //! Painting blends source-over using the colour's alpha, so a
-//! translucent brush builds up like real paint. Erasing paints
-//! with the background colour (this is a single-layer editor;
-//! there is no transparency-erase mode, and the UI labels the
-//! eraser accordingly).
+//! translucent brush builds up like real paint. Alpha erase
+//! (`erase_stamp`) removes paint towards transparency for
+//! upper layers; the UI paints the background colour when
+//! erasing on the Background layer.
 //!
-//! Honest limits: one layer, no text tool, no selection tool,
+//! Layers/selection live in `document`. Honest limits: no text tool,
 //! PNG export uses the shared suite-ui
 //! encoder (filtered, compressed), BMP export is 32-bit uncompressed.
 
@@ -29,6 +29,69 @@ pub fn blend_over(dst: u32, src: u32) -> u32 {
         (s * sa + d * da * (0xff - sa) / 0xff) / out_a.max(1)
     };
     (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
+}
+
+/// Interpolate two ARGB colours (t 0..1), alpha included.
+pub fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mut out = 0u32;
+    for shift in [24u32, 16, 8, 0] {
+        let av = ((a >> shift) & 0xff) as f32;
+        let bv = ((b >> shift) & 0xff) as f32;
+        out |= ((av + (bv - av) * t).round() as u32) << shift;
+    }
+    out
+}
+
+/// RGB (0..255) to HSV: hue 0..360, saturation/value 0..1.
+pub fn rgb_to_hsv(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let hue = if d < f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let hue = if hue < 0.0 { hue + 360.0 } else { hue };
+    let sat = if max < f32::EPSILON { 0.0 } else { d / max };
+    (hue, sat, max)
+}
+
+/// HSV (hue degrees, saturation/value 0..1) to opaque ARGB.
+pub fn hsv_to_argb(hue: f32, sat: f32, val: f32) -> u32 {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let c = val.clamp(0.0, 1.0) * sat.clamp(0.0, 1.0);
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = val.clamp(0.0, 1.0) - c;
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let chan = |v: f32| ((v + m) * 255.0).round() as u32;
+    0xff00_0000 | (chan(r) << 16) | (chan(g) << 8) | chan(b)
+}
+
+/// Colour harmonies for a base colour: complementary, analogous
+/// pair and triadic pair, as opaque ARGB values.
+pub fn harmonies(color: u32) -> [u32; 5] {
+    let (h, s, v) = rgb_to_hsv((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+    [
+        hsv_to_argb(h + 180.0, s, v),
+        hsv_to_argb(h + 30.0, s, v),
+        hsv_to_argb(h - 30.0, s, v),
+        hsv_to_argb(h + 120.0, s, v),
+        hsv_to_argb(h + 240.0, s, v),
+    ]
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -346,6 +409,346 @@ impl Canvas {
             }
         }
     }
+    /// Erase alpha towards transparency (upper layers). `strength`
+    /// 0..1 is the fraction of alpha removed at the stamp centre.
+    pub fn erase_stamp(&mut self, cx: f32, cy: f32, radius: f32, strength: f32) {
+        let r = radius.max(0.5);
+        for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
+            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
+                if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+                    continue;
+                }
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                if (dx * dx + dy * dy).sqrt() > r {
+                    continue;
+                }
+                let i = (y as u32 * self.width + x as u32) as usize;
+                let px = self.pixels[i];
+                let a = ((px >> 24) & 0xff) as f32 * (1.0 - strength.clamp(0.0, 1.0));
+                self.pixels[i] = if a < 0.5 {
+                    0
+                } else {
+                    (px & 0x00ff_ffff) | ((a.round() as u32) << 24)
+                };
+            }
+        }
+    }
+
+    pub fn erase_stroke(&mut self, ax: f32, ay: f32, bx: f32, by: f32, radius: f32) {
+        let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        let steps = (dist / (radius * 0.35).max(0.6)).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            self.erase_stamp(ax + (bx - ax) * t, ay + (by - ay) * t, radius, 1.0);
+        }
+    }
+
+    /// Airbrush: deterministic pseudo-random speckle inside the
+    /// radius (xorshift seeded by the caller, so strokes are
+    /// reproducible in tests). `density` is dots per stamp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spray(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: u32,
+        density: u32,
+        seed: &mut u64,
+    ) {
+        if *seed == 0 {
+            *seed = 0x9e37_79b9_7f4a_7c15;
+        }
+        let mut next = move || {
+            let mut s = *seed;
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *seed = s;
+            (s >> 32) as u32
+        };
+        for _ in 0..density {
+            // Rejection-sample a point in the disc.
+            let (dx, dy) = loop {
+                let dx = (next() % 2001) as f32 / 1000.0 - 1.0;
+                let dy = (next() % 2001) as f32 / 1000.0 - 1.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    break (dx, dy);
+                }
+            };
+            self.set(
+                (cx + dx * radius).round() as i32,
+                (cy + dy * radius).round() as i32,
+                color,
+            );
+        }
+    }
+
+    /// Filled or outlined triangle inside the drag box
+    /// (apex top-centre, base along the bottom edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn triangle_shape(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        color: u32,
+        filled: bool,
+    ) {
+        let (xa, xb) = (x0.min(x1) as f32, x0.max(x1) as f32);
+        let (ya, yb) = (y0.min(y1) as f32, y0.max(y1) as f32);
+        let apex = ((xa + xb) / 2.0, ya);
+        if filled {
+            self.polygon_shape(&[apex, (xa, yb), (xb, yb)], color);
+        } else {
+            self.line_shape(apex.0, apex.1, xa, yb, width, color);
+            self.line_shape(xa, yb, xb, yb, width, color);
+            self.line_shape(xb, yb, apex.0, apex.1, width, color);
+        }
+    }
+
+    /// Filled polygon (even-odd scanline fill).
+    pub fn polygon_shape(&mut self, points: &[(f32, f32)], color: u32) {
+        if points.len() < 3 {
+            return;
+        }
+        let min_y = points.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor() as i32;
+        let max_y = points.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i32;
+        for y in min_y..=max_y {
+            let cy = y as f32 + 0.5;
+            let mut nodes: Vec<f32> = Vec::new();
+            for i in 0..points.len() {
+                let (ax, ay) = points[i];
+                let (bx, by) = points[(i + 1) % points.len()];
+                if (ay <= cy && by > cy) || (by <= cy && ay > cy) {
+                    nodes.push(ax + (cy - ay) / (by - ay) * (bx - ax));
+                }
+            }
+            nodes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in nodes.as_chunks::<2>().0 {
+                let mut x = pair[0].ceil() as i32;
+                while (x as f32) < pair[1] {
+                    self.set(x, y, color);
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    /// Five-point star inside the drag box.
+    #[allow(clippy::too_many_arguments)]
+    pub fn star_shape(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        color: u32,
+        filled: bool,
+    ) {
+        let cx = (x0.min(x1) + x0.max(x1)) as f32 / 2.0;
+        let cy = (y0.min(y1) + y0.max(y1)) as f32 / 2.0;
+        let outer = ((x1 - x0).abs().min((y1 - y0).abs())) as f32 / 2.0;
+        let inner = outer * 0.45;
+        let mut pts = Vec::with_capacity(10);
+        for i in 0..10 {
+            let r = if i % 2 == 0 { outer } else { inner };
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
+            pts.push((cx + a.cos() * r, cy + a.sin() * r));
+        }
+        if filled {
+            self.polygon_shape(&pts, color);
+        } else {
+            for i in 0..10 {
+                let a = pts[i];
+                let b = pts[(i + 1) % 10];
+                self.line_shape(a.0, a.1, b.0, b.1, width, color);
+            }
+        }
+    }
+
+    /// Rounded rectangle inside the drag box; corner radius is a
+    /// quarter of the shorter side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_rect_shape(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        width: f32,
+        color: u32,
+        filled: bool,
+    ) {
+        let (xa, xb) = (x0.min(x1) as f32, x0.max(x1) as f32);
+        let (ya, yb) = (y0.min(y1) as f32, y0.max(y1) as f32);
+        let r = ((xb - xa).min(yb - ya) / 4.0).max(1.0);
+        let inside = |x: f32, y: f32, inset: f32| -> bool {
+            let (xa, xb, ya, yb) = (xa + inset, xb - inset, ya + inset, yb - inset);
+            let rr = (r - inset).max(0.0);
+            if x < xa || x > xb || y < ya || y > yb {
+                return false;
+            }
+            let cx = x.clamp(xa + rr, xb - rr);
+            let cy = y.clamp(ya + rr, yb - rr);
+            (x - cx).powi(2) + (y - cy).powi(2) <= rr * rr + 0.5
+        };
+        for y in ya as i32..=yb as i32 {
+            for x in xa as i32..=xb as i32 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if inside(fx, fy, 0.0) && (filled || !inside(fx, fy, width.max(1.0))) {
+                    self.set(x, y, color);
+                }
+            }
+        }
+    }
+
+    /// Linear gradient fill of a rectangle, `from` at the start
+    /// edge to `to` at the end edge (horizontal or vertical).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gradient_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        from: u32,
+        to: u32,
+        vertical: bool,
+    ) {
+        let (xa, xb) = (x0.min(x1), x0.max(x1));
+        let (ya, yb) = (y0.min(y1), y0.max(y1));
+        let span = if vertical {
+            (yb - ya).max(1)
+        } else {
+            (xb - xa).max(1)
+        } as f32;
+        for y in ya..=yb {
+            for x in xa..=xb {
+                let t = if vertical {
+                    (y - ya) as f32 / span
+                } else {
+                    (x - xa) as f32 / span
+                };
+                self.set(x, y, lerp_color(from, to, t));
+            }
+        }
+    }
+
+    /// Copy a region out as its own canvas (selection copy).
+    pub fn copy_region(&self, sel: crate::document::Selection) -> Option<Canvas> {
+        let sel = sel.clipped(self.width, self.height)?;
+        let mut out = Canvas::new(sel.width, sel.height, 0);
+        for y in 0..sel.height as i32 {
+            for x in 0..sel.width as i32 {
+                if let Some(px) = self.get(sel.x + x, sel.y + y) {
+                    out.pixels[(y as u32 * sel.width + x as u32) as usize] = px;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Replace a region with a solid colour (selection delete/cut).
+    pub fn fill_region(&mut self, sel: crate::document::Selection, color: u32) {
+        if let Some(sel) = sel.clipped(self.width, self.height) {
+            for y in sel.y..sel.y + sel.height as i32 {
+                for x in sel.x..sel.x + sel.width as i32 {
+                    self.pixels[(y as u32 * self.width + x as u32) as usize] = color;
+                }
+            }
+        }
+    }
+
+    /// Paste a fragment with its top-left at (x, y), blending alpha.
+    pub fn paste(&mut self, src: &Canvas, x: i32, y: i32) {
+        for sy in 0..src.height as i32 {
+            for sx in 0..src.width as i32 {
+                if let Some(px) = src.get(sx, sy) {
+                    self.set(x + sx, y + sy, px);
+                }
+            }
+        }
+    }
+
+    /// Crop to a selection (canvas shrinks to the region).
+    pub fn crop(&mut self, sel: crate::document::Selection) -> bool {
+        match self.copy_region(sel) {
+            Some(region) => {
+                *self = region;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Brightness (-1..1) and contrast (0..3, 1 = unchanged).
+    pub fn adjust_brightness_contrast(&mut self, brightness: f32, contrast: f32) {
+        for px in &mut self.pixels {
+            let mut out = *px & 0xff00_0000;
+            for shift in [16u32, 8, 0] {
+                let v = ((*px >> shift) & 0xff) as f32 / 255.0;
+                let v = ((v - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0);
+                out |= ((v * 255.0).round() as u32) << shift;
+            }
+            *px = out;
+        }
+    }
+
+    /// Saturation scale (0 = grayscale, 1 = unchanged, >1 vivid).
+    pub fn adjust_saturation(&mut self, scale: f32) {
+        for px in &mut self.pixels {
+            let (r, g, b) = (
+                ((*px >> 16) & 0xff) as f32,
+                ((*px >> 8) & 0xff) as f32,
+                (*px & 0xff) as f32,
+            );
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let adj = |v: f32| (lum + (v - lum) * scale).clamp(0.0, 255.0).round() as u32;
+            *px = (*px & 0xff00_0000) | (adj(r) << 16) | (adj(g) << 8) | adj(b);
+        }
+    }
+
+    pub fn sepia(&mut self) {
+        for px in &mut self.pixels {
+            let (r, g, b) = (
+                ((*px >> 16) & 0xff) as f32,
+                ((*px >> 8) & 0xff) as f32,
+                (*px & 0xff) as f32,
+            );
+            let out_r = (0.393 * r + 0.769 * g + 0.189 * b).clamp(0.0, 255.0) as u32;
+            let out_g = (0.349 * r + 0.686 * g + 0.168 * b).clamp(0.0, 255.0) as u32;
+            let out_b = (0.272 * r + 0.534 * g + 0.131 * b).clamp(0.0, 255.0) as u32;
+            *px = (*px & 0xff00_0000) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+
+    /// 3x3 sharpen convolution (centre 5, neighbours -1).
+    pub fn sharpen(&mut self) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let src = self.pixels.clone();
+        let sample =
+            |x: i32, y: i32| -> u32 { src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize] };
+        for y in 0..h {
+            for x in 0..w {
+                let c = sample(x, y);
+                let mut out = c & 0xff00_0000;
+                for shift in [16u32, 8, 0] {
+                    let v = 5 * ((c >> shift) & 0xff) as i32
+                        - ((sample(x - 1, y) >> shift) & 0xff) as i32
+                        - ((sample(x + 1, y) >> shift) & 0xff) as i32
+                        - ((sample(x, y - 1) >> shift) & 0xff) as i32
+                        - ((sample(x, y + 1) >> shift) & 0xff) as i32;
+                    out |= (v.clamp(0, 255) as u32) << shift;
+                }
+                self.pixels[(y * w + x) as usize] = out;
+            }
+        }
+    }
 }
 
 /// Bounded undo/redo over whole-canvas snapshots. The byte cap
@@ -653,5 +1056,85 @@ mod tests {
         let png = crate::png::encode_png_rgba(&c.pixels, c.width, c.height);
         let back = decode_to_canvas(&png).expect("engine decodes our png");
         assert_eq!(back.pixels, c.pixels);
+    }
+    #[test]
+    fn new_shapes_spray_gradient() {
+        let mut c = Canvas::new(80, 80, WHITE);
+        c.triangle_shape(10, 10, 70, 70, 2.0, RED, true);
+        assert_eq!(c.get(40, 60), Some(RED));
+        assert_eq!(c.get(12, 12), Some(WHITE)); // outside the apex
+        c.clear(WHITE);
+        c.star_shape(10, 10, 70, 70, 2.0, RED, true);
+        assert_eq!(c.get(40, 40), Some(RED));
+        c.clear(WHITE);
+        c.rounded_rect_shape(10, 10, 70, 50, 3.0, RED, false);
+        assert_eq!(c.get(40, 10), Some(RED));
+        assert_eq!(c.get(40, 30), Some(WHITE));
+        assert_eq!(c.get(10, 10), Some(WHITE)); // rounded corner cut
+        c.gradient_rect(0, 0, 79, 10, BLACK, WHITE, false);
+        assert_eq!(c.get(0, 5), Some(BLACK));
+        assert_eq!(c.get(79, 5), Some(WHITE));
+        let mid = c.get(40, 5).unwrap();
+        assert!(((mid >> 16) & 0xff) > 100 && ((mid >> 16) & 0xff) < 155);
+        // Spray is deterministic for a given seed and stays in radius.
+        let mut a = Canvas::new(60, 60, WHITE);
+        let mut b = Canvas::new(60, 60, WHITE);
+        let (mut s1, mut s2) = (42u64, 42u64);
+        a.spray(30.0, 30.0, 12.0, RED, 200, &mut s1);
+        b.spray(30.0, 30.0, 12.0, RED, 200, &mut s2);
+        assert_eq!(a.pixels, b.pixels);
+        assert_eq!(a.get(2, 2), Some(WHITE));
+        assert!(a.pixels.iter().filter(|p| **p == RED).count() > 50);
+    }
+
+    #[test]
+    fn selection_copy_paste_crop_erase() {
+        use crate::document::Selection;
+        let mut c = Canvas::new(20, 20, WHITE);
+        c.rect_shape(2, 2, 6, 6, 1.0, RED, true);
+        let sel = Selection::from_corners(2, 2, 6, 6);
+        let frag = c.copy_region(sel).unwrap();
+        assert_eq!((frag.width, frag.height), (5, 5));
+        c.paste(&frag, 12, 12);
+        assert_eq!(c.get(14, 14), Some(RED));
+        c.fill_region(sel, WHITE);
+        assert_eq!(c.get(4, 4), Some(WHITE));
+        assert!(c.crop(Selection::from_corners(12, 12, 16, 16)));
+        assert_eq!((c.width, c.height), (5, 5));
+        // Alpha erase removes paint instead of painting background.
+        let mut layer = Canvas::new(10, 10, RED);
+        layer.erase_stamp(5.0, 5.0, 3.0, 1.0);
+        assert_eq!(layer.get(5, 5), Some(0));
+        assert_eq!(layer.get(0, 0), Some(RED));
+    }
+
+    #[test]
+    fn adjustments_and_colour_math() {
+        let mut c = Canvas::new(4, 4, 0xff80_8080);
+        c.adjust_brightness_contrast(0.2, 1.0);
+        assert!(((c.get(0, 0).unwrap() >> 16) & 0xff) > 0x80);
+        let mut c = Canvas::new(4, 4, RED);
+        c.adjust_saturation(0.0);
+        let px = c.get(0, 0).unwrap();
+        assert_eq!((px >> 16) & 0xff, (px >> 8) & 0xff);
+        let mut c = Canvas::new(4, 4, WHITE);
+        c.sepia();
+        let px = c.get(0, 0).unwrap();
+        assert!(((px >> 16) & 0xff) >= ((px >> 8) & 0xff));
+        assert!(((px >> 8) & 0xff) > (px & 0xff));
+        // HSV roundtrip.
+        let (h, s, v) = rgb_to_hsv(240, 100, 35);
+        let back = hsv_to_argb(h, s, v);
+        for shift in [16u32, 8, 0] {
+            let d = ((back >> shift) & 0xff) as i32 - ((0xfff0_6423u32 >> shift) & 0xff) as i32;
+            assert!(d.abs() <= 1, "channel {shift} off by {d}");
+        }
+        assert_eq!(lerp_color(BLACK, WHITE, 0.0), BLACK);
+        assert_eq!(harmonies(RED).len(), 5);
+        // Sharpen increases a step edge contrast.
+        let mut c = Canvas::new(6, 3, WHITE);
+        c.rect_shape(0, 0, 2, 2, 1.0, 0xff40_4040, true);
+        c.sharpen();
+        assert!(((c.get(2, 1).unwrap() >> 16) & 0xff) < 0x40);
     }
 }

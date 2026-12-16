@@ -10,24 +10,31 @@
 //! Honest limits: apps/settings/system-actions are catalogs
 //! (executing explains the missing shell hookup instead of
 //! pretending), files are a bounded live scan of a home subset
-//! or a labelled demo fixture, clipboard is demo/injected
-//! until wired to the Crabby Clipboard store, there is no
-//! global hotkey or background indexer yet, and the agent API
-//! is a library facade, not a network endpoint.
+//! by default or the persistent CrabbyFiles index with
+//! operator/content search when opted in (`file_search`,
+//! `--index`/`--index-cache`; synchronous at open, no watcher
+//! yet), clipboard is demo/injected until wired to the Crabby
+//! Clipboard store, there is no global hotkey yet, and the
+//! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
 pub mod calc;
+pub mod file_search;
 pub mod model;
 pub use crabby_suite_ui::png;
 pub mod providers;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, ResultView};
+pub use file_search::{
+    overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,
+    SavedSearch, SavedSearchError, SavedSearchStore,
+};
 pub use model::{
     fuzzy_score, human_size, parse_query, relative_time, score_item, Category, Engine, History,
     ItemAction, ParsedQuery, Preview, Provider, ScoredItem, SearchItem, SourceStatus,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use providers::{demo_providers, live_providers};
+pub use providers::{demo_providers, live_providers, live_providers_indexed};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {

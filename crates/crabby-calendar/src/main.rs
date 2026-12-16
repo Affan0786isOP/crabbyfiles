@@ -966,7 +966,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         for (i, r) in due.iter().take(4).enumerate() {
             let y = ry + 14.0 + i as f32 * 36.0;
-            if y + 30.0 > sb.bottom() - 34.0 {
+            if y + 30.0 > sb.bottom() - 118.0 {
                 break;
             }
             text.draw(
@@ -1001,6 +1001,39 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 muted,
             );
         }
+    }
+
+    // Recurrence summary card: series + exception counts from the
+    // exceptions model (detach/cancel/restore single occurrences).
+    {
+        let summary = recurrence_summary(&app.store);
+        let card = Rect::new(sb.x() + 12.0, sb.bottom() - 104.0, sb.width() - 24.0, 66.0);
+        p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(16));
+        p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(36));
+        p.fill_rect(Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0), BRAND);
+        text.draw(p, "RECURRENCE", card.x() + 14.0, card.y() + 22.0, 11.0, faint);
+        let line = format!(
+            "{} recurring series · {} exception{}",
+            summary.recurring_series,
+            summary.excluded_occurrences,
+            if summary.excluded_occurrences == 1 { "" } else { "s" }
+        );
+        text.draw(
+            p,
+            &text.fit(&line, 12.5, card.width() - 28.0),
+            card.x() + 14.0,
+            card.y() + 42.0,
+            12.5,
+            fg,
+        );
+        text.draw(
+            p,
+            &text.fit("Detach or cancel one at a time", 11.0, card.width() - 28.0),
+            card.x() + 14.0,
+            card.y() + 58.0,
+            11.0,
+            muted,
+        );
     }
 
     // Status line pinned to the sidebar bottom.

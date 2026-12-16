@@ -16,11 +16,13 @@
 //! `execute_real` always refuses. Pure Rust, no new
 //! dependencies, no emojis (icons are drawn vector shapes).
 
+pub mod configgen;
 pub mod firstboot;
 pub mod model;
 pub mod persistence;
 pub use crabby_suite_ui::png;
 
+pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
 pub use firstboot::{FirstBootState, FirstBootStep, ThemeChoice, UpdateChannel};
 pub use model::{InstallPlan, InstallerState, Progress, Step};
 pub use persistence::{Encryption, PersistencePlan};

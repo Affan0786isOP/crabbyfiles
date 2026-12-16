@@ -23,9 +23,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_image_viewer::edit::{auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram};
+use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary};
 use crabby_image_viewer::{
-    blit_fit, blit_transformed, fit_scale, format_name, human_bytes, parse_exif_fields,
-    scan_gallery, synthetic_photo, Rotation, ViewTransform,
+    apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
+    parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -46,6 +48,7 @@ fn status_h() -> f32 {
     28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
 }
 const INFO_W: f32 = 308.0;
+const EDIT_W: f32 = 330.0;
 
 // ---------- text (same pattern as crabby-shell) ----------
 struct Text {
@@ -136,6 +139,8 @@ struct Item {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Gallery,
+    Albums,
+    Edit,
     Prev,
     Next,
     ZoomOut,
@@ -165,6 +170,14 @@ struct App {
     grid: bool,
     grid_scroll: f32,
     info: bool,
+    edit_open: bool,
+    albums_open: bool,
+    compare_before: bool,
+    history: EditHistory,
+    preview_cache: Option<(usize, EditStack, Image)>,
+    album_filter: Option<Vec<usize>>,
+    album_title: String,
+    edit_drag: Option<(usize, EditStack)>,
     chrome: bool,
     slideshow: bool,
     slide_deadline: Instant,
@@ -195,6 +208,14 @@ impl App {
             grid: false,
             grid_scroll: 0.0,
             info: false,
+            edit_open: false,
+            albums_open: false,
+            compare_before: false,
+            history: EditHistory::default(),
+            preview_cache: None,
+            album_filter: None,
+            album_title: String::new(),
+            edit_drag: None,
             chrome: true,
             slideshow: false,
             slide_deadline: Instant::now(),
@@ -259,6 +280,9 @@ impl App {
         self.frame = 0;
         self.fields.clear();
         self.error = None;
+        self.history = EditHistory::default();
+        self.preview_cache = None;
+        self.compare_before = false;
         self.transform = ViewTransform::default();
         self.fit_mode = true;
         self.fit_pending = true;
@@ -282,6 +306,17 @@ impl App {
             return;
         }
         let Some(path) = &item.path else { return };
+        // Non-destructive edits persist in a sidecar next to the
+        // original; loading never modifies the photo itself.
+        let sidecar = format!("{}.crabbyedit", path.display());
+        if let Ok(text) = std::fs::read_to_string(&sidecar) {
+            if let Some(stack) = EditStack::from_sidecar(&text) {
+                if !stack.is_identity() {
+                    self.history = EditHistory::new(stack);
+                    self.status = "Edits loaded from sidecar".into();
+                }
+            }
+        }
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(e) => {
@@ -315,7 +350,17 @@ impl App {
             }
         }
         match decode_image(&data) {
-            Ok(img) => self.image = Some(img),
+            Ok(img) => {
+                // Honour EXIF orientation: cameras store the
+                // sensor frame + a tag, so without this most
+                // portrait phone photos display sideways. The
+                // file is never rewritten.
+                let img = match parse_orientation(&data) {
+                    Some(o) if o != 1 => apply_orientation(img, o),
+                    _ => img,
+                };
+                self.image = Some(img);
+            }
             Err(e) => {
                 self.error = Some(format!(
                     "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM.",
@@ -351,7 +396,13 @@ impl App {
                     Some(synthetic_photo(seed, 384, 256))
                 } else {
                     let data = std::fs::read(item.path.as_ref()?).ok()?;
-                    decode_image(&data).ok().map(|img| img.thumbnail(256, 192))
+                    decode_image(&data).ok().map(|img| {
+                        let img = match parse_orientation(&data) {
+                            Some(o) if o != 1 => apply_orientation(img, o),
+                            _ => img,
+                        };
+                        img.thumbnail(256, 192)
+                    })
                 }
             });
             self.thumbs.insert(i, thumb);
@@ -380,7 +431,26 @@ impl App {
         match action {
             Action::Gallery => {
                 self.grid = !self.grid;
+                self.albums_open = false;
+                if self.grid {
+                    self.album_filter = None;
+                    self.album_title.clear();
+                }
                 self.grid_scroll = 0.0;
+            }
+            Action::Albums => {
+                self.albums_open = !self.albums_open;
+                if self.albums_open {
+                    self.grid = false;
+                }
+            }
+            Action::Edit => {
+                self.edit_open = !self.edit_open;
+                if self.edit_open {
+                    self.info = false;
+                    self.grid = false;
+                    self.albums_open = false;
+                }
             }
             Action::Prev => self.step(-1),
             Action::Next => self.step(1),
@@ -406,7 +476,12 @@ impl App {
                     self.transform.clamp_pan(vp, w, h);
                 }
             }
-            Action::Info => self.info = !self.info,
+            Action::Info => {
+                self.info = !self.info;
+                if self.info {
+                    self.edit_open = false;
+                }
+            }
             Action::Slideshow => {
                 self.slideshow = !self.slideshow;
                 self.slide_deadline = Instant::now() + Duration::from_secs(3);
@@ -446,6 +521,128 @@ impl App {
     }
 }
 
+impl App {
+    /// Build the photo-library model over the current items.
+    /// Returns the library plus item-index per photo id order.
+    /// Demo items carry labeled demo folders/ratings/tags; real
+    /// items use their folder and file mtime.
+    fn photo_library(&self) -> (PhotoLibrary, Vec<usize>) {
+        let mut lib = PhotoLibrary::new();
+        let mut index_of = Vec::new();
+        let demo_folders = ["Coast", "Alps", "Coast", "Lagoon", "Desert", "Alps"];
+        let demo_ratings = [5u8, 4, 5, 3, 4, 2];
+        for (i, item) in self.items.iter().enumerate() {
+            let (path, taken) = if let Some(seed) = item.demo {
+                let folder = demo_folders[(seed as usize) % demo_folders.len()];
+                // Spread demo shots over recent months (fixed dates).
+                let taken = 1_767_225_600i64 - (seed as i64) * 2_592_000;
+                (PathBuf::from(format!("/demo/{folder}/{}", item.name)), taken)
+            } else if let Some(path) = &item.path {
+                let taken = std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (path.clone(), taken)
+            } else {
+                (PathBuf::from(&item.name), 0)
+            };
+            let mut entry = PhotoEntry::new(path, taken);
+            if item.demo.is_some() {
+                entry.rating = demo_ratings[i % demo_ratings.len()];
+                entry.favorite = entry.rating >= 5;
+                entry.tags = vec![demo_folders[i % demo_folders.len()].to_ascii_lowercase()];
+                entry.width = 1600;
+                entry.height = 1067;
+                entry.size_bytes = 2_800_000 + (i as u64) * 430_000;
+            }
+            let id = lib.insert(entry);
+            if index_of.len() < id as usize {
+                index_of.resize(id as usize, i);
+            }
+            index_of[(id - 1) as usize] = i;
+        }
+        (lib, index_of)
+    }
+
+    fn display_indices(&self) -> Vec<usize> {
+        match &self.album_filter {
+            Some(filter) => filter.clone(),
+            None => (0..self.items.len()).collect(),
+        }
+    }
+
+    /// Edited preview, rendered from a downscaled source and cached
+    /// per (item, stack) so slider drags stay fluid.
+    fn edited_preview(&mut self) -> Option<Image> {
+        let stack = self.history.current();
+        if let Some((idx, cached_stack, img)) = &self.preview_cache {
+            if *idx == self.index && *cached_stack == stack {
+                return Some(img.clone());
+            }
+        }
+        let src = self.image.as_ref()?;
+        let small = if src.width > 960 {
+            let h = (src.height as f32 * 960.0 / src.width as f32).round().max(1.0) as u32;
+            src.scale_bilinear(960, h)
+        } else {
+            src.clone()
+        };
+        let rendered = stack.render(&small);
+        self.preview_cache = Some((self.index, stack, rendered.clone()));
+        Some(rendered)
+    }
+
+    /// Export the full-resolution edited image as PPM next to the
+    /// original (demo: current directory) and persist the sidecar.
+    fn export_edited(&mut self) {
+        let Some(src) = self.image.clone() else {
+            self.status = "Nothing to export".into();
+            return;
+        };
+        let stack = self.history.current();
+        let rendered = stack.render(&src);
+        let bytes = ExportFormat::Ppm.encode(&rendered);
+        let item = self.current().cloned();
+        let out_path = match item.as_ref().and_then(|i| i.path.clone()) {
+            Some(path) => {
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "photo".into());
+                path.with_file_name(format!("{stem}-edited.ppm"))
+            }
+            None => PathBuf::from("crabby-edited-demo.ppm"),
+        };
+        match std::fs::write(&out_path, bytes) {
+            Ok(()) => {
+                if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
+                    let sidecar = format!("{}.crabbyedit", path.display());
+                    let _ = std::fs::write(&sidecar, stack.to_sidecar());
+                }
+                self.status = format!(
+                    "Exported {}x{} to {}",
+                    rendered.width,
+                    rendered.height,
+                    out_path.display()
+                );
+            }
+            Err(e) => self.status = format!("Export failed: {e}"),
+        }
+    }
+}
+
+fn right_w(app: &App) -> f32 {
+    if app.edit_open {
+        EDIT_W
+    } else if app.info {
+        INFO_W
+    } else {
+        0.0
+    }
+}
+
 fn format_system_time(t: SystemTime) -> String {
     let secs = t
         .duration_since(UNIX_EPOCH)
@@ -474,11 +671,10 @@ fn format_system_time(t: SystemTime) -> String {
 // ---------- layout ----------
 fn viewport(app: &App, w: f32, h: f32) -> Rect {
     if !app.chrome {
-        let info = if app.info { INFO_W } else { 0.0 };
-        return Rect::new(0.0, 0.0, (w - info).max(50.0), h);
+        return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
-    let film = if app.items.len() > 1 { FILM_H } else { 0.0 };
-    let info = if app.info { INFO_W } else { 0.0 };
+    let film = if app.items.len() > 1 && !app.albums_open { FILM_H } else { 0.0 };
+    let info = right_w(app);
     Rect::new(
         0.0,
         top_h(),
@@ -493,8 +689,10 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
     } else {
         "--".into()
     };
-    let defs: [(Action, String, f32); 12] = [
-        (Action::Gallery, "Gallery".into(), 72.0),
+    let defs: [(Action, String, f32); 14] = [
+        (Action::Gallery, "Gallery".into(), 68.0),
+        (Action::Albums, "Albums".into(), 66.0),
+        (Action::Edit, "Edit".into(), 48.0),
         (Action::Prev, "‹".into(), 36.0),
         (Action::Next, "›".into(), 36.0),
         (Action::ZoomOut, "-".into(), 36.0),
@@ -527,7 +725,7 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
 }
 
 fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
-    if app.items.len() < 2 || app.grid || !app.chrome {
+    if app.items.len() < 2 || app.grid || app.albums_open || !app.chrome {
         return Vec::new();
     }
     let cell_w = 104.0;
@@ -555,9 +753,10 @@ fn grid_cols(w: f32) -> usize {
 }
 fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
     let cols = grid_cols(w);
+    let header = if app.album_title.is_empty() { 0.0 } else { 44.0 };
     Rect::new(
         16.0 + (i % cols) as f32 * GRID_CELL_W,
-        top_h() + 14.0 + (i / cols) as f32 * GRID_CELL_H - app.grid_scroll,
+        top_h() + 14.0 + header + (i / cols) as f32 * GRID_CELL_H - app.grid_scroll,
         GRID_CELL_W - 12.0,
         GRID_CELL_H - 12.0,
     )
@@ -593,14 +792,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.fill_rect(Rect::new(0.0, 0.0, w, h), theme.background);
         }
     }
-    if app.grid {
+    if app.albums_open {
+        draw_albums(app, text, fb, w, h, scale);
+    } else if app.grid {
         draw_grid(app, text, fb, w, h, scale);
     } else {
         draw_canvas(app, text, fb, vp, scale);
     }
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    if app.info {
+    if app.edit_open {
+        draw_edit_panel(app, text, &mut p, w, h);
+    } else if app.info {
         draw_info(app, text, &mut p, w, h);
     }
     if app.chrome {
@@ -642,13 +845,15 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let title = text.fit(&title, 16.0, title_max.max(40.0));
     text.draw(p, &title, 50.0, top_h() / 2.0 + 6.0, 16.0, theme.text);
     for (r, action, label) in buttons {
-        let active = matches!(
-            (action, app.grid, app.info, app.slideshow, app.fit_mode),
-            (Action::Gallery, true, _, _, _)
-                | (Action::Info, _, true, _, _)
-                | (Action::Slideshow, _, _, true, _)
-                | (Action::Fit, _, _, _, true)
-        );
+        let active = match action {
+            Action::Gallery => app.grid,
+            Action::Albums => app.albums_open,
+            Action::Edit => app.edit_open,
+            Action::Info => app.info,
+            Action::Slideshow => app.slideshow,
+            Action::Fit => app.fit_mode,
+            _ => false,
+        };
         let hov = r.contains(app.hover);
         let style = if active {
             suite::Btn::Accent
@@ -711,6 +916,43 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             13.0,
             Color::WHITE.with_alpha(140),
         );
+        return;
+    }
+    if app.edit_open {
+        // Editor canvas: fit the rendered preview (or the original
+        // while comparing), with rule-of-thirds guides.
+        let shown = if app.compare_before {
+            app.image.clone()
+        } else {
+            app.edited_preview()
+        };
+        if let Some(img) = shown {
+            let area = vp.inset(28.0, 24.0, 28.0, 24.0);
+            let scale_fit = fit_scale(area, img.width, img.height, Rotation::Deg0);
+            let dw = img.width as f32 * scale_fit;
+            let dh = img.height as f32 * scale_fit;
+            let rect = Rect::new(
+                area.center().x - dw / 2.0,
+                area.center().y - dh / 2.0,
+                dw,
+                dh,
+            );
+            drop(p_owned);
+            blit_fit(fb, &img, rect, scale, false);
+            let mut p2 = Painter::new(fb);
+            p2.set_scale(scale);
+            p2.border(rect, 2.0, 1.5, ACCENT.with_alpha(200));
+            for i in 1..3 {
+                let gx = rect.x() + rect.width() * i as f32 / 3.0;
+                let gy = rect.y() + rect.height() * i as f32 / 3.0;
+                p2.line(Point::new(gx, rect.y()), Point::new(gx, rect.bottom()), 1.0, Color::WHITE.with_alpha(70));
+                p2.line(Point::new(rect.x(), gy), Point::new(rect.right(), gy), 1.0, Color::WHITE.with_alpha(70));
+            }
+            let label = if app.compare_before { "BEFORE" } else { "AFTER" };
+            let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
+            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(165));
+            text.centered(&mut p2, label, pill, 12.0, Color::WHITE);
+        }
         return;
     }
     let Some(img) = app.image.clone() else { return };
@@ -797,7 +1039,7 @@ fn demo_button(vp: Rect) -> Rect {
 }
 
 fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let w = w - if app.info { INFO_W } else { 0.0 };
+    let w = w - right_w(app);
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
     let p = &mut p_owned;
@@ -859,7 +1101,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
     let area = Rect::new(
         0.0,
         top_h(),
-        w - if app.info { INFO_W } else { 0.0 },
+        w - right_w(app),
         h - top_h() - status_h(),
     );
     p.fill_rect(
@@ -874,9 +1116,12 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         draw_empty(app, text, p, area);
         return;
     }
+    if !app.album_title.is_empty() {
+        text.draw(p, &app.album_title.clone(), 20.0, area.y() + 30.0, 20.0, theme.text);
+    }
     let mut cells: Vec<(usize, Rect, Option<Image>, String)> = Vec::new();
-    for i in 0..app.items.len() {
-        let r = grid_cell(app, area.width(), i);
+    for (pos, i) in app.display_indices().into_iter().enumerate() {
+        let r = grid_cell(app, area.width(), pos);
         if r.bottom() < area.y() || r.y() > area.bottom() {
             continue;
         }
@@ -922,6 +1167,341 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
             theme.text,
         );
     }
+}
+
+// ---------- albums + editor surfaces ----------
+
+fn album_card_rect(area: Rect, i: usize) -> Rect {
+    let cols = if area.width() > 1000.0 { 4usize } else { 3usize };
+    let gap = 14.0;
+    let cw = (area.width() - gap * (cols as f32 + 1.0)) / cols as f32;
+    let ch = 140.0;
+    Rect::new(
+        area.x() + gap + (i % cols) as f32 * (cw + gap),
+        area.y() + 78.0 + (i / cols) as f32 * (ch + gap),
+        cw,
+        ch,
+    )
+}
+
+fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let theme = app.theme;
+    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+    let (lib, index_of) = app.photo_library();
+    let albums = lib.albums();
+    {
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        p.fill_rect(
+            area,
+            if theme.is_glass() {
+                Color::rgb(0x14, 0x26, 0x40)
+            } else {
+                theme.content
+            },
+        );
+        text.draw(&mut p, "Albums", 20.0, area.y() + 40.0, 26.0, theme.text);
+        let (count, bytes, favorites) = lib.totals();
+        let sub = format!(
+            "{count} photos · {} · {favorites} favorites",
+            human_bytes(bytes)
+        );
+        text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, theme.text_muted);
+    }
+    // Collect covers first (mutable thumb cache), then paint.
+    let mut cards: Vec<(Rect, String, String, AlbumKind, Option<Image>)> = Vec::new();
+    for (i, album) in albums.iter().enumerate() {
+        let r = album_card_rect(area, i);
+        if r.y() > area.bottom() {
+            continue;
+        }
+        let cover = album
+            .cover()
+            .and_then(|id| index_of.get((id - 1) as usize).copied())
+            .and_then(|idx| app.thumb(idx).cloned());
+        cards.push((
+            r,
+            album.name.clone(),
+            album.count_label(),
+            album.kind,
+            cover,
+        ));
+    }
+    for (r, name, count, kind, cover) in cards {
+        let img_rect = Rect::new(r.x(), r.y(), r.width(), r.height() - 52.0);
+        {
+            let mut p = Painter::new(fb);
+            p.set_scale(scale);
+            p.rounded_rect(
+                r,
+                12.0,
+                if theme.is_glass() {
+                    Color::WHITE.with_alpha(24)
+                } else {
+                    theme.control
+                },
+            );
+            p.rounded_rect(img_rect, 12.0, Color::rgb(0x1a, 0x1a, 0x1e));
+        }
+        if let Some(img) = &cover {
+            blit_fit(fb, img, img_rect.inset(3.0, 3.0, 3.0, 3.0), scale, true);
+        }
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        if r.contains(app.hover) {
+            p.border(r, 12.0, 2.0, ACCENT);
+        }
+        let kind_label = match kind {
+            AlbumKind::AllPhotos => "LIBRARY",
+            AlbumKind::Favorites => "FAVORITES",
+            AlbumKind::TopRated => "TOP RATED",
+            AlbumKind::Folder => "FOLDER",
+            AlbumKind::Month => "MONTH",
+            AlbumKind::User => "ALBUM",
+        };
+        let pill_w = text.width(kind_label, 10.0) + 16.0;
+        let pill = Rect::new(r.x() + 10.0, r.y() + 10.0, pill_w, 20.0);
+        p.rounded_rect(pill, 10.0, ACCENT);
+        text.centered(&mut p, kind_label, pill, 10.0, Color::WHITE);
+        let name = text.fit(&name, 15.0, r.width() - 20.0);
+        text.draw(&mut p, &name, r.x() + 12.0, r.bottom() - 30.0, 15.0, theme.text);
+        text.draw(&mut p, &count, r.x() + 12.0, r.bottom() - 11.0, 12.0, theme.text_muted);
+    }
+}
+
+/// Editor panel layout shared by drawing and input.
+struct EditLayout {
+    panel: Rect,
+    sliders_top: f32,
+    slider_row_h: f32,
+}
+
+fn edit_layout(w: f32, h: f32) -> EditLayout {
+    let top = top_h();
+    EditLayout {
+        panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
+        sliders_top: top + 196.0,
+        slider_row_h: 32.0,
+    }
+}
+
+/// Slider rows: 0..9 adjustments, 9 = straighten.
+fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
+    Rect::new(
+        layout.panel.x() + 108.0,
+        layout.sliders_top + i as f32 * layout.slider_row_h + 6.0,
+        layout.panel.width() - 108.0 - 52.0,
+        6.0,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EditBtn {
+    Undo,
+    Redo,
+    Auto,
+    Reset,
+    FlipH,
+    FlipV,
+    Compare,
+    Export,
+    Aspect(usize),
+}
+
+fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
+    let x = layout.panel.x() + 16.0;
+    let inner = layout.panel.width() - 32.0;
+    let y = layout.sliders_top + 10.0 * layout.slider_row_h + 8.0;
+    let mut out = Vec::new();
+    let row1 = [
+        (EditBtn::Undo, "Undo"),
+        (EditBtn::Redo, "Redo"),
+        (EditBtn::Auto, "Auto"),
+        (EditBtn::Reset, "Reset"),
+    ];
+    for (i, (btn, label)) in row1.iter().enumerate() {
+        out.push((
+            Rect::new(x + i as f32 * (inner / 4.0), y, inner / 4.0 - 6.0, 32.0),
+            *btn,
+            label.to_string(),
+        ));
+    }
+    // Aspect chips.
+    for (i, preset) in AspectPreset::ALL.iter().enumerate() {
+        out.push((
+            Rect::new(
+                x + i as f32 * (inner / 7.0),
+                y + 42.0,
+                inner / 7.0 - 5.0,
+                28.0,
+            ),
+            EditBtn::Aspect(i),
+            if *preset == AspectPreset::Original { "Orig".to_string() } else { preset.label().to_string() },
+        ));
+    }
+    let row3 = [
+        (EditBtn::FlipH, "Flip H"),
+        (EditBtn::FlipV, "Flip V"),
+        (EditBtn::Compare, "Before"),
+    ];
+    for (i, (btn, label)) in row3.iter().enumerate() {
+        out.push((
+            Rect::new(x + i as f32 * (inner / 3.0), y + 80.0, inner / 3.0 - 6.0, 32.0),
+            *btn,
+            label.to_string(),
+        ));
+    }
+    out.push((
+        Rect::new(x, y + 122.0, inner, 38.0),
+        EditBtn::Export,
+        "Export edited copy (PPM)".to_string(),
+    ));
+    out
+}
+
+fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = app.theme;
+    let layout = edit_layout(w, h);
+    let panel = layout.panel;
+    if theme.is_glass() {
+        p.glass_panel(panel, 0.0, Color::rgb(0x16, 0x2c, 0x47).with_alpha(242), 8.0);
+    } else {
+        p.fill_rect(panel, theme.surface);
+    }
+    p.line(
+        Point::new(panel.x(), panel.y()),
+        Point::new(panel.x(), panel.bottom()),
+        1.0,
+        theme.border,
+    );
+    let x = panel.x() + 16.0;
+    text.draw(p, "Edit", x, panel.y() + 32.0, 20.0, theme.text);
+    let stack = app.history.current();
+    let state = if stack.is_identity() {
+        "Original · no edits".to_string()
+    } else {
+        format!("{} edit step{} · non-destructive", app.history.labels().len(), if app.history.labels().len() == 1 { "" } else { "s" })
+    };
+    text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
+
+    // Histogram of the edited preview.
+    let hist_rect = Rect::new(x, panel.y() + 66.0, panel.width() - 32.0, 92.0);
+    p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
+    if let Some(preview) = app.edited_preview() {
+        let hist = Histogram::compute(&preview);
+        let bars = hist.luma_bars(72);
+        let bw = (hist_rect.width() - 16.0) / bars.len() as f32;
+        for (i, v) in bars.iter().enumerate() {
+            let bh = (*v).powf(0.55) * (hist_rect.height() - 30.0);
+            let bx = hist_rect.x() + 8.0 + i as f32 * bw;
+            let by = hist_rect.bottom() - 22.0 - bh;
+            let color = if i < 4 || i > bars.len() - 5 {
+                ACCENT
+            } else {
+                Color::rgb(0xd8, 0xe2, 0xec)
+            };
+            p.fill_rect(Rect::new(bx, by, (bw * 0.8).max(1.0), bh.max(1.0)), color);
+        }
+        let (black, white) = hist.clipped();
+        let clip = format!(
+            "Histogram · clipped {:.1}% black · {:.1}% white",
+            black * 100.0,
+            white * 100.0
+        );
+        text.draw(p, &clip, hist_rect.x() + 10.0, hist_rect.bottom() - 7.0, 11.0, Color::WHITE.with_alpha(190));
+    }
+
+    // Sliders.
+    let sliders = stack.adj.sliders();
+    for i in 0..10 {
+        let (label, value, min, max) = if i < 9 {
+            sliders[i]
+        } else {
+            ("Straighten", stack.straighten_deg, -15.0, 15.0)
+        };
+        let row_y = layout.sliders_top + i as f32 * layout.slider_row_h;
+        text.draw(p, label, x, row_y + 14.0, 12.5, theme.text);
+        let track = edit_slider_track(&layout, i);
+        let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        p.rounded_rect(track, 3.0, theme.border.with_alpha(140));
+        // Center tick for bipolar sliders.
+        if min < 0.0 {
+            let cx = track.x() + track.width() / 2.0;
+            p.line(Point::new(cx, track.y() - 3.0), Point::new(cx, track.bottom() + 3.0), 1.0, theme.text_faint);
+        }
+        if min < 0.0 {
+            let cx = track.x() + track.width() / 2.0;
+            let kx = track.x() + track.width() * frac;
+            let (fx, fw) = if kx >= cx { (cx, kx - cx) } else { (kx, cx - kx) };
+            if fw > 1.0 {
+                p.rounded_rect(Rect::new(fx, track.y(), fw, track.height()), 3.0, ACCENT);
+            }
+        } else {
+            let fill_w = (track.width() * frac).max(6.0);
+            p.rounded_rect(Rect::new(track.x(), track.y(), fill_w, track.height()), 3.0, ACCENT);
+        }
+        p.circle(Point::new(track.x() + track.width() * frac, track.center().y), 8.0, Color::WHITE);
+        p.circle(Point::new(track.x() + track.width() * frac, track.center().y), 8.0, ACCENT.with_alpha(0));
+        let shown = if i == 0 {
+            format!("{value:+.2}")
+        } else if i == 9 {
+            format!("{value:+.1}°")
+        } else {
+            format!("{:+.0}", value * 100.0)
+        };
+        text.draw(p, &shown, track.right() + 8.0, row_y + 14.0, 12.0, theme.text_muted);
+    }
+
+    // Buttons.
+    for (r, btn, label) in edit_buttons(&layout) {
+        let enabled = match btn {
+            EditBtn::Undo => app.history.can_undo(),
+            EditBtn::Redo => app.history.can_redo(),
+            _ => true,
+        };
+        let accent = btn == EditBtn::Export || (btn == EditBtn::Compare && app.compare_before);
+        let style = if accent {
+            suite::Btn::Accent
+        } else {
+            suite::Btn::Normal
+        };
+        suite::button_surface(
+            p,
+            r,
+            style,
+            &suite::palette(theme.kind),
+            suite::BtnState {
+                hover: r.contains(app.hover) && enabled,
+                ..Default::default()
+            },
+        );
+        let color = if accent {
+            Color::WHITE
+        } else if enabled {
+            theme.text
+        } else {
+            theme.text_faint
+        };
+        text.centered(p, &label, r, 12.5, color);
+    }
+    let crop_label = if stack.crop.is_full() {
+        "Crop: full frame".to_string()
+    } else {
+        let (ow, oh) = app
+            .image
+            .as_ref()
+            .map(|img| stack.output_dims(img.width, img.height))
+            .unwrap_or((0, 0));
+        format!("Crop output: {ow} × {oh} px")
+    };
+    text.draw(
+        p,
+        &crop_label,
+        x,
+        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 178.0,
+        12.0,
+        theme.text_muted,
+    );
 }
 
 fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1033,6 +1613,10 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     text.draw(p, &left, 14.0, bar.center().y + 4.5, 12.5, theme.text_muted);
     let hint = if !app.status.is_empty() {
         app.status.clone()
+    } else if app.edit_open {
+        "Drag sliders · Ctrl+Z undo · Ctrl+Y redo · E close editor".into()
+    } else if app.albums_open {
+        "Click an album to open it · A back to viewer".into()
     } else if app.grid {
         "Click to select · double-click or Enter to open · G back to viewer".into()
     } else {
@@ -1091,10 +1675,37 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
+    if app.albums_open {
+        let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
+        let (lib, index_of) = app.photo_library();
+        for (i, album) in lib.albums().iter().enumerate() {
+            if album_card_rect(area, i).contains(pt) {
+                let indices: Vec<usize> = album
+                    .photo_ids
+                    .iter()
+                    .filter_map(|id| index_of.get((id - 1) as usize).copied())
+                    .collect();
+                if let Some(first) = indices.first() {
+                    app.goto(*first);
+                }
+                app.album_title = album.name.clone();
+                app.album_filter = Some(indices);
+                app.albums_open = false;
+                app.grid = true;
+                app.grid_scroll = 0.0;
+                return;
+            }
+        }
+        return;
+    }
+    if app.edit_open && x >= w - EDIT_W {
+        edit_panel_click(app, pt, w, h);
+        return;
+    }
     if app.grid {
-        let area_w = w - if app.info { INFO_W } else { 0.0 };
-        for i in 0..app.items.len() {
-            if grid_cell(app, area_w, i).contains(pt) {
+        let area_w = w - right_w(app);
+        for (pos, i) in app.display_indices().into_iter().enumerate() {
+            if grid_cell(app, area_w, pos).contains(pt) {
                 let double = app
                     .last_click
                     .map(|(t, p)| t.elapsed() < Duration::from_millis(450) && p.distance(pt) < 10.0)
@@ -1110,7 +1721,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    for (i, r) in filmstrip_rects(app, w - if app.info { INFO_W } else { 0.0 }, h) {
+    for (i, r) in filmstrip_rects(app, w - right_w(app), h) {
         if r.contains(pt) {
             app.goto(i);
             return;
@@ -1139,11 +1750,121 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+fn edit_slider_value(app: &mut App, index: usize, frac: f32) {
+    let mut stack = app.history.current();
+    if index < 9 {
+        let (_, _, min, max) = stack.adj.sliders()[index];
+        stack.adj.set_slider(index, min + frac.clamp(0.0, 1.0) * (max - min));
+    } else {
+        stack.straighten_deg = -15.0 + frac.clamp(0.0, 1.0) * 30.0;
+    }
+    app.history.replace_current(stack);
+    app.preview_cache = None;
+}
+
+fn edit_slider_label(index: usize) -> &'static str {
+    match index {
+        0 => "Exposure",
+        1 => "Brightness",
+        2 => "Contrast",
+        3 => "Highlights",
+        4 => "Shadows",
+        5 => "Saturation",
+        6 => "Temperature",
+        7 => "Tint",
+        8 => "Vignette",
+        _ => "Straighten",
+    }
+}
+
+fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
+    let layout = edit_layout(w, h);
+    for i in 0..10 {
+        let track = edit_slider_track(&layout, i);
+        let hit = Rect::new(track.x() - 6.0, track.y() - 10.0, track.width() + 12.0, 26.0);
+        if hit.contains(pt) {
+            let start = app.history.current();
+            let frac = (pt.x - track.x()) / track.width();
+            edit_slider_value(app, i, frac);
+            app.history.commit_from(edit_slider_label(i), start);
+            return;
+        }
+    }
+    for (r, btn, _) in edit_buttons(&layout) {
+        if !r.contains(pt) {
+            continue;
+        }
+        let stack = app.history.current();
+        match btn {
+            EditBtn::Undo => {
+                if let Some(label) = app.history.undo() {
+                    app.status = format!("Undid {label}");
+                    app.preview_cache = None;
+                }
+            }
+            EditBtn::Redo => {
+                if let Some(label) = app.history.redo() {
+                    app.status = format!("Redid {label}");
+                    app.preview_cache = None;
+                }
+            }
+            EditBtn::Auto => {
+                if let Some(img) = app.image.clone() {
+                    let mut next = stack;
+                    next.adj = auto_enhance(&img);
+                    if app.history.apply("Auto enhance", next) {
+                        app.status = "Auto enhance applied".into();
+                        app.preview_cache = None;
+                    }
+                }
+            }
+            EditBtn::Reset => {
+                if app.history.reset() {
+                    app.status = "Edits reset".into();
+                    app.preview_cache = None;
+                }
+            }
+            EditBtn::FlipH => {
+                let mut next = stack;
+                next.flip_h = !next.flip_h;
+                app.history.apply("Flip horizontal", next);
+                app.preview_cache = None;
+            }
+            EditBtn::FlipV => {
+                let mut next = stack;
+                next.flip_v = !next.flip_v;
+                app.history.apply("Flip vertical", next);
+                app.preview_cache = None;
+            }
+            EditBtn::Compare => app.compare_before = !app.compare_before,
+            EditBtn::Export => app.export_edited(),
+            EditBtn::Aspect(i) => {
+                if let Some(img) = &app.image {
+                    let preset = AspectPreset::ALL[i];
+                    let mut next = stack;
+                    next.crop = match preset.ratio(img.width, img.height) {
+                        Some(ratio) => CropRect::centered_aspect(img.width, img.height, Some(ratio)),
+                        None => CropRect::FULL,
+                    };
+                    if app.history.apply(format!("Crop {}", preset.label()), next) {
+                        app.preview_cache = None;
+                    }
+                }
+            }
+        }
+        return;
+    }
+}
+
 fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
     // Returns true to quit.
     match key {
         Key::Escape => {
-            if app.grid {
+            if app.edit_open {
+                app.edit_open = false;
+            } else if app.albums_open {
+                app.albums_open = false;
+            } else if app.grid {
                 app.grid = false;
             } else if !app.chrome {
                 app.chrome = true;
@@ -1173,6 +1894,8 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
         }
         Key::Char(c) if !ctrl => match c.to_ascii_lowercase() {
             'g' => app.do_action(Action::Gallery, vp),
+            'a' => app.do_action(Action::Albums, vp),
+            'e' => app.do_action(Action::Edit, vp),
             'i' => app.do_action(Action::Info, vp),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
@@ -1319,6 +2042,24 @@ fn main() {
     }
     match args.view.as_str() {
         "gallery" | "grid" => app.grid = true,
+        "albums" => app.albums_open = true,
+        "edit" => {
+            app.edit_open = true;
+            // A representative edit so screenshots show the real
+            // pipeline (crop + adjustments + vignette + straighten).
+            let mut stack = EditStack::default();
+            if let Some(img) = &app.image {
+                stack.crop = CropRect::centered_aspect(img.width, img.height, Some(1.5));
+            }
+            stack.adj.exposure_ev = 0.35;
+            stack.adj.contrast = 0.18;
+            stack.adj.saturation = 0.22;
+            stack.adj.temperature = 0.15;
+            stack.adj.vignette = 0.35;
+            stack.straighten_deg = -1.5;
+            app.history.apply("Crop 3:2", stack);
+            app.status = "Non-destructive edit · original untouched".into();
+        }
         "exif" | "info" => app.info = true,
         "zoom" => {
             app.fit_mode = false;
@@ -1393,6 +2134,12 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if let Some((index, _)) = app.edit_drag {
+                    let layout = edit_layout(w as f32, h as f32);
+                    let track = edit_slider_track(&layout, index);
+                    let frac = (x as f32 - track.x()) / track.width();
+                    edit_slider_value(&mut app, index, frac);
+                }
                 if let Some((start, start_pan)) = app.drag {
                     let dx = x as f32 - start.x;
                     let dy = y as f32 - start.y;
@@ -1415,6 +2162,19 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
+                if app.edit_open && (x as f32) >= w as f32 - EDIT_W {
+                    let layout = edit_layout(w as f32, h as f32);
+                    for i in 0..10 {
+                        let track = edit_slider_track(&layout, i);
+                        let hit = Rect::new(track.x() - 6.0, track.y() - 10.0, track.width() + 12.0, 26.0);
+                        if hit.contains(Point::new(x as f32, y as f32)) {
+                            app.edit_drag = Some((i, app.history.current()));
+                            let frac = (x as f32 - track.x()) / track.width();
+                            edit_slider_value(&mut app, i, frac);
+                            break;
+                        }
+                    }
+                }
                 app.drag = Some((Point::new(x as f32, y as f32), app.transform.pan));
                 app.dragged = false;
                 dirty = true;
@@ -1425,6 +2185,28 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
+                if let Some((index, start)) = app.edit_drag.take() {
+                    app.history.commit_from(edit_slider_label(index), start);
+                    app.drag = None;
+                    app.dragged = false;
+                    // Skip the click path: the drag already applied.
+                    {
+                        let title = app
+                            .current()
+                            .map(|i| format!("{} — Crabby Image Viewer", i.name))
+                            .unwrap_or_else(|| "Crabby Image Viewer".into());
+                        if title != last_title {
+                            window.set_title(&title);
+                            last_title = title;
+                        }
+                        let scale = window.scale_factor();
+                        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+                        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+                        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+                        window.present(fb.pixels(), pw, ph);
+                    }
+                    continue;
+                }
                 let was_drag = app.dragged;
                 app.drag = None;
                 app.dragged = false;
@@ -1463,6 +2245,18 @@ fn main() {
                 if modifiers.primary() {
                     match k {
                         Key::Char('v') | Key::Char('V') => window.request_clipboard_image(),
+                        Key::Char('z') | Key::Char('Z') => {
+                            if let Some(label) = app.history.undo() {
+                                app.status = format!("Undid {label}");
+                                app.preview_cache = None;
+                            }
+                        }
+                        Key::Char('y') | Key::Char('Y') => {
+                            if let Some(label) = app.history.redo() {
+                                app.status = format!("Redid {label}");
+                                app.preview_cache = None;
+                            }
+                        }
                         Key::Char('c') | Key::Char('C') => {
                             if let Some(path) = app.current().and_then(|i| i.path.clone()) {
                                 window.set_clipboard_text(path.display().to_string());
@@ -1482,6 +2276,10 @@ fn main() {
                     app.fields = parse_exif_fields(&bytes);
                     match decode_image(&bytes) {
                         Ok(img) => {
+                            let img = match parse_orientation(&bytes) {
+                                Some(o) if o != 1 => apply_orientation(img, o),
+                                _ => img,
+                            };
                             app.items = vec![Item {
                                 name: "Pasted image".into(),
                                 path: None,

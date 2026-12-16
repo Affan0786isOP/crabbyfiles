@@ -74,6 +74,7 @@ struct App {
     view: View,
     alt_tab: Option<AltTabSession>,
     confirm_close: Option<u64>,
+    snap_layout: Option<SnapLayout>,
 }
 
 impl App {
@@ -91,6 +92,7 @@ impl App {
             view,
             alt_tab: None,
             confirm_close: None,
+            snap_layout: None,
         };
         if view == View::AltTab {
             app.begin_alt_tab();
@@ -127,6 +129,7 @@ impl App {
         let ws = self.active_workspace();
         match self.wm.apply_snap_layout(ws, SnapLayout::MainAndStack) {
             Ok(n) => {
+                self.snap_layout = Some(SnapLayout::MainAndStack);
                 self.status = format!(
                     "Snap layout Main + stack applied to {n} model window(s). Drag-to-edge zones: 15."
                 );
@@ -246,6 +249,24 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("snap-layout:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if let Some(layout) = SnapLayout::ALL.get(i).copied() {
+                    let ws = self.active_workspace();
+                    match self.wm.apply_snap_layout(ws, layout) {
+                        Ok(count) => {
+                            self.snap_layout = Some(layout);
+                            self.status = format!(
+                                "Snap layout {} applied to {count} model window(s).",
+                                layout.label()
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+            return;
+        }
         let focused = self.wm.focused;
         match id {
             "snap:left" => self.with_focused(
@@ -260,6 +281,7 @@ impl App {
                 let ws = self.active_workspace();
                 match self.wm.apply_snap_layout(ws, SnapLayout::Quad) {
                     Ok(n) => {
+                        self.snap_layout = Some(SnapLayout::Quad);
                         self.status = format!("Quad snap layout applied to {n} window(s).");
                     }
                     Err(e) => self.status = e,
@@ -543,12 +565,12 @@ fn draw_mini_window(
     if r.height() > bar_h + 34.0 {
         let lx = r.x() + 14.0;
         let lw = (r.width() - 28.0).max(10.0);
-        for i in 0..3 {
+        for i in 0..6 {
             let ly = r.y() + bar_h + 14.0 + i as f32 * 15.0;
-            if ly + 7.0 > r.y() + r.height() - 8.0 {
+            if ly + 7.0 > r.y() + r.height() - 34.0 {
                 break;
             }
-            let frac = [0.92, 0.78, 0.55][i];
+            let frac = [0.92, 0.78, 0.55, 0.84, 0.64, 0.42][i];
             p.rounded_rect(
                 Rect::new(lx, ly, lw * frac, 7.0),
                 3.5,
@@ -575,11 +597,38 @@ fn draw_mini_window(
             true,
         );
     }
+    // Bottom status strip, like a real app window.
+    if r.height() > 150.0 && r.width() > 200.0 {
+        let strip = Rect::new(r.x() + 1.0, r.bottom() - 23.0, r.width() - 2.0, 22.0);
+        p.fill_rect(strip, pal.chip.with_alpha(120));
+        text.draw(
+            p,
+            &text.fit(&win.app, 10.5, r.width() - 90.0),
+            r.x() + 12.0,
+            r.bottom() - 8.0,
+            10.5,
+            pal.muted,
+        );
+        text.draw_right(
+            p,
+            win.state.label(),
+            r.right() - 12.0,
+            r.bottom() - 8.0,
+            10.5,
+            pal.faint,
+            false,
+        );
+    }
     // Placement chip for floating/snapped.
     if win.placement != Placement::Tiled && r.height() > 64.0 {
         let label = win.placement.label();
         let w = text.width(&label, 10.5) + 16.0;
-        let chip = Rect::new(r.x() + 10.0, r.y() + r.height() - 26.0, w, 18.0);
+        let chip_y = if r.height() > 150.0 {
+            r.bottom() - 52.0
+        } else {
+            r.bottom() - 26.0
+        };
+        let chip = Rect::new(r.x() + 10.0, chip_y, w, 18.0);
         p.rounded_rect(chip, 9.0, CRAB.with_alpha(235));
         text.draw(
             p,
@@ -923,14 +972,128 @@ fn draw_controls(app: &mut App, text: &Text, p: &mut Painter, x: f32, y: f32, w:
         ("Minimize", "act:min", Btn::Op),
         ("Maximize", "act:max", Btn::Op),
         ("Fullscreen", "act:full", Btn::Op),
-        ("Close…", "act:close", Btn::Danger),
+        ("Close", "act:close", Btn::Danger),
     ];
     let gap = 8.0;
-    let bw = (w - gap * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+    // Widths follow label length so long labels ("Quad layout",
+    // "Fullscreen") never truncate while short ones stay compact.
+    let weights: Vec<f32> = buttons
+        .iter()
+        .map(|(label, _, _)| 44.0 + label.chars().count() as f32 * 7.4)
+        .collect();
+    let total: f32 = weights.iter().sum::<f32>() + gap * (buttons.len() as f32 - 1.0);
+    let scale = w / total;
+    let mut bx = x;
     for (i, (label, id, style)) in buttons.iter().enumerate() {
-        let r = Rect::new(x + i as f32 * (bw + gap), y, bw, 38.0);
+        let bw = weights[i] * scale;
+        let r = Rect::new(bx, y, bw, 38.0);
+        bx += bw + gap;
         chrome::button(text, p, r, label, *style, pal, r.contains(app.hover), 12.5);
         app.hits.push(r, *id);
+    }
+}
+
+/// Snap Assist: floating layout picker over the canvas, like the
+/// Windows 11 snap-layout flyout. Thumbnails are drawn from the
+/// real model geometry (`SnapLayout::rects`), and clicking one
+/// applies that layout to the model windows. Model only: no real
+/// window is moved (see the host probe).
+fn draw_snap_assist(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    canvas: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    let thumb_w = 96.0;
+    let thumb_h = 54.0;
+    let gap = 10.0;
+    let panel_w = SnapLayout::ALL.len() as f32 * (thumb_w + gap) - gap + 32.0;
+    let panel_h = thumb_h + 62.0;
+    let panel = Rect::new(
+        canvas.x() + (canvas.width() - panel_w) / 2.0,
+        canvas.y() + 44.0,
+        panel_w,
+        panel_h,
+    );
+    p.shadow(
+        panel,
+        16.0,
+        Point::new(0.0, 10.0),
+        28.0,
+        Color::BLACK.with_alpha(120),
+    );
+    if glass {
+        p.glass_panel(panel, 16.0, pal.paper, 8.0);
+        p.border(panel, 16.0, 1.0, pal.border);
+    } else {
+        p.rounded_rect(panel, 16.0, pal.paper);
+        p.border(panel, 16.0, 1.0, pal.border);
+    }
+    text.draw_bold(
+        p,
+        "Snap layouts",
+        panel.x() + 16.0,
+        panel.y() + 24.0,
+        13.5,
+        pal.ink,
+    );
+    text.draw_right(
+        p,
+        "model windows only",
+        panel.right() - 16.0,
+        panel.y() + 24.0,
+        11.0,
+        pal.faint,
+        false,
+    );
+    for (i, layout) in SnapLayout::ALL.iter().enumerate() {
+        let tx = panel.x() + 16.0 + i as f32 * (thumb_w + gap);
+        let thumb = Rect::new(tx, panel.y() + 34.0, thumb_w, thumb_h);
+        let selected = app.snap_layout == Some(*layout);
+        let hover = thumb.contains(app.hover);
+        p.rounded_rect(thumb, 8.0, if hover { pal.hover } else { pal.chip });
+        // Zone rects from real model geometry, scaled to thumb.
+        let area = Geo::new(0, 0, 1920, 1040);
+        for zone in layout.rects(area, 24) {
+            let zx = thumb.x() + 5.0 + zone.x as f32 / 1920.0 * (thumb_w - 10.0);
+            let zy = thumb.y() + 5.0 + zone.y as f32 / 1040.0 * (thumb_h - 10.0);
+            let zw = zone.w as f32 / 1920.0 * (thumb_w - 10.0);
+            let zh = zone.h as f32 / 1040.0 * (thumb_h - 10.0);
+            p.rounded_rect(
+                Rect::new(zx, zy, zw.max(4.0), zh.max(4.0)),
+                3.0,
+                if selected || hover {
+                    CRAB.with_alpha(220)
+                } else {
+                    pal.muted.with_alpha(150)
+                },
+            );
+        }
+        p.border(
+            thumb,
+            8.0,
+            if selected { 2.2 } else { 1.0 },
+            if selected {
+                CRAB
+            } else if hover {
+                pal.muted
+            } else {
+                pal.border
+            },
+        );
+        let label = text.fit(layout.label(), 11.0, thumb_w);
+        text.draw_center(
+            p,
+            &label,
+            tx + thumb_w / 2.0,
+            panel.bottom() - 8.0,
+            11.0,
+            if selected { pal.ink } else { pal.muted },
+            selected,
+        );
+        app.hits.push(thumb, format!("snap-layout:{i}"));
     }
 }
 
@@ -1272,7 +1435,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     12.0,
                     pal.muted,
                 );
-                let mut cx = main_x + 96.0;
+                let mut cx = main_x + 112.0;
                 for win in &minimized {
                     let label = text.fit(&win.title, 12.0, 220.0);
                     let cw = text.width(&label, 12.0) + 26.0;
@@ -1301,6 +1464,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 11.5,
                 pal.faint,
             );
+            if app.view == View::Snap {
+                draw_snap_assist(app, text, &mut p, canvas, &pal, glass);
+            }
             if app.view == View::AltTab {
                 draw_alt_tab(app, text, &mut p, w, h, &pal);
             }

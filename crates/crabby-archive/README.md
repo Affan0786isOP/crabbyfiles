@@ -34,6 +34,13 @@ new dependencies). Container/codec work is reused read-only from
   level (stored/fastest/.../best), RAR 5.0/7.0, host OS, solid and
   split-across-volumes state, link targets and CRC-32. The status
   bar summarises the listing (`listing_summary`).
+- Password-protected entries are detected- Listing health (`src/analysis.rs`): duplicate destinations,
+  case-insensitive collisions, unsafe names, link/split/encrypted
+  counts, largest entries, real packed savings (unknown packed
+  sizes counted, never estimated) in a sidebar panel. Create
+  preflight (same module, run by the writer too) refuses unsafe,
+  duplicate, case-colliding, Windows-hostile (reserved device
+  names, trailing dot/space) and file-is-parent entry names.
 - Password-protected entries are detected (ZIP central-directory
   flag bit 0 / AES method, RAR5 encryption record, 7z AES coder in
   the folder chain) and flagged in the table. Decryption is

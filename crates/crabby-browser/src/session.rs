@@ -41,6 +41,8 @@ pub struct Tab {
     pub forward: Vec<NavEntry>,
     pub pinned: bool,
     pub zoom: f32,
+    /// Page scroll offset, restored on tab switch / relaunch.
+    pub scroll: f32,
     pub load_state: LoadState,
     pub reload_count: u32,
     pub notice: Option<String>,
@@ -60,6 +62,7 @@ impl Tab {
             forward: Vec::new(),
             pinned: false,
             zoom: 1.0,
+            scroll: 0.0,
             load_state,
             reload_count: 0,
             notice: None,
@@ -97,6 +100,7 @@ impl Tab {
             return;
         }
         let old = std::mem::replace(&mut self.current, entry);
+        self.scroll = 0.0;
         self.back.push(old);
         self.forward.clear();
         self.notice = None;
@@ -139,15 +143,35 @@ impl Tab {
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.25, 5.0);
     }
+    /// Standard browser zoom ladder (percent).
     pub fn zoom_in(&mut self) {
-        self.set_zoom(self.zoom * 1.1);
+        self.zoom = ZOOM_LADDER
+            .iter()
+            .chain(ZOOM_LADDER_HIGH.iter())
+            .copied()
+            .find(|z| *z > self.zoom + 0.001)
+            .unwrap_or(5.0);
     }
     pub fn zoom_out(&mut self) {
-        self.set_zoom(self.zoom / 1.1);
+        self.zoom = ZOOM_LADDER_HIGH
+            .iter()
+            .chain(ZOOM_LADDER.iter())
+            .rev()
+            .copied()
+            .find(|z| *z < self.zoom - 0.001)
+            .unwrap_or(0.25);
+    }
+    pub fn zoom_label(&self) -> String {
+        format!("{:.0}%", self.zoom * 100.0)
     }
 }
 
 pub const MAX_RECENTLY_CLOSED: usize = 25;
+pub const ZOOM_LADDER: [f32; 13] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0,
+];
+/// Extended ladder above 200% (Ctrl+plus keeps going).
+pub const ZOOM_LADDER_HIGH: [f32; 4] = [2.5, 3.0, 4.0, 5.0];
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -297,6 +321,92 @@ impl Session {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Close every tab except `keep` (pinned tabs survive, as in
+    /// Edge/Chrome). Closed tabs stay restorable. Returns count.
+    pub fn close_others(&mut self, keep: usize) -> usize {
+        if keep >= self.tabs.len() {
+            return 0;
+        }
+        let keep_id = self.tabs[keep].id;
+        let mut closed = 0;
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].id != keep_id && !self.tabs[i].pinned {
+                let tab = self.tabs.remove(i);
+                self.recently_closed.push(tab);
+                closed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        while self.recently_closed.len() > MAX_RECENTLY_CLOSED {
+            self.recently_closed.remove(0);
+        }
+        self.active = self.tabs.iter().position(|t| t.id == keep_id).unwrap_or(0);
+        closed
+    }
+
+    /// Close unpinned tabs to the right of `index`. Returns count.
+    pub fn close_to_right(&mut self, index: usize) -> usize {
+        let mut closed = 0;
+        let mut i = index + 1;
+        while i < self.tabs.len() {
+            if self.tabs[i].pinned {
+                i += 1;
+            } else {
+                let tab = self.tabs.remove(i);
+                self.recently_closed.push(tab);
+                closed += 1;
+            }
+        }
+        while self.recently_closed.len() > MAX_RECENTLY_CLOSED {
+            self.recently_closed.remove(0);
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        closed
+    }
+
+    /// Recently closed tabs, most recent first: (title, url).
+    pub fn recently_closed(&self) -> Vec<(String, String)> {
+        self.recently_closed
+            .iter()
+            .rev()
+            .map(|t| (t.title().to_string(), t.current.url.clone()))
+            .collect()
+    }
+
+    /// Restore the `n`th most recently closed tab (0 = latest).
+    pub fn restore_closed_at(&mut self, n: usize) -> Option<usize> {
+        if n >= self.recently_closed.len() {
+            return None;
+        }
+        let idx = self.recently_closed.len() - 1 - n;
+        let mut tab = self.recently_closed.remove(idx);
+        tab.id = self.alloc_id();
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = at;
+        Some(at)
+    }
+
+    /// Tab search: indices whose title or URL contains `query`
+    /// (case-insensitive). Empty query matches every tab.
+    pub fn search_tabs(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                q.is_empty()
+                    || t.title().to_lowercase().contains(&q)
+                    || t.current.url.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     pub fn move_tab(&mut self, from: usize, to: usize) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
@@ -311,20 +421,54 @@ impl Session {
             .unwrap_or(0);
     }
 
-    /// Line format, one tab per line:
-    /// `active<TAB>pinned<TAB>zoom<TAB>url<TAB>title`
-    /// with `\t`, `\n`, `\r`, `\\` escaped in url/title.
+    /// Session format v2: one record per line, tab-separated,
+    /// `\t`/`\n`/`\r`/`\\` escaped in url/title.
+    /// `tab<TAB>active<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title`,
+    /// then `back<TAB>url<TAB>title` / `forward<TAB>url<TAB>title`
+    /// lines belonging to that tab (oldest first for back), and
+    /// `closed<TAB>pinned<TAB>zoom<TAB>scroll<TAB>url<TAB>title`
+    /// (+ its back/forward lines) for recently-closed tabs.
+    /// v1 lines (`active<TAB>pinned<TAB>zoom<TAB>url<TAB>title`)
+    /// still deserialize, so old profiles restore.
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# crabby-browser session v1\n");
+        fn tab_lines(out: &mut String, kind: &str, tab: &Tab, active: bool) {
+            if kind == "tab" {
+                out.push_str(&format!(
+                    "tab\t{}\t{}\t{:.2}\t{:.0}\t{}\t{}\n",
+                    u8::from(active),
+                    u8::from(tab.pinned),
+                    tab.zoom,
+                    tab.scroll,
+                    escape(&tab.current.url),
+                    escape(&tab.current.title),
+                ));
+            } else {
+                out.push_str(&format!(
+                    "closed\t{}\t{:.2}\t{:.0}\t{}\t{}\n",
+                    u8::from(tab.pinned),
+                    tab.zoom,
+                    tab.scroll,
+                    escape(&tab.current.url),
+                    escape(&tab.current.title),
+                ));
+            }
+            for e in &tab.back {
+                out.push_str(&format!("back\t{}\t{}\n", escape(&e.url), escape(&e.title)));
+            }
+            for e in &tab.forward {
+                out.push_str(&format!(
+                    "forward\t{}\t{}\n",
+                    escape(&e.url),
+                    escape(&e.title)
+                ));
+            }
+        }
+        let mut out = String::from("# crabby-browser session v2\n");
         for (i, tab) in self.tabs.iter().enumerate() {
-            out.push_str(&format!(
-                "{}\t{}\t{:.2}\t{}\t{}\n",
-                u8::from(i == self.active),
-                u8::from(tab.pinned),
-                tab.zoom,
-                escape(&tab.current.url),
-                escape(&tab.current.title),
-            ));
+            tab_lines(&mut out, "tab", tab, i == self.active);
+        }
+        for tab in &self.recently_closed {
+            tab_lines(&mut out, "closed", tab, false);
         }
         out
     }
@@ -336,24 +480,81 @@ impl Session {
             next_id: 1,
             recently_closed: Vec::new(),
         };
+        // Which tab back/forward lines attach to: (is_closed, index).
+        let mut attach: Option<(bool, usize)> = None;
         for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() != 5 {
-                continue;
+            match fields[0] {
+                "tab" if fields.len() == 7 => {
+                    let id = session.alloc_id();
+                    let mut tab =
+                        Tab::new(id, NavEntry::new(unescape(fields[5]), unescape(fields[6])));
+                    tab.pinned = fields[2] == "1";
+                    if let Ok(z) = fields[3].parse::<f32>() {
+                        tab.set_zoom(z);
+                    }
+                    tab.scroll = fields[4].parse::<f32>().unwrap_or(0.0).max(0.0);
+                    if fields[1] == "1" {
+                        session.active = session.tabs.len();
+                    }
+                    session.tabs.push(tab);
+                    attach = Some((false, session.tabs.len() - 1));
+                }
+                "closed" if fields.len() == 6 => {
+                    let id = session.alloc_id();
+                    let mut tab =
+                        Tab::new(id, NavEntry::new(unescape(fields[4]), unescape(fields[5])));
+                    tab.pinned = fields[1] == "1";
+                    if let Ok(z) = fields[2].parse::<f32>() {
+                        tab.set_zoom(z);
+                    }
+                    tab.scroll = fields[3].parse::<f32>().unwrap_or(0.0).max(0.0);
+                    session.recently_closed.push(tab);
+                    attach = Some((true, session.recently_closed.len() - 1));
+                }
+                "back" | "forward" if fields.len() == 3 => {
+                    if let Some((is_closed, idx)) = attach {
+                        let entry = NavEntry::new(unescape(fields[1]), unescape(fields[2]));
+                        let tab = if is_closed {
+                            session.recently_closed.get_mut(idx)
+                        } else {
+                            session.tabs.get_mut(idx)
+                        };
+                        if let Some(tab) = tab {
+                            let stack = if fields[0] == "back" {
+                                &mut tab.back
+                            } else {
+                                &mut tab.forward
+                            };
+                            if stack.len() < 100 {
+                                stack.push(entry);
+                            }
+                        }
+                    }
+                }
+                // v1 line.
+                _ if fields.len() == 5 && matches!(fields[0], "0" | "1") => {
+                    let id = session.alloc_id();
+                    let mut tab =
+                        Tab::new(id, NavEntry::new(unescape(fields[3]), unescape(fields[4])));
+                    tab.pinned = fields[1] == "1";
+                    if let Ok(z) = fields[2].parse::<f32>() {
+                        tab.set_zoom(z);
+                    }
+                    if fields[0] == "1" {
+                        session.active = session.tabs.len();
+                    }
+                    session.tabs.push(tab);
+                    attach = Some((false, session.tabs.len() - 1));
+                }
+                _ => {}
             }
-            let id = session.alloc_id();
-            let mut tab = Tab::new(id, NavEntry::new(unescape(fields[3]), unescape(fields[4])));
-            tab.pinned = fields[1] == "1";
-            if let Ok(z) = fields[2].parse::<f32>() {
-                tab.set_zoom(z);
-            }
-            if fields[0] == "1" {
-                session.active = session.tabs.len();
-            }
-            session.tabs.push(tab);
+        }
+        while session.recently_closed.len() > MAX_RECENTLY_CLOSED {
+            session.recently_closed.remove(0);
         }
         if session.tabs.is_empty() {
             return None;
@@ -389,6 +590,74 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Per-site zoom memory: host -> zoom, applied when a tab lands
+/// on a site the user zoomed before (100% entries are dropped).
+#[derive(Clone, Debug, Default)]
+pub struct SiteZoom {
+    entries: Vec<(String, f32)>,
+}
+
+/// Host key for a URL (lowercase, port stripped); None for
+/// internal/data/about URLs where zoom memory makes no sense.
+pub fn host_key(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()?
+        .rsplit('@')
+        .next()?
+        .split(':')
+        .next()?
+        .to_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+impl SiteZoom {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn get(&self, url: &str) -> Option<f32> {
+        let host = host_key(url)?;
+        self.entries
+            .iter()
+            .find(|(h, _)| *h == host)
+            .map(|(_, z)| *z)
+    }
+    pub fn set(&mut self, url: &str, zoom: f32) {
+        let Some(host) = host_key(url) else { return };
+        self.entries.retain(|(h, _)| *h != host);
+        if (zoom - 1.0).abs() > 0.001 {
+            self.entries.push((host, zoom.clamp(0.25, 5.0)));
+        }
+        if self.entries.len() > 500 {
+            self.entries.remove(0);
+        }
+    }
+    pub fn entries(&self) -> &[(String, f32)] {
+        &self.entries
+    }
+    pub fn restore(&mut self, entries: Vec<(String, f32)>) {
+        self.entries = entries
+            .into_iter()
+            .filter(|(h, z)| !h.is_empty() && (0.25..=5.0).contains(z))
+            .take(500)
+            .collect();
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -508,5 +777,71 @@ mod tests {
         assert_eq!(restored.active().current.url, "https://example.com/?q=a\tb");
         assert!((restored.active().zoom - 1.5).abs() < 0.001);
         assert!(Session::deserialize("garbage\n").is_none());
+    }
+
+    #[test]
+    fn session_v2_restores_stacks_scroll_and_closed() {
+        let mut s = Session::new();
+        s.active_mut().navigate(entry("https://a.example/"));
+        s.active_mut().navigate(entry("https://b.example/"));
+        s.active_mut().go_back();
+        s.active_mut().scroll = 640.0;
+        s.open_tab(entry("https://c.example/"), true);
+        s.close_tab(s.active_index());
+        let restored = Session::deserialize(&s.serialize()).unwrap();
+        let tab = restored.active();
+        assert_eq!(tab.current.url, "https://a.example/");
+        assert_eq!(tab.back.len(), 1);
+        assert_eq!(tab.forward.len(), 1);
+        assert_eq!(tab.forward[0].url, "https://b.example/");
+        assert_eq!(tab.scroll, 640.0);
+        assert_eq!(restored.recently_closed().len(), 1);
+        assert_eq!(restored.recently_closed()[0].1, "https://c.example/");
+        // v1 profile lines still restore.
+        let v1 = "# crabby-browser session v1\n0\t1\t1.25\thttps://x.example/\tX\n1\t0\t1.00\tcrabby://start\tStart\n";
+        let old = Session::deserialize(v1).unwrap();
+        assert_eq!(old.tabs().len(), 2);
+        assert!(old.tabs()[0].pinned);
+        assert_eq!(old.active_index(), 1);
+    }
+
+    #[test]
+    fn close_others_right_search_and_zoom_ladder() {
+        let mut s = Session::new();
+        s.open_tab(entry("https://rust.example/"), false);
+        s.open_tab(entry("https://news.example/"), false);
+        s.open_tab(entry("https://rust.example/docs"), false);
+        assert_eq!(s.search_tabs("RUST").len(), 2);
+        assert_eq!(s.search_tabs("").len(), 4);
+        s.toggle_pin(1);
+        // Pinned tab survives close-others (pinning reorders, so
+        // keep the start tab by lookup).
+        let keep = s
+            .tabs()
+            .iter()
+            .position(|t| t.current.url == "crabby://start")
+            .unwrap();
+        assert_eq!(s.close_others(keep), 2);
+        assert_eq!(s.tabs().len(), 2);
+        assert_eq!(s.recently_closed().len(), 2);
+        s.restore_closed_at(1);
+        assert_eq!(s.tabs().len(), 3);
+        let mut t = Tab::start_page(99);
+        t.zoom_in();
+        assert_eq!(t.zoom, 1.1);
+        t.zoom_in();
+        t.zoom_in();
+        assert_eq!(t.zoom, 1.5);
+        t.zoom_out();
+        assert_eq!(t.zoom, 1.25);
+        t.set_zoom(1.0);
+        t.zoom_out();
+        assert_eq!(t.zoom, 0.9);
+        let mut sz = SiteZoom::new();
+        sz.set("https://Example.COM:8443/a?b=1", 1.5);
+        assert_eq!(sz.get("https://example.com/other"), Some(1.5));
+        sz.set("https://example.com/", 1.0);
+        assert_eq!(sz.get("https://example.com/"), None);
+        assert_eq!(host_key("crabby://history"), None);
     }
 }

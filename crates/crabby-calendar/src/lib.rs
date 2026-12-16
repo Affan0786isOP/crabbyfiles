@@ -18,6 +18,7 @@ pub mod agent;
 pub mod caldav;
 pub mod datetime;
 pub mod demo;
+pub mod exceptions;
 pub mod ics;
 pub mod model;
 pub mod persist;
@@ -32,6 +33,10 @@ pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request, classify_status,
     parse_multistatus, plan_sync, CalDavRequest, LocalState, MultiStatus, RemoteResource,
     ResponseClass, ServerUrl, SyncAction,
+};
+pub use exceptions::{
+    cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
+    restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
 pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use ics::{parse_ics, write_ics, IcsError, IcsImport};

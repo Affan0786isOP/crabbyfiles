@@ -1,0 +1,2820 @@
+//! Ribbon UI for Crabby Office: Writer / Sheets / Slides
+//! surfaces on the shared `crabby-suite-ui` chrome (harbor navy,
+//! crab orange, warm paper; Light/Dark/Glass). Content surfaces
+//! (page, grid, slide) stay opaque in Glass. Icons are drawn
+//! vector shapes or text glyphs — never emojis.
+
+use crabby_suite_ui::chrome::{self, Btn, Hits, Pal, Text, CRAB};
+use foundation::{Color, Point, Rect};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
+use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMode {
+    Writer,
+    Sheets,
+    Slides,
+}
+
+impl AppMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Writer => "Writer",
+            Self::Sheets => "Sheets",
+            Self::Slides => "Slides",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "writer" | "doc" => Some(Self::Writer),
+            "sheets" | "sheet" | "spreadsheet" => Some(Self::Sheets),
+            "slides" | "slide" | "presentation" => Some(Self::Slides),
+            _ => None,
+        }
+    }
+}
+
+pub struct OfficeApp {
+    pub kind: ThemeKind,
+    pub mode: AppMode,
+    pub ribbon_tab: usize,
+    pub doc: Document,
+    pub sheet: Sheet,
+    pub deck: Deck,
+    pub hover: Point,
+    pub hits: Hits,
+    pub status: String,
+    pub demo: bool,
+    /// In-progress cell edit (Sheets), committed on Enter.
+    pub sheet_edit: Option<String>,
+    pub selected_shape: Option<u64>,
+    /// Writer caret block (typing appends there).
+    pub writer_block: usize,
+}
+
+impl OfficeApp {
+    pub fn new(kind: ThemeKind, mode: AppMode, demo: bool) -> Self {
+        Self {
+            kind,
+            mode,
+            ribbon_tab: 1, // Home
+            doc: if demo {
+                Document::demo()
+            } else {
+                Document::default()
+            },
+            sheet: if demo {
+                Sheet::demo()
+            } else {
+                Sheet::default()
+            },
+            deck: if demo { Deck::demo() } else { Deck::default() },
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status: if demo {
+                "Demo data loaded. Click cells, slides and ribbon tools — everything is editable."
+                    .into()
+            } else {
+                "New document. Start typing.".into()
+            },
+            demo,
+            sheet_edit: None,
+            selected_shape: None,
+            writer_block: 1,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match self.mode {
+            AppMode::Writer => format!("Crabby Writer — {}", self.doc.title),
+            AppMode::Sheets => format!("Crabby Sheets — {}", self.sheet.name),
+            AppMode::Slides => format!("Crabby Slides — {}", self.deck.title),
+        }
+    }
+    fn subtitle(&self) -> &'static str {
+        match self.mode {
+            AppMode::Writer => "Rich text, styles, lists and tables",
+            AppMode::Sheets => "Formulas, ranges and recalculation",
+            AppMode::Slides => "Shapes, charts and speaker notes",
+        }
+    }
+
+    pub fn click(&mut self, pt: Point) {
+        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            self.activate(&id);
+        }
+    }
+
+    pub fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
+        if let Some(name) = id.strip_prefix("app:") {
+            if let Some(m) = AppMode::from_str(name) {
+                self.mode = m;
+                self.status = format!("{} — {}", m.name(), self.subtitle());
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("ribbon:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.ribbon_tab = i.min(4);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("cell:") {
+            if let Some(addr) = CellAddr::parse(n) {
+                self.sheet.selected = addr;
+                self.sheet_edit = None;
+                let v = self.sheet.display(addr);
+                self.status = if self.sheet.is_formula(addr) {
+                    format!("{n}  {}  =  {v}", self.sheet.input(addr))
+                } else if v.is_empty() {
+                    format!("{n} is empty. Type a value or =formula, then Enter.")
+                } else {
+                    format!("{n} = {v}")
+                };
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("slide:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.deck.slides.len() {
+                    self.deck.current = i;
+                    self.selected_shape = None;
+                    self.status = format!(
+                        "Slide {} of {} — {}",
+                        i + 1,
+                        self.deck.slides.len(),
+                        self.deck.slides[i].title()
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("shape:") {
+            if let Ok(shape_id) = n.parse::<u64>() {
+                self.selected_shape = Some(shape_id);
+                self.status = "Shape selected. Use Arrange to change stacking order.".into();
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("style:") {
+            if let Some(style) = ParaStyle::from_name(n) {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                if self.doc.set_para_style(block, style) {
+                    self.status = format!("Applied {} style", style.name());
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("nav:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.writer_block = i;
+                self.status = "Jumped to heading. Typing appends to this paragraph.".into();
+            }
+            return;
+        }
+        if let Some(action) = id.strip_prefix("act:") {
+            self.action(action);
+        }
+    }
+
+    fn action(&mut self, action: &str) {
+        match (self.mode, action) {
+            (_, "undo") => {
+                let done = match self.mode {
+                    AppMode::Writer => self.doc.undo(),
+                    AppMode::Sheets => self.sheet.undo(),
+                    AppMode::Slides => self.deck.undo(),
+                };
+                self.status = if done {
+                    "Undone.".into()
+                } else {
+                    "Nothing to undo.".into()
+                };
+            }
+            (_, "redo") => {
+                let done = match self.mode {
+                    AppMode::Writer => self.doc.redo(),
+                    AppMode::Sheets => self.sheet.redo(),
+                    AppMode::Slides => self.deck.redo(),
+                };
+                self.status = if done {
+                    "Redone.".into()
+                } else {
+                    "Nothing to redo.".into()
+                };
+            }
+            (AppMode::Writer, "bold") | (AppMode::Writer, "italic") => {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                let len = self.doc.para(block).map(|p| p.char_len()).unwrap_or(0);
+                let done = if action == "bold" {
+                    self.doc.toggle_bold(block, 0, len)
+                } else {
+                    self.doc.toggle_italic(block, 0, len)
+                };
+                self.status = if done {
+                    format!("Toggled {action} on the current paragraph.")
+                } else {
+                    "Select a paragraph first.".into()
+                };
+            }
+            (AppMode::Writer, "bullet") | (AppMode::Writer, "numbered") => {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                let kind = if action == "bullet" {
+                    ListKind::Bullet
+                } else {
+                    ListKind::Numbered
+                };
+                let current = self.doc.para(block).map(|p| p.list);
+                let next = if current == Some(kind) {
+                    ListKind::None
+                } else {
+                    kind
+                };
+                self.doc.set_list(block, next, 0);
+                self.status = format!("List: {next:?}");
+            }
+            (AppMode::Writer, "align-left") => self.align(Align::Left),
+            (AppMode::Writer, "align-center") => self.align(Align::Center),
+            (AppMode::Writer, "align-right") => self.align(Align::Right),
+            (AppMode::Writer, "table") => {
+                let at = (self.writer_block + 1).min(self.doc.blocks.len());
+                let mut t = crate::writer::Table::new(3, 3);
+                t.set(0, 0, "Column A");
+                t.set(0, 1, "Column B");
+                t.set(0, 2, "Column C");
+                self.doc.insert_table(at, t);
+                self.status = "Inserted a 3x3 table.".into();
+            }
+            (AppMode::Writer, "heading") => {
+                let at = (self.writer_block + 1).min(self.doc.blocks.len());
+                self.doc.insert_para(
+                    at,
+                    crate::writer::Paragraph::styled("New heading", ParaStyle::Heading2),
+                );
+                self.writer_block = at;
+                self.status = "Inserted a Heading 2.".into();
+            }
+            (AppMode::Writer, "find") => {
+                let hits = self.doc.find("Crabby");
+                self.status = format!("Find: {} match(es) for \"Crabby\".", hits.len());
+            }
+            (AppMode::Sheets, "sum") => {
+                let sel = self.sheet.selected;
+                let formula = format!(
+                    "=SUM({}1:{}{})",
+                    CellAddr::col_letters(sel.col),
+                    CellAddr::col_letters(sel.col),
+                    sel.row.max(1)
+                );
+                self.sheet.set(sel, formula.clone());
+                self.status = format!("{} {formula} = {}", sel.name(), self.sheet.display(sel));
+            }
+            (AppMode::Sheets, "insert-row") => {
+                let row = self.sheet.selected.row;
+                self.sheet.insert_row(row);
+                self.status = format!("Inserted a row at {}. Formula refs shifted.", row + 1);
+            }
+            (AppMode::Sheets, "sort") => {
+                if let Some((_, max_row)) = self.sheet.used_range() {
+                    self.sheet.sort_rows(1, max_row.min(7), 3, false);
+                    self.status = "Sorted data rows by line total, descending.".into();
+                }
+            }
+            (AppMode::Sheets, "recalc") => {
+                self.sheet.recalc();
+                self.status = "Recalculated all formulas.".into();
+            }
+            (AppMode::Sheets, "currency")
+            | (AppMode::Sheets, "percent")
+            | (AppMode::Sheets, "thousands") => {
+                let sel = self.sheet.selected;
+                let mut fmt = self.sheet.format(sel);
+                fmt.num_fmt = match action {
+                    "currency" => NumFmt::Currency,
+                    "percent" => NumFmt::Percent,
+                    _ => NumFmt::Thousands,
+                };
+                fmt.align_right = true;
+                self.sheet.set_format(sel, fmt);
+                self.status = format!("{} formatted as {}.", sel.name(), fmt.num_fmt.name());
+            }
+            (AppMode::Sheets, "bold") => {
+                let sel = self.sheet.selected;
+                let mut fmt = self.sheet.format(sel);
+                fmt.bold = !fmt.bold;
+                self.sheet.set_format(sel, fmt);
+                self.status = format!(
+                    "{} bold {}.",
+                    sel.name(),
+                    if fmt.bold { "on" } else { "off" }
+                );
+            }
+            (AppMode::Slides, "new-slide") => {
+                let at = self.deck.add_slide(Layout::TitleContent);
+                self.status = format!("Added slide {}.", at + 1);
+            }
+            (AppMode::Slides, "duplicate") => {
+                let cur = self.deck.current;
+                if self.deck.duplicate_slide(cur) {
+                    self.status = "Duplicated the current slide.".into();
+                }
+            }
+            (AppMode::Slides, "delete-slide") => {
+                let cur = self.deck.current;
+                self.status = if self.deck.delete_slide(cur) {
+                    "Deleted the current slide.".into()
+                } else {
+                    "A deck keeps at least one slide.".into()
+                };
+            }
+            (AppMode::Slides, "rect")
+            | (AppMode::Slides, "ellipse")
+            | (AppMode::Slides, "triangle")
+            | (AppMode::Slides, "textbox") => {
+                let (kind, label) = match action {
+                    "rect" => (ShapeKind::RoundedRect, "rounded rectangle"),
+                    "ellipse" => (ShapeKind::Ellipse, "ellipse"),
+                    "triangle" => (ShapeKind::Triangle, "triangle"),
+                    _ => (ShapeKind::TextBox, "text box"),
+                };
+                let mut shape = Shape::shape(0, kind, 490.0, 290.0, 300.0, 140.0, 0xf06423);
+                if kind == ShapeKind::TextBox {
+                    shape = Shape::text_box(0, 440.0, 300.0, 400.0, 80.0, "New text", 28.0, true);
+                    shape.align = TextAlign::Center;
+                }
+                self.selected_shape = Some(self.deck.add_shape(shape));
+                self.status = format!("Added a {label}.");
+            }
+            (AppMode::Slides, "forward") | (AppMode::Slides, "back") => {
+                let delta = if action == "forward" { 1 } else { -1 };
+                match self.selected_shape {
+                    Some(id) if self.deck.reorder_shape(id, delta) => {
+                        self.status = "Changed stacking order.".into();
+                    }
+                    Some(_) => self.status = "Shape is already at the edge of the stack.".into(),
+                    None => self.status = "Click a shape on the slide first.".into(),
+                }
+            }
+            (AppMode::Slides, "from-start") => {
+                self.deck.current = 0;
+                self.status = "Back to slide 1. Arrow keys move through the deck.".into();
+            }
+            (_, "save") => {
+                self.status = "Use Ctrl+S in the window to save the Crabby format file.".into();
+            }
+            _ => {
+                self.status = format!("{action} is not wired for {} yet.", self.mode.name());
+            }
+        }
+    }
+
+    fn align(&mut self, align: Align) {
+        let block = self
+            .writer_block
+            .min(self.doc.blocks.len().saturating_sub(1));
+        if self.doc.set_align(block, align) {
+            self.status = format!("Aligned {}.", align.name().to_lowercase());
+        }
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        match self.mode {
+            AppMode::Writer => {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                let at = self.doc.para(block).map(|p| p.char_len()).unwrap_or(0);
+                if self.doc.insert_text(block, at, s) {
+                    self.status = format!("{} words", self.doc.word_count());
+                }
+            }
+            AppMode::Sheets => {
+                let edit = self
+                    .sheet_edit
+                    .get_or_insert_with(|| self.sheet.input(self.sheet.selected).to_string());
+                edit.push_str(s);
+            }
+            AppMode::Slides => {
+                if let Some(id) = self.selected_shape {
+                    let cur = self
+                        .deck
+                        .slide()
+                        .and_then(|sl| sl.shapes.iter().find(|sh| sh.id == id))
+                        .map(|sh| sh.text.clone())
+                        .unwrap_or_default();
+                    self.deck.set_shape_text(id, format!("{cur}{s}"));
+                } else {
+                    self.status = "Click a shape to edit its text.".into();
+                }
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        match self.mode {
+            AppMode::Writer => {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                let len = self.doc.para(block).map(|p| p.char_len()).unwrap_or(0);
+                if len > 0 {
+                    self.doc.checkpoint();
+                    if let Some(p) = self.doc.para_mut(block) {
+                        p.delete_range(len - 1, len);
+                    }
+                }
+            }
+            AppMode::Sheets => {
+                if let Some(edit) = &mut self.sheet_edit {
+                    edit.pop();
+                } else {
+                    self.sheet_edit = Some(String::new());
+                }
+            }
+            AppMode::Slides => {
+                if let Some(id) = self.selected_shape {
+                    let cur = self
+                        .deck
+                        .slide()
+                        .and_then(|sl| sl.shapes.iter().find(|sh| sh.id == id))
+                        .map(|sh| sh.text.clone())
+                        .unwrap_or_default();
+                    let mut chars: Vec<char> = cur.chars().collect();
+                    chars.pop();
+                    self.deck
+                        .set_shape_text(id, chars.into_iter().collect::<String>());
+                }
+            }
+        }
+    }
+
+    pub fn enter(&mut self) {
+        match self.mode {
+            AppMode::Writer => {
+                let block = self
+                    .writer_block
+                    .min(self.doc.blocks.len().saturating_sub(1));
+                let at = self.doc.para(block).map(|p| p.char_len()).unwrap_or(0);
+                if self.doc.split_para(block, at) {
+                    self.writer_block = block + 1;
+                }
+            }
+            AppMode::Sheets => {
+                if let Some(edit) = self.sheet_edit.take() {
+                    let sel = self.sheet.selected;
+                    self.sheet.set(sel, edit);
+                    self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
+                }
+                self.sheet.selected.row += 1;
+            }
+            AppMode::Slides => {
+                let next = (self.deck.current + 1).min(self.deck.slides.len().saturating_sub(1));
+                self.deck.current = next;
+            }
+        }
+    }
+
+    pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        match self.mode {
+            AppMode::Sheets => {
+                self.sheet_edit = None;
+                self.sheet.selected.col = (self.sheet.selected.col as i32 + dx).clamp(0, 25) as u32;
+                self.sheet.selected.row = (self.sheet.selected.row as i32 + dy).clamp(0, 99) as u32;
+                let sel = self.sheet.selected;
+                self.status = format!("{}  {}", sel.name(), self.sheet.display(sel));
+            }
+            AppMode::Slides => {
+                let cur = self.deck.current as i32 + dy + dx;
+                self.deck.current =
+                    cur.clamp(0, self.deck.slides.len().saturating_sub(1) as i32) as usize;
+            }
+            AppMode::Writer => {
+                let cur = self.writer_block as i32 + dy;
+                self.writer_block =
+                    cur.clamp(0, self.doc.blocks.len().saturating_sub(1) as i32) as usize;
+            }
+        }
+    }
+
+    /// Serialised current surface for Ctrl+S.
+    pub fn save_payload(&self) -> (String, String) {
+        match self.mode {
+            AppMode::Writer => (
+                "harbor-launch-brief.crabdoc".into(),
+                self.doc.to_own_format(),
+            ),
+            AppMode::Sheets => ("harbor-budget.crabsheet".into(), self.sheet.to_own_format()),
+            AppMode::Slides => (
+                "crabby-office-launch.crabdeck".into(),
+                self.deck.to_own_format(),
+            ),
+        }
+    }
+}
+
+// ---------------- shared drawing helpers ----------------
+
+fn hex(v: u32) -> Color {
+    Color::from_argb_u32(0xff00_0000 | v)
+}
+
+fn ink_on(fill: u32, pal: &Pal) -> Color {
+    let c = hex(fill);
+    if c.luminance() > 0.55 {
+        hex(0x17263a)
+    } else if c.luminance() < 0.08 {
+        Color::WHITE
+    } else {
+        pal.ink
+    }
+}
+
+struct RibbonBtn {
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+}
+
+struct RibbonGroup {
+    label: &'static str,
+    buttons: Vec<RibbonBtn>,
+}
+
+const fn b(id: &'static str, label: &'static str, glyph: &'static str) -> RibbonBtn {
+    RibbonBtn { id, label, glyph }
+}
+
+fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
+    // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
+    // Every button maps to a real action in `OfficeApp::action`
+    // (File's Save explains Ctrl+S rather than faking a dialog).
+    match (mode, tab) {
+        (_, 0) => vec![RibbonGroup {
+            label: "File",
+            buttons: vec![
+                b("act:save", "Save", "save"),
+                b("act:undo", "Undo", "undo"),
+                b("act:redo", "Redo", "redo"),
+            ],
+        }],
+        (AppMode::Writer, 1) => vec![
+            RibbonGroup {
+                label: "Clipboard",
+                buttons: vec![b("act:undo", "Undo", "undo"), b("act:redo", "Redo", "redo")],
+            },
+            RibbonGroup {
+                label: "Font",
+                buttons: vec![b("act:bold", "Bold", "B"), b("act:italic", "Italic", "I")],
+            },
+            RibbonGroup {
+                label: "Paragraph",
+                buttons: vec![
+                    b("act:bullet", "Bullets", "bullet"),
+                    b("act:numbered", "Numbers", "numbered"),
+                    b("act:align-left", "Left", "align-l"),
+                    b("act:align-center", "Center", "align-c"),
+                    b("act:align-right", "Right", "align-r"),
+                ],
+            },
+            RibbonGroup {
+                label: "Insert",
+                buttons: vec![
+                    b("act:table", "Table", "table"),
+                    b("act:heading", "Heading", "heading"),
+                ],
+            },
+            RibbonGroup {
+                label: "Proofing",
+                buttons: vec![b("act:find", "Find", "find")],
+            },
+        ],
+        (AppMode::Writer, _) => vec![
+            RibbonGroup {
+                label: "Insert",
+                buttons: vec![
+                    b("act:table", "Table", "table"),
+                    b("act:heading", "Heading", "heading"),
+                ],
+            },
+            RibbonGroup {
+                label: "Lists",
+                buttons: vec![
+                    b("act:bullet", "Bullets", "bullet"),
+                    b("act:numbered", "Numbers", "numbered"),
+                ],
+            },
+            RibbonGroup {
+                label: "Review",
+                buttons: vec![b("act:find", "Find", "find"), b("act:undo", "Undo", "undo")],
+            },
+        ],
+        (AppMode::Sheets, 1) => vec![
+            RibbonGroup {
+                label: "Clipboard",
+                buttons: vec![b("act:undo", "Undo", "undo"), b("act:redo", "Redo", "redo")],
+            },
+            RibbonGroup {
+                label: "Font",
+                buttons: vec![b("act:bold", "Bold", "B")],
+            },
+            RibbonGroup {
+                label: "Number",
+                buttons: vec![
+                    b("act:currency", "Currency", "$"),
+                    b("act:percent", "Percent", "%"),
+                    b("act:thousands", "Thousands", ","),
+                ],
+            },
+            RibbonGroup {
+                label: "Cells",
+                buttons: vec![
+                    b("act:insert-row", "Insert row", "row"),
+                    b("act:sort", "Sort", "sort"),
+                ],
+            },
+            RibbonGroup {
+                label: "Formulas",
+                buttons: vec![
+                    b("act:sum", "AutoSum", "sum"),
+                    b("act:recalc", "Recalc", "recalc"),
+                ],
+            },
+        ],
+        (AppMode::Sheets, _) => vec![
+            RibbonGroup {
+                label: "Formulas",
+                buttons: vec![
+                    b("act:sum", "AutoSum", "sum"),
+                    b("act:recalc", "Recalc", "recalc"),
+                ],
+            },
+            RibbonGroup {
+                label: "Data",
+                buttons: vec![
+                    b("act:sort", "Sort", "sort"),
+                    b("act:insert-row", "Insert row", "row"),
+                ],
+            },
+            RibbonGroup {
+                label: "Number",
+                buttons: vec![
+                    b("act:currency", "Currency", "$"),
+                    b("act:percent", "Percent", "%"),
+                ],
+            },
+        ],
+        (AppMode::Slides, 1) => vec![
+            RibbonGroup {
+                label: "Slides",
+                buttons: vec![
+                    b("act:new-slide", "New slide", "plus"),
+                    b("act:duplicate", "Duplicate", "copy"),
+                    b("act:delete-slide", "Delete", "trash"),
+                ],
+            },
+            RibbonGroup {
+                label: "Shapes",
+                buttons: vec![
+                    b("act:rect", "Rounded", "rect"),
+                    b("act:ellipse", "Ellipse", "ellipse"),
+                    b("act:triangle", "Triangle", "triangle"),
+                    b("act:textbox", "Text box", "text"),
+                ],
+            },
+            RibbonGroup {
+                label: "Arrange",
+                buttons: vec![
+                    b("act:forward", "Forward", "up"),
+                    b("act:back", "Backward", "down"),
+                ],
+            },
+            RibbonGroup {
+                label: "Show",
+                buttons: vec![
+                    b("act:from-start", "From start", "play"),
+                    b("act:undo", "Undo", "undo"),
+                ],
+            },
+        ],
+        (AppMode::Slides, _) => vec![
+            RibbonGroup {
+                label: "Insert",
+                buttons: vec![
+                    b("act:textbox", "Text box", "text"),
+                    b("act:rect", "Rounded", "rect"),
+                    b("act:ellipse", "Ellipse", "ellipse"),
+                    b("act:triangle", "Triangle", "triangle"),
+                ],
+            },
+            RibbonGroup {
+                label: "Slides",
+                buttons: vec![
+                    b("act:new-slide", "New slide", "plus"),
+                    b("act:duplicate", "Duplicate", "copy"),
+                ],
+            },
+            RibbonGroup {
+                label: "Arrange",
+                buttons: vec![
+                    b("act:forward", "Forward", "up"),
+                    b("act:back", "Backward", "down"),
+                ],
+            },
+        ],
+    }
+}
+
+fn ribbon_tabs(mode: AppMode) -> [&'static str; 5] {
+    match mode {
+        AppMode::Writer => ["File", "Home", "Insert", "Layout", "Review"],
+        AppMode::Sheets => ["File", "Home", "Insert", "Formulas", "Data"],
+        AppMode::Slides => ["File", "Home", "Insert", "Design", "Show"],
+    }
+}
+
+/// Small drawn glyph centred at (cx, cy) inside a ~22px box.
+fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color) {
+    match kind {
+        "B" | "I" | "$" | "%" | "," => {
+            text.draw_center(p, kind, cx, cy + 6.0, 17.0, ink, true);
+        }
+        "undo" | "redo" => {
+            let dir = if kind == "undo" { -1.0 } else { 1.0 };
+            p.line(
+                Point::new(cx - dir * 8.0, cy - 2.0),
+                Point::new(cx + dir * 6.0, cy - 2.0),
+                2.0,
+                ink,
+            );
+            p.line(
+                Point::new(cx + dir * 6.0, cy - 2.0),
+                Point::new(cx + dir * 6.0, cy + 7.0),
+                2.0,
+                ink,
+            );
+            p.polygon(
+                &[
+                    Point::new(cx - dir * 11.0, cy - 2.0),
+                    Point::new(cx - dir * 4.0, cy - 7.0),
+                    Point::new(cx - dir * 4.0, cy + 3.0),
+                ],
+                ink,
+            );
+        }
+        "save" => {
+            p.border(Rect::new(cx - 9.0, cy - 10.0, 18.0, 20.0), 2.0, 1.8, ink);
+            p.fill_rect(Rect::new(cx - 5.0, cy - 10.0, 10.0, 7.0), ink);
+            p.border(Rect::new(cx - 6.0, cy + 2.0, 12.0, 8.0), 1.0, 1.4, ink);
+        }
+        "bullet" | "numbered" => {
+            for i in 0..3 {
+                let y = cy - 7.0 + i as f32 * 7.0;
+                if kind == "bullet" {
+                    p.circle(Point::new(cx - 8.0, y), 2.0, ink);
+                } else {
+                    text.draw_center(p, &format!("{}", i + 1), cx - 8.0, y + 3.5, 9.0, ink, true);
+                }
+                p.line(Point::new(cx - 3.0, y), Point::new(cx + 10.0, y), 2.0, ink);
+            }
+        }
+        "align-l" | "align-c" | "align-r" => {
+            for i in 0..4 {
+                let y = cy - 8.0 + i as f32 * 5.5;
+                let w = if i % 2 == 0 { 20.0 } else { 13.0 };
+                let x = match kind {
+                    "align-l" => cx - 10.0,
+                    "align-r" => cx + 10.0 - w,
+                    _ => cx - w / 2.0,
+                };
+                p.line(Point::new(x, y), Point::new(x + w, y), 2.0, ink);
+            }
+        }
+        "table" => {
+            let r = Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0);
+            p.border(r, 2.0, 1.6, ink);
+            p.fill_rect(Rect::new(r.x(), r.y(), 22.0, 6.0), ink.with_alpha(120));
+            p.line(
+                Point::new(cx - 3.5, cy - 9.0),
+                Point::new(cx - 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 3.5, cy - 9.0),
+                Point::new(cx + 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 11.0, cy + 3.0),
+                Point::new(cx + 11.0, cy + 3.0),
+                1.2,
+                ink,
+            );
+        }
+        "heading" => {
+            text.draw_center(p, "H", cx, cy + 7.0, 19.0, ink, true);
+            p.fill_rect(Rect::new(cx - 9.0, cy + 9.0, 18.0, 2.5), CRAB);
+        }
+        "find" => {
+            p.circle_border(Point::new(cx - 2.0, cy - 2.0), 7.0, 2.0, ink);
+            p.line(
+                Point::new(cx + 3.0, cy + 3.0),
+                Point::new(cx + 10.0, cy + 10.0),
+                2.4,
+                ink,
+            );
+        }
+        "row" => {
+            p.border(Rect::new(cx - 11.0, cy - 8.0, 22.0, 16.0), 2.0, 1.6, ink);
+            p.line(
+                Point::new(cx - 11.0, cy),
+                Point::new(cx + 11.0, cy),
+                1.4,
+                ink,
+            );
+            p.line(
+                Point::new(cx, cy - 4.0),
+                Point::new(cx, cy + 4.0),
+                2.0,
+                CRAB,
+            );
+            p.line(
+                Point::new(cx - 4.0, cy),
+                Point::new(cx + 4.0, cy),
+                2.0,
+                CRAB,
+            );
+        }
+        "sort" => {
+            for (i, w) in [18.0, 13.0, 8.0].iter().enumerate() {
+                let y = cy - 7.0 + i as f32 * 7.0;
+                p.line(
+                    Point::new(cx - 10.0, y),
+                    Point::new(cx - 10.0 + w, y),
+                    2.4,
+                    ink,
+                );
+            }
+            p.polygon(
+                &[
+                    Point::new(cx + 6.0, cy - 9.0),
+                    Point::new(cx + 12.0, cy - 9.0),
+                    Point::new(cx + 9.0, cy - 3.0),
+                ],
+                CRAB,
+            );
+        }
+        "sum" => {
+            text.draw_center(p, "fx", cx, cy + 6.0, 16.0, ink, true);
+        }
+        "recalc" => {
+            p.circle_border(Point::new(cx, cy), 8.0, 2.0, ink);
+            p.polygon(
+                &[
+                    Point::new(cx + 8.0, cy - 8.0),
+                    Point::new(cx + 12.0, cy - 2.0),
+                    Point::new(cx + 3.0, cy - 3.0),
+                ],
+                ink,
+            );
+        }
+        "plus" => {
+            p.border(Rect::new(cx - 11.0, cy - 8.0, 22.0, 16.0), 2.0, 1.6, ink);
+            p.line(
+                Point::new(cx, cy - 5.0),
+                Point::new(cx, cy + 5.0),
+                2.2,
+                CRAB,
+            );
+            p.line(
+                Point::new(cx - 5.0, cy),
+                Point::new(cx + 5.0, cy),
+                2.2,
+                CRAB,
+            );
+        }
+        "copy" => {
+            p.border(
+                Rect::new(cx - 9.0, cy - 6.0, 15.0, 15.0),
+                2.0,
+                1.6,
+                ink.with_alpha(150),
+            );
+            p.border(Rect::new(cx - 5.0, cy - 10.0, 15.0, 15.0), 2.0, 1.8, ink);
+        }
+        "trash" => {
+            p.line(
+                Point::new(cx - 9.0, cy - 7.0),
+                Point::new(cx + 9.0, cy - 7.0),
+                2.2,
+                ink,
+            );
+            p.border(Rect::new(cx - 7.0, cy - 7.0, 14.0, 17.0), 2.0, 1.6, ink);
+            p.line(
+                Point::new(cx - 3.0, cy - 10.0),
+                Point::new(cx + 3.0, cy - 10.0),
+                2.2,
+                ink,
+            );
+        }
+        "rect" => {
+            p.rounded_rect(
+                Rect::new(cx - 11.0, cy - 8.0, 22.0, 16.0),
+                4.0,
+                ink.with_alpha(200),
+            );
+        }
+        "ellipse" => {
+            ellipse(
+                p,
+                Rect::new(cx - 11.0, cy - 8.0, 22.0, 16.0),
+                ink.with_alpha(200),
+            );
+        }
+        "triangle" => {
+            p.polygon(
+                &[
+                    Point::new(cx, cy - 10.0),
+                    Point::new(cx + 11.0, cy + 9.0),
+                    Point::new(cx - 11.0, cy + 9.0),
+                ],
+                ink.with_alpha(200),
+            );
+        }
+        "text" => {
+            p.border(
+                Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0),
+                2.0,
+                1.4,
+                ink.with_alpha(150),
+            );
+            text.draw_center(p, "T", cx, cy + 6.0, 16.0, ink, true);
+        }
+        "up" | "down" => {
+            let dir = if kind == "up" { -1.0 } else { 1.0 };
+            p.border(
+                Rect::new(cx - 10.0, cy - dir * 2.0 - 4.0, 20.0, 9.0),
+                2.0,
+                1.5,
+                ink.with_alpha(140),
+            );
+            p.polygon(
+                &[
+                    Point::new(cx, cy + dir * 10.0),
+                    Point::new(cx - 6.0, cy + dir * 2.0),
+                    Point::new(cx + 6.0, cy + dir * 2.0),
+                ],
+                CRAB,
+            );
+        }
+        "play" => {
+            p.polygon(
+                &[
+                    Point::new(cx - 6.0, cy - 10.0),
+                    Point::new(cx + 10.0, cy),
+                    Point::new(cx - 6.0, cy + 10.0),
+                ],
+                CRAB,
+            );
+        }
+        _ => {
+            p.circle(Point::new(cx, cy), 5.0, ink);
+        }
+    }
+}
+
+fn ellipse(p: &mut Painter, r: Rect, fill: Color) {
+    let (cx, cy) = (r.center().x, r.center().y);
+    let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+    let pts: Vec<Point> = (0..36)
+        .map(|i| {
+            let a = i as f32 / 36.0 * std::f32::consts::TAU;
+            Point::new(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect();
+    p.polygon(&pts, fill);
+}
+
+/// Ribbon: app switcher + tabs row, then grouped tool buttons.
+/// Returns the y below the ribbon.
+fn draw_ribbon(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    pal: &Pal,
+    glass: bool,
+) -> f32 {
+    let top = chrome::title_h();
+    let ribbon_h = 122.0;
+    let panel = Rect::new(10.0, top + 8.0, w - 20.0, ribbon_h);
+    chrome::card(p, panel, pal, glass);
+
+    // App switcher (segmented, crab accent for the active app).
+    let apps = [AppMode::Writer, AppMode::Sheets, AppMode::Slides];
+    let mut x = panel.x() + 14.0;
+    let tab_y = panel.y() + 10.0;
+    for mode in apps {
+        let bw = text.width(mode.name(), 13.0) + 34.0;
+        let r = Rect::new(x, tab_y, bw, 32.0);
+        let active = mode == app.mode;
+        if active {
+            p.rounded_rect_gradient(r, 9.0, pal.accent_top, pal.accent);
+            p.border(r, 9.0, 1.0, Color::WHITE.with_alpha(70));
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 9.0, pal.hover);
+        } else {
+            p.rounded_rect(r, 9.0, pal.chip);
+            p.border(r, 9.0, 1.0, pal.border);
+        }
+        // Tiny app mark: page / grid / slide.
+        let (mx, my) = (r.x() + 15.0, r.center().y);
+        let mark = if active { Color::WHITE } else { pal.muted };
+        match mode {
+            AppMode::Writer => {
+                p.border(Rect::new(mx - 5.0, my - 7.0, 10.0, 14.0), 1.5, 1.5, mark);
+                p.line(
+                    Point::new(mx - 3.0, my - 2.0),
+                    Point::new(mx + 3.0, my - 2.0),
+                    1.3,
+                    mark,
+                );
+                p.line(
+                    Point::new(mx - 3.0, my + 2.0),
+                    Point::new(mx + 3.0, my + 2.0),
+                    1.3,
+                    mark,
+                );
+            }
+            AppMode::Sheets => {
+                p.border(Rect::new(mx - 7.0, my - 6.0, 14.0, 12.0), 1.5, 1.5, mark);
+                p.line(
+                    Point::new(mx, my - 6.0),
+                    Point::new(mx, my + 6.0),
+                    1.2,
+                    mark,
+                );
+                p.line(
+                    Point::new(mx - 7.0, my),
+                    Point::new(mx + 7.0, my),
+                    1.2,
+                    mark,
+                );
+            }
+            AppMode::Slides => {
+                p.border(Rect::new(mx - 8.0, my - 6.0, 16.0, 11.0), 1.5, 1.5, mark);
+                p.polygon(
+                    &[
+                        Point::new(mx - 2.0, my - 3.0),
+                        Point::new(mx + 3.0, my - 0.5),
+                        Point::new(mx - 2.0, my + 2.0),
+                    ],
+                    mark,
+                );
+            }
+        }
+        text.draw(
+            p,
+            mode.name(),
+            r.x() + 26.0,
+            r.center().y + 4.5,
+            13.0,
+            if active { Color::WHITE } else { pal.ink },
+        );
+        app.hits
+            .push(r, format!("app:{}", mode.name().to_lowercase()));
+        x += bw + 8.0;
+    }
+
+    // Ribbon tabs.
+    let tabs = ribbon_tabs(app.mode);
+    let mut tx = x + 18.0;
+    for (i, label) in tabs.iter().enumerate() {
+        let bw = text.width(label, 13.0) + 26.0;
+        let r = Rect::new(tx, tab_y + 2.0, bw, 28.0);
+        if i == app.ribbon_tab {
+            p.rounded_rect(r, 8.0, pal.accent_soft);
+            p.rounded_rect(
+                Rect::new(r.x() + 10.0, r.bottom() - 4.0, bw - 20.0, 3.0),
+                1.5,
+                CRAB,
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.hover);
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            if i == app.ribbon_tab {
+                pal.ink
+            } else {
+                pal.muted
+            },
+            i == app.ribbon_tab,
+        );
+        app.hits.push(r, format!("ribbon:{i}"));
+        tx += bw + 4.0;
+    }
+
+    if app.demo {
+        let label = "DEMO DATA";
+        let cw = text.width(label, 11.0) + 26.0;
+        let r = Rect::new(panel.right() - cw - 14.0, tab_y + 5.0, cw, 22.0);
+        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
+        p.border(r, 11.0, 1.0, CRAB.with_alpha(150));
+        p.circle(Point::new(r.x() + 11.0, r.center().y), 3.0, CRAB);
+        text.draw(
+            p,
+            label,
+            r.x() + 19.0,
+            r.center().y + 4.0,
+            11.0,
+            if pal.paper.luminance() > 0.6 {
+                pal.accent
+            } else {
+                CRAB
+            },
+        );
+    }
+
+    // Groups row.
+    let groups = ribbon_groups(app.mode, app.ribbon_tab);
+    let gy = panel.y() + 50.0;
+    let mut gx = panel.x() + 14.0;
+    for (gi, group) in groups.iter().enumerate() {
+        let group_w = group.buttons.len() as f32 * 62.0;
+        if gx + group_w > panel.right() - 12.0 {
+            break;
+        }
+        for (bi, btn) in group.buttons.iter().enumerate() {
+            let r = Rect::new(gx + bi as f32 * 62.0, gy, 58.0, 52.0);
+            if r.contains(app.hover) {
+                p.rounded_rect(r, 9.0, pal.hover);
+                p.border(r, 9.0, 1.0, pal.border);
+            }
+            glyph(p, text, btn.glyph, r.center().x, r.y() + 17.0, pal.ink);
+            let label = text.fit(btn.label, 10.5, 56.0);
+            text.draw_center(
+                p,
+                &label,
+                r.center().x,
+                r.y() + 43.0,
+                10.5,
+                pal.muted,
+                false,
+            );
+            app.hits.push(r, btn.id);
+        }
+        text.draw_center(
+            p,
+            group.label,
+            gx + group_w / 2.0 - 2.0,
+            panel.bottom() - 7.0,
+            10.0,
+            pal.faint,
+            false,
+        );
+        gx += group_w + 6.0;
+        if gi + 1 < groups.len() {
+            p.fill_rect(Rect::new(gx - 4.0, gy + 4.0, 1.0, 52.0), pal.border);
+            gx += 8.0;
+        }
+    }
+    panel.bottom() + 10.0
+}
+
+// ---------------- Writer surface ----------------
+
+fn wrap_runs(
+    text: &Text,
+    runs: &[crate::writer::Run],
+    base_pt: f32,
+    max_w: f32,
+) -> Vec<Vec<(String, CharStyle)>> {
+    // Tokenise into words (keeping trailing space), then greedy wrap.
+    let mut tokens: Vec<(String, CharStyle)> = Vec::new();
+    for run in runs {
+        let mut cur = String::new();
+        for ch in run.text.chars() {
+            cur.push(ch);
+            if ch == ' ' {
+                tokens.push((std::mem::take(&mut cur), run.style));
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push((cur, run.style));
+        }
+    }
+    let size_of = |s: &CharStyle| {
+        (if s.size_pt == 11.0 {
+            base_pt
+        } else {
+            s.size_pt
+        }) * 1.28
+    };
+    let mut lines: Vec<Vec<(String, CharStyle)>> = Vec::new();
+    let mut line: Vec<(String, CharStyle)> = Vec::new();
+    let mut line_w = 0.0f32;
+    for (tok, style) in tokens {
+        let w = text.width(&tok, size_of(&style));
+        if line_w + w > max_w && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            let trimmed = tok.trim_start().to_string();
+            let w2 = text.width(&trimmed, size_of(&style));
+            line.push((trimmed, style));
+            line_w = w2;
+        } else {
+            line.push((tok, style));
+            line_w += w;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn draw_writer(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    area: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    let nav_w = 212.0;
+    let insp_w = 238.0;
+    let gap = 14.0;
+    let page_x = area.x() + nav_w + gap;
+    let page_w = area.width() - nav_w - insp_w - gap * 2.0;
+    let insp_x = page_x + page_w + gap;
+
+    // Navigation pane.
+    let nav = Rect::new(area.x(), area.y(), nav_w, area.height());
+    chrome::card(p, nav, pal, glass);
+    chrome::heading(text, p, "Navigation", nav.x() + 16.0, nav.y() + 30.0, pal);
+    let mut ny = nav.y() + 52.0;
+    for (block, style, title) in app.doc.headings() {
+        let indent = match style {
+            ParaStyle::Title => 0.0,
+            ParaStyle::Heading1 => 8.0,
+            ParaStyle::Heading2 => 18.0,
+            _ => 28.0,
+        };
+        let r = Rect::new(nav.x() + 10.0, ny, nav_w - 20.0, 30.0);
+        let selected = block == app.writer_block;
+        chrome::list_row(p, r, pal, r.contains(app.hover), selected);
+        let dot = if style == ParaStyle::Title {
+            CRAB
+        } else {
+            pal.info
+        };
+        p.circle(Point::new(r.x() + 12.0 + indent, r.center().y), 3.0, dot);
+        let label = text.fit(&title, 12.0, nav_w - 56.0 - indent);
+        text.draw(
+            p,
+            &label,
+            r.x() + 22.0 + indent,
+            r.center().y + 4.0,
+            12.0,
+            pal.ink,
+        );
+        app.hits.push(r, format!("nav:{block}"));
+        ny += 34.0;
+        if ny > nav.bottom() - 150.0 {
+            break;
+        }
+    }
+    // Page thumbnails.
+    let thumb_y = nav.bottom() - 138.0;
+    text.draw_bold(p, "Pages", nav.x() + 16.0, thumb_y, 12.0, pal.muted);
+    for i in 0..2 {
+        let r = Rect::new(
+            nav.x() + 16.0 + i as f32 * 92.0,
+            thumb_y + 12.0,
+            80.0,
+            104.0,
+        );
+        p.shadow(
+            r,
+            6.0,
+            Point::new(0.0, 2.0),
+            6.0,
+            Color::BLACK.with_alpha(30),
+        );
+        p.rounded_rect(r, 6.0, pal.paper);
+        p.border(
+            r,
+            6.0,
+            if i == 0 { 1.8 } else { 1.0 },
+            if i == 0 { CRAB } else { pal.border },
+        );
+        for li in 0..7 {
+            let lw = if li == 0 {
+                44.0
+            } else if li % 3 == 2 {
+                38.0
+            } else {
+                58.0
+            };
+            let col = if li == 0 {
+                CRAB.with_alpha(180)
+            } else {
+                pal.faint.with_alpha(140)
+            };
+            p.rounded_rect(
+                Rect::new(r.x() + 11.0, r.y() + 14.0 + li as f32 * 11.0, lw, 4.5),
+                2.0,
+                col,
+            );
+        }
+        text.draw_center(
+            p,
+            &format!("{}", i + 1),
+            r.center().x,
+            r.bottom() - 7.0,
+            10.5,
+            pal.muted,
+            false,
+        );
+    }
+
+    // Ruler above the page.
+    let ruler = Rect::new(page_x, area.y(), page_w, 24.0);
+    p.rounded_rect(ruler, 7.0, if glass { pal.card } else { pal.chip });
+    p.border(ruler, 7.0, 1.0, pal.border);
+    let margin = 54.0;
+    p.fill_rect(
+        Rect::new(page_x + margin, ruler.y() + 4.0, page_w - margin * 2.0, 3.0),
+        CRAB.with_alpha(90),
+    );
+    for i in 0..=((page_w / 48.0) as usize) {
+        let x = page_x + i as f32 * 48.0;
+        let tall = i % 2 == 0;
+        p.line(
+            Point::new(x, ruler.bottom() - if tall { 9.0 } else { 6.0 }),
+            Point::new(x, ruler.bottom() - 2.0),
+            1.0,
+            pal.faint,
+        );
+        if tall && i > 0 {
+            text.draw_center(
+                p,
+                &format!("{i}"),
+                x,
+                ruler.y() + 11.0,
+                9.0,
+                pal.faint,
+                false,
+            );
+        }
+    }
+    // Margin markers.
+    for mx in [page_x + margin, page_x + page_w - margin] {
+        p.polygon(
+            &[
+                Point::new(mx - 5.0, ruler.y() + 3.0),
+                Point::new(mx + 5.0, ruler.y() + 3.0),
+                Point::new(mx, ruler.y() + 10.0),
+            ],
+            CRAB,
+        );
+    }
+
+    // The page (opaque in every theme).
+    let page = Rect::new(page_x, area.y() + 34.0, page_w, area.height() - 34.0);
+    p.shadow(
+        page,
+        10.0,
+        Point::new(0.0, 5.0),
+        16.0,
+        Color::BLACK.with_alpha(44),
+    );
+    p.rounded_rect(page, 10.0, pal.paper);
+    p.border(page, 10.0, 1.0, pal.border);
+    // Header/footer hints.
+    text.draw(
+        p,
+        "Harbor Launch Brief",
+        page.x() + margin,
+        page.y() + 30.0,
+        10.5,
+        pal.faint,
+    );
+    text.draw_right(
+        p,
+        "Crabby Writer",
+        page.right() - margin,
+        page.y() + 30.0,
+        10.5,
+        pal.faint,
+        false,
+    );
+    p.fill_rect(
+        Rect::new(
+            page.x() + margin,
+            page.y() + 38.0,
+            page_w - margin * 2.0,
+            1.0,
+        ),
+        pal.border.with_alpha(160),
+    );
+    text.draw_center(
+        p,
+        "Page 1 of 2",
+        page.center().x,
+        page.bottom() - 16.0,
+        10.5,
+        pal.faint,
+        false,
+    );
+
+    p.push_clip(Rect::new(
+        page.x() + 4.0,
+        page.y() + 44.0,
+        page_w - 8.0,
+        page.height() - 76.0,
+    ));
+    let text_x = page.x() + margin;
+    let text_w = page_w - margin * 2.0;
+    let mut y = page.y() + 76.0;
+    let blocks = app.doc.blocks.clone();
+    for (bi, block) in blocks.iter().enumerate() {
+        if y > page.bottom() - 50.0 {
+            break;
+        }
+        match block {
+            Block::Para(para) => {
+                // Space before headings: `y` is a baseline, so a
+                // large heading drawn right after body text would
+                // overlap the previous line without this.
+                if bi > 0 {
+                    y += match para.style {
+                        ParaStyle::Heading1 => 16.0,
+                        ParaStyle::Heading2 => 14.0,
+                        ParaStyle::Heading3 => 11.0,
+                        _ => 0.0,
+                    };
+                }
+                let (base_pt, style_bold) = para.style.defaults();
+                let indent = match para.list {
+                    ListKind::None => 0.0,
+                    _ => 26.0 + para.level as f32 * 18.0,
+                };
+                let quote_indent = if para.style == ParaStyle::Quote {
+                    18.0
+                } else {
+                    0.0
+                };
+                let lines = wrap_runs(text, &para.runs, base_pt, text_w - indent - quote_indent);
+                let line_h = base_pt * 1.28 * 1.24;
+                if para.style == ParaStyle::Quote {
+                    p.rounded_rect(
+                        Rect::new(text_x + 2.0, y - base_pt, 4.0, lines.len() as f32 * line_h),
+                        2.0,
+                        CRAB,
+                    );
+                }
+                let mut caret: Option<(f32, f32)> = None;
+                for (li, line) in lines.iter().enumerate() {
+                    let line_w: f32 = line
+                        .iter()
+                        .map(|(t, s)| {
+                            text.width(
+                                t,
+                                (if s.size_pt == 11.0 {
+                                    base_pt
+                                } else {
+                                    s.size_pt
+                                }) * 1.28,
+                            )
+                        })
+                        .sum();
+                    let mut lx = text_x + indent + quote_indent;
+                    match para.align {
+                        Align::Center => lx = page.center().x - line_w / 2.0,
+                        Align::Right => lx = text_x + text_w - line_w,
+                        _ => {}
+                    }
+                    if li == 0 {
+                        match para.list {
+                            ListKind::Bullet => {
+                                p.circle(
+                                    Point::new(text_x + indent - 14.0, y - base_pt * 0.42),
+                                    3.2,
+                                    CRAB,
+                                );
+                            }
+                            ListKind::Numbered => {
+                                let n = app.doc.list_number(bi).unwrap_or(1);
+                                text.draw_right(
+                                    p,
+                                    &format!("{n}."),
+                                    text_x + indent - 8.0,
+                                    y,
+                                    base_pt * 1.28,
+                                    pal.accent,
+                                    true,
+                                );
+                            }
+                            ListKind::None => {}
+                        }
+                    }
+                    for (tok, style) in line {
+                        let size = (if style.size_pt == 11.0 {
+                            base_pt
+                        } else {
+                            style.size_pt
+                        }) * 1.28;
+                        let ink = match style.color {
+                            Some(c) => hex(c),
+                            None => {
+                                if para.style == ParaStyle::Caption {
+                                    pal.muted
+                                } else if para.style == ParaStyle::Quote {
+                                    pal.muted
+                                } else {
+                                    pal.ink
+                                }
+                            }
+                        };
+                        if style.bold || style_bold {
+                            text.draw_bold(p, tok, lx, y, size, ink);
+                        } else {
+                            text.draw(p, tok, lx, y, size, ink);
+                        }
+                        let tw = text.width(tok, size);
+                        if style.underline {
+                            p.fill_rect(Rect::new(lx, y + 3.0, tw, 1.4), ink);
+                        }
+                        if style.strike {
+                            p.fill_rect(Rect::new(lx, y - size * 0.32, tw, 1.4), ink);
+                        }
+                        lx += tw;
+                    }
+                    caret = Some((lx + 2.0, y));
+                    y += line_h;
+                }
+                if bi == app.writer_block {
+                    // Caret at the end of the current paragraph.
+                    if let Some((cx, cy)) = caret {
+                        p.fill_rect(
+                            Rect::new(cx, cy - base_pt * 1.15, 2.0, base_pt * 1.28),
+                            CRAB,
+                        );
+                    }
+                }
+                y += para.space_after_pt * 0.55;
+                if para.style == ParaStyle::Title {
+                    p.rounded_rect(Rect::new(text_x, y - 34.0, 92.0, 5.0), 2.5, CRAB);
+                    y += 10.0;
+                }
+            }
+            Block::Table(table) => {
+                let cols = table.cols().max(1);
+                let total_weight: f32 = table.col_weights.iter().sum::<f32>().max(0.01);
+                let row_h = 26.0;
+                for (r, row) in table.cells.iter().enumerate() {
+                    let mut cx = text_x;
+                    for (c, cell) in row.iter().enumerate() {
+                        let weight = table.col_weights.get(c).copied().unwrap_or(1.0);
+                        let cw = text_w * weight / total_weight;
+                        let cell_r = Rect::new(cx, y, cw, row_h);
+                        if r == 0 && table.header_row {
+                            p.fill_rect(cell_r, pal.accent);
+                        } else if r % 2 == 0 {
+                            p.fill_rect(cell_r, pal.chip.with_alpha(if glass { 36 } else { 110 }));
+                        } else {
+                            p.fill_rect(cell_r, pal.paper);
+                        }
+                        p.border(cell_r, 0.0, 1.0, pal.border);
+                        let ink = if r == 0 && table.header_row {
+                            Color::WHITE
+                        } else if cell == "Done" {
+                            pal.good
+                        } else if cell == "In review" {
+                            pal.warn
+                        } else {
+                            pal.ink
+                        };
+                        if cell == "Done" || cell == "In review" {
+                            p.circle(Point::new(cx + 13.0, y + row_h / 2.0), 3.2, ink);
+                            text.draw(
+                                p,
+                                &text.fit(cell, 12.5, cw - 30.0),
+                                cx + 22.0,
+                                y + row_h / 2.0 + 4.5,
+                                12.5,
+                                ink,
+                            );
+                        } else {
+                            text.draw(
+                                p,
+                                &text.fit(cell, 12.5, cw - 18.0),
+                                cx + 10.0,
+                                y + row_h / 2.0 + 4.5,
+                                12.5,
+                                ink,
+                            );
+                        }
+                        let _ = cols;
+                        cx += cw;
+                    }
+                    y += row_h;
+                }
+                y += 14.0;
+            }
+        }
+    }
+    p.pop_clip();
+    chrome::draw_scrollbar(
+        p,
+        Rect::new(
+            page.right() - 10.0,
+            page.y() + 14.0,
+            6.0,
+            page.height() - 28.0,
+        ),
+        pal,
+        0.62,
+        0.0,
+        true,
+    );
+
+    // Inspector: style gallery + document stats.
+    let insp = Rect::new(insp_x, area.y(), insp_w, area.height());
+    chrome::card(p, insp, pal, glass);
+    chrome::heading(text, p, "Styles", insp.x() + 16.0, insp.y() + 30.0, pal);
+    let mut sy = insp.y() + 46.0;
+    let current_style = app.doc.para(app.writer_block).map(|p| p.style);
+    for style in ParaStyle::ALL {
+        let r = Rect::new(insp.x() + 12.0, sy, insp_w - 24.0, 40.0);
+        if Some(style) == current_style {
+            chrome::card_selected(p, r, pal, glass);
+        } else {
+            p.rounded_rect(
+                r,
+                10.0,
+                if glass {
+                    pal.card
+                } else {
+                    pal.chip.with_alpha(170)
+                },
+            );
+            p.border(r, 10.0, 1.0, pal.border);
+            if r.contains(app.hover) {
+                p.rounded_rect(r, 10.0, pal.hover.with_alpha(140));
+            }
+        }
+        let (pt, bold) = style.defaults();
+        let sample_size = (pt * 1.05).clamp(11.0, 21.0);
+        let sample = match style {
+            ParaStyle::Title => "Title",
+            ParaStyle::Heading1 => "Heading 1",
+            ParaStyle::Heading2 => "Heading 2",
+            ParaStyle::Heading3 => "Heading 3",
+            ParaStyle::Quote => "Quote",
+            ParaStyle::Caption => "Caption",
+            ParaStyle::Normal => "Normal text",
+        };
+        if bold {
+            text.draw_bold(p, sample, r.x() + 16.0, r.y() + 27.0, sample_size, pal.ink);
+        } else {
+            text.draw(p, sample, r.x() + 16.0, r.y() + 27.0, sample_size, pal.ink);
+        }
+        text.draw_right(
+            p,
+            &format!("{} pt", pt as i32),
+            r.right() - 12.0,
+            r.y() + 27.0,
+            10.5,
+            pal.faint,
+            false,
+        );
+        app.hits.push(r, format!("style:{}", style.name()));
+        sy += 47.0;
+    }
+    let stats_y = sy + 12.0;
+    chrome::heading(text, p, "Document", insp.x() + 16.0, stats_y, pal);
+    let stats = [
+        ("Words", format!("{}", app.doc.word_count())),
+        ("Characters", format!("{}", app.doc.char_count())),
+        ("Blocks", format!("{}", app.doc.blocks.len())),
+        ("Format", "Crabby .crabdoc".into()),
+    ];
+    let mut ty = stats_y + 18.0;
+    for (label, value) in stats {
+        text.draw(p, label, insp.x() + 16.0, ty + 12.0, 12.0, pal.muted);
+        text.draw_right(
+            p,
+            &value,
+            insp.right() - 16.0,
+            ty + 12.0,
+            12.0,
+            pal.ink,
+            true,
+        );
+        ty += 24.0;
+    }
+    let note = Rect::new(insp.x() + 12.0, ty + 6.0, insp_w - 24.0, 54.0);
+    p.rounded_rect(
+        note,
+        10.0,
+        pal.accent_soft.with_alpha(if glass { 90 } else { 190 }),
+    );
+    p.border(note, 10.0, 1.0, CRAB.with_alpha(110));
+    for (i, line) in text
+        .wrap(
+            "Exports: plain text and a Markdown subset. No .docx claim.",
+            11.5,
+            insp_w - 48.0,
+            3,
+        )
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            note.x() + 14.0,
+            note.y() + 22.0 + i as f32 * 16.0,
+            11.5,
+            pal.ink,
+        );
+    }
+}
+
+// ---------------- Sheets surface ----------------
+
+fn draw_sheets(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    area: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    // Formula bar.
+    let bar = Rect::new(area.x(), area.y(), area.width(), 42.0);
+    chrome::card(p, bar, pal, glass);
+    let sel = app.sheet.selected;
+    let name_box = Rect::new(bar.x() + 12.0, bar.y() + 7.0, 74.0, 28.0);
+    chrome::field_surface(p, name_box, pal, false);
+    text.draw_center(
+        p,
+        &sel.name(),
+        name_box.center().x,
+        name_box.center().y + 4.5,
+        13.0,
+        pal.ink,
+        true,
+    );
+    text.draw_bold(
+        p,
+        "fx",
+        bar.x() + 104.0,
+        bar.center().y + 6.0,
+        16.0,
+        pal.accent,
+    );
+    let field = Rect::new(bar.x() + 132.0, bar.y() + 7.0, bar.width() - 380.0, 28.0);
+    chrome::field_surface(p, field, pal, app.sheet_edit.is_some());
+    let shown = app
+        .sheet_edit
+        .clone()
+        .unwrap_or_else(|| app.sheet.input(sel).to_string());
+    let shown = if shown.is_empty() {
+        "Type a value or =SUM(B2:B7)".to_string()
+    } else {
+        shown
+    };
+    let ink = if app.sheet.input(sel).is_empty() && app.sheet_edit.is_none() {
+        pal.faint
+    } else {
+        pal.ink
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.5, field.width() - 20.0),
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        ink,
+    );
+    let precedents = app.sheet.precedents(sel);
+    let right = if precedents.is_empty() {
+        format!("= {}", app.sheet.display(sel))
+    } else {
+        format!("uses {}", precedents.join(", "))
+    };
+    text.draw_right(
+        p,
+        &text.fit(&right, 12.0, 220.0),
+        bar.right() - 16.0,
+        bar.center().y + 4.5,
+        12.0,
+        pal.muted,
+        false,
+    );
+
+    let grid_y = area.y() + 54.0;
+    let insp_w = 296.0;
+    let grid_w = area.width() - insp_w - 14.0;
+    let grid = Rect::new(area.x(), grid_y, grid_w, area.height() - 54.0);
+    // Opaque grid surface.
+    p.shadow(
+        grid,
+        12.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(30),
+    );
+    p.rounded_rect(grid, 12.0, pal.paper);
+    p.border(grid, 12.0, 1.0, pal.border);
+
+    let row_head_w = 46.0;
+    let col_head_h = 30.0;
+    let cols = 6u32;
+    let rows = 15u32;
+    let avail_w = grid_w - row_head_w - 12.0;
+    let raw_total: f32 = (0..cols).map(|c| app.sheet.col_width(c)).sum();
+    let col_ws: Vec<f32> = (0..cols)
+        .map(|c| app.sheet.col_width(c) / raw_total * avail_w)
+        .collect();
+    let row_h = ((grid.height() - col_head_h - 38.0) / rows as f32).max(24.0);
+
+    // Corner + column headers.
+    let corner = Rect::new(grid.x() + 6.0, grid.y() + 6.0, row_head_w, col_head_h);
+    p.rounded_rect(corner, 6.0, pal.chip);
+    p.polygon(
+        &[
+            Point::new(corner.right() - 14.0, corner.bottom() - 5.0),
+            Point::new(corner.right() - 5.0, corner.bottom() - 5.0),
+            Point::new(corner.right() - 5.0, corner.bottom() - 14.0),
+        ],
+        pal.faint,
+    );
+    let mut cx = grid.x() + 6.0 + row_head_w;
+    let mut col_xs = Vec::new();
+    for c in 0..cols {
+        let r = Rect::new(cx, grid.y() + 6.0, col_ws[c as usize], col_head_h);
+        let active = c == sel.col;
+        p.fill_rect(r, if active { pal.accent_soft } else { pal.chip });
+        p.border(r, 0.0, 1.0, pal.border);
+        if active {
+            p.fill_rect(Rect::new(r.x(), r.bottom() - 3.0, r.width(), 3.0), CRAB);
+        }
+        text.draw_center(
+            p,
+            &CellAddr::col_letters(c),
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if active { pal.accent } else { pal.muted },
+            active,
+        );
+        col_xs.push(cx);
+        cx += col_ws[c as usize];
+    }
+
+    // Rows.
+    for row in 0..rows {
+        let ry = grid.y() + 6.0 + col_head_h + row as f32 * row_h;
+        if ry + row_h > grid.bottom() - 34.0 {
+            break;
+        }
+        let head = Rect::new(grid.x() + 6.0, ry, row_head_w, row_h);
+        let active_row = row == sel.row;
+        p.fill_rect(
+            head,
+            if active_row {
+                pal.accent_soft
+            } else {
+                pal.chip
+            },
+        );
+        p.border(head, 0.0, 1.0, pal.border);
+        if active_row {
+            p.fill_rect(
+                Rect::new(head.right() - 3.0, head.y(), 3.0, head.height()),
+                CRAB,
+            );
+        }
+        text.draw_center(
+            p,
+            &format!("{}", row + 1),
+            head.center().x,
+            head.center().y + 4.5,
+            12.0,
+            if active_row { pal.accent } else { pal.muted },
+            active_row,
+        );
+
+        for col in 0..cols {
+            let addr = CellAddr::new(col, row);
+            let r = Rect::new(col_xs[col as usize], ry, col_ws[col as usize], row_h);
+            let fmt = app.sheet.format(addr);
+            let value = app.sheet.value(addr);
+            if let Some(fill) = fmt.fill {
+                p.fill_rect(r, hex(fill));
+            } else if row % 2 == 1 {
+                p.fill_rect(r, pal.chip.with_alpha(48));
+            }
+            p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
+            if addr == sel {
+                p.border(r.inflate(-1.0), 3.0, 2.4, CRAB);
+                p.fill_rect(Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0), CRAB);
+                p.border(
+                    Rect::new(r.right() - 6.0, r.bottom() - 6.0, 7.0, 7.0),
+                    1.0,
+                    1.0,
+                    Color::WHITE,
+                );
+            }
+            if app.sheet.is_formula(addr) {
+                p.polygon(
+                    &[
+                        Point::new(r.right() - 8.0, r.y() + 2.0),
+                        Point::new(r.right() - 2.0, r.y() + 2.0),
+                        Point::new(r.right() - 2.0, r.y() + 8.0),
+                    ],
+                    pal.info.with_alpha(200),
+                );
+            }
+            let display = app.sheet.display(addr);
+            if !display.is_empty() {
+                let ink = match fmt.ink {
+                    Some(c) => hex(c),
+                    None => match fmt.fill {
+                        Some(fill) => ink_on(fill, pal),
+                        None => match value {
+                            CellValue::Error(_) => pal.danger,
+                            CellValue::Bool(_) => pal.info,
+                            _ => pal.ink,
+                        },
+                    },
+                };
+                let right_align = fmt.align_right || matches!(value, CellValue::Number(_));
+                let fitted = text.fit(&display, 13.0, r.width() - 16.0);
+                if right_align {
+                    text.draw_right(
+                        p,
+                        &fitted,
+                        r.right() - 9.0,
+                        r.center().y + 4.5,
+                        13.0,
+                        ink,
+                        fmt.bold,
+                    );
+                } else if fmt.bold {
+                    text.draw_bold(p, &fitted, r.x() + 9.0, r.center().y + 4.5, 13.0, ink);
+                } else {
+                    text.draw(p, &fitted, r.x() + 9.0, r.center().y + 4.5, 13.0, ink);
+                }
+            }
+            app.hits.push(r, format!("cell:{}", addr.name()));
+        }
+    }
+
+    // Sheet tabs.
+    let tabs_y = grid.bottom() - 32.0;
+    p.fill_rect(
+        Rect::new(grid.x() + 8.0, tabs_y - 4.0, grid.width() - 16.0, 1.0),
+        pal.border,
+    );
+    let tab = Rect::new(
+        grid.x() + 14.0,
+        tabs_y,
+        text.width(&app.sheet.name, 12.5) + 34.0,
+        24.0,
+    );
+    p.rounded_rect(tab, 7.0, pal.accent_soft);
+    p.border(tab, 7.0, 1.0, CRAB.with_alpha(130));
+    p.circle(Point::new(tab.x() + 12.0, tab.center().y), 3.0, CRAB);
+    text.draw_bold(
+        p,
+        &app.sheet.name,
+        tab.x() + 21.0,
+        tab.center().y + 4.5,
+        12.5,
+        pal.ink,
+    );
+    let plus = Rect::new(tab.right() + 8.0, tabs_y, 28.0, 24.0);
+    p.rounded_rect(plus, 7.0, pal.chip);
+    p.border(plus, 7.0, 1.0, pal.border);
+    text.draw_center(
+        p,
+        "+",
+        plus.center().x,
+        plus.center().y + 5.0,
+        15.0,
+        pal.muted,
+        true,
+    );
+    text.draw_right(
+        p,
+        "CSV + .crabsheet export",
+        grid.right() - 16.0,
+        tabs_y + 16.0,
+        11.0,
+        pal.faint,
+        false,
+    );
+
+    // Inspector: chart + stats + functions.
+    let insp = Rect::new(
+        area.x() + grid_w + 14.0,
+        grid_y,
+        insp_w,
+        area.height() - 54.0,
+    );
+    chrome::card(p, insp, pal, glass);
+    chrome::heading(
+        text,
+        p,
+        "Line totals",
+        insp.x() + 16.0,
+        insp.y() + 30.0,
+        pal,
+    );
+    let values: Vec<(String, f64)> = (1..=6u32)
+        .map(|r| {
+            let label = app.sheet.display(CellAddr::new(0, r));
+            let v = match app.sheet.value(CellAddr::new(3, r)) {
+                CellValue::Number(n) => n,
+                _ => 0.0,
+            };
+            (label, v)
+        })
+        .collect();
+    let max_v = values.iter().map(|(_, v)| *v).fold(1.0f64, f64::max);
+    let chart = Rect::new(insp.x() + 16.0, insp.y() + 48.0, insp_w - 32.0, 196.0);
+    p.rounded_rect(chart, 10.0, pal.paper);
+    p.border(chart, 10.0, 1.0, pal.border);
+    for i in 1..4 {
+        let gy = chart.y() + chart.height() * i as f32 / 4.0;
+        p.fill_rect(
+            Rect::new(chart.x() + 10.0, gy, chart.width() - 20.0, 1.0),
+            pal.border.with_alpha(130),
+        );
+    }
+    let bar_area_w = chart.width() - 24.0;
+    let slot = bar_area_w / values.len().max(1) as f32;
+    let bar_colors = [
+        0xf06423u32,
+        0x0e7c86,
+        0x122a47,
+        0xe8a33d,
+        0x4cc38a,
+        0x7a5af8,
+    ];
+    for (i, (label, v)) in values.iter().enumerate() {
+        let bh = ((v / max_v) as f32 * (chart.height() - 64.0)).max(3.0);
+        let bx = chart.x() + 12.0 + i as f32 * slot + slot * 0.18;
+        let bw = slot * 0.64;
+        let by = chart.bottom() - 34.0 - bh;
+        p.rounded_rect_gradient(
+            Rect::new(bx, by, bw, bh),
+            4.0,
+            hex(bar_colors[i % bar_colors.len()]).lerp(Color::WHITE, 0.22),
+            hex(bar_colors[i % bar_colors.len()]),
+        );
+        let short: String = label.chars().take(4).collect();
+        text.draw_center(
+            p,
+            &short,
+            bx + bw / 2.0,
+            chart.bottom() - 18.0,
+            9.5,
+            pal.muted,
+            false,
+        );
+        text.draw_center(
+            p,
+            &format!("${:.0}", v),
+            bx + bw / 2.0,
+            by - 6.0,
+            9.5,
+            pal.muted,
+            true,
+        );
+    }
+    let (sum, count, avg) = app
+        .sheet
+        .range_stats(CellAddr::new(3, 1), CellAddr::new(3, 6));
+    let stats_y = chart.bottom() + 34.0;
+    chrome::heading(text, p, "Selection stats", insp.x() + 16.0, stats_y, pal);
+    let stats = [
+        ("Sum D2:D7", format!("${sum:.2}")),
+        ("Count", format!("{count}")),
+        (
+            "Average",
+            avg.map(|a| format!("${a:.2}"))
+                .unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "Selected",
+            format!("{} = {}", sel.name(), app.sheet.display(sel)),
+        ),
+    ];
+    let mut ty = stats_y + 16.0;
+    for (label, value) in stats {
+        text.draw(p, label, insp.x() + 16.0, ty + 12.0, 12.0, pal.muted);
+        text.draw_right(
+            p,
+            &text.fit(&value, 12.0, 150.0),
+            insp.right() - 16.0,
+            ty + 12.0,
+            12.0,
+            pal.ink,
+            true,
+        );
+        ty += 25.0;
+    }
+    let fn_y = ty + 16.0;
+    chrome::heading(text, p, "Functions", insp.x() + 16.0, fn_y, pal);
+    let fns = [
+        "SUM", "AVERAGE", "IF", "IFERROR", "INDEX", "ROUND", "COUNT", "MAX", "CONCAT", "LEFT",
+    ];
+    let mut fx = insp.x() + 16.0;
+    let mut fy = fn_y + 14.0;
+    for name in fns {
+        let w = text.width(name, 11.0) + 20.0;
+        if fx + w > insp.right() - 14.0 {
+            fx = insp.x() + 16.0;
+            fy += 32.0;
+        }
+        let r = Rect::new(fx, fy, w, 24.0);
+        p.rounded_rect(r, 12.0, pal.chip);
+        p.border(r, 12.0, 1.0, pal.border);
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 4.0,
+            11.0,
+            pal.ink,
+            true,
+        );
+        fx += w + 7.0;
+    }
+}
+
+// ---------------- Slides surface ----------------
+
+fn draw_shape(
+    text: &Text,
+    p: &mut Painter,
+    shape: &Shape,
+    origin: Point,
+    scale: f32,
+    pal: &Pal,
+    mini: bool,
+) {
+    let r = Rect::new(
+        origin.x + shape.x * scale,
+        origin.y + shape.y * scale,
+        shape.w * scale,
+        shape.h * scale,
+    );
+    let fill = shape.fill.map(hex);
+    match shape.kind {
+        ShapeKind::Rect => {
+            if let Some(f) = fill {
+                p.fill_rect(r, f);
+            }
+        }
+        ShapeKind::RoundedRect => {
+            if let Some(f) = fill {
+                p.rounded_rect_gradient(r, (14.0 * scale).max(2.0), f.lerp(Color::WHITE, 0.14), f);
+            }
+        }
+        ShapeKind::Ellipse => {
+            if let Some(f) = fill {
+                ellipse(p, r, f);
+            }
+        }
+        ShapeKind::Triangle => {
+            if let Some(f) = fill {
+                p.polygon(
+                    &[
+                        Point::new(r.center().x, r.y()),
+                        Point::new(r.right(), r.bottom()),
+                        Point::new(r.x(), r.bottom()),
+                    ],
+                    f,
+                );
+            }
+        }
+        ShapeKind::Line => {
+            p.line(
+                Point::new(r.x(), r.bottom()),
+                Point::new(r.right(), r.y()),
+                (shape.stroke_w * scale).max(1.0),
+                shape.stroke.map(hex).unwrap_or(pal.ink),
+            );
+        }
+        ShapeKind::Arrow => {
+            if let Some(f) = fill {
+                let cy = r.center().y;
+                p.polygon(
+                    &[
+                        Point::new(r.x(), cy - r.height() * 0.18),
+                        Point::new(r.x() + r.width() * 0.68, cy - r.height() * 0.18),
+                        Point::new(r.x() + r.width() * 0.68, r.y()),
+                        Point::new(r.right(), cy),
+                        Point::new(r.x() + r.width() * 0.68, r.bottom()),
+                        Point::new(r.x() + r.width() * 0.68, cy + r.height() * 0.18),
+                        Point::new(r.x(), cy + r.height() * 0.18),
+                    ],
+                    f,
+                );
+            }
+        }
+        ShapeKind::BarChart => {
+            let bg = fill.unwrap_or(pal.paper);
+            p.rounded_rect(r, (12.0 * scale).max(2.0), bg);
+            p.border(r, (12.0 * scale).max(2.0), 1.0, pal.border);
+            if !shape.chart.is_empty() {
+                let max_v = shape.chart.iter().map(|(_, v)| *v).fold(1.0f64, f64::max);
+                let pad = 26.0 * scale;
+                let label_h = if mini { 0.0 } else { 30.0 * scale };
+                let top_pad = if mini { 8.0 * scale } else { 34.0 * scale };
+                for i in 1..4 {
+                    let gy = r.y() + top_pad + (r.height() - top_pad - label_h) * i as f32 / 4.0;
+                    p.fill_rect(
+                        Rect::new(r.x() + pad, gy, r.width() - pad * 2.0, 1.0),
+                        pal.border.with_alpha(120),
+                    );
+                }
+                let slot = (r.width() - pad * 2.0) / shape.chart.len() as f32;
+                let colors = [
+                    0xf06423u32,
+                    0x0e7c86,
+                    0x122a47,
+                    0xe8a33d,
+                    0x4cc38a,
+                    0x7a5af8,
+                ];
+                let ink = ink_on(shape.fill.unwrap_or(0xffffff), pal);
+                for (i, (label, v)) in shape.chart.iter().enumerate() {
+                    let bh = ((v / max_v) as f32 * (r.height() - top_pad - label_h - 8.0 * scale))
+                        .max(2.0);
+                    let bx = r.x() + pad + i as f32 * slot + slot * 0.16;
+                    let bw = slot * 0.68;
+                    let by = r.bottom() - label_h - bh;
+                    p.rounded_rect_gradient(
+                        Rect::new(bx, by, bw, bh),
+                        (5.0 * scale).max(1.5),
+                        hex(colors[i % colors.len()]).lerp(Color::WHITE, 0.22),
+                        hex(colors[i % colors.len()]),
+                    );
+                    if !mini {
+                        text.draw_center(
+                            p,
+                            label,
+                            bx + bw / 2.0,
+                            r.bottom() - 10.0 * scale,
+                            15.0 * scale,
+                            ink,
+                            false,
+                        );
+                        text.draw_center(
+                            p,
+                            &format!("${v:.0}"),
+                            bx + bw / 2.0,
+                            by - 8.0 * scale,
+                            14.0 * scale,
+                            ink,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        ShapeKind::TextBox => {}
+    }
+    if let Some(stroke) = shape.stroke {
+        if shape.kind != ShapeKind::Line {
+            p.border(
+                r,
+                (10.0 * scale).max(1.0),
+                (shape.stroke_w * scale).max(0.8),
+                hex(stroke),
+            );
+        }
+    }
+    if !shape.text.trim().is_empty() && !mini {
+        let size = (shape.font_pt * scale * 1.15).max(8.0);
+        let ink = match shape.ink {
+            Some(c) => hex(c),
+            None => match shape.fill {
+                Some(f) if shape.kind != ShapeKind::TextBox => ink_on(f, pal),
+                _ => pal.ink,
+            },
+        };
+        let pad = 14.0 * scale;
+        let max_w = (r.width() - pad * 2.0).max(20.0);
+        let lines = text.wrap(&shape.text, size, max_w, 12);
+        let line_h = size * 1.34;
+        let total_h = lines.len() as f32 * line_h;
+        let mut ly = if shape.kind == ShapeKind::TextBox {
+            r.y() + size
+        } else {
+            r.center().y - total_h / 2.0 + size * 0.85
+        };
+        for line in lines {
+            match shape.align {
+                TextAlign::Left => {
+                    if shape.bold {
+                        text.draw_bold(p, &line, r.x() + pad, ly, size, ink);
+                    } else {
+                        text.draw(p, &line, r.x() + pad, ly, size, ink);
+                    }
+                }
+                TextAlign::Center => {
+                    text.draw_center(p, &line, r.center().x, ly, size, ink, shape.bold)
+                }
+                TextAlign::Right => {
+                    text.draw_right(p, &line, r.right() - pad, ly, size, ink, shape.bold)
+                }
+            }
+            ly += line_h;
+        }
+    }
+}
+
+fn draw_slide_canvas(
+    text: &Text,
+    p: &mut Painter,
+    slide: &crate::slides::Slide,
+    r: Rect,
+    pal: &Pal,
+    mini: bool,
+) {
+    let bg = slide.background.map(hex).unwrap_or(pal.paper);
+    p.rounded_rect(r, if mini { 7.0 } else { 12.0 }, bg);
+    p.border(r, if mini { 7.0 } else { 12.0 }, 1.0, pal.border);
+    // Decorative corner sweep on title/section slides.
+    p.push_clip(r.inflate(-2.0));
+    if slide.background.is_some() {
+        p.circle(
+            Point::new(r.right() - r.width() * 0.06, r.y() + r.height() * 0.08),
+            r.width() * 0.16,
+            CRAB.with_alpha(46),
+        );
+        p.circle(
+            Point::new(r.x() + r.width() * 0.05, r.bottom() - r.height() * 0.05),
+            r.width() * 0.11,
+            Color::WHITE.with_alpha(26),
+        );
+    }
+    let scale = r.width() / CANVAS_W;
+    for shape in &slide.shapes {
+        draw_shape(text, p, shape, Point::new(r.x(), r.y()), scale, pal, mini);
+    }
+    if mini {
+        // Mini title so thumbnails read at a glance.
+        let title = slide.title();
+        let ink = if slide.background.is_some() {
+            Color::WHITE
+        } else {
+            pal.ink
+        };
+        let fitted = text.fit(&title, 10.5, r.width() - 18.0);
+        text.draw_bold(p, &fitted, r.x() + 9.0, r.y() + 17.0, 10.5, ink);
+    }
+    p.pop_clip();
+    let _ = CANVAS_H;
+}
+
+fn draw_slides(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    area: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    let thumbs_w = 204.0;
+    let insp_w = 240.0;
+    let gap = 14.0;
+    let center_x = area.x() + thumbs_w + gap;
+    let center_w = area.width() - thumbs_w - insp_w - gap * 2.0;
+    let insp_x = center_x + center_w + gap;
+
+    // Thumbnail rail.
+    let rail = Rect::new(area.x(), area.y(), thumbs_w, area.height());
+    chrome::card(p, rail, pal, glass);
+    chrome::heading(text, p, "Slides", rail.x() + 16.0, rail.y() + 30.0, pal);
+    text.draw_right(
+        p,
+        &format!("{} total", app.deck.slides.len()),
+        rail.right() - 16.0,
+        rail.y() + 30.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+    let thumb_w = thumbs_w - 44.0;
+    let thumb_h = thumb_w * 9.0 / 16.0;
+    let mut ty = rail.y() + 48.0;
+    let slides = app.deck.slides.clone();
+    for (i, slide) in slides.iter().enumerate() {
+        if ty + thumb_h > rail.bottom() - 12.0 {
+            break;
+        }
+        text.draw_center(
+            p,
+            &format!("{}", i + 1),
+            rail.x() + 16.0,
+            ty + thumb_h / 2.0 + 4.0,
+            11.5,
+            if i == app.deck.current {
+                pal.accent
+            } else {
+                pal.faint
+            },
+            i == app.deck.current,
+        );
+        let r = Rect::new(rail.x() + 32.0, ty, thumb_w, thumb_h);
+        if i == app.deck.current {
+            p.shadow(r, 8.0, Point::new(0.0, 2.0), 7.0, CRAB.with_alpha(70));
+        }
+        draw_slide_canvas(text, p, slide, r, pal, true);
+        if i == app.deck.current {
+            p.border(r, 7.0, 2.4, CRAB);
+        } else if r.contains(app.hover) {
+            p.border(r, 7.0, 1.6, pal.border_strong);
+        }
+        app.hits.push(r, format!("slide:{i}"));
+        ty += thumb_h + 14.0;
+    }
+
+    // Main canvas + notes.
+    let canvas_h = center_w * 9.0 / 16.0;
+    let canvas = Rect::new(center_x, area.y(), center_w, canvas_h);
+    p.shadow(
+        canvas,
+        12.0,
+        Point::new(0.0, 5.0),
+        16.0,
+        Color::BLACK.with_alpha(46),
+    );
+    if let Some(slide) = app.deck.slide().cloned() {
+        draw_slide_canvas(text, p, &slide, canvas, pal, false);
+        // Shape hit targets (topmost last).
+        let scale = canvas.width() / CANVAS_W;
+        for shape in &slide.shapes {
+            let r = Rect::new(
+                canvas.x() + shape.x * scale,
+                canvas.y() + shape.y * scale,
+                shape.w * scale,
+                shape.h * scale,
+            );
+            if Some(shape.id) == app.selected_shape {
+                p.border(r.inflate(3.0), 6.0, 2.0, CRAB);
+                for (hx, hy) in [
+                    (r.x(), r.y()),
+                    (r.right(), r.y()),
+                    (r.x(), r.bottom()),
+                    (r.right(), r.bottom()),
+                ] {
+                    p.fill_rect(Rect::new(hx - 4.0, hy - 4.0, 8.0, 8.0), Color::WHITE);
+                    p.border(Rect::new(hx - 4.0, hy - 4.0, 8.0, 8.0), 2.0, 1.4, CRAB);
+                }
+            }
+            app.hits.push(r, format!("shape:{}", shape.id));
+        }
+        // Notes panel.
+        let notes = Rect::new(
+            center_x,
+            canvas.bottom() + 14.0,
+            center_w,
+            area.bottom() - canvas.bottom() - 14.0,
+        );
+        chrome::card(p, notes, pal, glass);
+        chrome::heading(
+            text,
+            p,
+            "Speaker notes",
+            notes.x() + 16.0,
+            notes.y() + 28.0,
+            pal,
+        );
+        text.draw_right(
+            p,
+            &format!(
+                "Slide {} of {}",
+                app.deck.current + 1,
+                app.deck.slides.len()
+            ),
+            notes.right() - 16.0,
+            notes.y() + 28.0,
+            11.5,
+            pal.faint,
+            false,
+        );
+        let note_text = if slide.notes.trim().is_empty() {
+            "No notes for this slide yet.".to_string()
+        } else {
+            slide.notes.clone()
+        };
+        for (i, line) in text
+            .wrap(&note_text, 13.0, notes.width() - 32.0, 3)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                notes.x() + 16.0,
+                notes.y() + 54.0 + i as f32 * 19.0,
+                13.0,
+                pal.muted,
+            );
+        }
+        // Layout + shape chips.
+        let chip_y = notes.bottom() - 38.0;
+        let mut cx = notes.x() + 16.0;
+        for label in [
+            format!("Layout: {}", slide.layout.name()),
+            format!("{} shapes", slide.shapes.len()),
+            "16:9".to_string(),
+        ] {
+            let w = chrome::chip(text, p, &label, cx, chip_y, pal);
+            cx += w + 8.0;
+        }
+    }
+
+    // Inspector: layouts + shape list.
+    let insp = Rect::new(insp_x, area.y(), insp_w, area.height());
+    chrome::card(p, insp, pal, glass);
+    chrome::heading(text, p, "Layout", insp.x() + 16.0, insp.y() + 30.0, pal);
+    let current_layout = app.deck.slide().map(|s| s.layout);
+    let ly = insp.y() + 46.0;
+    for (i, layout) in Layout::ALL.iter().enumerate() {
+        let col = i % 2;
+        let row = i / 2;
+        let r = Rect::new(
+            insp.x() + 12.0 + col as f32 * ((insp_w - 32.0) / 2.0 + 8.0),
+            ly + row as f32 * 74.0,
+            (insp_w - 32.0) / 2.0,
+            66.0,
+        );
+        let active = Some(*layout) == current_layout;
+        if active {
+            chrome::card_selected(p, r, pal, glass);
+        } else {
+            p.rounded_rect(
+                r,
+                10.0,
+                if glass {
+                    pal.card
+                } else {
+                    pal.chip.with_alpha(170)
+                },
+            );
+            p.border(r, 10.0, 1.0, pal.border);
+        }
+        // Mini layout wireframe.
+        let inner = Rect::new(r.x() + 10.0, r.y() + 8.0, r.width() - 20.0, 32.0);
+        p.rounded_rect(inner, 4.0, pal.paper);
+        p.border(inner, 4.0, 1.0, pal.border);
+        let bar = |p: &mut Painter, x: f32, y: f32, w: f32, c: Color| {
+            p.rounded_rect(Rect::new(inner.x() + x, inner.y() + y, w, 4.0), 2.0, c);
+        };
+        match layout {
+            Layout::Title => {
+                bar(p, inner.width() * 0.25, 10.0, inner.width() * 0.5, CRAB);
+                bar(
+                    p,
+                    inner.width() * 0.35,
+                    19.0,
+                    inner.width() * 0.3,
+                    pal.faint,
+                );
+            }
+            Layout::TitleContent => {
+                bar(p, 6.0, 5.0, inner.width() * 0.55, pal.ink.with_alpha(190));
+                bar(p, 6.0, 14.0, inner.width() - 12.0, pal.faint);
+                bar(p, 6.0, 21.0, inner.width() - 22.0, pal.faint);
+            }
+            Layout::TwoColumn => {
+                bar(p, 6.0, 5.0, inner.width() * 0.55, pal.ink.with_alpha(190));
+                bar(p, 6.0, 15.0, inner.width() * 0.4, pal.faint);
+                bar(
+                    p,
+                    inner.width() * 0.55,
+                    15.0,
+                    inner.width() * 0.38,
+                    pal.faint,
+                );
+            }
+            Layout::Section => {
+                p.rounded_rect(inner, 4.0, CRAB.with_alpha(200));
+                bar(
+                    p,
+                    inner.width() * 0.3,
+                    14.0,
+                    inner.width() * 0.4,
+                    Color::WHITE,
+                );
+            }
+            Layout::Blank => {}
+        }
+        text.draw_center(
+            p,
+            layout.name(),
+            r.center().x,
+            r.bottom() - 9.0,
+            10.5,
+            pal.muted,
+            active,
+        );
+    }
+    let shapes_y = ly + 3.0 * 74.0 + 18.0;
+    chrome::heading(
+        text,
+        p,
+        "Shapes (back to front)",
+        insp.x() + 16.0,
+        shapes_y,
+        pal,
+    );
+    let mut sy = shapes_y + 14.0;
+    if let Some(slide) = app.deck.slide().cloned() {
+        for shape in slide.shapes.iter().rev() {
+            if sy + 34.0 > insp.bottom() - 10.0 {
+                break;
+            }
+            let r = Rect::new(insp.x() + 12.0, sy, insp_w - 24.0, 32.0);
+            let selected = Some(shape.id) == app.selected_shape;
+            chrome::list_row(p, r, pal, r.contains(app.hover), selected);
+            let swatch = shape.fill.map(hex).unwrap_or(pal.chip);
+            p.rounded_rect(
+                Rect::new(r.x() + 10.0, r.center().y - 7.0, 14.0, 14.0),
+                4.0,
+                swatch,
+            );
+            p.border(
+                Rect::new(r.x() + 10.0, r.center().y - 7.0, 14.0, 14.0),
+                4.0,
+                1.0,
+                pal.border,
+            );
+            let label = if shape.text.trim().is_empty() {
+                shape.kind.name().to_string()
+            } else {
+                format!(
+                    "{}: {}",
+                    shape.kind.name(),
+                    shape.text.lines().next().unwrap_or("")
+                )
+            };
+            text.draw(
+                p,
+                &text.fit(&label, 11.5, insp_w - 70.0),
+                r.x() + 32.0,
+                r.center().y + 4.0,
+                11.5,
+                pal.ink,
+            );
+            app.hits.push(r, format!("shape:{}", shape.id));
+            sy += 36.0;
+        }
+    }
+}
+
+// ---------------- top-level draw ----------------
+
+pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let pal = chrome::palette(app.kind);
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    let title = app.title();
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        &title,
+        app.subtitle(),
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+    let content_top = draw_ribbon(app, text, &mut p, w, &pal, glass);
+    let area = Rect::new(
+        16.0,
+        content_top,
+        w - 32.0,
+        h - chrome::status_h() - content_top - 12.0,
+    );
+    match app.mode {
+        AppMode::Writer => draw_writer(app, text, &mut p, area, &pal, glass),
+        AppMode::Sheets => draw_sheets(app, text, &mut p, area, &pal, glass),
+        AppMode::Slides => draw_slides(app, text, &mut p, area, &pal, glass),
+    }
+    let right = match app.mode {
+        AppMode::Writer => format!(
+            "{} words  ·  Ctrl+S save  ·  Ctrl+Z undo",
+            app.doc.word_count()
+        ),
+        AppMode::Sheets => {
+            let sel = app.sheet.selected;
+            format!(
+                "{} = {}  ·  Enter commits",
+                sel.name(),
+                app.sheet.display(sel)
+            )
+        }
+        AppMode::Slides => format!(
+            "Slide {} of {}  ·  {} words",
+            app.deck.current + 1,
+            app.deck.slides.len(),
+            app.deck.word_count()
+        ),
+    };
+    let status = app.status.clone();
+    chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
+    let _ = Btn::Normal;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_switch_and_theme_hits() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("app:sheets");
+        assert_eq!(app.mode, AppMode::Sheets);
+        app.activate("theme:glass");
+        assert_eq!(app.kind, ThemeKind::Glass);
+        app.activate("cell:D8");
+        assert_eq!(app.sheet.selected, CellAddr::parse("D8").unwrap());
+        app.activate("app:slides");
+        app.activate("slide:0");
+        assert_eq!(app.deck.current, 0);
+    }
+
+    #[test]
+    fn ribbon_actions_mutate_models() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        let before = app.doc.blocks.len();
+        app.activate("act:table");
+        assert_eq!(app.doc.blocks.len(), before + 1);
+        app.activate("act:undo");
+        assert_eq!(app.doc.blocks.len(), before);
+
+        app.activate("app:sheets");
+        app.activate("cell:A9");
+        app.activate("act:sum");
+        assert!(app.sheet.is_formula(CellAddr::parse("A9").unwrap()));
+
+        app.activate("app:slides");
+        let slides = app.deck.slides.len();
+        app.activate("act:new-slide");
+        assert_eq!(app.deck.slides.len(), slides + 1);
+        app.activate("act:ellipse");
+        assert!(app.selected_shape.is_some());
+    }
+
+    #[test]
+    fn typing_and_enter_per_mode() {
+        let mut app = OfficeApp::new(ThemeKind::Dark, AppMode::Sheets, true);
+        app.activate("cell:F1");
+        app.type_text("=1+2");
+        app.enter();
+        assert_eq!(app.sheet.display(CellAddr::parse("F1").unwrap()), "3");
+
+        let mut app = OfficeApp::new(ThemeKind::Dark, AppMode::Writer, true);
+        let words = app.doc.word_count();
+        app.type_text(" extra");
+        assert_eq!(app.doc.word_count(), words + 1);
+    }
+}

@@ -1,9 +1,8 @@
 //! Civil date/time conversion without a date crate: Howard
 //! Hinnant's days-from-civil algorithms, fixed UTC offsets, and
-//! formatting. There is no timezone database here: offsets are
-//! fixed minutes east of UTC, so daylight-saving transitions are
-//! NOT applied. The UI labels that plainly wherever an offset is
-//! shown (world clock entries are standard-time offsets).
+//! formatting. This module works in fixed offsets (minutes east
+//! of UTC); the `dst` module computes the effective offset for
+//! world-clock cities from current DST rule families.
 //!
 //! Local offset discovery follows the Crabby Shell precedent:
 //! `CRABBY_TZ_OFFSET_SECS` env, else `date +%z` on Unix, else

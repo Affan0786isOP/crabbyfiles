@@ -30,9 +30,9 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_login::discover::{discover_sessions, discover_users};
 use crabby_login::encode_png_argb;
 use crabby_login::model::{
-    sample_sessions, sample_users, AccessibilitySettings, CredentialKind, DemoAuthenticator,
-    GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
-    SubmitResult, UnavailableAuthenticator,
+    caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
+    CredentialKind, DemoAuthenticator, EntryFeedback, GreeterController, GreeterPhase,
+    LocalePicker, PowerAction, PowerMenu, PowerPhase, SubmitResult, UnavailableAuthenticator,
 };
 use crabby_login::time::{
     civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
@@ -101,6 +101,11 @@ struct App {
     a11y: AccessibilitySettings,
     power: PowerMenu,
     reject_demo: bool,
+    /// Simulated Caps Lock state (labelled in the UI; the
+    /// preview does not sense the real keyboard state).
+    caps_lock: bool,
+    /// When the last entry was rejected, for the shake.
+    shake_started: Option<Instant>,
 }
 
 impl App {
@@ -171,6 +176,8 @@ impl App {
                 other_sessions: 1,
             },
             reject_demo: false,
+            caps_lock: false,
+            shake_started: None,
         };
         app.seed(seed, now);
         app
@@ -219,6 +226,8 @@ impl App {
                     self.controller.entry.push(c);
                 }
                 self.controller.submit(&mut auth, now);
+                self.caps_lock = true;
+                self.shake_started = Some(Instant::now() - Duration::from_millis(30));
                 self.status = "Incorrect password (demo). Nothing was verified; try again.".into();
             }
             SeedState::Power => {
@@ -259,6 +268,9 @@ impl App {
             );
             self.controller.submit(&mut auth, now)
         };
+        if matches!(result, SubmitResult::Rejected { .. }) {
+            self.shake_started = Some(Instant::now());
+        }
         self.status = match result {
             SubmitResult::AcceptedDemo => {
                 "Preview only: does not log you in. Demo stub accepted the entry.".into()
@@ -370,12 +382,32 @@ impl App {
                 self.controller.sign_out_demo();
                 self.status = "Back at the greeter preview. No session was started.".into();
             }
+            "kind-set:password" | "kind-set:pin" => {
+                let next = if id.ends_with("pin") {
+                    CredentialKind::Pin
+                } else {
+                    CredentialKind::Password
+                };
+                if next != self.controller.entry.kind {
+                    self.controller.entry.set_kind(next);
+                    self.controller.announcement =
+                        format!("{} entry. Type to enter.", next.label());
+                }
+            }
             "kind-toggle" => {
                 let next = self.controller.entry.kind.other();
                 self.controller.entry.set_kind(next);
                 self.controller.announcement = format!("{} entry. Type to enter.", next.label());
             }
             "hour12" => self.hour12 = !self.hour12,
+            "caps-toggle" => {
+                self.caps_lock = !self.caps_lock;
+                self.status = if self.caps_lock {
+                    "Caps Lock simulation on (preview does not sense the keyboard).".into()
+                } else {
+                    "Caps Lock simulation off.".into()
+                };
+            }
             "reject-toggle" => {
                 self.reject_demo = !self.reject_demo;
                 self.status = if self.reject_demo {
@@ -453,6 +485,103 @@ impl App {
 
 // ---------- drawing ----------
 
+/// Rich OS-style hero backdrop inside the main panel: a soft
+/// vertical gradient wash, two translucent glow orbs (Crabby
+/// orange + teal), concentric horizon arcs and a fine dot
+/// field. Drawn after the card, before any text, at low alpha
+/// so contrast of the clock/avatar/field is preserved in
+/// Light, Dark and Glass. Pure painter shapes, no images.
+fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
+    let inset = Rect::new(
+        card.x() + 1.0,
+        card.y() + 1.0,
+        card.width() - 2.0,
+        card.height() - 2.0,
+    );
+    p.push_clip(inset);
+    if !glass {
+        p.rounded_rect_gradient(
+            inset,
+            14.0,
+            pal.surface2.with_alpha(120),
+            pal.surface0.with_alpha(40),
+        );
+    }
+    let (x, y, w, h) = (card.x(), card.y(), card.width(), card.height());
+    // Glow orbs.
+    for (cx, cy, r, color, alpha) in [
+        (x + w * 0.92, y + h * 0.06, 190.0, CRAB, 15u8),
+        (x + w * 0.92, y + h * 0.06, 120.0, CRAB, 18),
+        (x + w * 0.04, y + h * 0.30, 170.0, chrome::hex(0x2a9d8f), 13),
+        (x + w * 0.50, y + h * 1.02, 260.0, chrome::hex(0x3a6ea5), 15),
+    ] {
+        p.circle(Point::new(cx, cy), r, color.with_alpha(alpha));
+    }
+    // Concentric arcs sweeping from the bottom centre.
+    for (r, alpha) in [(300.0, 46u8), (380.0, 34), (470.0, 24)] {
+        p.circle_border(
+            Point::new(x + w / 2.0, y + h + 120.0),
+            r,
+            1.4,
+            CRAB.with_alpha(alpha),
+        );
+    }
+    // Fine dot field in the top corners (wallpaper texture).
+    for row in 0..5 {
+        for col in 0..9 {
+            let dx = x + 22.0 + col as f32 * 16.0;
+            let dy = y + h - 34.0 - row as f32 * 16.0;
+            p.circle(Point::new(dx, dy), 1.6, pal.ink.with_alpha(26));
+            p.circle(
+                Point::new(x + w - 22.0 - col as f32 * 16.0, dy),
+                1.6,
+                pal.ink.with_alpha(26),
+            );
+        }
+    }
+    // Accent keyline along the top edge.
+    p.fill_rect(
+        Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
+        CRAB.with_alpha(170),
+    );
+    p.pop_clip();
+}
+
+/// Caps-Lock chip inside the credential field (right end).
+/// Amber and explicit when on; a faint outline otherwise so
+/// the simulation toggle is discoverable. Returns its rect
+/// for hit registration. The preview cannot read the real
+/// Caps Lock state everywhere, so clicking toggles a labelled
+/// simulation rather than pretending to sense the keyboard.
+fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
+    let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
+    if caps_on {
+        p.rounded_rect(chip, 8.0, pal.warn.with_alpha(46));
+        p.border(chip, 8.0, 1.4, pal.warn);
+        text.draw_center(
+            p,
+            "CAPS",
+            chip.x() + 26.0,
+            chip.y() + 18.0,
+            11.5,
+            pal.warn,
+            true,
+        );
+    } else {
+        p.border(chip, 8.0, 1.0, pal.border.with_alpha(150));
+        text.draw_center(
+            p,
+            "caps",
+            chip.x() + 26.0,
+            chip.y() + 18.0,
+            11.5,
+            pal.faint,
+            false,
+        );
+    }
+    chip
+}
+
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let mut pal = chrome::palette(app.kind);
     if app.a11y.high_contrast {
@@ -514,6 +643,7 @@ fn draw_greeter_panel(
 ) {
     let card = Rect::new(x, y, w, h);
     chrome::card(p, card, pal, glass);
+    draw_hero(p, card, pal, glass);
     let ts = app.a11y.text_scale();
     let cx = x + w / 2.0;
     let chip_label = if app.demo {
@@ -579,9 +709,12 @@ fn draw_greeter_panel(
 
     if let Some(user) = app.controller.current_user().cloned() {
         let center = Point::new(cx, y + 166.0);
-        p.circle(center, 28.0, chrome::hex(0x10243e));
-        p.circle_border(center, 28.0, 2.0, CRAB);
-        text.draw_center(p, &user.initials(), cx, y + 174.0, 19.0, Color::WHITE, true);
+        // Layered avatar: soft halo, accent disc, white ring.
+        p.circle(center, 40.0, CRAB.with_alpha(36));
+        p.circle(center, 34.0, CRAB);
+        p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
+        p.circle_border(center, 40.0, 1.2, CRAB.with_alpha(120));
+        text.draw_center(p, &user.initials(), cx, y + 176.0, 22.0, Color::WHITE, true);
         text.draw_center(
             p,
             &user.display_name,
@@ -608,10 +741,28 @@ fn draw_greeter_panel(
         );
     }
 
-    // Credential field: opaque in every theme.
-    let field = Rect::new(cx - 180.0, y + 252.0, 360.0, 48.0);
+    // Credential field: opaque in every theme. Border turns
+    // danger-red after a rejected entry; the field shakes
+    // briefly (suppressed by Reduce motion).
+    let feedback = app.controller.feedback(now);
+    let shake = app
+        .shake_started
+        .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
+        .unwrap_or(0.0);
+    let field = Rect::new(cx - 180.0 + shake, y + 252.0, 360.0, 48.0);
+    p.shadow(
+        field,
+        10.0,
+        Point::new(0.0, 3.0),
+        8.0,
+        Color::BLACK.with_alpha(36),
+    );
     p.rounded_rect(field, 10.0, pal.paper);
-    p.border(field, 10.0, 1.6, CRAB);
+    let field_border = match feedback {
+        EntryFeedback::WrongEntry { .. } | EntryFeedback::LockedOut { .. } => pal.danger,
+        EntryFeedback::Ready => CRAB,
+    };
+    p.border(field, 10.0, 1.8, field_border);
     let lx = field.x() + 26.0;
     let ly = field.y() + 24.0;
     p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
@@ -641,7 +792,9 @@ fn draw_greeter_panel(
         }
     }
 
-    let kind_btn = Rect::new(cx - 180.0, y + 310.0, 170.0, 32.0);
+    let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
+    app.hits.push(caps_chip, "caps-toggle");
+    let kind_btn = Rect::new(cx - 180.0, y + 314.0, 170.0, 32.0);
     chrome::button(
         text,
         p,
@@ -654,7 +807,7 @@ fn draw_greeter_panel(
     );
     app.hits.push(kind_btn, "kind-toggle");
     if app.demo {
-        let r = Rect::new(cx, y + 310.0, 180.0, 32.0);
+        let r = Rect::new(cx, y + 314.0, 180.0, 32.0);
         chrome::button(
             text,
             p,
@@ -679,15 +832,23 @@ fn draw_greeter_panel(
             p,
             "Auth backend: none (stub)",
             cx + 12.0,
-            y + 331.0,
+            y + 335.0,
             12.5,
             pal.faint,
         );
     }
 
     if app.a11y.announcements {
-        let msg = text.fit(&app.controller.announcement, 13.0 * ts, w - 48.0);
-        text.draw_center(p, &msg, cx, y + 364.0, 13.0 * ts, pal.muted, false);
+        let announcement = match caps_lock_hint(app.caps_lock, entry.kind) {
+            Some(hint) => format!("{} · {hint}.", app.controller.announcement),
+            None => app.controller.announcement.clone(),
+        };
+        let msg = text.fit(&announcement, 13.0 * ts, w - 48.0);
+        let (color, bold) = match feedback {
+            EntryFeedback::Ready => (pal.muted, false),
+            _ => (pal.danger, true),
+        };
+        text.draw_center(p, &msg, cx, y + 366.0, 13.0 * ts, color, bold);
     }
 
     let pad_y = y + 378.0;
@@ -749,6 +910,49 @@ fn draw_greeter_panel(
         }
     }
 
+    // Sign-in options row (Windows-familiar): password / PIN
+    // switch the entry kind; biometrics are honestly marked
+    // not wired instead of implying they work.
+    {
+        let oy = y + h - 146.0;
+        let options: [(&str, Option<&str>, bool); 3] = [
+            (
+                "Password",
+                Some("kind-set:password"),
+                entry.kind == CredentialKind::Password,
+            ),
+            (
+                "PIN",
+                Some("kind-set:pin"),
+                entry.kind == CredentialKind::Pin,
+            ),
+            ("Face / fingerprint: not wired", None, false),
+        ];
+        let widths = [104.0f32, 72.0, 196.0];
+        let total: f32 = widths.iter().sum::<f32>() + 16.0;
+        let mut ox = cx - total / 2.0;
+        for (i, (label, id, selected)) in options.iter().enumerate() {
+            let r = Rect::new(ox, oy, widths[i], 34.0);
+            chrome::button(
+                text,
+                p,
+                r,
+                label,
+                if *selected {
+                    Btn::Selected
+                } else {
+                    Btn::Normal
+                },
+                pal,
+                r.contains(app.hover) && id.is_some(),
+                12.5,
+            );
+            if let Some(id) = id {
+                app.hits.push(r, *id);
+            }
+            ox += widths[i] + 8.0;
+        }
+    }
     let remaining = app.controller.current_lockout().remaining_secs(now);
     let signin = Rect::new(cx - 164.0, y + h - 104.0, 328.0, 46.0);
     if remaining > 0 {

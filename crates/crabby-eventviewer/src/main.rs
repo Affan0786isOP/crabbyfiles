@@ -177,6 +177,7 @@ struct App {
     confirm_clear: bool,
     export_format: ExportFormat,
     limit: usize,
+    sort: EventSort,
 }
 
 impl App {
@@ -215,6 +216,7 @@ impl App {
                 query: args.query.clone(),
                 levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
                 source: None,
+                ..Default::default()
             },
             selected: None,
             scroll: 0,
@@ -224,6 +226,7 @@ impl App {
             confirm_clear: false,
             export_format: args.export.unwrap_or(ExportFormat::Csv),
             limit: args.limit,
+            sort: EventSort::Newest,
         };
         app.reload();
         app
@@ -256,7 +259,9 @@ impl App {
     }
 
     fn visible(&self) -> Vec<&LogEvent> {
-        query_events(&self.events, &self.filter)
+        let mut v = query_events(&self.events, &self.filter);
+        sort_events(&mut v, self.sort);
+        v
     }
 
     fn selected_event(&self) -> Option<&LogEvent> {
@@ -321,6 +326,7 @@ struct Layout {
     sources_area: Rect,
     levels_y: f32,
     search: Rect,
+    analytics: Rect,
     format_btns: [Rect; 3],
     export_btn: Rect,
     clear_btn: Rect,
@@ -370,7 +376,8 @@ fn layout(w: f32, h: f32, source_count: usize) -> Layout {
 
     let detail_h = 140.0;
     let detail = Rect::new(main_x, h - pad - 34.0 - detail_h, main_w, detail_h);
-    let table_y = 136.0;
+    let analytics = Rect::new(main_x, 136.0, main_w, 54.0);
+    let table_y = 202.0;
     let table = Rect::new(main_x, table_y, main_w, detail.y() - 14.0 - table_y);
     let header = Rect::new(table.x(), table.y(), table.width(), header_h());
     let rows_area = Rect::new(
@@ -399,6 +406,7 @@ fn layout(w: f32, h: f32, source_count: usize) -> Layout {
         sources_area,
         levels_y,
         search,
+        analytics,
         format_btns,
         export_btn,
         clear_btn,
@@ -600,6 +608,14 @@ fn source_icon(p: &mut Painter, tile: Rect, kind: SourceKind, fg: Color) {
                 1.8,
                 fg,
             );
+        }
+        SourceKind::CrabbyLog => {
+            // Crab mark: body + eyes + claws.
+            p.circle(c, 8.0, fg);
+            p.circle(Point::new(c.x - 3.0, c.y - 2.5), 1.6, Color::WHITE);
+            p.circle(Point::new(c.x + 3.0, c.y - 2.5), 1.6, Color::WHITE);
+            p.circle(Point::new(c.x - 10.0, c.y - 6.0), 3.4, fg);
+            p.circle(Point::new(c.x + 10.0, c.y - 6.0), 3.4, fg);
         }
         SourceKind::Sample => {
             p.polygon(
@@ -995,8 +1011,70 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     button(app, text, p, l.export_btn, "Export", false);
     button(app, text, p, l.clear_btn, "Clear view", true);
 
+    draw_analytics(app, text, p, l, vis);
     draw_table(app, text, p, l, vis);
     draw_detail(app, text, p, l);
+}
+
+fn draw_analytics(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEvent]) {
+    let t = &app.theme;
+    let r = l.analytics;
+    panel(app, p, r, t.radius_lg);
+    // Summary over the loaded source (not just the filtered view).
+    text.draw(
+        p,
+        &text.fit(&summary_line(&app.events), 14.0, r.width() * 0.58),
+        r.x() + 16.0,
+        r.y() + 24.0,
+        14.0,
+        t.text,
+    );
+    let top: Vec<String> = provider_rollup(&app.events)
+        .into_iter()
+        .take(3)
+        .map(|s| format!("{} {} ({} err)", s.provider, s.total, s.errors))
+        .collect();
+    let sub = if app.events.is_empty() {
+        match &app.load_error {
+            Some(e) => e.clone(),
+            None => "No events in this source yet — pick another source or press Refresh.".into(),
+        }
+    } else if top.is_empty() {
+        String::new()
+    } else {
+        format!("Top providers: {}", top.join("  ·  "))
+    };
+    text.draw(
+        p,
+        &text.fit(&sub, 12.5, r.width() * 0.58),
+        r.x() + 16.0,
+        r.y() + 44.0,
+        12.5,
+        t.text_muted,
+    );
+    // Time histogram (24 buckets) on the right, brand-coloured bars.
+    let hist = time_histogram(&app.events, 24);
+    let peak = hist.iter().max().copied().unwrap_or(0).max(1) as f32;
+    let hx = r.x() + r.width() * 0.62;
+    let hw = r.right() - hx - 16.0;
+    text.draw(p, "EVENTS OVER TIME", hx, r.y() + 18.0, 11.0, t.text_faint);
+    let bw = hw / hist.len() as f32;
+    for (i, n) in hist.iter().enumerate() {
+        let bh = (*n as f32 / peak) * 24.0;
+        if bh > 0.5 {
+            p.rounded_rect(
+                Rect::new(
+                    hx + i as f32 * bw + 1.0,
+                    r.bottom() - 10.0 - bh,
+                    (bw - 2.0).max(1.5),
+                    bh,
+                ),
+                1.5,
+                BRAND.with_alpha(200),
+            );
+        }
+    }
+    let _ = vis;
 }
 
 fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEvent]) {
@@ -1014,7 +1092,11 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
     text.draw(p, "Message", message_x, hy, 13.0, t.text_muted);
     text.draw_right(
         p,
-        &format!("{} shown · newest first", vis.len()),
+        &format!(
+            "{} shown · {} (click header to sort)",
+            vis.len(),
+            app.sort.label()
+        ),
         l.table.right() - 16.0,
         hy,
         12.0,
@@ -1396,6 +1478,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    if l.header.contains(pt) {
+        app.sort = app.sort.next();
+        app.scroll = 0;
+        app.selected = app.visible().first().map(|e| e.id);
+        app.status = format!("Sorted: {}", app.sort.label());
+        return;
+    }
     // Table rows.
     if l.rows_area.contains(pt) {
         let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
@@ -1464,6 +1553,7 @@ fn print_once(args: &Args) {
         query: args.query.clone(),
         levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
         source: None,
+        ..Default::default()
     };
     match api.export(args.export.unwrap_or(ExportFormat::Text), &filter) {
         Ok(text) => {

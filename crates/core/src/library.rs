@@ -711,15 +711,42 @@ pub struct TabState {
     pub path: PathBuf,
     pub pinned: bool,
     pub title: Option<String>,
+    /// Back/forward navigation history; `history[hist_idx]` is the
+    /// current folder. Restored so Back works after a relaunch.
+    pub history: Vec<PathBuf>,
+    pub hist_idx: usize,
 }
+
+/// Most history entries kept per tab in the saved session.
+pub const SESSION_HISTORY_CAP: usize = 50;
+/// Most recently-closed tabs kept for Ctrl+Shift+T reopen.
+pub const SESSION_CLOSED_CAP: usize = 10;
 
 impl TabState {
     pub fn new(path: PathBuf) -> Self {
         TabState {
+            history: vec![path.clone()],
+            hist_idx: 0,
             path,
             pinned: false,
             title: None,
         }
+    }
+
+    /// Clamp/dedupe history and keep `path` in sync with the
+    /// history cursor. Safe on hand-edited or old-format data.
+    pub fn normalize(&mut self) {
+        self.history.dedup();
+        if self.history.is_empty() {
+            self.history.push(self.path.clone());
+        }
+        if self.history.len() > SESSION_HISTORY_CAP {
+            let drop = self.history.len() - SESSION_HISTORY_CAP;
+            self.history.drain(..drop);
+            self.hist_idx = self.hist_idx.saturating_sub(drop);
+        }
+        self.hist_idx = self.hist_idx.min(self.history.len() - 1);
+        self.path = self.history[self.hist_idx].clone();
     }
 }
 
@@ -757,6 +784,11 @@ pub struct Session {
     /// Theme name, e.g. "light" / "dark" / "system".
     pub theme: String,
     pub window_size: Option<(u32, u32)>,
+    /// Recently closed tabs, oldest first; reopen pops the last.
+    pub closed_tabs: Vec<TabState>,
+    /// Dual-pane splitter position, permille of the content width
+    /// (500 = even split, clamped 250..=750).
+    pub dual_split_permille: u16,
 }
 
 impl Default for Session {
@@ -768,6 +800,8 @@ impl Default for Session {
             active_pane: 0,
             theme: "system".to_string(),
             window_size: None,
+            closed_tabs: Vec::new(),
+            dual_split_permille: 500,
         }
     }
 }
@@ -777,6 +811,25 @@ impl Session {
     pub fn normalize(&mut self) {
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         self.active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
+        for tab in self.tabs.iter_mut().chain(self.closed_tabs.iter_mut()) {
+            tab.normalize();
+        }
+        if self.closed_tabs.len() > SESSION_CLOSED_CAP {
+            let drop = self.closed_tabs.len() - SESSION_CLOSED_CAP;
+            self.closed_tabs.drain(..drop);
+        }
+        self.dual_split_permille = self.dual_split_permille.clamp(250, 750);
+    }
+
+    /// Record a closed tab for reopen (Ctrl+Shift+T).
+    pub fn push_closed(&mut self, tab: TabState) {
+        self.closed_tabs.push(tab);
+        self.normalize();
+    }
+
+    /// Pop the most recently closed tab, if any.
+    pub fn pop_closed(&mut self) -> Option<TabState> {
+        self.closed_tabs.pop()
     }
 
     pub fn serialize(&self) -> String {
@@ -787,13 +840,30 @@ impl Session {
         if let Some((w, h)) = self.window_size {
             out.push_str(&format!("window_width = {w}\nwindow_height = {h}\n"));
         }
-        for tab in &self.tabs {
-            out.push_str("\n[[tab]]\n");
+        out.push_str(&format!(
+            "dual_split_permille = {}\n",
+            self.dual_split_permille
+        ));
+        let write_tab = |out: &mut String, header: &str, tab: &TabState| {
+            out.push_str(header);
             out.push_str(&format!("path = {}\n", quote(&tab.path.to_string_lossy())));
             out.push_str(&format!("pinned = {}\n", tab.pinned));
             if let Some(title) = &tab.title {
                 out.push_str(&format!("title = {}\n", quote(title)));
             }
+            let history: Vec<String> = tab
+                .history
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            out.push_str(&format!("history = {}\n", quote_array(&history)));
+            out.push_str(&format!("hist_idx = {}\n", tab.hist_idx));
+        };
+        for tab in &self.tabs {
+            write_tab(&mut out, "\n[[tab]]\n", tab);
+        }
+        for tab in &self.closed_tabs {
+            write_tab(&mut out, "\n[[closed_tab]]\n", tab);
         }
         for pane in &self.panes {
             out.push_str("\n[[pane]]\n");
@@ -830,14 +900,33 @@ impl Session {
                     }
                     width = section.get_int("window_width").map(|v| v.max(0) as u32);
                     height = section.get_int("window_height").map(|v| v.max(0) as u32);
+                    if let Some(v) = section.get_int("dual_split_permille") {
+                        session.dual_split_permille = v.clamp(0, 1000) as u16;
+                    }
                 }
-                "tab" => {
+                "tab" | "closed_tab" => {
                     if let Some(path) = section.get_string("path") {
-                        session.tabs.push(TabState {
-                            path: PathBuf::from(path),
+                        let path = PathBuf::from(path);
+                        let history: Vec<PathBuf> = section
+                            .get_array("history")
+                            .map(|items| items.into_iter().map(PathBuf::from).collect())
+                            .filter(|h: &Vec<PathBuf>| !h.is_empty())
+                            .unwrap_or_else(|| vec![path.clone()]);
+                        let tab = TabState {
+                            hist_idx: section
+                                .get_int("hist_idx")
+                                .map(|v| v.max(0) as usize)
+                                .unwrap_or_else(|| history.len() - 1),
+                            history,
+                            path,
                             pinned: section.get_bool("pinned").unwrap_or(false),
                             title: section.get_string("title"),
-                        });
+                        };
+                        if section.name == "closed_tab" {
+                            session.closed_tabs.push(tab);
+                        } else {
+                            session.tabs.push(tab);
+                        }
                     }
                 }
                 "pane" => {
@@ -1648,9 +1737,9 @@ mod tests {
         let session = Session {
             tabs: vec![
                 TabState {
-                    path: PathBuf::from("/home/user"),
                     pinned: true,
                     title: Some("Home".into()),
+                    ..TabState::new(PathBuf::from("/home/user"))
                 },
                 TabState::new(PathBuf::from("/home/user/Downloads")),
             ],
@@ -1669,6 +1758,8 @@ mod tests {
             active_pane: 1,
             theme: "dark".into(),
             window_size: Some((1440, 900)),
+            closed_tabs: vec![TabState::new(PathBuf::from("/home/user/Pictures"))],
+            dual_split_permille: 625,
         };
         assert_eq!(Session::parse(&session.serialize()), session);
         let file = dir.path().join("session.toml");
@@ -1680,6 +1771,46 @@ mod tests {
         broken.normalize();
         assert_eq!(broken.active_tab, 0);
         assert_eq!(Session::parse("garbage"), Session::default());
+    }
+
+    #[test]
+    fn session_history_closed_tabs_and_old_format() {
+        // Old v1 file without history/closed/split still parses.
+        let old = Session::parse("[[tab]]\npath = \"/home/user\"\npinned = true\n");
+        assert_eq!(old.tabs[0].history, [PathBuf::from("/home/user")]);
+        assert_eq!(old.tabs[0].hist_idx, 0);
+        assert!(old.closed_tabs.is_empty());
+        assert_eq!(old.dual_split_permille, 500);
+
+        let mut tab = TabState::new(PathBuf::from("/a"));
+        tab.history = vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/a/b"),
+            PathBuf::from("/a/b"),
+            PathBuf::from("/a/b/c"),
+        ];
+        tab.hist_idx = 1;
+        let mut session = Session {
+            tabs: vec![tab],
+            dual_split_permille: 9999,
+            ..Default::default()
+        };
+        for i in 0..(SESSION_CLOSED_CAP + 3) {
+            session.push_closed(TabState::new(PathBuf::from(format!("/closed{i}"))));
+        }
+        session.normalize();
+        // Consecutive duplicates collapsed, cursor/path in sync.
+        assert_eq!(session.tabs[0].history.len(), 3);
+        assert_eq!(session.tabs[0].path, PathBuf::from("/a/b"));
+        assert_eq!(session.dual_split_permille, 750);
+        assert_eq!(session.closed_tabs.len(), SESSION_CLOSED_CAP);
+        assert_eq!(
+            session.pop_closed().unwrap().path,
+            PathBuf::from(format!("/closed{}", SESSION_CLOSED_CAP + 2))
+        );
+        // Round-trips through the text format.
+        let back = Session::parse(&session.serialize());
+        assert_eq!(back, session);
     }
 
     #[test]

@@ -63,6 +63,7 @@ crabby-installer --dry-run-plan [--json]
 crabby-installer --persistence-plan
 crabby-installer --check-persistence [persistence.conf]
 crabby-installer --first-boot-plan
+crabby-installer --config-bundle
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
@@ -72,6 +73,63 @@ Catalog: `packaging/suite-apps.tsv` row `installer`
 the ISO ship it; the live session adds a visible
 "Install Crabby Linux (prototype)" entry
 (`crabby-installer-live.desktop`). Suite count 36 → 37.
+
+## Generated config bundle and deep validation (overnight6)
+
+`crates/crabby-installer/src/configgen.rs` turns wizard choices
+into the exact files a future privileged helper would write,
+as **plan text only** (`crabby-installer --config-bundle`):
+
+- **Detailed partition geometry**: numbered partitions with
+  Linux node naming (`nvme0n1p2` vs `sda2`), 1 MiB-aligned
+  offsets, GPT head/tail reserves absorbed by the last
+  partition, roles (esp/root/home/swap/luks). Validation
+  (`validate_partition_plan`, also wired into the Partitions
+  step) refuses overlaps, duplicate mounts/numbers, ESP under
+  256 MiB or non-fat32, reformatting a shared ESP in alongside
+  mode, root under 16 GiB or non-ext4/btrfs, plans beyond the
+  disk, and the live boot medium; warns on small ESP, LUKS
+  boot requirements and missing swap. Alongside layout now
+  lists its swap partition (previously subtracted but unlisted).
+- **Locale / timezone / keyboard**: `LocaleProfile` validates
+  `ll_CC.UTF-8` locales, IANA `Area/City` zones (traversal and
+  absolute paths refused, since the value becomes a symlink
+  target) and XKB codes; locale/zone country mismatch is a
+  warning, never a block. Generates `etc/locale.conf`,
+  `etc/vconsole.conf`, `etc/default/keyboard`, `etc/timezone`
+  and the `etc/localtime` symlink target. Location and
+  Keyboard steps preview these files in the wizard.
+- **User account**: passwd/group append lines (uid/gid 1000,
+  GECOS sanitised of `:`/`,`/newlines), locked shadow
+  placeholder (password set by the helper from stdin, never
+  in plan text), `etc/hostname`, `etc/hosts`, sudoers drop-in
+  (0440, administrators only) and LightDM autologin drop-in
+  (only when autologin is on).
+- **Bootloader**: GRUB UEFI/BIOS by firmware, generating
+  `boot/grub/grub.cfg` (normal + recovery entries) and
+  `etc/default/grub` (os-prober off by default), plus a
+  clearly-labelled systemd-boot alternative entry set on UEFI
+  and the `efibootmgr` invocation as an argv vector (never a
+  shell string, never executed). Kernel command line is built
+  from validated tokens only (`root=UUID=`, LUKS
+  `cryptdevice=`, swap `resume=`, locale/keyboard), refusing
+  values with whitespace/quotes/semicolons. Generated GRUB
+  text is re-validated (balanced braces, menuentry, kernel +
+  initrd lines, root-by-UUID never by device node) before a
+  bundle is handed out. `etc/fstab` is generated with pass
+  numbers and ESP `umask=0077`.
+- **Placeholder UUIDs** (`00000000-0000-4000-8000-...`) are
+  used throughout and labelled as such; a real helper must
+  substitute UUIDs read back after formatting. The Summary
+  step shows the validation verdict, generated-file count,
+  bootloader kind and warning count.
+
+Screenshots (1280x820, headless `--render`, Light/Dark/Glass):
+`screenshots/apps/installer/installer-{summary,location,keyboard}-{light,dark,glass}.png`.
+
+Still dry-run only: no disk is opened, partitioned, formatted
+or written, and no bootloader command is executed. The gates
+below are unchanged.
 
 ## Persistence enable design
 
@@ -131,7 +189,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 20 tests: step validation
+- `cargo test -p crabby-installer` — 29 tests: step validation
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,

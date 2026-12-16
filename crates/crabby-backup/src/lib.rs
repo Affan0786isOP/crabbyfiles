@@ -61,6 +61,11 @@ pub use encryption::{
     decrypt_file as decrypt_backup_file, encrypt_file as encrypt_backup_file, inspect_encrypted,
     is_encrypted_file, EncryptedHeader,
 };
+pub mod compare;
+pub use compare::{
+    compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore,
+    RestoreEstimate, RestoreSelection, SnapshotDiff,
+};
 pub mod integrity;
 
 pub const MANIFEST_VERSION: u32 = 1;

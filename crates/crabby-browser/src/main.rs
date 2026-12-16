@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|autofill|print|historysearch]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -515,6 +515,7 @@ enum Action {
     FindClose,
     ReaderOpen,
     ReaderClose,
+    AutofillClose,
     HistoryOpen(String),
     HistoryRemove(String),
     BookmarkRemove(u64),
@@ -523,6 +524,17 @@ enum Action {
     ClearFinishedDownloads,
     SettingsPage,
     Link(String),
+    PrintOpen,
+    PrintClose,
+    PrintSavePdf,
+    PrintCycle(&'static str),
+    PrintScale(i16),
+    FindCase,
+    FindWord,
+    ReaderAdjust(&'static str),
+    ManagerFocus,
+    ZoomStep(i16),
+    ZoomReset,
 }
 
 struct App {
@@ -540,6 +552,15 @@ struct App {
     menu_open: bool,
     clear_dialog: Option<ClearSelection>,
     reader_open: bool,
+    autofill_open: bool,
+    autofill: AutofillProfile,
+    reader_prefs: ReaderPrefs,
+    reader_scroll: f32,
+    site_zoom: SiteZoom,
+    print_open: bool,
+    print_settings: PrintSettings,
+    manager_query: String,
+    manager_focused: bool,
     /// Engine-loaded page for the active tab, if any.
     page: Option<LoadedPage>,
     page_error: Option<String>,
@@ -621,6 +642,15 @@ impl App {
             menu_open: false,
             clear_dialog: None,
             reader_open: false,
+            autofill_open: false,
+            autofill: AutofillProfile::default(),
+            reader_prefs: ReaderPrefs::default(),
+            reader_scroll: 0.0,
+            site_zoom: SiteZoom::new(),
+            print_open: false,
+            print_settings: PrintSettings::default(),
+            manager_query: String::new(),
+            manager_focused: false,
             page: None,
             page_error: None,
             page_scroll: 0.0,
@@ -679,6 +709,18 @@ impl App {
         );
         self.downloads.advance(paused, 7_340_032);
         self.downloads.pause(paused);
+        self.autofill = AutofillProfile {
+            given_name: "Ada".into(),
+            family_name: "Lovelace".into(),
+            email: "ada@example.com".into(),
+            phone: "+1 555 010 2030".into(),
+            street: "12 Analytical Way".into(),
+            city: "London".into(),
+            region: "LDN".into(),
+            postal_code: "SW1A 1AA".into(),
+            country: "United Kingdom".into(),
+            username: "ada".into(),
+        };
         self.sync_stores();
         // A second tab so the tab strip reads like a real session.
         self.session.open_tab(
@@ -723,6 +765,14 @@ impl App {
             self.history.record(&entry.url, &entry.title, now_secs());
         }
         self.session.active_mut().navigate(entry);
+        if let Some(zoom) = self
+            .site_zoom
+            .get(&self.session.active().current.url.clone())
+        {
+            self.session.active_mut().set_zoom(zoom);
+        }
+        self.manager_query.clear();
+        self.manager_focused = false;
         self.form_state.clear();
         self.control_rects.clear();
         self.reader_open = false;
@@ -1033,6 +1083,96 @@ impl App {
         }
     }
 
+    fn stash_scroll(&mut self) {
+        self.session.active_mut().scroll = self.page_scroll;
+    }
+    fn restore_scroll(&mut self) {
+        self.page_scroll = self.session.active().scroll;
+    }
+    fn apply_zoom_step(&mut self, delta: i16) {
+        if delta > 0 {
+            self.session.active_mut().zoom_in();
+        } else if delta < 0 {
+            self.session.active_mut().zoom_out();
+        } else {
+            self.session.active_mut().set_zoom(1.0);
+        }
+        let (url, zoom) = {
+            let tab = self.session.active();
+            (tab.current.url.clone(), tab.zoom)
+        };
+        self.site_zoom.set(&url, zoom);
+        self.status = format!("Zoom {}", self.session.active().zoom_label());
+    }
+
+    /// Title + paragraphs the print model paginates: reader
+    /// extraction for web pages, the page's own words internally.
+    fn print_document(&self) -> (String, Vec<String>) {
+        if let Some(page) = self.page_for_current() {
+            let title = if page.doc.title.is_empty() {
+                self.session.active().title().to_string()
+            } else {
+                page.doc.title.clone()
+            };
+            return (title, page.doc.reader_paragraphs());
+        }
+        let title = self.session.active().title().to_string();
+        let paras = self
+            .page_text()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        (title, paras)
+    }
+
+    fn save_pdf(&mut self) {
+        let (title, paras) = self.print_document();
+        let pages = paginate(&self.print_settings, &title, &paras);
+        let selected = match parse_page_range(&self.print_settings.range_text, pages.len()) {
+            Ok(sel) => sel,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        let url = self.session.active().current.url.clone();
+        let out = render_pdf(&self.print_settings, &title, &url, &pages, &selected);
+        let dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or_else(|| self.profile_dir.clone())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let stem = sanitize_filename(&title);
+        let stem = if stem.is_empty() || stem == "download" {
+            "crabby-page".to_string()
+        } else {
+            stem.trim_end_matches(".pdf").to_string()
+        };
+        let mut path = dir.join(format!("{stem}.pdf"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem} ({n}).pdf"));
+            n += 1;
+        }
+        match std::fs::write(&path, &out.bytes) {
+            Ok(()) => {
+                self.print_open = false;
+                self.status = if out.replaced_chars > 0 {
+                    format!(
+                        "Saved {} page(s) to {} ({} characters outside Latin-1 became ?)",
+                        out.pages_written,
+                        path.display(),
+                        out.replaced_chars
+                    )
+                } else {
+                    format!("Saved {} page(s) to {}", out.pages_written, path.display())
+                };
+            }
+            Err(e) => self.status = format!("Could not save PDF: {e}"),
+        }
+    }
+
     /// Persist the profile (real runs only). Failures surface in
     /// the status bar instead of being silently dropped.
     fn save_profile(&mut self) {
@@ -1045,6 +1185,8 @@ impl App {
             downloads: self.downloads.clone(),
             privacy: self.privacy.clone(),
             session: Some(self.session.clone()),
+            reader_prefs: self.reader_prefs,
+            site_zoom: self.site_zoom.clone(),
             theme: Some(
                 match self.theme.kind {
                     ThemeKind::Light => "light",
@@ -1076,6 +1218,8 @@ impl App {
                 }
                 self.downloads = profile.downloads;
                 self.privacy = profile.privacy;
+                self.reader_prefs = profile.reader_prefs;
+                self.site_zoom = profile.site_zoom;
                 if let Some(session) = profile.session {
                     self.session = session;
                 }
@@ -1251,19 +1395,25 @@ impl App {
     fn apply(&mut self, action: Action) {
         match action {
             Action::Tab(i) => {
+                self.stash_scroll();
                 self.session.activate(i);
+                self.restore_scroll();
                 self.reader_open = false;
                 self.sync_address();
                 self.refresh_find();
             }
             Action::CloseTab(i) => {
+                self.stash_scroll();
                 if let Some(title) = self.session.close_tab(i) {
                     self.status = format!("Closed {title} - Ctrl+Shift+T restores");
                 }
+                self.restore_scroll();
                 self.sync_address();
             }
             Action::NewTab => {
+                self.stash_scroll();
                 self.session.open_start_tab();
+                self.page_scroll = 0.0;
                 self.address_focused = true;
                 self.address.clear();
                 self.status = "New tab".into();
@@ -1334,6 +1484,16 @@ impl App {
                         self.refresh_find();
                     }
                     "reader" => self.reader_open = true,
+                    "autofill" => self.autofill_open = true,
+                    "print" => self.print_open = true,
+                    "close-others" => {
+                        self.stash_scroll();
+                        let keep = self.session.active_index();
+                        let n = self.session.close_others(keep);
+                        self.restore_scroll();
+                        self.status = format!("Closed {n} other tab(s) - pinned kept");
+                        self.sync_address();
+                    }
                     "clear" => self.clear_dialog = Some(ClearSelection::default()),
                     "restore" => {
                         if self.session.restore_closed().is_some() {
@@ -1420,8 +1580,52 @@ impl App {
                 self.find_open = false;
                 self.find.clear();
             }
-            Action::ReaderOpen => self.reader_open = true,
+            Action::ReaderOpen => {
+                self.reader_open = true;
+                self.reader_scroll = 0.0;
+            }
             Action::ReaderClose => self.reader_open = false,
+            Action::AutofillClose => self.autofill_open = false,
+            Action::PrintOpen => {
+                self.print_open = true;
+                self.menu_open = false;
+            }
+            Action::PrintClose => self.print_open = false,
+            Action::PrintSavePdf => self.save_pdf(),
+            Action::PrintCycle(what) => match what {
+                "size" => self.print_settings.size = self.print_settings.size.next(),
+                "orientation" => {
+                    self.print_settings.orientation = self.print_settings.orientation.toggled()
+                }
+                "margins" => self.print_settings.margins = self.print_settings.margins.next(),
+                "headers" => {
+                    self.print_settings.headers_footers = !self.print_settings.headers_footers
+                }
+                _ => {}
+            },
+            Action::PrintScale(delta) => self.print_settings.adjust_scale(delta),
+            Action::FindCase => {
+                self.find.case_sensitive = !self.find.case_sensitive;
+                self.refresh_find();
+            }
+            Action::FindWord => {
+                self.find.whole_word = !self.find.whole_word;
+                self.refresh_find();
+            }
+            Action::ReaderAdjust(what) => match what {
+                "font-" => self.reader_prefs.adjust_font(-1.0),
+                "font+" => self.reader_prefs.adjust_font(1.0),
+                "width-" => self.reader_prefs.adjust_width(-40.0),
+                "width+" => self.reader_prefs.adjust_width(40.0),
+                "theme" => self.reader_prefs.theme = self.reader_prefs.theme.next(),
+                _ => {}
+            },
+            Action::ManagerFocus => {
+                self.manager_focused = true;
+                self.address_focused = false;
+            }
+            Action::ZoomStep(delta) => self.apply_zoom_step(delta),
+            Action::ZoomReset => self.apply_zoom_step(0),
             Action::HistoryRemove(url) => {
                 self.history.remove(&url);
                 self.status = "Removed from history".into();
@@ -1583,10 +1787,216 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.menu_open {
         draw_menu(app, text, &mut p, w);
     }
+    if app.autofill_open {
+        draw_autofill_panel(app, text, &mut p, w, h);
+    }
     draw_status(app, text, &mut p, w, h);
     if app.clear_dialog.is_some() {
         draw_clear_dialog(app, text, &mut p, w, h);
     }
+    if app.print_open {
+        draw_print(app, text, &mut p, w, h);
+    }
+}
+
+/// Print preview: sheet preview left, settings right (Edge-like).
+/// Opaque dialog surface in every theme, Glass included.
+fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 140));
+    let rect = Rect::new((w - 920.0) / 2.0, (h - 600.0) / 2.0, 920.0, 600.0);
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    text.draw(p, "Print", rect.x() + 28.0, rect.y() + 42.0, 20.0, t.text);
+    text.draw(
+        p,
+        "Text-extraction print: layout and images are not reproduced. No OS spooler yet - save as PDF, then print the file.",
+        rect.x() + 28.0,
+        rect.y() + 66.0,
+        12.5,
+        t.text_muted,
+    );
+    let (title, paras) = app.print_document();
+    let settings = app.print_settings.clone();
+    let pages = paginate(&settings, &title, &paras);
+    let selected = parse_page_range(&settings.range_text, pages.len());
+    // Preview sheet.
+    let sheet = Rect::new(rect.x() + 28.0, rect.y() + 88.0, 500.0, 452.0);
+    p.fill_rect(sheet, Color::rgb(0x8a, 0x90, 0x9c));
+    let (pw, ph) = settings.page_points();
+    let scale = ((sheet.width() - 48.0) / pw).min((sheet.height() - 48.0) / ph);
+    let page_rect = Rect::new(
+        sheet.center().x - pw * scale / 2.0,
+        sheet.center().y - ph * scale / 2.0,
+        pw * scale,
+        ph * scale,
+    );
+    p.shadow(
+        page_rect,
+        2.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::rgba(0, 0, 0, 90),
+    );
+    p.fill_rect(page_rect, Color::WHITE);
+    let margin = settings.margins.points() * scale;
+    let first = selected
+        .as_ref()
+        .ok()
+        .and_then(|sel| sel.first().copied())
+        .unwrap_or(1);
+    if let Some(page) = pages.get(first - 1) {
+        p.push_clip(page_rect);
+        // True page scale: preview lines fit the sheet exactly
+        // as they will print (small, like a real scaled preview).
+        let body_px = (settings.body_font_pt() * scale).clamp(4.5, 13.0);
+        let mut ly = page_rect.y() + margin + body_px + 6.0;
+        if settings.headers_footers {
+            let head = text.fit(&title, 9.0, page_rect.width() - 2.0 * margin);
+            text.draw(
+                p,
+                &head,
+                page_rect.x() + margin,
+                page_rect.y() + margin - 8.0,
+                9.0,
+                Color::rgb(0x77, 0x7d, 0x88),
+            );
+        }
+        for line in &page.lines {
+            if ly > page_rect.bottom() - margin {
+                break;
+            }
+            if !line.text.is_empty() {
+                let size = if line.heading {
+                    body_px * 1.55
+                } else {
+                    body_px
+                };
+                text.draw(
+                    p,
+                    &line.text,
+                    page_rect.x() + margin,
+                    ly,
+                    size,
+                    Color::rgb(0x1a, 0x1d, 0x24),
+                );
+            }
+            ly += if line.heading {
+                body_px * 2.1
+            } else {
+                body_px * 1.45
+            };
+        }
+        if settings.headers_footers {
+            let foot = format!("Page {first} of {}", pages.len());
+            text.draw(
+                p,
+                &foot,
+                page_rect.x() + margin,
+                page_rect.bottom() - margin + 14.0,
+                9.0,
+                Color::rgb(0x77, 0x7d, 0x88),
+            );
+        }
+        p.pop_clip();
+    }
+    let page_note = match &selected {
+        Ok(sel) => format!("{} page(s) total, {} selected", pages.len(), sel.len()),
+        Err(e) => e.clone(),
+    };
+    text.draw(
+        p,
+        &page_note,
+        rect.x() + 28.0,
+        rect.bottom() - 24.0,
+        12.5,
+        t.text_muted,
+    );
+    // Settings column.
+    let col = Rect::new(rect.x() + 556.0, rect.y() + 88.0, 336.0, 452.0);
+    let rows: [(&str, String, &'static str); 4] = [
+        ("Paper size", settings.size.label().to_string(), "size"),
+        (
+            "Orientation",
+            settings.orientation.label().to_string(),
+            "orientation",
+        ),
+        ("Margins", settings.margins.label().to_string(), "margins"),
+        (
+            "Headers and footers",
+            if settings.headers_footers {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_string(),
+            "headers",
+        ),
+    ];
+    let mut y = col.y();
+    for (label, value, key) in rows {
+        text.draw(p, label, col.x(), y + 16.0, 13.0, t.text_muted);
+        let btn = Rect::new(col.x(), y + 24.0, col.width(), 40.0);
+        button(app, text, p, btn, &value, false, Action::PrintCycle(key));
+        y += 76.0;
+    }
+    text.draw(p, "Scale", col.x(), y + 16.0, 13.0, t.text_muted);
+    let minus = Rect::new(col.x(), y + 24.0, 64.0, 40.0);
+    button(app, text, p, minus, "-", false, Action::PrintScale(-10));
+    text.draw_center(
+        p,
+        &format!("{}%", settings.scale_pct),
+        col.center().x,
+        y + 50.0,
+        15.0,
+        t.text,
+    );
+    let plus = Rect::new(col.right() - 64.0, y + 24.0, 64.0, 40.0);
+    button(app, text, p, plus, "+", false, Action::PrintScale(10));
+    y += 76.0;
+    text.draw(
+        p,
+        "Pages (blank = all, e.g. 1-3, 5)",
+        col.x(),
+        y + 16.0,
+        13.0,
+        t.text_muted,
+    );
+    let range_rect = Rect::new(col.x(), y + 24.0, col.width(), 40.0);
+    p.rounded_rect(range_rect, 10.0, card_fill(app));
+    p.border(range_rect, 10.0, 1.0, t.border);
+    let (range_shown, range_color) = if settings.range_text.is_empty() {
+        ("All pages - type to narrow".to_string(), t.text_faint)
+    } else {
+        (settings.range_text.clone(), t.text)
+    };
+    text.draw(
+        p,
+        &range_shown,
+        range_rect.x() + 14.0,
+        range_rect.center().y + 5.0,
+        14.0,
+        range_color,
+    );
+    let save = Rect::new(col.x(), rect.bottom() - 64.0, 196.0, 44.0);
+    button(
+        app,
+        text,
+        p,
+        save,
+        "Save as PDF",
+        true,
+        Action::PrintSavePdf,
+    );
+    let cancel = Rect::new(col.right() - 124.0, rect.bottom() - 64.0, 124.0, 44.0);
+    button(app, text, p, cancel, "Cancel", false, Action::PrintClose);
 }
 
 fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
@@ -2149,6 +2559,61 @@ fn list_row(
     );
 }
 
+/// Search field shared by history/bookmarks/downloads managers.
+/// Click to focus, type to filter live, Esc to leave.
+fn manager_search(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    col: Rect,
+    y: f32,
+    placeholder: &str,
+    shown: usize,
+    total: usize,
+) -> f32 {
+    let t = app.theme;
+    let rect = Rect::new(col.x(), y, col.width(), 42.0);
+    p.rounded_rect(rect, 10.0, card_fill(app));
+    p.border(
+        rect,
+        10.0,
+        if app.manager_focused { 2.0 } else { 1.0 },
+        if app.manager_focused { CRAB } else { t.border },
+    );
+    icon_search(
+        p,
+        Point::new(rect.x() + 22.0, rect.center().y),
+        8.0,
+        t.text_muted,
+    );
+    let (shown_text, color) = if app.manager_query.is_empty() {
+        (placeholder.to_string(), t.text_faint)
+    } else {
+        (app.manager_query.clone(), t.text)
+    };
+    let fitted = text.fit(&shown_text, 14.0, rect.width() - 220.0);
+    text.draw(
+        p,
+        &fitted,
+        rect.x() + 42.0,
+        rect.center().y + 5.0,
+        14.0,
+        color,
+    );
+    if !app.manager_query.is_empty() {
+        text.draw_right(
+            p,
+            &format!("{shown} of {total}"),
+            rect.right() - 16.0,
+            rect.center().y + 5.0,
+            12.5,
+            t.text_muted,
+        );
+    }
+    hit(app, rect, Action::ManagerFocus);
+    y + 58.0
+}
+
 fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
@@ -2170,7 +2635,31 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         false,
         Action::ClearOpen,
     );
-    if app.history.is_empty() {
+    let total = app.history.len();
+    let filtered: Vec<(String, String, u32, u64)> = app
+        .history
+        .search(&app.manager_query.clone())
+        .iter()
+        .map(|e| {
+            (
+                e.title.clone(),
+                e.url.clone(),
+                e.visit_count,
+                e.last_visited,
+            )
+        })
+        .collect();
+    y = manager_search(
+        app,
+        text,
+        p,
+        col,
+        y,
+        "Search history by title or address",
+        filtered.len(),
+        total,
+    );
+    if filtered.is_empty() {
         let rect = Rect::new(col.x(), y, col.width(), 120.0);
         card(p, app, rect);
         icon_clock(
@@ -2179,17 +2668,15 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             14.0,
             t.text_faint,
         );
+        let (head, sub) = if total == 0 {
+            ("No history yet", "Pages you open will appear here.")
+        } else {
+            ("No matches", "Try a different search.")
+        };
+        text.draw_center(p, head, rect.center().x, rect.y() + 82.0, 15.0, t.text);
         text.draw_center(
             p,
-            "No history yet",
-            rect.center().x,
-            rect.y() + 82.0,
-            15.0,
-            t.text,
-        );
-        text.draw_center(
-            p,
-            "Pages you open will appear here.",
+            sub,
             rect.center().x,
             rect.y() + 102.0,
             13.0,
@@ -2197,17 +2684,35 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         return;
     }
-    let rows: Vec<(String, String, u32)> = app
-        .history
-        .entries()
-        .iter()
-        .take(9)
-        .map(|e| (e.title.clone(), e.url.clone(), e.visit_count))
-        .collect();
-    let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
+    let now = now_secs();
+    let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
+    let rows: Vec<(String, String, u32, u64)> = filtered.into_iter().take(max_rows).collect();
+    // Day-group headers (Today / Yesterday / Earlier, UTC days).
+    let mut groups = 0usize;
+    let mut last_label = "";
+    for (_, _, _, visited) in &rows {
+        let label = history_day_label(*visited, now);
+        if label != last_label {
+            groups += 1;
+            last_label = label;
+        }
+    }
+    let list = Rect::new(
+        col.x(),
+        y,
+        col.width(),
+        rows.len() as f32 * 56.0 + groups as f32 * 30.0 + 12.0,
+    );
     card(p, app, list);
     y += 6.0;
-    for (title, url, visits) in rows {
+    let mut last_label = "";
+    for (title, url, visits, visited) in rows {
+        let label = history_day_label(visited, now);
+        if label != last_label {
+            text.draw(p, label, col.x() + 18.0, y + 20.0, 12.5, t.text_muted);
+            y += 30.0;
+            last_label = label;
+        }
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let meta = if visits == 1 {
             "1 visit".to_string()
@@ -2234,7 +2739,24 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         "Bookmarks",
         "Star a page to save it. Import/export uses the standard Netscape HTML format.",
     );
-    if app.bookmarks.is_empty() {
+    let total = app.bookmarks.len();
+    let filtered: Vec<(u64, String, String, String)> = app
+        .bookmarks
+        .search(&app.manager_query.clone())
+        .iter()
+        .map(|b| (b.id, b.title.clone(), b.url.clone(), b.folder.clone()))
+        .collect();
+    y = manager_search(
+        app,
+        text,
+        p,
+        col,
+        y,
+        "Search bookmarks by title, address or folder",
+        filtered.len(),
+        total,
+    );
+    if filtered.is_empty() {
         let rect = Rect::new(col.x(), y, col.width(), 120.0);
         card(p, app, rect);
         icon_star(
@@ -2246,7 +2768,11 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         );
         text.draw_center(
             p,
-            "No bookmarks yet",
+            if total == 0 {
+                "No bookmarks yet"
+            } else {
+                "No matches"
+            },
             rect.center().x,
             rect.y() + 82.0,
             15.0,
@@ -2254,13 +2780,8 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         );
         return;
     }
-    let rows: Vec<(u64, String, String, String)> = app
-        .bookmarks
-        .items()
-        .iter()
-        .take(9)
-        .map(|b| (b.id, b.title.clone(), b.url.clone(), b.folder.clone()))
-        .collect();
+    let max_rows = (((content.bottom() - y - 24.0) / 56.0) as usize).clamp(1, 12);
+    let rows: Vec<(u64, String, String, String)> = filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
     card(p, app, list);
     y += 6.0;
@@ -2289,7 +2810,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         "Downloads",
-        "Download state is tracked here; file transfer arrives with the engine's network stack.",
+        "Downloads and saved PDFs are tracked here. Pause, resume or cancel from the list.",
     );
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
     button(
@@ -2301,30 +2822,11 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         false,
         Action::ClearFinishedDownloads,
     );
-    if app.downloads.is_empty() {
-        let rect = Rect::new(col.x(), y, col.width(), 120.0);
-        card(p, app, rect);
-        icon_download(
-            p,
-            Point::new(rect.center().x, rect.y() + 42.0),
-            14.0,
-            t.text_faint,
-        );
-        text.draw_center(
-            p,
-            "No downloads yet",
-            rect.center().x,
-            rect.y() + 82.0,
-            15.0,
-            t.text,
-        );
-        return;
-    }
-    let rows: Vec<(u64, String, String, DownloadState, Option<f32>, String)> = app
+    let total = app.downloads.len();
+    let filtered: Vec<(u64, String, String, DownloadState, Option<f32>, String)> = app
         .downloads
-        .items()
+        .search(&app.manager_query.clone())
         .iter()
-        .take(7)
         .map(|d| {
             (
                 d.id,
@@ -2336,6 +2838,42 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             )
         })
         .collect();
+    y = manager_search(
+        app,
+        text,
+        p,
+        col,
+        y,
+        "Search downloads by name or source",
+        filtered.len(),
+        total,
+    );
+    if filtered.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 120.0);
+        card(p, app, rect);
+        icon_download(
+            p,
+            Point::new(rect.center().x, rect.y() + 42.0),
+            14.0,
+            t.text_faint,
+        );
+        text.draw_center(
+            p,
+            if total == 0 {
+                "No downloads yet"
+            } else {
+                "No matches"
+            },
+            rect.center().x,
+            rect.y() + 82.0,
+            15.0,
+            t.text,
+        );
+        return;
+    }
+    let max_rows = (((content.bottom() - y - 24.0) / 72.0) as usize).clamp(1, 9);
+    let rows: Vec<(u64, String, String, DownloadState, Option<f32>, String)> =
+        filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 72.0 + 12.0);
     card(p, app, list);
     y += 6.0;
@@ -3257,13 +3795,27 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     // Opaque overlay card even in Glass (dialog rule).
     p.fill_rect(content, Color::rgba(8, 14, 26, 120));
-    let col = column(content, 780.0);
+    let prefs = app.reader_prefs;
+    let col = column(content, (prefs.column_px + 160.0).min(980.0));
     let rect = Rect::new(
         col.x(),
         content.y() + 24.0,
         col.width(),
         content.height() - 48.0,
     );
+    let (reader_bg, reader_fg, reader_muted) = match prefs.theme {
+        ReaderTheme::Paper => (t.dialog_surface(), t.text, t.text_muted),
+        ReaderTheme::Sepia => (
+            Color::rgb(0xf4, 0xec, 0xd8),
+            Color::rgb(0x43, 0x34, 0x22),
+            Color::rgb(0x7a, 0x6a, 0x52),
+        ),
+        ReaderTheme::Dark => (
+            Color::rgb(0x1c, 0x1f, 0x26),
+            Color::rgb(0xe8, 0xe6, 0xe1),
+            Color::rgb(0xa8, 0xad, 0xb8),
+        ),
+    };
     p.shadow(
         rect,
         16.0,
@@ -3271,7 +3823,7 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         18.0,
         Color::rgba(5, 10, 20, 90),
     );
-    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.rounded_rect(rect, 16.0, reader_bg);
     p.border(rect, 16.0, 1.0, t.border);
     // Reader fallback: from the loaded page when there is one,
     // otherwise the labeled sample article.
@@ -3297,7 +3849,7 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         rect.x() + 54.0,
         rect.y() + 41.0,
         15.0,
-        t.text,
+        reader_fg,
     );
     let meta = format!(
         "{}  ·  {} words  ·  {} min read  ·  extraction, not full layout",
@@ -3311,8 +3863,22 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         rect.x() + 54.0,
         rect.y() + 62.0,
         12.0,
-        t.text_faint,
+        reader_muted,
     );
+    // Reader toolbar: text size, column width, paper theme.
+    let tools: [(&str, &'static str, f32); 5] = [
+        ("A-", "font-", 52.0),
+        ("A+", "font+", 52.0),
+        ("Narrower", "width-", 96.0),
+        ("Wider", "width+", 76.0),
+        (prefs.theme.label(), "theme", 84.0),
+    ];
+    let mut tx = rect.x() + 54.0;
+    for (label, key, width) in tools {
+        let btn = Rect::new(tx, rect.y() + 74.0, width, 34.0);
+        button(app, text, p, btn, label, false, Action::ReaderAdjust(key));
+        tx += width + 10.0;
+    }
     let close = Rect::new(rect.right() - 48.0, rect.y() + 18.0, 32.0, 32.0);
     if close.contains(app.hover) {
         p.rounded_rect(close, 8.0, t.surface_hover);
@@ -3320,31 +3886,33 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     icon_x(p, close.center(), 6.0, t.text_muted);
     hit(app, close, Action::ReaderClose);
 
+    let inner_w = prefs.column_px.min(rect.width() - 96.0);
     let inner = Rect::new(
-        rect.x() + 64.0,
-        rect.y() + 92.0,
-        rect.width() - 128.0,
-        rect.height() - 120.0,
+        rect.center().x - inner_w / 2.0,
+        rect.y() + 122.0,
+        inner_w,
+        rect.height() - 150.0,
     );
     p.push_clip(inner);
-    let mut y = inner.y() + 26.0;
+    let mut y = inner.y() + 26.0 - app.reader_scroll;
     let heading = if title.is_empty() {
         "Reader view"
     } else {
         &title
     };
-    for line in text.wrap(heading, 25.0, inner.width()) {
-        text.draw(p, &line, inner.x(), y, 25.0, t.text);
-        y += 32.0;
+    let head_size = prefs.font_px * 1.6;
+    for line in text.wrap(heading, head_size, inner.width()) {
+        text.draw(p, &line, inner.x(), y, head_size, reader_fg);
+        y += head_size * 1.3;
     }
     y += 10.0;
     for para in paragraphs.iter() {
         if para == &title {
             continue;
         }
-        for line in text.wrap(para, 15.5, inner.width()) {
-            text.draw(p, &line, inner.x(), y, 15.5, t.text);
-            y += 24.0;
+        for line in text.wrap(para, prefs.font_px, inner.width()) {
+            text.draw(p, &line, inner.x(), y, prefs.font_px, reader_fg);
+            y += prefs.font_px * 1.55;
         }
         y += 14.0;
     }
@@ -3353,7 +3921,7 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
 
 fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let rect = Rect::new(w - 452.0, chrome_h() + 12.0, 436.0, 48.0);
+    let rect = Rect::new(w - 564.0, chrome_h() + 12.0, 548.0, 48.0);
     p.shadow(
         rect,
         12.0,
@@ -3393,6 +3961,36 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             12.5,
             t.text_muted,
         );
+    }
+    // Match-case / whole-word toggle chips.
+    for (i, (label, on, action)) in [
+        ("Aa", app.find.case_sensitive, Action::FindCase),
+        ("Word", app.find.whole_word, Action::FindWord),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chip = Rect::new(
+            rect.right() - 108.0 - (2 - i) as f32 * 58.0,
+            rect.center().y - 15.0,
+            52.0,
+            30.0,
+        );
+        if on {
+            p.rounded_rect(chip, 8.0, CRAB);
+        } else if chip.contains(app.hover) {
+            p.rounded_rect(chip, 8.0, t.surface_hover);
+        }
+        p.border(chip, 8.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            label,
+            chip.center().x,
+            chip.center().y + 4.5,
+            12.5,
+            if on { Color::WHITE } else { t.text_muted },
+        );
+        hit(app, chip, action);
     }
     let prev = Rect::new(rect.right() - 108.0, rect.center().y - 15.0, 30.0, 30.0);
     let next = Rect::new(rect.right() - 74.0, rect.center().y - 15.0, 30.0, 30.0);
@@ -3437,13 +4035,16 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let items: [(&str, &str, &str); 8] = [
+    let items: [(&str, &str, &str); 11] = [
         ("history", "History", "Ctrl+H"),
         ("bookmarks", "Bookmarks", "Ctrl+D"),
         ("downloads", "Downloads", "Ctrl+J"),
         ("find", "Find in page", "Ctrl+F"),
         ("reader", "Reader view", ""),
+        ("autofill", "Autofill profile", ""),
+        ("print", "Print / Save as PDF", "Ctrl+P"),
         ("restore", "Restore closed tab", "Ctrl+Shift+T"),
+        ("close-others", "Close other tabs", ""),
         ("clear", "Clear browsing data", ""),
         ("settings", "Settings", ""),
     ];
@@ -3451,7 +4052,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         w - 272.0,
         tab_bar_h() + toolbar_h() - 4.0,
         256.0,
-        items.len() as f32 * 38.0 + 16.0,
+        items.len() as f32 * 38.0 + 16.0 + 46.0,
     );
     p.shadow(
         rect,
@@ -3479,6 +4080,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             "downloads" => icon_download(p, c, 8.0, t.text_muted),
             "find" => icon_search(p, c, 8.0, t.text_muted),
             "reader" => icon_book(p, c, 8.0, t.text_muted),
+            "autofill" => icon_shield(p, c, 8.0, t.text_muted),
             "restore" => icon_reload(p, c, 8.0, t.text_muted),
             "clear" => icon_shield(p, c, 8.0, t.text_muted),
             _ => icon_globe(p, c, 8.0, t.text_muted),
@@ -3496,6 +4098,91 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         }
         hit(app, row, Action::MenuItem(key));
     }
+    // Zoom row: per-site memory, standard ladder.
+    let zy = rect.y() + 8.0 + items.len() as f32 * 38.0 + 4.0;
+    p.fill_rect(
+        Rect::new(rect.x() + 12.0, zy - 2.0, rect.width() - 24.0, 1.0),
+        t.border,
+    );
+    text.draw(p, "Zoom", rect.x() + 18.0, zy + 26.0, 13.5, t.text);
+    let minus = Rect::new(rect.right() - 148.0, zy + 4.0, 36.0, 32.0);
+    button(app, text, p, minus, "-", false, Action::ZoomStep(-1));
+    text.draw_center(
+        p,
+        &app.session.active().zoom_label(),
+        rect.right() - 88.0,
+        zy + 26.0,
+        13.5,
+        t.text,
+    );
+    let plus = Rect::new(rect.right() - 64.0, zy + 4.0, 36.0, 32.0);
+    button(app, text, p, plus, "+", false, Action::ZoomStep(1));
+    // Clicking the percentage resets to 100%.
+    let reset = Rect::new(rect.right() - 110.0, zy + 4.0, 44.0, 32.0);
+    hit(app, reset, Action::ZoomReset);
+}
+
+fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    // Dim the page so the panel reads as a modal sheet; the card
+    // itself is opaque in every theme, Glass included.
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
+    let rect = Rect::new(w - 462.0, chrome_h() + 18.0, 430.0, (h - chrome_h() - 64.0).min(584.0));
+    p.shadow(rect, 16.0, Point::new(0.0, 6.0), 22.0, Color::rgba(5, 10, 20, 110));
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    // Navy identity band (suite chrome), clipped to the card top.
+    p.push_clip(Rect::new(rect.x(), rect.y(), rect.width(), 84.0));
+    p.rounded_rect(Rect::new(rect.x(), rect.y(), rect.width(), 100.0), 16.0, NAVY);
+    p.pop_clip();
+    p.fill_rect(Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0), CRAB);
+    draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
+    text.draw(p, "Autofill profile", rect.x() + 66.0, rect.y() + 38.0, 19.0, Color::rgb(0xe8, 0xef, 0xf7));
+    let preview = text.fit(&app.autofill.masked_preview(), 12.5, rect.width() - 96.0);
+    text.draw(p, &preview, rect.x() + 66.0, rect.y() + 60.0, 12.5, Color::rgb(0xa8, 0xbd, 0xd6));
+    text.draw(p, "FILLED ONLY WHEN YOU CONFIRM", rect.x() + 28.0, rect.y() + 116.0, 11.0, CRAB);
+    let a = &app.autofill;
+    let rows: [(&str, &str); 6] = [
+        ("Name", if a.full_name().is_empty() { "Not saved" } else { "" }),
+        ("Email", &a.email),
+        ("Phone", &a.phone),
+        ("Street", &a.street),
+        ("City / postal", &a.city),
+        ("Country", &a.country),
+    ];
+    let name = a.full_name();
+    let city_postal = if a.city.is_empty() { String::new() } else { format!("{} {}", a.city, a.postal_code).trim().to_string() };
+    let values: [&str; 6] = [&name, &a.email, &a.phone, &a.street, &city_postal, &a.country];
+    for (i, (label, _)) in rows.iter().enumerate() {
+        let row = Rect::new(rect.x() + 20.0, rect.y() + 128.0 + i as f32 * 44.0, rect.width() - 40.0, 44.0);
+        if i % 2 == 0 {
+            p.rounded_rect(row, 9.0, t.surface_hover);
+        }
+        // Status dot: green when a value is saved, faint otherwise.
+        let saved = !values[i].trim().is_empty();
+        p.circle(Point::new(row.x() + 16.0, row.center().y), 4.5, if saved { GREEN } else { t.text_faint });
+        text.draw(p, label, row.x() + 32.0, row.center().y + 4.5, 13.0, t.text_muted);
+        let shown = if saved { values[i] } else { "Not saved" };
+        let shown = text.fit(shown, 13.5, 210.0);
+        text.draw_right(p, &shown, row.right() - 14.0, row.center().y + 4.5, 13.5, if saved { t.text } else { t.text_faint });
+    }
+    let never_y = rect.y() + 128.0 + 6.0 * 44.0 + 16.0;
+    text.draw(p, "NEVER STORED OR FILLED", rect.x() + 28.0, never_y, 11.0, CRAB);
+    let never = ["Passwords", "One-time codes", "Payment cards"];
+    for (i, label) in never.iter().enumerate() {
+        let x = rect.x() + 28.0 + i as f32 * 132.0;
+        let chip = Rect::new(x, never_y + 12.0, 124.0, 34.0);
+        p.rounded_rect(chip, 17.0, t.control);
+        p.border(chip, 17.0, 1.0, t.border);
+        icon_shield(p, Point::new(chip.x() + 18.0, chip.center().y), 7.0, CRAB);
+        let label = text.fit(label, 11.5, 88.0);
+        text.draw(p, &label, chip.x() + 30.0, chip.center().y + 4.0, 11.5, t.text);
+    }
+    let note_y = never_y + 64.0;
+    text.draw(p, "No credential vault yet, so Crabby cannot fill secrets.", rect.x() + 28.0, note_y, 12.5, t.text_muted);
+    text.draw(p, "Nothing is filled on plaintext http pages or hidden fields.", rect.x() + 28.0, note_y + 19.0, 12.5, t.text_muted);
+    let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
+    button(app, text, p, done, "Done", true, Action::AutofillClose);
 }
 
 fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -3622,11 +4309,11 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|autofill|print|historysearch]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
-      Alt+Left/Right back/forward, Ctrl +/-/0 zoom, F5 reload.\n";
+      Alt+Left/Right back/forward, Ctrl +/-/0 zoom (per-site), Ctrl+P print/PDF, F5 reload.\n";
 
 fn parse_theme(s: &str) -> Option<ThemeKind> {
     match s.to_ascii_lowercase().as_str() {
@@ -3697,6 +4384,19 @@ fn apply_page(app: &mut App, page: &str) {
         "reader" => {
             app.load_demo_page();
             app.reader_open = true;
+        }
+        "autofill" => {
+            app.load_demo_page();
+            app.autofill_open = true;
+        }
+        "print" => {
+            app.load_demo_page();
+            app.print_open = true;
+        }
+        "historysearch" => {
+            app.navigate_input(InternalPage::History.url());
+            app.manager_query = "crab".into();
+            app.manager_focused = true;
         }
         _ => {}
     }
@@ -3808,7 +4508,10 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                if app.page_for_current().is_some() && !app.reader_open {
+                if app.reader_open {
+                    app.reader_scroll = (app.reader_scroll + delta_y * 48.0).max(0.0);
+                    dirty = true;
+                } else if app.page_for_current().is_some() {
                     app.page_scroll = (app.page_scroll + delta_y * 48.0).max(0.0);
                     dirty = true;
                 }
@@ -3846,7 +4549,10 @@ fn main() {
                         .map(|(_, a)| a.clone());
                     match action {
                         Some(action) => {
-                            let was_menu = matches!(action, Action::MenuToggle);
+                            let was_menu = matches!(
+                                action,
+                                Action::MenuToggle | Action::ZoomStep(_) | Action::ZoomReset
+                            );
                             app.apply(action);
                             if !was_menu && app.menu_open {
                                 // Clicking elsewhere closes the menu.
@@ -3866,7 +4572,15 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if app.address_focused {
+                if app.print_open {
+                    for c in s.chars() {
+                        if c.is_ascii_digit() || matches!(c, '-' | ',' | ' ') {
+                            app.print_settings.range_text.push(c);
+                        }
+                    }
+                } else if app.manager_focused {
+                    app.manager_query.push_str(&s);
+                } else if app.address_focused {
                     app.address.push_str(&s);
                 } else if let Some(control) = app.focused_control() {
                     if control.kind.is_text_entry() && !control.disabled {
@@ -3891,7 +4605,13 @@ fn main() {
                 let primary = modifiers.primary();
                 match key {
                     Key::Escape => {
-                        if app.clear_dialog.is_some() {
+                        if app.autofill_open {
+                            app.autofill_open = false;
+                        } else if app.print_open {
+                            app.print_open = false;
+                        } else if app.manager_focused {
+                            app.manager_focused = false;
+                        } else if app.clear_dialog.is_some() {
                             app.clear_dialog = None;
                         } else if app.menu_open {
                             app.menu_open = false;
@@ -3921,7 +4641,11 @@ fn main() {
                         }
                     }
                     Key::Backspace => {
-                        if app.address_focused {
+                        if app.print_open {
+                            app.print_settings.range_text.pop();
+                        } else if app.manager_focused {
+                            app.manager_query.pop();
+                        } else if app.address_focused {
                             app.address.pop();
                         } else if let Some(control) = app.focused_control() {
                             if control.kind.is_text_entry() {
@@ -3945,7 +4669,9 @@ fn main() {
                         app.page_scroll = (app.page_scroll - 56.0).max(0.0)
                     }
                     Key::Tab if primary => {
+                        app.stash_scroll();
                         app.session.cycle(if modifiers.shift { -1 } else { 1 });
+                        app.restore_scroll();
                         app.sync_address();
                     }
                     Key::Left if modifiers.alt => app.go(-1),
@@ -3966,11 +4692,14 @@ fn main() {
                         'h' => app.navigate_input(InternalPage::History.url()),
                         'j' => app.navigate_input(InternalPage::Downloads.url()),
                         'r' => app.apply(Action::Reload),
-                        '=' | '+' => app.session.active_mut().zoom_in(),
-                        '-' => app.session.active_mut().zoom_out(),
-                        '0' => app.session.active_mut().set_zoom(1.0),
+                        'p' => app.apply(Action::PrintOpen),
+                        '=' | '+' => app.apply_zoom_step(1),
+                        '-' => app.apply_zoom_step(-1),
+                        '0' => app.apply_zoom_step(0),
                         '1'..='9' => {
+                            app.stash_scroll();
                             app.session.activate(c as usize - '1' as usize);
+                            app.restore_scroll();
                             app.sync_address();
                         }
                         _ => dirty = false,

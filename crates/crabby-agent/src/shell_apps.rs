@@ -21,10 +21,11 @@
 //! Sealed facades stay sealed: firewall requests return a plan
 //! and execute nothing, recovery execute/restore/reset/write are
 //! not registered at all, diskmgr destructive kinds are refused
-//! by the facade, eventviewer system-log clearing always
-//! refuses, and there is deliberately **no** lock/login adapter:
-//! no `lock.*` or `login.*` action (in particular no unlock or
-//! login verb) exists in this registry.
+//! by the facade, and eventviewer system-log clearing always
+//! refuses. Auth/login/lock live in [`crate::auth_status`]:
+//! read-only status/catalog/policy only, with unlock, sign-in
+//! and credential verbs registered `available: false` so they
+//! can never be granted or confirmed into existence.
 //!
 //! State honesty: system tools read the live machine where their
 //! facade does (device/service/disk/firewall/event/security/
@@ -4109,7 +4110,10 @@ mod tests {
     }
 
     #[test]
-    fn no_lock_or_login_verb_anywhere() {
+    fn shell_subset_has_no_lock_or_login_verb() {
+        // Auth/login/lock adapters live in crate::auth_status
+        // (read-only status; control verbs unavailable there).
+        // This shell subset must not grow its own copies.
         let registry = registry_with("*");
         let ids: Vec<String> = registry
             .descriptors()
@@ -4120,7 +4124,7 @@ mod tests {
             let lower = id.to_ascii_lowercase();
             assert!(
                 !lower.starts_with("lock.") && !lower.starts_with("login."),
-                "lock/login must not be registered: {id}"
+                "lock/login must not be registered by shell_apps: {id}"
             );
             for verb in ["unlock", "login", "submit_credential", "switch_user"] {
                 assert!(

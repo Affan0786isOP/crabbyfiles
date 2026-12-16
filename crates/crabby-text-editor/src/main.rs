@@ -6,14 +6,16 @@
 //! Markdown/Shell/C/C++/Go/HTML/CSS/YAML), find & replace with case /
 //! whole-word toggles and match highlighting, undo/redo with typing
 //! coalescing, auto-indent, comment toggle, duplicate/delete line,
-//! mouse selection + double-click word select, clipboard, light/dark
-//! themes, per-tab scroll state.
+//! mouse selection + double-click word select, clipboard,
+//! light/dark/glass themes, per-tab scroll state, a lexical outline
+//! sidebar (click a symbol to jump) and a minimap strip (click or
+//! drag to scroll). Outline is line-shape based, not a parser.
 //!
 //! Usage: crabby-text-editor [FILE...]
 //! Env hooks for screenshots/tests:
 //!   CRABBY_EDIT_RENDER=/path/out.ppm  headless render, then exit
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
-//!   CRABBY_EDIT_THEME=light|dark      initial theme (default dark)
+//!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
-use crabby_text_editor::{highlight, Editor, Language, TokenKind};
+use crabby_text_editor::{highlight, Editor, Language, MinimapKind, TokenKind};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -108,6 +110,7 @@ enum Focus {
     Find,
     Replace,
     Path,
+    Goto,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +138,8 @@ enum Action {
     ToggleCase,
     ToggleWord,
     CloseFind,
+    Goto,
+    Outline,
 }
 
 struct App {
@@ -149,25 +154,26 @@ struct App {
     whole_word: bool,
     path_mode: Option<PathMode>,
     path_text: String,
+    goto_open: bool,
+    goto_text: String,
     status: String,
     font_size: f32,
     pending_close: Option<usize>,
     pending_quit: bool,
     dragging: bool,
+    outline_open: bool,
+    outline_scroll: usize,
+    minimap_drag: bool,
     last_click: Option<(Instant, usize)>,
     hover: Point,
 }
 
 impl App {
-    fn new(dark: bool) -> App {
+    fn new(kind: ThemeKind) -> App {
         App {
             editor: Editor::new(),
-            theme: if dark {
-                suite::theme_for(ThemeKind::Dark)
-            } else {
-                suite::theme_for(ThemeKind::Light)
-            },
-            dark,
+            theme: suite::theme_for(kind),
+            dark: kind != ThemeKind::Light,
             focus: Focus::Editor,
             find_open: false,
             find_query: String::new(),
@@ -176,11 +182,16 @@ impl App {
             whole_word: false,
             path_mode: None,
             path_text: String::new(),
+            goto_open: false,
+            goto_text: String::new(),
             status: "Ready".into(),
             font_size: 14.0,
             pending_close: None,
             pending_quit: false,
             dragging: false,
+            outline_open: true,
+            outline_scroll: 0,
+            minimap_drag: false,
             last_click: None,
             hover: Point::ZERO,
         }
@@ -263,6 +274,23 @@ impl App {
         }
     }
 
+    fn submit_goto(&mut self) {
+        let raw = self.goto_text.clone();
+        match crabby_text_editor::Document::parse_goto(&raw) {
+            Some((line, col)) => {
+                let (l, c) = self.editor.doc_mut().goto_line_col(line, col);
+                self.status = format!("Line {}, column {}", l + 1, c + 1);
+                self.goto_open = false;
+                self.focus = Focus::Editor;
+            }
+            None => {
+                self.status = format!(
+                    "Go to line: \u{201c}{raw}\u{201d} is not a line number (try 42 or 42:7)"
+                );
+            }
+        }
+    }
+
     fn request_close(&mut self, idx: usize) -> bool {
         if self.editor.tabs[idx].dirty && self.pending_close != Some(idx) {
             self.pending_close = Some(idx);
@@ -314,18 +342,30 @@ impl App {
             }
             Action::Duplicate => self.editor.doc_mut().duplicate_line(),
             Action::Theme => {
-                self.dark = !self.dark;
-                self.theme = if self.dark {
-                    suite::theme_for(ThemeKind::Dark)
-                } else {
-                    suite::theme_for(ThemeKind::Light)
+                let next = match self.theme.kind {
+                    ThemeKind::Light => ThemeKind::Dark,
+                    ThemeKind::Dark => ThemeKind::Glass,
+                    ThemeKind::Glass => ThemeKind::Light,
                 };
-                self.status = if self.dark {
-                    "Dark theme"
-                } else {
-                    "Light theme"
+                self.theme = suite::theme_for(next);
+                self.dark = next != ThemeKind::Light;
+                self.status = match next {
+                    ThemeKind::Light => "Light theme",
+                    ThemeKind::Dark => "Dark theme",
+                    ThemeKind::Glass => "Glass theme",
                 }
                 .into();
+            }
+            Action::Outline => {
+                self.outline_open = !self.outline_open;
+                self.status = if self.outline_open {
+                    format!(
+                        "Outline: {} symbols (lexical)",
+                        self.editor.doc().outline().len()
+                    )
+                } else {
+                    "Outline hidden".into()
+                };
             }
             Action::FontDown => self.font_size = (self.font_size - 1.0).max(10.0),
             Action::FontUp => self.font_size = (self.font_size + 1.0).min(28.0),
@@ -366,6 +406,16 @@ impl App {
                 self.find_open = false;
                 self.focus = Focus::Editor;
             }
+            Action::Goto => {
+                self.goto_open = true;
+                let (line, _) = self.editor.doc().line_col(self.editor.doc().cursor);
+                self.goto_text = format!("{}", line + 1);
+                self.focus = Focus::Goto;
+                self.status = format!(
+                    "Go to line (1\u{2013}{}) \u{2014} type a line, or line:column, Enter to jump",
+                    self.editor.doc().line_count()
+                );
+            }
         }
     }
 }
@@ -395,14 +445,53 @@ fn status_h() -> f32 {
     27.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
 }
 
-fn editor_rect(w: f32, h: f32) -> Rect {
+const OUTLINE_W: f32 = 252.0;
+const MINIMAP_W: f32 = 76.0;
+fn outline_w(app: &App, w: f32) -> f32 {
+    if app.outline_open && w > 860.0 {
+        OUTLINE_W
+    } else {
+        0.0
+    }
+}
+fn minimap_w(w: f32) -> f32 {
+    if w > 720.0 {
+        MINIMAP_W
+    } else {
+        0.0
+    }
+}
+fn editor_rect(app: &App, w: f32, h: f32) -> Rect {
     Rect::new(
         0.0,
         tab_h() + tool_h(),
-        w,
+        (w - outline_w(app, w) - minimap_w(w)).max(0.0),
         (h - tab_h() - tool_h() - status_h()).max(0.0),
     )
 }
+fn outline_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
+    let ow = outline_w(app, w);
+    if ow == 0.0 {
+        return None;
+    }
+    let area = editor_rect(app, w, h);
+    Some(Rect::new(area.right(), area.y(), ow, area.height()))
+}
+fn minimap_rect(app: &App, w: f32, h: f32) -> Option<Rect> {
+    let mw = minimap_w(w);
+    if mw == 0.0 {
+        return None;
+    }
+    let area = editor_rect(app, w, h);
+    Some(Rect::new(
+        area.right() + outline_w(app, w),
+        area.y(),
+        mw,
+        area.height(),
+    ))
+}
+const OUTLINE_ROW_H: f32 = 30.0;
+const OUTLINE_HEAD_H: f32 = 52.0;
 
 fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
     let n = app.editor.tabs.len().max(1);
@@ -414,7 +503,7 @@ fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
 }
 
 fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
-    let items: [(Action, &str, f32); 7] = [
+    let items: [(Action, &str, f32); 9] = [
         (Action::New, "New", 52.0),
         (Action::Open, "Open", 58.0),
         (Action::Save, "Save", 54.0),
@@ -422,6 +511,8 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
         (Action::Replace, "Replace", 72.0),
         (Action::Comment, "Comment", 78.0),
         (Action::Duplicate, "Duplicate line", 108.0),
+        (Action::Goto, "Go to line", 84.0),
+        (Action::Outline, "Outline", 72.0),
     ];
     let mut out = Vec::new();
     let mut x = 10.0;
@@ -646,15 +737,21 @@ fn draw(
     // ---- toolbar
     p.fill_rect(Rect::new(0.0, tab_h(), w, tool_h()), t.surface);
     p.fill_rect(Rect::new(0.0, tab_h() + tool_h() - 1.0, w, 1.0), t.border);
-    for (rect, _action, label) in toolbar_buttons(w) {
+    for (rect, action, label) in toolbar_buttons(w) {
         let hovered = rect.contains(app.hover);
+        let toggled = action == Action::Outline && app.outline_open;
         suite::button_surface(
             &mut p,
             rect,
-            suite::Btn::Normal,
+            if toggled {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
             &suite::palette(t.kind),
             suite::BtnState {
                 hover: hovered,
+                focused: toggled,
                 ..Default::default()
             },
         );
@@ -665,12 +762,12 @@ fn draw(
             rect.center().x - lw / 2.0,
             rect.center().y + 4.5,
             12.5,
-            t.text,
+            if toggled { Color::WHITE } else { t.text },
         );
     }
 
     // ---- editor area
-    let area = editor_rect(w, h);
+    let area = editor_rect(app, w, h);
     p.fill_rect(area, t.content);
     let doc = app.editor.doc();
     let lh = app.line_height();
@@ -835,7 +932,12 @@ fn draw(
     // Scrollbar.
     let total = doc.line_count();
     if total > visible {
-        let track = Rect::new(w - 10.0, area.y() + 4.0, 6.0, area.height() - 8.0);
+        let track = Rect::new(
+            area.right() - 10.0,
+            area.y() + 4.0,
+            6.0,
+            area.height() - 8.0,
+        );
         let thumb_h = (track.height() * visible as f32 / total as f32).max(28.0);
         let max_scroll = (total - visible).max(1) as f32;
         let thumb_y = track.y() + (track.height() - thumb_h) * (first as f32 / max_scroll).min(1.0);
@@ -849,7 +951,7 @@ fn draw(
 
     // ---- find / replace card
     if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(w);
+        let (card, find_f, repl_f, buttons) = find_layout(area.right());
         p.shadow(
             card,
             10.0,
@@ -1007,6 +1109,257 @@ fn draw(
         }
     }
 
+    // ---- go-to-line card
+    if app.goto_open {
+        let cw = 380.0f32.min(w - 24.0);
+        let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 76.0);
+        let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.dialog_surface());
+        p.border(card, 10.0, 1.0, t.border);
+        ui_text.draw(
+            &mut p,
+            &format!(
+                "Go to line (1\u{2013}{}) \u{2014} line or line:column, Enter to jump, Esc to cancel",
+                doc.line_count()
+            ),
+            card.x() + 14.0,
+            card.y() + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        ui_text.draw(
+            &mut p,
+            &app.goto_text,
+            field.x() + 10.0,
+            field.center().y + 4.5,
+            13.5,
+            t.text,
+        );
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&app.goto_text, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+    }
+
+    // ---- outline sidebar (lexical symbols, click to jump)
+    if let Some(panel) = outline_rect(app, w, h) {
+        p.fill_rect(panel, t.surface);
+        p.fill_rect(
+            Rect::new(panel.x(), panel.y(), 1.0, panel.height()),
+            t.border,
+        );
+        ui_text.draw(
+            &mut p,
+            "OUTLINE",
+            panel.x() + 16.0,
+            panel.y() + 24.0,
+            12.0,
+            t.text_muted,
+        );
+        let items = doc.outline();
+        let count = format!("{} symbols", items.len());
+        let cw = ui_text.width(&count, 11.5);
+        ui_text.draw(
+            &mut p,
+            &count,
+            panel.right() - cw - 14.0,
+            panel.y() + 24.0,
+            11.5,
+            t.text_faint,
+        );
+        ui_text.draw(
+            &mut p,
+            "lexical · click to jump",
+            panel.x() + 16.0,
+            panel.y() + 42.0,
+            11.0,
+            t.text_faint,
+        );
+        p.fill_rect(
+            Rect::new(
+                panel.x() + 12.0,
+                panel.y() + OUTLINE_HEAD_H - 4.0,
+                panel.width() - 24.0,
+                1.0,
+            ),
+            t.border,
+        );
+        if items.is_empty() {
+            ui_text.draw(
+                &mut p,
+                "No symbols in this file.",
+                panel.x() + 16.0,
+                panel.y() + OUTLINE_HEAD_H + 24.0,
+                12.5,
+                t.text_muted,
+            );
+            ui_text.draw(
+                &mut p,
+                "Functions, types and headings",
+                panel.x() + 16.0,
+                panel.y() + OUTLINE_HEAD_H + 44.0,
+                12.0,
+                t.text_faint,
+            );
+            ui_text.draw(
+                &mut p,
+                "appear here as you type.",
+                panel.x() + 16.0,
+                panel.y() + OUTLINE_HEAD_H + 62.0,
+                12.0,
+                t.text_faint,
+            );
+        }
+        let current = doc.outline_index_at(&items, cur_line);
+        let rows_visible = ((panel.height() - OUTLINE_HEAD_H - 8.0) / OUTLINE_ROW_H)
+            .floor()
+            .max(1.0) as usize;
+        // Keep the current symbol in view without fighting wheel scroll:
+        // only the drawn window clamps, app state is untouched in draw.
+        let mut start = app.outline_scroll.min(items.len().saturating_sub(1));
+        if let Some(cur) = current {
+            if cur < start {
+                start = cur;
+            } else if cur >= start + rows_visible {
+                start = cur + 1 - rows_visible;
+            }
+        }
+        p.push_clip(panel);
+        for (vi, item) in items.iter().skip(start).take(rows_visible).enumerate() {
+            let idx = start + vi;
+            let row = Rect::new(
+                panel.x() + 8.0,
+                panel.y() + OUTLINE_HEAD_H + vi as f32 * OUTLINE_ROW_H,
+                panel.width() - 16.0,
+                OUTLINE_ROW_H - 4.0,
+            );
+            let is_current = current == Some(idx);
+            if is_current {
+                p.rounded_rect(row, 7.0, t.surface_selected);
+                p.fill_rect(
+                    Rect::new(row.x(), row.y() + 5.0, 3.0, row.height() - 10.0),
+                    hex(0xf06423),
+                );
+            } else if row.contains(app.hover) {
+                p.rounded_rect(row, 7.0, t.control_hover);
+            }
+            let indent = item.depth as f32 * 14.0;
+            // Kind badge chip.
+            let badge = item.kind.badge();
+            let bw = (ui_text.width(badge, 10.5) + 12.0).max(30.0);
+            let chip = Rect::new(row.x() + 10.0 + indent, row.center().y - 9.0, bw, 18.0);
+            p.rounded_rect(
+                chip,
+                5.0,
+                if is_current {
+                    hex(0xf06423).with_alpha(46)
+                } else {
+                    t.control
+                },
+            );
+            ui_text.draw(
+                &mut p,
+                badge,
+                chip.center().x - ui_text.width(badge, 10.5) / 2.0,
+                chip.center().y + 3.5,
+                10.5,
+                if is_current {
+                    hex(0xf06423)
+                } else {
+                    t.text_muted
+                },
+            );
+            let line_label = format!("{}", item.line + 1);
+            let lw = ui_text.width(&line_label, 11.0);
+            let name_x = chip.right() + 9.0;
+            let name = ui_text.fit(
+                &item.name,
+                12.5,
+                (row.right() - lw - 14.0 - name_x).max(24.0),
+            );
+            ui_text.draw(
+                &mut p,
+                &name,
+                name_x,
+                row.center().y + 4.5,
+                12.5,
+                if is_current { t.text } else { t.text_muted },
+            );
+            ui_text.draw(
+                &mut p,
+                &line_label,
+                row.right() - lw - 10.0,
+                row.center().y + 4.0,
+                11.0,
+                t.text_faint,
+            );
+        }
+        p.pop_clip();
+    }
+
+    // ---- minimap strip (whole-file density, click/drag to scroll)
+    if let Some(strip) = minimap_rect(app, w, h) {
+        p.fill_rect(strip, t.surface);
+        p.fill_rect(
+            Rect::new(strip.x(), strip.y(), 1.0, strip.height()),
+            t.border,
+        );
+        let inner = Rect::new(
+            strip.x() + 7.0,
+            strip.y() + 8.0,
+            strip.width() - 14.0,
+            strip.height() - 16.0,
+        );
+        let max_rows = (inner.height() / 3.0).floor().max(1.0) as usize;
+        let rows = doc.minimap_rows(max_rows);
+        let row_h = if rows.is_empty() {
+            3.0
+        } else {
+            (inner.height() / rows.len() as f32).min(3.0)
+        };
+        for (i, row) in rows.iter().enumerate() {
+            if row.kind == MinimapKind::Blank {
+                continue;
+            }
+            let y = inner.y() + i as f32 * row_h;
+            let x = inner.x() + (row.indent as f32 * 0.55).min(inner.width() * 0.45);
+            let bw = ((row.max_len as f32 / 110.0) * inner.width())
+                .clamp(5.0, inner.width() - (x - inner.x()));
+            let color = match row.kind {
+                MinimapKind::Heading => hex(0x569cd6),
+                MinimapKind::Comment => hex(0x6a9955).with_alpha(170),
+                _ => t.text_faint.with_alpha(if app.dark { 150 } else { 190 }),
+            };
+            p.fill_rect(Rect::new(x, y, bw, (row_h - 1.0).max(1.0)), color);
+        }
+        // Viewport box + caret line marker.
+        let total = doc.line_count().max(1) as f32;
+        let view_h = (inner.height() * (visible as f32 / total)).clamp(14.0, inner.height());
+        let view_y = inner.y()
+            + (inner.height() - view_h)
+                * (first as f32 / (total - visible as f32).max(1.0)).min(1.0);
+        let view = Rect::new(strip.x() + 3.0, view_y, strip.width() - 6.0, view_h);
+        p.rounded_rect(view, 4.0, t.accent.with_alpha(16));
+        p.border(view, 4.0, 1.0, t.accent.with_alpha(110));
+        let caret_y = inner.y() + inner.height() * (cur_line as f32 / total);
+        p.fill_rect(
+            Rect::new(strip.x() + 3.0, caret_y, strip.width() - 6.0, 1.6),
+            hex(0xf06423),
+        );
+    }
+
     // ---- status bar
     let sy = h - status_h();
     suite::panel_gradient(
@@ -1038,9 +1391,10 @@ fn draw(
         Color::rgb(0xc9, 0xd6, 0xe6),
     );
     let right = format!(
-        "{}   ·   UTF-8   ·   LF   ·   Spaces: 4   ·   {} words   ·   {}",
+        "{}   ·   UTF-8   ·   LF   ·   {} words   ·   {} symbols   ·   {}",
         doc.language().name(),
         doc.word_count(),
+        doc.outline().len(),
         if doc.dirty { "● Unsaved" } else { "Saved" }
     );
     let rw = ui_text.width(&right, 12.0);
@@ -1060,7 +1414,7 @@ fn draw(
 
 /// Keep the caret on screen (vertical + horizontal).
 fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
-    let area = editor_rect(w, h);
+    let area = editor_rect(app, w, h);
     let lh = app.line_height();
     let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
     let char_w = mono.width("M", app.font_size).max(1.0);
@@ -1085,7 +1439,7 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
 
 /// Map a mouse point in the editor area to a byte offset.
 fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<usize> {
-    let area = editor_rect(w, h);
+    let area = editor_rect(app, w, h);
     if !area.contains(Point::new(x, y)) {
         return None;
     }
@@ -1117,9 +1471,9 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     Some(doc.offset_of(line, col))
 }
 
-fn demo_app(dark: bool) -> App {
-    let mut app = App::new(dark);
-    let rust = "// Crabby Text Editor — own engine, no webview.\nuse std::path::PathBuf;\n\n/// A tabbed editor with syntax highlighting\n/// and find/replace, in pure Rust.\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n    assert_eq!(editor.find(\"crabby\"), 3);\n}\n";
+fn demo_app(kind: ThemeKind) -> App {
+    let mut app = App::new(kind);
+    let rust = "// Crabby Text Editor — own engine, no webview.\nuse std::path::PathBuf;\n\n/// A tabbed editor with syntax highlighting\n/// and find/replace, in pure Rust.\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\npub enum Mode {\n    Edit,\n    Preview,\n}\n\nconst MAX_TABS: usize = 24;\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n    assert_eq!(editor.find(\"crabby\"), 3);\n}\n";
     app.editor.tabs[0] =
         crabby_text_editor::Document::from_path(PathBuf::from("crabby_editor.rs"), rust.into());
     app.editor.tabs.push(crabby_text_editor::Document::from_path(
@@ -1136,6 +1490,10 @@ fn demo_app(dark: bool) -> App {
     app.replace_text = "crabby".into();
     app.focus = Focus::Find;
     app.do_find(true);
+    // Caret inside `open` so the outline's current-symbol row shows.
+    let off = app.editor.doc().offset_of(11, 4);
+    app.editor.doc_mut().move_to(off, false);
+    app.status = "Outline: 7 symbols (lexical) · minimap right".into();
     app
 }
 
@@ -1143,16 +1501,32 @@ fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Crabby Text Editor\n\nUsage: crabby-text-editor [FILE...]\n\nShortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,\nCtrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line,\nCtrl+Shift+K delete line, Ctrl+Tab cycle tabs, Ctrl+=/- font size.");
+        println!("Crabby Text Editor
+
+Usage: crabby-text-editor [FILE...]
+
+Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
+Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
+Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
+Ctrl+=/- font size. Outline + minimap: click to jump/scroll.");
         return;
     }
     if args.iter().any(|a| a == "--version") {
         println!("crabby-text-editor {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let dark = std::env::var("CRABBY_EDIT_THEME").as_deref() != Ok("light");
+    let kind = match std::env::var("CRABBY_EDIT_THEME").as_deref() {
+        Ok("light") => ThemeKind::Light,
+        Ok("glass") => ThemeKind::Glass,
+        _ => ThemeKind::Dark,
+    };
     let demo = std::env::var("CRABBY_EDIT_DEMO").is_ok() || args.iter().any(|a| a == "--demo");
-    let mut app = if demo { demo_app(dark) } else { App::new(dark) };
+    let mut app = if demo { demo_app(kind) } else { App::new(kind) };
+    if demo && std::env::var_os("CRABBY_EDIT_GOTO").is_some() {
+        app.find_open = false;
+        app.run_action(Action::Goto);
+        app.goto_text = "12:5".into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
             if let Err(e) = app.editor.open_path(PathBuf::from(arg)) {
@@ -1222,6 +1596,11 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if app.minimap_drag {
+                    if let Some(strip) = minimap_rect(&app, w as f32, h as f32) {
+                        minimap_jump(&mut app, strip, y as f32);
+                    }
+                }
                 if app.dragging {
                     if let Some(off) =
                         offset_at(&app, &mono, w as f32, h as f32, x as f32, y as f32)
@@ -1231,13 +1610,25 @@ fn main() {
                 }
                 dirty = true;
             }
-            Some(Event::MouseUp { .. }) => app.dragging = false,
-            Some(Event::Wheel { delta_y, .. }) => {
-                let doc = app.editor.doc_mut();
-                let max = doc.line_count().saturating_sub(1);
-                let next = (doc.scroll_line as isize + (delta_y * 3.0).round() as isize)
-                    .clamp(0, max as isize);
-                doc.scroll_line = next as usize;
+            Some(Event::MouseUp { .. }) => {
+                app.dragging = false;
+                app.minimap_drag = false;
+            }
+            Some(Event::Wheel { x, y, delta_y, .. }) => {
+                let over_outline = outline_rect(&app, w as f32, h as f32)
+                    .is_some_and(|panel| panel.contains(Point::new(x as f32, y as f32)));
+                if over_outline {
+                    let max = app.editor.doc().outline().len().saturating_sub(1);
+                    let next = (app.outline_scroll as isize + (delta_y * 3.0).round() as isize)
+                        .clamp(0, max as isize);
+                    app.outline_scroll = next as usize;
+                } else {
+                    let doc = app.editor.doc_mut();
+                    let max = doc.line_count().saturating_sub(1);
+                    let next = (doc.scroll_line as isize + (delta_y * 3.0).round() as isize)
+                        .clamp(0, max as isize);
+                    doc.scroll_line = next as usize;
+                }
                 dirty = true;
             }
             Some(Event::DropFiles { paths, .. }) => {
@@ -1254,6 +1645,7 @@ fn main() {
                     Focus::Find => app.find_query.push_str(s.trim()),
                     Focus::Replace => app.replace_text.push_str(s.trim()),
                     Focus::Path => app.path_text.push_str(s.trim()),
+                    Focus::Goto => app.goto_text.push_str(s.trim()),
                 }
                 dirty = true;
             }
@@ -1278,6 +1670,7 @@ fn main() {
                         }
                         Focus::Replace => app.replace_text.push_str(&clean),
                         Focus::Path => app.path_text.push_str(&clean),
+                        Focus::Goto => app.goto_text.push_str(&clean),
                     }
                     app.pending_quit = false;
                     dirty = true;
@@ -1303,7 +1696,7 @@ fn main() {
                 if doc.dirty { "● " } else { "" },
                 doc.title()
             ));
-            let area = editor_rect(w as f32, h as f32);
+            let area = editor_rect(&app, w as f32, h as f32);
             window.set_text_input_rect(Some((area.x(), area.y(), area.width(), area.height())));
             window.set_cursor(if area.contains(app.hover) {
                 CursorShape::Text
@@ -1320,6 +1713,16 @@ fn main() {
             dirty = false;
         }
     }
+}
+
+fn minimap_jump(app: &mut App, strip: Rect, y: f32) {
+    let inner_y = strip.y() + 8.0;
+    let inner_h = (strip.height() - 16.0).max(1.0);
+    let frac = ((y - inner_y) / inner_h).clamp(0.0, 1.0);
+    let doc = app.editor.doc_mut();
+    let target = (frac * doc.line_count() as f32).floor() as usize;
+    doc.scroll_line = target.min(doc.line_count().saturating_sub(1));
+    app.focus = Focus::Editor;
 }
 
 fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers: Modifiers) {
@@ -1350,7 +1753,7 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
         }
     }
     if app.find_open {
-        let (card, find_f, repl_f, buttons) = find_layout(w);
+        let (card, find_f, repl_f, buttons) = find_layout(editor_rect(app, w, h).right());
         if find_f.contains(pt) {
             app.focus = Focus::Find;
             return;
@@ -1369,8 +1772,51 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             return;
         }
     }
-    if app.path_mode.is_some() {
+    if app.path_mode.is_some() || app.goto_open {
         return; // modal-ish: Esc/Enter only
+    }
+    if let Some(panel) = outline_rect(app, w, h) {
+        if panel.contains(pt) {
+            let items = app.editor.doc().outline();
+            let rows_visible = ((panel.height() - OUTLINE_HEAD_H - 8.0) / OUTLINE_ROW_H)
+                .floor()
+                .max(1.0) as usize;
+            let (cur_line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
+            let current = app.editor.doc().outline_index_at(&items, cur_line);
+            let mut start = app.outline_scroll.min(items.len().saturating_sub(1));
+            if let Some(cur) = current {
+                if cur < start {
+                    start = cur;
+                } else if cur >= start + rows_visible {
+                    start = cur + 1 - rows_visible;
+                }
+            }
+            if pt.y >= panel.y() + OUTLINE_HEAD_H {
+                let vi = ((pt.y - panel.y() - OUTLINE_HEAD_H) / OUTLINE_ROW_H).floor() as usize;
+                if let Some(item) = items.get(start + vi) {
+                    let (line, name) = (item.line, item.name.clone());
+                    let doc = app.editor.doc_mut();
+                    let indent = doc
+                        .line_text(line)
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count();
+                    let off = doc.offset_of(line, indent);
+                    doc.move_to(off, false);
+                    doc.scroll_line = line.saturating_sub(3);
+                    app.focus = Focus::Editor;
+                    app.status = format!("{name} — line {}", line + 1);
+                }
+            }
+            return;
+        }
+    }
+    if let Some(strip) = minimap_rect(app, w, h) {
+        if strip.contains(pt) {
+            app.minimap_drag = true;
+            minimap_jump(app, strip, pt.y);
+            return;
+        }
     }
     if let Some(off) = offset_at(app, mono, w, h, pt.x, pt.y) {
         app.focus = Focus::Editor;
@@ -1403,6 +1849,7 @@ fn handle_key(
             Focus::Find => &mut app.find_query,
             Focus::Replace => &mut app.replace_text,
             Focus::Path => &mut app.path_text,
+            Focus::Goto => &mut app.goto_text,
             Focus::Editor => unreachable!(),
         };
         match key {
@@ -1418,6 +1865,7 @@ fn handle_key(
                     Focus::Find => app.do_find(!m.shift),
                     Focus::Replace => app.run_action(Action::ReplaceOne),
                     Focus::Path => app.submit_path(),
+                    Focus::Goto => app.submit_goto(),
                     Focus::Editor => {}
                 }
                 return false;
@@ -1425,6 +1873,8 @@ fn handle_key(
             Key::Escape => {
                 if app.focus == Focus::Path {
                     app.path_mode = None;
+                } else if app.focus == Focus::Goto {
+                    app.goto_open = false;
                 } else {
                     app.find_open = false;
                 }
@@ -1446,6 +1896,7 @@ fn handle_key(
     if primary {
         match key {
             Key::Char('n') | Key::Char('t') => app.run_action(Action::New),
+            Key::Char('o') if m.shift => app.run_action(Action::Outline),
             Key::Char('o') => app.run_action(Action::Open),
             Key::Char('s') if m.shift => {
                 app.path_mode = Some(PathMode::SaveAs);
@@ -1472,6 +1923,7 @@ fn handle_key(
                 }
             }
             Key::Char('f') => app.run_action(Action::Find),
+            Key::Char('g') => app.run_action(Action::Goto),
             Key::Char('h') => app.run_action(Action::Replace),
             Key::Char('z') if m.shift => {
                 app.editor.doc_mut().redo();

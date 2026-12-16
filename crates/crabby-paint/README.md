@@ -1,11 +1,15 @@
 # Crabby Paint
 
-Standalone lightweight drawing app for the Crabby suite:
-pencil, soft/hard brush, eraser, flood fill, line/rectangle/
-ellipse shapes (outline or filled), colour picker, palette
-with hex entry and recent colours, flip/rotate/invert/
-grayscale/blur, bounded undo/redo, zoom, and PNG/BMP
-export — on the shared Crabby UI engine (own
+Standalone layered drawing app for the Crabby suite:
+pencil, soft/hard brush, spray, eraser (transparency on upper
+layers), flood fill, gradient, line/rectangle/rounded/
+ellipse/triangle/star shapes, rectangular selection with
+copy/cut/paste/crop, layers with visibility/opacity/blend
+modes/merge, colour palette with hex entry, harmonies and
+recent colours, adjustments (invert/grayscale/sepia/blur/
+sharpen/brightness/contrast/saturation), flip/rotate,
+bounded undo/redo, zoom, and flattened PNG/BMP export — on
+the shared Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
 no webview, no new dependencies, no emojis).
 
@@ -27,13 +31,14 @@ cargo run --manifest-path crates/crabby-paint/Cargo.toml -- --theme glass --rend
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder.
 The path field in the toolbar is used by Open / Save PNG /
 Save BMP. Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]`
-brush size, P/B/E/G/L/R/O/I tool shortcuts.
+brush size, P/B/A/E/G/S/L/R/O/I tool shortcuts.
 
 ## Honest limits
 
-- Single layer; no text tool and no selection tool yet.
-- The eraser paints the background colour (there is no
-  transparency-erase mode on a single layer).
+- No text tool and no layer masks yet; adjustments apply
+  destructively to the active layer (undoable).
+- Export flattens layers; there is no layered project format
+  yet, so layers do not survive save/reopen.
 - PNG export uses the shared crabby-suite-ui encoder
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
@@ -44,11 +49,14 @@ brush size, P/B/E/G/L/R/O/I tool shortcuts.
 ## Core (`src/lib.rs`)
 
 - `canvas` — ARGB raster canvas: alpha-blended brush stamps
-  and gap-free strokes, shapes, tolerance flood fill,
-  resize/flip/rotate, invert/grayscale/blur, bounded
-  snapshot undo history (byte-capped), BMP encoder, engine
-  decoder import, seeded demo artwork drawn with the same
-  primitives.
+  and gap-free strokes, spray, shapes, gradient, tolerance
+  flood fill, selection regions, adjustments, HSV/harmony
+  colour math, BMP encoder, engine decoder import, seeded
+  demo artwork drawn with the same primitives.
+- `document` — layered document: named layers with
+  visibility, opacity and Normal/Multiply/Screen/Overlay
+  blend modes, merge-down, flatten, selection geometry, and
+  bounded whole-document undo history (byte-capped).
 - `agent` — semantic facade: info/pick reads, export/clear/
   filter control behind permissions + confirmation, audit.
 - `png` — dependency-free PNG writer (screenshot QA + export).

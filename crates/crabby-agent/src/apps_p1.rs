@@ -757,16 +757,25 @@ impl SemanticApp for BrowserApp {
     fn persist(&mut self) -> Result<(), String> {
         match &self.store {
             None => Ok(()),
-            Some(dir) => crabby_browser::Profile {
-                history: self.api.history.clone(),
-                bookmarks: self.api.bookmarks.clone(),
-                downloads: self.api.downloads.clone(),
-                privacy: self.api.privacy.clone(),
-                session: Some(self.api.session.clone()),
-                theme: None,
-                skipped_lines: 0,
+            Some(dir) => {
+                // Carry over profile fields the agent facade does
+                // not model (theme, reader prefs, per-site zoom)
+                // so an agent mutation never wipes user settings
+                // the browser itself saved.
+                let existing = crabby_browser::Profile::load_from(dir).unwrap_or_default();
+                crabby_browser::Profile {
+                    history: self.api.history.clone(),
+                    bookmarks: self.api.bookmarks.clone(),
+                    downloads: self.api.downloads.clone(),
+                    privacy: self.api.privacy.clone(),
+                    session: Some(self.api.session.clone()),
+                    theme: existing.theme,
+                    reader_prefs: existing.reader_prefs,
+                    site_zoom: existing.site_zoom,
+                    skipped_lines: 0,
+                }
+                .save_to(dir)
             }
-            .save_to(dir)
             .map_err(|e| format!("save browser profile {}: {e}", dir.display())),
         }
     }

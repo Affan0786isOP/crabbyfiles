@@ -41,6 +41,12 @@ temp directories:
   themselves stay plain (hard-link incrementals); encryption is the
   export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
   needs the ADR 0002 dependency process first).
+- **History log**- **Compare + selective restore** (`src/compare.rs`) — diff any two
+  snapshot manifests (added/changed/deleted/unchanged, per-source
+  grouping; manifest-deep, Verify is the re-hash check) and plan a
+  subset restore by exact paths or source prefixes with a
+  bytes/overwrite/conflict estimate and unmatched-selection
+  reporting, classified by the same `plan_restore` safety rules.
 - **History log** — append-only `history.log` per job (backup /
   failed / verified / restored / pruned).
 - **Retention pruning** — pure decision function plus an apply step

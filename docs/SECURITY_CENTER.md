@@ -56,10 +56,10 @@ crabby-security --once                              # text report
 crabby-security --json                              # status + checks + actions JSON
 crabby-security --hash FILE                         # SHA-256
 crabby-security --scan FILE                         # hash + ClamAV if installed
-crabby-security --render out.png [--page overview|scan|privacy|agent] [--theme ...]
+crabby-security --render out.png [--page overview|scan|privacy|agent|vault] [--theme ...]
 ```
 
-Env: `CRABBY_SEC_THEME`, `CRABBY_SEC_RENDER`. Keys: `1`–`4` switch
+Env: `CRABBY_SEC_THEME`, `CRABBY_SEC_RENDER`. Keys: `1`–`5` switch
 pages, `R`/`F5` re-checks, `Esc` closes dialogs. Dropping a file on
 the window hashes/scans it.
 
@@ -88,6 +88,89 @@ verify), append-only through the API, and in-memory in the GUI
 until persistence is wired; tail truncation needs an externally
 anchored head hash to detect. `--json` is a local-user CLI dump,
 not an agent call, and prints status/checks without a grant.
+
+## Vault & sign-in (page 5)
+
+Password vault, authenticator codes and passkeys, with the same
+honesty contract as the rest of the tool: what is implemented is
+labeled implemented, what is a model or stub says so in the UI.
+
+### Password vault (`crates/crabby-security/src/vault.rs`)
+
+Real encrypted-at-rest store; **no homebrew crypto and no new
+dependencies**. Composition, all from `foundation`'s audited
+pure-Rust crates (ADR 0002):
+
+| Piece | Construction |
+| --- | --- |
+| Key derivation | PBKDF2-HMAC-SHA256 (RFC 8018) over RustCrypto `hmac`+`sha2`, 600,000 iterations by default (OWASP recommendation), 128-bit random salt; verified against published PBKDF2 test vectors |
+| Encryption | ChaCha20-Poly1305 AEAD (RFC 8439, RustCrypto `chacha20poly1305`), fresh 96-bit nonce per save, full file header (magic, version, KDF id, iterations, salt, nonce) as AEAD additional data so KDF-parameter tampering fails authentication |
+| Randomness | OS RNG (`/dev/urandom`, `BCryptGenRandom` on Windows) via `foundation::tls::fill_random`; generation refuses to proceed without it |
+| Entries | Logins, secure notes, passkey references (no secret — the private key stays on the authenticator), optional TOTP secret, favorites, timestamps; strict length-prefixed payload parser with caps |
+| Behavior | Lock/auto-lock model (5 min default), master-password change re-salts and upgrades the work factor, `needs_rehash` flags below-default vaults, reuse/weak/stale/no-TOTP health counts, case-insensitive search (never over secrets), CSV import (browser/manager shape), atomic `0600` save, header readable without the password for the locked UI |
+| Generator | OS-RNG passwords with rejection sampling (no modulo bias), per-class guarantee + shuffle, approximate entropy readout; heuristic strength estimator labeled as an estimate |
+
+Honest limits:
+
+- **Argon2id is not implemented.** It is the preferred
+  memory-hard KDF, but no audited Argon2 crate is in the
+  dependency tree yet. The format carries a KDF id byte (1 =
+  PBKDF2-HMAC-SHA256; 2 reserved for Argon2id and currently
+  refused) so migration needs no format break. PBKDF2 at 600k
+  iterations is the OWASP-accepted fallback until then.
+- In-memory hygiene is best-effort overwrite on lock/drop; memory
+  is not `mlock`ed and swap/hibernation are out of scope.
+- **No plaintext export, by design.** Encrypted backup = copy the
+  sealed file. CSV import exists for migration in; delete the
+  source CSV afterwards.
+- Wrong password and corrupted/tampered file are
+  indistinguishable (single AEAD failure) and reported as such.
+- The GUI page shows locked-vault header metadata, a live TOTP
+  demo and the real generator, but **master-password entry in
+  the window is not wired yet** — Create/Unlock explain this
+  instead of simulating a flow.
+
+### Authenticator codes (`crates/crabby-security/src/totp.rs`)
+
+HOTP (RFC 4226) and TOTP (RFC 6238) with HMAC-SHA-256
+(RustCrypto) and HMAC-SHA-512 (RFC 2104 construction over the
+audited SHA-512, verified against RFC 4231). The generator is
+verified against the **RFC 6238 Appendix B** SHA-256/SHA-512
+vectors. Base32 (RFC 4648) secrets, `otpauth://` URI
+parse/build, 6–8 digits, configurable period, constant-time
+verification with ±window drift tolerance and a replay guard
+(an accepted counter is never accepted twice).
+
+**SHA-1 TOTP is not supported**: most consumer services still
+issue SHA-1 secrets, but no audited SHA-1 exists in the
+dependency tree and hand-rolling one would break crypto policy.
+`algorithm=SHA1` URIs are refused with a clear error. The path
+to compatibility is adding RustCrypto `sha1` through the normal
+dependency-audit/allowlist process (HMAC is not broken by SHA-1
+collisions; this is a policy gate, not a security claim).
+
+### Passkeys (`crates/crabby-auth/src/passkey.rs`)
+
+WebAuthn model with honest stubs, zero dependencies like the
+rest of `crabby-auth`:
+
+- Real: creation/request options with WebAuthn validation
+  (challenge ≥ 16 bytes, RP-id shape, origin-in-scope checks,
+  timeout bounds, COSE algorithm preferences ES256/EdDSA/RS256),
+  authenticator-data parser (rpIdHash, UP/UV/BE/BS/AT/ED flags,
+  signCount, attested credential id; COSE key carried opaque),
+  `clientDataJSON` build/parse with type/challenge/origin
+  checks, base64url (RFC 4648 §5), credential registry with
+  sign-counter clone detection, ceremony state machine with
+  challenge expiry.
+- Not implemented, fail closed: CTAP2 transport, platform
+  authenticators (Windows Hello / Touch ID / Android),
+  attestation verification, COSE key parsing, and assertion
+  signature verification. `UnavailablePasskeyBackend` returns
+  `BackendUnavailable` for every ceremony and
+  `verify_assertion_signature` returns `NotImplemented` —
+  never success. The UI says "Not available yet".
+
 
 ## Integration
 

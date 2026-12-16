@@ -696,13 +696,52 @@ impl Host {
     }
 
     fn audit_denial(&mut self, actor: &str, action_id: &str, err: &HostError, now_unix: i64) {
-        self.registry.record_host_event(
-            actor,
-            action_id,
-            AuditOutcome::Denied,
-            err.to_string(),
-            now_unix,
-        );
+        // ConfirmationNotApproved carries the plan text, which
+        // for sensitive/host-only actions may embed argv/body
+        // text: the audit detail is the error code only. The
+        // plan itself is already recorded (redacted where
+        // required) by the planning step.
+        let detail = match err {
+            HostError::ConfirmationNotApproved { .. } => err.code().to_string(),
+            _ => err.to_string(),
+        };
+        self.registry
+            .record_host_event(actor, action_id, AuditOutcome::Denied, detail, now_unix);
+    }
+
+    /// Simulate one request for a live session without any
+    /// side effect: no planning, no token, no audit entry, no
+    /// approver call. The approver is a host closure/GUI, so
+    /// its decision is modelled by `ctx.approver`, never
+    /// invoked. Session grants/state come from the real
+    /// session; `ctx` supplies only the token/approver/
+    /// client-confirmation assumptions.
+    pub fn simulate(
+        &self,
+        session: &SessionId,
+        action_id: &str,
+        arguments: &Json,
+        ctx: &crate::policy::SimulationContext,
+    ) -> crate::policy::Simulation {
+        let mut ctx = ctx.clone();
+        match self.sessions.iter().find(|s| &s.id == session) {
+            None => {
+                ctx.session = crate::policy::SessionAssumption::Unknown;
+                ctx.session_grants = Some(Vec::new());
+            }
+            Some(found) => {
+                ctx.session = if found.revoked {
+                    crate::policy::SessionAssumption::Revoked
+                } else {
+                    crate::policy::SessionAssumption::Active
+                };
+                ctx.session_grants = Some(found.grants.clone());
+            }
+        }
+        // Behind the host gate client confirmation is never
+        // trusted, whatever the caller assumes.
+        ctx.trust_client_confirmation = false;
+        self.registry.simulate(action_id, arguments, &ctx)
     }
 
     /// One agent request. Reserved argument keys are stripped;

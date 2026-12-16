@@ -1,4 +1,4 @@
-//! Crabby Clock — world clock, stopwatch, timers and alarms on
+//! Crabby Clock — world clock, stopwatch, timers, alarms and focus on
 //! the Crabby UI engine (own platform/render/text/theme crates,
 //! no frameworks, no new dependencies, no emojis: icons are
 //! drawn vector shapes).
@@ -8,9 +8,9 @@
 //!   crabby-clock --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CLOCK_THEME / _RENDER / _STORE.
 //!
-//! Honest limits, labelled in the window: world-clock offsets
-//! are fixed standard-time offsets (no DST database), and
-//! alarms ring only while Crabby Clock is running.
+//! World-clock DST uses current rule families (US/EU/AU/NZ),
+//! not a full timezone database. Honest limit, labelled in the
+//! window: alarms ring only while Crabby Clock is running.
 
 use crabby_suite_ui::chrome;
 
@@ -19,21 +19,23 @@ use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clock::model::{
-    Alarm, CountdownTimer, Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
+    Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS,
+    WORLD_CITIES,
 };
 use crabby_clock::time::{
     civil_from_unix, discover_offset_min, format_date_long, format_duration_ms, format_offset,
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    day_part, encode_png_argb, load_alarms, relative_day_label, save_alarms, DayPart,
+    day_part, effective_offset, encode_png_argb, load_store, relative_day_label, save_store,
+    DayPart,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-const TABS: [&str; 4] = ["Clock", "Stopwatch", "Timer", "Alarms"];
+const TABS: [&str; 5] = ["Clock", "Stopwatch", "Timer", "Alarms", "Focus"];
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 
 /// Time source: real wall clock, or frozen for demo/render QA.
@@ -84,6 +86,8 @@ struct App {
     stopwatch: Stopwatch,
     timers: Vec<CountdownTimer>,
     alarms: Vec<Alarm>,
+    focus: FocusSession,
+    focus_finished: Option<FocusPhase>,
     next_id: u64,
     store_path: Option<PathBuf>,
     last_tick_unix: i64,
@@ -129,6 +133,8 @@ impl App {
             stopwatch: Stopwatch::new(),
             timers: Vec::new(),
             alarms: Vec::new(),
+            focus: FocusSession::default(),
+            focus_finished: None,
             next_id: 1,
             store_path,
             last_tick_unix: 0,
@@ -147,19 +153,32 @@ impl App {
             app.seed_demo(now_ms);
             app.status = "Demo data: frozen clock, seeded stopwatch, timers and alarms.".into();
         } else if let Some(path) = &app.store_path {
-            match load_alarms(path) {
-                Ok(alarms) => {
-                    app.next_id = alarms.iter().map(|a| a.id).max().unwrap_or(0) + 1;
-                    app.alarms = alarms;
-                    app.status = format!("Alarms loaded from {}.", path.display());
+            match load_store(path, now_ms) {
+                Ok(store) => {
+                    app.next_id = store
+                        .alarms
+                        .iter()
+                        .map(|a| a.id)
+                        .chain(store.timers.iter().map(|t| t.id))
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    app.alarms = store.alarms;
+                    app.timers = store.timers;
+                    if let Some(focus) = store.focus {
+                        app.focus = focus;
+                    }
+                    app.status =
+                        format!("Alarms, timers and focus loaded from {}.", path.display());
                 }
                 Err(_) => {
-                    app.status = "No alarm store yet; alarms you add will be saved.".into();
+                    app.status =
+                        "No store yet; alarms, timers and focus you add will be saved.".into();
                 }
             }
         } else {
             app.status =
-                "Alarms ring while Crabby Clock runs. Start with --store PATH to persist them."
+                "Alarms ring while Crabby Clock runs. Start with --store PATH to persist alarms, timers and focus."
                     .into();
         }
         app
@@ -191,6 +210,12 @@ impl App {
         flight.enabled = false;
         self.alarms = vec![wake, gym, meds, flight];
         self.next_id = 8;
+        // Focus: two sessions done, third running with 17:32 left.
+        self.focus.completed_total = 2;
+        self.focus.completed_in_set = 2;
+        self.focus.focused_ms_total = 50 * 60_000;
+        self.focus
+            .start(now_ms - (25 * 60_000 - (17 * 60_000 + 32_000)));
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -201,8 +226,10 @@ impl App {
 
     fn persist(&mut self) {
         if let Some(path) = &self.store_path {
-            if let Err(e) = save_alarms(&self.alarms, path) {
-                self.status = format!("Could not save alarms: {e}");
+            let now_ms = self.time.now_ms();
+            if let Err(e) = save_store(&self.alarms, &self.timers, Some(&self.focus), now_ms, path)
+            {
+                self.status = format!("Could not save store: {e}");
             }
         }
     }
@@ -216,6 +243,15 @@ impl App {
                 self.finished_timer = Some(timer.id);
                 self.status = format!("Timer finished: {}.", timer.label);
             }
+        }
+        if let Some(finished) = self.focus.poll(now_ms) {
+            self.focus_finished = Some(finished);
+            self.status = format!(
+                "{} finished. {} is ready when you are.",
+                finished.label(),
+                self.focus.phase.label()
+            );
+            self.persist();
         }
         if self.ringing.is_none() && now_unix > self.last_tick_unix {
             for alarm in &self.alarms {
@@ -306,6 +342,32 @@ impl App {
                     }
                 }
             }
+            "focus-toggle" => {
+                if self.focus.state == TimerState::Running {
+                    self.focus.pause(now_ms);
+                    self.status = "Focus paused.".into();
+                } else {
+                    self.focus_finished = None;
+                    self.focus.start(now_ms);
+                    self.status = format!("{} started.", self.focus.phase.label());
+                }
+                self.persist();
+            }
+            "focus-skip" => {
+                self.focus.skip();
+                self.focus_finished = None;
+                self.status = format!("Skipped to {}.", self.focus.phase.label());
+                self.persist();
+            }
+            "focus-reset" => {
+                self.focus.reset_set();
+                self.focus_finished = None;
+                self.status = "Focus set reset (totals kept).".into();
+                self.persist();
+            }
+            "focus-dismiss" => {
+                self.focus_finished = None;
+            }
             "edit-label" => self.focus_label = true,
             "edit-hour-up" => self.edit_hour = (self.edit_hour + 1) % 24,
             "edit-hour-down" => self.edit_hour = (self.edit_hour + 23) % 24,
@@ -323,9 +385,31 @@ impl App {
                 self.timers
                     .push(CountdownTimer::new(id, label, self.custom_minutes * 60_000));
                 self.status = "Timer added. Press Start on its card.".into();
+                self.persist();
             }
             _ => {
-                if let Some(n) = id.strip_prefix("preset:") {
+                if let Some(rest) = id.strip_prefix("focus-step:") {
+                    let parts: Vec<&str> = rest.split(':').collect();
+                    if parts.len() == 2 {
+                        if let Ok(delta) = parts[1].parse::<i64>() {
+                            let (mut f, mut sh, mut lo, mut cy) = (
+                                self.focus.focus_minutes,
+                                self.focus.short_break_minutes,
+                                self.focus.long_break_minutes,
+                                self.focus.cycles_before_long as i64,
+                            );
+                            match parts[0] {
+                                "focus" => f += delta,
+                                "short" => sh += delta,
+                                "long" => lo += delta,
+                                "cycles" => cy += delta,
+                                _ => {}
+                            }
+                            self.focus.configure(f, sh, lo, cy.clamp(1, 12) as u32);
+                            self.persist();
+                        }
+                    }
+                } else if let Some(n) = id.strip_prefix("preset:") {
                     if let Ok(i) = n.parse::<usize>() {
                         if let Some((label, ms)) = TIMER_PRESETS.get(i) {
                             let tid = self.alloc_id();
@@ -389,6 +473,7 @@ impl App {
             }
             _ => {}
         }
+        self.persist();
     }
 
     fn alarm_action(&mut self, action: &str, aid: u64) {
@@ -475,7 +560,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Clock",
-        "World clock, stopwatch, timers and alarms",
+        "World clock, stopwatch, timers, alarms and focus",
         app.kind,
         &pal,
         &mut app.hits,
@@ -514,12 +599,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         0 => draw_clock_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         1 => draw_stopwatch_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         2 => draw_timer_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
-        _ => draw_alarms_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+        3 => draw_alarms_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+        _ => draw_focus_tab(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
     }
     draw_banners(app, text, &mut p, w, h, &pal);
     let right = match app.tab {
-        0 => "World offsets: standard time, DST not applied",
+        0 => "DST rules applied (not a full tz database)",
         3 => "Alarms ring only while Crabby Clock runs",
+        4 => "Focus phases advance while the app runs",
         _ => "Space start/pause  ·  L lap",
     };
     chrome::draw_statusbar(
@@ -548,6 +635,13 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             label,
             ("Snooze 10 min", "alarm-snooze"),
             ("Dismiss", "alarm-dismiss"),
+        )
+    } else if let Some(phase) = app.focus_finished {
+        (
+            format!("{} finished", phase.label()),
+            format!("{} is ready", app.focus.phase.label()),
+            ("Start next", "focus-toggle"),
+            ("Dismiss", "focus-dismiss"),
         )
     } else if let Some(tid) = app.finished_timer {
         let label = app
@@ -773,6 +867,25 @@ fn draw_clock_tab(
         pal.faint,
         false,
     );
+    let next_alarm = app
+        .alarms
+        .iter()
+        .filter_map(|a| {
+            a.next_trigger(now, app.offset_min)
+                .map(|t| (t, a.label.clone()))
+        })
+        .min_by_key(|(t, _)| *t);
+    if let Some((when, label)) = next_alarm {
+        text.draw_center(
+            p,
+            &format!("Next alarm: {label} in {}", format_remaining(when - now)),
+            x + left_w / 2.0,
+            y + radius * 2.0 + 164.0,
+            12.5,
+            CRAB,
+            true,
+        );
+    }
     let toggle = Rect::new(x + left_w / 2.0 - 62.0, y + h - 52.0, 124.0, 34.0);
     chrome::button(
         text,
@@ -792,7 +905,7 @@ fn draw_clock_tab(
     chrome::heading(text, p, "World clock", wx, y + 18.0, pal);
     text.draw_right(
         p,
-        "Standard-time offsets; DST not applied",
+        "DST rules applied; not a full tz database",
         x + w,
         y + 18.0,
         12.0,
@@ -814,7 +927,8 @@ fn draw_clock_tab(
             chh,
         );
         chrome::card(p, r, pal, glass);
-        let civil = civil_from_unix(now, city.offset_min);
+        let (offset_min, is_dst) = effective_offset(city, now);
+        let civil = civil_from_unix(now, offset_min);
         day_part_icon(
             p,
             Point::new(r.x() + 26.0, r.y() + chh / 2.0),
@@ -822,15 +936,21 @@ fn draw_clock_tab(
             pal,
         );
         text.draw_bold(p, city.name, r.x() + 48.0, r.y() + 26.0, 15.0, pal.ink);
+        let country = match city.country {
+            "New Zealand" => "NZ",
+            "United Kingdom" => "UK",
+            other => other,
+        };
         let sub = format!(
-            "{} · {} · {}",
-            city.country,
-            format_offset(city.offset_min),
-            relative_day_label(now, app.offset_min, city.offset_min)
+            "{} · {}{} · {}",
+            country,
+            format_offset(offset_min),
+            if is_dst { " DST" } else { "" },
+            relative_day_label(now, app.offset_min, offset_min)
         );
         text.draw(
             p,
-            &text.fit(&sub, 11.5, cw - 150.0),
+            &text.fit(&sub, 11.5, cw - 162.0),
             r.x() + 48.0,
             r.y() + 46.0,
             11.5,
@@ -1228,6 +1348,211 @@ fn draw_timer_tab(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_focus_tab(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let now_ms = app.time.now_ms();
+    let left_w = (w * 0.56).min(680.0);
+    let card_r = Rect::new(x, y, left_w, h);
+    chrome::card(p, card_r, pal, glass);
+    let center = Point::new(x + left_w / 2.0, y + h * 0.40);
+    let radius = (left_w / 2.0 - 70.0).min(h * 0.30).max(90.0);
+    // Progress ring: track + elapsed arc (segmented polyline).
+    p.circle_border(center, radius, 14.0, pal.chip);
+    let frac = app.focus.progress(now_ms);
+    if frac > 0.001 {
+        let steps = 96;
+        let mut prev: Option<Point> = None;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32 * frac;
+            let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+            let pt = Point::new(center.x + a.cos() * radius, center.y + a.sin() * radius);
+            if let Some(prev) = prev {
+                p.line(prev, pt, 14.0, CRAB);
+            }
+            prev = Some(pt);
+        }
+    }
+    let phase_color = match app.focus.phase {
+        FocusPhase::Focus => CRAB,
+        _ => chrome::hex(0x1f7a4d),
+    };
+    text.draw_center(
+        p,
+        app.focus.phase.label(),
+        center.x,
+        center.y - 34.0,
+        17.0,
+        phase_color,
+        true,
+    );
+    let remaining = format_duration_ms(app.focus.remaining_ms(now_ms), false);
+    text.draw_center(
+        p,
+        &remaining,
+        center.x,
+        center.y + 22.0,
+        56.0,
+        pal.ink,
+        true,
+    );
+    let state = match app.focus.state {
+        TimerState::Running => "Running",
+        TimerState::Paused => "Paused",
+        TimerState::Finished => "Finished",
+        TimerState::Idle => "Ready",
+    };
+    text.draw_center(p, state, center.x, center.y + 52.0, 14.0, pal.muted, false);
+    // Cycle dots for the current set.
+    let cycles = app.focus.cycles_before_long as usize;
+    let dot_gap = 26.0;
+    let dots_x = center.x - (cycles.saturating_sub(1)) as f32 * dot_gap / 2.0;
+    for i in 0..cycles {
+        let c = Point::new(dots_x + i as f32 * dot_gap, y + h * 0.40 + radius + 42.0);
+        if (i as u32) < app.focus.completed_in_set {
+            p.circle(c, 7.0, CRAB);
+        } else {
+            p.circle_border(c, 7.0, 2.0, pal.muted);
+        }
+    }
+    text.draw_center(
+        p,
+        &format!(
+            "Session {} of {} in this set",
+            (app.focus.completed_in_set + 1).min(app.focus.cycles_before_long),
+            app.focus.cycles_before_long
+        ),
+        center.x,
+        y + h * 0.40 + radius + 72.0,
+        13.0,
+        pal.muted,
+        false,
+    );
+    // Controls.
+    let by = y + h - 68.0;
+    let toggle_label = match app.focus.state {
+        TimerState::Running => "Pause",
+        TimerState::Paused => "Resume",
+        _ => "Start",
+    };
+    let mut bx = center.x - 212.0;
+    for (label, id, style, bw) in [
+        (toggle_label, "focus-toggle", Btn::Accent, 150.0),
+        ("Skip phase", "focus-skip", Btn::Normal, 132.0),
+        ("Reset set", "focus-reset", Btn::Normal, 132.0),
+    ] {
+        let r = Rect::new(bx, by, bw, 42.0);
+        chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 14.5);
+        app.hits.push(r, id);
+        bx += bw + 12.0;
+    }
+
+    // Right: configuration + totals.
+    let rx = x + left_w + 16.0;
+    let rw = x + w - rx;
+    let right = Rect::new(rx, y, rw, h);
+    chrome::card(p, right, pal, glass);
+    chrome::heading(text, p, "Focus cycle", rx + 20.0, y + 32.0, pal);
+    let mut cy = y + 56.0;
+    for (label, value, key, step) in [
+        (
+            "Focus",
+            format!("{} min", app.focus.focus_minutes),
+            "focus",
+            5i64,
+        ),
+        (
+            "Short break",
+            format!("{} min", app.focus.short_break_minutes),
+            "short",
+            1,
+        ),
+        (
+            "Long break",
+            format!("{} min", app.focus.long_break_minutes),
+            "long",
+            5,
+        ),
+        (
+            "Sessions per set",
+            format!("{}", app.focus.cycles_before_long),
+            "cycles",
+            1,
+        ),
+    ] {
+        text.draw(p, label, rx + 20.0, cy + 22.0, 14.0, pal.muted);
+        text.draw_bold(p, &value, rx + 170.0, cy + 22.0, 15.0, pal.ink);
+        let mut bx = rx + rw - 96.0;
+        for (sign, delta) in [("-", -step), ("+", step)] {
+            let r = Rect::new(bx, cy, 40.0, 32.0);
+            // Small custom button: chrome padding truncates +/-.
+            p.rounded_rect(
+                r,
+                8.0,
+                if r.contains(app.hover) {
+                    pal.card_sel
+                } else {
+                    pal.key
+                },
+            );
+            p.border(r, 8.0, 1.0, pal.border);
+            text.draw_center(p, sign, bx + 20.0, cy + 21.0, 15.0, pal.ink, true);
+            app.hits.push(r, format!("focus-step:{key}:{delta}"));
+            bx += 46.0;
+        }
+        cy += 48.0;
+    }
+    cy += 10.0;
+    p.line(
+        Point::new(rx + 20.0, cy),
+        Point::new(rx + rw - 20.0, cy),
+        1.0,
+        pal.border,
+    );
+    cy += 18.0;
+    chrome::heading(text, p, "Totals", rx + 20.0, cy + 14.0, pal);
+    cy += 34.0;
+    for (label, value) in [
+        (
+            "Focus sessions completed",
+            format!("{}", app.focus.completed_total),
+        ),
+        (
+            "Focused time (completed)",
+            format_duration_ms(app.focus.focused_ms_total, false),
+        ),
+    ] {
+        text.draw(p, label, rx + 20.0, cy + 16.0, 13.5, pal.muted);
+        text.draw_right(p, &value, rx + rw - 20.0, cy + 16.0, 15.0, pal.ink, true);
+        cy += 36.0;
+    }
+    let note = text.wrap(
+        "Phases advance only while Crabby Clock runs, and the next phase waits for you to start it. Totals persist with --store; a phase never resumes running after a restart, so focused time is never fabricated.",
+        12.5,
+        rw - 40.0,
+        6,
+    );
+    for (i, line) in note.iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            rx + 20.0,
+            cy + 22.0 + i as f32 * 18.0,
+            12.5,
+            pal.faint,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_alarms_tab(
     app: &mut App,
     text: &Text,
@@ -1538,6 +1863,7 @@ fn parse_args() -> Result<Args, String> {
                     "stopwatch" => 1,
                     "timer" => 2,
                     "alarms" => 3,
+                    "focus" => 4,
                     _ => return Err(format!("unknown tab {v:?}")),
                 });
             }
@@ -1563,17 +1889,17 @@ fn parse_args() -> Result<Args, String> {
 }
 
 const HELP: &str = "\
-Crabby Clock — world clock, stopwatch, timers and alarms
+Crabby Clock — world clock, stopwatch, timers, alarms and focus
 
 Usage: crabby-clock [--theme light|dark|glass] [--demo]
                     [--store PATH] [--offset-min N] [--now UNIX]
-                    [--tab clock|stopwatch|timer|alarms]
+                    [--tab clock|stopwatch|timer|alarms|focus]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLOCK_THEME works too)
   --demo           Frozen demo clock with seeded data (labelled)
-  --store <path>   Persist alarms to this local file
+  --store <path>   Persist alarms, timers and focus to this file
                    (env CRABBY_CLOCK_STORE works too)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
@@ -1582,9 +1908,9 @@ Usage: crabby-clock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_CLOCK_RENDER too)
   --help           This text
 
-Honest limits: world-clock offsets are fixed standard-time
-offsets (no DST database), and alarms ring only while Crabby
-Clock is running.
+World-clock DST uses current US/EU/AU/NZ rule families, not a
+full timezone database. Alarms ring only while Crabby Clock
+is running.
 ";
 
 fn main() {
@@ -1663,6 +1989,7 @@ fn main() {
     loop {
         // Tick fast enough for centiseconds/second hand, slower idle.
         let active = app.stopwatch.is_running()
+            || app.focus.state == TimerState::Running
             || app.timers.iter().any(|t| t.state == TimerState::Running)
             || app.tab == 0
             || app.ringing.is_some();
@@ -1713,6 +2040,7 @@ fn main() {
                     }
                     PKey::Space if !app.focus_label => match app.tab {
                         1 => app.activate("sw-toggle"),
+                        4 => app.activate("focus-toggle"),
                         _ => {}
                     },
                     PKey::Char(c) if !app.focus_label => match (app.tab, c) {

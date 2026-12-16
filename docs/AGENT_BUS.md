@@ -16,9 +16,12 @@ browser/mail/calendar/notes/media/pdf/archive/backup/store via
 `src/apps_p1.rs`; shell, settings, the seven system tools
 (devmgr, diskmgr, eventviewer, services, firewall, security,
 recovery) and notifications/search/quicksettings/launcher/
-widgets/wm wrap theirs in `src/shell_apps.rs`. Lock/login are
-deliberately not registered: no unlock/login verb exists in
-the registry.
+widgets/wm wrap theirs in `src/shell_apps.rs`. Auth/login/lock
+status facades are registered (`src/auth_status.rs`): status
+reads are available (honestly `not_available` when no provider
+is wired), while credential/unlock/sign-in verbs are listed
+`available: false`, never grantable — not even by `*` — and
+host-confirmation-only in the audit classification.
 
 ```sh
 cargo run -p crabby-agent --bin crabby-agent -- demo   # guided tour
@@ -30,11 +33,13 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (**291 total**:
+  actions `bus.actions`, `bus.audit`, `bus.undo` (**309 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
   17, P1 apps 97, shell/settings/system-tools/shell-adjacent
-  99, bus 3 — including unavailable verbs, see below).
+  99, auth 5, login 6, lock 7, bus 3 — 267 available, 42
+  unavailable including the never-grantable credential/unlock/
+  sign-in verbs; verified by `facade-audit`, see below).
   MCP `tools/list` mirrors descriptors 1:1. Agent arguments
   never carry authority: `actor`/`permissions`/`confirmed` keys
   inside arguments are rejected, not ignored.

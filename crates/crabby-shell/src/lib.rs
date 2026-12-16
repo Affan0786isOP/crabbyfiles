@@ -1019,6 +1019,63 @@ pub fn clipboard_preview(text: &str) -> String {
         text.replace(['\n', '\r', '\t'], " ")
     }
 }
+
+/// Short kind label for a clipboard entry in the shell panel.
+/// Sensitive entries are labelled "Secret" without inspecting
+/// them further than the masking check.
+pub fn clipboard_kind_label(text: &str) -> &'static str {
+    let t = text.trim();
+    if looks_sensitive_clipboard(t) {
+        "Secret"
+    } else if t.starts_with("http://") || t.starts_with("https://") {
+        "Link"
+    } else if t.contains('@') && !t.contains(char::is_whitespace) && t.contains('.') {
+        "Email"
+    } else if t.starts_with("cargo ")
+        || t.starts_with("git ")
+        || t.starts_with("sudo ")
+        || t.starts_with("./")
+    {
+        "Command"
+    } else if t.starts_with('/') || t.starts_with("~/") {
+        "Path"
+    } else if t.contains('\n') {
+        "Multi-line"
+    } else {
+        "Text"
+    }
+}
+
+/// Compact age for notification cards ("now", "5m ago", "2h ago").
+pub fn relative_age_label(now_unix: i64, then_unix: i64) -> String {
+    let age = (now_unix - then_unix).max(0);
+    if age < 60 {
+        "now".into()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86_400 {
+        format!("{}h ago", age / 3600)
+    } else {
+        format!("{}d ago", age / 86_400)
+    }
+}
+
+/// Group notification indices by app, preserving first-seen app
+/// order (newest group first, as items are newest-first) and
+/// item order inside each group. The shell notification center
+/// renders one header per group.
+pub fn group_notifications_by_app(items: &[Notification]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, n) in items.iter().enumerate() {
+        if let Some(g) = groups.iter_mut().find(|(app, _)| *app == n.app) {
+            g.1.push(i);
+        } else {
+            groups.push((n.app.clone(), vec![i]));
+        }
+    }
+    groups
+}
+
 #[derive(Clone, Debug)]
 pub struct ClipboardHistory {
     entries: Vec<String>,
@@ -1843,5 +1900,30 @@ mod persistence_tests {
         assert_eq!(c.items()[0].title, "two");
         assert!(c.expire_due(4999).is_empty());
         assert_eq!(c.expire_due(5000), vec![3]);
+    }
+
+    #[test]
+    fn panel_helpers_group_label_and_age() {
+        let items = vec![
+            Notification::new(1, "Files", "Copy complete", "", Urgency::Normal, 100),
+            Notification::new(2, "Shell", "Screenshot saved", "", Urgency::Normal, 90),
+            Notification::new(3, "Files", "Copy complete", "", Urgency::Normal, 80),
+        ];
+        let groups = group_notifications_by_app(&items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "Files");
+        assert_eq!(groups[0].1, vec![0, 2]);
+        assert_eq!(groups[1].1, vec![1]);
+        assert_eq!(clipboard_kind_label("https://crabbyfiles.com"), "Link");
+        assert_eq!(
+            clipboard_kind_label("cargo test -p crabby-shell"),
+            "Command"
+        );
+        assert_eq!(clipboard_kind_label("hello@crabbyfiles.com"), "Email");
+        assert_eq!(clipboard_kind_label("Meeting notes"), "Text");
+        assert_eq!(relative_age_label(1000, 990), "now");
+        assert_eq!(relative_age_label(1000, 700), "5m ago");
+        assert_eq!(relative_age_label(10_000, 2_800), "2h ago");
+        assert_eq!(relative_age_label(200_000, 0), "2d ago");
     }
 }

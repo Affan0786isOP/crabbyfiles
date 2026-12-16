@@ -300,13 +300,48 @@ fn suite_actions_and_registry_listing() {
     // backup 9, store 6)
     // + shell 12 + settings 7 + devmgr 4 + diskmgr 4 + eventviewer 6
     // + services 4 + firewall 6 + security 5 + recovery 5
-    // + notifications 10 + search 4 + quicksettings 8 + launcher 5
-    // + widgets 8 + wm 11 (no lock/login actions exist) + bus 3
-    assert_eq!(list.len(), 291);
-    assert!(list.iter().all(|a| {
+    // + notifications 13 + search 4 + quicksettings 8 + launcher 5
+    // + widgets 8 + wm 11 + auth 5 + login 6 + lock 7 + bus 3
+    assert_eq!(list.len(), 309);
+    // Auth/login/lock: only status/actions/policy are available;
+    // every control verb is listed unavailable and ungranted.
+    for a in list.iter() {
         let id = a.get("id").and_then(Json::as_str).unwrap_or("");
-        !id.starts_with("lock.") && !id.starts_with("login.") && !id.contains("unlock")
-    }));
+        if id.starts_with("auth.") || id.starts_with("login.") || id.starts_with("lock.") {
+            let verb = id.rsplit('.').next().unwrap_or("");
+            if matches!(verb, "status" | "actions" | "policy") {
+                assert_eq!(
+                    a.get("available").and_then(Json::as_bool),
+                    Some(true),
+                    "{id}"
+                );
+            } else {
+                assert_eq!(
+                    a.get("available").and_then(Json::as_bool),
+                    Some(false),
+                    "{id}"
+                );
+                assert_eq!(
+                    a.get("allowed").and_then(Json::as_bool),
+                    Some(false),
+                    "{id}"
+                );
+            }
+            if verb == "status" {
+                assert_eq!(
+                    a.get("sensitive").and_then(Json::as_bool),
+                    Some(true),
+                    "{id}"
+                );
+                // Sensitive: the readonly grant must not cover it.
+                assert_eq!(
+                    a.get("allowed").and_then(Json::as_bool),
+                    Some(false),
+                    "{id}"
+                );
+            }
+        }
+    }
     assert!(list.iter().any(|a| {
         a.get("id").and_then(Json::as_str) == Some("files.trash")
             && a.get("allowed").and_then(Json::as_bool) == Some(false)

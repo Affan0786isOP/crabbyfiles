@@ -15,6 +15,7 @@ use crate::url::SearchEngine;
 pub struct FindInPage {
     pub query: String,
     pub case_sensitive: bool,
+    pub whole_word: bool,
     matches: Vec<usize>, // byte offsets into the searched text
     current: Option<usize>,
 }
@@ -58,6 +59,22 @@ impl FindInPage {
                 }
             }
         }
+        if self.whole_word {
+            let qlen = query.len();
+            self.matches.retain(|&at| {
+                let before_ok = text[..at]
+                    .chars()
+                    .next_back()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+                let after_ok = text[at + qlen..]
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+                before_ok && after_ok
+            });
+        }
         if !self.matches.is_empty() {
             self.current = Some(0);
         }
@@ -98,6 +115,9 @@ impl FindInPage {
         self.current = Some(i);
         Some(self.matches[i])
     }
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
     pub fn clear(&mut self) {
         self.query.clear();
         self.matches.clear();
@@ -120,6 +140,108 @@ impl ReaderDoc {
     }
     pub fn plain_text(&self) -> String {
         self.paragraphs.join("\n\n")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderTheme {
+    Paper,
+    Sepia,
+    Dark,
+}
+
+impl ReaderTheme {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReaderTheme::Paper => "Paper",
+            ReaderTheme::Sepia => "Sepia",
+            ReaderTheme::Dark => "Dark",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            ReaderTheme::Paper => ReaderTheme::Sepia,
+            ReaderTheme::Sepia => ReaderTheme::Dark,
+            ReaderTheme::Dark => ReaderTheme::Paper,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ReaderTheme::Paper => "paper",
+            ReaderTheme::Sepia => "sepia",
+            ReaderTheme::Dark => "dark",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "paper" => Some(ReaderTheme::Paper),
+            "sepia" => Some(ReaderTheme::Sepia),
+            "dark" => Some(ReaderTheme::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// Reader display preferences, persisted in the profile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReaderPrefs {
+    /// Body font size in px, 13..=24.
+    pub font_px: f32,
+    /// Column width in px, 520..=920.
+    pub column_px: f32,
+    pub theme: ReaderTheme,
+}
+
+impl Default for ReaderPrefs {
+    fn default() -> Self {
+        Self {
+            font_px: 15.5,
+            column_px: 680.0,
+            theme: ReaderTheme::Paper,
+        }
+    }
+}
+
+impl ReaderPrefs {
+    pub fn adjust_font(&mut self, delta: f32) {
+        self.font_px = (self.font_px + delta).clamp(13.0, 24.0);
+    }
+    pub fn adjust_width(&mut self, delta: f32) {
+        self.column_px = (self.column_px + delta).clamp(520.0, 920.0);
+    }
+    pub fn to_config_string(&self) -> String {
+        format!(
+            "font={:.1};width={:.0};theme={}",
+            self.font_px,
+            self.column_px,
+            self.theme.name()
+        )
+    }
+    pub fn from_config_string(text: &str) -> Self {
+        let mut prefs = ReaderPrefs::default();
+        for part in text.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                match k.trim() {
+                    "font" => {
+                        if let Ok(n) = v.trim().parse::<f32>() {
+                            prefs.font_px = n.clamp(13.0, 24.0);
+                        }
+                    }
+                    "width" => {
+                        if let Ok(n) = v.trim().parse::<f32>() {
+                            prefs.column_px = n.clamp(520.0, 920.0);
+                        }
+                    }
+                    "theme" => {
+                        if let Some(t) = ReaderTheme::from_name(v.trim()) {
+                            prefs.theme = t;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        prefs
     }
 }
 
@@ -589,5 +711,25 @@ mod tests {
         assert_eq!(s[2].url, "https://example.com/crab");
         assert!(suggestions("", &h, &b, 10).is_empty());
         assert_eq!(suggestions("crab", &h, &b, 1).len(), 1);
+    }
+
+    #[test]
+    fn find_whole_word_and_reader_prefs() {
+        let mut f = FindInPage::new();
+        assert_eq!(f.search("crab crabby crab", "crab"), 3);
+        f.whole_word = true;
+        assert_eq!(f.search("crab crabby crab", "crab"), 2);
+        f.case_sensitive = true;
+        assert_eq!(f.search("Crab crab", "crab"), 1);
+        let mut prefs = ReaderPrefs::default();
+        prefs.adjust_font(10.0);
+        assert_eq!(prefs.font_px, 24.0);
+        prefs.theme = ReaderTheme::Sepia;
+        let back = ReaderPrefs::from_config_string(&prefs.to_config_string());
+        assert_eq!(back, prefs);
+        assert_eq!(
+            ReaderPrefs::from_config_string("junk"),
+            ReaderPrefs::default()
+        );
     }
 }

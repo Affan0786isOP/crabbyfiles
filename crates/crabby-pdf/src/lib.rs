@@ -32,6 +32,7 @@ pub mod bake;
 pub mod cmap;
 pub mod document;
 pub mod json;
+pub mod outline_nav;
 pub mod print;
 pub mod recent;
 pub mod sample;
@@ -45,6 +46,11 @@ pub use annotations::{
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use document::{Document, OpenError};
+pub use outline_nav::{
+    active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
+    outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,
+    OutlineRow,
+};
 pub use print::PrintSettings;
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::OutlineItem;

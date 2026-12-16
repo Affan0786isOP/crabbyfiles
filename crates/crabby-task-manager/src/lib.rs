@@ -9,6 +9,19 @@
 //! `taskkill` on Windows and `kill(1)` elsewhere.
 
 pub mod agent;
+pub mod resource;
+
+pub use resource::{
+    filter_disks, filter_net, group_by_name, human_rate, parse_diskstats, parse_net_dev,
+    parse_pressure,
+    // Aliased: this crate root already has `parse_proc_io` (Option
+    // pair, per-process) and `Pressure` (per-resource PSI summary)
+    // from the system-tools round; the resource module's versions
+    // (full counters / single PSI file) keep distinct names.
+    parse_proc_io as parse_proc_io_counters, sample_resources, sort_disk_rates, sort_net_rates,
+    DiskRate, DiskStat, NetDev, NetRate, Pressure as ResourcePressure, ProcIo, ResourceSnapshot,
+    ResourceTracker, RingBuffer,
+};
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
@@ -16,6 +29,66 @@ pub use agent::{
 };
 
 use std::collections::HashMap;
+
+/// Parse `/proc/<pid>/io`. Only `read_bytes`/`write_bytes` (bytes
+/// that reached the storage layer) are kept; the char-level
+/// counters include pipes/terminals and would mislead as "disk I/O".
+pub fn parse_proc_io(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut read = None;
+    let mut write = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("read_bytes:") {
+            read = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("write_bytes:") {
+            write = v.trim().parse().ok();
+        }
+    }
+    (read, write)
+}
+
+/// Linux Pressure Stall Information (`/proc/pressure/{cpu,memory,io}`):
+/// the `some avg10` value is the share of the last 10s in which at
+/// least one task stalled on that resource. `None` per resource
+/// when PSI is not compiled in / not readable — never invented.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pressure {
+    pub cpu_some_avg10: Option<f32>,
+    pub memory_some_avg10: Option<f32>,
+    pub io_some_avg10: Option<f32>,
+}
+
+impl Pressure {
+    pub fn any(&self) -> bool {
+        self.cpu_some_avg10.is_some()
+            || self.memory_some_avg10.is_some()
+            || self.io_some_avg10.is_some()
+    }
+    /// Worst (largest) stall share across resources, for colouring.
+    pub fn worst(&self) -> Option<f32> {
+        [
+            self.cpu_some_avg10,
+            self.memory_some_avg10,
+            self.io_some_avg10,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f32::max)
+    }
+}
+
+/// Extract `some avg10=` from one `/proc/pressure/*` file body.
+pub fn parse_pressure_some_avg10(text: &str) -> Option<f32> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("some ") {
+            for field in rest.split_whitespace() {
+                if let Some(v) = field.strip_prefix("avg10=") {
+                    return v.parse().ok();
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which
 /// is what `/proc/<pid>/stat` utime/stime are reported in.
@@ -38,6 +111,15 @@ pub struct ProcInfo {
     pub vsize_kb: u64,
     pub swap_kb: u64,
     pub threads: u32,
+    /// Storage bytes actually read/written (`read_bytes` /
+    /// `write_bytes` in `/proc/<pid>/io`). `None` when the file is
+    /// unreadable (other users' processes without ptrace access) —
+    /// shown as unavailable, never as zero.
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    /// Open file descriptors (`/proc/<pid>/fd` entry count).
+    /// `None` when not readable for this process.
+    pub fd_count: Option<u32>,
 }
 
 impl ProcInfo {
@@ -94,6 +176,9 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
         vsize_kb: num(23).unwrap_or(0) / 1024,
         swap_kb: 0,
         threads: num(20).unwrap_or(1) as u32,
+        io_read_bytes: None,
+        io_write_bytes: None,
+        fd_count: None,
     })
 }
 
@@ -250,6 +335,7 @@ pub struct SystemSnapshot {
     pub cores: Vec<CpuTimes>,
     pub mem: MemInfo,
     pub load: (f32, f32, f32),
+    pub pressure: Pressure,
     pub uptime_secs: u64,
     pub procs: Vec<ProcInfo>,
 }
@@ -291,6 +377,17 @@ fn sample_linux() -> SystemSnapshot {
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
         .unwrap_or(0.0) as u64;
+    let pressure = Pressure {
+        cpu_some_avg10: std::fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|t| parse_pressure_some_avg10(&t)),
+        memory_some_avg10: std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|t| parse_pressure_some_avg10(&t)),
+        io_some_avg10: std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|t| parse_pressure_some_avg10(&t)),
+    };
     let users = std::fs::read_to_string("/etc/passwd")
         .map(|s| parse_passwd(&s))
         .unwrap_or_default();
@@ -312,6 +409,14 @@ fn sample_linux() -> SystemSnapshot {
             if let Ok(status) = std::fs::read_to_string(format!("{base}/status")) {
                 apply_status(&mut p, &status);
             }
+            if let Ok(io) = std::fs::read_to_string(format!("{base}/io")) {
+                let (r, w) = parse_proc_io(&io);
+                p.io_read_bytes = r;
+                p.io_write_bytes = w;
+            }
+            p.fd_count = std::fs::read_dir(format!("{base}/fd"))
+                .ok()
+                .map(|rd| rd.count() as u32);
             let raw = std::fs::read(format!("{base}/cmdline")).unwrap_or_default();
             p.cmdline = parse_cmdline(&raw, &p.name);
             p.user = users
@@ -326,6 +431,7 @@ fn sample_linux() -> SystemSnapshot {
         cores,
         mem,
         load,
+        pressure,
         uptime_secs,
         procs,
     }
@@ -557,6 +663,15 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
 
 // ---------- formatting ----------
 
+/// Human byte count for I/O totals (binary units, like `human_kb`).
+pub fn human_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        human_kb(bytes / 1024)
+    }
+}
+
 pub fn human_kb(kb: u64) -> String {
     if kb >= 1_048_576 {
         format!("{:.1} GiB", kb as f64 / 1_048_576.0)
@@ -599,12 +714,45 @@ pub enum ThemeChoice {
     Glass,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabChoice {
+    #[default]
+    Processes,
+    Performance,
+    Resource,
+}
+impl TabChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Processes => "Processes",
+            Self::Performance => "Performance",
+            Self::Resource => "Resource Monitor",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "processes" | "process" => Some(Self::Processes),
+            "performance" | "perf" => Some(Self::Performance),
+            "resource" | "resources" | "monitor" => Some(Self::Resource),
+            _ => None,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Processes => Self::Performance,
+            Self::Performance => Self::Resource,
+            Self::Resource => Self::Processes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    pub tab: TabChoice,
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
@@ -613,6 +761,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--tab" => {
+                let v = it
+                    .next()
+                    .ok_or("--tab needs processes|performance|resource")?;
+                a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
+            }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -623,6 +777,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--theme=") => {
                 let v = &other["--theme=".len()..];
                 a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            other if other.starts_with("--tab=") => {
+                let v = &other["--tab=".len()..];
+                a.tab = TabChoice::parse(v).ok_or(format!("unknown tab {v:?}"))?;
             }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
@@ -645,13 +803,13 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
-Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too)
-  --once           Print a one-shot process table to stdout and exit
+  --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
 In the window: type to search, click a column to sort, Up/Down to
@@ -1092,6 +1250,28 @@ mod tests {
         assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
         assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
         assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn proc_io_and_pressure_parsers() {
+        let io = "rchar: 999999\nwchar: 8888\nsyscr: 10\nsyscw: 5\nread_bytes: 409600\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io(io), (Some(409600), Some(8192)));
+        assert_eq!(parse_proc_io(""), (None, None));
+        assert_eq!(parse_proc_io("read_bytes: junk\n"), (None, None));
+
+        let psi = "some avg10=12.34 avg60=5.00 avg300=1.00 total=123456\nfull avg10=3.00 avg60=1.00 avg300=0.50 total=999\n";
+        assert_eq!(parse_pressure_some_avg10(psi), Some(12.34));
+        assert_eq!(parse_pressure_some_avg10("full avg10=3.00\n"), None);
+        assert_eq!(parse_pressure_some_avg10(""), None);
+        let pr = Pressure {
+            cpu_some_avg10: Some(12.34),
+            memory_some_avg10: None,
+            io_some_avg10: Some(40.0),
+        };
+        assert!(pr.any());
+        assert_eq!(pr.worst(), Some(40.0));
+        assert!(!Pressure::default().any());
+        assert_eq!(Pressure::default().worst(), None);
     }
 
     #[test]
