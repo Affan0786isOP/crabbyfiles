@@ -2081,6 +2081,14 @@ impl App {
             }
             if active {
                 p.border(r, 8.0, 1.0, t.border);
+                // Crab accent underline, the same active-tab
+                // language as the suite apps' tab strips.
+                if r.width() > 32.0 {
+                    p.fill_rect(
+                        Rect::new(r.left() + 12.0, r.bottom() - 3.0, r.width() - 24.0, 3.0),
+                        t.accent,
+                    );
+                }
             }
             let title = self
                 .tabs
@@ -2330,12 +2338,22 @@ impl App {
                 (i18n::t("col.size"), SortKey::Size, size_x),
                 (i18n::t("col.modified"), SortKey::Modified, mod_x),
             ] {
-                let s = if self.sort_key == key {
+                let sorted = self.sort_key == key;
+                let s = if sorted {
                     format!("{label}{arrow}")
                 } else {
                     label.to_string()
                 };
-                text.draw(p, &s, x, header_y + 25.0, 13.0, t.text_muted);
+                // The sorted column reads in the accent, like the
+                // active tab/sidebar row, not just by its arrow.
+                text.draw(
+                    p,
+                    &s,
+                    x,
+                    header_y + 25.0,
+                    13.0,
+                    if sorted { t.accent } else { t.text_muted },
+                );
             }
         } else {
             let label = match self.view {
@@ -2435,7 +2453,9 @@ impl App {
         // Status bar
         let sy = h - STATUS_H;
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
-        p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
+        // Accent hairline over the status bar, matching the suite
+        // apps' status bars (drawn, never a hit target).
+        p.fill_rect(Rect::new(0.0, sy, w, 2.0), t.accent.with_alpha(190));
         let sel_count = self.selected_count();
         let sel_one = if sel_count == 1 {
             self.single_selected_entry()

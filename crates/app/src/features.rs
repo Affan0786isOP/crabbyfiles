@@ -446,13 +446,49 @@ impl App {
         );
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
+            // Empty state as a roomy card (accent-soft eye mark +
+            // fitted, centered hint), not a lone grey sentence
+            // floating in a blank pane.
+            let card = Rect::new(x + 18.0, top + 52.0, PREVIEW_W - 36.0, 168.0);
+            p.rounded_rect(card, 14.0, t.background);
+            p.border(card, 14.0, 1.0, t.border);
+            let cx = card.center().x;
+            p.circle(Point::new(cx, card.top() + 52.0), 27.0, t.surface_selected);
+            p.circle_border(
+                Point::new(cx, card.top() + 52.0),
+                27.0,
+                1.5,
+                t.accent.with_alpha(130),
+            );
+            icons::glyph(
+                p,
+                Rect::new(cx - 22.0, card.top() + 30.0, 44.0, 44.0),
+                icons::Glyph::Eye,
+                t.accent,
+            );
+            let hint = text.fit(&i18n::t("preview.select"), 13.5, card.width() - 36.0);
+            let hw = text.width(&hint, 13.5);
             text.draw(
                 p,
-                &i18n::t("preview.select"),
-                x + 18.0,
-                top + 62.0,
+                &hint,
+                cx - hw / 2.0,
+                card.top() + 112.0,
                 13.5,
                 t.text_muted,
+            );
+            let sub = text.fit(
+                &i18n::t("preview.space_quicklook"),
+                11.5,
+                card.width() - 36.0,
+            );
+            let sw = text.width(&sub, 11.5);
+            text.draw(
+                p,
+                &sub,
+                cx - sw / 2.0,
+                card.top() + 138.0,
+                11.5,
+                t.text_faint,
             );
             return;
         };
