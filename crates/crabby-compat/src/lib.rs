@@ -1,7 +1,8 @@
 //! Crabby Compatibility: Proton/Wine launcher *detection* and
-//! dry-run planning, prefix/profile/association management, a
-//! seamless-VM design subset with image/snapshot model, and
-//! failure learning. Pure std, no dependencies.
+//! dry-run planning, prefix lifecycle/profile/association
+//! management, runtime version-probe plans, a seamless-VM design
+//! subset with image/snapshot model, and opt-in failure learning.
+//! Pure std, no dependencies.
 //!
 //! Honesty rules (same as the rest of Crabby):
 //! - Detection and inspection really probe the filesystem
@@ -15,15 +16,18 @@
 //!   no recursive delete exists here. The one write outside the
 //!   crate's own text stores is `association::install_association`,
 //!   scoped to a caller-supplied config directory.
-//! - Failure learning is local, bounded, and explainable: it counts
-//!   recorded outcomes per runtime and derives suggestions with the
-//!   counts attached. No telemetry leaves the machine.
+//! - Failure learning is local, bounded, opt-in, and explainable:
+//!   a fresh store records nothing until consent is granted, and
+//!   recommendations cite the recorded counts. No telemetry leaves
+//!   the machine.
 
 pub mod association;
 pub mod detection;
 pub mod launch;
 pub mod learning;
+pub mod lifecycle;
 pub mod prefix;
+pub mod probe;
 pub mod profile;
 mod textfmt;
 pub mod vm;
@@ -41,11 +45,19 @@ pub use launch::{
     RuntimeChoice,
 };
 pub use learning::{
-    classify_failure, FailureKind, FailureRecord, FailureStore, Recommendation, Suggestion,
+    classify_failure, FailureKind, FailureRecord, FailureStore, LearningConsent, Recommendation,
+    Suggestion,
+};
+pub use lifecycle::{
+    observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
 pub use prefix::{
     inspect_prefix, plan_create_prefix, ManagedPrefix, PrefixArch, PrefixHealth, PrefixInspection,
     PrefixKind, PrefixRegistry,
+};
+pub use probe::{
+    apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
+    reconcile_version, ProbeUnavailable, ProbedVersion, VersionProbePlan, VersionReconcile,
 };
 pub use profile::{
     apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode, DllOverride,

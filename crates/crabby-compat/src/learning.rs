@@ -2,10 +2,14 @@
 //! outcomes per (program, runtime), and recommend the next attempt
 //! with the evidence attached.
 //!
-//! Local and bounded by design: at most [`MAX_RECORDS`] records,
-//! stderr is reduced to a normalized signature (paths, hex
-//! addresses, and numbers stripped) before storage, and nothing is
-//! sent anywhere. Recommendations are explainable counts, not a
+//! Local, bounded, and opt-in by design: a fresh store records
+//! nothing until the user grants [`LearningConsent::On`] (per-program
+//! exclusions apply on top), at most [`MAX_RECORDS`] records are
+//! kept, stderr is reduced to a normalized signature (paths, hex
+//! addresses, and numbers stripped) before storage, history can be
+//! erased per program or pruned by age, and nothing is sent
+//! anywhere. Reading/recommending from existing records needs no
+//! consent — only recording new ones does. Recommendations are explainable counts, not a
 //! model: "Proton 9.0 failed 3x with MissingDll; Wine Staging has
 //! 2 successes" is the whole reasoning, shown to the user.
 
@@ -216,8 +220,44 @@ pub struct Recommendation {
     pub suggestions: Vec<Suggestion>,
 }
 
+/// Whether failure learning may record new outcomes. Off is the
+/// default for a fresh store and for pre-consent (v1) files:
+/// recording a user's program history is opt-in, never assumed
+/// from the store merely existing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LearningConsent {
+    #[default]
+    Off,
+    On,
+}
+
+impl LearningConsent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off (not recording)",
+            Self::On => "on (recording locally)",
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FailureStore {
+    consent: LearningConsent,
+    /// Program keys the user excluded even with consent on.
+    excluded: Vec<String>,
     records: Vec<FailureRecord>,
     /// (program, runtime_id) success counts.
     successes: Vec<(String, String, u32)>,
@@ -231,10 +271,105 @@ pub fn program_key(program: &std::path::Path) -> String {
 }
 
 impl FailureStore {
+    /// A fresh store with consent **off**: it records nothing
+    /// until [`Self::set_consent`] grants it.
     pub fn new() -> Self {
         Self::default()
     }
 
+    pub fn with_consent(consent: LearningConsent) -> Self {
+        Self {
+            consent,
+            ..Self::default()
+        }
+    }
+
+    pub fn consent(&self) -> LearningConsent {
+        self.consent
+    }
+
+    /// Grant or revoke recording consent. Revoking stops new
+    /// records immediately; existing history stays until erased
+    /// with [`Self::forget_program`] / [`Self::forget_all`], so
+    /// the user chooses retention separately from recording.
+    pub fn set_consent(&mut self, consent: LearningConsent) {
+        self.consent = consent;
+    }
+
+    /// Exclude one program from recording even with consent on
+    /// (e.g. a work tool among games). Returns false if already
+    /// excluded.
+    pub fn exclude_program(&mut self, program: &std::path::Path) -> bool {
+        let key = program_key(program);
+        if self.excluded.contains(&key) {
+            false
+        } else {
+            self.excluded.push(key);
+            true
+        }
+    }
+
+    pub fn include_program(&mut self, program: &std::path::Path) -> bool {
+        let key = program_key(program);
+        match self.excluded.iter().position(|k| *k == key) {
+            Some(pos) => {
+                self.excluded.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn is_excluded(&self, program: &std::path::Path) -> bool {
+        self.excluded.contains(&program_key(program))
+    }
+
+    pub fn excluded_programs(&self) -> &[String] {
+        &self.excluded
+    }
+
+    /// True when an outcome for this program would be recorded.
+    pub fn recording_allowed(&self, program: &std::path::Path) -> bool {
+        self.consent == LearningConsent::On && !self.is_excluded(program)
+    }
+
+    /// Erase all history (failures and successes) for one program.
+    /// Returns `(failure records removed, success entries removed)`.
+    /// Consent and exclusion settings are untouched.
+    pub fn forget_program(&mut self, program: &std::path::Path) -> (usize, usize) {
+        let key = program_key(program);
+        let before = self.records.len();
+        self.records.retain(|r| r.program != key);
+        let failures = before - self.records.len();
+        let before = self.successes.len();
+        self.successes.retain(|(p, _, _)| *p != key);
+        (failures, before - self.successes.len())
+    }
+
+    /// Erase all recorded history. Consent/exclusions remain, so
+    /// "start fresh" does not silently re-enable or disable
+    /// recording.
+    pub fn forget_all(&mut self) -> (usize, usize) {
+        let out = (self.records.len(), self.successes.len());
+        self.records.clear();
+        self.successes.clear();
+        out
+    }
+
+    /// Drop failure records older than `cutoff_unix` (retention).
+    /// Success counts carry no timestamps and are kept; use
+    /// [`Self::forget_program`] to erase those. Returns records
+    /// removed.
+    pub fn prune_older_than(&mut self, cutoff_unix: i64) -> usize {
+        let before = self.records.len();
+        self.records.retain(|r| r.at_unix >= cutoff_unix);
+        before - self.records.len()
+    }
+
+    /// Record a failure if consent allows. Returns the classified
+    /// kind when recorded, `None` when consent is off or the
+    /// program is excluded — callers must not claim learning
+    /// happened when it did not.
     pub fn record_failure(
         &mut self,
         program: &std::path::Path,
@@ -242,7 +377,10 @@ impl FailureStore {
         exit_code: Option<i32>,
         stderr_tail: &str,
         at_unix: i64,
-    ) -> FailureKind {
+    ) -> Option<FailureKind> {
+        if !self.recording_allowed(program) {
+            return None;
+        }
         let kind = classify_failure(exit_code, stderr_tail);
         self.records.push(FailureRecord {
             program: program_key(program),
@@ -255,10 +393,14 @@ impl FailureStore {
             let excess = self.records.len() - MAX_RECORDS;
             self.records.drain(..excess);
         }
-        kind
+        Some(kind)
     }
 
-    pub fn record_success(&mut self, program: &std::path::Path, runtime_id: &str) {
+    /// Record a success if consent allows; false when not recorded.
+    pub fn record_success(&mut self, program: &std::path::Path, runtime_id: &str) -> bool {
+        if !self.recording_allowed(program) {
+            return false;
+        }
         let key = program_key(program);
         if let Some(entry) = self
             .successes
@@ -269,6 +411,7 @@ impl FailureStore {
         } else {
             self.successes.push((key, runtime_id.to_string(), 1));
         }
+        true
     }
 
     pub fn failures_for(&self, program: &std::path::Path, runtime_id: &str) -> u32 {
@@ -481,6 +624,10 @@ impl FailureStore {
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# crabby-compat failure learning v1\n");
+        out.push_str(&format!("C\t{}\n", self.consent.as_str()));
+        for key in &self.excluded {
+            out.push_str(&format!("X\t{key}\n"));
+        }
         for r in &self.records {
             out.push_str(&format!(
                 "F\t{}\t{}\t{}\t{}\t{}\n",
@@ -509,6 +656,17 @@ impl FailureStore {
             }
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
+                // Absent in pre-consent v1 files: consent stays Off
+                // (the default), records remain readable.
+                ["C", consent] => match LearningConsent::from_str(consent) {
+                    Some(c) => store.consent = c,
+                    None => skipped += 1,
+                },
+                ["X", program] => {
+                    if !store.excluded.iter().any(|k| k == program) {
+                        store.excluded.push(program.to_string());
+                    }
+                }
                 ["F", program, runtime, kind, at, signature] => {
                     match (FailureKind::from_str(kind), at.parse::<i64>()) {
                         (Some(kind), Ok(at_unix)) => store.records.push(FailureRecord {
@@ -609,7 +767,7 @@ mod tests {
         let proton = install("proton:Proton 9.0", "Proton 9.0", RuntimeKind::Proton);
         let wine = install("wine:wine", "wine", RuntimeKind::Wine);
         let installs = vec![proton, wine];
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         // No history: newest/first detected wins.
         assert_eq!(
             store.recommend(prog, &installs).runtime_id.as_deref(),
@@ -635,7 +793,7 @@ mod tests {
     fn anticheat_recommends_vm_fallback() {
         let prog = Path::new("shooter.exe");
         let installs = vec![install("proton:P", "Proton 9.0", RuntimeKind::Proton)];
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         store.record_failure(
             prog,
             "proton:P",
@@ -650,7 +808,7 @@ mod tests {
     #[test]
     fn persistence_roundtrips_and_skips_corrupt_lines() {
         let prog = Path::new("Game.exe");
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         store.record_failure(prog, "proton:P", Some(1), "Library A.dll not found", 42);
         store.record_success(prog, "wine:wine");
         store.record_success(prog, "wine:wine");
@@ -665,7 +823,7 @@ mod tests {
     #[test]
     fn store_is_bounded() {
         let prog = Path::new("g.exe");
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         for i in 0..(MAX_RECORDS + 10) {
             store.record_failure(prog, "wine:wine", Some(1), "odd", i as i64);
         }
@@ -687,7 +845,7 @@ mod tests {
             FailureKind::DiskFull
         );
         let prog = Path::new("Game.exe");
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         store.record_failure(prog, "wine:wine", Some(1), "Permission denied", 7);
         let (back, skipped) = FailureStore::parse(&store.to_text());
         assert_eq!(skipped, 0);
@@ -697,7 +855,7 @@ mod tests {
     #[test]
     fn dominant_signature_groups_recurring_error() {
         let prog = Path::new("Game.exe");
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(LearningConsent::On);
         for i in 0..3 {
             store.record_failure(prog, "wine:wine", Some(1), "Library A.dll not found", i);
         }
@@ -706,5 +864,86 @@ mod tests {
         assert_eq!(n, 3);
         assert!(sig.contains("not found"), "{sig}");
         assert!(store.dominant_signature(prog, "proton:P").is_none());
+    }
+
+    #[test]
+    fn recording_is_opt_in_with_per_program_exclusion() {
+        let prog = Path::new("/games/Game.exe");
+        let mut store = FailureStore::new();
+        assert_eq!(store.consent(), LearningConsent::Off);
+        assert_eq!(
+            store.record_failure(prog, "wine:wine", Some(1), "Library A.dll not found", 1),
+            None
+        );
+        assert!(!store.record_success(prog, "wine:wine"));
+        assert!(store.records().is_empty());
+        store.set_consent(LearningConsent::On);
+        assert!(store
+            .record_failure(prog, "wine:wine", Some(1), "Library A.dll not found", 2)
+            .is_some());
+        // Exclusion wins over consent, for this program only.
+        assert!(store.exclude_program(prog));
+        assert!(!store.exclude_program(prog));
+        assert_eq!(
+            store.record_failure(prog, "wine:wine", Some(1), "Library A.dll not found", 3),
+            None
+        );
+        assert!(store
+            .record_failure(
+                Path::new("/games/Other.exe"),
+                "wine:wine",
+                Some(1),
+                "Library A.dll not found",
+                3
+            )
+            .is_some());
+        assert!(store.include_program(prog));
+        assert!(store.recording_allowed(prog));
+        // Consent + exclusions persist; revoking stops recording
+        // but does not erase history on its own.
+        store.exclude_program(Path::new("/games/Other.exe"));
+        let (back, skipped) = FailureStore::parse(&store.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(back.consent(), LearningConsent::On);
+        assert!(back.is_excluded(Path::new("other.exe")));
+        let mut back = back;
+        back.set_consent(LearningConsent::Off);
+        assert_eq!(back.records().len(), 2);
+    }
+
+    #[test]
+    fn pre_consent_files_parse_with_recording_off() {
+        let text = "# crabby-compat failure learning v1\n\
+                    F\tgame.exe\twine:wine\tmissing-dll\t42\tlibrary a.dll not found\n\
+                    S\tgame.exe\twine:wine\t2\n";
+        let (mut store, skipped) = FailureStore::parse(text);
+        assert_eq!(skipped, 0);
+        assert_eq!(store.consent(), LearningConsent::Off);
+        assert_eq!(store.failures_for(Path::new("Game.exe"), "wine:wine"), 1);
+        assert_eq!(
+            store.record_failure(Path::new("Game.exe"), "wine:wine", Some(1), "x", 1),
+            None
+        );
+    }
+
+    #[test]
+    fn forget_and_prune_erase_history() {
+        let game = Path::new("/games/Game.exe");
+        let other = Path::new("/games/Other.exe");
+        let mut store = FailureStore::with_consent(LearningConsent::On);
+        store.record_failure(game, "wine:wine", Some(1), "Library A.dll not found", 100);
+        store.record_failure(game, "wine:wine", Some(1), "Library A.dll not found", 200);
+        store.record_failure(other, "wine:wine", Some(1), "Library A.dll not found", 300);
+        store.record_success(game, "proton:P");
+        assert_eq!(store.prune_older_than(200), 1);
+        assert_eq!(store.records().len(), 2);
+        assert_eq!(store.forget_program(game), (1, 1));
+        assert_eq!(store.failures_for(game, "wine:wine"), 0);
+        assert_eq!(store.successes_for(game, "proton:P"), 0);
+        assert_eq!(store.failures_for(other, "wine:wine"), 1);
+        assert_eq!(store.forget_all(), (1, 0));
+        assert!(store.records().is_empty());
+        // Erasing does not change consent.
+        assert_eq!(store.consent(), LearningConsent::On);
     }
 }

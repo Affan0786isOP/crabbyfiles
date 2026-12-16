@@ -1,14 +1,18 @@
 //! Dry-run launch plans for Proton/Wine.
 //!
-//! A plan is argv + env + warnings, built from a *detected*
+//! A plan is argv + env + cwd + warnings, built from a *detected*
 //! runtime. Nothing here spawns a process. Env is allowlisted:
-//! loader-injection keys (`LD_PRELOAD`, `DYLD_*`, ...) and shell
-//! metacharacter tricks can never enter a plan, and argv is a
-//! vector end to end (no shell string is ever constructed).
+//! loader-injection keys (`LD_PRELOAD`, `DYLD_*`, ...), Wine/Proton
+//! executable-substitution keys (`WINELOADER`, `WINESERVER`,
+//! `WINEDLLPATH`, `STEAM_COMPAT_*`), and session-credential keys
+//! can never enter a plan; env values, program arguments, the
+//! virtual-desktop spec, and the working directory are validated
+//! for confinement, and argv is a vector end to end (no shell
+//! string is ever constructed).
 
 use crate::detection::{BinaryKind, PeArch, RuntimeInstall};
 use crate::learning::FailureStore;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeChoice {
@@ -45,6 +49,11 @@ pub struct LaunchRequest {
     /// Extra env, filtered through the allowlist in `build_launch_plan`.
     pub extra_env: Vec<(String, String)>,
     pub desktop: Option<DesktopSpec>,
+    /// Working directory for the program. `None` means the
+    /// program's own directory (what most Windows programs assume);
+    /// the resolved value is always spelled out on the plan so an
+    /// executor never inherits an ambient cwd by accident.
+    pub cwd: Option<PathBuf>,
 }
 
 impl LaunchRequest {
@@ -62,6 +71,7 @@ impl LaunchRequest {
             fsync: true,
             extra_env: Vec::new(),
             desktop: None,
+            cwd: None,
         }
     }
 }
@@ -99,6 +109,10 @@ pub struct LaunchPlan {
     pub runtime_name: String,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Resolved working directory, or `None` when neither the
+    /// request nor the program path determines one (a `Warn`
+    /// check says so; the executor must not guess silently).
+    pub cwd: Option<PathBuf>,
     pub warnings: Vec<String>,
     /// Why this runtime was chosen (learned counts or default rule).
     pub reasons: Vec<String>,
@@ -142,18 +156,35 @@ impl std::fmt::Display for PlanError {
 impl std::error::Error for PlanError {}
 
 const DENIED_ENV: &[&str] = &[
+    // Loader injection.
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "PATH",
+    // Plan-owned compat paths (set by the builder, never by profiles).
     "STEAM_COMPAT_DATA_PATH",
     "STEAM_COMPAT_CLIENT_INSTALL_PATH",
     "WINEPREFIX",
+    // Executable/library substitution inside Wine/Proton: these
+    // redirect which loader, server, or DLL search path runs.
+    "WINELOADER",
+    "WINESERVER",
+    "WINEDLLPATH",
+    "WINEPATH",
+    "WINE",
+    // Session credentials / identity an app profile must not move.
+    "HOME",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
 ];
 
-fn env_allowed(key: &str) -> bool {
+/// Whether an env key may enter a launch plan from a profile or
+/// request. Shared with profile validation so the two layers can
+/// never disagree about what is allowed.
+pub(crate) fn env_key_allowed(key: &str) -> bool {
     !key.is_empty()
         && key
             .chars()
@@ -161,6 +192,30 @@ fn env_allowed(key: &str) -> bool {
         && !DENIED_ENV.contains(&key)
         && !key.starts_with("LD_")
         && !key.starts_with("DYLD_")
+        && !key.starts_with("STEAM_COMPAT_")
+}
+
+/// Env values ride in argv-adjacent structures and text stores:
+/// NUL/newline can truncate or forge entries downstream, and an
+/// unbounded value is a memory/DoS vector in a stored profile.
+pub(crate) fn env_value_allowed(value: &str) -> bool {
+    value.len() <= 4096 && !value.contains(['\0', '\n', '\r'])
+}
+
+fn has_parent_component(path: &Path) -> bool {
+    path.components().any(|c| c == Component::ParentDir)
+}
+
+/// The cwd a plan will carry: explicit request first, else the
+/// program's directory, else honestly unknown.
+fn resolve_cwd(req: &LaunchRequest) -> Option<PathBuf> {
+    if let Some(cwd) = &req.cwd {
+        return Some(cwd.clone());
+    }
+    match req.program.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Some(parent.to_path_buf()),
+        _ => None,
+    }
 }
 
 fn pick<'a>(
@@ -299,6 +354,114 @@ fn preflight_checks(
             "Proton found outside a Steam root; some builds refuse to start".into(),
         ));
     }
+    // Confinement: lexical `..` defeats every starts_with test
+    // below and in the prefix-location check, so name it.
+    for (label, path) in [("program", &req.program), ("prefix", &req.prefix)] {
+        if has_parent_component(path) {
+            checks.push(check(
+                "Path normalization",
+                CheckStatus::Warn,
+                format!(
+                    "{label} path {} contains .. components; confinement                      checks are lexical and may misjudge it",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    // Working directory: explicit, confined, never ambient.
+    match resolve_cwd(req) {
+        None => checks.push(check(
+            "Working directory",
+            CheckStatus::Warn,
+            "no working directory determined; executor must choose one explicitly".into(),
+        )),
+        Some(cwd) if !cwd.is_absolute() => checks.push(check(
+            "Working directory",
+            CheckStatus::Block,
+            format!(
+                "working directory {} is relative; resolution depends on the executor",
+                cwd.display()
+            ),
+        )),
+        Some(cwd) if has_parent_component(&cwd) => checks.push(check(
+            "Working directory",
+            CheckStatus::Block,
+            format!(
+                "working directory {} contains .. components and escapes confinement checks",
+                cwd.display()
+            ),
+        )),
+        Some(cwd) => {
+            let in_program_dir = req
+                .program
+                .parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty() && cwd.starts_with(parent));
+            let in_prefix = cwd.starts_with(&req.prefix);
+            if in_program_dir || in_prefix {
+                checks.push(check(
+                    "Working directory",
+                    CheckStatus::Pass,
+                    format!(
+                        "{} ({})",
+                        cwd.display(),
+                        if in_prefix && !in_program_dir {
+                            "inside the prefix"
+                        } else {
+                            "program directory"
+                        }
+                    ),
+                ));
+            } else {
+                checks.push(check(
+                    "Working directory",
+                    CheckStatus::Warn,
+                    format!(
+                        "working directory {} is outside both the program directory                          and the prefix; relative save/config paths will land there",
+                        cwd.display()
+                    ),
+                ));
+            }
+        }
+    }
+    // Arguments are argv elements (no shell), but NUL truncates at
+    // exec and unbounded counts/sizes break stored profiles.
+    if req.args.len() > 256 || req.args.iter().any(|a| a.len() > 8192 || a.contains('\0')) {
+        checks.push(check(
+            "Program arguments",
+            CheckStatus::Block,
+            format!(
+                "{} argument(s); each must be <= 8192 bytes with no NUL, at most 256 total",
+                req.args.len()
+            ),
+        ));
+    } else if !req.args.is_empty() {
+        checks.push(check(
+            "Program arguments",
+            CheckStatus::Pass,
+            format!("{} argument(s), passed as argv elements", req.args.len()),
+        ));
+    }
+    // The desktop name is interpolated into explorer's
+    // /desktop=name,WxH element: a comma or space in it forges a
+    // different spec, so validate the shape, not just the size.
+    if let Some(d) = &req.desktop {
+        let name_ok = !d.name.is_empty()
+            && d.name.len() <= 32
+            && d.name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        let size_ok = (320..=7680).contains(&d.width) && (200..=4320).contains(&d.height);
+        if !name_ok || !size_ok {
+            checks.push(check(
+                "Virtual desktop",
+                CheckStatus::Block,
+                format!(
+                    "desktop {:?} {}x{} is invalid: name must be 1-32 chars of                      [A-Za-z0-9_-], size within 320x200..7680x4320",
+                    d.name, d.width, d.height
+                ),
+            ));
+        }
+    }
     if !warnings.is_empty() {
         checks.push(check(
             "Plan warnings",
@@ -422,7 +585,11 @@ pub fn build_launch_plan(
     };
 
     for (k, v) in &req.extra_env {
-        if env_allowed(k) {
+        if env_key_allowed(k) && !env_value_allowed(v) {
+            warnings.push(format!(
+                "dropped env key {k}: value contains NUL/newline or exceeds 4096 bytes"
+            ));
+        } else if env_key_allowed(k) {
             if let Some(existing) = env.iter_mut().find(|(ek, _)| ek == k) {
                 warnings.push(format!("env key {k} set twice; last value wins"));
                 existing.1 = v.clone();
@@ -443,6 +610,7 @@ pub fn build_launch_plan(
         runtime_name: runtime.name.clone(),
         argv,
         env,
+        cwd: resolve_cwd(req),
         warnings,
         reasons,
     })
@@ -539,7 +707,7 @@ mod tests {
 
     #[test]
     fn auto_choice_follows_learned_history() {
-        let mut store = FailureStore::new();
+        let mut store = FailureStore::with_consent(crate::learning::LearningConsent::On);
         let prog = Path::new("/games/Game.exe");
         for i in 0..2 {
             store.record_failure(
@@ -579,7 +747,7 @@ mod tests {
                 .iter()
                 .filter(|c| c.status == CheckStatus::Warn)
                 .count(),
-            3 // relative program, relative prefix, dry-run notice
+            4 // relative program, relative prefix, no cwd, dry-run notice
         );
     }
 
@@ -618,5 +786,96 @@ mod tests {
         let plan = build_launch_plan(&r, &[proton()], None).unwrap();
         assert!(!plan.argv.iter().any(|a| a == "explorer"));
         assert!(plan.warnings.iter().any(|w| w.contains("virtual desktop")));
+    }
+
+    #[test]
+    fn cwd_defaults_to_program_dir_and_confines_explicit_cwd() {
+        let plan = build_launch_plan(&req(BinaryKind::PeExecutable), &[wine()], None).unwrap();
+        assert_eq!(plan.cwd.as_deref(), Some(Path::new("/games")));
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.label == "Working directory" && c.status == CheckStatus::Pass));
+        // Relative or .. cwd blocks; outside-both warns, not blocks.
+        let mut r = req(BinaryKind::PeExecutable);
+        r.cwd = Some(PathBuf::from("saves"));
+        assert!(build_launch_plan(&r, &[wine()], None).unwrap().is_blocked());
+        r.cwd = Some(PathBuf::from("/games/../etc"));
+        assert!(build_launch_plan(&r, &[wine()], None).unwrap().is_blocked());
+        r.cwd = Some(PathBuf::from("/home/u/Documents"));
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert!(!plan.is_blocked());
+        assert!(plan.checks.iter().any(|c| {
+            c.label == "Working directory"
+                && c.status == CheckStatus::Warn
+                && c.detail.contains("outside both")
+        }));
+        // Inside the prefix (installed-app layout) passes.
+        r.cwd = Some(PathBuf::from(
+            "/home/u/.local/share/crabby/compat/game/drive_c/Game",
+        ));
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.label == "Working directory" && c.status == CheckStatus::Pass));
+    }
+
+    #[test]
+    fn env_substitution_keys_and_bad_values_are_dropped() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.extra_env = vec![
+            ("WINELOADER".into(), "/tmp/evil".into()),
+            ("WINESERVER".into(), "/tmp/evil".into()),
+            ("WINEDLLPATH".into(), "/tmp/evil".into()),
+            ("STEAM_COMPAT_TOOL_PATHS".into(), "/tmp/evil".into()),
+            ("HOME".into(), "/tmp/evil".into()),
+            ("XAUTHORITY".into(), "/tmp/evil".into()),
+            ("MANGOHUD".into(), "1\nLD_PRELOAD=/tmp/evil.so".into()),
+            ("DXVK_HUD".into(), "full".into()),
+        ];
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        for denied in [
+            "WINELOADER",
+            "WINESERVER",
+            "WINEDLLPATH",
+            "STEAM_COMPAT_TOOL_PATHS",
+            "HOME",
+            "XAUTHORITY",
+            "MANGOHUD",
+        ] {
+            assert!(
+                plan.env.iter().all(|(k, _)| k != denied),
+                "{denied} leaked into plan env"
+            );
+        }
+        assert!(plan.env.contains(&("DXVK_HUD".into(), "full".into())));
+        assert_eq!(plan.warnings.len(), 7);
+    }
+
+    #[test]
+    fn args_and_desktop_spec_are_validated() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.args = vec!["-windowed".into(), "bad\0arg".into()];
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert!(plan.is_blocked());
+        assert!(plan
+            .checks
+            .iter()
+            .any(|c| c.label == "Program arguments" && c.status == CheckStatus::Block));
+        r.args = vec!["-windowed".into()];
+        r.desktop = Some(DesktopSpec {
+            name: "x,1x1".into(), // comma would forge the /desktop spec
+            width: 1920,
+            height: 1080,
+        });
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert!(plan.is_blocked());
+        r.desktop = Some(DesktopSpec {
+            name: "crabby".into(),
+            width: 100,
+            height: 1080,
+        });
+        assert!(build_launch_plan(&r, &[wine()], None).unwrap().is_blocked());
     }
 }
