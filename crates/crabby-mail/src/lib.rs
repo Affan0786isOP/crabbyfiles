@@ -18,7 +18,9 @@
 //!   audit; bodies and queue-to-Outbox behind their own grants).
 //!
 //! Network: IMAP (login, folders, header/body fetch, search,
-//! flags) and SMTP submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
+//! flags, IDLE push events, APPEND for Sent/Drafts, EXPUNGE /
+//! UID EXPUNGE, CONDSTORE changed-since flag sync) and SMTP
+//! submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
 //! a persistent offline outbox queue. [`wiring`] connects the
 //! account-setup UI, the session/env credential source, multi-
@@ -31,9 +33,11 @@
 
 pub mod protocol;
 pub use protocol::{
-    drain_queue, send_message, send_queued, sync_account, ConnectionState, DrainReport, ImapClient,
-    ImapSearch, MailError, MailResult, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder,
-    RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport,
+    apply_mailbox_events, drain_queue, format_imap_internal_date, parse_uid_set,
+    parse_untagged_event, send_message, send_queued, sync_account, AppendResult, ConnectionState,
+    DrainReport, EventApplyReport, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
+    OutgoingMessage, QueueState, QueuedMessage, RemoteFolder, RemoteMessage, Secret, SelectInfo,
+    SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
 };
 
 pub mod wiring;

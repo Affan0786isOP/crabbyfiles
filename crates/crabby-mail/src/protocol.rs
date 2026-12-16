@@ -23,10 +23,22 @@
 //! - Response sizes are capped (line 64 KiB, literal 32 MiB,
 //!   SMTP reply 64 lines) so a hostile server cannot OOM the client.
 //!
+//! IMAP IDLE (RFC 2177), APPEND with UIDPLUS `APPENDUID`
+//! (RFC 3501/4315), EXPUNGE / UID EXPUNGE, untagged mailbox
+//! events (EXISTS/RECENT/EXPUNGE/flag FETCH/VANISHED) and the
+//! CONDSTORE read side (`SELECT (CONDSTORE)`, HIGHESTMODSEQ,
+//! `CHANGEDSINCE` flag fetch, RFC 4551) are implemented and
+//! mock-server tested below. They are protocol-layer APIs: the
+//! sync cycle in `crate::wiring` does not yet drive a background
+//! IDLE loop or upload Sent/Drafts via APPEND, so sent mail is
+//! still filed locally until that wiring lands.
+//!
 //! Honest limits: password auth only (IMAP `LOGIN`, SMTP
 //! `AUTH PLAIN`/`LOGIN`; no OAuth2/XOAUTH2, no SASL-IR, no
-//! CRAM-MD5), no IDLE/CONDSTORE/QRESYNC, no APPEND (sent mail is
-//! filed locally, not uploaded), and TLS is the foundation TLS
+//! CRAM-MD5), no QRESYNC (VANISHED is parsed/applied if a server
+//! sends it, but QRESYNC is never requested), no LITERAL+
+//! (APPEND always uses a synchronizing literal), and TLS is the
+//! foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
 //! handshake). Account setup and the session/env credential
 //! source live in `crate::wiring`; until an account is
@@ -195,6 +207,14 @@ pub trait Transport: Read + Write {
     /// Upgrade a plaintext stream to TLS for `host` (SNI +
     /// certificate hostname verification).
     fn start_tls(&mut self, host: &str) -> MailResult<()>;
+    /// Adjust the read timeout. IDLE raises it past the normal
+    /// command timeout and restores it afterwards. The default
+    /// is a no-op for transports that cannot adjust it; such a
+    /// transport's own timeout then bounds an IDLE wait, which
+    /// `idle` surfaces as a clean re-issue point, not an error.
+    fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> MailResult<()> {
+        Ok(())
+    }
 }
 
 enum Inner {
@@ -272,6 +292,19 @@ impl Transport for RealTransport {
                 proto("STARTTLS on an already-encrypted or closed transport")
             }
         }
+    }
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> MailResult<()> {
+        match &self.inner {
+            Some(Inner::Plain(tcp)) => tcp.set_read_timeout(timeout)?,
+            Some(Inner::Tls(tls)) => tls.set_read_timeout(timeout)?,
+            None => {
+                return Err(MailError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "transport closed",
+                )))
+            }
+        }
+        Ok(())
     }
 }
 
@@ -485,6 +518,62 @@ pub struct SelectInfo {
     pub uid_validity: Option<u64>,
     pub uid_next: Option<u64>,
     pub read_only: bool,
+    /// CONDSTORE (RFC 4551) highest modification sequence, when
+    /// the server reports one (`[HIGHESTMODSEQ n]`). `None` also
+    /// covers `[NOMODSEQ]` (permanent modseqs unsupported).
+    pub highest_modseq: Option<u64>,
+}
+
+/// RFC 2177 recommends re-issuing IDLE at least every 29 minutes
+/// so NAT/firewall state and server timers do not kill the wait.
+/// `idle` uses this as its read timeout and returns cleanly at
+/// that point so the caller can immediately re-IDLE.
+pub const IDLE_REISSUE_SECS: u64 = 29 * 60;
+
+/// An untagged mailbox update, as delivered during IDLE and
+/// collected during any other command (see
+/// [`ImapClient::take_events`]). Sequence numbers are only valid
+/// at the instant they arrive; UIDs are the stable key, which is
+/// why `apply_mailbox_events` never deletes by sequence number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailboxEvent {
+    Exists {
+        count: u32,
+    },
+    Recent {
+        count: u32,
+    },
+    /// `* n EXPUNGE`: message at sequence `seq` was removed and
+    /// later sequence numbers shifted down by one.
+    Expunge {
+        seq: u32,
+    },
+    /// `* n FETCH (UID u FLAGS (...) [MODSEQ m])` with no body
+    /// literal: a flag change made by another client.
+    FlagsChanged {
+        seq: u32,
+        uid: Option<u64>,
+        flags: Flags,
+        modseq: Option<u64>,
+    },
+    /// `* VANISHED [(EARLIER)] uid-set` (QRESYNC, RFC 7162).
+    /// Parsed and applied if sent; never requested.
+    Vanished {
+        uid_set: String,
+        earlier: bool,
+    },
+    /// Server is closing the connection; text is scrubbed.
+    Bye(String),
+}
+
+/// Result of an APPEND. `uid`/`uid_validity` come from the
+/// UIDPLUS `[APPENDUID validity uid]` response code and are
+/// `None` on servers without UIDPLUS (the message was still
+/// stored; the caller just cannot label it by UID yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppendResult {
+    pub uid_validity: Option<u64>,
+    pub uid: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -584,6 +673,7 @@ pub struct ImapClient<T: Transport> {
     state: ConnectionState,
     capabilities: Vec<String>,
     selected: Option<String>,
+    pending_events: Vec<MailboxEvent>,
 }
 
 impl ImapClient<RealTransport> {
@@ -608,6 +698,7 @@ impl<T: Transport> ImapClient<T> {
             state: ConnectionState::Connecting,
             capabilities: Vec::new(),
             selected: None,
+            pending_events: Vec::new(),
         };
         let greeting = client.read_line()?;
         let upper = greeting.text.to_ascii_uppercase();
@@ -697,6 +788,11 @@ impl<T: Transport> ImapClient<T> {
             if line.text.starts_with("+ ") || line.text == "+" {
                 return proto("unexpected IMAP continuation request");
             }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                if self.pending_events.len() < 10_000 {
+                    self.pending_events.push(event);
+                }
+            }
             untagged.push(line);
             if untagged.len() > 100_000 {
                 return proto("too many untagged responses");
@@ -720,6 +816,44 @@ impl<T: Transport> ImapClient<T> {
 
     fn has_cap(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
+    }
+
+    pub fn supports_idle(&self) -> bool {
+        self.has_cap("IDLE")
+    }
+    pub fn supports_uidplus(&self) -> bool {
+        self.has_cap("UIDPLUS")
+    }
+    pub fn supports_condstore(&self) -> bool {
+        self.has_cap("CONDSTORE")
+    }
+    /// Folder currently SELECTed/EXAMINEd, if any.
+    pub fn selected_folder(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+    /// Drain untagged mailbox events collected during commands
+    /// since the last call (IDLE returns its events directly and
+    /// does not queue them here).
+    pub fn take_events(&mut self) -> Vec<MailboxEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Error only when capabilities are known and `cap` is
+    /// absent; with unknown capabilities the command is attempted
+    /// and the server's own NO/BAD is surfaced.
+    fn require_cap(&mut self, cap: &str) -> MailResult<()> {
+        if self.capabilities.is_empty() {
+            let _ = self.capability();
+        }
+        if !self.capabilities.is_empty() && !self.has_cap(cap) {
+            return Err(MailError::NotConfigured(match cap {
+                "IDLE" => "server does not advertise IMAP IDLE",
+                "CONDSTORE" => "server does not advertise CONDSTORE",
+                "UIDPLUS" => "server does not advertise UIDPLUS",
+                _ => "server does not advertise a required IMAP extension",
+            }));
+        }
+        Ok(())
     }
 
     /// STARTTLS upgrade (RFC 3501 §6.2.1): requires the capability,
@@ -796,15 +930,32 @@ impl<T: Transport> ImapClient<T> {
     }
 
     pub fn select(&mut self, folder: &str) -> MailResult<SelectInfo> {
-        self.select_inner(folder, false)
+        self.select_inner(folder, false, false)
     }
     pub fn examine(&mut self, folder: &str) -> MailResult<SelectInfo> {
-        self.select_inner(folder, true)
+        self.select_inner(folder, true, false)
     }
 
-    fn select_inner(&mut self, folder: &str, read_only: bool) -> MailResult<SelectInfo> {
+    /// SELECT with the CONDSTORE parameter (RFC 4551): asks the
+    /// server to report `[HIGHESTMODSEQ n]` and to include
+    /// MODSEQ in FETCH responses, enabling `fetch_changed_since`
+    /// flag sync. Refused locally when the server is known not
+    /// to advertise CONDSTORE, rather than sending a parameter
+    /// it would reject as BAD.
+    pub fn select_condstore(&mut self, folder: &str) -> MailResult<SelectInfo> {
+        self.require_cap("CONDSTORE")?;
+        self.select_inner(folder, false, true)
+    }
+
+    fn select_inner(
+        &mut self,
+        folder: &str,
+        read_only: bool,
+        condstore: bool,
+    ) -> MailResult<SelectInfo> {
         let verb = if read_only { "EXAMINE" } else { "SELECT" };
-        let lines = self.command(&format!("{verb} {}", imap_quote(folder)?), None)?;
+        let param = if condstore { " (CONDSTORE)" } else { "" };
+        let lines = self.command(&format!("{verb} {}{param}", imap_quote(folder)?), None)?;
         let mut info = SelectInfo {
             read_only,
             ..SelectInfo::default()
@@ -819,6 +970,10 @@ impl<T: Transport> ImapClient<T> {
                 info.uid_validity = bracket_number(&line.text, "UIDVALIDITY");
             } else if upper.contains("UIDNEXT") {
                 info.uid_next = bracket_number(&line.text, "UIDNEXT");
+            } else if upper.contains("HIGHESTMODSEQ") {
+                info.highest_modseq = bracket_number(&line.text, "HIGHESTMODSEQ");
+            } else if upper.contains("[NOMODSEQ]") {
+                info.highest_modseq = None;
             } else if upper.contains("[READ-ONLY]") {
                 info.read_only = true;
             }
@@ -846,13 +1001,7 @@ impl<T: Transport> ImapClient<T> {
     }
 
     fn fetch(&mut self, uid_set: &str, items: &str) -> MailResult<Vec<RemoteMessage>> {
-        if uid_set.is_empty()
-            || !uid_set
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ':' || c == ',' || c == '*')
-        {
-            return invalid(format!("bad UID set {uid_set:?}"));
-        }
+        validate_uid_set(uid_set)?;
         let lines = self.command(&format!("UID FETCH {uid_set} ({items})"), None)?;
         let mut out = Vec::new();
         for line in lines {
@@ -913,6 +1062,358 @@ impl<T: Transport> ImapClient<T> {
 
     pub fn noop(&mut self) -> MailResult<()> {
         self.command("NOOP", None).map(|_| ())
+    }
+
+    /// Wait for mailbox updates with IDLE (RFC 2177) in the
+    /// selected folder. Blocking: `handler` is called for each
+    /// event as it arrives and returning `false` ends the wait;
+    /// `max_events > 0` also ends it after that many events.
+    /// Events arriving after `DONE` but before the tagged OK are
+    /// included in the returned list (handler not called for
+    /// those, since the wait is already over).
+    ///
+    /// The read timeout is raised to [`IDLE_REISSUE_SECS`] for
+    /// the wait and restored afterwards on every path. A read
+    /// timeout is a clean re-issue point, not an error: `DONE`
+    /// is sent, the tagged OK consumed, and the events so far
+    /// returned so the caller can immediately re-IDLE. A server
+    /// `* BYE` ends the connection and is returned as an error
+    /// carrying the events' loss honestly (state Disconnected).
+    pub fn idle<F: FnMut(&MailboxEvent) -> bool>(
+        &mut self,
+        max_events: usize,
+        mut handler: F,
+    ) -> MailResult<Vec<MailboxEvent>> {
+        if self.selected.is_none() {
+            return invalid("IDLE requires a selected folder");
+        }
+        self.require_cap("IDLE")?;
+        self.conn
+            .t
+            .set_read_timeout(Some(Duration::from_secs(IDLE_REISSUE_SECS)))?;
+        let result = self.idle_inner(max_events, &mut handler);
+        // Restore the normal command timeout even on error; a
+        // failure to restore only matters if the wait succeeded.
+        let restored = self.conn.t.set_read_timeout(Some(IO_TIMEOUT));
+        match (result, restored) {
+            (Ok(events), Ok(())) => Ok(events),
+            (Ok(_), Err(e)) => Err(e),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    fn idle_inner<F: FnMut(&MailboxEvent) -> bool>(
+        &mut self,
+        max_events: usize,
+        handler: &mut F,
+    ) -> MailResult<Vec<MailboxEvent>> {
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        self.conn.write_line(&format!("{tag} IDLE"))?;
+        let mut events: Vec<MailboxEvent> = Vec::new();
+        let mut stop_after_continuation = false;
+        // Phase 1: continuation request, possibly preceded by
+        // untagged updates. A tagged reply here means the server
+        // refused IDLE outright; no DONE may be sent.
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                break;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                let keep_going = handler(&event);
+                events.push(event);
+                if !keep_going || (max_events > 0 && events.len() >= max_events) {
+                    // DONE is only legal after the continuation;
+                    // remember to stop as soon as it arrives.
+                    stop_after_continuation = true;
+                }
+            }
+        }
+        if stop_after_continuation {
+            return self.idle_done(&tag, events);
+        }
+        // Phase 2: idling. Read until handler/max/timeout stops us.
+        loop {
+            match self.read_line() {
+                Ok(line) => {
+                    if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                        // Server ended IDLE itself (e.g. timeout NO).
+                        let upper = rest.to_ascii_uppercase();
+                        if upper.starts_with("OK") {
+                            return Ok(events);
+                        }
+                        return Err(MailError::Server(scrub(rest, None)));
+                    }
+                    if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                        self.state = ConnectionState::Disconnected;
+                        self.selected = None;
+                        return Err(MailError::Server(scrub(&line.text, None)));
+                    }
+                    if let Some(event) = parse_untagged_event(&line.text) {
+                        let keep_going = handler(&event);
+                        events.push(event);
+                        if events.len() > 100_000 {
+                            return proto("too many IDLE events");
+                        }
+                        if !keep_going || (max_events > 0 && events.len() >= max_events) {
+                            break;
+                        }
+                    }
+                    // Other untagged lines (e.g. * OK still here)
+                    // are keepalives, not events.
+                }
+                Err(MailError::Io(e))
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break; // re-issue point
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.idle_done(&tag, events)
+    }
+
+    /// Send DONE and consume replies up to the tagged OK,
+    /// keeping any events that raced with it.
+    fn idle_done(
+        &mut self,
+        tag: &str,
+        mut events: Vec<MailboxEvent>,
+    ) -> MailResult<Vec<MailboxEvent>> {
+        // If DONE cannot be written the connection is dead; the
+        // read below surfaces the real error.
+        let _ = self.conn.write_line("DONE");
+        loop {
+            let line = self.read_line()?;
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok(events);
+                }
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                events.push(event);
+                if events.len() > 100_000 {
+                    return proto("too many IDLE events");
+                }
+            }
+        }
+    }
+
+    /// CREATE a folder. Exists mainly so an APPEND that fails
+    /// with `[TRYCREATE]` can be recovered by the caller:
+    /// create, then append again.
+    pub fn create_folder(&mut self, folder: &str) -> MailResult<()> {
+        self.command(&format!("CREATE {}", imap_quote(folder)?), None)
+            .map(|_| ())
+    }
+
+    /// APPEND a raw RFC 5322 message to `folder` (RFC 3501
+    /// section 6.3.11), e.g. filing a sent copy in Sent or a
+    /// draft in Drafts with the `\Draft` flag. Always uses a
+    /// synchronizing literal: the message bytes are sent only
+    /// after the server's continuation request, so a refusal
+    /// (`[TRYCREATE]`, quota, read-only) never receives the body.
+    /// `date_unix` becomes the INTERNALDATE; `None` lets the
+    /// server stamp arrival time. A trailing CRLF is added when
+    /// missing. Returns the UIDPLUS APPENDUID when offered.
+    pub fn append(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        date_unix: Option<i64>,
+        raw: &[u8],
+    ) -> MailResult<AppendResult> {
+        if raw.is_empty() {
+            return invalid("cannot APPEND an empty message");
+        }
+        if raw.len() > MAX_LITERAL {
+            return invalid("message exceeds the 32 MiB APPEND cap");
+        }
+        if raw.contains(&0) {
+            return invalid("message contains NUL bytes");
+        }
+        let mut payload = raw.to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.extend_from_slice(b"\r\n");
+        }
+        let date_part = match date_unix {
+            Some(unix) => format!(" \"{}\"", format_imap_internal_date(unix)),
+            None => String::new(),
+        };
+        self.tag += 1;
+        let tag = format!("a{:03}", self.tag);
+        self.conn.write_line(&format!(
+            "{tag} APPEND {} {}{} {{{}}}",
+            imap_quote(folder)?,
+            flags_to_imap(flags),
+            date_part,
+            payload.len()
+        ))?;
+        // Wait for the continuation; untagged updates may precede
+        // it, and a tagged NO/BAD means do not send the literal.
+        loop {
+            let line = self.read_line()?;
+            if line.text.starts_with('+') {
+                break;
+            }
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                if self.pending_events.len() < 10_000 {
+                    self.pending_events.push(event);
+                }
+            }
+        }
+        self.conn.write_all(&payload)?;
+        self.conn.write_all(b"\r\n")?;
+        loop {
+            let line = self.read_line()?;
+            if let Some(rest) = line.text.strip_prefix(&format!("{tag} ")) {
+                let upper = rest.to_ascii_uppercase();
+                if upper.starts_with("OK") {
+                    return Ok(parse_appenduid(&line.text));
+                }
+                return Err(MailError::Server(scrub(rest, None)));
+            }
+            if line.text.to_ascii_uppercase().starts_with("* BYE") {
+                self.state = ConnectionState::Disconnected;
+                self.selected = None;
+                return Err(MailError::Server(scrub(&line.text, None)));
+            }
+            if let Some(event) = parse_untagged_event(&line.text) {
+                if self.pending_events.len() < 10_000 {
+                    self.pending_events.push(event);
+                }
+            }
+        }
+    }
+
+    /// APPEND a composed message (Sent copy: pass `\Seen` flags;
+    /// the message Date doubles as INTERNALDATE).
+    pub fn append_outgoing(
+        &mut self,
+        folder: &str,
+        flags: &Flags,
+        msg: &OutgoingMessage,
+    ) -> MailResult<AppendResult> {
+        let raw = msg.build_raw()?;
+        self.append(folder, flags, Some(msg.date_unix), raw.as_bytes())
+    }
+
+    /// APPEND a compose draft to a Drafts folder with `\Draft`
+    /// set (merged into `flags`), so other clients see it as a
+    /// draft. The local draft is untouched; deleting the server
+    /// copy on send is the caller's sync policy.
+    pub fn append_draft(
+        &mut self,
+        folder: &str,
+        draft: &ComposeDraft,
+        from: Address,
+        now_unix: i64,
+    ) -> MailResult<AppendResult> {
+        let msg = OutgoingMessage::from_draft(draft, from, now_unix);
+        let flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        self.append_outgoing(folder, &flags, &msg)
+    }
+
+    /// EXPUNGE the selected folder: permanently remove every
+    /// `\Deleted` message. Returns the expunged sequence numbers
+    /// in arrival order (each is valid only as reported, since
+    /// later numbers shift). Destructive and irreversible on the
+    /// server; callers confirm with the user first.
+    pub fn expunge(&mut self) -> MailResult<Vec<u32>> {
+        if self.selected.is_none() {
+            return invalid("EXPUNGE requires a selected folder");
+        }
+        let lines = self.command("EXPUNGE", None)?;
+        Ok(lines
+            .iter()
+            .filter_map(|l| parse_untagged_event(&l.text))
+            .filter_map(|e| match e {
+                MailboxEvent::Expunge { seq } => Some(seq),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// UID EXPUNGE (UIDPLUS, RFC 4315): expunge only the
+    /// `\Deleted` messages in `uid_set`, leaving other clients'
+    /// deleted-but-not-expunged mail alone. Refused locally when
+    /// UIDPLUS is known to be absent.
+    pub fn uid_expunge(&mut self, uid_set: &str) -> MailResult<Vec<u32>> {
+        if self.selected.is_none() {
+            return invalid("UID EXPUNGE requires a selected folder");
+        }
+        validate_uid_set(uid_set)?;
+        self.require_cap("UIDPLUS")?;
+        let lines = self.command(&format!("UID EXPUNGE {uid_set}"), None)?;
+        Ok(lines
+            .iter()
+            .filter_map(|l| parse_untagged_event(&l.text))
+            .filter_map(|e| match e {
+                MailboxEvent::Expunge { seq } => Some(seq),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// CONDSTORE flag sync (RFC 4551): `UID FETCH set (UID FLAGS
+    /// MODSEQ) (CHANGEDSINCE modseq)` returns only messages
+    /// whose flags changed after `modseq` (from a previous
+    /// [`SelectInfo::highest_modseq`]). Returns
+    /// (uid, flags, modseq) triples. Messages expunged since
+    /// then are not reported by CONDSTORE alone; that needs
+    /// QRESYNC, which is not requested (see module docs).
+    pub fn fetch_changed_since(
+        &mut self,
+        uid_set: &str,
+        modseq: u64,
+    ) -> MailResult<Vec<(u64, Flags, Option<u64>)>> {
+        validate_uid_set(uid_set)?;
+        self.require_cap("CONDSTORE")?;
+        let lines = self.command(
+            &format!("UID FETCH {uid_set} (UID FLAGS MODSEQ) (CHANGEDSINCE {modseq})"),
+            None,
+        )?;
+        let mut out = Vec::new();
+        for line in &lines {
+            if let Some(MailboxEvent::FlagsChanged {
+                uid: Some(uid),
+                flags,
+                modseq,
+                ..
+            }) = parse_untagged_event(&line.text)
+            {
+                out.push((uid, flags, modseq));
+            }
+        }
+        Ok(out)
     }
 
     pub fn logout(&mut self) -> MailResult<()> {
@@ -1089,6 +1590,246 @@ fn parse_fetch_line(line: ImapLine) -> Option<RemoteMessage> {
         parsed: parse_mime_message(&to_parse),
         raw,
     })
+}
+
+// ---------------------------------------------------------------- mailbox events
+
+fn validate_uid_set(uid_set: &str) -> MailResult<()> {
+    if uid_set.is_empty()
+        || uid_set.len() > 4096
+        || !uid_set
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ':' || c == ',' || c == '*')
+        || uid_set.starts_with([',', ':'])
+        || uid_set.ends_with([',', ':'])
+        || uid_set.contains(",,")
+        || uid_set.contains("::")
+    {
+        return invalid(format!("bad UID set {uid_set:?}"));
+    }
+    Ok(())
+}
+
+/// Parse one untagged response line into a [`MailboxEvent`].
+/// Returns `None` for lines that are not mailbox updates (LIST,
+/// SEARCH, CAPABILITY, body FETCH literals, `* OK ...` keepalives
+/// other than BYE, ...). Pure and total: hostile input yields
+/// `None`, never a panic.
+pub fn parse_untagged_event(text: &str) -> Option<MailboxEvent> {
+    let upper = text.to_ascii_uppercase();
+    if upper.starts_with("* BYE") {
+        return Some(MailboxEvent::Bye(scrub(text, None)));
+    }
+    if let Some(rest) = upper.strip_prefix("* VANISHED") {
+        let rest = rest.trim_start();
+        let (earlier, set) = match rest.strip_prefix("(EARLIER)") {
+            Some(r) => (true, r.trim()),
+            None => (false, rest),
+        };
+        if validate_uid_set(set).is_ok() {
+            return Some(MailboxEvent::Vanished {
+                uid_set: set.to_string(),
+                earlier,
+            });
+        }
+        return None;
+    }
+    // * <seq> EXISTS|RECENT|EXPUNGE|FETCH (...)
+    let mut words = text.splitn(4, ' ');
+    if words.next()? != "*" {
+        return None;
+    }
+    let seq: u32 = words.next()?.parse().ok()?;
+    match words.next()?.to_ascii_uppercase().as_str() {
+        "EXISTS" => Some(MailboxEvent::Exists { count: seq }),
+        "RECENT" => Some(MailboxEvent::Recent { count: seq }),
+        "EXPUNGE" => Some(MailboxEvent::Expunge { seq }),
+        "FETCH" => {
+            // Body/header fetches are command results, not flag
+            // events; only flag-only FETCH records count here.
+            if upper.contains("BODY[") || upper.contains("BODY.PEEK[") {
+                return None;
+            }
+            let flags_at = upper.find("FLAGS (")?;
+            let rest = &text[flags_at + 7..];
+            let end = rest.find(')')?;
+            let flags = parse_imap_flags(&rest[..end]);
+            let uid = {
+                let mut found = None;
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                for pair in parts.windows(2) {
+                    if pair[0].trim_start_matches('(').eq_ignore_ascii_case("UID") {
+                        found = pair[1]
+                            .trim_matches(|c: char| !c.is_ascii_digit())
+                            .parse::<u64>()
+                            .ok();
+                    }
+                }
+                found
+            };
+            let modseq = bracket_number(text, "MODSEQ");
+            Some(MailboxEvent::FlagsChanged {
+                seq,
+                uid,
+                flags,
+                modseq,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `[APPENDUID <uidvalidity> <uid>]` from a tagged APPEND OK.
+fn parse_appenduid(text: &str) -> AppendResult {
+    let upper = text.to_ascii_uppercase();
+    let Some(i) = upper.find("[APPENDUID") else {
+        return AppendResult::default();
+    };
+    let rest = &text[i + 10..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    let mut nums = rest[..end]
+        .split_whitespace()
+        .filter_map(|n| n.parse::<u64>().ok());
+    AppendResult {
+        uid_validity: nums.next(),
+        uid: nums.next(),
+    }
+}
+
+/// RFC 3501 date-time for APPEND INTERNALDATE, always UTC:
+/// `15-Dec-2026 10:00:00 +0000` (day not zero-padded).
+pub fn format_imap_internal_date(unix: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{}-{}-{} {:02}:{:02}:{:02} +0000",
+        d,
+        MONTHS[(m - 1) as usize],
+        y,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Expand a UID set (`4,9:11,20:*` without `*` support: `*` is
+/// open-ended and cannot be expanded locally, so sets containing
+/// it yield only their concrete members). Ranges are capped so a
+/// hostile VANISHED cannot force a huge allocation.
+pub fn parse_uid_set(set: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for part in set.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once(':') {
+            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if hi - lo <= 100_000 {
+                    out.extend(lo..=hi);
+                }
+            }
+        } else if let Ok(n) = part.parse::<u64>() {
+            out.push(n);
+        }
+        if out.len() > 100_000 {
+            break;
+        }
+    }
+    out
+}
+
+/// What applying a batch of mailbox events did to the local store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventApplyReport {
+    pub flags_updated: usize,
+    /// Local messages removed via VANISHED (stable UIDs).
+    pub removed: usize,
+    /// EXPUNGE notices seen. Sequence numbers cannot be mapped
+    /// to local messages reliably, so these only set
+    /// `needs_resync`; nothing is deleted on their say-so.
+    pub expunges_seen: usize,
+    /// Latest EXISTS count, when reported.
+    pub exists: Option<u32>,
+    /// True when the caller should re-sync the folder (expunge
+    /// by sequence, unknown UID flag change, or BYE).
+    pub needs_resync: bool,
+}
+
+/// Local UID from a sync label (`imap:<validity>:<uid>` for
+/// Inbox, `imap:<folder>:<validity>:<uid>` elsewhere).
+fn label_uid(labels: &[String]) -> Option<u64> {
+    labels.iter().find_map(|l| {
+        l.strip_prefix("imap:")?
+            .rsplit(':')
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })
+}
+
+/// Apply IDLE/command events for one folder to the local store:
+/// flag changes update matching messages by UID, VANISHED
+/// removes by UID, EXISTS/EXPUNGE/BYE are reported for the
+/// caller's re-sync decision. Messages without an IMAP label
+/// (local drafts, demo mail) are never touched.
+pub fn apply_mailbox_events(
+    store: &mut MailStore,
+    account_id: &str,
+    folder_id: &str,
+    events: &[MailboxEvent],
+) -> EventApplyReport {
+    let mut report = EventApplyReport::default();
+    for event in events {
+        match event {
+            MailboxEvent::Exists { count } => report.exists = Some(*count),
+            MailboxEvent::Recent { .. } => {}
+            MailboxEvent::Expunge { .. } => {
+                report.expunges_seen += 1;
+                report.needs_resync = true;
+            }
+            MailboxEvent::Bye(_) => report.needs_resync = true,
+            MailboxEvent::FlagsChanged {
+                uid: Some(uid),
+                flags,
+                ..
+            } => {
+                let mut matched = false;
+                for msg in store.messages.iter_mut() {
+                    if msg.account_id == account_id
+                        && msg.folder_id == folder_id
+                        && label_uid(&msg.labels) == Some(*uid)
+                    {
+                        msg.flags = *flags;
+                        matched = true;
+                    }
+                }
+                if matched {
+                    report.flags_updated += 1;
+                } else {
+                    // A message we do not have changed flags; a
+                    // re-sync will import or reconcile it.
+                    report.needs_resync = true;
+                }
+            }
+            MailboxEvent::FlagsChanged { uid: None, .. } => {
+                report.needs_resync = true;
+            }
+            MailboxEvent::Vanished { uid_set, .. } => {
+                let uids = parse_uid_set(uid_set);
+                let before = store.messages.len();
+                store.messages.retain(|m| {
+                    !(m.account_id == account_id
+                        && m.folder_id == folder_id
+                        && label_uid(&m.labels).is_some_and(|u| uids.contains(&u)))
+                });
+                report.removed += before - store.messages.len();
+            }
+        }
+    }
+    report
 }
 
 // ---------------------------------------------------------------- outgoing message
@@ -2086,6 +2827,10 @@ mod tests {
             self.encrypted = true;
             Ok(())
         }
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> MailResult<()> {
+            self.tcp.set_read_timeout(timeout)?;
+            Ok(())
+        }
     }
 
     type Transcript = Arc<Mutex<Vec<String>>>;
@@ -2742,5 +3487,437 @@ mod tests {
             ConnectionState::Selected("INBOX".into()).label(),
             "Connected - INBOX"
         );
+    }
+
+    /// Mock server advertising IDLE/UIDPLUS/CONDSTORE, for the
+    /// push/append/expunge tests. APPEND to a folder containing
+    /// "Missing" is refused with [TRYCREATE] until CREATE.
+    fn push_handler() -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(
+                w,
+                "* OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE] mock ready\r\n",
+            );
+            let mut created = false;
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE\r\n");
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(
+                        w,
+                        &format!(
+                            "{tag} OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS CONDSTORE] logged in\r\n"
+                        ),
+                    );
+                } else if upper.contains(" SELECT") || upper.contains(" EXAMINE") {
+                    send(w, "* 2 EXISTS\r\n* 0 RECENT\r\n");
+                    send(w, "* OK [UIDVALIDITY 777] validity\r\n");
+                    send(w, "* OK [UIDNEXT 45] next\r\n");
+                    send(w, "* OK [HIGHESTMODSEQ 900] modseq\r\n");
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains(" IDLE") {
+                    send(w, "+ idling\r\n");
+                    send(w, "* 3 EXISTS\r\n");
+                    send(
+                        w,
+                        "* 2 FETCH (UID 42 FLAGS (\\Seen \\Flagged) MODSEQ (901))\r\n",
+                    );
+                    send(w, "* 1 EXPUNGE\r\n");
+                    let done = recv(r, t);
+                    assert_eq!(done, "DONE");
+                    send(w, "* 3 EXISTS\r\n");
+                    send(w, &format!("{tag} OK idle done\r\n"));
+                } else if upper.contains(" APPEND") {
+                    if upper.contains("MISSING") && !created {
+                        send(w, &format!("{tag} NO [TRYCREATE] no such folder\r\n"));
+                        continue;
+                    }
+                    let open = line.rfind('{').unwrap();
+                    let n: usize = line[open + 1..line.len() - 1].parse().unwrap();
+                    send(w, "+ ready for literal\r\n");
+                    let mut body = vec![0u8; n + 2]; // literal + CRLF
+                    r.read_exact(&mut body).unwrap();
+                    t.lock()
+                        .unwrap()
+                        .push(format!("APPEND-BODY:{}", String::from_utf8_lossy(&body)));
+                    send(w, &format!("{tag} OK [APPENDUID 777 44] append done\r\n"));
+                } else if upper.contains(" CREATE") {
+                    created = true;
+                    send(w, &format!("{tag} OK created\r\n"));
+                } else if upper.contains("UID EXPUNGE") {
+                    send(w, "* 2 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK uid expunge done\r\n"));
+                } else if upper.contains(" EXPUNGE") {
+                    send(w, "* 1 EXPUNGE\r\n* 1 EXPUNGE\r\n");
+                    send(w, &format!("{tag} OK expunge done\r\n"));
+                } else if upper.contains("CHANGEDSINCE") {
+                    send(
+                        w,
+                        "* 2 FETCH (UID 42 FLAGS (\\Seen \\Flagged) MODSEQ (901))\r\n",
+                    );
+                    send(w, "* 3 FETCH (UID 43 FLAGS (\\Deleted) MODSEQ (902))\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" NOOP") {
+                    send(w, "* 5 EXISTS\r\n");
+                    send(w, &format!("{tag} OK noop\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn push_client(port: u16) -> ImapClient<MockTransport> {
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        client
+    }
+
+    #[test]
+    fn idle_collects_events_sends_done_and_keeps_raced_events() {
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        assert!(client.supports_idle());
+        assert!(client.supports_uidplus());
+        assert!(client.supports_condstore());
+        client.select("INBOX").unwrap();
+        let _ = client.take_events(); // SELECT EXISTS/RECENT
+        let mut seen = Vec::new();
+        let events = client
+            .idle(2, |event| {
+                seen.push(event.clone());
+                true
+            })
+            .unwrap();
+        // Handler saw the first two; the EXPUNGE already in flight
+        // and the post-DONE EXISTS are kept, not dropped.
+        assert_eq!(seen.len(), 2);
+        assert_eq!(events[0], MailboxEvent::Exists { count: 3 });
+        assert!(matches!(
+            events[1],
+            MailboxEvent::FlagsChanged {
+                uid: Some(42),
+                modseq: Some(901),
+                ..
+            }
+        ));
+        assert!(events.contains(&MailboxEvent::Expunge { seq: 1 }));
+        assert_eq!(events.len(), 4);
+        // IDLE events are returned, not double-queued.
+        assert!(client.take_events().is_empty());
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(sent.iter().any(|l| l.ends_with(" IDLE")));
+        assert!(sent.iter().any(|l| l == "DONE"));
+    }
+
+    #[test]
+    fn idle_refused_without_selection_or_capability() {
+        // No IDLE in capabilities.
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                if upper.contains(" CAPABILITY") {
+                    send(w, "* CAPABILITY IMAP4rev1\r\n");
+                    send(w, &format!("{tag} OK done\r\n"));
+                } else if upper.contains(" LOGIN") {
+                    send(w, &format!("{tag} OK logged in\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, "* 0 EXISTS\r\n");
+                    send(w, &format!("{tag} OK selected\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, &format!("{tag} OK bye\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown\r\n"));
+                }
+            }
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        // Before SELECT: refused locally, nothing sent.
+        let err = client.idle(1, |_| true).unwrap_err();
+        assert!(matches!(err, MailError::InvalidInput(_)));
+        client
+            .login("demo@crabby.local", &Secret::new("fake-password-123"))
+            .unwrap();
+        client.select("INBOX").unwrap();
+        let err = client.idle(1, |_| true).unwrap_err();
+        assert!(matches!(err, MailError::NotConfigured(_)), "{err}");
+        client.logout().unwrap();
+        server.join().unwrap();
+        assert!(!transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.to_ascii_uppercase().contains(" IDLE")));
+    }
+
+    #[test]
+    fn append_sent_copy_uses_synchronizing_literal_and_appenduid() {
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        let flags = Flags {
+            read: true,
+            ..Flags::default()
+        };
+        let result = client.append_outgoing("Sent", &flags, &outgoing()).unwrap();
+        assert_eq!(
+            result,
+            AppendResult {
+                uid_validity: Some(777),
+                uid: Some(44)
+            }
+        );
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        let append_line = sent.iter().find(|l| l.contains(" APPEND ")).unwrap();
+        assert!(
+            append_line.contains("APPEND \"Sent\" (\\Seen) \""),
+            "{append_line}"
+        );
+        assert!(append_line.ends_with('}'), "{append_line}");
+        let body = sent.iter().find(|l| l.starts_with("APPEND-BODY:")).unwrap();
+        assert!(body.contains("Subject: Report ready"), "{body}");
+        assert!(body.contains(".hidden dot line"), "{body}");
+        // Bcc is envelope-only, also in the filed copy.
+        assert!(!body.to_ascii_lowercase().contains("bcc:"), "{body}");
+        assert!(!body.contains("hidden@example.com"), "{body}");
+    }
+
+    #[test]
+    fn append_trycreate_sends_no_body_then_create_and_retry() {
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        let err = client
+            .append("Missing", &Flags::default(), None, FULL_MSG.as_bytes())
+            .unwrap_err();
+        assert!(err.to_string().contains("TRYCREATE"), "{err}");
+        // The literal was never sent after the refusal.
+        assert!(!transcript
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("APPEND-BODY:")));
+        client.create_folder("Missing").unwrap();
+        let draft_flags = Flags {
+            draft: true,
+            ..Flags::default()
+        };
+        let result = client
+            .append(
+                "Missing",
+                &draft_flags,
+                Some(1_797_328_800),
+                FULL_MSG.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(result.uid, Some(44));
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(sent.iter().any(|l| l.contains("CREATE \"Missing\"")));
+        assert!(sent
+            .iter()
+            .any(|l| l.contains("APPEND \"Missing\" (\\Draft) \"15-Dec-2026 10:00:00 +0000\"")));
+    }
+
+    #[test]
+    fn append_rejects_empty_nul_and_oversized_before_sending() {
+        let (port, transcript, server) = mock_server(|r, w, t| {
+            send(w, "* OK [CAPABILITY IMAP4rev1] mock\r\n");
+            let _ = recv(r, t);
+        });
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        assert!(matches!(
+            client.append("Sent", &Flags::default(), None, b""),
+            Err(MailError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.append("Sent", &Flags::default(), None, b"Subject: x\r\n\r\n\0"),
+            Err(MailError::InvalidInput(_))
+        ));
+        drop(client);
+        server.join().unwrap();
+        assert!(transcript.lock().unwrap().iter().all(|l| l.is_empty()));
+        assert_eq!(format_imap_internal_date(0), "1-Jan-1970 00:00:00 +0000");
+        assert_eq!(
+            format_imap_internal_date(1_797_328_800),
+            "15-Dec-2026 10:00:00 +0000"
+        );
+    }
+
+    #[test]
+    fn expunge_uid_expunge_and_noop_event_collection() {
+        let (port, _transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        client.select("INBOX").unwrap();
+        let _ = client.take_events();
+        client.noop().unwrap();
+        assert_eq!(
+            client.take_events(),
+            vec![MailboxEvent::Exists { count: 5 }]
+        );
+        assert_eq!(client.expunge().unwrap(), vec![1, 1]);
+        assert_eq!(client.uid_expunge("41:42").unwrap(), vec![2]);
+        // Bad UID sets are refused before any bytes are sent.
+        assert!(matches!(
+            client.uid_expunge("1,,2"),
+            Err(MailError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.uid_expunge(""),
+            Err(MailError::InvalidInput(_))
+        ));
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn condstore_select_and_changed_since_flag_sync() {
+        let (port, transcript, server) = mock_server(push_handler());
+        let mut client = push_client(port);
+        let info = client.select_condstore("INBOX").unwrap();
+        assert_eq!(info.highest_modseq, Some(900));
+        assert_eq!(info.uid_validity, Some(777));
+        let changed = client.fetch_changed_since("1:*", 900).unwrap();
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].0, 42);
+        assert!(changed[0].1.read && changed[0].1.flagged);
+        assert_eq!(changed[0].2, Some(901));
+        assert_eq!(changed[1].0, 43);
+        assert!(changed[1].1.deleted);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap();
+        assert!(sent
+            .iter()
+            .any(|l| l.contains("SELECT \"INBOX\" (CONDSTORE)")));
+        assert!(sent
+            .iter()
+            .any(|l| l.contains("UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE 900)")));
+    }
+
+    #[test]
+    fn parse_untagged_event_shapes() {
+        assert_eq!(
+            parse_untagged_event("* 3 EXISTS"),
+            Some(MailboxEvent::Exists { count: 3 })
+        );
+        assert_eq!(
+            parse_untagged_event("* 1 RECENT"),
+            Some(MailboxEvent::Recent { count: 1 })
+        );
+        assert_eq!(
+            parse_untagged_event("* 2 EXPUNGE"),
+            Some(MailboxEvent::Expunge { seq: 2 })
+        );
+        assert_eq!(
+            parse_untagged_event("* VANISHED (EARLIER) 41:43,45"),
+            Some(MailboxEvent::Vanished {
+                uid_set: "41:43,45".into(),
+                earlier: true
+            })
+        );
+        assert_eq!(parse_uid_set("41:43,45"), vec![41, 42, 43, 45]);
+        // Body fetches and other untagged lines are not events.
+        assert_eq!(
+            parse_untagged_event("* 2 FETCH (UID 42 FLAGS (\\Seen) BODY[] {10}"),
+            None
+        );
+        assert_eq!(parse_untagged_event("* OK still here"), None);
+        assert_eq!(parse_untagged_event("* SEARCH 41 42"), None);
+        assert_eq!(parse_untagged_event("garbage"), None);
+        assert_eq!(parse_untagged_event("* x EXISTS"), None);
+        assert!(matches!(
+            parse_untagged_event("* BYE server going away"),
+            Some(MailboxEvent::Bye(_))
+        ));
+    }
+
+    #[test]
+    fn apply_mailbox_events_flags_vanished_and_resync_hints() {
+        let mut store = crate::demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut ids = Vec::new();
+        for (i, msg) in store
+            .messages
+            .iter_mut()
+            .filter(|m| m.folder_id == inbox)
+            .take(2)
+            .enumerate()
+        {
+            msg.labels = vec![format!("imap:777:{}", 42 + i)];
+            ids.push(msg.id.clone());
+        }
+        assert_eq!(ids.len(), 2);
+        let events = vec![
+            MailboxEvent::Exists { count: 9 },
+            MailboxEvent::FlagsChanged {
+                seq: 2,
+                uid: Some(42),
+                flags: Flags {
+                    read: true,
+                    flagged: true,
+                    ..Flags::default()
+                },
+                modseq: Some(901),
+            },
+            MailboxEvent::Vanished {
+                uid_set: "43".into(),
+                earlier: false,
+            },
+            MailboxEvent::Expunge { seq: 1 },
+        ];
+        let report = apply_mailbox_events(&mut store, &account, &inbox, &events);
+        assert_eq!(report.flags_updated, 1);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.expunges_seen, 1);
+        assert_eq!(report.exists, Some(9));
+        // EXPUNGE by sequence cannot be mapped locally.
+        assert!(report.needs_resync);
+        let kept = store.message(&ids[0]).unwrap();
+        assert!(kept.flags.read && kept.flags.flagged);
+        assert!(store.message(&ids[1]).is_none());
+        // Unknown-UID flag change also asks for a re-sync and
+        // touches nothing.
+        let report = apply_mailbox_events(
+            &mut store,
+            &account,
+            &inbox,
+            &[MailboxEvent::FlagsChanged {
+                seq: 7,
+                uid: Some(999),
+                flags: Flags::default(),
+                modseq: None,
+            }],
+        );
+        assert_eq!(report.flags_updated, 0);
+        assert!(report.needs_resync);
     }
 }

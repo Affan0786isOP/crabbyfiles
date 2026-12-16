@@ -18,10 +18,13 @@
 //!   error text, and queued mail stays queued.
 //!
 //! Honest limits: password / app-password auth only (no
-//! OAuth2/XOAUTH2), no IMAP IDLE push (sync is on demand, on
-//! startup when an env credential is present, and after
-//! queueing a message), no APPEND (sent mail is filed locally,
-//! not uploaded to the server Sent folder).
+//! OAuth2/XOAUTH2). The protocol layer implements IMAP IDLE,
+//! APPEND (Sent/Drafts upload), EXPUNGE and CONDSTORE flag
+//! sync, but this wiring does not drive them yet: sync is on
+//! demand, on startup when an env credential is present, and
+//! after queueing a message, and sent mail is filed locally,
+//! not uploaded to the server Sent folder, until a background
+//! IDLE/APPEND cycle is wired here.
 
 use std::fmt;
 
