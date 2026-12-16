@@ -23,9 +23,10 @@
 //!   the precise reason in `unsupported_reason`.
 //!
 //! What is not: Opus PCM synthesis (SILK/CELT) is not implemented
-//! yet — see `docs/OPUS_CELT_DESIGN.md` for the CELT plan and
-//! [`crate::opus`] for the packet-framing milestone that has
-//! landed. Opus streams are indexed (duration, tags, seek map)
+//! yet — see `docs/OPUS_CELT_DESIGN.md` for the CELT plan,
+//! [`crate::opus`] for packet framing and [`crate::celt`] for
+//! the range-decoder/energies/allocation milestones that have
+//! landed ahead of PVQ/IMDCT synthesis. Opus streams are indexed (duration, tags, seek map)
 //! and `read_frames` returns an honest `Unsupported`.
 //! The deepen2 demux/index API (`demux_ogg`, `OggIndex`, Vorbis
 //! setup summary, Opus TOC accounting) is merged below and tested
