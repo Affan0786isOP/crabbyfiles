@@ -482,3 +482,74 @@ fn ipc_socket_round_trip_and_permissions() {
     assert!(!dir.join("crabby-agent.sock").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn persistent_audit_survives_registry_rebuild_and_detects_truncation() {
+    let base = temp_workspace("audit-persist");
+    let audit_file = base.join("audit.jsonl");
+    let root = base.join("workspace");
+    {
+        let mut reg = registry(&base, &["readonly"]);
+        reg.set_audit_file(&audit_file).unwrap();
+        reg.call(
+            "test",
+            "files.list",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+        // Denied (not granted) attempts persist too.
+        let _ = reg.call(
+            "test",
+            "files.trash",
+            &args(vec![(
+                "path",
+                Json::s(root.join("docs/report.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            101,
+        );
+        assert_eq!(reg.audit_head().unwrap().seq, 2);
+        assert!(reg.audit_log().iter().all(|e| e.hash.is_some()));
+        assert!(reg.audit_sink_error().is_none());
+    }
+    {
+        // Rebuilt registry: sequence continues from the verified
+        // tail instead of resetting to 1.
+        let mut reg = registry(&base, &["readonly"]);
+        reg.set_audit_file(&audit_file).unwrap();
+        reg.call(
+            "test",
+            "files.list",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap();
+        assert_eq!(reg.audit_log().last().unwrap().seq, 3);
+        // bus.audit exposes the chain hash.
+        let reply = reg
+            .call(
+                "test",
+                "bus.audit",
+                &args(vec![]),
+                CallOptions::default(),
+                103,
+            )
+            .unwrap();
+        let entries = reply.get("entries").unwrap();
+        let Json::Arr(entries) = entries else {
+            panic!("entries not an array: {entries:?}");
+        };
+        assert!(entries[0].get("hash").and_then(Json::as_str).is_some());
+    }
+    // Truncate the tail: the anchor refuses the next open.
+    let text = std::fs::read_to_string(&audit_file).unwrap();
+    let first = text.lines().next().unwrap().to_string();
+    std::fs::write(&audit_file, format!("{first}\n")).unwrap();
+    let mut reg = registry(&base, &["readonly"]);
+    let err = reg.set_audit_file(&audit_file).unwrap_err();
+    assert!(err.to_string().contains("truncated"), "err: {err}");
+    let _ = std::fs::remove_dir_all(&base);
+}

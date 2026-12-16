@@ -235,6 +235,11 @@ pub struct AuditEntry {
     pub detail: String,
     /// How a human would undo this, where that applies.
     pub undo_note: String,
+    /// Hex hash-chain commitment of the persisted entry, when a
+    /// persistent audit file (`foundation::audit`) recorded it;
+    /// `None` for in-memory-only entries and for the entry whose
+    /// sink write failed.
+    pub hash: Option<String>,
 }
 
 impl AuditEntry {
@@ -255,6 +260,7 @@ impl AuditEntry {
             ok,
             detail,
             undo_note: undo_note.to_string(),
+            hash: None,
         }
     }
 
@@ -267,8 +273,12 @@ impl AuditEntry {
             .iter()
             .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
             .collect();
+        let hash = match &self.hash {
+            Some(h) => format!("\"{}\"", json_escape(h)),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\"}}",
+            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\",\"hash\":{}}}",
             self.seq,
             self.at_unix,
             json_escape(&self.actor),
@@ -276,6 +286,7 @@ impl AuditEntry {
             paths.join(","),
             self.outcome.label(),
             json_escape(&self.detail),
+            hash,
         )
     }
 }

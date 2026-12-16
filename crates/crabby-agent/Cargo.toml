@@ -14,6 +14,9 @@ name = "crabby-agent"
 path = "src/bin/crabby-agent.rs"
 
 [dependencies]
+# Direct dep for foundation::audit (already in-tree via crabby-core;
+# adds no new packages). See docs/AGENT_AUDIT_PERSISTENCE.md.
+foundation = { path = "../foundation" }
 crabby-core = { path = "../core" }
 crabby-calculator = { path = "../crabby-calculator" }
 crabby-clock = { path = "../crabby-clock" }

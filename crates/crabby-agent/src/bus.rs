@@ -22,7 +22,12 @@
 //!   executing (files actions use the core agent's real plan).
 //! - **Audit.** Every attempt — completed, denied, dry-run,
 //!   failed — is appended to the audit log with actor, action,
-//!   outcome, and undo id; optionally mirrored as JSON lines.
+//!   outcome, and undo id. With [`Registry::set_audit_file`] the
+//!   trail is persisted as a hash-chained, fsynced, head-anchored
+//!   append-only log (`foundation::audit`; see
+//!   `docs/AGENT_AUDIT_PERSISTENCE.md`), sequence continuing across
+//!   sessions; a sink failure is sticky and gates further calls
+//!   (fail closed) instead of being swallowed.
 //! - **Undo ids.** A mutation that can be undone returns an
 //!   opaque `undo_id`; [`Registry::undo`] (tool `bus.undo`)
 //!   reverses exactly that mutation. Undo itself needs the
@@ -34,8 +39,9 @@
 //! where the bus gate above is the deciding layer, and pass the
 //! bus-confirmed flag through so the app audit agrees.
 
-use std::io::Write as _;
 use std::path::PathBuf;
+
+use foundation::audit::{Anchor as AuditAnchor, AuditConfig, AuditRecord, PersistentAuditLog};
 
 use crate::json::Json;
 
@@ -241,6 +247,8 @@ impl AuditOutcome {
 
 #[derive(Clone, Debug)]
 pub struct AuditEntry {
+    /// Monotonic sequence; continues across sessions when a
+    /// persistent audit file is configured.
     pub seq: u64,
     pub unix_time: i64,
     pub actor: String,
@@ -248,6 +256,9 @@ pub struct AuditEntry {
     pub outcome: AuditOutcome,
     pub detail: String,
     pub undo_id: Option<String>,
+    /// Hex hash-chain commitment of the persisted entry, when a
+    /// persistent audit file recorded it.
+    pub hash: Option<String>,
 }
 
 impl AuditEntry {
@@ -262,6 +273,10 @@ impl AuditEntry {
             (
                 "undo_id",
                 self.undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+            ),
+            (
+                "hash",
+                self.hash.as_ref().map(Json::s).unwrap_or(Json::Null),
             ),
         ])
     }
@@ -292,11 +307,17 @@ pub struct Registry {
     grants: Vec<String>,
     trust_client_confirmation: bool,
     prompt: Option<Box<dyn FnMut(&Prompt) -> bool>>,
+    /// In-memory ring of this session's entries (oldest dropped
+    /// past the cap); the persistent log is the complete trail.
     audit: Vec<AuditEntry>,
     next_seq: u64,
     undos: Vec<UndoRecord>,
     next_undo: u64,
-    audit_file: Option<PathBuf>,
+    audit_sink: Option<PersistentAuditLog>,
+    /// Sticky sink failure: while set, calls refuse new work
+    /// (except reading `bus.audit`) until the host rebuilds the
+    /// registry. See [`Registry::audit_sink_error`].
+    audit_error: Option<String>,
 }
 
 impl Default for Registry {
@@ -317,7 +338,8 @@ impl Registry {
             next_seq: 1,
             undos: Vec::new(),
             next_undo: 1,
-            audit_file: None,
+            audit_sink: None,
+            audit_error: None,
         }
     }
 
@@ -350,8 +372,52 @@ impl Registry {
         self.prompt = Some(prompt);
     }
 
-    pub fn set_audit_file(&mut self, path: impl Into<PathBuf>) {
-        self.audit_file = Some(path.into());
+    /// Persist the audit trail to a hash-chained, fsynced,
+    /// head-anchored append-only log at `path` (anchor at
+    /// `<path>.head`). Opens and fully verifies any existing log
+    /// now, so corruption/truncation/symlink/lock problems fail at
+    /// setup, and the sequence continues from the verified tail.
+    /// Keep the file outside every agent-writable root.
+    pub fn set_audit_file(&mut self, path: impl Into<PathBuf>) -> Result<(), BusError> {
+        self.set_audit_file_with_config(path, AuditConfig::default())
+    }
+
+    pub fn set_audit_file_with_config(
+        &mut self,
+        path: impl Into<PathBuf>,
+        config: AuditConfig,
+    ) -> Result<(), BusError> {
+        let path = path.into();
+        let sink =
+            PersistentAuditLog::open(path.clone(), config).map_err(|e| BusError::Failed {
+                reason: format!("audit sink {}: {e}", path.display()),
+            })?;
+        self.next_seq = sink.head().seq + 1;
+        self.audit_sink = Some(sink);
+        Ok(())
+    }
+
+    /// The sticky persistent-audit sink failure, if one occurred.
+    /// While set, [`Registry::call`] refuses new work (reading
+    /// `bus.audit` still works): an attempt that cannot be
+    /// audited must not run.
+    pub fn audit_sink_error(&self) -> Option<&str> {
+        self.audit_error.as_deref()
+    }
+
+    /// Anchored head (seq + hash) of the persistent audit log, if
+    /// configured; hosts may record it externally.
+    pub fn audit_head(&self) -> Option<AuditAnchor> {
+        self.audit_sink.as_ref().map(|s| s.head())
+    }
+
+    fn audit_gate(&self) -> Result<(), BusError> {
+        match &self.audit_error {
+            Some(reason) => Err(BusError::Failed {
+                reason: format!("audit sink failed earlier, refusing unaudited work: {reason}"),
+            }),
+            None => Ok(()),
+        }
     }
 
     fn is_granted(&self, desc: &ActionDescriptor) -> bool {
@@ -409,7 +475,19 @@ impl Registry {
         undo_id: Option<String>,
         now_unix: i64,
     ) {
-        let entry = AuditEntry {
+        const AUDIT_RING_CAP: usize = 4096;
+        // Privacy: search-like actions may embed query text in
+        // plan/error details; record length only, never the text.
+        let detail = if action_id.rsplit('.').next() == Some("search") {
+            format!("search (detail {} chars)", detail.chars().count())
+        } else {
+            detail
+        };
+        let persisted_detail = match &undo_id {
+            Some(id) => format!("{detail} [undo_id={id}]"),
+            None => detail.clone(),
+        };
+        let mut entry = AuditEntry {
             seq: self.next_seq,
             unix_time: now_unix,
             actor: actor.to_string(),
@@ -417,18 +495,35 @@ impl Registry {
             outcome,
             detail,
             undo_id,
+            hash: None,
         };
-        self.next_seq += 1;
-        if let Some(file) = &self.audit_file {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file)
-            {
-                let _ = writeln!(f, "{}", entry.to_json().to_string_compact());
+        if let Some(sink) = &mut self.audit_sink {
+            match sink.append(AuditRecord {
+                unix_time: now_unix,
+                actor,
+                action: action_id,
+                outcome: outcome.label(),
+                detail: &persisted_detail,
+            }) {
+                Ok(stored) => {
+                    entry.seq = stored.seq;
+                    entry.hash = Some(stored.hash_hex());
+                }
+                Err(e) => {
+                    // Never silent: sticky, gates the next call,
+                    // and visible via audit_sink_error(). The
+                    // in-memory entry stays, hash: None marking
+                    // the unpersisted attempt.
+                    self.audit_error = Some(e.to_string());
+                }
             }
         }
+        self.next_seq = entry.seq + 1;
         self.audit.push(entry);
+        if self.audit.len() > AUDIT_RING_CAP {
+            let excess = self.audit.len() - AUDIT_RING_CAP;
+            self.audit.drain(..excess);
+        }
     }
 
     /// Record a transport-level denial (e.g. bad IPC token)
@@ -507,6 +602,11 @@ impl Registry {
         opts: CallOptions,
         now_unix: i64,
     ) -> Result<Json, BusError> {
+        // Fail closed on a broken audit sink, except for reading
+        // the audit log itself.
+        if action_id != "bus.audit" {
+            self.audit_gate()?;
+        }
         match action_id {
             "bus.actions" => {
                 let actions: Vec<Json> = self
@@ -689,6 +789,7 @@ impl Registry {
         opts: CallOptions,
         now_unix: i64,
     ) -> Result<Json, BusError> {
+        self.audit_gate()?;
         let Some(pos) = self.undos.iter().position(|u| u.id == undo_id) else {
             let err = BusError::NotFound {
                 reason: format!("no undo record {undo_id}"),

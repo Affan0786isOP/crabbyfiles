@@ -39,8 +39,12 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   `--dry-run` (CLI) validates and describes without executing.
 - **Audit.** Every attempt — completed, denied, dry-run, failed,
   including unauthenticated IPC requests — is appended with
-  sequence, time, actor, action, outcome, and undo id;
-  `--audit-file` mirrors it as JSON lines. `bus.audit` reads it.
+  sequence, time, actor, action, outcome, and undo id.
+  `--audit-file` persists it as a hash-chained, fsynced,
+  head-anchored append-only log (sequence continues across
+  sessions; sink failures fail closed); the MCP host defaults to
+  a per-user audit file unless `--no-audit-file`. See
+  `docs/AGENT_AUDIT_PERSISTENCE.md`. `bus.audit` reads it.
 - **Undo ids.** Undoable mutations return `undo_id`;
   `bus.undo {"undo_id": "undo-3"}` reverses exactly that
   mutation. Undo needs the original action's grant and, where
@@ -67,7 +71,8 @@ to a host-chosen export root and never overwrites.
 --allow-trash                   enable files.trash
 --allow-content-search          enable content: search phrases
 --trust-client-confirmation     honor client _confirmed:true
---audit-file FILE               append audit JSON lines
+--audit-file FILE               persistent hash-chained audit log (anchor: FILE.head)
+--no-audit-file                 MCP host: no default per-user audit log
 --trash-dir DIR                 agent trash directory
 --export-root DIR               confine paint.export (default: first --root-rw)
 --actor NAME                    audit actor name

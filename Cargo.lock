@@ -116,6 +116,7 @@ dependencies = [
  "crabby-clock",
  "crabby-core",
  "crabby-paint",
+ "foundation",
 ]
 
 [[package]]
