@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Lock Screen (Preview)">
+<title>Lock Screen (Preview)</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#1f7a4d"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="15" y="29" width="34" height="23" rx="4"/><path d="M22 29v-7a10 10 0 0 1 20 0v7"/><circle cx="32" cy="40" r="3" fill="#ffffff"/></g>
+</svg>

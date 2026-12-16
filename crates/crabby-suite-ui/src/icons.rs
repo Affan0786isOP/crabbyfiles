@@ -56,11 +56,12 @@ pub enum IconGlyph {
     Firewall,
     Bell,
     Lock,
+    Login,
     Generic,
 }
 
 impl IconGlyph {
-    pub const ALL: [IconGlyph; 34] = [
+    pub const ALL: [IconGlyph; 35] = [
         IconGlyph::Crab,
         IconGlyph::Folder,
         IconGlyph::Gauge,
@@ -94,6 +95,7 @@ impl IconGlyph {
         IconGlyph::Firewall,
         IconGlyph::Bell,
         IconGlyph::Lock,
+        IconGlyph::Login,
         IconGlyph::Generic,
     ];
 
@@ -134,6 +136,7 @@ impl IconGlyph {
             IconGlyph::Firewall => "firewall",
             IconGlyph::Bell => "bell",
             IconGlyph::Lock => "lock",
+            IconGlyph::Login => "login",
             IconGlyph::Generic => "generic",
         }
     }
@@ -352,6 +355,18 @@ pub const SUITE_ICONS: &[SuiteIcon] = &[
         name: "Crabby Shell",
         category: "System",
         glyph: IconGlyph::Crab,
+    },
+    SuiteIcon {
+        slug: "lock",
+        name: "Lock Screen (Preview)",
+        category: "Security",
+        glyph: IconGlyph::Lock,
+    },
+    SuiteIcon {
+        slug: "login",
+        name: "Login Screen (Preview)",
+        category: "Security",
+        glyph: IconGlyph::Login,
     },
     SuiteIcon {
         slug: "window-management",
@@ -956,6 +971,38 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
                 color,
             );
         }
+        IconGlyph::Login => {
+            // Person + entry arrow.
+            p.circle_border(Point::new(x - s * 0.22, y - s * 0.42), s * 0.34, w, color);
+            let mut prev = Point::new(x - s * 0.85, y + s * 0.8);
+            for i in 1..=16 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * i as f32 / 16.0;
+                let pt = Point::new(
+                    x - s * 0.22 + s * 0.63 * a.cos(),
+                    y + s * 0.8 + s * 0.62 * a.sin(),
+                );
+                p.line(prev, pt, w, color);
+                prev = pt;
+            }
+            p.line(
+                Point::new(x + s * 0.3, y + s * 0.05),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.62, y - s * 0.22),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.62, y + s * 0.32),
+                Point::new(x + s * 0.9, y + s * 0.05),
+                w,
+                color,
+            );
+        }
         IconGlyph::Generic => {
             p.border(
                 Rect::new(x - s * 0.85, y - s * 0.85, s * 1.7, s * 1.7),
@@ -1065,6 +1112,7 @@ fn svg_glyph(g: IconGlyph) -> &'static str {
         G::Bell => "<path d=\"M32 13a15 15 0 0 1 15 15c0 10 3 13 5 15H12c2-2 5-5 5-15a15 15 0 0 1 15-15z\"/><circle cx=\"32\" cy=\"51\" r=\"3.4\" fill=\"#ffffff\"/>",
         G::Lock => "<rect x=\"15\" y=\"29\" width=\"34\" height=\"23\" rx=\"4\"/><path d=\"M22 29v-7a10 10 0 0 1 20 0v7\"/><circle cx=\"32\" cy=\"40\" r=\"3\" fill=\"#ffffff\"/>",
         G::Windows => "<rect x=\"13\" y=\"15\" width=\"21\" height=\"34\" rx=\"3\"/><rect x=\"38\" y=\"15\" width=\"14\" height=\"15\" rx=\"3\"/><rect x=\"38\" y=\"34\" width=\"14\" height=\"15\" rx=\"3\"/>",
+        G::Login => "<circle cx=\"26\" cy=\"22\" r=\"8\"/><path d=\"M12 52a14 14 0 0 1 28 0M40 36h14M47 29l7 7-7 7\"/>",
         G::Generic => "<rect x=\"14\" y=\"14\" width=\"36\" height=\"36\" rx=\"8\"/><circle cx=\"32\" cy=\"32\" r=\"5\" fill=\"#ffffff\"/>",
     }
 }

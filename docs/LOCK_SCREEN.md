@@ -174,8 +174,11 @@ provide a custom authentication UI. Supported options:
 
 ## Integration checklist (coordinator)
 
-1. Add `crates/crabby-lock` to the root workspace members;
-   remove its empty `[workspace]` table and its `Cargo.lock`.
+1. ~~Add `crates/crabby-lock` to the root workspace members~~
+   done; shared model extracted to `crates/crabby-auth`, chrome/
+   PNG migrated to `crabby-suite-ui`, registered in shell/
+   launcher/packaging as an honest preview. See
+   `docs/LOGIN_LOCK_INTEGRATION.md`.
 2. Decide the first real platform target (recommendation:
    Wayland ext-session-lock on wlroots/KWin, request-only lock
    elsewhere) and get the PAM helper design reviewed before
@@ -183,9 +186,7 @@ provide a custom authentication UI. Supported options:
 3. Wire real status feeds behind the existing model types
    (UPower/NetworkManager/MPRIS first), keeping sample data
    behind `--demo`.
-4. Extract the shared suite chrome (this crate carries its own
-   copy, like the other suite crates) when the coordinator
-   creates a suite-ui crate.
+4. ~~Extract the shared suite chrome~~ done (`crabby-suite-ui`).
 5. Keep the agent API read-only; any future agent bus must
    authenticate callers and still expose no unlock action.
 

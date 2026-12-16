@@ -98,6 +98,8 @@ pub enum SuiteIcon {
     Firewall,
     Security,
     Recovery,
+    Lock,
+    Login,
     Generic,
 }
 
@@ -131,6 +133,8 @@ impl SuiteIcon {
             SuiteIcon::Firewall => "crabby-firewall",
             SuiteIcon::Security => "crabby-security",
             SuiteIcon::Recovery => "crabby-recovery",
+            SuiteIcon::Lock => "crabby-lock",
+            SuiteIcon::Login => "crabby-login",
             SuiteIcon::Generic => "application-x-executable",
         }
     }
@@ -513,6 +517,32 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         pinned_default: false,
         fallback: None,
     },
+    SuiteApp {
+        id: "crabby-lock",
+        name: "Lock (Preview)",
+        short_name: "Lock",
+        description: "Lock-screen preview; does not lock your session",
+        exec: "crabby-lock",
+        icon: I::Lock,
+        tile_rgb: 0x334155,
+        category: Security,
+        keywords: "lock screen preview pin password session secure",
+        pinned_default: false,
+        fallback: None,
+    },
+    SuiteApp {
+        id: "crabby-login",
+        name: "Login (Preview)",
+        short_name: "Login",
+        description: "Greeter preview; does not log you in",
+        exec: "crabby-login",
+        icon: I::Login,
+        tile_rgb: 0x7c3aed,
+        category: Security,
+        keywords: "login greeter sign in user session preview",
+        pinned_default: false,
+        fallback: None,
+    },
 ];
 
 pub fn suite_app_by_id(id: &str) -> Option<&'static SuiteApp> {
@@ -544,6 +574,20 @@ pub fn pinned_defaults() -> Vec<(String, String)> {
         .filter_map(|id| suite_app_by_id(id))
         .map(|a| (a.short_name.to_string(), a.exec.to_string()))
         .collect()
+}
+
+/// The shell's lock action. There is no real session-lock backend
+/// yet (Wayland ext-session-lock / OS lock is design-only, see
+/// `docs/LOGIN_LOCK_INTEGRATION.md`), so this opens the labelled
+/// preview and says so. It must never claim the session is locked,
+/// grab input, or invoke a platform lock command until a reviewed
+/// backend exists.
+pub fn lock_preview_action() -> (&'static str, &'static str, &'static str) {
+    (
+        "Lock (Preview)",
+        "crabby-lock",
+        "Opened the lock-screen preview. Your session is NOT locked.",
+    )
 }
 
 /// Basename of the first argv word of an exec line
@@ -990,7 +1034,7 @@ mod tests {
         assert!(launcher_apps(&apps, LauncherFilter::All, "zzzz").is_empty());
         // Empty query honours the chip filter.
         let sec = launcher_apps(&apps, LauncherFilter::Category(SuiteCategory::Security), "");
-        assert_eq!(sec.len(), 2);
+        assert_eq!(sec.len(), 4); // firewall, security, lock, login
         let inst = launcher_apps(&apps, LauncherFilter::Installed, "");
         assert_eq!(inst.len(), 1);
         let all = launcher_apps(&apps, LauncherFilter::All, "");
@@ -1061,5 +1105,31 @@ mod tests {
             let text = text.replace("\r\n", "\n");
             assert_eq!(text, desktop_entry(a), "{} is stale", path.display());
         }
+    }
+
+    #[test]
+    fn lock_and_login_previews_registered_and_honest() {
+        for (id, exec) in [
+            ("crabby-lock", "crabby-lock"),
+            ("crabby-login", "crabby-login"),
+        ] {
+            let a = suite_app_by_id(id).expect(id);
+            assert_eq!(a.exec, exec);
+            assert!(a.name.contains("(Preview)"), "{}", a.name);
+            assert!(!a.pinned_default);
+            assert_eq!(a.category, SuiteCategory::Security);
+        }
+        let (name, exec, notice) = lock_preview_action();
+        assert_eq!(exec, "crabby-lock");
+        assert!(name.contains("Preview"));
+        assert!(notice.contains("NOT locked"), "{notice}");
+        // Searchable from Start.
+        let apps = merge_launcher_apps(&[]);
+        assert!(launcher_apps(&apps, LauncherFilter::All, "lock")
+            .iter()
+            .any(|a| a.exec == "crabby-lock"));
+        assert!(launcher_apps(&apps, LauncherFilter::All, "login")
+            .iter()
+            .any(|a| a.exec == "crabby-login"));
     }
 }

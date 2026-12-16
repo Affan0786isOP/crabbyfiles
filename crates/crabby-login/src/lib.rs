@@ -21,7 +21,7 @@ pub mod agent;
 pub mod discover;
 pub mod model;
 pub use crabby_suite_ui::png;
-pub mod time;
+pub use crabby_auth::time;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LoginSnapshot};
 pub use discover::{
