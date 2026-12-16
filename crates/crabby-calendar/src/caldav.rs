@@ -319,6 +319,25 @@ pub fn put_event_request(
     }
 }
 
+/// Conditional PUT to an existing resource href (updates must
+/// go to the href the server gave us, not a reconstructed
+/// name). `etag: None` = create-only.
+pub fn put_event_request_to(href_url: String, ics: &str, etag: Option<&str>) -> CalDavRequest {
+    let condition = match etag {
+        Some(e) => ("If-Match".into(), e.to_string()),
+        None => ("If-None-Match".into(), "*".into()),
+    };
+    CalDavRequest {
+        method: "PUT",
+        url: href_url,
+        headers: vec![
+            ("Content-Type".into(), "text/calendar; charset=utf-8".into()),
+            condition,
+        ],
+        body: ics.to_string(),
+    }
+}
+
 pub fn delete_event_request(href_url: String, etag: Option<&str>) -> CalDavRequest {
     let headers = etag
         .map(|e| vec![("If-Match".into(), e.to_string())])

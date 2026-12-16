@@ -25,7 +25,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::datetime::{DateTime, TimeZone, TzKind};
+use crate::datetime::{DateTime, TimeZone, TzKind, Weekday};
 use crate::ics::{format_rrule, parse_rrule};
 use crate::model::{Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction};
 
@@ -92,6 +92,71 @@ fn unescape(s: &str) -> Result<String> {
 
 const HEADER: &str = "crabby-calendar-store\tv1";
 
+/// CalDAV account configuration persisted with the store.
+/// The password is deliberately absent: it lives in the
+/// session (typed in the dialog) or `CRABBY_CALDAV_PASSWORD`,
+/// never on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalDavMeta {
+    pub server_url: String,
+    pub username: String,
+    /// Discovered calendar collection URL (empty until sync).
+    pub calendar_url: String,
+    pub calendar_name: String,
+    /// Local calendar the remote collection maps to.
+    pub local_calendar_id: String,
+    pub last_sync_unix: Option<i64>,
+    pub last_error: String,
+    /// Serialized `SyncSession` (ETags, dirty flags, token).
+    pub sync_session: String,
+}
+
+/// Store-level settings persisted alongside calendars/events:
+/// week start, reminder delivery state, CalDAV config.
+/// Older store files without meta records load with defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreMeta {
+    pub week_start: Weekday,
+    /// Serialized `ReminderEngine` state.
+    pub reminder_state: String,
+    pub caldav: Option<CalDavMeta>,
+}
+
+impl Default for StoreMeta {
+    fn default() -> Self {
+        StoreMeta {
+            week_start: Weekday::Mon,
+            reminder_state: String::new(),
+            caldav: None,
+        }
+    }
+}
+
+fn weekday_name(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Mon => "mon",
+        Weekday::Tue => "tue",
+        Weekday::Wed => "wed",
+        Weekday::Thu => "thu",
+        Weekday::Fri => "fri",
+        Weekday::Sat => "sat",
+        Weekday::Sun => "sun",
+    }
+}
+
+fn parse_weekday(s: &str) -> Option<Weekday> {
+    match s {
+        "mon" => Some(Weekday::Mon),
+        "tue" => Some(Weekday::Tue),
+        "wed" => Some(Weekday::Wed),
+        "thu" => Some(Weekday::Thu),
+        "fri" => Some(Weekday::Fri),
+        "sat" => Some(Weekday::Sat),
+        "sun" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
 fn status_name(status: EventStatus) -> &'static str {
     match status {
         EventStatus::Confirmed => "CONFIRMED",
@@ -111,9 +176,43 @@ fn tz_kind_name(kind: TzKind) -> &'static str {
 }
 
 pub fn serialize_store(store: &CalendarStore) -> String {
+    serialize_store_with_meta(store, &StoreMeta::default())
+}
+
+pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push('\n');
+    out.push_str(&format!(
+        "meta-week-start\t{}\n",
+        weekday_name(meta.week_start)
+    ));
+    if !meta.reminder_state.is_empty() {
+        out.push_str(&format!(
+            "meta-reminders\t{}\n",
+            escape(&meta.reminder_state)
+        ));
+    }
+    if let Some(c) = &meta.caldav {
+        out.push_str(&format!(
+            "meta-caldav\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            escape(&c.server_url),
+            escape(&c.username),
+            escape(&c.calendar_url),
+            escape(&c.calendar_name),
+            escape(&c.local_calendar_id),
+            c.last_sync_unix
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "-".into()),
+            escape(&c.last_error),
+        ));
+        if !c.sync_session.is_empty() {
+            out.push_str(&format!(
+                "meta-caldav-session\t{}\n",
+                escape(&c.sync_session)
+            ));
+        }
+    }
     for cal in &store.calendars {
         out.push_str(&format!(
             "calendar\t{}\t{}\t{}\t{}\t{}\n",
@@ -197,6 +296,10 @@ fn parse_wall(s: &str, what: &str) -> Result<DateTime> {
 }
 
 pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
+    Ok(deserialize_store_with_meta(text)?.0)
+}
+
+pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMeta)> {
     let mut lines = text.lines();
     match lines.next() {
         Some(HEADER) => {}
@@ -207,6 +310,7 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
         }
     }
     let mut store = CalendarStore::new();
+    let mut meta = StoreMeta::default();
     let mut calendar_ids: HashSet<String> = HashSet::new();
     let mut event_ids: HashSet<String> = HashSet::new();
 
@@ -227,6 +331,36 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
             Ok(id)
         };
         match fields[0] {
+            "meta-week-start" if fields.len() == 2 => {
+                meta.week_start = parse_weekday(fields[1])
+                    .ok_or_else(|| at(fmt_err(format!("bad week start {:?}", fields[1]))))?;
+            }
+            "meta-reminders" if fields.len() == 2 => {
+                meta.reminder_state = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-caldav" if fields.len() == 8 => {
+                meta.caldav = Some(CalDavMeta {
+                    server_url: unescape(fields[1]).map_err(&at)?,
+                    username: unescape(fields[2]).map_err(&at)?,
+                    calendar_url: unescape(fields[3]).map_err(&at)?,
+                    calendar_name: unescape(fields[4]).map_err(&at)?,
+                    local_calendar_id: unescape(fields[5]).map_err(&at)?,
+                    last_sync_unix: if fields[6] == "-" {
+                        None
+                    } else {
+                        Some(parse_i64(fields[6], "last sync").map_err(&at)?)
+                    },
+                    last_error: unescape(fields[7]).map_err(&at)?,
+                    sync_session: String::new(),
+                });
+            }
+            "meta-caldav-session" if fields.len() == 2 => {
+                let session = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.sync_session = session,
+                    None => return Err(at(fmt_err("caldav session record without caldav config"))),
+                }
+            }
             "calendar" if fields.len() == 6 => {
                 let id = unescape(fields[1]).map_err(&at)?;
                 if id.is_empty() || !calendar_ids.insert(id.clone()) {
@@ -363,7 +497,7 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
             )));
         }
     }
-    Ok(store)
+    Ok((store, meta))
 }
 
 /// Atomic save: write `<path>.tmp`, fsync, rename over `<path>`.
@@ -385,8 +519,82 @@ pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
 }
 
 pub fn load_store(path: &Path) -> Result<CalendarStore> {
+    Ok(load_store_with_meta(path)?.0)
+}
+
+pub fn save_store_with_meta(store: &CalendarStore, meta: &StoreMeta, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp: PathBuf = path.to_path_buf();
+    tmp.as_mut_os_string().push(".tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(serialize_store_with_meta(store, meta).as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load_store_with_meta(path: &Path) -> Result<(CalendarStore, StoreMeta)> {
     let text = std::fs::read_to_string(path)?;
-    deserialize_store(&text)
+    deserialize_store_with_meta(&text)
+}
+
+/// Pure app-data-dir resolution (testable), mirroring Crabby
+/// Mail: explicit override wins, then per-OS convention.
+pub fn resolve_app_data_dir(
+    override_dir: Option<&str>,
+    appdata: Option<&str>,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    os: &str,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    match os {
+        "windows" => appdata
+            .map(|a| PathBuf::from(a).join("CrabbyCalendar"))
+            .unwrap_or_else(|| PathBuf::from("CrabbyCalendar")),
+        "macos" => home
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("CrabbyCalendar")
+            })
+            .unwrap_or_else(|| PathBuf::from("CrabbyCalendar")),
+        _ => {
+            if let Some(x) = xdg_data_home.filter(|d| !d.is_empty()) {
+                PathBuf::from(x).join("crabby-calendar")
+            } else if let Some(h) = home {
+                PathBuf::from(h)
+                    .join(".local")
+                    .join("share")
+                    .join("crabby-calendar")
+            } else {
+                PathBuf::from("crabby-calendar")
+            }
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    resolve_app_data_dir(
+        std::env::var("CRABBY_CAL_DATA_DIR").ok().as_deref(),
+        std::env::var("APPDATA").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::consts::OS,
+    )
+}
+
+pub fn default_store_path() -> PathBuf {
+    app_data_dir().join("calendar.crabby")
 }
 
 #[cfg(test)]
@@ -499,5 +707,64 @@ mod tests {
         save_store(&empty, &path).unwrap();
         assert_eq!(load_store(&path).unwrap(), empty);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_roundtrips_and_old_files_default() {
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        let meta = StoreMeta {
+            week_start: Weekday::Sun,
+            reminder_state: "crabby-reminders\tv1\nev\t1\t15\tdismissed\t0\n".into(),
+            caldav: Some(CalDavMeta {
+                server_url: "https://dav.example.com/cal/".into(),
+                username: "ada@example.com".into(),
+                calendar_url: "https://dav.example.com/cal/personal/".into(),
+                calendar_name: "Personal".into(),
+                local_calendar_id: "personal".into(),
+                last_sync_unix: Some(1_797_422_400),
+                last_error: String::new(),
+                sync_session: "crabby-caldav-sync\tv1\nfailures\t0\n".into(),
+            }),
+        };
+        let (back, back_meta) =
+            deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();
+        assert_eq!(back, store);
+        assert_eq!(back_meta, meta);
+        // No password field exists to leak: the serialized form
+        // must not contain a password record.
+        assert!(!serialize_store_with_meta(&store, &meta).contains("password"));
+        // Legacy file (no meta records) loads with defaults.
+        let legacy = format!("{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\n");
+        let (_, legacy_meta) = deserialize_store_with_meta(&legacy).unwrap();
+        assert_eq!(legacy_meta, StoreMeta::default());
+        // Session without config is corruption, not a default.
+        let orphan = format!("{HEADER}\nmeta-caldav-session\tx\n");
+        assert!(deserialize_store_with_meta(&orphan).is_err());
+    }
+
+    #[test]
+    fn app_data_dir_resolution() {
+        assert_eq!(
+            resolve_app_data_dir(Some("/tmp/cal"), None, Some("/home/a"), None, "linux"),
+            PathBuf::from("/tmp/cal")
+        );
+        assert_eq!(
+            resolve_app_data_dir(None, None, Some("/home/a"), Some("/xdg"), "linux"),
+            PathBuf::from("/xdg/crabby-calendar")
+        );
+        assert_eq!(
+            resolve_app_data_dir(None, None, Some("/home/a"), None, "linux"),
+            PathBuf::from("/home/a/.local/share/crabby-calendar")
+        );
+        assert_eq!(
+            resolve_app_data_dir(
+                None,
+                Some("C:\\Users\\a\\AppData\\Roaming"),
+                None,
+                None,
+                "windows"
+            ),
+            PathBuf::from("C:\\Users\\a\\AppData\\Roaming").join("CrabbyCalendar")
+        );
     }
 }

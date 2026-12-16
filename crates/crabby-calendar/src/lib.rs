@@ -19,6 +19,7 @@
 
 pub mod agent;
 pub mod caldav;
+pub mod caldav_sync;
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;
@@ -40,17 +41,27 @@ pub use caldav::{
     parse_multistatus, plan_sync, CalDavRequest, LocalState, MultiStatus, RemoteResource,
     ResponseClass, ServerUrl, SyncAction,
 };
+pub use caldav_sync::{
+    event_content_hash, parse_http_response, sync_once as caldav_sync_once, CalDavResponse,
+    CalDavTransport, HttpsTransport, SyncReport as CalDavSyncReport,
+};
 pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
-pub use ics::{parse_ics, write_ics, write_invitation_ics, IcsError, IcsImport};
+pub use ics::{
+    merge_import, parse_ics, write_ics, write_invitation_ics, IcsError, IcsImport, MergeReport,
+};
 pub use model::{
     Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
     ReminderAction, ReminderDue, WeekdayRule,
 };
-pub use persist::{deserialize_store, load_store, save_store, serialize_store, StoreError};
+pub use persist::{
+    app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,
+    load_store_with_meta, resolve_app_data_dir, save_store, save_store_with_meta, serialize_store,
+    serialize_store_with_meta, CalDavMeta, StoreError, StoreMeta,
+};
 pub use png::encode_png_argb;
 pub use reminders::{ReminderEngine, ReminderKey, ReminderState, SnoozePreset};
 pub use sync_session::{ConflictChoice, SyncOutcome, SyncSession};

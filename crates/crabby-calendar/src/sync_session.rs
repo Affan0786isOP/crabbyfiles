@@ -82,6 +82,9 @@ pub struct SyncSession {
     /// True when an upload returned no ETag: next round cannot be
     /// incremental-only for that resource.
     pub needs_full_listing: bool,
+    /// Content hash per UID at last sync, for local-edit
+    /// detection by the sync engine.
+    pub hashes: BTreeMap<String, String>,
 }
 
 impl SyncSession {
@@ -275,6 +278,9 @@ impl SyncSession {
                 s.deleted as u8,
             ));
         }
+        for (uid, hash) in &self.hashes {
+            out.push_str(&format!("hash\t{}\t{}\n", escape(uid), escape(hash)));
+        }
         for c in &self.conflicts {
             out.push_str(&format!(
                 "conflict\t{}\t{}\t{}\n",
@@ -328,6 +334,11 @@ impl SyncSession {
                             deleted: f[5] == "1",
                         },
                     );
+                }
+                "hash" if f.len() == 3 => {
+                    let uid = unescape(f[1]).map_err(at)?;
+                    let hash = unescape(f[2]).map_err(at)?;
+                    session.hashes.insert(uid, hash);
                 }
                 "conflict" if f.len() == 4 => {
                     session.conflicts.push(Conflict {

@@ -6,10 +6,12 @@
 //! calendars, recurrence, reminders, search, new-event and
 //! event-detail dialogs (opaque overlays even in the Glass theme,
 //! where only the chrome is translucent), and ICS import/export.
-//! Without `--ics`/`--store` it opens clearly-labelled demo data.
-//! With `--store PATH` calendars/events persist to that local file
-//! (atomic save on every change; a missing file starts a fresh
-//! store with one Personal calendar).
+//! By default it opens the persistent local store (per-OS app
+//! data dir, CRABBY_CAL_DATA_DIR overrides) and autosaves;
+//! `--demo` opens clearly-labelled sample data, `--ics` alone
+//! imports in memory, `--ics` + `--store` merges into the store.
+//! The sidebar Sync card configures live CalDAV sync (password
+//! session-only); due reminders surface in an in-app banner.
 //!
 //!   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
 //!                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
@@ -36,7 +38,6 @@ use ui::{Theme, ThemeKind};
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
-const WEEK_START: Weekday = Weekday::Mon;
 const DAY_START_HOUR: i64 = 6;
 const DAY_END_HOUR: i64 = 22;
 
@@ -144,9 +145,21 @@ struct NewEventForm {
     title: String,
     date: Date,
     start_hour: u32,
+    start_minute: u32,
     duration_minutes: i64,
     calendar_idx: usize,
     reminder_minutes: Option<i64>,
+    /// `Some(id)` when editing an existing series/event.
+    editing_id: Option<String>,
+}
+
+struct CalDavForm {
+    server_url: String,
+    username: String,
+    password: String,
+    /// 0 = server, 1 = username, 2 = password.
+    field: usize,
+    local_calendar_idx: usize,
 }
 
 enum Dialog {
@@ -155,6 +168,7 @@ enum Dialog {
         event_id: String,
         occurrence_start: DateTime,
     },
+    CalDav(CalDavForm),
 }
 
 struct App {
@@ -169,16 +183,33 @@ struct App {
     status: String,
     demo: bool,
     next_id: u32,
-    /// Local store file to autosave to (`--store`); `None` for
-    /// demo / ICS-import sessions, which stay in memory.
+    /// Local store file to autosave to; `None` for demo /
+    /// ICS-only sessions, which stay in memory.
     store_path: Option<std::path::PathBuf>,
+    meta: StoreMeta,
+    reminder_engine: ReminderEngine,
+    /// Reminders currently shown in the banner (first is live).
+    due_reminders: Vec<ReminderDue>,
+    caldav_session: SyncSession,
+    /// Session-only CalDAV password (never persisted).
+    caldav_password: String,
+    sync_rx: Option<
+        std::sync::mpsc::Receiver<(
+            CalendarStore,
+            StoreMeta,
+            SyncSession,
+            Result<String, String>,
+        )>,
+    >,
 }
 
 impl App {
     fn period_title(&self) -> String {
         match self.view {
             ViewKind::Month => format!("{} {}", self.focus.month_name(), self.focus.year),
-            ViewKind::Week => week_view(&self.store, self.focus, WEEK_START, self.today).title(),
+            ViewKind::Week => {
+                week_view(&self.store, self.focus, self.meta.week_start, self.today).title()
+            }
             ViewKind::Day => format!(
                 "{}, {} {} {}",
                 self.focus.weekday().long(),
@@ -229,15 +260,337 @@ impl App {
             .collect()
     }
 
+    fn week_start(&self) -> Weekday {
+        self.meta.week_start
+    }
+
+    fn is_syncing(&self) -> bool {
+        self.sync_rx.is_some()
+    }
+
+    fn sync_label(&self) -> String {
+        if self.is_syncing() {
+            return "CalDAV syncing...".into();
+        }
+        match &self.meta.caldav {
+            None => "Local only - CalDAV not configured".into(),
+            Some(c) if !c.last_error.is_empty() => {
+                format!("CalDAV error: {}", c.last_error)
+            }
+            Some(c) => match c.last_sync_unix {
+                Some(t) => format!(
+                    "CalDAV {} synced {} UTC",
+                    if c.calendar_name.is_empty() {
+                        "calendar"
+                    } else {
+                        &c.calendar_name
+                    },
+                    DateTime::from_epoch_seconds_utc(t).time.hhmm()
+                ),
+                None => "CalDAV configured - not synced yet".into(),
+            },
+        }
+    }
+
     fn open_new_event(&mut self) {
         self.dialog = Some(Dialog::New(NewEventForm {
             title: String::new(),
             date: self.focus,
             start_hour: 9,
+            start_minute: 0,
             duration_minutes: 60,
             calendar_idx: 0,
             reminder_minutes: Some(15),
+            editing_id: None,
         }));
+    }
+
+    fn open_edit_event(&mut self, event_id: &str) {
+        let Some(event) = self.store.event(event_id).cloned() else {
+            return;
+        };
+        let calendar_idx = self
+            .store
+            .calendars
+            .iter()
+            .position(|c| c.id == event.calendar_id)
+            .unwrap_or(0);
+        self.dialog = Some(Dialog::New(NewEventForm {
+            title: event.title.clone(),
+            date: event.start.date,
+            start_hour: event.start.time.hour,
+            start_minute: event.start.time.minute,
+            duration_minutes: (event.duration_seconds() / 60).max(15),
+            calendar_idx,
+            reminder_minutes: event.reminders.first().map(|r| r.minutes_before),
+            editing_id: Some(event.id.clone()),
+        }));
+    }
+
+    fn open_caldav(&mut self) {
+        let (server_url, username, local_calendar_idx) = match &self.meta.caldav {
+            Some(c) => (
+                c.server_url.clone(),
+                c.username.clone(),
+                self.store
+                    .calendars
+                    .iter()
+                    .position(|cal| cal.id == c.local_calendar_id)
+                    .unwrap_or(0),
+            ),
+            None => (String::new(), String::new(), 0),
+        };
+        self.dialog = Some(Dialog::CalDav(CalDavForm {
+            server_url,
+            username,
+            password: self.caldav_password.clone(),
+            field: 0,
+            local_calendar_idx,
+        }));
+    }
+
+    fn save_caldav_form(&mut self) -> bool {
+        let Some(Dialog::CalDav(form)) = &self.dialog else {
+            return false;
+        };
+        let server_url = form.server_url.trim().to_string();
+        let username = form.username.trim().to_string();
+        if server_url.is_empty() || username.is_empty() {
+            self.status = "CalDAV needs a server URL and username".into();
+            return false;
+        }
+        if let Err(e) = ServerUrl::parse(&server_url) {
+            self.status = format!("CalDAV server URL: {e}");
+            return false;
+        }
+        let local_calendar_id = self
+            .store
+            .calendars
+            .get(form.local_calendar_idx % self.store.calendars.len().max(1))
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        self.caldav_password = form.password.clone();
+        let previous = self.meta.caldav.clone().unwrap_or_default();
+        // Changing server/account invalidates the discovered
+        // collection and sync state; keeping them would sync
+        // against the wrong calendar.
+        let same_account = previous.server_url == server_url && previous.username == username;
+        self.meta.caldav = Some(CalDavMeta {
+            server_url,
+            username,
+            calendar_url: if same_account {
+                previous.calendar_url
+            } else {
+                String::new()
+            },
+            calendar_name: if same_account {
+                previous.calendar_name
+            } else {
+                String::new()
+            },
+            local_calendar_id,
+            last_sync_unix: if same_account {
+                previous.last_sync_unix
+            } else {
+                None
+            },
+            last_error: String::new(),
+            sync_session: if same_account {
+                previous.sync_session
+            } else {
+                String::new()
+            },
+        });
+        if !same_account {
+            self.caldav_session = SyncSession::new();
+        }
+        self.status = "CalDAV saved - password held for this session only, never stored".into();
+        self.persist();
+        true
+    }
+
+    fn start_caldav_sync(&mut self) {
+        if self.is_syncing() {
+            self.status = "CalDAV sync already running...".into();
+            return;
+        }
+        if self.meta.caldav.is_none() {
+            self.open_caldav();
+            self.status = "Configure CalDAV first".into();
+            return;
+        }
+        if self.caldav_password.is_empty() {
+            self.open_caldav();
+            self.status = "Enter the CalDAV password (session only)".into();
+            return;
+        }
+        let mut store = self.store.clone();
+        let mut meta = self.meta.clone();
+        let mut session = self.caldav_session.clone();
+        let password = self.caldav_password.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sync_rx = Some(rx);
+        self.status = "CalDAV syncing...".into();
+        std::thread::spawn(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let result = match meta.caldav.as_mut() {
+                Some(caldav_meta) => caldav_sync_once(
+                    &HttpsTransport,
+                    &mut store,
+                    caldav_meta,
+                    &mut session,
+                    &password,
+                    now,
+                )
+                .map(|report| {
+                    let mut summary = report.summary();
+                    if !report.warnings.is_empty() {
+                        summary.push_str(&format!("; {}", report.warnings.join("; ")));
+                    }
+                    summary
+                }),
+                None => Err("CalDAV is not configured".into()),
+            };
+            let _ = tx.send((store, meta, session, result));
+        });
+    }
+
+    fn poll_caldav_sync(&mut self) -> bool {
+        let Some(rx) = &self.sync_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((store, meta, session, result)) => {
+                self.sync_rx = None;
+                self.store = store;
+                self.meta = meta;
+                self.caldav_session = session;
+                self.status = match result {
+                    Ok(summary) => summary,
+                    Err(e) => format!("CalDAV sync failed: {e}"),
+                };
+                self.persist();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.sync_rx = None;
+                self.status = "CalDAV sync worker stopped unexpectedly".into();
+                true
+            }
+        }
+    }
+
+    fn resolve_first_conflict(&mut self, choice: ConflictChoice) {
+        let Some(conflict) = self.caldav_session.conflicts.first().cloned() else {
+            return;
+        };
+        let uid = conflict.uid.clone();
+        let new_uid = format!("crabby-{}@crabby-calendar", {
+            self.next_id += 1;
+            self.next_id
+        });
+        if choice == ConflictChoice::KeepBoth {
+            if let Some(event) = self.store.event(&uid).cloned() {
+                let mut copy = event;
+                copy.id = new_uid.clone();
+                copy.title = format!("{} (local copy)", copy.title);
+                self.store.add_event(copy);
+            }
+        }
+        let _ = self
+            .caldav_session
+            .resolve_conflict(&uid, choice, Some(&new_uid));
+        // Make the next round do what the choice says: the
+        // hash-based dirty detector must not re-flag a
+        // keep-remote event, and keep-local must upload
+        // conditional on the newest remote ETag.
+        if let Some(calendar) = self
+            .meta
+            .caldav
+            .as_ref()
+            .and_then(|c| self.store.calendar(&c.local_calendar_id).cloned())
+        {
+            if let Some(event) = self.store.event(&uid).cloned() {
+                self.caldav_session
+                    .hashes
+                    .insert(uid.clone(), event_content_hash(&calendar, &event));
+            }
+        }
+        if choice == ConflictChoice::KeepLocal {
+            if let Some(state) = self.caldav_session.local.get_mut(&uid) {
+                if conflict.remote_etag.is_some() {
+                    state.etag = conflict.remote_etag.clone();
+                }
+                state.dirty = true;
+            }
+            // Hash must differ or the edit looks clean.
+            self.caldav_session
+                .hashes
+                .insert(uid.clone(), "keep-local".into());
+        }
+        self.status = match choice {
+            ConflictChoice::KeepLocal => "Conflict: keeping your copy - sync to upload it".into(),
+            ConflictChoice::KeepRemote => {
+                "Conflict: keeping the server copy - sync to download it".into()
+            }
+            ConflictChoice::KeepBoth => {
+                "Conflict: keeping both - sync to upload the local copy".into()
+            }
+        };
+        self.persist();
+    }
+
+    /// Poll reminder delivery; newly due reminders join the
+    /// banner queue and the engine state persists.
+    fn poll_reminders(&mut self) -> bool {
+        if self.is_syncing() {
+            return false;
+        }
+        let now = now_utc();
+        let due = crabby_calendar::reminders::display_only(
+            &crabby_calendar::reminders::poll_store(&mut self.reminder_engine, &self.store, now),
+        );
+        if due.is_empty() {
+            return false;
+        }
+        for item in due {
+            if !self
+                .due_reminders
+                .iter()
+                .any(|d| d.event_id == item.event_id && d.occurrence_start == item.occurrence_start)
+            {
+                self.due_reminders.push(item);
+            }
+        }
+        self.persist();
+        true
+    }
+
+    fn act_on_due_reminder(&mut self, snooze: bool) {
+        if self.due_reminders.is_empty() {
+            return;
+        }
+        let due = self.due_reminders.remove(0);
+        let key = ReminderKey::of(&due);
+        if snooze {
+            let until = self.reminder_engine.snooze(
+                &key,
+                crabby_calendar::reminders::SnoozePreset::TenMinutes,
+                now_utc(),
+            );
+            self.status = match until {
+                Some(until) => format!("Reminder snoozed until {} UTC", until.time.hhmm()),
+                None => "Reminder already dismissed".into(),
+            };
+        } else {
+            self.reminder_engine.dismiss(&key);
+            self.status = format!("Reminder dismissed: {}", due.title);
+        }
+        self.persist();
     }
 
     /// Autosave after a mutation when running on a `--store` file.
@@ -245,8 +598,12 @@ impl App {
     /// the in-memory change stands but the user knows it is not on
     /// disk yet.
     fn persist(&mut self) {
+        self.meta.reminder_state = self.reminder_engine.serialize();
+        if let Some(caldav) = &mut self.meta.caldav {
+            caldav.sync_session = self.caldav_session.serialize();
+        }
         if let Some(path) = &self.store_path {
-            if let Err(e) = save_store(&self.store, path) {
+            if let Err(e) = save_store_with_meta(&self.store, &self.meta, path) {
                 self.status = format!("Could not save {}: {e}", path.display());
             }
         }
@@ -266,29 +623,114 @@ impl App {
         } else {
             form.title.trim().to_string()
         };
-        self.next_id += 1;
-        let start = DateTime::at(form.date, form.start_hour, 0);
-        let mut event = Event::new(
-            format!("crabby-{}@crabby-calendar", self.next_id),
-            cal.id.clone(),
-            title.clone(),
-            start,
-            start.add_minutes(form.duration_minutes),
-        );
-        event.timezone = TimeZone::fixed(-300);
-        if let Some(m) = form.reminder_minutes {
-            event.reminders = vec![Reminder::display(m)];
-        }
-        let problems = self.store.add_event(event);
+        let start = DateTime::at(form.date, form.start_hour, form.start_minute);
         let date = form.date;
+        let editing_id = form.editing_id.clone();
+        let reminder = form.reminder_minutes;
+        let duration = form.duration_minutes;
+        let calendar_id = cal.id.clone();
+
+        let problems = if let Some(id) = &editing_id {
+            let Some(mut event) = self.store.event(id).cloned() else {
+                self.status = "That event no longer exists".into();
+                self.dialog = None;
+                return;
+            };
+            // Shift exceptions with the series so cancelled /
+            // detached occurrences stay aligned.
+            let delta = start.epoch_seconds_as_utc() - event.start.epoch_seconds_as_utc();
+            if delta != 0 {
+                for ex in &mut event.exdates {
+                    *ex = ex.add_seconds(delta);
+                }
+                for rd in &mut event.rdates {
+                    *rd = rd.add_seconds(delta);
+                }
+            }
+            event.title = title.clone();
+            event.calendar_id = calendar_id;
+            event.start = start;
+            event.end = start.add_minutes(duration);
+            event.reminders = reminder
+                .map(|m| vec![Reminder::display(m)])
+                .unwrap_or_default();
+            self.store.add_event(event)
+        } else {
+            self.next_id += 1;
+            let mut event = Event::new(
+                format!("crabby-{}@crabby-calendar", self.next_id),
+                calendar_id,
+                title.clone(),
+                start,
+                start.add_minutes(duration),
+            );
+            event.timezone = TimeZone::fixed(-300);
+            if let Some(m) = reminder {
+                event.reminders = vec![Reminder::display(m)];
+            }
+            self.store.add_event(event)
+        };
         self.focus = date;
         self.dialog = None;
         self.status = if problems.is_empty() {
-            format!("Added \"{title}\" on {}", date.pretty())
+            if editing_id.is_some() {
+                format!("Saved \"{title}\"")
+            } else {
+                format!("Added \"{title}\" on {}", date.pretty())
+            }
         } else {
-            format!("Added with warnings: {}", problems.join(", "))
+            format!("Saved with warnings: {}", problems.join(", "))
         };
         self.persist();
+    }
+
+    fn cancel_occurrence_action(&mut self, event_id: &str, occurrence_start: DateTime) {
+        match cancel_occurrence(&mut self.store, event_id, occurrence_start) {
+            Ok(()) => {
+                self.status = format!(
+                    "Cancelled the {} occurrence - the series continues",
+                    occurrence_start.date.pretty()
+                );
+                self.dialog = None;
+                self.persist();
+            }
+            Err(e) => self.status = format!("Could not cancel occurrence: {e}"),
+        }
+    }
+
+    fn detach_occurrence_action(&mut self, event_id: &str, occurrence_start: DateTime) {
+        self.next_id += 1;
+        let new_id = format!("crabby-{}@crabby-calendar", self.next_id);
+        match detach_occurrence(
+            &mut self.store,
+            event_id,
+            occurrence_start,
+            &new_id,
+            OccurrenceEdit::default(),
+        ) {
+            Ok(detached) => {
+                self.status = "Detached this occurrence - editing the standalone copy".into();
+                self.persist();
+                self.open_edit_event(&detached.event_id);
+            }
+            Err(e) => self.status = format!("Could not detach occurrence: {e}"),
+        }
+    }
+
+    fn restore_excluded_action(&mut self, event_id: &str) {
+        let excluded = excluded_occurrences(&self.store, event_id).unwrap_or_default();
+        let Some(last) = excluded.last().copied() else {
+            self.status = "No excluded occurrences to restore".into();
+            return;
+        };
+        match restore_occurrence(&mut self.store, event_id, last) {
+            Ok(()) => {
+                self.status = format!("Restored the {} occurrence", last.date.pretty());
+                self.dialog = None;
+                self.persist();
+            }
+            Err(e) => self.status = format!("Could not restore occurrence: {e}"),
+        }
     }
 }
 
@@ -405,9 +847,108 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
         Some(Dialog::New(_)) => (460.0, 428.0),
-        _ => (460.0, 380.0),
+        Some(Dialog::CalDav(_)) => (560.0, 540.0),
+        _ => (500.0, 440.0),
     };
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn sync_card_rect(sb: Rect) -> Rect {
+    Rect::new(sb.x() + 12.0, sb.bottom() - 176.0, sb.width() - 24.0, 64.0)
+}
+
+fn week_toggle_rect(sb: Rect) -> Rect {
+    let card = sync_card_rect(sb);
+    Rect::new(card.right() - 108.0, card.y() + 7.0, 94.0, 22.0)
+}
+
+/// Reminder banner: (card, snooze, dismiss).
+fn reminder_banner_rects(w: f32) -> (Rect, Rect, Rect) {
+    let card = Rect::new(w / 2.0 - 300.0, 124.0, 600.0, 58.0);
+    let dismiss = Rect::new(card.right() - 16.0 - 96.0, card.y() + 12.0, 96.0, 34.0);
+    let snooze = Rect::new(dismiss.x() - 10.0 - 116.0, card.y() + 12.0, 116.0, 34.0);
+    (card, snooze, dismiss)
+}
+
+/// Detail-dialog action buttons, shared by draw + click.
+/// Actions: delete, edit, close, cancel-occ, detach, restore.
+fn detail_button_rects(
+    r: Rect,
+    recurring: bool,
+    has_excluded: bool,
+) -> Vec<(Rect, &'static str, String)> {
+    let y = r.bottom() - 58.0;
+    let mut out = vec![
+        (
+            Rect::new(r.x() + 24.0, y, 116.0, 38.0),
+            "delete",
+            "Delete series".to_string(),
+        ),
+        (
+            Rect::new(r.right() - 24.0 - 116.0 - 10.0 - 104.0, y, 104.0, 38.0),
+            "edit",
+            "Edit".to_string(),
+        ),
+        (
+            Rect::new(r.right() - 24.0 - 116.0, y, 116.0, 38.0),
+            "close",
+            "Close".to_string(),
+        ),
+    ];
+    if recurring || has_excluded {
+        let y2 = y - 48.0;
+        let mut x = r.x() + 24.0;
+        if recurring {
+            out.push((
+                Rect::new(x, y2, 150.0, 38.0),
+                "cancel-occ",
+                "Cancel occurrence".to_string(),
+            ));
+            x += 160.0;
+            out.push((
+                Rect::new(x, y2, 140.0, 38.0),
+                "detach",
+                "Detach & edit".to_string(),
+            ));
+            x += 150.0;
+        }
+        if has_excluded {
+            out.push((
+                Rect::new(x, y2, 130.0, 38.0),
+                "restore",
+                "Restore excluded".to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// CalDAV dialog geometry: fields (server, username,
+/// password, local calendar) + buttons (cancel, save, sync)
+/// + conflict buttons (keep mine, keep server, keep both).
+fn caldav_rects(r: Rect) -> ([Rect; 4], [Rect; 3], [Rect; 3]) {
+    let x = r.x() + 28.0;
+    let w = r.width() - 56.0;
+    let fields = [
+        Rect::new(x, r.y() + 96.0, w, 40.0),
+        Rect::new(x, r.y() + 160.0, w, 40.0),
+        Rect::new(x, r.y() + 224.0, w, 40.0),
+        Rect::new(x, r.y() + 288.0, w, 40.0),
+    ];
+    let y = r.bottom() - 58.0;
+    let buttons = [
+        Rect::new(x, y, 104.0, 38.0),
+        Rect::new(r.right() - 28.0 - 150.0 - 12.0 - 104.0, y, 104.0, 38.0),
+        Rect::new(r.right() - 28.0 - 150.0, y, 150.0, 38.0),
+    ];
+    let cy = r.y() + 404.0;
+    let bw = (w - 20.0) / 3.0;
+    let conflicts = [
+        Rect::new(x, cy, bw, 36.0),
+        Rect::new(x + bw + 10.0, cy, bw, 36.0),
+        Rect::new(x + 2.0 * (bw + 10.0), cy, bw, 36.0),
+    ];
+    (fields, buttons, conflicts)
 }
 
 // ---------- drawing helpers ----------
@@ -553,15 +1094,16 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
     let sub = format!(
-        "{}  ·  {} calendars  ·  {} events{}",
+        "{}  ·  {} calendars  ·  {} events{}  ·  {}",
         app.period_title(),
         app.store.calendars.len(),
         app.store.events.len(),
         if app.demo {
-            "  ·  sample events, not your data  ·  CalDAV-ready"
+            "  ·  sample events, not your data"
         } else {
-            "  ·  CalDAV-ready"
-        }
+            ""
+        },
+        app.sync_label()
     );
     // Navy OS header band (shared suite chrome); the search field
     // sits on the band, so title fitting stops at its left edge.
@@ -713,9 +1255,57 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if !app.query.is_empty() && app.dialog.is_none() {
         draw_search_results(app, text, &mut p, &l);
     }
+    if !app.due_reminders.is_empty() && app.dialog.is_none() {
+        draw_reminder_banner(app, text, &mut p, w);
+    }
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
     }
+}
+
+fn draw_reminder_banner(app: &App, text: &Text, p: &mut Painter, w: f32) {
+    let Some(due) = app.due_reminders.first() else {
+        return;
+    };
+    let (card, snooze, dismiss) = reminder_banner_rects(w);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 8.0),
+        22.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 14.0, NAVY);
+    p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(48));
+    bell_icon(p, card.x() + 28.0, card.center().y, BRAND);
+    text.draw(
+        p,
+        &text.fit(&due.title, 15.0, snooze.x() - card.x() - 70.0),
+        card.x() + 50.0,
+        card.center().y - 2.0,
+        15.0,
+        Color::WHITE,
+    );
+    let when = format!(
+        "Starts {} {} UTC{}",
+        due.occurrence_start.date.weekday().short(),
+        due.occurrence_start.time.hhmm(),
+        if app.due_reminders.len() > 1 {
+            format!("  ·  +{} more", app.due_reminders.len() - 1)
+        } else {
+            String::new()
+        }
+    );
+    text.draw(
+        p,
+        &when,
+        card.x() + 50.0,
+        card.center().y + 17.0,
+        12.0,
+        Color::rgb(0xa8, 0xbd, 0xd6),
+    );
+    button(app, text, p, snooze, "Snooze 10 min", false);
+    button(app, text, p, dismiss, "Dismiss", true);
 }
 
 fn sidebar_colors(app: &App) -> (Color, Color, Color) {
@@ -758,7 +1348,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cell_w = geom.mini_grid.width() / 7.0;
     let cell_h = geom.mini_grid.height() / 6.0;
     for i in 0..7 {
-        let wd = Weekday::from_index(WEEK_START.index() + i);
+        let wd = Weekday::from_index(app.week_start().index() + i);
         text.draw_center(
             p,
             &wd.short()[..1],
@@ -772,7 +1362,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &app.store,
         app.focus.year,
         app.focus.month,
-        WEEK_START,
+        app.week_start(),
         app.today,
         app.focus,
     );
@@ -882,7 +1472,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         for (i, r) in due.iter().take(4).enumerate() {
             let y = ry + 14.0 + i as f32 * 36.0;
-            if y + 30.0 > sb.bottom() - 118.0 {
+            if y + 30.0 > sb.bottom() - 190.0 {
                 break;
             }
             text.draw(
@@ -917,6 +1507,49 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 muted,
             );
         }
+    }
+
+    // Sync card: honest CalDAV state + week-start toggle.
+    {
+        let card = sync_card_rect(sb);
+        p.rounded_rect(
+            card,
+            10.0,
+            if card.contains(app.hover) {
+                Color::WHITE.with_alpha(24)
+            } else {
+                Color::WHITE.with_alpha(16)
+            },
+        );
+        p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(36));
+        text.draw(p, "SYNC", card.x() + 14.0, card.y() + 22.0, 11.0, faint);
+        text.draw(
+            p,
+            &text.fit(&app.sync_label(), 12.0, card.width() - 28.0),
+            card.x() + 14.0,
+            card.y() + 40.0,
+            12.0,
+            fg,
+        );
+        text.draw(
+            p,
+            "Click to configure CalDAV",
+            card.x() + 14.0,
+            card.y() + 56.0,
+            11.0,
+            muted,
+        );
+        let toggle = week_toggle_rect(sb);
+        p.rounded_rect(toggle, 8.0, Color::WHITE.with_alpha(20));
+        p.border(toggle, 8.0, 1.0, Color::WHITE.with_alpha(36));
+        text.draw_center(
+            p,
+            &format!("Week: {}", app.week_start().short()),
+            toggle.center().x,
+            toggle.center().y + 4.5,
+            11.5,
+            fg,
+        );
     }
 
     // Recurrence summary card: series + exception counts from the
@@ -986,7 +1619,7 @@ fn draw_month(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cell_w = grid.width() / 7.0;
     let cell_h = grid.height() / 6.0;
     for i in 0..7 {
-        let wd = Weekday::from_index(WEEK_START.index() + i);
+        let wd = Weekday::from_index(app.week_start().index() + i);
         text.draw(
             p,
             wd.short(),
@@ -1000,7 +1633,7 @@ fn draw_month(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &app.store,
         app.focus.year,
         app.focus.month,
-        WEEK_START,
+        app.week_start(),
         app.today,
         app.focus,
     );
@@ -1290,7 +1923,7 @@ fn draw_timeline(app: &App, text: &Text, p: &mut Painter, l: &Layout, days: &[Da
 }
 
 fn draw_week(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let wv = week_view(&app.store, app.focus, WEEK_START, app.today);
+    let wv = week_view(&app.store, app.focus, app.week_start(), app.today);
     draw_timeline(app, text, p, l, &wv.days);
 }
 
@@ -1565,10 +2198,25 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
     match &app.dialog {
         Some(Dialog::New(form)) => {
-            text.draw(p, "New event", r.x() + 24.0, r.y() + 40.0, 20.0, t.text);
             text.draw(
                 p,
-                "Click a row to change it. Type to edit the title.",
+                if form.editing_id.is_some() {
+                    "Edit event"
+                } else {
+                    "New event"
+                },
+                r.x() + 24.0,
+                r.y() + 40.0,
+                20.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                if form.editing_id.is_some() {
+                    "Editing the series; recurrence and attendees are kept."
+                } else {
+                    "Click a row to change it. Type to edit the title."
+                },
                 r.x() + 24.0,
                 r.y() + 62.0,
                 12.5,
@@ -1593,7 +2241,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 ("Date".into(), form.date.pretty()),
                 (
                     "Starts".into(),
-                    TimeOfDay::hm(form.start_hour, 0).pretty12(),
+                    TimeOfDay::hm(form.start_hour, form.start_minute).pretty12(),
                 ),
                 (
                     "Duration".into(),
@@ -1645,7 +2293,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 }
             }
             button(app, text, p, cancel, "Cancel", false);
-            button(app, text, p, primary, "Save event", true);
+            button(
+                app,
+                text,
+                p,
+                primary,
+                if form.editing_id.is_some() {
+                    "Save changes"
+                } else {
+                    "Save event"
+                },
+                true,
+            );
         }
         Some(Dialog::Detail {
             event_id,
@@ -1719,7 +2378,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             let mut y = r.y() + 92.0;
             for (label, value) in &rows {
-                if y + 22.0 > cancel.y() - 8.0 {
+                if y + 22.0 > cancel.y() - 56.0 {
                     break;
                 }
                 text.draw(p, label, r.x() + 24.0, y, 12.5, t.text_muted);
@@ -1733,8 +2392,158 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
                 y += 30.0;
             }
-            button(app, text, p, cancel, "Delete series", false);
-            button(app, text, p, primary, "Close", true);
+            let _ = (cancel, primary);
+            for (rect, action, label) in
+                detail_button_rects(r, event.recurrence.is_some(), !event.exdates.is_empty())
+            {
+                button(
+                    app,
+                    text,
+                    p,
+                    rect,
+                    &label,
+                    action == "close" || action == "edit",
+                );
+            }
+        }
+        Some(Dialog::CalDav(form)) => {
+            text.draw(p, "CalDAV sync", r.x() + 28.0, r.y() + 44.0, 20.0, t.text);
+            text.draw(
+                p,
+                "HTTPS only. Password is held for this session, never stored.",
+                r.x() + 28.0,
+                r.y() + 66.0,
+                12.5,
+                t.text_muted,
+            );
+            let (fields, buttons, conflict_btns) = caldav_rects(r);
+            let cal_name = app
+                .store
+                .calendars
+                .get(form.local_calendar_idx % app.store.calendars.len().max(1))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "(none)".into());
+            let rows: Vec<(&str, String, &str)> = vec![
+                (
+                    "Server",
+                    form.server_url.clone(),
+                    "https://dav.example.com/",
+                ),
+                ("Username", form.username.clone(), "you@example.com"),
+                (
+                    "Password",
+                    "\u{2022}".repeat(form.password.chars().count()),
+                    "App password (session only)",
+                ),
+                ("Local calendar", cal_name, ""),
+            ];
+            for (i, ((label, value, placeholder), fr)) in rows.iter().zip(&fields).enumerate() {
+                text.draw(p, label, fr.x(), fr.y() - 8.0, 12.0, t.text_muted);
+                p.rounded_rect(*fr, 9.0, t.dialog_card());
+                p.border(
+                    *fr,
+                    9.0,
+                    if form.field == i { 1.6 } else { 1.0 },
+                    if form.field == i { BRAND } else { t.border },
+                );
+                if value.is_empty() {
+                    text.draw(
+                        p,
+                        placeholder,
+                        fr.x() + 14.0,
+                        fr.center().y + 5.0,
+                        13.5,
+                        t.text_faint,
+                    );
+                } else {
+                    text.draw(
+                        p,
+                        &text.fit(value, 13.5, fr.width() - 44.0),
+                        fr.x() + 14.0,
+                        fr.center().y + 5.0,
+                        13.5,
+                        t.text,
+                    );
+                }
+                if i == 3 {
+                    chevron(p, fr.right() - 18.0, fr.center().y, 1.0, t.text_faint);
+                }
+            }
+            let state_line = if app.is_syncing() {
+                "Syncing...".to_string()
+            } else {
+                app.sync_label()
+            };
+            text.draw(
+                p,
+                &text.fit(&state_line, 12.5, r.width() - 56.0),
+                r.x() + 28.0,
+                r.y() + 356.0,
+                12.5,
+                t.text_muted,
+            );
+            if let Some(conflict) = app.caldav_session.conflicts.first() {
+                text.draw(
+                    p,
+                    &text.fit(
+                        &format!("Conflict on {} - both sides changed. Choose:", conflict.uid),
+                        12.5,
+                        r.width() - 56.0,
+                    ),
+                    r.x() + 28.0,
+                    r.y() + 384.0,
+                    12.5,
+                    t.danger,
+                );
+                for (rect, label) in
+                    conflict_btns
+                        .iter()
+                        .zip(["Keep mine", "Keep server", "Keep both"])
+                {
+                    button(app, text, p, *rect, label, false);
+                }
+            } else {
+                text.draw(
+                    p,
+                    "Discovery picks the first server calendar (name match preferred).",
+                    r.x() + 28.0,
+                    r.y() + 384.0,
+                    12.0,
+                    t.text_muted,
+                );
+                text.draw(
+                    p,
+                    "Conflicts are never overwritten silently; you choose here.",
+                    r.x() + 28.0,
+                    r.y() + 404.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            if !app.status.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&app.status, 12.0, r.width() - 56.0),
+                    r.x() + 28.0,
+                    r.bottom() - 76.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            button(app, text, p, buttons[0], "Cancel", false);
+            button(app, text, p, buttons[1], "Save", false);
+            button(
+                app,
+                text,
+                p,
+                buttons[2],
+                if app.is_syncing() {
+                    "Syncing..."
+                } else {
+                    "Sync now"
+                },
+                true,
+            );
         }
         None => {}
     }
@@ -1745,9 +2554,38 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if app.is_syncing() {
+        // Store swap on completion must not lose edits.
+        for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+            .iter()
+            .enumerate()
+        {
+            if l.theme_btns[i].contains(pt) {
+                app.theme = theme_from(match kind {
+                    ThemeKind::Light => ThemeChoice::Light,
+                    ThemeKind::Dark => ThemeChoice::Dark,
+                    ThemeKind::Glass => ThemeChoice::Glass,
+                });
+                return;
+            }
+        }
+        app.status = "CalDAV syncing...".into();
+        return;
+    }
     if app.dialog.is_some() {
         click_dialog(app, pt, w, h);
         return;
+    }
+    if !app.due_reminders.is_empty() {
+        let (_card, snooze, dismiss) = reminder_banner_rects(w);
+        if snooze.contains(pt) {
+            app.act_on_due_reminder(true);
+            return;
+        }
+        if dismiss.contains(pt) {
+            app.act_on_due_reminder(false);
+            return;
+        }
     }
     // Search results first (they overlay the toolbar/sidebar).
     if !app.query.is_empty() {
@@ -1806,7 +2644,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if geom.mini_grid.contains(pt) {
         let col = ((x - geom.mini_grid.x()) / (geom.mini_grid.width() / 7.0)).floor() as i64;
         let row = ((y - geom.mini_grid.y()) / (geom.mini_grid.height() / 6.0)).floor() as i64;
-        let first = app.focus.first_of_month().start_of_week(WEEK_START);
+        let first = app.focus.first_of_month().start_of_week(app.week_start());
         app.focus = first.add_days(row * 7 + col);
         return;
     }
@@ -1823,6 +2661,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    if week_toggle_rect(l.sidebar).contains(pt) {
+        app.meta.week_start = if app.meta.week_start == Weekday::Mon {
+            Weekday::Sun
+        } else {
+            Weekday::Mon
+        };
+        app.status = format!("Week starts on {}", app.meta.week_start.long());
+        app.persist();
+        return;
+    }
+    if sync_card_rect(l.sidebar).contains(pt) {
+        app.open_caldav();
+        return;
+    }
     // Main area per view.
     if !l.main.contains(pt) {
         return;
@@ -1830,7 +2682,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     match app.view {
         ViewKind::Month => click_month(app, pt, &l),
         ViewKind::Week => {
-            let wv = week_view(&app.store, app.focus, WEEK_START, app.today);
+            let wv = week_view(&app.store, app.focus, app.week_start(), app.today);
             click_timeline(app, pt, &l, &wv.days);
         }
         ViewKind::Day => {
@@ -1877,7 +2729,7 @@ fn click_month(app: &mut App, pt: Point, l: &Layout) {
         &app.store,
         app.focus.year,
         app.focus.month,
-        WEEK_START,
+        app.week_start(),
         app.today,
         app.focus,
     );
@@ -2015,7 +2867,12 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                             form.date = form.date.add_days(1);
                         }
                     }
-                    2 => form.start_hour = (form.start_hour + 1) % 24,
+                    2 => {
+                        // Cycle start in 15-minute steps.
+                        let total = (form.start_hour * 60 + form.start_minute + 15) % (24 * 60);
+                        form.start_hour = total / 60;
+                        form.start_minute = total % 60;
+                    }
                     3 => {
                         form.duration_minutes = match form.duration_minutes {
                             30 => 60,
@@ -2042,16 +2899,81 @@ fn click_dialog(app: &mut App, pt: Point, w: f32, h: f32) {
                 return;
             }
         }
-        Some(Dialog::Detail { event_id, .. }) => {
-            if primary.contains(pt) || !r.contains(pt) {
-                app.dialog = None;
-            } else if cancel.contains(pt) {
-                let id = event_id.clone();
-                if app.store.remove_event(&id) {
-                    app.status = "Event series deleted".into();
-                    app.persist();
+        Some(Dialog::Detail {
+            event_id,
+            occurrence_start,
+        }) => {
+            let id = event_id.clone();
+            let start = *occurrence_start;
+            let (recurring, has_excluded) = app
+                .store
+                .event(&id)
+                .map(|e| (e.recurrence.is_some(), !e.exdates.is_empty()))
+                .unwrap_or((false, false));
+            let _ = (cancel, primary);
+            for (rect, action, _label) in detail_button_rects(r, recurring, has_excluded) {
+                if !rect.contains(pt) {
+                    continue;
                 }
+                match action {
+                    "close" => app.dialog = None,
+                    "edit" => app.open_edit_event(&id),
+                    "delete" => {
+                        if app.store.remove_event(&id) {
+                            app.reminder_engine.dismiss_event(&id);
+                            app.status = "Event series deleted".into();
+                            app.persist();
+                        }
+                        app.dialog = None;
+                    }
+                    "cancel-occ" => app.cancel_occurrence_action(&id, start),
+                    "detach" => app.detach_occurrence_action(&id, start),
+                    "restore" => app.restore_excluded_action(&id),
+                    _ => {}
+                }
+                return;
+            }
+            if !r.contains(pt) {
                 app.dialog = None;
+            }
+        }
+        Some(Dialog::CalDav(form)) => {
+            let (fields, buttons, conflict_btns) = caldav_rects(r);
+            for (i, fr) in fields.iter().enumerate() {
+                if fr.contains(pt) {
+                    if i == 3 {
+                        let n = app.store.calendars.len().max(1);
+                        form.local_calendar_idx = (form.local_calendar_idx + 1) % n;
+                    } else {
+                        form.field = i;
+                    }
+                    return;
+                }
+            }
+            if !app.caldav_session.conflicts.is_empty() {
+                for (i, rect) in conflict_btns.iter().enumerate() {
+                    if rect.contains(pt) {
+                        let choice = [
+                            ConflictChoice::KeepLocal,
+                            ConflictChoice::KeepRemote,
+                            ConflictChoice::KeepBoth,
+                        ][i];
+                        app.resolve_first_conflict(choice);
+                        return;
+                    }
+                }
+            }
+            if buttons[0].contains(pt) || !r.contains(pt) {
+                app.dialog = None;
+            } else if buttons[1].contains(pt) {
+                if app.save_caldav_form() {
+                    app.dialog = None;
+                }
+            } else if buttons[2].contains(pt) {
+                if app.save_caldav_form() {
+                    app.dialog = None;
+                    app.start_caldav_sync();
+                }
             }
         }
         None => {}
@@ -2065,15 +2987,22 @@ Crabby Calendar — month/week/day/agenda calendar on the Crabby UI engine
 USAGE:
   crabby-calendar [--theme light|dark|glass] [--view month|week|day|agenda]
                   [--date YYYY-MM-DD] [--ics file.ics] [--store store.crabby]
+                  [--demo] [--week-start mon|sun]
   crabby-calendar --render out.png     headless screenshot, then exit
   crabby-calendar --once               print the next 14 days, then exit
   crabby-calendar --export-ics out.ics export calendars to ICS, then exit
 
-Without --ics/--store the app opens clearly-labelled demo data
-anchored to --date (default: today, UTC). With --ics it imports
-that calendar (in memory). With --store PATH it loads that local
-store file (creating a fresh one with a Personal calendar if the
-file does not exist yet) and autosaves every change to it.
+By default the app opens your persistent local store
+(CRABBY_CAL_DATA_DIR or the per-OS app data dir) and autosaves
+every change; a first run creates it with one Personal
+calendar. --demo opens clearly-labelled sample data instead
+(--render also uses demo data unless --store/--ics is given,
+so screenshots never show your events). With --ics alone it
+imports that calendar in memory; with --ics and --store (or
+the default store via --store) the import merges into the
+store, de-duplicated by UID, and persists. CalDAV sync is
+configured in the window (Sync card); the password is held
+for the session only, or read from CRABBY_CALDAV_PASSWORD.
 Multiple calendars export as out-<calendar-id>.ics files.
 Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW.
 Keys: arrows move the selected day, PgUp/PgDn change period,
@@ -2086,6 +3015,8 @@ struct Args {
     date: Option<Date>,
     ics: Option<String>,
     store: Option<String>,
+    demo: bool,
+    week_start: Option<Weekday>,
     render: Option<String>,
     export_ics: Option<String>,
     once: bool,
@@ -2127,6 +3058,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         date: None,
         ics: None,
         store: None,
+        demo: false,
+        week_start: None,
         render: None,
         export_ics: None,
         once: false,
@@ -2165,6 +3098,15 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             }
             "--ics" => out.ics = Some(value("--ics", inline)?),
             "--store" => out.store = Some(value("--store", inline)?),
+            "--demo" => out.demo = true,
+            "--week-start" => {
+                let v = value("--week-start", inline)?;
+                out.week_start = Some(match v.to_ascii_lowercase().as_str() {
+                    "mon" | "monday" => Weekday::Mon,
+                    "sun" | "sunday" => Weekday::Sun,
+                    _ => return Err(format!("unknown week start {v:?} (want mon|sun)")),
+                });
+            }
             // Screenshot-QA helpers: open a dialog / prefill search.
             "--dialog" => out.dialog = Some(value("--dialog", inline)?),
             "--search" => out.search = Some(value("--search", inline)?),
@@ -2186,57 +3128,116 @@ fn theme_from(choice: ThemeChoice) -> Theme {
 
 fn build_app(args: &Args) -> Result<App, String> {
     let today = args.date.unwrap_or_else(today_utc);
-    if args.ics.is_some() && args.store.is_some() {
-        return Err("--ics and --store are mutually exclusive (import or open a store)".into());
+    // --render is deterministic demo data unless the caller
+    // explicitly names a store/import, so screenshots never
+    // show the user's real events.
+    let render_demo = args.render.is_some() && args.store.is_none() && args.ics.is_none();
+    let use_demo = args.demo || render_demo;
+    if use_demo && (args.store.is_some() || args.ics.is_some()) {
+        return Err("--demo cannot combine with --store/--ics".into());
     }
-    let (store, demo, status) = match &args.store {
-        Some(path) => {
-            let path = std::path::Path::new(path);
-            if path.exists() {
-                let store = load_store(path)
-                    .map_err(|e| format!("cannot load store {}: {e}", path.display()))?;
-                let n = store.events.len();
-                (
-                    store,
-                    false,
-                    format!("Loaded {n} events from {}", path.display()),
-                )
-            } else {
-                // First run on a fresh store file: one Personal
-                // calendar, written immediately so the file the
-                // user named exists and is a valid store.
-                let mut store = CalendarStore::new();
-                store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
-                save_store(&store, path)
-                    .map_err(|e| format!("cannot create store {}: {e}", path.display()))?;
-                (
-                    store,
-                    false,
-                    format!("New calendar store at {}", path.display()),
-                )
-            }
-        }
-        None => match &args.ics {
-            Some(path) => {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|e| format!("cannot read {path}: {e}"))?;
-                let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
-                    .map_err(|e| format!("{path}: {e}"))?;
-                for warning in &imp.warnings {
-                    eprintln!("crabby-calendar: {warning}");
-                }
-                let mut store = CalendarStore::new();
-                let name = imp.calendar.name.clone();
-                let n = imp.events.len();
-                store.add_calendar(imp.calendar);
-                for event in imp.events {
-                    store.add_event(event);
-                }
-                (store, false, format!("Imported {n} events from {name}"))
-            }
-            None => (demo_store(today), true, String::new()),
-        },
+    let store_path: Option<std::path::PathBuf> = if use_demo {
+        None
+    } else if let Some(path) = &args.store {
+        Some(std::path::PathBuf::from(path))
+    } else if args.ics.is_some() {
+        None // ICS-only session stays in memory, labelled below.
+    } else {
+        Some(default_store_path())
     };
+
+    let (mut store, mut meta, demo, mut status) = if use_demo {
+        (demo_store(today), StoreMeta::default(), true, String::new())
+    } else if let Some(path) = &store_path {
+        if path.exists() {
+            let (store, meta) = load_store_with_meta(path)
+                .map_err(|e| format!("cannot load store {}: {e}", path.display()))?;
+            let n = store.events.len();
+            (
+                store,
+                meta,
+                false,
+                format!("Loaded {n} events from {}", path.display()),
+            )
+        } else {
+            let mut store = CalendarStore::new();
+            store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+            save_store_with_meta(&store, &StoreMeta::default(), path)
+                .map_err(|e| format!("cannot create store {}: {e}", path.display()))?;
+            (
+                store,
+                StoreMeta::default(),
+                false,
+                format!(
+                    "New calendar store at {} - click New event to start",
+                    path.display()
+                ),
+            )
+        }
+    } else {
+        (
+            CalendarStore::new(),
+            StoreMeta::default(),
+            false,
+            String::new(),
+        )
+    };
+
+    if let Some(path) = &args.ics {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
+            .map_err(|e| format!("{path}: {e}"))?;
+        if store_path.is_some() {
+            let report = merge_import(&mut store, imp);
+            for warning in &report.warnings {
+                eprintln!("crabby-calendar: {warning}");
+            }
+            status = format!(
+                "Imported into store: {} added, {} updated{}",
+                report.added,
+                report.updated,
+                if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", report.warnings.join("; "))
+                }
+            );
+            if let Some(path) = &store_path {
+                save_store_with_meta(&store, &meta, path)
+                    .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+            }
+        } else {
+            for warning in &imp.warnings {
+                eprintln!("crabby-calendar: {warning}");
+            }
+            let name = imp.calendar.name.clone();
+            let n = imp.events.len();
+            store.add_calendar(imp.calendar);
+            for event in imp.events {
+                store.add_event(event);
+            }
+            status = format!(
+                "Imported {n} events from {name} (in memory only - add --store to keep them)"
+            );
+        }
+    }
+
+    if let Some(week_start) = args.week_start {
+        meta.week_start = week_start;
+    }
+    let reminder_engine = if meta.reminder_state.is_empty() {
+        ReminderEngine::new()
+    } else {
+        ReminderEngine::deserialize(&meta.reminder_state).unwrap_or_default()
+    };
+    let caldav_session = meta
+        .caldav
+        .as_ref()
+        .filter(|c| !c.sync_session.is_empty())
+        .and_then(|c| SyncSession::deserialize(&c.sync_session).ok())
+        .unwrap_or_default();
+    let caldav_password = std::env::var("CRABBY_CALDAV_PASSWORD").unwrap_or_default();
+
     let choice = args
         .theme
         .or_else(|| {
@@ -2253,9 +3254,6 @@ fn build_app(args: &Args) -> Result<App, String> {
                 .and_then(|v| parse_view(&v))
         })
         .unwrap_or(ViewKind::Month);
-    // Continue past any `crabby-<n>@...` ids already in the store,
-    // so a reloaded --store session never reuses an id and silently
-    // replaces an existing event.
     let next_id = store
         .events
         .iter()
@@ -2281,14 +3279,33 @@ fn build_app(args: &Args) -> Result<App, String> {
         status,
         demo,
         next_id,
-        store_path: args.store.as_ref().map(std::path::PathBuf::from),
+        store_path,
+        meta,
+        reminder_engine,
+        due_reminders: Vec::new(),
+        caldav_session,
+        caldav_password,
+        sync_rx: None,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
     }
     match args.dialog.as_deref() {
         Some("new") => app.open_new_event(),
-        Some("detail") => {
+        Some("caldav") => app.open_caldav(),
+        Some("reminder") => {
+            // Screenshot QA: surface the next upcoming reminder.
+            let from = DateTime::midnight(app.focus);
+            if let Some(due) = app
+                .store
+                .reminders_between(from, from.add_days(7))
+                .into_iter()
+                .next()
+            {
+                app.due_reminders = vec![due];
+            }
+        }
+        Some("detail") | Some("edit") => {
             let from = DateTime::midnight(app.focus);
             if let Some(occ) = app
                 .store
@@ -2296,13 +3313,21 @@ fn build_app(args: &Args) -> Result<App, String> {
                 .into_iter()
                 .find(|o| !o.all_day)
             {
-                app.dialog = Some(Dialog::Detail {
-                    event_id: occ.event_id,
-                    occurrence_start: occ.start,
-                });
+                if args.dialog.as_deref() == Some("edit") {
+                    app.open_edit_event(&occ.event_id);
+                } else {
+                    app.dialog = Some(Dialog::Detail {
+                        event_id: occ.event_id,
+                        occurrence_start: occ.start,
+                    });
+                }
             }
         }
-        Some(other) => return Err(format!("unknown --dialog {other:?} (want new|detail)")),
+        Some(other) => {
+            return Err(format!(
+                "unknown --dialog {other:?} (want new|detail|edit|caldav|reminder)"
+            ))
+        }
         None => {}
     }
     Ok(app)
@@ -2437,8 +3462,12 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = true;
-        match window.next_event(Duration::from_millis(250)) {
+        let mut dirty = app.poll_caldav_sync() || app.poll_reminders() || app.is_syncing();
+        let event = window.next_event(Duration::from_millis(250));
+        if event.is_some() {
+            dirty = true;
+        }
+        match event {
             Some(WindowEvent::Close) => break,
             Some(WindowEvent::Resize { width, height }) => {
                 w = width;
@@ -2459,6 +3488,14 @@ fn main() {
             Some(WindowEvent::Text(s)) => match &mut app.dialog {
                 Some(Dialog::New(form)) => form.title.push_str(&s),
                 Some(Dialog::Detail { .. }) => {}
+                Some(Dialog::CalDav(form)) => {
+                    let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+                    match form.field {
+                        0 => form.server_url.push_str(&filtered),
+                        1 => form.username.push_str(&filtered),
+                        _ => form.password.push_str(&filtered),
+                    }
+                }
                 None => app.query.push_str(&s),
             },
             Some(WindowEvent::Key {
@@ -2478,13 +3515,35 @@ fn main() {
                         form.title.pop();
                     }
                     Some(Dialog::Detail { .. }) => {}
+                    Some(Dialog::CalDav(form)) => match form.field {
+                        0 => {
+                            form.server_url.pop();
+                        }
+                        1 => {
+                            form.username.pop();
+                        }
+                        _ => {
+                            form.password.pop();
+                        }
+                    },
                     None => {
                         app.query.pop();
                     }
                 },
+                Key::Tab => match &mut app.dialog {
+                    Some(Dialog::CalDav(form)) => {
+                        form.field = (form.field + 1) % 3;
+                    }
+                    _ => dirty = false,
+                },
                 Key::Enter => {
                     if matches!(app.dialog, Some(Dialog::New(_))) {
                         app.save_new_event();
+                    } else if matches!(app.dialog, Some(Dialog::CalDav(_))) {
+                        if app.save_caldav_form() {
+                            app.dialog = None;
+                            app.start_caldav_sync();
+                        }
                     } else if app.dialog.is_some() {
                         app.dialog = None;
                     } else if let Some((_, _, Some(start))) = app.search_hits().into_iter().next() {
