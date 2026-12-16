@@ -1,0 +1,900 @@
+//! Crabby Slides model: a deck of slides, each an ordered list
+//! of shapes (z-order = list order) on a 1280x720 logical
+//! canvas, with layouts, speaker notes, bar-chart shapes,
+//! outline export and own-format (`CRABDECK 1`) IO.
+//! No .pptx claim (see crate `GAPS.md`).
+
+use crate::{esc, split_fields};
+
+pub const CANVAS_W: f32 = 1280.0;
+pub const CANVAS_H: f32 = 720.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    TextBox,
+    Rect,
+    RoundedRect,
+    Ellipse,
+    Triangle,
+    Line,
+    Arrow,
+    BarChart,
+}
+
+impl ShapeKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TextBox => "TextBox",
+            Self::Rect => "Rect",
+            Self::RoundedRect => "RoundedRect",
+            Self::Ellipse => "Ellipse",
+            Self::Triangle => "Triangle",
+            Self::Line => "Line",
+            Self::Arrow => "Arrow",
+            Self::BarChart => "BarChart",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "TextBox" => Self::TextBox,
+            "Rect" => Self::Rect,
+            "RoundedRect" => Self::RoundedRect,
+            "Ellipse" => Self::Ellipse,
+            "Triangle" => Self::Triangle,
+            "Line" => Self::Line,
+            "Arrow" => Self::Arrow,
+            "BarChart" => Self::BarChart,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    pub id: u64,
+    pub kind: ShapeKind,
+    /// Canvas coordinates (1280x720 logical space).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// 0xRRGGBB; `None` = no fill (text boxes, lines).
+    pub fill: Option<u32>,
+    pub stroke: Option<u32>,
+    pub stroke_w: f32,
+    pub text: String,
+    pub font_pt: f32,
+    pub bold: bool,
+    pub align: TextAlign,
+    /// Text colour 0xRRGGBB, `None` = theme ink.
+    pub ink: Option<u32>,
+    /// Bar-chart data (only for `BarChart`): (label, value).
+    pub chart: Vec<(String, f64)>,
+}
+
+impl Shape {
+    pub fn text_box(
+        id: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: impl Into<String>,
+        font_pt: f32,
+        bold: bool,
+    ) -> Self {
+        Self {
+            id,
+            kind: ShapeKind::TextBox,
+            x,
+            y,
+            w,
+            h,
+            fill: None,
+            stroke: None,
+            stroke_w: 1.5,
+            text: text.into(),
+            font_pt,
+            bold,
+            align: TextAlign::Left,
+            ink: None,
+            chart: Vec::new(),
+        }
+    }
+    pub fn shape(id: u64, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32, fill: u32) -> Self {
+        Self {
+            id,
+            kind,
+            x,
+            y,
+            w,
+            h,
+            fill: Some(fill),
+            stroke: None,
+            stroke_w: 1.5,
+            text: String::new(),
+            font_pt: 18.0,
+            bold: false,
+            align: TextAlign::Center,
+            ink: None,
+            chart: Vec::new(),
+        }
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+    /// Clamp the shape inside the canvas (min size 8x8).
+    pub fn clamp_to_canvas(&mut self) {
+        self.w = self.w.clamp(8.0, CANVAS_W);
+        self.h = self.h.clamp(8.0, CANVAS_H);
+        self.x = self.x.clamp(0.0, CANVAS_W - self.w);
+        self.y = self.y.clamp(0.0, CANVAS_H - self.h);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Title,
+    TitleContent,
+    TwoColumn,
+    Section,
+    Blank,
+}
+
+impl Layout {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::TitleContent => "Title + Content",
+            Self::TwoColumn => "Two Column",
+            Self::Section => "Section",
+            Self::Blank => "Blank",
+        }
+    }
+    pub const ALL: [Layout; 5] = [
+        Self::Title,
+        Self::TitleContent,
+        Self::TwoColumn,
+        Self::Section,
+        Self::Blank,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slide {
+    pub layout: Layout,
+    /// Background 0xRRGGBB, `None` = theme paper.
+    pub background: Option<u32>,
+    pub shapes: Vec<Shape>,
+    pub notes: String,
+}
+
+impl Slide {
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            background: None,
+            shapes: Vec::new(),
+            notes: String::new(),
+        }
+    }
+    /// First large bold text box, treated as the slide title.
+    pub fn title(&self) -> String {
+        self.shapes
+            .iter()
+            .filter(|s| s.kind == ShapeKind::TextBox && !s.text.trim().is_empty())
+            .max_by(|a, b| {
+                a.font_pt
+                    .partial_cmp(&b.font_pt)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|s| s.text.lines().next().unwrap_or("").to_string())
+            .unwrap_or_else(|| "Untitled slide".into())
+    }
+    /// Topmost shape at a canvas point.
+    pub fn shape_at(&self, x: f32, y: f32) -> Option<u64> {
+        self.shapes
+            .iter()
+            .rev()
+            .find(|s| s.contains(x, y))
+            .map(|s| s.id)
+    }
+}
+
+const UNDO_CAP: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct Deck {
+    pub title: String,
+    pub slides: Vec<Slide>,
+    pub current: usize,
+    pub dirty: bool,
+    next_id: u64,
+    undo: Vec<Vec<Slide>>,
+    redo: Vec<Vec<Slide>>,
+}
+
+impl Default for Deck {
+    fn default() -> Self {
+        Self::new("Untitled deck")
+    }
+}
+
+impl Deck {
+    pub fn new(title: impl Into<String>) -> Self {
+        let mut deck = Self {
+            title: title.into(),
+            slides: Vec::new(),
+            current: 0,
+            dirty: false,
+            next_id: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        let first = deck.make_slide(Layout::Title, "Untitled deck", "Add a subtitle");
+        deck.slides.push(first);
+        deck
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    fn checkpoint(&mut self) {
+        self.undo.push(self.slides.clone());
+        if self.undo.len() > UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.redo.push(std::mem::replace(&mut self.slides, prev));
+                self.current = self.current.min(self.slides.len().saturating_sub(1));
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn redo(&mut self) -> bool {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(std::mem::replace(&mut self.slides, next));
+                self.current = self.current.min(self.slides.len().saturating_sub(1));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Build a slide with placeholder shapes for a layout.
+    pub fn make_slide(&mut self, layout: Layout, title: &str, body: &str) -> Slide {
+        let mut slide = Slide::new(layout);
+        match layout {
+            Layout::Title => {
+                slide.background = Some(0x122a47);
+                let mut t = Shape::text_box(
+                    self.alloc_id(),
+                    90.0,
+                    250.0,
+                    1100.0,
+                    130.0,
+                    title,
+                    54.0,
+                    true,
+                );
+                t.align = TextAlign::Center;
+                t.ink = Some(0xf2f6fb);
+                let mut s = Shape::text_box(
+                    self.alloc_id(),
+                    240.0,
+                    400.0,
+                    800.0,
+                    60.0,
+                    body,
+                    24.0,
+                    false,
+                );
+                s.align = TextAlign::Center;
+                s.ink = Some(0xb9c9dc);
+                slide.shapes.push(Shape::shape(
+                    self.alloc_id(),
+                    ShapeKind::RoundedRect,
+                    590.0,
+                    210.0,
+                    100.0,
+                    10.0,
+                    0xf06423,
+                ));
+                slide.shapes.push(t);
+                slide.shapes.push(s);
+            }
+            Layout::TitleContent => {
+                slide.shapes.push(Shape::text_box(
+                    self.alloc_id(),
+                    70.0,
+                    48.0,
+                    1140.0,
+                    80.0,
+                    title,
+                    40.0,
+                    true,
+                ));
+                slide.shapes.push(Shape::shape(
+                    self.alloc_id(),
+                    ShapeKind::RoundedRect,
+                    72.0,
+                    132.0,
+                    120.0,
+                    8.0,
+                    0xf06423,
+                ));
+                slide.shapes.push(Shape::text_box(
+                    self.alloc_id(),
+                    70.0,
+                    175.0,
+                    1140.0,
+                    460.0,
+                    body,
+                    24.0,
+                    false,
+                ));
+            }
+            Layout::TwoColumn => {
+                slide.shapes.push(Shape::text_box(
+                    self.alloc_id(),
+                    70.0,
+                    48.0,
+                    1140.0,
+                    80.0,
+                    title,
+                    40.0,
+                    true,
+                ));
+                slide.shapes.push(Shape::shape(
+                    self.alloc_id(),
+                    ShapeKind::RoundedRect,
+                    72.0,
+                    132.0,
+                    120.0,
+                    8.0,
+                    0xf06423,
+                ));
+                slide.shapes.push(Shape::text_box(
+                    self.alloc_id(),
+                    70.0,
+                    175.0,
+                    540.0,
+                    460.0,
+                    body,
+                    23.0,
+                    false,
+                ));
+                slide.shapes.push(Shape::text_box(
+                    self.alloc_id(),
+                    670.0,
+                    175.0,
+                    540.0,
+                    460.0,
+                    "Second column",
+                    23.0,
+                    false,
+                ));
+            }
+            Layout::Section => {
+                slide.background = Some(0xf06423);
+                let mut t = Shape::text_box(
+                    self.alloc_id(),
+                    90.0,
+                    300.0,
+                    1100.0,
+                    110.0,
+                    title,
+                    48.0,
+                    true,
+                );
+                t.align = TextAlign::Center;
+                t.ink = Some(0xffffff);
+                slide.shapes.push(t);
+            }
+            Layout::Blank => {}
+        }
+        slide
+    }
+
+    pub fn add_slide(&mut self, layout: Layout) -> usize {
+        self.checkpoint();
+        let slide = self.make_slide(layout, "New slide", "Click to add text");
+        let at = (self.current + 1).min(self.slides.len());
+        self.slides.insert(at, slide);
+        self.current = at;
+        at
+    }
+    pub fn duplicate_slide(&mut self, at: usize) -> bool {
+        if at >= self.slides.len() {
+            return false;
+        }
+        self.checkpoint();
+        let mut copy = self.slides[at].clone();
+        for shape in &mut copy.shapes {
+            shape.id = self.alloc_id();
+        }
+        self.slides.insert(at + 1, copy);
+        self.current = at + 1;
+        true
+    }
+    pub fn delete_slide(&mut self, at: usize) -> bool {
+        if at >= self.slides.len() || self.slides.len() <= 1 {
+            return false;
+        }
+        self.checkpoint();
+        self.slides.remove(at);
+        self.current = self.current.min(self.slides.len() - 1);
+        true
+    }
+    pub fn move_slide(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.slides.len() || to >= self.slides.len() || from == to {
+            return false;
+        }
+        self.checkpoint();
+        let slide = self.slides.remove(from);
+        self.slides.insert(to, slide);
+        self.current = to;
+        true
+    }
+    pub fn slide(&self) -> Option<&Slide> {
+        self.slides.get(self.current)
+    }
+    pub fn slide_mut(&mut self) -> Option<&mut Slide> {
+        self.slides.get_mut(self.current)
+    }
+
+    pub fn add_shape(&mut self, mut shape: Shape) -> u64 {
+        self.checkpoint();
+        shape.id = self.alloc_id();
+        shape.clamp_to_canvas();
+        let id = shape.id;
+        if let Some(slide) = self.slides.get_mut(self.current) {
+            slide.shapes.push(shape);
+        }
+        id
+    }
+    pub fn delete_shape(&mut self, id: u64) -> bool {
+        let exists = self
+            .slide()
+            .is_some_and(|s| s.shapes.iter().any(|sh| sh.id == id));
+        if !exists {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(slide) = self.slides.get_mut(self.current) {
+            slide.shapes.retain(|sh| sh.id != id);
+        }
+        true
+    }
+    /// Move a shape one step in z-order (+1 forward, -1 back).
+    pub fn reorder_shape(&mut self, id: u64, delta: i32) -> bool {
+        let Some(slide) = self.slide() else {
+            return false;
+        };
+        let Some(pos) = slide.shapes.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        let target = pos as i32 + delta;
+        if target < 0 || target as usize >= slide.shapes.len() {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(slide) = self.slides.get_mut(self.current) {
+            slide.shapes.swap(pos, target as usize);
+        }
+        true
+    }
+    pub fn set_shape_text(&mut self, id: u64, text: impl Into<String>) -> bool {
+        let exists = self
+            .slide()
+            .is_some_and(|s| s.shapes.iter().any(|sh| sh.id == id));
+        if !exists {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(shape) = self
+            .slides
+            .get_mut(self.current)
+            .and_then(|s| s.shapes.iter_mut().find(|sh| sh.id == id))
+        {
+            shape.text = text.into();
+        }
+        true
+    }
+    pub fn set_notes(&mut self, at: usize, notes: impl Into<String>) -> bool {
+        if at >= self.slides.len() {
+            return false;
+        }
+        self.checkpoint();
+        self.slides[at].notes = notes.into();
+        true
+    }
+
+    pub fn outline(&self) -> String {
+        let mut out = format!("# {}\n", self.title);
+        for (i, slide) in self.slides.iter().enumerate() {
+            out.push_str(&format!("\n## {}. {}\n", i + 1, slide.title()));
+            for shape in &slide.shapes {
+                if shape.kind == ShapeKind::TextBox && shape.text.trim() != slide.title() {
+                    for line in shape.text.lines() {
+                        if !line.trim().is_empty() {
+                            out.push_str(&format!("- {}\n", line.trim()));
+                        }
+                    }
+                }
+                if shape.kind == ShapeKind::BarChart {
+                    for (label, v) in &shape.chart {
+                        out.push_str(&format!("- chart: {label} = {v}\n"));
+                    }
+                }
+            }
+            if !slide.notes.trim().is_empty() {
+                out.push_str(&format!("> notes: {}\n", slide.notes.trim()));
+            }
+        }
+        out
+    }
+    pub fn word_count(&self) -> usize {
+        self.slides
+            .iter()
+            .flat_map(|s| s.shapes.iter())
+            .map(|sh| sh.text.split_whitespace().count())
+            .sum()
+    }
+
+    // ---------- IO ----------
+    pub fn to_own_format(&self) -> String {
+        let mut out = format!("CRABDECK 1\ntitle|{}\n", esc(&self.title));
+        for slide in &self.slides {
+            out.push_str(&format!(
+                "slide|{}|{}|{}\n",
+                slide.layout.name(),
+                slide
+                    .background
+                    .map(|c| format!("{c:06x}"))
+                    .unwrap_or_default(),
+                esc(&slide.notes)
+            ));
+            for sh in &slide.shapes {
+                out.push_str(&format!(
+                    "shape|{}|{:.0}|{:.0}|{:.0}|{:.0}|{}|{}|{:.1}|{:.1}|{}|{}|{}|{}\n",
+                    sh.kind.name(),
+                    sh.x,
+                    sh.y,
+                    sh.w,
+                    sh.h,
+                    sh.fill.map(|c| format!("{c:06x}")).unwrap_or_default(),
+                    sh.stroke.map(|c| format!("{c:06x}")).unwrap_or_default(),
+                    sh.stroke_w,
+                    sh.font_pt,
+                    sh.bold as u8,
+                    match sh.align {
+                        TextAlign::Left => "L",
+                        TextAlign::Center => "C",
+                        TextAlign::Right => "R",
+                    },
+                    sh.ink.map(|c| format!("{c:06x}")).unwrap_or_default(),
+                    esc(&sh.text),
+                ));
+                for (label, v) in &sh.chart {
+                    out.push_str(&format!("chart|{}|{}\n", esc(label), v));
+                }
+            }
+        }
+        out
+    }
+    pub fn from_own_format(s: &str) -> Result<Self, String> {
+        let mut lines = s.lines();
+        if lines.next() != Some("CRABDECK 1") {
+            return Err("not a CRABDECK 1 deck".into());
+        }
+        let mut deck = Self {
+            title: "Untitled deck".into(),
+            slides: Vec::new(),
+            current: 0,
+            dirty: false,
+            next_id: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        for line in lines {
+            let f = split_fields(line);
+            match f.first().map(|s| s.as_str()) {
+                Some("title") => deck.title = f.get(1).cloned().unwrap_or_default(),
+                Some("slide") => {
+                    let layout = Layout::ALL
+                        .iter()
+                        .find(|l| l.name() == f.get(1).map(|s| s.as_str()).unwrap_or(""))
+                        .copied()
+                        .unwrap_or(Layout::Blank);
+                    let mut slide = Slide::new(layout);
+                    slide.background = f.get(2).and_then(|v| u32::from_str_radix(v, 16).ok());
+                    slide.notes = f.get(3).cloned().unwrap_or_default();
+                    deck.slides.push(slide);
+                }
+                Some("shape") => {
+                    let kind = f
+                        .get(1)
+                        .and_then(|v| ShapeKind::from_name(v))
+                        .unwrap_or(ShapeKind::Rect);
+                    let num =
+                        |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                    let shape = Shape {
+                        id: deck.alloc_id(),
+                        kind,
+                        x: num(2),
+                        y: num(3),
+                        w: num(4),
+                        h: num(5),
+                        fill: f.get(6).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                        stroke: f.get(7).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                        stroke_w: num(8),
+                        font_pt: num(9),
+                        bold: f.get(10).map(|v| v == "1").unwrap_or(false),
+                        align: match f.get(11).map(|v| v.as_str()) {
+                            Some("C") => TextAlign::Center,
+                            Some("R") => TextAlign::Right,
+                            _ => TextAlign::Left,
+                        },
+                        ink: f.get(12).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                        text: f.get(13).cloned().unwrap_or_default(),
+                        chart: Vec::new(),
+                    };
+                    if let Some(slide) = deck.slides.last_mut() {
+                        slide.shapes.push(shape);
+                    }
+                }
+                Some("chart") => {
+                    if let Some(shape) = deck.slides.last_mut().and_then(|s| s.shapes.last_mut()) {
+                        let label = f.get(1).cloned().unwrap_or_default();
+                        let v: f64 = f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        shape.chart.push((label, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if deck.slides.is_empty() {
+            let first = deck.make_slide(Layout::Title, "Untitled deck", "");
+            deck.slides.push(first);
+        }
+        deck.dirty = false;
+        Ok(deck)
+    }
+
+    /// Seeded demo deck (labelled DEMO DATA in the UI).
+    pub fn demo() -> Self {
+        let mut deck = Self::new("Crabby Office Launch");
+        deck.slides.clear();
+        let mut s1 = deck.make_slide(
+            Layout::Title,
+            "Crabby Office",
+            "Writer, Sheets and Slides — native, fast, honest",
+        );
+        s1.notes = "Open with the three surfaces. No webview, no telemetry.".into();
+        deck.slides.push(s1);
+
+        let mut s2 = deck.make_slide(
+            Layout::TitleContent,
+            "Three real models",
+            "• Writer: runs, styles, lists, tables, undo\n• Sheets: formulas, ranges, recalculation\n• Slides: ordered shapes, charts, notes\n• Own formats plus text, Markdown and CSV",
+        );
+        s2.notes = "Each bullet maps to a tested model, not a mock.".into();
+        deck.slides.push(s2);
+
+        let mut s3 = Slide::new(Layout::TitleContent);
+        s3.shapes.push(Shape::text_box(
+            deck.alloc_id(),
+            70.0,
+            48.0,
+            1140.0,
+            80.0,
+            "Budget at a glance",
+            40.0,
+            true,
+        ));
+        s3.shapes.push(Shape::shape(
+            deck.alloc_id(),
+            ShapeKind::RoundedRect,
+            72.0,
+            132.0,
+            120.0,
+            8.0,
+            0xf06423,
+        ));
+        let mut chart = Shape::shape(
+            deck.alloc_id(),
+            ShapeKind::BarChart,
+            90.0,
+            190.0,
+            700.0,
+            430.0,
+            0xffffff,
+        );
+        chart.chart = vec![
+            ("Design".into(), 1140.0),
+            ("Formulas".into(), 2200.0),
+            ("Slides".into(), 1680.0),
+            ("QA".into(), 640.0),
+            ("Docs".into(), 420.0),
+        ];
+        s3.shapes.push(chart);
+        let mut callout = Shape::shape(
+            deck.alloc_id(),
+            ShapeKind::RoundedRect,
+            850.0,
+            210.0,
+            340.0,
+            180.0,
+            0x122a47,
+        );
+        callout.text = "Total $6,440\nfrom Sheets D8".into();
+        callout.font_pt = 26.0;
+        callout.bold = true;
+        callout.ink = Some(0xffffff);
+        s3.shapes.push(callout);
+        s3.shapes.push(Shape::shape(
+            deck.alloc_id(),
+            ShapeKind::Ellipse,
+            1010.0,
+            440.0,
+            120.0,
+            120.0,
+            0xf06423,
+        ));
+        s3.shapes.push(Shape::shape(
+            deck.alloc_id(),
+            ShapeKind::Triangle,
+            880.0,
+            460.0,
+            100.0,
+            90.0,
+            0x0e7c86,
+        ));
+        s3.notes = "Numbers mirror the Sheets demo total.".into();
+        deck.slides.push(s3);
+
+        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "No .docx, .xlsx or .pptx\ncompatibility is claimed.\n\nFiles use Crabby formats\nplus plain text exports.");
+        if let Some(second) = s4.shapes.get_mut(3) {
+            second.text = "Next: richer editing,\nmore functions,\nprint layout.".into();
+        }
+        deck.slides.push(s4);
+
+        let mut s5 = deck.make_slide(Layout::Section, "Thank you", "");
+        s5.notes = "Questions welcome.".into();
+        deck.slides.push(s5);
+
+        deck.current = 2; // chart slide shows the fullest surface
+        deck.dirty = false;
+        deck
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_create_placeholders() {
+        let mut deck = Deck::new("t");
+        assert_eq!(deck.slides.len(), 1);
+        let at = deck.add_slide(Layout::TitleContent);
+        assert_eq!(at, 1);
+        assert_eq!(deck.slide().unwrap().title(), "New slide");
+        assert!(deck.slide().unwrap().shapes.len() >= 3);
+    }
+
+    #[test]
+    fn slide_ops_and_undo() {
+        let mut deck = Deck::demo();
+        let n = deck.slides.len();
+        assert!(deck.duplicate_slide(0));
+        assert_eq!(deck.slides.len(), n + 1);
+        // Duplicated shapes get fresh ids.
+        let ids_a: Vec<u64> = deck.slides[0].shapes.iter().map(|s| s.id).collect();
+        let ids_b: Vec<u64> = deck.slides[1].shapes.iter().map(|s| s.id).collect();
+        assert!(ids_a.iter().all(|id| !ids_b.contains(id)));
+        assert!(deck.move_slide(1, 3));
+        assert_eq!(deck.current, 3);
+        assert!(deck.delete_slide(3));
+        assert_eq!(deck.slides.len(), n);
+        assert!(deck.undo());
+        assert_eq!(deck.slides.len(), n + 1);
+    }
+
+    #[test]
+    fn shape_z_order_and_hit_test() {
+        let mut deck = Deck::new("t");
+        deck.current = 0;
+        let a = deck.add_shape(Shape::shape(
+            0,
+            ShapeKind::Rect,
+            0.0,
+            0.0,
+            200.0,
+            200.0,
+            0xff0000,
+        ));
+        let b = deck.add_shape(Shape::shape(
+            0,
+            ShapeKind::Ellipse,
+            50.0,
+            50.0,
+            200.0,
+            200.0,
+            0x00ff00,
+        ));
+        assert_eq!(deck.slide().unwrap().shape_at(100.0, 100.0), Some(b));
+        assert!(deck.reorder_shape(b, -1));
+        assert_eq!(deck.slide().unwrap().shape_at(100.0, 100.0), Some(a));
+        assert!(deck.delete_shape(a));
+        assert_eq!(deck.slide().unwrap().shape_at(100.0, 100.0), Some(b));
+    }
+
+    #[test]
+    fn shape_clamps_to_canvas() {
+        let mut s = Shape::shape(1, ShapeKind::Rect, 5000.0, -50.0, 300.0, 300.0, 0);
+        s.clamp_to_canvas();
+        assert_eq!(s.x, CANVAS_W - 300.0);
+        assert_eq!(s.y, 0.0);
+    }
+
+    #[test]
+    fn own_format_round_trip_with_chart_and_notes() {
+        let deck = Deck::demo();
+        let back = Deck::from_own_format(&deck.to_own_format()).unwrap();
+        assert_eq!(back.title, deck.title);
+        assert_eq!(back.slides.len(), deck.slides.len());
+        let chart = back.slides[2]
+            .shapes
+            .iter()
+            .find(|s| s.kind == ShapeKind::BarChart)
+            .unwrap();
+        assert_eq!(chart.chart.len(), 5);
+        assert_eq!(chart.chart[1], ("Formulas".to_string(), 2200.0));
+        assert!(back.slides[0].notes.contains("webview"));
+        assert!(Deck::from_own_format("junk").is_err());
+    }
+
+    #[test]
+    fn outline_lists_titles_bullets_and_notes() {
+        let deck = Deck::demo();
+        let out = deck.outline();
+        assert!(out.contains("# Crabby Office Launch"), "{out}");
+        assert!(out.contains("Budget at a glance"), "{out}");
+        assert!(out.contains("chart: Formulas = 2200"), "{out}");
+        assert!(out.contains("notes:"), "{out}");
+        assert!(deck.word_count() > 20);
+    }
+
+    #[test]
+    fn set_text_and_notes() {
+        let mut deck = Deck::demo();
+        deck.current = 1;
+        let id = deck.slide().unwrap().shapes[0].id;
+        assert!(deck.set_shape_text(id, "Renamed"));
+        assert_eq!(deck.slide().unwrap().title(), "Renamed");
+        assert!(deck.set_notes(1, "say this"));
+        assert_eq!(deck.slides[1].notes, "say this");
+        assert!(!deck.set_shape_text(999_999, "x"));
+    }
+}
