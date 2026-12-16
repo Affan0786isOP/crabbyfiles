@@ -1,0 +1,631 @@
+//! Service lifecycle logic: the runtime state machine, dependency
+//! graph (start/stop order, cycle detection, failure propagation),
+//! systemd dependency parsing, and restart policies with backoff.
+//!
+//! Everything here is pure decision logic over the model in the
+//! crate root. It never starts or stops a real service by itself;
+//! execution stays behind the confirmation gate + `run_action`,
+//! which reports privilege failures honestly and never uses sudo.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{validate_service_id, Action, ServiceState};
+
+// ------------------------------------------------------------ state machine
+
+/// The runtime state a service enters when `action` is accepted from
+/// `state`, or why the transition is invalid. This is the single
+/// source of truth the UI/agent availability checks mirror:
+/// e.g. you cannot pause a stopped service, resume one that is not
+/// paused, or start one that is already running.
+///
+/// Enable/Disable change boot-time startup, not runtime state, so
+/// they are rejected here rather than silently returning `state`.
+pub fn transition(state: ServiceState, action: Action) -> Result<ServiceState, String> {
+    use Action::*;
+    use ServiceState::*;
+    match (state, action) {
+        (_, Enable | Disable) => Err(format!(
+            "{} changes boot-time startup, not the runtime state",
+            action.label()
+        )),
+        (Stopped | Failed | Exited, Start) => Ok(Starting),
+        (Running, Start) => Err("already running".into()),
+        (Paused, Start) => Err("paused; resume it instead of starting".into()),
+        (Starting, Start) => Err("already starting".into()),
+        (Running | Paused | Failed, Stop) => Ok(Stopping),
+        (Stopped | Exited, Stop) => Err("not running".into()),
+        (Stopping, Stop) => Err("already stopping".into()),
+        // systemd/launchd restart also starts a stopped unit.
+        (Running | Paused | Failed | Stopped | Exited, Restart) => Ok(Starting),
+        (Running, Pause) => Ok(Paused),
+        (Paused, Pause) => Err("already paused".into()),
+        (_, Pause) => Err("only a running service can be paused".into()),
+        (Paused, Resume) => Ok(Running),
+        (_, Resume) => Err("only a paused service can be resumed".into()),
+        (Unknown, _) => Err("state is unknown; refresh before acting".into()),
+        (Starting | Stopping, _) => Err(format!(
+            "service is {}; wait for it to settle",
+            state.label().to_ascii_lowercase()
+        )),
+    }
+}
+
+/// Can `action` be attempted from `state` at all? (Backend/startup
+/// restrictions such as masked/static are checked separately by
+/// [`Action::availability`].)
+pub fn can_transition(state: ServiceState, action: Action) -> bool {
+    transition(state, action).is_ok()
+}
+
+// ------------------------------------------------------------ dependencies
+
+/// Dependency lists parsed from `systemctl show <unit>` output.
+/// `requires`/`wants` are pull-in dependencies; `after`/`before` are
+/// ordering only. Keeping them distinct matters: an `After=` unit
+/// that fails does not block this unit, a `Requires=` unit does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitDependencies {
+    pub requires: Vec<String>,
+    pub wants: Vec<String>,
+    pub after: Vec<String>,
+    pub before: Vec<String>,
+}
+
+pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
+    let mut deps = UnitDependencies::default();
+    for line in show_text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let list: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        match key.trim() {
+            "Requires" => deps.requires = list,
+            "Wants" => deps.wants = list,
+            "After" => deps.after = list,
+            "Before" => deps.before = list,
+            _ => {}
+        }
+    }
+    deps
+}
+
+/// A directed graph of hard dependencies: an edge A -> B means
+/// "A needs B running before A can start" (systemd Requires= plus
+/// ordering, Windows SCM DependOnService, launchd is flat).
+#[derive(Clone, Debug, Default)]
+pub struct DependencyGraph {
+    deps: HashMap<String, Vec<String>>,
+}
+
+impl DependencyGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_service(&mut self, id: &str) -> Result<(), String> {
+        validate_service_id(id)?;
+        self.deps.entry(id.to_string()).or_default();
+        Ok(())
+    }
+
+    /// Record that `id` needs `dependency` running first.
+    /// Self-dependencies and invalid ids are rejected; cycles are
+    /// detected (with the offending path) by [`Self::start_order`].
+    pub fn add_dependency(&mut self, id: &str, dependency: &str) -> Result<(), String> {
+        validate_service_id(id)?;
+        validate_service_id(dependency)?;
+        if id == dependency {
+            return Err(format!("{id} cannot depend on itself"));
+        }
+        self.deps.entry(dependency.to_string()).or_default();
+        let entry = self.deps.entry(id.to_string()).or_default();
+        if !entry.iter().any(|d| d == dependency) {
+            entry.push(dependency.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn dependencies_of(&self, id: &str) -> &[String] {
+        self.deps.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Services that directly depend on `id`.
+    pub fn dependents_of(&self, id: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .deps
+            .iter()
+            .filter(|(_, ds)| ds.iter().any(|d| d == id))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Order in which `targets` and their transitive dependencies
+    /// must start: every dependency before its dependents, each
+    /// service once. Unknown targets and dependency cycles are
+    /// errors naming the problem; nothing is silently dropped.
+    pub fn start_order(&self, targets: &[&str]) -> Result<Vec<String>, String> {
+        let mut order = Vec::new();
+        let mut done: HashSet<String> = HashSet::new();
+        for target in targets {
+            if !self.deps.contains_key(*target) {
+                return Err(format!("unknown service {target}"));
+            }
+            let mut stack: Vec<String> = Vec::new();
+            self.visit(target, &mut done, &mut stack, &mut order)?;
+        }
+        Ok(order)
+    }
+
+    fn visit(
+        &self,
+        id: &str,
+        done: &mut HashSet<String>,
+        stack: &mut Vec<String>,
+        order: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if done.contains(id) {
+            return Ok(());
+        }
+        if let Some(pos) = stack.iter().position(|s| s == id) {
+            let mut cycle: Vec<&str> = stack[pos..].iter().map(String::as_str).collect();
+            cycle.push(id);
+            return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
+        }
+        stack.push(id.to_string());
+        for dep in self.dependencies_of(id).to_vec() {
+            self.visit(&dep, done, stack, order)?;
+        }
+        stack.pop();
+        done.insert(id.to_string());
+        order.push(id.to_string());
+        Ok(())
+    }
+
+    /// Safe stop order for `targets` (+ transitive dependents that
+    /// are in the graph): dependents stop before the services they
+    /// need. This is the reverse of the start order of the whole
+    /// affected set, restricted to services that are not already
+    /// stopped/exited when `states` is provided.
+    pub fn stop_order(
+        &self,
+        targets: &[&str],
+        states: &HashMap<String, ServiceState>,
+    ) -> Result<Vec<String>, String> {
+        // Affected = targets + everything that transitively needs them.
+        let mut affected: HashSet<String> = HashSet::new();
+        let mut queue: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
+        while let Some(id) = queue.pop() {
+            if !self.deps.contains_key(&id) {
+                return Err(format!("unknown service {id}"));
+            }
+            if affected.insert(id.clone()) {
+                queue.extend(self.dependents_of(&id).iter().map(|s| s.to_string()));
+            }
+        }
+        let affected_refs: Vec<&str> = affected.iter().map(String::as_str).collect();
+        let mut order = self.start_order(&affected_refs)?;
+        order.reverse();
+        order.retain(|id| {
+            !matches!(
+                states.get(id),
+                Some(ServiceState::Stopped | ServiceState::Exited)
+            )
+        });
+        Ok(order)
+    }
+
+    /// Which of `targets` (and their dependency closure) cannot
+    /// start because a dependency is in `failed`: failure propagates
+    /// to dependents, transitively. The failed services themselves
+    /// are not listed (they are the cause, not the consequence).
+    pub fn blocked_by_failure(
+        &self,
+        targets: &[&str],
+        failed: &HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let order = self.start_order(targets)?;
+        let mut blocked: HashSet<String> = HashSet::new();
+        for id in &order {
+            if failed.contains(id) {
+                continue;
+            }
+            if self
+                .dependencies_of(id)
+                .iter()
+                .any(|d| failed.contains(d) || blocked.contains(d))
+            {
+                blocked.insert(id.clone());
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter(|id| blocked.contains(id))
+            .collect())
+    }
+}
+
+/// One step of a start plan: start it, or skip it with the reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedStart {
+    pub id: String,
+    pub skip_reason: Option<String>,
+}
+
+/// Plan starting `targets`: dependencies first, already-running
+/// services skipped, and anything whose dependency failed (or is
+/// itself blocked) skipped with that reason instead of being
+/// started into a known-broken state.
+pub fn start_plan(
+    graph: &DependencyGraph,
+    targets: &[&str],
+    states: &HashMap<String, ServiceState>,
+) -> Result<Vec<PlannedStart>, String> {
+    let order = graph.start_order(targets)?;
+    let failed: HashSet<String> = states
+        .iter()
+        .filter(|(_, s)| **s == ServiceState::Failed)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let blocked: HashSet<String> = graph
+        .blocked_by_failure(targets, &failed)?
+        .into_iter()
+        .collect();
+    Ok(order
+        .into_iter()
+        .map(|id| {
+            let skip_reason = if blocked.contains(&id) {
+                Some("a dependency failed; fix it before starting this".into())
+            } else {
+                match states.get(&id) {
+                    Some(ServiceState::Running) => Some("already running".into()),
+                    Some(ServiceState::Paused) => {
+                        Some("paused; resume it instead of starting".into())
+                    }
+                    Some(ServiceState::Failed) => {
+                        Some("failed; inspect its logs, then restart".into())
+                    }
+                    _ => None,
+                }
+            };
+            PlannedStart { id, skip_reason }
+        })
+        .collect())
+}
+
+// ------------------------------------------------------------ restart policy
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartMode {
+    Never,
+    OnFailure,
+    OnSuccess,
+    Always,
+}
+
+impl RestartMode {
+    /// systemd `Restart=` values (on-abnormal/on-abort/on-watchdog
+    /// count as failure restarts here; the distinction needs exit
+    /// signal detail this model does not carry).
+    pub fn parse_systemd(s: &str) -> Option<RestartMode> {
+        match s.trim() {
+            "no" => Some(RestartMode::Never),
+            "on-failure" | "on-abnormal" | "on-abort" | "on-watchdog" => {
+                Some(RestartMode::OnFailure)
+            }
+            "on-success" => Some(RestartMode::OnSuccess),
+            "always" => Some(RestartMode::Always),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            RestartMode::Never => "Never",
+            RestartMode::OnFailure => "On failure",
+            RestartMode::OnSuccess => "On success",
+            RestartMode::Always => "Always",
+        }
+    }
+}
+
+/// Restart policy with exponential backoff and a restart budget.
+/// `reset_after_secs`: a run that stayed up at least this long
+/// resets the consecutive-restart counter (a service that ran fine
+/// for a day and then crashed once is not a crash loop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestartPolicy {
+    pub mode: RestartMode,
+    /// None = unlimited (still backoff-capped).
+    pub max_restarts: Option<u32>,
+    pub base_delay_secs: u64,
+    pub max_delay_secs: u64,
+    pub reset_after_secs: u64,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        RestartPolicy {
+            mode: RestartMode::OnFailure,
+            max_restarts: Some(5),
+            base_delay_secs: 1,
+            max_delay_secs: 60,
+            reset_after_secs: 300,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestartDecision {
+    Restart { delay_secs: u64, attempt: u32 },
+    NoRestart { reason: String },
+    GiveUp { reason: String },
+}
+
+impl RestartPolicy {
+    /// Delay before restart attempt `attempt` (1-based): base,
+    /// doubling, capped. Saturating so huge attempts cannot wrap.
+    pub fn delay_for_attempt(&self, attempt: u32) -> u64 {
+        let shift = attempt.saturating_sub(1).min(32);
+        self.base_delay_secs
+            .saturating_mul(1u64 << shift)
+            .min(self.max_delay_secs.max(self.base_delay_secs))
+    }
+
+    /// Decide after an exit. `restarts_so_far` counts consecutive
+    /// restarts; `uptime_secs` is how long this run stayed up.
+    pub fn decide(
+        &self,
+        exit_success: bool,
+        restarts_so_far: u32,
+        uptime_secs: u64,
+    ) -> RestartDecision {
+        let wanted = match self.mode {
+            RestartMode::Never => false,
+            RestartMode::OnFailure => !exit_success,
+            RestartMode::OnSuccess => exit_success,
+            RestartMode::Always => true,
+        };
+        if !wanted {
+            return RestartDecision::NoRestart {
+                reason: format!(
+                    "policy is '{}' and the service exited {}",
+                    self.mode.label(),
+                    if exit_success {
+                        "cleanly"
+                    } else {
+                        "with failure"
+                    }
+                ),
+            };
+        }
+        let effective = if uptime_secs >= self.reset_after_secs && self.reset_after_secs > 0 {
+            0
+        } else {
+            restarts_so_far
+        };
+        if let Some(max) = self.max_restarts {
+            if effective >= max {
+                return RestartDecision::GiveUp {
+                    reason: format!(
+                        "restart budget exhausted ({effective} consecutive restarts); \
+                         leaving it failed for a human to inspect"
+                    ),
+                };
+            }
+        }
+        let attempt = effective + 1;
+        RestartDecision::Restart {
+            delay_secs: self.delay_for_attempt(attempt),
+            attempt,
+        }
+    }
+}
+
+/// Parse `Restart=` / `RestartSec=` from `systemctl show` text.
+/// RestartSec may be `5`, `5s`, `1min 30s` style systemd spans;
+/// plain seconds and `Ns`/`Nmin` are handled, anything else keeps
+/// the default delay rather than guessing.
+pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
+    let mut policy = RestartPolicy::default();
+    for line in show_text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Restart" => {
+                if let Some(mode) = RestartMode::parse_systemd(value) {
+                    policy.mode = mode;
+                }
+            }
+            "RestartSec" => {
+                if let Some(secs) = parse_systemd_span_secs(value.trim()) {
+                    policy.base_delay_secs = secs;
+                    policy.max_delay_secs = policy.max_delay_secs.max(secs);
+                }
+            }
+            _ => {}
+        }
+    }
+    policy
+}
+
+fn parse_systemd_span_secs(s: &str) -> Option<u64> {
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    let mut total = 0u64;
+    let mut any = false;
+    for part in s.split_whitespace() {
+        let (num, mult) = if let Some(n) = part.strip_suffix("min") {
+            (n, 60)
+        } else if let Some(n) = part.strip_suffix('s') {
+            (n, 1)
+        } else {
+            (part.strip_suffix('h')?, 3600)
+        };
+        total += num.parse::<u64>().ok()? * mult;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_machine_valid_and_invalid() {
+        use Action::*;
+        use ServiceState::*;
+        assert_eq!(transition(Stopped, Start), Ok(Starting));
+        assert_eq!(transition(Failed, Restart), Ok(Starting));
+        assert_eq!(transition(Running, Pause), Ok(Paused));
+        assert_eq!(transition(Paused, Resume), Ok(Running));
+        assert_eq!(transition(Paused, Stop), Ok(Stopping));
+        assert!(transition(Running, Start).is_err());
+        assert!(transition(Stopped, Pause).is_err());
+        assert!(transition(Running, Resume).is_err());
+        assert!(transition(Stopped, Stop).is_err());
+        assert!(transition(Unknown, Start).is_err());
+        assert!(transition(Running, Enable).is_err());
+        assert!(can_transition(Failed, Start));
+    }
+
+    fn graph() -> DependencyGraph {
+        // app -> db, app -> cache, cache -> db, worker -> app
+        let mut g = DependencyGraph::new();
+        g.add_dependency("app.service", "db.service").unwrap();
+        g.add_dependency("app.service", "cache.service").unwrap();
+        g.add_dependency("cache.service", "db.service").unwrap();
+        g.add_dependency("worker.service", "app.service").unwrap();
+        g
+    }
+
+    #[test]
+    fn start_order_dependencies_first_deduped() {
+        let g = graph();
+        let order = g.start_order(&["worker.service"]).unwrap();
+        assert_eq!(order.last().unwrap(), "worker.service");
+        let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
+        assert!(pos("db.service") < pos("cache.service"));
+        assert!(pos("db.service") < pos("app.service"));
+        assert!(pos("cache.service") < pos("app.service"));
+        assert!(pos("app.service") < pos("worker.service"));
+        assert_eq!(order.len(), 4);
+        assert!(g.start_order(&["nope.service"]).is_err());
+    }
+
+    #[test]
+    fn cycle_detection_names_the_path() {
+        let mut g = DependencyGraph::new();
+        g.add_dependency("a.service", "b.service").unwrap();
+        g.add_dependency("b.service", "c.service").unwrap();
+        g.add_dependency("c.service", "a.service").unwrap();
+        let err = g.start_order(&["a.service"]).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        assert!(err.contains("a.service"), "{err}");
+        assert!(g.add_dependency("x.service", "x.service").is_err());
+        assert!(g.add_dependency("-evil", "a.service").is_err());
+    }
+
+    #[test]
+    fn failure_propagates_to_dependents() {
+        let g = graph();
+        let failed: HashSet<String> = ["db.service".to_string()].into_iter().collect();
+        let blocked = g.blocked_by_failure(&["worker.service"], &failed).unwrap();
+        assert_eq!(
+            blocked,
+            vec!["cache.service", "app.service", "worker.service"]
+        );
+    }
+
+    #[test]
+    fn stop_order_dependents_first_skips_stopped() {
+        let g = graph();
+        let mut states = HashMap::new();
+        states.insert("cache.service".to_string(), ServiceState::Stopped);
+        let order = g.stop_order(&["db.service"], &states).unwrap();
+        assert_eq!(order.first().unwrap(), "worker.service");
+        assert_eq!(order.last().unwrap(), "db.service");
+        assert!(!order.iter().any(|id| id == "cache.service"));
+    }
+
+    #[test]
+    fn start_plan_skips_running_and_blocked() {
+        let g = graph();
+        let mut states = HashMap::new();
+        states.insert("db.service".to_string(), ServiceState::Failed);
+        states.insert("cache.service".to_string(), ServiceState::Running);
+        let plan = start_plan(&g, &["app.service"], &states).unwrap();
+        let by_id: HashMap<&str, &Option<String>> = plan
+            .iter()
+            .map(|p| (p.id.as_str(), &p.skip_reason))
+            .collect();
+        assert!(by_id["db.service"].is_some());
+        // cache is running but blocked by failed db: blocked wins,
+        // because starting app on top would still be wrong.
+        assert!(by_id["cache.service"]
+            .as_ref()
+            .unwrap()
+            .contains("dependency failed"));
+        assert!(by_id["app.service"].is_some());
+    }
+
+    #[test]
+    fn parse_dependencies_and_restart_policy() {
+        let show = "Requires=network.target db.service\nWants=\nAfter=network.target\nBefore=shutdown.target\nRestart=on-failure\nRestartSec=5s\n";
+        let deps = parse_systemd_dependencies(show);
+        assert_eq!(deps.requires, vec!["network.target", "db.service"]);
+        assert_eq!(deps.after, vec!["network.target"]);
+        let policy = parse_restart_policy(show);
+        assert_eq!(policy.mode, RestartMode::OnFailure);
+        assert_eq!(policy.base_delay_secs, 5);
+        assert_eq!(parse_systemd_span_secs("1min 30s"), Some(90));
+        assert_eq!(parse_systemd_span_secs("soon"), None);
+    }
+
+    #[test]
+    fn restart_backoff_budget_and_reset() {
+        let p = RestartPolicy {
+            mode: RestartMode::OnFailure,
+            max_restarts: Some(3),
+            base_delay_secs: 2,
+            max_delay_secs: 10,
+            reset_after_secs: 300,
+        };
+        assert_eq!(
+            p.decide(false, 0, 5),
+            RestartDecision::Restart {
+                delay_secs: 2,
+                attempt: 1
+            }
+        );
+        assert_eq!(
+            p.decide(false, 2, 5),
+            RestartDecision::Restart {
+                delay_secs: 8,
+                attempt: 3
+            }
+        );
+        assert!(matches!(
+            p.decide(false, 3, 5),
+            RestartDecision::GiveUp { .. }
+        ));
+        // Long healthy run resets the budget.
+        assert_eq!(
+            p.decide(false, 3, 86_400),
+            RestartDecision::Restart {
+                delay_secs: 2,
+                attempt: 1
+            }
+        );
+        // Clean exit under on-failure: no restart.
+        assert!(matches!(
+            p.decide(true, 0, 5),
+            RestartDecision::NoRestart { .. }
+        ));
+        assert_eq!(p.delay_for_attempt(30), 10);
+    }
+}

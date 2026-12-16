@@ -28,7 +28,8 @@ pub fn sc_state_from_code(code: u32) -> ServiceState {
         4 => ServiceState::Running,
         2 | 5 => ServiceState::Starting,
         3 | 6 => ServiceState::Stopping,
-        1 | 7 => ServiceState::Stopped,
+        7 => ServiceState::Paused,
+        1 => ServiceState::Stopped,
         _ => ServiceState::Unknown,
     }
 }
@@ -273,6 +274,8 @@ pub(crate) fn run_action_launchd(action: Action, id: &str) -> Result<String, Str
             Action::Start => vec!["kickstart", &domain],
             Action::Restart => vec!["kickstart", "-k", &domain],
             Action::Stop => vec!["kill", "SIGTERM", &domain],
+            Action::Pause => vec!["kill", "SIGSTOP", &domain],
+            Action::Resume => vec!["kill", "SIGCONT", &domain],
             Action::Enable => vec!["enable", &domain],
             Action::Disable => vec!["disable", &domain],
         };
@@ -300,6 +303,9 @@ mod ffi {
     pub const SERVICE_WIN32: u32 = 0x30;
     pub const SERVICE_STATE_ALL: u32 = 0x3;
     pub const SERVICE_CONTROL_STOP: u32 = 0x1;
+    pub const SERVICE_CONTROL_PAUSE: u32 = 0x2;
+    pub const SERVICE_CONTROL_CONTINUE: u32 = 0x3;
+    pub const SERVICE_PAUSE_CONTINUE: u32 = 0x0040;
     pub const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
     pub const SERVICE_AUTO_START: u32 = 2;
     pub const SERVICE_DISABLED: u32 = 4;
@@ -669,6 +675,27 @@ pub(crate) fn run_action_scm(action: Action, id: &str) -> Result<String, String>
             }
             Ok(format!("{id}: stop requested via SCM"))
         }
+        Action::Pause | Action::Resume => {
+            let svc = open_service(
+                &scm,
+                id,
+                ffi::SERVICE_PAUSE_CONTINUE | ffi::SERVICE_QUERY_STATUS,
+            )?;
+            let control = if action == Action::Pause {
+                ffi::SERVICE_CONTROL_PAUSE
+            } else {
+                ffi::SERVICE_CONTROL_CONTINUE
+            };
+            let mut status = ffi::ServiceStatus::default();
+            let ok = unsafe { ffi::ControlService(svc.0, control, &mut status) };
+            if ok == 0 {
+                return Err(win_error(&format!(
+                    "ControlService({} {id})",
+                    action.verb()
+                )));
+            }
+            Ok(format!("{id}: {} requested via SCM", action.verb()))
+        }
         Action::Enable | Action::Disable => {
             let svc = open_service(&scm, id, ffi::SERVICE_CHANGE_CONFIG)?;
             let start_type = if action == Action::Enable {
@@ -782,7 +809,7 @@ mod tests {
         assert_eq!(sc_state_from_code(1), ServiceState::Stopped);
         assert_eq!(sc_state_from_code(2), ServiceState::Starting);
         assert_eq!(sc_state_from_code(3), ServiceState::Stopping);
-        assert_eq!(sc_state_from_code(7), ServiceState::Stopped); // paused
+        assert_eq!(sc_state_from_code(7), ServiceState::Paused); // paused
         assert_eq!(sc_state_from_code(99), ServiceState::Unknown);
         assert_eq!(startup_from_sc_start_type(2), Startup::Automatic);
         assert_eq!(startup_from_sc_start_type(3), Startup::Manual);

@@ -616,13 +616,24 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         Color::rgb(0x1b, 0x1b, 0x1b),
     );
     text.draw(&mut p, "Crabby Firewall", 72.0, 36.0, 22.0, t.text);
-    let sub = if app.demo {
-        "Demo data — not this machine".to_string()
+    let findings = crabby_firewall::analysis::analyze_rules(&app.snap.rules);
+    let issue_note = if findings.is_empty() {
+        String::new()
     } else {
         format!(
-            "{} · {}",
+            " · {} rule issue{} (shadowed/conflicting, analysis only)",
+            findings.len(),
+            if findings.len() == 1 { "" } else { "s" }
+        )
+    };
+    let sub = if app.demo {
+        format!("Demo data — not this machine{issue_note}")
+    } else {
+        format!(
+            "{} · {}{}",
             app.snap.status.backend.label(),
-            app.snap.status.detail
+            app.snap.status.detail,
+            issue_note
         )
     };
     text.draw(

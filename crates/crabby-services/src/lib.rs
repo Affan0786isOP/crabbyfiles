@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+pub mod lifecycle;
 mod winmac;
 pub use winmac::{
     launchd_state, parse_launchctl_print, parse_sc_qc, sc_state_from_code, sc_state_name,
@@ -77,6 +78,8 @@ pub enum ServiceState {
     Exited,
     Stopped,
     Failed,
+    /// Frozen in place (SIGSTOP / SCM paused): still loaded, not running.
+    Paused,
     Starting,
     Stopping,
     Unknown,
@@ -89,6 +92,7 @@ impl ServiceState {
             ServiceState::Exited => "Exited",
             ServiceState::Stopped => "Stopped",
             ServiceState::Failed => "Failed",
+            ServiceState::Paused => "Paused",
             ServiceState::Starting => "Starting",
             ServiceState::Stopping => "Stopping",
             ServiceState::Unknown => "Unknown",
@@ -189,6 +193,7 @@ pub struct Counts {
     pub running: usize,
     pub stopped: usize,
     pub failed: usize,
+    pub paused: usize,
     pub enabled: usize,
 }
 
@@ -201,6 +206,7 @@ pub fn counts(services: &[Service]) -> Counts {
         match s.state {
             ServiceState::Running | ServiceState::Starting => c.running += 1,
             ServiceState::Failed => c.failed += 1,
+            ServiceState::Paused => c.paused += 1,
             ServiceState::Stopped | ServiceState::Exited => c.stopped += 1,
             _ => {}
         }
@@ -518,9 +524,10 @@ pub fn sort_services(services: &mut [Service]) {
         match s.state {
             ServiceState::Running | ServiceState::Starting => 0,
             ServiceState::Failed => 1,
-            ServiceState::Exited => 2,
-            ServiceState::Stopped => 3,
-            _ => 4,
+            ServiceState::Paused => 2,
+            ServiceState::Exited => 3,
+            ServiceState::Stopped => 4,
+            _ => 5,
         }
     }
     services.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id)));
@@ -533,15 +540,19 @@ pub enum Action {
     Start,
     Stop,
     Restart,
+    Pause,
+    Resume,
     Enable,
     Disable,
 }
 
 impl Action {
-    pub const ALL: [Action; 5] = [
+    pub const ALL: [Action; 7] = [
         Action::Start,
         Action::Stop,
         Action::Restart,
+        Action::Pause,
+        Action::Resume,
         Action::Enable,
         Action::Disable,
     ];
@@ -550,6 +561,8 @@ impl Action {
             Action::Start => "Start",
             Action::Stop => "Stop",
             Action::Restart => "Restart",
+            Action::Pause => "Pause",
+            Action::Resume => "Resume",
             Action::Enable => "Enable",
             Action::Disable => "Disable",
         }
@@ -559,6 +572,8 @@ impl Action {
             Action::Start => "start",
             Action::Stop => "stop",
             Action::Restart => "restart",
+            Action::Pause => "pause",
+            Action::Resume => "resume",
             Action::Enable => "enable",
             Action::Disable => "disable",
         }
@@ -569,6 +584,8 @@ impl Action {
         match self {
             Action::Start => Some(Action::Stop),
             Action::Stop => Some(Action::Start),
+            Action::Pause => Some(Action::Resume),
+            Action::Resume => Some(Action::Pause),
             Action::Enable => Some(Action::Disable),
             Action::Disable => Some(Action::Enable),
             Action::Restart => None,
@@ -585,6 +602,8 @@ impl Action {
             Action::Start => format!("{id} will start now. It will not be enabled at boot unless you also enable it."),
             Action::Stop => format!("{id} will stop now. Anything depending on it may fail until it is started again."),
             Action::Restart => format!("{id} will stop and start again. Active connections to it will drop."),
+            Action::Pause => format!("{id} will be frozen in place (paused). It stays loaded but does no work until resumed."),
+            Action::Resume => format!("{id} will resume from its paused state and continue where it left off."),
             Action::Enable => format!("{id} will start automatically at boot. It is not started right now."),
             Action::Disable => format!("{id} will no longer start at boot. A running instance keeps running until stopped."),
         }
@@ -601,6 +620,12 @@ impl Action {
             }
             Action::Stop if matches!(svc.state, ServiceState::Stopped | ServiceState::Exited) => {
                 Err(format!("{} is not running", svc.id))
+            }
+            Action::Pause if svc.state != ServiceState::Running => {
+                Err(format!("{} is not running, so it cannot be paused", svc.id))
+            }
+            Action::Resume if svc.state != ServiceState::Paused => {
+                Err(format!("{} is not paused", svc.id))
             }
             Action::Enable if svc.startup.is_enabled() => {
                 Err(format!("{} is already enabled", svc.id))
@@ -619,9 +644,15 @@ impl Action {
                 Err(format!("{} is static; there is nothing to disable", svc.id))
             }
             _ if svc.backend == Backend::SysVInit
-                && matches!(self, Action::Enable | Action::Disable) =>
+                && matches!(
+                    self,
+                    Action::Enable | Action::Disable | Action::Pause | Action::Resume
+                ) =>
             {
-                Err("Enable/disable for SysV init scripts is not supported here".into())
+                Err(
+                    "Enable/disable/pause/resume for SysV init scripts is not supported here"
+                        .into(),
+                )
             }
             _ => Ok(()),
         }
@@ -630,7 +661,13 @@ impl Action {
     /// audit logs. Display only; execution uses an argument vector.
     pub fn command_preview(self, backend: Backend, id: &str) -> String {
         match backend {
-            Backend::Systemd => format!("systemctl {} {id}", self.verb()),
+            Backend::Systemd => match self {
+                // No systemctl pause verb: freeze/thaw the unit's
+                // processes with signals, which is what run_action does.
+                Action::Pause => format!("systemctl kill --signal=SIGSTOP {id}"),
+                Action::Resume => format!("systemctl kill --signal=SIGCONT {id}"),
+                _ => format!("systemctl {} {id}", self.verb()),
+            },
             Backend::SysVInit => format!("service {id} {}", self.verb()),
             Backend::WindowsScm => match self {
                 Action::Enable => format!("sc.exe config {id} start= auto"),
@@ -642,6 +679,8 @@ impl Action {
                     format!("launchctl kickstart -k system/{id}")
                 }
                 Action::Stop => format!("launchctl kill SIGTERM system/{id}"),
+                Action::Pause => format!("launchctl kill SIGSTOP system/{id}"),
+                Action::Resume => format!("launchctl kill SIGCONT system/{id}"),
                 Action::Enable => format!("launchctl enable system/{id}"),
                 Action::Disable => format!("launchctl disable system/{id}"),
             },
@@ -713,7 +752,11 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
     {
         use std::process::Command;
         let (program, args): (&str, Vec<&str>) = match backend {
-            Backend::Systemd => ("systemctl", vec![action.verb(), id]),
+            Backend::Systemd => match action {
+                Action::Pause => ("systemctl", vec!["kill", "--signal=SIGSTOP", id]),
+                Action::Resume => ("systemctl", vec!["kill", "--signal=SIGCONT", id]),
+                _ => ("systemctl", vec![action.verb(), id]),
+            },
             Backend::SysVInit => ("service", vec![id, action.verb()]),
             other => {
                 return Err(format!(
@@ -764,6 +807,103 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
             backend.label()
         ))
     }
+}
+
+/// Clearly-labelled demo services for screenshots and layout QA.
+/// These are NOT real system state: ids carry a `demo-` prefix, the
+/// UI subtitle says demo data, and control actions on them are
+/// refused by the GUI before the confirmation gate.
+pub fn demo_services() -> Vec<Service> {
+    let rows: [(&str, &str, ServiceState, Startup, Option<u32>); 10] = [
+        (
+            "demo-network",
+            "Network Manager (demo)",
+            ServiceState::Running,
+            Startup::Enabled,
+            Some(812),
+        ),
+        (
+            "demo-ssh",
+            "OpenSSH server (demo)",
+            ServiceState::Running,
+            Startup::Enabled,
+            Some(1044),
+        ),
+        (
+            "demo-database",
+            "Database engine (demo)",
+            ServiceState::Running,
+            Startup::Enabled,
+            Some(2210),
+        ),
+        (
+            "demo-web",
+            "Web server (demo)",
+            ServiceState::Paused,
+            Startup::Enabled,
+            Some(3315),
+        ),
+        (
+            "demo-backup",
+            "Nightly backup (demo)",
+            ServiceState::Stopped,
+            Startup::Enabled,
+            None,
+        ),
+        (
+            "demo-print",
+            "Print spooler (demo)",
+            ServiceState::Stopped,
+            Startup::Disabled,
+            None,
+        ),
+        (
+            "demo-update",
+            "Update checker (demo)",
+            ServiceState::Failed,
+            Startup::Enabled,
+            None,
+        ),
+        (
+            "demo-bluetooth",
+            "Bluetooth (demo)",
+            ServiceState::Running,
+            Startup::Enabled,
+            Some(640),
+        ),
+        (
+            "demo-firewall-sync",
+            "Firewall sync (demo)",
+            ServiceState::Exited,
+            Startup::Static,
+            None,
+        ),
+        (
+            "demo-telemetry-off",
+            "Telemetry agent (demo, masked)",
+            ServiceState::Stopped,
+            Startup::Masked,
+            None,
+        ),
+    ];
+    rows.iter()
+        .map(|(name, desc, state, startup, pid)| {
+            let mut svc = Service::new(&format!("{name}.service"), Backend::Systemd);
+            svc.description = desc.to_string();
+            svc.state = *state;
+            svc.startup = *startup;
+            svc.main_pid = *pid;
+            svc.load_state = "loaded".into();
+            svc.active_state = match state {
+                ServiceState::Running | ServiceState::Paused | ServiceState::Exited => "active",
+                ServiceState::Failed => "failed",
+                _ => "inactive",
+            }
+            .into();
+            svc.sub_state = state.label().to_ascii_lowercase();
+            svc
+        })
+        .collect()
 }
 
 // ---------- confirmation gate + audit ----------
@@ -1311,6 +1451,8 @@ pub struct Args {
     /// With --render: also show the opaque confirmation dialog
     /// (visual QA of the gated-action state).
     pub confirm_dialog: bool,
+    /// Clearly-labelled demo services (screenshots); never real state.
+    pub demo: bool,
     pub help: bool,
 }
 
@@ -1331,6 +1473,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--once" => a.once = true,
             "--json" => a.json = true,
             "--confirm-dialog" => a.confirm_dialog = true,
+            "--demo" => a.demo = true,
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -1361,6 +1504,7 @@ Usage: crabby-services [--theme light|dark|glass] [--render out.png] [--once] [-
   --render <path>   Render one frame headlessly to a PNG and exit
                     (env CRABBY_SERVICES_RENDER works too)
   --confirm-dialog  With --render, show the action confirmation dialog
+  --demo            Use clearly-labelled demo services (screenshots)
   --once            Print a one-shot service table to stdout and exit
   --json            Print services as JSON (agent API shape) and exit
   --help            This text

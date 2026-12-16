@@ -192,6 +192,7 @@ impl App {
                 query: args.query.clone(),
                 levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
                 source: None,
+                ..Default::default()
             },
             selected: None,
             scroll: 0,
@@ -1443,6 +1444,7 @@ fn print_once(args: &Args) {
         query: args.query.clone(),
         levels: args.min_level.map(LevelSet::at_least).unwrap_or_default(),
         source: None,
+        ..Default::default()
     };
     match api.export(args.export.unwrap_or(ExportFormat::Text), &filter) {
         Ok(text) => {
