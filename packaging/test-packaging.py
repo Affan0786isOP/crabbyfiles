@@ -249,9 +249,16 @@ def test_workflow_wiring():
                 "assets/**", "Cargo.toml", "LICENSE", "README.md",
                 "docs/USER_GUIDE.md", "docs/SHELL_INTEGRATION.md",
                 ".github/workflows/packaging.yml",
-                ".github/workflows/distro-iso.yml"]
+                ".github/workflows/distro-iso.yml",
+                "tools/signing/**",
+                "docs/INSTALLER_VERIFICATION.md"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
+    check("validate-iss.py" in wf and
+          "test_validate_iss.py" in wf and
+          "test_generate_sha256sums.py" in wf,
+          "packaging.yml Linux job runs static .iss validation "
+          "+ SHA256SUMS generator tests (not ISCC)")
     check("windows-installer:" in wf and "build-installer.ps1 -StubBinaries -SmokeTest" in wf,
           "packaging.yml runs ISCC stub compile + silent smoke on Windows")
     check("full_installer" in wf and "windows-installer-full:" in wf,

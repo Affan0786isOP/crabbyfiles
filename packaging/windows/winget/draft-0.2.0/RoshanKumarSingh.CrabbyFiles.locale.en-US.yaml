@@ -1,4 +1,6 @@
-# DRAFT ONLY - DO NOT SUBMIT. Generated shape for v0.2.0 packaging prep;
+# DRAFT ONLY - DO NOT SUBMIT - UNSIGNED - UNPUBLISHED.
+# Generated shape for v0.2.0 packaging prep; the installer it
+# describes has not been code-signed or published as a release asset.
 # InstallerUrl/InstallerSha256 are placeholders because no
 # crabbyfiles-0.2.0-setup.exe release asset exists yet. Regenerate from
 # the real published asset with tools/signing/generate-winget-manifest.py

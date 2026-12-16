@@ -139,9 +139,20 @@ in the exe's own resources is still TODO.
 Static/functional coverage that exists today, all on Linux:
 `packaging/check-suite-catalog.py` (catalog <-> crates <-> this
 script, incl. component/file/icon/sweep per row, Types/flags,
-build list, version strings) and `packaging/test-packaging.py`
-(temp-prefix Linux install/uninstall, macOS bundles, checker
-negative tests), both in CI (`.github/workflows/packaging.yml`).
+build list, version strings),
+`packaging/windows/validate-iss.py` (this script's structure,
+[Setup] identity/version/scope, referenced repo files existing,
+build outputs matching the catalog, Types/Components/Tasks
+cross-references, flag spelling, HKCU-only registry, [Code]
+sweep targets, silent-install contract; `--require-binaries`
+after building the suite) with mutation tests in
+`packaging/windows/test_validate_iss.py`, and
+`packaging/test-packaging.py` (temp-prefix Linux
+install/uninstall, macOS bundles, checker negative tests), all
+in CI (`.github/workflows/packaging.yml`). Release hashes are
+generated, not hand-copied:
+`tools/signing/generate-sha256sums.py --dir dist` (see
+`docs/INSTALLER_VERIFICATION.md` for the full proof ladder).
 None of that compiles or runs the Windows installer. Still open,
 in dependency order:
 
