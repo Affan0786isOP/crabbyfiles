@@ -701,9 +701,7 @@ impl AppSettings {
         // this file via CRABBY_SETTINGS_FILE, so a crash mid-write
         // must not leave a truncated document for them to parse.
         let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, cfg.serialize()).is_ok()
-            && std::fs::rename(&tmp, &path).is_err()
-        {
+        if std::fs::write(&tmp, cfg.serialize()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
