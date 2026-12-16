@@ -367,11 +367,19 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
         .find(|(d, _, _)| d.id == "terminal.send_input")
         .unwrap();
     assert!(!unavailable.0.available && !unavailable.1);
-    // No lock/login verb exists to grant.
-    assert!(descriptors.iter().all(|(d, _, _)| {
-        !d.id.starts_with("lock.") && !d.id.starts_with("login.") && !d.id.contains("unlock")
-    }));
-    assert_eq!(descriptors.len(), 291);
+    // Auth/login/lock control verbs exist only as unavailable,
+    // ungrantable listings; status reads are sensitive.
+    for (d, allowed, _) in &descriptors {
+        if d.id.starts_with("auth.") || d.id.starts_with("login.") || d.id.starts_with("lock.") {
+            if d.mutates {
+                assert!(!d.available && !allowed, "{}", d.id);
+            }
+            if d.name == "status" {
+                assert!(d.sensitive, "{}", d.id);
+            }
+        }
+    }
+    assert_eq!(descriptors.len(), 309);
     let _ = std::fs::remove_dir_all(&base);
 }
 

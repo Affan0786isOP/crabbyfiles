@@ -1329,6 +1329,10 @@ pub struct SuiteHostOptions {
     /// Browser/mail/calendar/notes/media/pdf/archive/backup/
     /// store opt-ins.
     pub p1: crate::apps_p1::P1Options,
+    /// Host-wired auth/login/lock status provider; `None`
+    /// registers those adapters unwired (`*.status` is
+    /// `not_available`, never fabricated).
+    pub auth_status: Option<crate::auth_status::SharedAuthStatusProvider>,
     pub now_unix: i64,
 }
 
@@ -1360,6 +1364,10 @@ pub fn register_suite(
     crate::ttev::register_ttev(registry, &options.ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
     crate::shell_apps::register_shell_suite(registry, &options.actor);
+    match options.auth_status {
+        Some(provider) => crate::auth_status::register_auth_status(registry, provider),
+        None => crate::auth_status::register_auth_status_unavailable(registry),
+    }
     let _ = options.now_unix;
     Ok(())
 }
