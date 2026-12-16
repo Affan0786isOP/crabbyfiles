@@ -4129,6 +4129,10 @@ fn describe_undo(action: &ops::UndoAction) -> String {
                 ("to", &format!("{to:04o}")),
             ],
         ),
+        ops::UndoAction::ChmodBatch { changes } => i18n::tf(
+            "ops.undo_chmod_batch",
+            &[("count", &i18n::fmt_int(changes.len() as i64))],
+        ),
     }
 }
 

@@ -129,8 +129,9 @@ pub use ops::{
     UndoStack,
 };
 pub use permissions::{
-    parse_octal_mode, set_unix_mode, symbolic_mode, unix_mode, validate_mode, PermissionsError,
-    PermissionsResult, MODE_MASK,
+    aggregate_modes, apply_bit_masks, apply_mode_batch, apply_uniform_mode, parse_octal_mode,
+    set_unix_mode, symbolic_mode, unix_mode, validate_mode, BatchChmodItem, BatchChmodReport,
+    BitState, ChmodChange, ModeAggregate, PermissionsError, PermissionsResult, MODE_MASK,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};

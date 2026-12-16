@@ -1014,6 +1014,48 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 }
             }
         }
+        "properties-permissions-multi" => {
+            // Properties Permissions tab for a multi-selection
+            // with genuinely different modes on real temp files:
+            // aggregate tri-state checkboxes (all/some/none),
+            // mixed octal placeholder, selection summary.
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-render-multi-perm-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let shared = dir.join("shared");
+            if std::fs::create_dir_all(&shared).is_ok() {
+                let mut paths: Vec<PathBuf> = Vec::new();
+                for (name, mode) in [
+                    ("report.txt", 0o644u32),
+                    ("deploy.sh", 0o755),
+                    ("private.key", 0o600),
+                ] {
+                    let path = dir.join(name);
+                    if std::fs::write(&path, b"crabby").is_ok() {
+                        let _ = crabby_core::set_unix_mode(&path, mode);
+                        paths.push(path);
+                    }
+                }
+                let _ = crabby_core::set_unix_mode(&shared, 0o2775);
+                paths.push(shared);
+                app.open_properties(paths, 1);
+                // Let the background size totals land so the
+                // subtitle is stable.
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(5) {
+                    app.poll_properties();
+                    if app
+                        .properties
+                        .as_ref()
+                        .map(|d| d.stats.is_some())
+                        .unwrap_or(true)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         "a11y-focus" => {
             // Keyboard focus on the search field via its Alt+E
             // access key, first row selected: the focus ring,

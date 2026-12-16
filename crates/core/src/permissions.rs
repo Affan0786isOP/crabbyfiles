@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// All bits a Unix permission mode may carry.
 pub const MODE_MASK: u32 = 0o7777;
@@ -178,6 +178,251 @@ pub fn set_unix_mode(path: &Path, mode: u32) -> PermissionsResult<u32> {
     }
 }
 
+/// Whether one permission bit is set on every readable item of a
+/// multi-selection, on some of them, or on none. This is the state
+/// an indeterminate (tri-state) checkbox renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitState {
+    All,
+    Some,
+    None,
+}
+
+/// Aggregate of the modes of a multi-selection. Unreadable items
+/// (`None`) are counted separately and never folded into the
+/// aggregate as a fake `0000`: a bit is [`BitState::All`] only when
+/// every *readable* item carries it, and callers must surface the
+/// unreadable count alongside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModeAggregate {
+    /// Items whose mode was read.
+    pub readable: usize,
+    /// Items whose mode could not be read (or does not exist on
+    /// this platform).
+    pub unreadable: usize,
+    /// Bits present on every readable item (bitwise AND).
+    pub all_bits: u32,
+    /// Bits present on at least one readable item (bitwise OR).
+    pub any_bits: u32,
+    /// The one mode every readable item shares, when they agree.
+    /// `None` when they differ or nothing was readable.
+    pub uniform: Option<u32>,
+}
+
+impl ModeAggregate {
+    pub fn bit_state(&self, bit: u32) -> BitState {
+        let bit = bit & MODE_MASK;
+        if self.readable == 0 || self.any_bits & bit == 0 {
+            BitState::None
+        } else if self.all_bits & bit == bit {
+            BitState::All
+        } else {
+            BitState::Some
+        }
+    }
+
+    /// True when at least one bit differs between readable items.
+    pub fn is_mixed(&self) -> bool {
+        self.readable > 1 && self.uniform.is_none()
+    }
+}
+
+/// Aggregate per-item modes (`None` = unreadable) for display.
+pub fn aggregate_modes(modes: &[Option<u32>]) -> ModeAggregate {
+    let mut agg = ModeAggregate {
+        all_bits: MODE_MASK,
+        ..ModeAggregate::default()
+    };
+    for mode in modes {
+        match mode {
+            Some(mode) => {
+                let mode = mode & MODE_MASK;
+                agg.readable += 1;
+                agg.all_bits &= mode;
+                agg.any_bits |= mode;
+                agg.uniform = match agg.uniform {
+                    None if agg.readable == 1 => Some(mode),
+                    Some(u) if u == mode => Some(u),
+                    _ => None,
+                };
+            }
+            None => agg.unreadable += 1,
+        }
+    }
+    if agg.readable == 0 {
+        agg.all_bits = 0;
+        agg.any_bits = 0;
+        agg.uniform = None;
+    }
+    agg
+}
+
+/// Apply pending tri-state edits to one item's mode: bits in
+/// `set_bits` are forced on, bits in `clear_bits` forced off, every
+/// other bit keeps the item's own value (so a mixed bit the user
+/// never touched stays mixed across the selection).
+pub fn apply_bit_masks(mode: u32, set_bits: u32, clear_bits: u32) -> u32 {
+    ((mode | set_bits) & !clear_bits) & MODE_MASK
+}
+
+/// One item whose mode actually changed in a batch, with the modes
+/// read back before and after. This is the undo record: restoring
+/// `from` per item reproduces the exact prior (possibly mixed)
+/// state, not a uniform approximation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChmodChange {
+    pub path: PathBuf,
+    pub from: u32,
+    pub to: u32,
+}
+
+/// Per-item outcome of a batch chmod. `actual` is always the mode
+/// read back after the change, never the requested mode, so bits
+/// the kernel dropped stay visible via [`Self::dropped_bits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchChmodItem {
+    pub path: PathBuf,
+    pub requested: u32,
+    /// Mode read before the change; `None` when it could not be
+    /// read, in which case the item was skipped (changing a mode
+    /// we cannot record would make the batch un-undoable).
+    pub previous: Option<u32>,
+    /// Mode read back after the change; `None` on failure.
+    pub actual: Option<u32>,
+    /// Failure description; `None` on success.
+    pub error: Option<String>,
+}
+
+impl BatchChmodItem {
+    pub fn succeeded(&self) -> bool {
+        self.error.is_none() && self.actual.is_some()
+    }
+
+    pub fn changed(&self) -> bool {
+        matches!((self.previous, self.actual), (Some(p), Some(a)) if p != a)
+    }
+
+    /// Requested bits the kernel did not grant (read-back proof).
+    pub fn dropped_bits(&self) -> u32 {
+        match self.actual {
+            Some(actual) => self.requested & !actual,
+            None => 0,
+        }
+    }
+}
+
+/// Outcome of [`apply_mode_batch`]: every item is reported, so a
+/// partial failure is a fact the caller shows, not a silent skip.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchChmodReport {
+    pub items: Vec<BatchChmodItem>,
+}
+
+impl BatchChmodReport {
+    pub fn succeeded(&self) -> usize {
+        self.items.iter().filter(|i| i.succeeded()).count()
+    }
+
+    pub fn failed(&self) -> usize {
+        self.items.len() - self.succeeded()
+    }
+
+    pub fn changed(&self) -> usize {
+        self.items.iter().filter(|i| i.changed()).count()
+    }
+
+    /// Items where the kernel dropped at least one requested bit.
+    pub fn dropped(&self) -> usize {
+        self.items.iter().filter(|i| i.dropped_bits() != 0).count()
+    }
+
+    pub fn all_succeeded(&self) -> bool {
+        self.failed() == 0
+    }
+
+    /// Undo records for the items that actually changed, in batch
+    /// order. One batch = one undo step built from these.
+    pub fn undo_changes(&self) -> Vec<ChmodChange> {
+        self.items
+            .iter()
+            .filter(|i| i.changed())
+            .map(|i| ChmodChange {
+                path: i.path.clone(),
+                from: i.previous.expect("changed implies previous read"),
+                to: i.actual.expect("changed implies actual read"),
+            })
+            .collect()
+    }
+}
+
+/// Chmod many items, each to its own requested mode (tri-state
+/// edits produce per-item targets; an octal override produces the
+/// same target for all). Every requested mode is validated before
+/// anything is touched. Items are then processed independently:
+/// one failure never stops the rest, and the report carries the
+/// per-item read-back or error.
+pub fn apply_mode_batch(requests: &[(PathBuf, u32)]) -> PermissionsResult<BatchChmodReport> {
+    for (_, mode) in requests {
+        validate_mode(*mode)?;
+    }
+    let mut report = BatchChmodReport::default();
+    for (path, requested) in requests {
+        let requested = *requested;
+        let item = match unix_mode(path) {
+            Ok(Some(previous)) => {
+                if previous == requested {
+                    BatchChmodItem {
+                        path: path.clone(),
+                        requested,
+                        previous: Some(previous),
+                        actual: Some(previous),
+                        error: None,
+                    }
+                } else {
+                    match set_unix_mode(path, requested) {
+                        Ok(actual) => BatchChmodItem {
+                            path: path.clone(),
+                            requested,
+                            previous: Some(previous),
+                            actual: Some(actual),
+                            error: None,
+                        },
+                        Err(e) => BatchChmodItem {
+                            path: path.clone(),
+                            requested,
+                            previous: Some(previous),
+                            actual: None,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                }
+            }
+            Ok(None) => BatchChmodItem {
+                path: path.clone(),
+                requested,
+                previous: None,
+                actual: None,
+                error: Some(PermissionsError::Unsupported.to_string()),
+            },
+            Err(e) => BatchChmodItem {
+                path: path.clone(),
+                requested,
+                previous: None,
+                actual: None,
+                error: Some(e.to_string()),
+            },
+        };
+        report.items.push(item);
+    }
+    Ok(report)
+}
+
+/// Chmod every path to the same mode (the octal-override case).
+pub fn apply_uniform_mode(paths: &[PathBuf], mode: u32) -> PermissionsResult<BatchChmodReport> {
+    let requests: Vec<(PathBuf, u32)> = paths.iter().map(|p| (p.clone(), mode)).collect();
+    apply_mode_batch(&requests)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +541,133 @@ mod tests {
         set_unix_mode(&file, 0o644).unwrap();
     }
 
+    #[test]
+    fn aggregate_all_some_none_and_unreadable() {
+        // 0644, 0755, 0600, unreadable: owner read/write on all
+        // readable, owner execute / group read / other read on
+        // some, group write and sticky on none.
+        let agg = aggregate_modes(&[Some(0o644), Some(0o755), Some(0o600), None]);
+        assert_eq!(agg.readable, 3);
+        assert_eq!(agg.unreadable, 1);
+        assert_eq!(agg.all_bits, 0o600);
+        assert_eq!(agg.any_bits, 0o755);
+        assert_eq!(agg.uniform, None);
+        assert!(agg.is_mixed());
+        assert_eq!(agg.bit_state(0o400), BitState::All);
+        assert_eq!(agg.bit_state(0o100), BitState::Some);
+        assert_eq!(agg.bit_state(0o040), BitState::Some);
+        assert_eq!(agg.bit_state(0o020), BitState::None);
+        assert_eq!(agg.bit_state(0o1000), BitState::None);
+        // Special bits aggregate the same way.
+        let agg = aggregate_modes(&[Some(0o4755), Some(0o2755), Some(0o1755)]);
+        assert_eq!(agg.bit_state(0o4000), BitState::Some);
+        assert_eq!(agg.bit_state(0o2000), BitState::Some);
+        assert_eq!(agg.bit_state(0o1000), BitState::Some);
+        assert_eq!(agg.bit_state(0o400), BitState::All);
+    }
+
+    #[test]
+    fn aggregate_uniform_and_empty() {
+        let agg = aggregate_modes(&[Some(0o640), Some(0o640)]);
+        assert_eq!(agg.uniform, Some(0o640));
+        assert!(!agg.is_mixed());
+        assert_eq!(agg.bit_state(0o040), BitState::All);
+        assert_eq!(agg.bit_state(0o004), BitState::None);
+        // Nothing readable: no fake 0000 uniform mode.
+        let agg = aggregate_modes(&[None, None]);
+        assert_eq!(agg.readable, 0);
+        assert_eq!(agg.unreadable, 2);
+        assert_eq!(agg.uniform, None);
+        assert_eq!(agg.all_bits, 0);
+        assert_eq!(agg.bit_state(0o400), BitState::None);
+        assert_eq!(aggregate_modes(&[]), ModeAggregate::default());
+        // Raw st_mode bits are masked, never aggregated as perms.
+        assert_eq!(aggregate_modes(&[Some(0o100644)]).uniform, Some(0o644));
+    }
+
+    #[test]
+    fn bit_masks_preserve_untouched_mixed_bits() {
+        // Force group-write on, other-read off; the rest is the
+        // item's own, so two different items stay different.
+        assert_eq!(apply_bit_masks(0o644, 0o020, 0o004), 0o660);
+        assert_eq!(apply_bit_masks(0o600, 0o020, 0o004), 0o620);
+        assert_eq!(apply_bit_masks(0o7777, 0, 0o7777), 0);
+        assert_eq!(apply_bit_masks(0, 0o7777, 0), 0o7777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_apply_readback_and_undo_records() {
+        let dir = TempDir::new("perms-batch");
+        let a = dir.write("a.txt", b"a");
+        let b = dir.write("b.txt", b"b");
+        let sub = dir.mkdir("sub");
+        set_unix_mode(&a, 0o644).unwrap();
+        set_unix_mode(&b, 0o600).unwrap();
+        set_unix_mode(&sub, 0o755).unwrap();
+        // Per-item targets (tri-state style): a gains group-write,
+        // b unchanged, sub gains sticky.
+        let report = apply_mode_batch(&[
+            (a.clone(), 0o664),
+            (b.clone(), 0o600),
+            (sub.clone(), 0o1755),
+        ])
+        .unwrap();
+        assert!(report.all_succeeded());
+        assert_eq!(report.succeeded(), 3);
+        assert_eq!(report.changed(), 2, "unchanged item is not a change");
+        assert_eq!(report.dropped(), 0);
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o664));
+        assert_eq!(unix_mode(&sub).unwrap(), Some(0o1755));
+        let undo = report.undo_changes();
+        assert_eq!(undo.len(), 2);
+        assert_eq!(
+            undo[0],
+            ChmodChange {
+                path: a.clone(),
+                from: 0o644,
+                to: 0o664
+            }
+        );
+        assert_eq!(undo[1].from, 0o755);
+        // Uniform (octal override) application.
+        let report = apply_uniform_mode(&[a.clone(), b.clone()], 0o640).unwrap();
+        assert!(report.all_succeeded());
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o640));
+        assert_eq!(unix_mode(&b).unwrap(), Some(0o640));
+        set_unix_mode(&sub, 0o755).unwrap();
+        set_unix_mode(&a, 0o644).unwrap();
+        set_unix_mode(&b, 0o644).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_partial_failure_reports_each_item() {
+        let dir = TempDir::new("perms-batch-partial");
+        let a = dir.write("a.txt", b"a");
+        set_unix_mode(&a, 0o644).unwrap();
+        let missing = dir.path().join("gone.txt");
+        let report = apply_mode_batch(&[(a.clone(), 0o600), (missing.clone(), 0o600)]).unwrap();
+        assert!(!report.all_succeeded());
+        assert_eq!(report.succeeded(), 1);
+        assert_eq!(report.failed(), 1);
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o600), "good item applied");
+        let bad = &report.items[1];
+        assert_eq!(bad.path, missing);
+        assert_eq!(bad.previous, None, "unreadable item skipped, not faked");
+        assert_eq!(bad.actual, None);
+        assert!(bad.error.is_some());
+        assert_eq!(report.undo_changes().len(), 1);
+        // An invalid mode anywhere rejects the whole batch before
+        // anything is touched.
+        assert!(matches!(
+            apply_mode_batch(&[(a.clone(), 0o644), (a.clone(), 0o100644)]),
+            Err(PermissionsError::InvalidMode(_))
+        ));
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o600), "batch not started");
+        set_unix_mode(&a, 0o644).unwrap();
+    }
+
     #[cfg(not(unix))]
     #[test]
     fn non_unix_is_honestly_unsupported() {
@@ -311,5 +683,10 @@ mod tests {
             set_unix_mode(&file, 0o100644),
             Err(PermissionsError::InvalidMode(_))
         ));
+        // Batch apply reports unsupported per item, never success.
+        let report = apply_uniform_mode(std::slice::from_ref(&file), 0o644).unwrap();
+        assert_eq!(report.succeeded(), 0);
+        assert_eq!(report.failed(), 1);
+        assert!(report.undo_changes().is_empty());
     }
 }

@@ -453,6 +453,13 @@ pub enum UndoAction {
         from: u32,
         to: u32,
     },
+    /// A multi-selection chmod applied as one step: per-item
+    /// read-back modes, so undo restores each item's own prior
+    /// mode (the selection may have been mixed) and redo reapplies
+    /// each item's own resulting mode.
+    ChmodBatch {
+        changes: Vec<crate::permissions::ChmodChange>,
+    },
 }
 
 impl UndoAction {
@@ -476,6 +483,9 @@ impl UndoAction {
                 "Permissions {}: {from:04o} \u{2192} {to:04o}",
                 path.display()
             ),
+            UndoAction::ChmodBatch { changes } => {
+                format!("Permissions {} items", changes.len())
+            }
         }
     }
 
@@ -493,6 +503,16 @@ impl UndoAction {
             UndoAction::Chmod { path, from, .. } => {
                 crate::permissions::set_unix_mode(path, *from)
                     .map_err(|e| OpError::InvalidInput(e.to_string()))?;
+            }
+            UndoAction::ChmodBatch { changes } => {
+                // Reverse order, every item attempted: one failure
+                // must not strand the rest in the applied state.
+                let requests: Vec<(PathBuf, u32)> = changes
+                    .iter()
+                    .rev()
+                    .map(|c| (c.path.clone(), c.from))
+                    .collect();
+                chmod_batch_or_error(&requests)?;
             }
             UndoAction::Trash { original, trashed } => {
                 if let Some(parent) = original.parent() {
@@ -523,6 +543,11 @@ impl UndoAction {
                 crate::permissions::set_unix_mode(path, *to)
                     .map_err(|e| OpError::InvalidInput(e.to_string()))?;
             }
+            UndoAction::ChmodBatch { changes } => {
+                let requests: Vec<(PathBuf, u32)> =
+                    changes.iter().map(|c| (c.path.clone(), c.to)).collect();
+                chmod_batch_or_error(&requests)?;
+            }
             UndoAction::Trash { original, trashed } => {
                 move_path(
                     original,
@@ -535,6 +560,35 @@ impl UndoAction {
         }
         Ok(())
     }
+}
+
+/// Apply a batch chmod for undo/redo, collapsing per-item
+/// failures into one error that names how many items failed and
+/// the first failure. Succeeded items stay applied; the caller
+/// keeps the undo record so the batch can be retried.
+fn chmod_batch_or_error(requests: &[(PathBuf, u32)]) -> OpResult<()> {
+    let report = crate::permissions::apply_mode_batch(requests)
+        .map_err(|e| OpError::InvalidInput(e.to_string()))?;
+    if report.all_succeeded() {
+        return Ok(());
+    }
+    let first = report
+        .items
+        .iter()
+        .find(|i| !i.succeeded())
+        .map(|i| {
+            format!(
+                "{}: {}",
+                i.path.display(),
+                i.error.as_deref().unwrap_or("unknown error")
+            )
+        })
+        .unwrap_or_default();
+    Err(OpError::InvalidInput(format!(
+        "permissions batch: {} of {} items failed (first: {first})",
+        report.failed(),
+        report.items.len()
+    )))
 }
 
 /// Undo/redo stack for rename, move, and delete-to-trash.
@@ -567,25 +621,25 @@ impl UndoStack {
     }
 
     pub fn undo(&mut self) -> OpResult<Option<UndoAction>> {
-        match self.undo.pop() {
-            None => Ok(None),
-            Some(action) => {
-                action.undo()?;
-                self.redo.push(action.clone());
-                Ok(Some(action))
-            }
-        }
+        // Peek first: a failed (possibly partial) undo keeps its
+        // record so it can be retried instead of being lost.
+        let Some(action) = self.undo.last().cloned() else {
+            return Ok(None);
+        };
+        action.undo()?;
+        self.undo.pop();
+        self.redo.push(action.clone());
+        Ok(Some(action))
     }
 
     pub fn redo(&mut self) -> OpResult<Option<UndoAction>> {
-        match self.redo.pop() {
-            None => Ok(None),
-            Some(action) => {
-                action.redo()?;
-                self.undo.push(action.clone());
-                Ok(Some(action))
-            }
-        }
+        let Some(action) = self.redo.last().cloned() else {
+            return Ok(None);
+        };
+        action.redo()?;
+        self.redo.pop();
+        self.undo.push(action.clone());
+        Ok(Some(action))
     }
 
     // Convenience wrappers that perform + record in one call.
@@ -828,5 +882,68 @@ mod tests {
         stack.redo().unwrap();
         assert_eq!(unix_mode(&file).unwrap(), Some(0o600));
         set_unix_mode(&file, 0o644).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_batch_undo_redo_is_one_step_restoring_mixed_modes() {
+        use crate::permissions::{apply_uniform_mode, set_unix_mode, unix_mode};
+        let dir = TempDir::new("chmod-batch-undo");
+        let a = dir.write("a.txt", b"a");
+        let b = dir.write("b.txt", b"b");
+        let sub = dir.mkdir("sub");
+        set_unix_mode(&a, 0o644).unwrap();
+        set_unix_mode(&b, 0o600).unwrap();
+        set_unix_mode(&sub, 0o755).unwrap();
+        // One batch to a uniform mode, recorded as one undo step.
+        let report = apply_uniform_mode(&[a.clone(), b.clone(), sub.clone()], 0o640).unwrap();
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::ChmodBatch {
+            changes: report.undo_changes(),
+        });
+        assert!(stack.peek_undo().unwrap().describe().contains("3 items"));
+        stack.undo().unwrap();
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o644), "own prior mode");
+        assert_eq!(unix_mode(&b).unwrap(), Some(0o600), "own prior mode");
+        assert_eq!(unix_mode(&sub).unwrap(), Some(0o755), "own prior mode");
+        assert!(!stack.can_undo(), "whole batch was one step");
+        stack.redo().unwrap();
+        for path in [&a, &b, &sub] {
+            assert_eq!(unix_mode(path).unwrap(), Some(0o640));
+        }
+        set_unix_mode(&sub, 0o755).unwrap();
+        set_unix_mode(&a, 0o644).unwrap();
+        set_unix_mode(&b, 0o644).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_batch_partial_undo_failure_keeps_record() {
+        use crate::permissions::{set_unix_mode, unix_mode, ChmodChange};
+        let dir = TempDir::new("chmod-batch-partial-undo");
+        let a = dir.write("a.txt", b"a");
+        set_unix_mode(&a, 0o600).unwrap();
+        let missing = dir.path().join("gone.txt");
+        let mut stack = UndoStack::new();
+        stack.push(UndoAction::ChmodBatch {
+            changes: vec![
+                ChmodChange {
+                    path: a.clone(),
+                    from: 0o644,
+                    to: 0o600,
+                },
+                ChmodChange {
+                    path: missing,
+                    from: 0o644,
+                    to: 0o600,
+                },
+            ],
+        });
+        let err = stack.undo().unwrap_err();
+        assert!(format!("{err:?}").contains("1 of 2"), "{err:?}");
+        assert_eq!(unix_mode(&a).unwrap(), Some(0o644), "good item restored");
+        assert!(stack.can_undo(), "record kept for retry");
+        assert!(!stack.can_redo());
+        set_unix_mode(&a, 0o644).unwrap();
     }
 }

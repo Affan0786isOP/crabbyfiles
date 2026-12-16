@@ -84,10 +84,34 @@ nothing here claims real-Windows/Mac proof.
   disabled, explained state when the mode cannot be read instead
   of a fake 0000 grid. Windows keeps attribute checkboxes with an
   honest no-ACL note; other platforms say permissions editing is
-  unsupported. Multi-select still shows permissions for single
-  items only. Light/Dark/Glass screenshots in
+  unsupported. Light/Dark/Glass screenshots in
   screenshots/file-explorer/properties/ (headless render scene
   `properties-permissions`; Linux VM only).
+- Explorer: multi-select Unix permissions editing end to end.
+  Properties on a multi-selection shows the aggregate
+  rwx/setuid/setgid/sticky state per bit (all/some/none with
+  indeterminate dash rendering in the own UI engine; mixed ->
+  set for all -> clear for all -> restore the mix), common or
+  "Various" owner/group, and an octal field that shows the mode
+  only when uniform and otherwise a "mixed" placeholder under an
+  "Octal mode (all items)" label (typing applies one mode to
+  all readable items). Core gained `aggregate_modes` /
+  `apply_bit_masks` / `apply_mode_batch` / `apply_uniform_mode`:
+  all requested modes validated before anything is touched,
+  per-item read-back, partial-failure and kernel-dropped-bit
+  counts reported in the status line (never claimed as applied),
+  unreadable items skipped and counted instead of folded in as
+  0000. The whole batch is one undo/redo step
+  (`UndoAction::ChmodBatch`, per-item prior modes, so a mixed
+  selection restores exactly; a partial undo failure keeps its
+  record for retry). Windows multi-selections show aggregate
+  attributes disabled with the honest no-ACL note; other
+  platforms say permissions editing is unsupported.
+  Light/Dark/Glass screenshots in
+  screenshots/file-explorer/properties/ (headless render scene
+  `properties-permissions-multi` over real temp files at
+  0644/0755/0600/2775; Linux VM only, no real-Windows proof for
+  the aggregate attribute rendering).
 - Agent: fixed a pre-existing compile break on main
   (`restore_queue` gained a `&Library` parameter in the media
   merge; the agent undo call site was not updated), which was
@@ -110,7 +134,7 @@ nothing here claims real-Windows/Mac proof.
    propagation, border-radius clip shaping, zlib preset
    dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
-   editing and multi-select permissions editing.
+   editing.
 6. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
@@ -118,7 +142,7 @@ nothing here claims real-Windows/Mac proof.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 7 after this round; gallery 934 PNGs,
+   Explorer properties 10 after this round; gallery 937 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
