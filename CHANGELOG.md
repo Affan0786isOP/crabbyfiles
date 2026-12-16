@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (morning6 integration, 2026-12-16)
+- **App-install execution engine** (`crabby-installer --app-install` /
+  `--app-uninstall`): staged copy with rollback journal and uninstall
+  manifest, Inno-style silent switches; registry/.lnk steps remain
+  plan-only and the Inno `.iss` has still never been compiled, so no
+  signed Windows installer is claimed.
+- **Compat execution harness** and **Office GUI wiring**: see the two
+  sections below (no real Wine/QEMU on this VM; Office import is
+  read-only, no OOXML/ODF writing).
+- **Agent facades round 2**: `set_priority`, `edit_image`,
+  `copy_to_clipboard`, `send_invitation` wired; registry 311 actions,
+  available 276 -> 280, unavailable 35 -> 31, still deny-by-default.
+- **Visual OS round 6**: navy OS chrome for the remaining flat suite
+  surfaces (Archive, Backup, Calendar, Device Manager, Image Viewer,
+  Recovery, Security Center), Light/Dark/Glass screenshots.
+- **Distro installer**: digest-sealed install manifest plus a
+  preflight refusal gate (`--install-manifest`, `--preflight`) and a
+  Settings "Install Crabby Linux" applet; dry-run only, real install
+  still refuses and no disk is written.
+- **Catalogs**: suite catalog checker passes at 40 rows
+  (1 core + 15 apps + 15 tools + 9 shell) including `crabby-office`;
+  shell `SUITE_APPS` holds 30 entries.
+- **Counts after integration**: 2,876 workspace tests pass / 0 fail /
+  5 ignored, `cargo fmt --all --check` clean, screenshots gallery
+  743 -> 773 (21 visual + 6 Office + 3 installer-manifest), recounted
+  against disk, index sums to 773, sha256 audit finds no exact
+  duplicates. VM/headless evidence only; real Windows/Mac/Wayland/LAN
+  verification still owed.
+
 ### Added (compat execution harness, 2026-12-16)
 - **Compat execution harness** (`crates/crabby-compat/src/exec.rs`):
   PE/ELF/MSI/batch/shebang sniffing, honest wine/qemu tool probing
