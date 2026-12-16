@@ -34,7 +34,10 @@
 //! CLI: `crabby-shell [--view=<view>] [--list-suite]`
 //! Env hooks for screenshots/tests:
 //!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities|suite|
-//!                     notifications|clipboard|calculator
+//!                     notifications|clipboard|calculator|calendar|desktop
+//!   CRABBY_DESKTOP_DIR=/path  (desktop entries dir; default ~/Desktop)
+//!   CRABBY_SHELL_MENU=desktop|entry|taskbar|clock  (QA context menu)
+//!   CRABBY_SHELL_SELECT=file  CRABBY_SHELL_WIDGETS=0  CRABBY_SHELL_HOVER=x,y
 //!   CRABBY_SHELL_THEME=light|dark|glass   (QA override)
 //!   CRABBY_SHELL_QUERY=<text>             (launcher search seed)
 //!   CRABBY_SHELL_CATEGORY=<category|installed> (launcher chip seed)
@@ -64,6 +67,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
+use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::quick;
 use crabby_shell::services::{ServiceCommand, ServiceEvent};
 use crabby_shell::settings::{
@@ -74,7 +78,7 @@ use crabby_shell::settings_registry;
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::os::{self, TrayGlyph};
+use crabby_suite_ui::os::{self, ChromeText as _, TrayGlyph};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -172,6 +176,32 @@ enum View {
     Clipboard,
     Calculator,
     Quick,
+    Calendar,
+}
+
+/// What is selected on the desktop surface (suite icon or a real
+/// `~/Desktop` entry). Single click selects, double click opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DesktopSel {
+    Suite(usize),
+    File(usize),
+}
+
+/// Target a context menu was opened for; actions resolve against it.
+#[derive(Clone, Debug)]
+enum CtxTarget {
+    EmptyDesktop,
+    Suite(usize),
+    File(usize),
+    Pinned(usize),
+    Clock,
+    Start,
+}
+
+struct CtxMenu {
+    items: Vec<MenuItem>,
+    rect: Rect,
+    target: CtxTarget,
 }
 
 struct Shell {
@@ -213,6 +243,19 @@ struct Shell {
     panel_maximized: bool,
     last_refresh: Instant,
     hover: Point,
+    // Real desktop surface (~/Desktop entries + widgets + menus).
+    desktop_entries: Vec<DesktopEntry>,
+    desktop_sort: SortMode,
+    desktop_selected: Option<DesktopSel>,
+    last_desktop_click: Option<(Instant, String)>,
+    context_menu: Option<CtxMenu>,
+    widgets_on: bool,
+    sys: SysSnapshot,
+    sys_prev_cpu: Option<(u64, u64)>,
+    cal_year: i64,
+    cal_month: u32,
+    cal_day: u32,
+    last_desktop_refresh: Instant,
 }
 
 /// A consequential Settings action waiting on the opaque
@@ -329,6 +372,18 @@ impl Shell {
             status: String::new(),
             panel_maximized: false,
             last_refresh: Instant::now() - Duration::from_secs(10),
+            desktop_entries: Vec::new(),
+            desktop_sort: SortMode::Name,
+            desktop_selected: None,
+            last_desktop_click: None,
+            context_menu: None,
+            widgets_on: std::env::var("CRABBY_SHELL_WIDGETS").as_deref() != Ok("0"),
+            sys: SysSnapshot::default(),
+            sys_prev_cpu: None,
+            cal_year: 2026,
+            cal_month: 1,
+            cal_day: 1,
+            last_desktop_refresh: Instant::now() - Duration::from_secs(10),
             hover: std::env::var("CRABBY_SHELL_HOVER")
                 .ok()
                 .and_then(|v| {
@@ -338,6 +393,30 @@ impl Shell {
                 .unwrap_or(Point::new(-100.0, -100.0)),
         };
         s.refresh_procs();
+        s.refresh_desktop();
+        s.refresh_sys();
+        {
+            let (y, mo, d, ..) = civil_from_unix(unix_now(), tz_offset());
+            s.cal_year = y;
+            s.cal_month = mo;
+            s.cal_day = d;
+        }
+        // Screenshot QA: preselect a desktop entry / open a menu.
+        if std::env::var("CRABBY_SHELL_SELECT").as_deref() == Ok("file")
+            && !s.desktop_entries.is_empty()
+        {
+            s.desktop_selected = Some(DesktopSel::File(0));
+        }
+        match std::env::var("CRABBY_SHELL_MENU").as_deref() {
+            Ok("desktop") => s.open_context_menu(CtxTarget::EmptyDesktop, 430.0, 300.0, 1280.0, 800.0),
+            Ok("entry") if !s.desktop_entries.is_empty() => {
+                s.desktop_selected = Some(DesktopSel::File(0));
+                s.open_context_menu(CtxTarget::File(0), 150.0, 220.0, 1280.0, 800.0)
+            }
+            Ok("taskbar") => s.open_context_menu(CtxTarget::Pinned(0), 330.0, 470.0, 1280.0, 800.0),
+            Ok("clock") => s.open_context_menu(CtxTarget::Clock, 880.0, 470.0, 1280.0, 800.0),
+            _ => {}
+        }
         // Deep-link seed: settings://<category>/<row-id> (or a bare
         // row id) opens that category scrolled to the row.
         if let Ok(link) = std::env::var("CRABBY_SETTINGS_LINK") {
@@ -389,6 +468,170 @@ impl Shell {
         self.prev_ticks = procs.iter().map(|p| (p.pid, p.ticks)).collect();
         self.procs = procs;
         self.last_refresh = now;
+    }
+    fn refresh_desktop(&mut self) {
+        self.desktop_entries = desktop::scan_desktop(&desktop::desktop_dir(), self.desktop_sort);
+        if let Some(DesktopSel::File(i)) = self.desktop_selected {
+            if i >= self.desktop_entries.len() {
+                self.desktop_selected = None;
+            }
+        }
+        self.last_desktop_refresh = Instant::now();
+    }
+    fn refresh_sys(&mut self) {
+        let info = sys_info();
+        let cpu_now = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|t| desktop::parse_proc_stat_cpu(&t));
+        let cpu_pct = match (self.sys_prev_cpu, cpu_now) {
+            (Some(prev), Some(cur)) => desktop::cpu_pct(prev, cur),
+            // First sample: since-boot average, labelled by the bar.
+            (None, Some(cur)) if cur.0 > 0 => {
+                ((cur.0 - cur.1.min(cur.0)) as f32 / cur.0 as f32 * 100.0).clamp(0.0, 100.0)
+            }
+            _ => 0.0,
+        };
+        if cpu_now.is_some() {
+            self.sys_prev_cpu = cpu_now;
+        }
+        let mem_pct = if info.mem_total_kb > 0 {
+            (info.mem_total_kb.saturating_sub(info.mem_avail_kb)) as f32
+                / info.mem_total_kb as f32
+                * 100.0
+        } else {
+            0.0
+        };
+        let battery = desktop::read_battery();
+        self.sys = SysSnapshot {
+            cpu_pct,
+            mem_pct,
+            mem_label: format!(
+                "{} of {}",
+                human_kb(info.mem_total_kb.saturating_sub(info.mem_avail_kb)),
+                human_kb(info.mem_total_kb)
+            ),
+            battery_pct: battery.as_ref().map(|(pct, _)| *pct),
+            battery: battery.and_then(|(pct, st)| desktop::battery_label(Some(pct), &st)),
+            uptime: std::fs::read_to_string("/proc/uptime")
+                .ok()
+                .and_then(|t| desktop::parse_uptime_secs(&t))
+                .map(desktop::format_uptime)
+                .unwrap_or_default(),
+            load1: info.load1,
+            cpu_count: info.cpu_count,
+        };
+    }
+    fn desktop_total(&self) -> usize {
+        DESKTOP_ICONS.len() + self.desktop_entries.len()
+    }
+    fn open_suite_icon(&mut self, i: usize) {
+        if let Some((name, id)) = DESKTOP_ICONS.get(i) {
+            let exec = suite_app_by_id(id).map(|a| a.exec).unwrap_or(id);
+            let (name, exec) = (name.to_string(), exec.to_string());
+            self.launch(&name, &exec);
+        }
+    }
+    fn open_entry(&mut self, i: usize) {
+        let Some(entry) = self.desktop_entries.get(i).cloned() else {
+            return;
+        };
+        self.desktop_selected = Some(DesktopSel::File(i));
+        if entry.kind == EntryKind::App {
+            // .desktop launcher: parse and launch its Exec.
+            if let Ok(text) = std::fs::read_to_string(&entry.path) {
+                if let Some(app) = parse_desktop(&text) {
+                    let (name, exec) = (app.name.clone(), app.exec.clone());
+                    self.launch(&name, &exec);
+                    return;
+                }
+            }
+            self.status = format!("{} is not a valid app launcher", entry.name);
+            return;
+        }
+        // Folders prefer CrabbyFiles; files go to the OS opener so
+        // the user's default app wins. Honest status on failure.
+        let spawned = if entry.is_dir() {
+            let files = resolve_launch_program("crabbyfiles", exe_dir().as_deref());
+            Command::new(&files).arg(&entry.path).spawn().or_else(|_| {
+                Command::new(opener_program()).arg(&entry.path).spawn()
+            })
+        } else {
+            Command::new(opener_program()).arg(&entry.path).spawn()
+        };
+        match spawned {
+            Ok(_) => {
+                self.status = format!("Opened {}", entry.name);
+                if !self.launched.iter().any(|n| n == &entry.name) {
+                    self.launched.push(entry.name.clone());
+                }
+            }
+            Err(e) => {
+                self.status = format!("Could not open {}: {e}", entry.name);
+            }
+        }
+    }
+    fn open_selected_desktop(&mut self) {
+        match self.desktop_selected {
+            Some(DesktopSel::Suite(i)) => self.open_suite_icon(i),
+            Some(DesktopSel::File(i)) => self.open_entry(i),
+            None => {}
+        }
+    }
+    fn pin_app(&mut self, name: &str, exec: &str) {
+        if self.config.pinned.iter().any(|(_, e)| e == exec) {
+            self.status = format!("{name} is already pinned");
+            return;
+        }
+        if self.config.pinned.len() >= 10 {
+            self.status = "Taskbar is full (10 pins)".into();
+            return;
+        }
+        self.config.pinned.push((name.to_string(), exec.to_string()));
+        self.save_config();
+        self.status = format!("Pinned {name} to taskbar");
+    }
+    fn save_config(&self) {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, self.config.to_text());
+    }
+    fn open_context_menu(&mut self, target: CtxTarget, x: f32, y: f32, w: f32, h: f32) {
+        let items = match &target {
+            CtxTarget::EmptyDesktop => {
+                desktop::empty_desktop_menu(self.desktop_sort, self.widgets_on)
+            }
+            CtxTarget::Suite(i) => {
+                let (name, id) = DESKTOP_ICONS[*i];
+                let exec = suite_app_by_id(id).map(|a| a.exec).unwrap_or(id);
+                let pinned = self.config.pinned.iter().any(|(_, e)| e == exec);
+                desktop::suite_icon_menu(name, pinned)
+            }
+            CtxTarget::File(i) => match self.desktop_entries.get(*i) {
+                Some(entry) => desktop::entry_menu(entry),
+                None => return,
+            },
+            CtxTarget::Pinned(i) => match self.config.pinned.get(*i) {
+                Some((name, _)) => {
+                    let running = self.launched.iter().any(|n| n == name);
+                    desktop::pinned_menu(name, running)
+                }
+                None => return,
+            },
+            CtxTarget::Clock => desktop::clock_menu(),
+            CtxTarget::Start => desktop::start_menu_items(),
+        };
+        let d = crabby_suite_ui::current_density();
+        let row_h = menu_row_h();
+        let menu_w = (292.0 * d.ui() * d.text().sqrt()).clamp(240.0, 380.0);
+        let menu_h = desktop::menu_height(&items, row_h);
+        let (mx, my) = desktop::menu_place((x, y), menu_w, menu_h, w, h, bar_h(self));
+        self.context_menu = Some(CtxMenu {
+            items,
+            rect: Rect::new(mx, my, menu_w, menu_h),
+            target,
+        });
     }
     fn persist_notifications(&self) {
         let _ = self.notifications.save_to(&notifications_path());
@@ -449,6 +692,7 @@ impl Shell {
             }
             "@calculator" => self.view = View::Calculator,
             "@quick" => self.view = View::Quick,
+            "@calendar" => self.view = View::Calendar,
             "@screenshot" => {
                 self.pending_screenshot = Some(CaptureMode::FullScreen);
                 self.view = View::Desktop;
@@ -906,15 +1150,47 @@ fn start_rect(h: f32, bh: f32) -> Rect {
         bh_btn,
     )
 }
-/// Desktop-surface Widgets card, below the clock block.
-/// `None` when the desktop is too short to hold it clear of
-/// the status line and taskbar (never drawn overlapped).
-fn desktop_widgets_rect(w: f32, h: f32, bh: f32) -> Option<Rect> {
-    let card = Rect::new(124.0, 176.0, 264.0f32.min((w - 72.0).max(0.0)), 76.0);
-    if card.width() < 180.0 || card.bottom() > h - bh - 44.0 {
-        return None;
+/// Live widget stack on the right of the desktop: clock,
+/// mini-calendar, system, notifications. Cards that do not fit
+/// above the taskbar are dropped (never overlapped); a toast
+/// pushes the stack down. Density-aware width/heights.
+fn widget_cards(w: f32, h: f32, bh: f32, toast_active: bool) -> Vec<(&'static str, Rect)> {
+    let d = crabby_suite_ui::current_density();
+    let scale = (d.ui() * d.text().sqrt()).clamp(0.85, 1.3);
+    let cw = 308.0 * scale;
+    if w < cw + 420.0 {
+        return Vec::new();
     }
-    Some(card)
+    let x = w - cw - 20.0;
+    let mut y = if toast_active { 150.0 } else { 20.0 };
+    let mut out = Vec::new();
+    for (id, height) in [
+        ("clock", 122.0),
+        ("calendar", 214.0),
+        ("system", 158.0),
+        ("notifications", 108.0),
+    ] {
+        let ch = height * scale;
+        if y + ch > h - bh - 16.0 {
+            break;
+        }
+        out.push((id, Rect::new(x, y, cw, ch)));
+        y += ch + 12.0 * scale;
+    }
+    out
+}
+fn menu_row_h() -> f32 {
+    let d = crabby_suite_ui::current_density();
+    (38.0 * d.ui() * d.padding_pct as f32 / 100.0).clamp(30.0, 56.0)
+}
+fn opener_program() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    }
 }
 /// Search pill next to Start (opens the Start menu searching).
 fn search_rect(h: f32, bh: f32) -> Rect {
@@ -981,10 +1257,40 @@ const DESKTOP_ICONS: &[(&str, &str)] = &[
     ("Settings", "crabby-settings"),
     ("Store", "crabby-store"),
 ];
-fn desktop_icon_rect(i: usize) -> Rect {
+fn desktop_cell_scale() -> f32 {
     let d = crabby_suite_ui::current_density();
-    let s = (d.ui() * d.icon_scale_pct as f32 / 100.0).min(1.3);
-    Rect::new(14.0 * s, 18.0 * s + i as f32 * 98.0 * s, 88.0 * s, 92.0 * s)
+    (d.ui() * d.icon_scale_pct as f32 / 100.0).clamp(0.75, 1.35)
+}
+/// Column-major desktop grid cell (suite icons first, then real
+/// `~/Desktop` entries), wrapping into new columns by height.
+fn desktop_cell_rect(i: usize, h: f32, bh: f32) -> Rect {
+    let s = desktop_cell_scale();
+    let rows = desktop::grid_rows(h - bh - 36.0 * s, 100.0 * s);
+    let (col, row) = desktop::grid_pos(i, rows);
+    Rect::new(
+        14.0 * s + col as f32 * 96.0 * s,
+        16.0 * s + row as f32 * 100.0 * s,
+        90.0 * s,
+        94.0 * s,
+    )
+}
+fn desktop_rows(h: f32, bh: f32) -> usize {
+    desktop::grid_rows(h - bh - 36.0 * desktop_cell_scale(), 100.0 * desktop_cell_scale())
+}
+fn entry_icon(kind: EntryKind) -> SuiteIcon {
+    match kind {
+        EntryKind::Folder => SuiteIcon::Files,
+        EntryKind::App => SuiteIcon::Generic,
+        EntryKind::Image => SuiteIcon::ImageViewer,
+        EntryKind::Media => SuiteIcon::Media,
+        EntryKind::Pdf => SuiteIcon::Pdf,
+        EntryKind::Archive => SuiteIcon::Archive,
+        EntryKind::Text => SuiteIcon::Notes,
+        EntryKind::Code => SuiteIcon::Terminal,
+        EntryKind::Document => SuiteIcon::Editor,
+        EntryKind::Link => SuiteIcon::Browser,
+        EntryKind::File => SuiteIcon::Generic,
+    }
 }
 /// Start menu: anchored above the taskbar at the left, two-pane.
 fn start_menu_rect(w: f32, h: f32, bh: f32) -> Rect {
@@ -1587,8 +1893,8 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &tok,
         &shell.settings.wallpaper,
     );
-    draw_desktop_icons(shell, text, &mut p, &tok);
-    draw_desktop_widget(shell, text, &mut p, w, &tok);
+    draw_desktop_icons(shell, text, &mut p, &tok, w, h);
+    draw_widget_stack(shell, text, &mut p, w, h, &tok);
     if !shell.status.is_empty() && shell.view == View::Desktop {
         let sw = text.width(&shell.status, 13.0) + 28.0;
         let sr = Rect::new((w - sw) / 2.0, h - bh - 52.0, sw, 36.0);
@@ -1601,45 +1907,6 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             13.0,
             tok.text,
         );
-    }
-
-    // Desktop Widgets card: the board is one click from the
-    // desktop surface, not buried in the launcher. Opaque in
-    // every theme (glass is taskbar chrome only) so its text
-    // never fights the wallpaper.
-    if shell.view == View::Desktop {
-        if let Some(card) = desktop_widgets_rect(w, h, bar_h(shell)) {
-            let pal = palette(&shell.theme);
-            let hover = card.contains(shell.hover);
-            p.rounded_rect(card, 14.0, if hover { pal.card_hover } else { pal.card });
-            p.border(card, 14.0, 1.0, pal.border);
-            draw_app_tile(
-                &mut p,
-                text,
-                SuiteIcon::Widgets,
-                0x0f766e,
-                "Widgets",
-                Point::new(card.x() + 34.0, card.center().y),
-                40.0,
-            );
-            text.draw(
-                &mut p,
-                "Widgets",
-                card.x() + 64.0,
-                card.y() + 32.0,
-                16.0,
-                pal.text,
-            );
-            let sub = text.fit("Clock, calendar, system, notes", 12.0, card.width() - 76.0);
-            text.draw(
-                &mut p,
-                &sub,
-                card.x() + 64.0,
-                card.y() + 54.0,
-                12.0,
-                pal.muted,
-            );
-        }
     }
 
     if shell.view == View::Launcher {
@@ -1659,88 +1926,400 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_alt_tab(shell, text, &mut p, w, h);
     }
     draw_taskbar(shell, text, &mut p, w, h, &tok);
+    draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
+    draw_context_menu(shell, text, &mut p, &tok);
 }
 
-/// Desktop icon column with labels + text shadow, hover plate.
-fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTokens) {
-    for (i, (name, id)) in DESKTOP_ICONS.iter().enumerate() {
-        let r = desktop_icon_rect(i);
-        if r.bottom() > 800.0 {
-            // Still draw; framebuffer clips. (Layout is fixed-grid.)
+/// Desktop icons: suite apps first, then real `~/Desktop`
+/// entries, column-major. Hover plate, accent selection plate
+/// with label pill, extension badge on files, text shadow.
+fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTokens, w: f32, h: f32) {
+    let bh = bar_h(shell);
+    let s = desktop_cell_scale();
+    // Keep icons clear of the widget stack on the right.
+    let widget_x = widget_cards(w, h, bh, shell.toast.is_some())
+        .first()
+        .map(|(_, r)| r.x())
+        .unwrap_or(w);
+    for i in 0..shell.desktop_total() {
+        let r = desktop_cell_rect(i, h, bh);
+        if r.right() > widget_x - 8.0 || r.bottom() > h - bh {
+            continue;
         }
+        let (name, icon, tile, badge) = if i < DESKTOP_ICONS.len() {
+            let (name, id) = DESKTOP_ICONS[i];
+            let (icon, tile) = suite_app_by_id(id)
+                .map(|a| (a.icon, a.tile_rgb))
+                .unwrap_or((SuiteIcon::Generic, 0x64748b));
+            (name.to_string(), icon, tile, String::new())
+        } else {
+            let entry = &shell.desktop_entries[i - DESKTOP_ICONS.len()];
+            (
+                entry.name.clone(),
+                entry_icon(entry.kind),
+                entry.kind.tile_rgb(),
+                entry.ext_badge(),
+            )
+        };
+        let selected = match shell.desktop_selected {
+            Some(DesktopSel::Suite(j)) => i == j,
+            Some(DesktopSel::File(j)) => i == DESKTOP_ICONS.len() + j,
+            None => false,
+        };
         let hov = r.contains(shell.hover);
-        if hov {
-            p.rounded_rect(r, 12.0, Color::WHITE.with_alpha(38));
-            p.border(r, 12.0, 1.0, Color::WHITE.with_alpha(70));
+        if selected {
+            p.rounded_rect(r, 14.0, tok.accent.with_alpha(64));
+            p.border(r, 14.0, 1.4, tok.accent.with_alpha(190));
+        } else if hov {
+            p.rounded_rect(r, 14.0, Color::WHITE.with_alpha(38));
+            p.border(r, 14.0, 1.0, Color::WHITE.with_alpha(70));
         }
-        let (icon, tile) = suite_app_by_id(id)
-            .map(|a| (a.icon, a.tile_rgb))
-            .unwrap_or((SuiteIcon::Generic, 0x64748b));
-        // Soft shadow under the tile so icons lift off wallpaper.
-        let tile_r = Rect::new(r.center().x - 24.0, r.y() + 8.0, 48.0, 48.0);
-        p.shadow(
-            tile_r,
-            13.0,
-            Point::new(0.0, 4.0),
-            10.0,
-            Color::BLACK.with_alpha(80),
-        );
-        draw_app_tile(
-            p,
-            text,
-            icon,
-            tile,
-            name,
-            Point::new(r.center().x, r.y() + 32.0),
-            48.0,
-        );
-        let label = text.fit(name, 12.5, r.width() - 4.0);
-        let lx = r.center().x - text.width(&label, 12.5) / 2.0;
-        // Shadow pass then ink (readable on any wallpaper).
-        text.draw(
-            p,
-            &label,
-            lx + 1.0,
-            r.y() + 74.0,
-            12.5,
-            Color::BLACK.with_alpha(150),
-        );
-        text.draw(p, &label, lx, r.y() + 73.0, 12.5, tok.wallpaper_ink());
-        let _ = tok;
+        let tile_size = 50.0 * s;
+        let tile_r = Rect::new(r.center().x - tile_size / 2.0, r.y() + 7.0 * s, tile_size, tile_size);
+        p.shadow(tile_r, 14.0, Point::new(0.0, 4.0), 10.0, Color::BLACK.with_alpha(85));
+        draw_app_tile(p, text, icon, tile, &name, Point::new(r.center().x, r.y() + 32.0 * s), tile_size);
+        if !badge.is_empty() {
+            let bw = text.width(&badge, 9.0) + 10.0;
+            let br = Rect::new(tile_r.right() - bw + 4.0, tile_r.bottom() - 9.0, bw, 16.0);
+            p.rounded_rect(br, 8.0, Color::BLACK.with_alpha(190));
+            p.border(br, 8.0, 1.0, Color::WHITE.with_alpha(90));
+            text.draw(p, &badge, br.x() + 5.0, br.y() + 12.0, 9.0, Color::WHITE);
+        }
+        // Two-line label: wrap at a space when it does not fit.
+        let label_y = r.y() + 74.0 * s;
+        let lines = wrap_desktop_label(text, &name, r.width() - 6.0);
+        if selected {
+            let lw = lines.iter().map(|l| text.width(l, 12.5)).fold(0.0f32, f32::max) + 14.0;
+            let lh = if lines.len() > 1 { 36.0 } else { 20.0 };
+            let pill = Rect::new(r.center().x - lw / 2.0, label_y - 14.0, lw, lh);
+            p.rounded_rect(pill, 9.0, tok.accent);
+        }
+        for (li, line) in lines.iter().enumerate() {
+            let lx = r.center().x - text.width(line, 12.5) / 2.0;
+            let ly = label_y + li as f32 * 15.0;
+            if !selected {
+                text.draw(p, line, lx + 1.0, ly + 1.0, 12.5, Color::BLACK.with_alpha(150));
+            }
+            text.draw(
+                p,
+                line,
+                lx,
+                ly,
+                12.5,
+                if selected { Color::WHITE } else { tok.wallpaper_ink() },
+            );
+        }
     }
 }
 
-/// Top-right desktop widget: clock, date, workspace dots.
-fn draw_desktop_widget(shell: &Shell, text: &Text, p: &mut Painter, w: f32, tok: &os::OsTokens) {
-    // A live toast owns the top-right corner.
-    if shell.view != View::Desktop || shell.toast.is_some() {
+fn wrap_desktop_label(text: &Text, name: &str, max_w: f32) -> Vec<String> {
+    if text.width(name, 12.5) <= max_w {
+        return vec![name.to_string()];
+    }
+    // Split near the middle at a space / dash / underscore.
+    let mut best: Option<usize> = None;
+    for (i, ch) in name.char_indices() {
+        if matches!(ch, ' ' | '-' | '_') && i > 2 && i < name.len() - 2 {
+            if best.is_none_or(|b| (i as i32 - name.len() as i32 / 2).abs() < (b as i32 - name.len() as i32 / 2).abs()) {
+                best = Some(i);
+            }
+        }
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if stem.len() > 2 && !ext.is_empty() && ext.len() <= 8 {
+            return vec![text.fit(stem, 12.5, max_w), text.fit(ext, 12.5, max_w)];
+        }
+    }
+    if let Some(i) = best {
+        let (a, b) = name.split_at(i);
+        let b = b.trim_start_matches([' ', '-', '_']);
+        return vec![text.fit(a, 12.5, max_w), text.fit(b, 12.5, max_w)];
+    }
+    vec![text.fit(name, 12.5, max_w)]
+}
+
+fn widget_card_bg(shell: &Shell, p: &mut Painter, r: Rect, tok: &os::OsTokens) {
+    p.shadow(r, 18.0, Point::new(0.0, 6.0), 18.0, Color::BLACK.with_alpha(70));
+    os::draw_acrylic(p, r, 18.0, tok, false);
+    if r.contains(shell.hover) {
+        p.border(r, 18.0, 1.4, tok.accent.with_alpha(150));
+    }
+}
+
+fn widget_header(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    icon: SuiteIcon,
+    tile: u32,
+    title: &str,
+    tok: &os::OsTokens,
+) {
+    draw_app_tile(p, text, icon, tile, title, Point::new(r.x() + 28.0, r.y() + 27.0), 34.0);
+    text.draw_bold(p, title, r.x() + 54.0, r.y() + 33.0, 15.0, tok.text);
+}
+
+/// Live widget stack: clock + workspaces, mini calendar with
+/// today, system bars (real /proc values), notifications.
+/// Clicking a card opens its full surface.
+fn draw_widget_stack(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok: &os::OsTokens) {
+    if shell.view != View::Desktop || !shell.widgets_on {
         return;
     }
     let (clock, date) = now_clock(shell);
-    let r = Rect::new(w - 292.0, 22.0, 268.0, 128.0);
-    os::draw_acrylic(p, r, os::RADIUS_XL, tok, false);
-    draw_crab(p, r.x() + 34.0, r.y() + 38.0, 15.0, &shell.config.crab);
-    text.draw(p, &clock, r.x() + 74.0, r.y() + 52.0, 40.0, tok.text);
-    text.draw(p, &date, r.x() + 76.0, r.y() + 76.0, 15.0, tok.muted);
-    text.draw(
-        p,
-        "Crabby Shell",
-        r.x() + 24.0,
-        r.y() + 108.0,
-        13.0,
-        tok.accent,
-    );
-    for i in 0..shell.workspaces.count() {
-        let c = Point::new(
-            r.right() - 24.0 - (shell.workspaces.count() - 1 - i) as f32 * 18.0,
-            r.y() + 104.0,
-        );
-        if i == shell.workspaces.current() {
-            p.rounded_rect(Rect::new(c.x - 9.0, c.y - 3.5, 18.0, 7.0), 3.5, tok.accent);
-        } else {
-            p.circle(c, 3.5, tok.faint);
+    let (ty, tmo, td, ..) = civil_from_unix(unix_now(), tz_offset());
+    for (id, r) in widget_cards(w, h, bar_h(shell), shell.toast.is_some()) {
+        widget_card_bg(shell, p, r, tok);
+        match id {
+            "clock" => {
+                // Accent wash + crab mark, big time, date, workspace pills.
+                p.rounded_rect(Rect::new(r.x() + 10.0, r.y() + 18.0, 5.0, r.height() - 36.0), 2.5, tok.accent);
+                draw_crab(p, r.x() + 40.0, r.y() + 42.0, 17.0, &shell.config.crab);
+                text.draw_bold(p, &clock, r.x() + 74.0, r.y() + 58.0, 42.0, tok.text);
+                text.draw(p, &date, r.x() + 76.0, r.y() + 82.0, 15.0, tok.muted);
+                text.draw(p, "Crabby Shell", r.x() + 24.0, r.bottom() - 16.0, 12.5, tok.accent);
+                for i in 0..shell.workspaces.count() {
+                    let c = Point::new(
+                        r.right() - 26.0 - (shell.workspaces.count() - 1 - i) as f32 * 20.0,
+                        r.bottom() - 20.0,
+                    );
+                    if i == shell.workspaces.current() {
+                        p.rounded_rect(Rect::new(c.x - 10.0, c.y - 4.0, 20.0, 8.0), 4.0, tok.accent);
+                    } else {
+                        p.circle(c, 4.0, tok.faint);
+                    }
+                    if shell.workspaces.urgent_count(i) > 0 {
+                        p.circle(Point::new(c.x + 8.0, c.y - 8.0), 3.5, Color::rgb(0xdc, 0x26, 0x26));
+                    }
+                }
+            }
+            "calendar" => {
+                widget_header(text, p, r, SuiteIcon::Calendar, 0xdc2626, "Calendar", tok);
+                let title = format!("{} {}", desktop::MONTH_NAMES[(tmo - 1) as usize], ty);
+                text.draw(
+                    p,
+                    &title,
+                    r.right() - 18.0 - text.width(&title, 13.0),
+                    r.y() + 33.0,
+                    13.0,
+                    tok.muted,
+                );
+                draw_month_grid(text, p, Rect::new(r.x() + 16.0, r.y() + 52.0, r.width() - 32.0, r.height() - 66.0), ty, tmo, Some(td), None, tok, 13.0);
+            }
+            "system" => {
+                widget_header(text, p, r, SuiteIcon::Tasks, 0x0f766e, "System", tok);
+                let host = hostname();
+                text.draw(p, &text.fit(&host, 12.5, 120.0), r.right() - 18.0 - text.width(&text.fit(&host, 12.5, 120.0), 12.5), r.y() + 33.0, 12.5, tok.muted);
+                let bars = [
+                    ("CPU", shell.sys.cpu_pct, format!("{:.0}% · {} cores", shell.sys.cpu_pct, shell.sys.cpu_count)),
+                    ("Memory", shell.sys.mem_pct, shell.sys.mem_label.clone()),
+                ];
+                for (i, (label, pct, value)) in bars.iter().enumerate() {
+                    let y = r.y() + 66.0 + i as f32 * 38.0;
+                    text.draw(p, label, r.x() + 20.0, y, 13.0, tok.text);
+                    text.draw(p, value, r.right() - 18.0 - text.width(value, 12.5), y, 12.5, tok.muted);
+                    let track = Rect::new(r.x() + 20.0, y + 8.0, r.width() - 38.0, 8.0);
+                    p.rounded_rect(track, 4.0, tok.faint.with_alpha(70));
+                    let fill_w = (track.width() * pct.clamp(0.0, 100.0) / 100.0).max(8.0);
+                    let color = if *pct > 90.0 {
+                        Color::rgb(0xdc, 0x26, 0x26)
+                    } else if *pct > 70.0 {
+                        Color::rgb(0xf5, 0x9e, 0x0b)
+                    } else {
+                        tok.accent
+                    };
+                    p.rounded_rect(Rect::new(track.x(), track.y(), fill_w, 8.0), 4.0, color);
+                }
+                let mut foot = Vec::new();
+                if let Some(b) = &shell.sys.battery {
+                    foot.push(b.clone());
+                }
+                if !shell.sys.uptime.is_empty() {
+                    foot.push(format!("up {}", shell.sys.uptime));
+                }
+                foot.push(format!("load {:.2}", shell.sys.load1));
+                text.draw(p, &foot.join("  ·  "), r.x() + 20.0, r.bottom() - 14.0, 12.5, tok.muted);
+            }
+            _ => {
+                widget_header(text, p, r, SuiteIcon::Events, 0x2563eb, "Notifications", tok);
+                let unread = shell.notifications.unread();
+                if unread > 0 {
+                    let badge = Rect::new(r.right() - 52.0, r.y() + 14.0, 34.0, 24.0);
+                    p.rounded_rect(badge, 12.0, Color::rgb(0xdc, 0x26, 0x26));
+                    let n = unread.min(99).to_string();
+                    text.draw(p, &n, badge.center().x - text.width(&n, 13.0) / 2.0, badge.center().y + 4.5, 13.0, Color::WHITE);
+                }
+                match shell.notifications.items().last() {
+                    Some(n) => {
+                        text.draw_bold(p, &text.fit(&n.title, 14.0, r.width() - 40.0), r.x() + 20.0, r.y() + 68.0, 14.0, tok.text);
+                        text.draw(p, &text.fit(&format!("{} · {}", n.app, n.body), 12.5, r.width() - 40.0), r.x() + 20.0, r.y() + 90.0, 12.5, tok.muted);
+                    }
+                    None => {
+                        text.draw(p, "All caught up", r.x() + 20.0, r.y() + 72.0, 14.0, tok.muted);
+                    }
+                }
+            }
         }
     }
+}
+
+/// Monday-first month grid; today = accent disc, selected = ring.
+#[allow(clippy::too_many_arguments)]
+fn draw_month_grid(
+    text: &Text,
+    p: &mut Painter,
+    area: Rect,
+    year: i64,
+    month: u32,
+    today: Option<u32>,
+    selected: Option<u32>,
+    tok: &os::OsTokens,
+    font: f32,
+) {
+    let cw = area.width() / 7.0;
+    let ch = (area.height() - 20.0) / 6.0;
+    for (i, wd) in desktop::WEEKDAY_SHORT.iter().enumerate() {
+        let cx = area.x() + cw * i as f32 + cw / 2.0;
+        text.draw(p, wd, cx - text.width(wd, 11.0) / 2.0, area.y() + 12.0, 11.0, tok.faint);
+    }
+    for (i, day) in desktop::month_grid(year, month).into_iter().enumerate() {
+        let Some(day) = day else { continue };
+        let cx = area.x() + cw * (i % 7) as f32 + cw / 2.0;
+        let cy = area.y() + 20.0 + ch * (i / 7) as f32 + ch / 2.0;
+        let is_today = today == Some(day);
+        let is_sel = selected == Some(day);
+        if is_today {
+            p.circle(Point::new(cx, cy), (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0), tok.accent);
+        } else if is_sel {
+            p.circle_border(Point::new(cx, cy), (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0), 1.6, tok.accent);
+        }
+        let weekend = i % 7 >= 5;
+        let label = day.to_string();
+        text.draw(
+            p,
+            &label,
+            cx - text.width(&label, font) / 2.0,
+            cy + font * 0.36,
+            font,
+            if is_today {
+                Color::WHITE
+            } else if weekend {
+                tok.faint
+            } else {
+                tok.text
+            },
+        );
+    }
+}
+
+/// Context menu overlay: acrylic, shadow, checkmarks, shortcuts.
+fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTokens) {
+    let Some(menu) = &shell.context_menu else { return };
+    let r = menu.rect;
+    let pal = palette(&shell.theme);
+    p.shadow(r, 16.0, Point::new(0.0, 8.0), 24.0, Color::BLACK.with_alpha(110));
+    os::draw_acrylic(p, r, 14.0, tok, true);
+    // Opaque enough to read on any wallpaper.
+    p.rounded_rect(r, 14.0, pal.panel.with_alpha(238));
+    p.border(r, 14.0, 1.0, tok.stroke_strong);
+    let row_h = menu_row_h();
+    for (item, (y, h)) in menu.items.iter().zip(desktop::menu_rows(&menu.items, r.y(), row_h)) {
+        if item.separator {
+            p.line(
+                Point::new(r.x() + 14.0, y + h / 2.0),
+                Point::new(r.right() - 14.0, y + h / 2.0),
+                1.0,
+                tok.stroke,
+            );
+            continue;
+        }
+        let row = Rect::new(r.x() + 6.0, y, r.width() - 12.0, h);
+        if row.contains(shell.hover) {
+            p.rounded_rect(row, 9.0, if item.danger { Color::rgb(0xdc, 0x26, 0x26).with_alpha(36) } else { tok.hover });
+        }
+        if item.checked {
+            // Check mark drawn with two strokes (no glyph font).
+            let c = Point::new(r.x() + 22.0, y + h / 2.0);
+            p.line(Point::new(c.x - 5.0, c.y), Point::new(c.x - 1.0, c.y + 4.0), 2.0, tok.accent);
+            p.line(Point::new(c.x - 1.0, c.y + 4.0), Point::new(c.x + 6.0, c.y - 5.0), 2.0, tok.accent);
+        }
+        let ink = if item.danger { Color::rgb(0xdc, 0x26, 0x26) } else { pal.text };
+        let label = text.fit(&item.label, 14.0, r.width() - 110.0);
+        text.draw(p, &label, r.x() + 40.0, y + h / 2.0 + 5.0, 14.0, ink);
+        if !item.shortcut.is_empty() {
+            text.draw(
+                p,
+                item.shortcut,
+                r.right() - 16.0 - text.width(item.shortcut, 12.0),
+                y + h / 2.0 + 4.0,
+                12.0,
+                pal.muted,
+            );
+        }
+    }
+}
+
+/// Taskbar hover tooltip (pinned apps, tray, workspaces, clock…).
+fn draw_taskbar_tooltip(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok: &os::OsTokens) {
+    if shell.context_menu.is_some() {
+        return;
+    }
+    let bh = bar_h(shell);
+    let pt = shell.hover;
+    if pt.y < h - bh {
+        return;
+    }
+    let mut label: Option<String> = None;
+    let mut anchor_x = pt.x;
+    if start_rect(h, bh).contains(pt) {
+        label = Some("Start".into());
+        anchor_x = start_rect(h, bh).center().x;
+    } else if search_rect(h, bh).contains(pt) {
+        label = Some("Search apps, settings and files".into());
+        anchor_x = search_rect(h, bh).center().x;
+    } else if clock_rect(w, h, bh).contains(pt) {
+        let (_, date) = now_clock(shell);
+        label = Some(format!("{date} · Calendar"));
+        anchor_x = clock_rect(w, h, bh).center().x;
+    } else if status_rect(w, h, bh).contains(pt) {
+        label = Some(match &shell.sys.battery {
+            Some(b) => format!("Quick settings · {b}"),
+            None => "Quick settings".into(),
+        });
+        anchor_x = status_rect(w, h, bh).center().x;
+    } else {
+        for (i, name) in ["Notifications", "Clipboard", "Calculator", "Screenshot"].iter().enumerate() {
+            if tray_rect(i, w, h, bh).contains(pt) {
+                label = Some(name.to_string());
+                anchor_x = tray_rect(i, w, h, bh).center().x;
+            }
+        }
+        for (i, (name, _)) in shell.config.pinned.iter().enumerate() {
+            let r = pinned_rect(i, h, bh);
+            if r.contains(pt) {
+                let running = shell.launched.iter().any(|n| n == name);
+                label = Some(if running { format!("{name} · running") } else { name.clone() });
+                anchor_x = r.center().x;
+            }
+        }
+        for i in 0..shell.workspaces.count() {
+            let r = workspace_chip_rect(i, w, h, bh, shell.workspaces.count());
+            if r.contains(pt) {
+                label = Some(format!("Workspace {}", i + 1));
+                anchor_x = r.center().x;
+            }
+        }
+    }
+    let Some(label) = label else { return };
+    let tw = text.width(&label, 13.0) + 24.0;
+    let x = (anchor_x - tw / 2.0).clamp(8.0, (w - tw - 8.0).max(8.0));
+    let r = Rect::new(x, h - bh - 44.0, tw, 34.0);
+    p.shadow(r, 10.0, Point::new(0.0, 4.0), 12.0, Color::BLACK.with_alpha(90));
+    os::draw_acrylic(p, r, 10.0, tok, true);
+    let pal = palette(&shell.theme);
+    p.rounded_rect(r, 10.0, pal.panel.with_alpha(242));
+    p.border(r, 10.0, 1.0, tok.stroke_strong);
+    text.draw(p, &label, r.x() + 12.0, r.center().y + 4.5, 13.0, pal.text);
 }
 
 /// Acrylic taskbar: Start, search, pinned/running icons,
@@ -2019,6 +2598,7 @@ fn panel_title(view: View) -> &'static str {
         View::Clipboard => "Clipboard",
         View::Calculator => "Calculator",
         View::Quick => "Quick Settings",
+        View::Calendar => "Calendar",
         View::Desktop => "",
     }
 }
@@ -2735,9 +3315,45 @@ fn panel_subtitle(view: View) -> &'static str {
         View::Clipboard => "Clipboard history",
         View::Calculator => "Standard calculator",
         View::Quick => "Quick settings",
+        View::Calendar => "Month, today and notifications",
         View::Launcher => "Start",
         View::Desktop => "",
     }
+}
+fn cal_nav_rects(body: Rect) -> (Rect, Rect, Rect) {
+    let left_w = (body.width() * 0.58).min(560.0);
+    let right = body.x() + left_w - 22.0;
+    (
+        Rect::new(right - 176.0, body.y() + 16.0, 40.0, 36.0),
+        Rect::new(right - 128.0, body.y() + 16.0, 80.0, 36.0),
+        Rect::new(right - 40.0, body.y() + 16.0, 40.0, 36.0),
+    )
+}
+fn cal_grid_area(body: Rect) -> Rect {
+    let left_w = (body.width() * 0.58).min(560.0);
+    Rect::new(body.x() + 18.0, body.y() + 66.0, left_w - 36.0, body.height() - 86.0)
+}
+fn cal_open_app_rect(body: Rect) -> Rect {
+    let left_w = (body.width() * 0.58).min(560.0);
+    let ax = body.x() + left_w + 16.0;
+    Rect::new(ax + 20.0, body.bottom() - 96.0, 190.0, 42.0)
+}
+fn cal_day_at(shell: &Shell, body: Rect, pt: Point) -> Option<u32> {
+    let area = cal_grid_area(body);
+    if !area.contains(pt) {
+        return None;
+    }
+    let cw = area.width() / 7.0;
+    let ch = (area.height() - 20.0) / 6.0;
+    let col = ((pt.x - area.x()) / cw) as usize;
+    let row = ((pt.y - area.y() - 20.0) / ch) as i32;
+    if col > 6 || !(0..6).contains(&row) {
+        return None;
+    }
+    desktop::month_grid(shell.cal_year, shell.cal_month)
+        .get(row as usize * 7 + col)
+        .copied()
+        .flatten()
 }
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = palette(&shell.theme);
@@ -3751,6 +4367,108 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 fg_a(shell, 165),
             );
         }
+        View::Calendar => {
+            let (ty, tmo, td, ..) = civil_from_unix(unix_now(), tz_offset());
+            let left_w = (body.width() * 0.58).min(560.0);
+            let card = Rect::new(body.x(), body.y(), left_w, body.height());
+            p.rounded_rect(card, 16.0, pal.card);
+            p.border(card, 16.0, 1.0, pal.border);
+            let title = format!(
+                "{} {}",
+                desktop::MONTH_NAMES[(shell.cal_month - 1) as usize],
+                shell.cal_year
+            );
+            text.draw_bold(p, &title, card.x() + 22.0, card.y() + 40.0, 24.0, pal.text);
+            let (prev, today_btn, next) = cal_nav_rects(body);
+            for (label, r) in [("<", prev), ("Today", today_btn), (">", next)] {
+                p.rounded_rect(r, 10.0, if r.contains(shell.hover) { pal.card_hover } else { pal.panel });
+                p.border(r, 10.0, 1.0, pal.border);
+                text.draw(
+                    p,
+                    label,
+                    r.center().x - text.width(label, 14.0) / 2.0,
+                    r.center().y + 5.0,
+                    14.0,
+                    pal.text,
+                );
+            }
+            let today = if shell.cal_year == ty && shell.cal_month == tmo {
+                Some(td)
+            } else {
+                None
+            };
+            draw_month_grid(
+                text,
+                p,
+                cal_grid_area(body),
+                shell.cal_year,
+                shell.cal_month,
+                today,
+                Some(shell.cal_day),
+                &tok,
+                16.0,
+            );
+            // Right: selected day + agenda from notifications.
+            let ax = card.right() + 16.0;
+            let agenda = Rect::new(ax, body.y(), body.right() - ax, body.height());
+            p.rounded_rect(agenda, 16.0, pal.card);
+            p.border(agenda, 16.0, 1.0, pal.border);
+            let wd = desktop::weekday(shell.cal_year, shell.cal_month, shell.cal_day);
+            const WD_FULL: [&str; 7] = [
+                "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+            ];
+            text.draw_bold(
+                p,
+                &format!("{} {}", WD_FULL[wd], shell.cal_day),
+                agenda.x() + 20.0,
+                agenda.y() + 40.0,
+                22.0,
+                pal.text,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "{} {}",
+                    desktop::MONTH_NAMES[(shell.cal_month - 1) as usize],
+                    shell.cal_year
+                ),
+                agenda.x() + 20.0,
+                agenda.y() + 66.0,
+                14.0,
+                pal.muted,
+            );
+            text.draw_bold(p, "Notifications", agenda.x() + 20.0, agenda.y() + 104.0, 14.0, pal.text);
+            let items: Vec<_> = shell.notifications.items().iter().rev().take(5).collect();
+            if items.is_empty() {
+                text.draw(p, "Nothing new. You're all caught up.", agenda.x() + 20.0, agenda.y() + 132.0, 13.5, pal.muted);
+            }
+            for (i, n) in items.iter().enumerate() {
+                let row = Rect::new(agenda.x() + 14.0, agenda.y() + 118.0 + i as f32 * 58.0, agenda.width() - 28.0, 50.0);
+                p.rounded_rect(row, 12.0, pal.panel);
+                p.border(row, 12.0, 1.0, pal.border);
+                p.rounded_rect(Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0), 2.5, tok.accent);
+                text.draw_bold(p, &text.fit(&n.title, 13.5, row.width() - 36.0), row.x() + 16.0, row.y() + 22.0, 13.5, pal.text);
+                text.draw(p, &text.fit(&format!("{} · {}", n.app, n.body), 12.0, row.width() - 36.0), row.x() + 16.0, row.y() + 40.0, 12.0, pal.muted);
+            }
+            let open_btn = cal_open_app_rect(body);
+            p.rounded_rect(open_btn, 11.0, tok.accent);
+            text.draw(
+                p,
+                "Open Calendar app",
+                open_btn.center().x - text.width("Open Calendar app", 14.0) / 2.0,
+                open_btn.center().y + 5.0,
+                14.0,
+                Color::WHITE,
+            );
+            text.draw(
+                p,
+                "Events live in the Calendar app; no account is read here.",
+                agenda.x() + 20.0,
+                agenda.bottom() - 14.0,
+                11.5,
+                pal.faint,
+            );
+        }
         View::Desktop => {}
     }
 }
@@ -4469,6 +5187,236 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+fn open_path(shell: &mut Shell, path: &std::path::Path, name: &str) {
+    let spawned = if path.is_dir() {
+        let files = resolve_launch_program("crabbyfiles", exe_dir().as_deref());
+        Command::new(&files)
+            .arg(path)
+            .spawn()
+            .or_else(|_| Command::new(opener_program()).arg(path).spawn())
+    } else {
+        Command::new(opener_program()).arg(path).spawn()
+    };
+    shell.status = match spawned {
+        Ok(_) => format!("Opened {name}"),
+        Err(e) => format!("Could not open {name}: {e}"),
+    };
+}
+
+fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
+    if let Some(mode) = SortMode::from_id(id) {
+        shell.desktop_sort = mode;
+        shell.refresh_desktop();
+        shell.status = mode.label().to_string();
+        return;
+    }
+    match id {
+        "refresh" => {
+            shell.refresh_desktop();
+            shell.refresh_sys();
+            shell.status = format!("Desktop refreshed · {} item(s)", shell.desktop_entries.len());
+        }
+        "widgets" => {
+            shell.widgets_on = !shell.widgets_on;
+            shell.status = if shell.widgets_on { "Widgets shown" } else { "Widgets hidden" }.into();
+        }
+        "new_folder" | "new_text" => {
+            let dir = desktop::desktop_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let existing: Vec<String> = shell
+                .desktop_entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            let (base, ext) = if id == "new_folder" {
+                ("New folder", "")
+            } else {
+                ("Untitled", ".txt")
+            };
+            let name = desktop::unique_new_name(&existing, base, ext);
+            let path = dir.join(&name);
+            let result = if id == "new_folder" {
+                std::fs::create_dir(&path)
+            } else {
+                std::fs::write(&path, "")
+            };
+            match result {
+                Ok(()) => {
+                    shell.refresh_desktop();
+                    if let Some(i) = shell.desktop_entries.iter().position(|e| e.name == name) {
+                        shell.desktop_selected = Some(DesktopSel::File(i));
+                    }
+                    shell.status = format!("Created {name}");
+                }
+                Err(e) => shell.status = format!("Could not create {name}: {e}"),
+            }
+        }
+        "personalize" => {
+            shell.category = Category::Personalization;
+            shell.view = View::Control;
+        }
+        "display" => {
+            shell.category = Category::Display;
+            shell.view = View::Control;
+        }
+        "time_settings" => {
+            shell.category = Category::TimeLanguage;
+            shell.view = View::Control;
+        }
+        "settings" => shell.view = View::Control,
+        "power" => {
+            shell.category = Category::Power;
+            shell.view = View::Control;
+        }
+        "open_files" => {
+            let dir = desktop::desktop_dir();
+            open_path(shell, &dir, "Desktop");
+        }
+        "launcher" | "search" => shell.view = View::Launcher,
+        "tasks" => {
+            shell.view = View::Tasks;
+            shell.refresh_procs();
+        }
+        "calendar" => shell.view = View::Calendar,
+        "notifications" => shell.launch("Notifications", "@notifications"),
+        "quick" => shell.view = View::Quick,
+        "open" => match target {
+            CtxTarget::Suite(i) => shell.open_suite_icon(i),
+            CtxTarget::File(i) => shell.open_entry(i),
+            CtxTarget::Pinned(i) => {
+                if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
+                    shell.launch(&name, &exec);
+                }
+            }
+            _ => {}
+        },
+        "pin" => match target {
+            CtxTarget::Suite(i) => {
+                let (name, id) = DESKTOP_ICONS[i];
+                let exec = suite_app_by_id(id).map(|a| a.exec).unwrap_or(id).to_string();
+                shell.pin_app(name, &exec);
+            }
+            CtxTarget::File(i) => {
+                if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    let parsed = std::fs::read_to_string(&entry.path)
+                        .ok()
+                        .and_then(|t| parse_desktop(&t));
+                    match parsed {
+                        Some(app) => shell.pin_app(&app.name.clone(), &app.exec.clone()),
+                        None => shell.status = "Only app launchers can be pinned".into(),
+                    }
+                }
+            }
+            _ => {}
+        },
+        "unpin" => {
+            let exec = match target {
+                CtxTarget::Pinned(i) => shell.config.pinned.get(i).map(|(_, e)| e.clone()),
+                CtxTarget::Suite(i) => {
+                    let (_, id) = DESKTOP_ICONS[i];
+                    Some(suite_app_by_id(id).map(|a| a.exec).unwrap_or(id).to_string())
+                }
+                _ => None,
+            };
+            if let Some(exec) = exec {
+                shell.config.pinned.retain(|(_, e)| e != &exec);
+                shell.save_config();
+                shell.status = "Unpinned from taskbar".into();
+            }
+        }
+        "open_parent" => {
+            if let CtxTarget::File(i) = target {
+                if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    if let Some(parent) = entry.path.parent() {
+                        open_path(shell, parent, "containing folder");
+                    }
+                }
+            }
+        }
+        "copy_path" => {
+            if let CtxTarget::File(i) = target {
+                if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    let path = entry.path.display().to_string();
+                    shell.pending_clipboard_set = Some(path.clone());
+                    shell.clipboard.push(&path);
+                    shell.persist_clipboard();
+                    shell.status = format!("Copied path of {}", entry.name);
+                }
+            }
+        }
+        "properties" => {
+            if let CtxTarget::File(i) = target {
+                if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    let when = if entry.modified > 0 {
+                        format!(" · modified {}", format_date(entry.modified, tz_offset()))
+                    } else {
+                        String::new()
+                    };
+                    shell.status = format!("{} — {}{}", entry.name, entry.detail_label(), when);
+                }
+            }
+        }
+        "trash" => {
+            if let CtxTarget::File(i) = target {
+                if let Some(entry) = shell.desktop_entries.get(i).cloned() {
+                    match desktop::move_to_trash(&entry.path, unix_now(), tz_offset()) {
+                        Ok(_) => {
+                            shell.desktop_selected = None;
+                            shell.refresh_desktop();
+                            shell.status = format!("Moved {} to Trash", entry.name);
+                        }
+                        Err(e) => shell.status = format!("Could not trash {}: {e}", entry.name),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Right-click: context menus on desktop icons/files, empty
+/// desktop, pinned apps, Start and the clock. Previously
+/// right-click was ignored entirely.
+fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
+    if shell.pending_confirm.is_some() {
+        return;
+    }
+    let pt = Point::new(x, y);
+    let bh = bar_h(shell);
+    if pt.y >= h - bh {
+        for (i, _) in shell.config.pinned.clone().iter().enumerate() {
+            if pinned_rect(i, h, bh).contains(pt) {
+                shell.open_context_menu(CtxTarget::Pinned(i), x, y - 8.0, w, h);
+                return;
+            }
+        }
+        if clock_rect(w, h, bh).contains(pt) || status_rect(w, h, bh).contains(pt) {
+            shell.open_context_menu(CtxTarget::Clock, x, y - 8.0, w, h);
+        } else {
+            shell.open_context_menu(CtxTarget::Start, x, y - 8.0, w, h);
+        }
+        return;
+    }
+    if shell.view != View::Desktop {
+        shell.context_menu = None;
+        return;
+    }
+    for i in 0..shell.desktop_total() {
+        if desktop_cell_rect(i, h, bh).contains(pt) {
+            if i < DESKTOP_ICONS.len() {
+                shell.desktop_selected = Some(DesktopSel::Suite(i));
+                shell.open_context_menu(CtxTarget::Suite(i), x, y, w, h);
+            } else {
+                let fi = i - DESKTOP_ICONS.len();
+                shell.desktop_selected = Some(DesktopSel::File(fi));
+                shell.open_context_menu(CtxTarget::File(fi), x, y, w, h);
+            }
+            return;
+        }
+    }
+    shell.open_context_menu(CtxTarget::EmptyDesktop, x, y, w, h);
+}
+
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if shell.pending_confirm.is_some() {
@@ -4482,6 +5430,23 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     let bh = bar_h(shell);
+    if shell.context_menu.is_some() {
+        let menu = shell.context_menu.take().unwrap();
+        if menu.rect.contains(pt) {
+            for (item, (ry, rh)) in menu
+                .items
+                .iter()
+                .zip(desktop::menu_rows(&menu.items, menu.rect.y(), menu_row_h()))
+            {
+                if !item.separator && pt.y >= ry && pt.y < ry + rh {
+                    let id = item.id;
+                    execute_menu(shell, id, menu.target.clone());
+                    break;
+                }
+            }
+        }
+        return;
+    }
     // Toast: action buttons invoke, body click = default action
     // (or dismiss when the sender offered none).
     if let Some((id, since)) = shell.toast {
@@ -4581,7 +5546,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         shell.view = View::Desktop;
         return;
     }
-    if status_rect(w, h, bh).contains(pt) || clock_rect(w, h, bh).contains(pt) {
+    if clock_rect(w, h, bh).contains(pt) {
+        shell.view = if shell.view == View::Calendar {
+            View::Desktop
+        } else {
+            View::Calendar
+        };
+        return;
+    }
+    if status_rect(w, h, bh).contains(pt) {
         shell.view = if shell.view == View::Quick {
             View::Desktop
         } else {
@@ -4622,19 +5595,50 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if shell.view == View::Desktop {
-        if let Some(card) = desktop_widgets_rect(w, h, bh) {
-            if card.contains(pt) {
-                shell.launch("Widgets", "crabby-widgets");
+        if shell.widgets_on {
+            for (id, card) in widget_cards(w, h, bh, shell.toast.is_some()) {
+                if card.contains(pt) {
+                    match id {
+                        "clock" | "calendar" => shell.view = View::Calendar,
+                        "system" => {
+                            shell.view = View::Tasks;
+                            shell.refresh_procs();
+                        }
+                        _ => shell.launch("Notifications", "@notifications"),
+                    }
+                    return;
+                }
+            }
+        }
+        for i in 0..shell.desktop_total() {
+            if desktop_cell_rect(i, h, bh).contains(pt) {
+                let target = if i < DESKTOP_ICONS.len() {
+                    format!("suite:{i}")
+                } else {
+                    format!("file:{}", shell.desktop_entries[i - DESKTOP_ICONS.len()].path.display())
+                };
+                let now = Instant::now();
+                let double = shell
+                    .last_desktop_click
+                    .as_ref()
+                    .is_some_and(|(t, id)| {
+                        id == &target && now.duration_since(*t) <= Duration::from_millis(450)
+                    });
+                if i < DESKTOP_ICONS.len() {
+                    shell.desktop_selected = Some(DesktopSel::Suite(i));
+                } else {
+                    shell.desktop_selected = Some(DesktopSel::File(i - DESKTOP_ICONS.len()));
+                }
+                if double {
+                    shell.last_desktop_click = None;
+                    shell.open_selected_desktop();
+                } else {
+                    shell.last_desktop_click = Some((now, target));
+                }
                 return;
             }
         }
-        for (i, (name, id)) in DESKTOP_ICONS.iter().enumerate() {
-            if desktop_icon_rect(i).contains(pt) {
-                let exec = suite_app_by_id(id).map(|a| a.exec).unwrap_or(id);
-                shell.launch(name, exec);
-                return;
-            }
-        }
+        shell.desktop_selected = None;
         return;
     }
     if shell.view == View::Launcher {
@@ -5049,6 +6053,29 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 }
             }
         }
+        View::Calendar => {
+            let (prev, today_btn, next) = cal_nav_rects(body);
+            if prev.contains(pt) {
+                let (y, m) = desktop::shift_month(shell.cal_year, shell.cal_month, -1);
+                shell.cal_year = y;
+                shell.cal_month = m;
+                shell.cal_day = shell.cal_day.min(desktop::days_in_month(y, m));
+            } else if next.contains(pt) {
+                let (y, m) = desktop::shift_month(shell.cal_year, shell.cal_month, 1);
+                shell.cal_year = y;
+                shell.cal_month = m;
+                shell.cal_day = shell.cal_day.min(desktop::days_in_month(y, m));
+            } else if today_btn.contains(pt) {
+                let (y, mo, d, ..) = civil_from_unix(unix_now(), tz_offset());
+                shell.cal_year = y;
+                shell.cal_month = mo;
+                shell.cal_day = d;
+            } else if cal_open_app_rect(body).contains(pt) {
+                shell.launch("Calendar", "crabby-calendar");
+            } else if let Some(day) = cal_day_at(shell, body, pt) {
+                shell.cal_day = day;
+            }
+        }
         View::Desktop => {}
     }
 }
@@ -5294,6 +6321,7 @@ fn view_from_name(name: &str) -> Option<View> {
         "clipboard" => View::Clipboard,
         "calculator" => View::Calculator,
         "quick" => View::Quick,
+        "calendar" => View::Calendar,
         "desktop" => View::Desktop,
         _ => return None,
     })
@@ -5418,10 +6446,12 @@ fn main() {
         shell.notifications.upsert(toast);
         // Toast overlays the desktop in QA renders; panel/Start
         // screenshots stay clean so chrome is inspectable.
-        if matches!(
-            std::env::var("CRABBY_SHELL_VIEW").as_deref(),
-            Err(_) | Ok("desktop") | Ok("alttab")
-        ) {
+        if std::env::var("CRABBY_SHELL_TOAST").as_deref() != Ok("0")
+            && matches!(
+                std::env::var("CRABBY_SHELL_VIEW").as_deref(),
+                Err(_) | Ok("desktop") | Ok("alttab")
+            )
+        {
             shell.toast = Some((900, Instant::now()));
         }
     }
@@ -5480,6 +6510,12 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut shell, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Right,
+                ..
+            }) => right_click(&mut shell, x as f32, y as f32, w as f32, h as f32),
             Some(Event::PasteText(s)) => {
                 if shell.clipboard.push(&s) {
                     shell.persist_clipboard();
@@ -5541,6 +6577,53 @@ fn main() {
                 Key::Char(c @ '1'..='9') if modifiers.ctrl && modifiers.alt => {
                     shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
+                }
+                Key::Escape if shell.context_menu.is_some() => shell.context_menu = None,
+                Key::F(5) if shell.view == View::Desktop => {
+                    shell.refresh_desktop();
+                    shell.refresh_sys();
+                    shell.status = "Desktop refreshed".into();
+                }
+                Key::Enter if shell.view == View::Desktop => shell.open_selected_desktop(),
+                Key::Delete if shell.view == View::Desktop => {
+                    if let Some(DesktopSel::File(i)) = shell.desktop_selected {
+                        execute_menu(&mut shell, "trash", CtxTarget::File(i));
+                    }
+                }
+                Key::Left | Key::Right | Key::Up | Key::Down
+                    if shell.view == View::Desktop && shell.context_menu.is_none() =>
+                {
+                    let rows = desktop_rows(h as f32, bar_h(&shell)) as i32;
+                    let cur = match shell.desktop_selected {
+                        Some(DesktopSel::Suite(i)) => i as i32,
+                        Some(DesktopSel::File(i)) => (DESKTOP_ICONS.len() + i) as i32,
+                        None => 0,
+                    };
+                    let delta = match key {
+                        Key::Down => 1,
+                        Key::Up => -1,
+                        Key::Right => rows,
+                        _ => -rows,
+                    };
+                    let total = shell.desktop_total() as i32;
+                    if total > 0 {
+                        let next = (cur + delta).clamp(0, total - 1) as usize;
+                        shell.desktop_selected = Some(if next < DESKTOP_ICONS.len() {
+                            DesktopSel::Suite(next)
+                        } else {
+                            DesktopSel::File(next - DESKTOP_ICONS.len())
+                        });
+                    }
+                }
+                Key::PageDown if shell.view == View::Calendar => {
+                    let (y, m) = desktop::shift_month(shell.cal_year, shell.cal_month, 1);
+                    shell.cal_year = y;
+                    shell.cal_month = m;
+                }
+                Key::PageUp if shell.view == View::Calendar => {
+                    let (y, m) = desktop::shift_month(shell.cal_year, shell.cal_month, -1);
+                    shell.cal_year = y;
+                    shell.cal_month = m;
                 }
                 Key::Escape if shell.view == View::Control && !shell.settings_query.is_empty() => {
                     shell.settings_query.clear();
@@ -5754,6 +6837,13 @@ fn main() {
             });
             dirty = true;
         }
+        if shell.view == View::Desktop
+            && shell.last_desktop_refresh.elapsed() > Duration::from_secs(5)
+        {
+            shell.refresh_desktop();
+            shell.refresh_sys();
+            dirty = true;
+        }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
             shell.refresh_procs();
             dirty = true;
@@ -5809,20 +6899,34 @@ mod layout_tests {
     }
 
     #[test]
-    fn desktop_widgets_card_never_overlaps_taskbar_or_status() {
-        for (w, h, bh) in [
-            (1280.0, 800.0, 56.0),
-            (900.0, 600.0, 56.0),
-            (640.0, 420.0, 48.0),
-        ] {
-            let card = desktop_widgets_rect(w, h, bh).expect("card fits");
-            assert!(card.x() >= 0.0 && card.right() <= w);
-            assert!(card.y() >= 176.0, "below the clock block");
-            assert!(card.bottom() <= h - bh - 44.0, "clear of status + taskbar");
+    fn widget_stack_never_overlaps_taskbar_or_icons() {
+        for (w, h, bh) in [(1280.0, 800.0, 56.0), (1440.0, 900.0, 56.0)] {
+            let cards = widget_cards(w, h, bh, false);
+            assert_eq!(cards.len(), 4, "all four widgets fit at {w}x{h}");
+            for win in cards.windows(2) {
+                assert!(win[0].1.bottom() <= win[1].1.y(), "widget cards overlap");
+            }
+            assert!(cards.last().unwrap().1.bottom() <= h - bh - 8.0);
+            assert!(cards[0].1.x() > desktop_cell_rect(6, h, bh).right());
         }
-        // Too short / too narrow: no card rather than an overlap.
-        assert!(desktop_widgets_rect(1280.0, 340.0, 56.0).is_none());
-        assert!(desktop_widgets_rect(220.0, 800.0, 56.0).is_none());
+        // Toast pushes the stack down; narrow screens drop it.
+        let with_toast = widget_cards(1280.0, 800.0, 56.0, true);
+        assert!(with_toast[0].1.y() >= 140.0);
+        assert!(widget_cards(700.0, 800.0, 56.0, false).is_empty());
+        // Desktop grid wraps column-major and stays above the bar.
+        let rows = desktop_rows(800.0, 56.0);
+        assert!(rows >= 6);
+        assert_eq!(desktop_cell_rect(rows, 800.0, 56.0).y(), desktop_cell_rect(0, 800.0, 56.0).y());
+        assert!(desktop_cell_rect(rows, 800.0, 56.0).x() > desktop_cell_rect(0, 800.0, 56.0).x());
+        for i in 0..24 {
+            assert!(desktop_cell_rect(i, 800.0, 56.0).bottom() <= 800.0 - 56.0);
+        }
+        // Context menu rows are ordered and non-overlapping.
+        let items = desktop::empty_desktop_menu(SortMode::Name, true);
+        let rows = desktop::menu_rows(&items, 100.0, menu_row_h());
+        for win in rows.windows(2) {
+            assert!(win[0].0 + win[0].1 <= win[1].0 + 0.1);
+        }
     }
 
     #[test]
@@ -5844,10 +6948,10 @@ mod layout_tests {
         assert!(clock_rect(w, h, bh).right() <= show_desktop_rect(w, h, bh).x() + 1.0);
         // Desktop icons form a non-overlapping column above the bar.
         for i in 0..DESKTOP_ICONS.len() {
-            let r = desktop_icon_rect(i);
+            let r = desktop_cell_rect(i, h, bh);
             assert!(r.bottom() <= h - bh, "desktop icon {i} under taskbar");
             if i > 0 {
-                assert!(desktop_icon_rect(i - 1).bottom() <= r.y());
+                assert!(desktop_cell_rect(i - 1, h, bh).bottom() <= r.y());
             }
         }
         // Start menu sits above the taskbar; panes do not overlap.
@@ -5869,6 +6973,7 @@ mod layout_tests {
     fn view_names_roundtrip_for_desktop_entries() {
         assert_eq!(view_from_name("control"), Some(View::Control));
         assert_eq!(view_from_name("suite"), Some(View::Utilities));
+        assert_eq!(view_from_name("calendar"), Some(View::Calendar));
         assert_eq!(view_from_name("nope"), None);
     }
 

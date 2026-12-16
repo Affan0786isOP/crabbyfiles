@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**632 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**644 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
 
 ## Index
 
@@ -64,7 +64,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qacontactsheets) — 4 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 54 shots. Settings / Control Center categories and confirmations
-- [shell/desktop-taskbar](#shelldesktoptaskbar) — 20 shots. Desktop, taskbar, tray, utilities and toasts
+- [shell/calendar](#shellcalendar) — 3 shots. Shell calendar flyout (Light/Dark/Glass)
+- [shell/desktop-taskbar](#shelldesktoptaskbar) — 29 shots. Desktop entries, widget stack, context menus, taskbar, tray, utilities and toasts
 - [shell/launcher](#shelllauncher) — 16 shots. Start/launcher (Windows, Linux and Crabby styles) and suite tiles
 - [shell/login-lock](#shellloginlock) — 48 shots. Login greeter and lock screen (preview)
 - [shell/notifications](#shellnotifications) — 10 shots. Notification center
@@ -1757,6 +1758,33 @@ Desktop, taskbar, tray, utilities and toasts
 
 ### toast-crop.png
 <img src="shell/desktop-taskbar/toast-crop.png" width="720" alt="toast-crop.png">
+
+
+<img src="shell/desktop-taskbar/clock-menu-dark.png" width="720" alt="clock-menu-dark.png">
+
+<img src="shell/desktop-taskbar/desktop-context-menu-dark.png" width="720" alt="desktop-context-menu-dark.png">
+
+<img src="shell/desktop-taskbar/desktop-context-menu-glass.png" width="720" alt="desktop-context-menu-glass.png">
+
+<img src="shell/desktop-taskbar/desktop-context-menu-light.png" width="720" alt="desktop-context-menu-light.png">
+
+<img src="shell/desktop-taskbar/desktop-entry-menu-dark.png" width="720" alt="desktop-entry-menu-dark.png">
+
+<img src="shell/desktop-taskbar/desktop-widgets-dark.png" width="720" alt="desktop-widgets-dark.png">
+
+<img src="shell/desktop-taskbar/desktop-widgets-glass.png" width="720" alt="desktop-widgets-glass.png">
+
+<img src="shell/desktop-taskbar/desktop-widgets-light.png" width="720" alt="desktop-widgets-light.png">
+
+<img src="shell/desktop-taskbar/taskbar-tooltip-dark.png" width="720" alt="taskbar-tooltip-dark.png">
+
+## shell/calendar
+
+<img src="shell/calendar/calendar-light.png" width="720" alt="calendar-light.png">
+
+<img src="shell/calendar/calendar-dark.png" width="720" alt="calendar-dark.png">
+
+<img src="shell/calendar/calendar-glass.png" width="720" alt="calendar-glass.png">
 
 ## shell/launcher
 
