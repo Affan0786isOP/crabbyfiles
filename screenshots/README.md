@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**632 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**650 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
 
 ## Index
 
@@ -72,6 +72,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [shell/search](#shellsearch) — 3 shots. Shell search overlay
 - [shell/widgets](#shellwidgets) — 28 shots. Desktop widgets board and configuration
 - [shell/window-management](#shellwindowmanagement) — 27 shots. Window tiling, overview, Alt-Tab and snap
+- [system/first-boot](#systemfirstboot) — 18 shots. First-boot OOBE wizard, all 6 steps (Light/Dark/Glass)
 - [system/disk-management](#systemdiskmanagement) — 3 shots. Disk Management with kernel health signals (Light/Dark/Glass)
 - [system/security](#systemsecurity) — 3 shots. Security Center with kernel-hardening check (Light/Dark/Glass)
 - [system/task-manager](#systemtaskmanager) — 3 shots. Task Manager with PSI stall + per-process I/O (Light/Dark/Glass)
@@ -2247,3 +2248,61 @@ Task Manager: Linux PSI stall pressure (cpu/mem/io avg10) in the System card, pe
 
 ### task-manager-pressure-io-light.png
 <img src="system/task-manager/task-manager-pressure-io-light.png" width="720" alt="task-manager-pressure-io-light.png">
+
+## system/first-boot
+
+First-boot (OOBE) wizard for Crabby Linux: welcome, appearance, default apps, privacy (telemetry locked off, agent access deny-by-default), updates, done. Runs once per home; prototype dry-run, no disk writes.
+
+### first-boot-appearance-dark.png
+<img src="system/first-boot/first-boot-appearance-dark.png" width="720" alt="first-boot-appearance-dark.png">
+
+### first-boot-appearance-glass.png
+<img src="system/first-boot/first-boot-appearance-glass.png" width="720" alt="first-boot-appearance-glass.png">
+
+### first-boot-appearance-light.png
+<img src="system/first-boot/first-boot-appearance-light.png" width="720" alt="first-boot-appearance-light.png">
+
+### first-boot-defaults-dark.png
+<img src="system/first-boot/first-boot-defaults-dark.png" width="720" alt="first-boot-defaults-dark.png">
+
+### first-boot-defaults-glass.png
+<img src="system/first-boot/first-boot-defaults-glass.png" width="720" alt="first-boot-defaults-glass.png">
+
+### first-boot-defaults-light.png
+<img src="system/first-boot/first-boot-defaults-light.png" width="720" alt="first-boot-defaults-light.png">
+
+### first-boot-done-dark.png
+<img src="system/first-boot/first-boot-done-dark.png" width="720" alt="first-boot-done-dark.png">
+
+### first-boot-done-glass.png
+<img src="system/first-boot/first-boot-done-glass.png" width="720" alt="first-boot-done-glass.png">
+
+### first-boot-done-light.png
+<img src="system/first-boot/first-boot-done-light.png" width="720" alt="first-boot-done-light.png">
+
+### first-boot-privacy-dark.png
+<img src="system/first-boot/first-boot-privacy-dark.png" width="720" alt="first-boot-privacy-dark.png">
+
+### first-boot-privacy-glass.png
+<img src="system/first-boot/first-boot-privacy-glass.png" width="720" alt="first-boot-privacy-glass.png">
+
+### first-boot-privacy-light.png
+<img src="system/first-boot/first-boot-privacy-light.png" width="720" alt="first-boot-privacy-light.png">
+
+### first-boot-updates-dark.png
+<img src="system/first-boot/first-boot-updates-dark.png" width="720" alt="first-boot-updates-dark.png">
+
+### first-boot-updates-glass.png
+<img src="system/first-boot/first-boot-updates-glass.png" width="720" alt="first-boot-updates-glass.png">
+
+### first-boot-updates-light.png
+<img src="system/first-boot/first-boot-updates-light.png" width="720" alt="first-boot-updates-light.png">
+
+### first-boot-welcome-dark.png
+<img src="system/first-boot/first-boot-welcome-dark.png" width="720" alt="first-boot-welcome-dark.png">
+
+### first-boot-welcome-glass.png
+<img src="system/first-boot/first-boot-welcome-glass.png" width="720" alt="first-boot-welcome-glass.png">
+
+### first-boot-welcome-light.png
+<img src="system/first-boot/first-boot-welcome-light.png" width="720" alt="first-boot-welcome-light.png">
