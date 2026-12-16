@@ -19,6 +19,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   native launches only; no real Wine/QEMU on this VM, so no real
   guest run is claimed. See `docs/COMPATIBILITY.md`.
 
+### Added / Fixed (morning6 Office GUI wiring, 2026-12-16)
+- **Crabby Office in every catalog**: registered in the shell
+  `SUITE_APPS` launcher registry (Productivity, new briefcase
+  icon), the launcher catalog, shared suite icons
+  (`assets/icons/suite/crabby-office.svg`) and the Store
+  catalog, matching `packaging/suite-apps.tsv`; the checked-in
+  `.desktop` is regenerated from the registry
+  (`Exec=crabby-office %F`).
+- **Office open wiring**: a positional file argument (as
+  `.desktop %F` passes) and `--flag=value` forms now open
+  `.docx/.xlsx/.pptx/.odt/.ods/.odp` read-only; File > Open /
+  Ctrl+O raises an in-window path prompt (no native dialog
+  yet); a failed import shows an in-window error state over
+  the untouched document instead of exiting; imported files
+  carry a READ-ONLY IMPORT badge and Ctrl+S saves a Crabby
+  format copy under the source stem, never the original.
+  No OOXML/ODF writing is claimed. 6 new screenshots
+  (743 -> 749).
+
 ### Added / Fixed (morning5 integration, 2026-12-16)
 - **CI portability fixes**: case-insensitive rename conflicts are
   now detected honestly (no silent overwrite on case-insensitive

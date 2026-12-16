@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**764 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates.
+**770 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk).
 
 ## Index
 
@@ -29,7 +29,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/media](#appsmedia) — 19 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 9 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 18 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 24 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 3 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 9 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
@@ -933,6 +933,24 @@ Apps Office screenshots.
 
 ### office-import-writer-light.png
 <img src="apps/office/office-import-writer-light.png" width="720" alt="office-import-writer-light.png">
+
+### office-open-error-light.png
+<img src="apps/office/office-open-error-light.png" width="720" alt="office-open-error-light.png">
+
+### office-open-prompt-light.png
+<img src="apps/office/office-open-prompt-light.png" width="720" alt="office-open-prompt-light.png">
+
+### office-open-writer-dark.png
+<img src="apps/office/office-open-writer-dark.png" width="720" alt="office-open-writer-dark.png">
+
+### office-open-writer-glass.png
+<img src="apps/office/office-open-writer-glass.png" width="720" alt="office-open-writer-glass.png">
+
+### office-open-writer-light.png
+<img src="apps/office/office-open-writer-light.png" width="720" alt="office-open-writer-light.png">
+
+### office-open-writer-odt-light.png
+<img src="apps/office/office-open-writer-odt-light.png" width="720" alt="office-open-writer-odt-light.png">
 
 ## apps/paint
 
