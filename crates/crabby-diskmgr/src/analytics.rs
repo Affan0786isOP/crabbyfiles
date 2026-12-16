@@ -1,0 +1,483 @@
+//! Disk analytics depth: `/proc/diskstats` I/O rates + history,
+//! `/proc/self/mountinfo` parsing (bind-mount aware), and
+//! sortable/filterable volume rollups. Pure std, read-only: nothing
+//! here mounts, formats, or writes to a device.
+
+use crate::{DiskSnapshot, Usage, Volume};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Fixed-capacity history ring (oldest falls off; flat memory).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingBuffer {
+    cap: usize,
+    buf: VecDeque<f64>,
+}
+impl RingBuffer {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            buf: VecDeque::new(),
+        }
+    }
+    pub fn push(&mut self, v: f64) {
+        if self.buf.len() == self.cap {
+            self.buf.pop_front();
+        }
+        self.buf
+            .push_back(if v.is_finite() { v.max(0.0) } else { 0.0 });
+    }
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    pub fn peak(&self) -> f64 {
+        self.buf.iter().copied().fold(0.0, f64::max)
+    }
+    pub fn values(&self) -> Vec<f64> {
+        self.buf.iter().copied().collect()
+    }
+    pub fn scaled_pct(&self) -> Vec<f32> {
+        let peak = self.peak().max(1.0);
+        self.buf.iter().map(|v| (v / peak * 100.0) as f32).collect()
+    }
+}
+impl Default for RingBuffer {
+    fn default() -> Self {
+        Self::new(60)
+    }
+}
+
+// ---------- /proc/diskstats ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskIo {
+    pub name: String,
+    pub reads: u64,
+    pub sectors_read: u64,
+    pub writes: u64,
+    pub sectors_written: u64,
+    pub io_ms: u64,
+    pub weighted_io_ms: u64,
+}
+impl DiskIo {
+    pub fn read_bytes(&self) -> u64 {
+        self.sectors_read.saturating_mul(512)
+    }
+    pub fn write_bytes(&self) -> u64 {
+        self.sectors_written.saturating_mul(512)
+    }
+    pub fn is_whole_disk(&self) -> bool {
+        let n = &self.name;
+        if n.starts_with("loop") || n.starts_with("ram") || n.starts_with("dm-") {
+            return false;
+        }
+        if n.starts_with("nvme") || n.starts_with("mmcblk") {
+            return !n.contains('p');
+        }
+        !n.chars().last().is_some_and(|c| c.is_ascii_digit())
+    }
+}
+pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 14 {
+            continue;
+        }
+        let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        out.push(DiskIo {
+            name: f[2].to_string(),
+            reads: num(3),
+            sectors_read: num(5),
+            writes: num(7),
+            sectors_written: num(9),
+            io_ms: num(12),
+            weighted_io_ms: num(13),
+        });
+    }
+    out
+}
+pub fn sample_disk_io() -> Vec<DiskIo> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/diskstats")
+            .map(|s| parse_diskstats(&s))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskIoRate {
+    pub name: String,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    pub busy_pct: f32,
+    /// Average queue depth proxy: weighted_io_ms delta / wall ms.
+    pub avg_queue: f32,
+}
+fn rate(now: u64, prev: u64, dt: f64) -> f64 {
+    if now < prev || dt <= 0.0 {
+        0.0
+    } else {
+        (now - prev) as f64 / dt
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IoTracker {
+    prev: HashMap<String, DiskIo>,
+    pub rates: Vec<DiskIoRate>,
+    pub read_history: RingBuffer,
+    pub write_history: RingBuffer,
+    primed: bool,
+}
+impl IoTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn update(&mut self, now: &[DiskIo], dt_secs: f32) {
+        let dt = (dt_secs as f64).max(0.05);
+        self.rates = now
+            .iter()
+            .map(|d| {
+                let p = self.prev.get(&d.name);
+                DiskIoRate {
+                    name: d.name.clone(),
+                    read_bps: p
+                        .map(|p| rate(d.read_bytes(), p.read_bytes(), dt))
+                        .unwrap_or(0.0),
+                    write_bps: p
+                        .map(|p| rate(d.write_bytes(), p.write_bytes(), dt))
+                        .unwrap_or(0.0),
+                    busy_pct: p
+                        .map(|p| (rate(d.io_ms, p.io_ms, dt) / 10.0).min(100.0) as f32)
+                        .unwrap_or(0.0),
+                    avg_queue: p
+                        .map(|p| (rate(d.weighted_io_ms, p.weighted_io_ms, dt) / 1000.0) as f32)
+                        .unwrap_or(0.0),
+                }
+            })
+            .collect();
+        if self.primed {
+            self.read_history.push(self.total_read_bps());
+            self.write_history.push(self.total_write_bps());
+        }
+        self.prev = now.iter().map(|d| (d.name.clone(), d.clone())).collect();
+        self.primed = true;
+    }
+    fn whole(&self) -> impl Iterator<Item = &DiskIoRate> {
+        self.rates.iter().filter(|r| {
+            DiskIo {
+                name: r.name.clone(),
+                ..Default::default()
+            }
+            .is_whole_disk()
+        })
+    }
+    pub fn total_read_bps(&self) -> f64 {
+        self.whole().map(|r| r.read_bps).sum()
+    }
+    pub fn total_write_bps(&self) -> f64 {
+        self.whole().map(|r| r.write_bps).sum()
+    }
+    pub fn rate_for(&self, name: &str) -> Option<&DiskIoRate> {
+        self.rates.iter().find(|r| r.name == name)
+    }
+}
+pub fn human_rate(bps: f64) -> String {
+    const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    let mut v = bps.max(0.0);
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 || v >= 100.0 {
+        format!("{v:.0} {}", UNITS[i])
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+// ---------- /proc/self/mountinfo ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MountInfo {
+    pub mount_id: u32,
+    pub parent_id: u32,
+    pub major_minor: String,
+    pub root: String,
+    pub mount_point: String,
+    pub options: String,
+    pub filesystem: String,
+    pub source: String,
+    pub super_options: String,
+}
+impl MountInfo {
+    /// A bind mount exposes a subdirectory of another mount.
+    pub fn is_bind(&self) -> bool {
+        self.root != "/"
+    }
+}
+/// Parse mountinfo. Optional fields sit between mount options and
+/// the ` - ` separator; paths use octal escapes (`\040` = space).
+pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let h: Vec<&str> = head.split_whitespace().collect();
+        let t: Vec<&str> = tail.split_whitespace().collect();
+        if h.len() < 6 || t.len() < 3 {
+            continue;
+        }
+        out.push(MountInfo {
+            mount_id: h[0].parse().unwrap_or(0),
+            parent_id: h[1].parse().unwrap_or(0),
+            major_minor: h[2].to_string(),
+            root: crate::unescape_mount_field(h[3]),
+            mount_point: crate::unescape_mount_field(h[4]),
+            options: h[5].to_string(),
+            filesystem: t[0].to_string(),
+            source: crate::unescape_mount_field(t[1]),
+            super_options: t[2].to_string(),
+        });
+    }
+    out
+}
+pub fn sample_mountinfo() -> Vec<MountInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .map(|s| parse_mountinfo(&s))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+// ---------- volume rollup / sort / filter ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeSort {
+    UsedPct,
+    Total,
+    Free,
+    MountPoint,
+}
+impl VolumeSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UsedPct => "Used %",
+            Self::Total => "Size",
+            Self::Free => "Free",
+            Self::MountPoint => "Mount",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::UsedPct => Self::Total,
+            Self::Total => Self::Free,
+            Self::Free => Self::MountPoint,
+            Self::MountPoint => Self::UsedPct,
+        }
+    }
+}
+pub fn sort_volumes(vols: &mut [&Volume], key: VolumeSort, descending: bool) {
+    vols.sort_by(|a, b| {
+        let ord = match key {
+            VolumeSort::UsedPct => a
+                .usage
+                .map(|u| u.used_pct())
+                .unwrap_or(-1.0)
+                .partial_cmp(&b.usage.map(|u| u.used_pct()).unwrap_or(-1.0))
+                .unwrap_or(std::cmp::Ordering::Equal),
+            VolumeSort::Total => a
+                .usage
+                .map(|u| u.total_bytes)
+                .unwrap_or(0)
+                .cmp(&b.usage.map(|u| u.total_bytes).unwrap_or(0)),
+            VolumeSort::Free => a
+                .usage
+                .map(|u| u.available_bytes)
+                .unwrap_or(0)
+                .cmp(&b.usage.map(|u| u.available_bytes).unwrap_or(0)),
+            VolumeSort::MountPoint => a.mount_point.cmp(&b.mount_point),
+        }
+        .then_with(|| a.mount_point.cmp(&b.mount_point));
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+pub fn filter_volumes<'a>(vols: &[&'a Volume], q: &str) -> Vec<&'a Volume> {
+    let q = q.trim().to_lowercase();
+    vols.iter()
+        .copied()
+        .filter(|v| {
+            q.is_empty()
+                || v.mount_point.to_lowercase().contains(&q)
+                || v.source.to_lowercase().contains(&q)
+                || v.filesystem.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapacitySummary {
+    pub volumes: usize,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub warning: usize,
+    pub critical: usize,
+}
+impl CapacitySummary {
+    pub fn used_pct(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes as f64 / self.total_bytes as f64 * 100.0) as f32
+        }
+    }
+}
+/// Sum mounted-volume usage, de-duplicated by source device so bind
+/// mounts / container overlays of one volume are counted once.
+/// Pseudo filesystems are excluded (snapshot already filters them,
+/// but be defensive for hand-built snapshots in tests/callers).
+pub fn capacity_summary(snap: &DiskSnapshot) -> CapacitySummary {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut s = CapacitySummary::default();
+    for v in &snap.volumes {
+        if v.is_pseudo() || !seen.insert(v.source.as_str()) {
+            continue;
+        }
+        if let Some(u) = v.usage {
+            s.volumes += 1;
+            s.total_bytes += u.total_bytes;
+            s.used_bytes += u.used_bytes();
+            s.available_bytes += u.available_bytes;
+            match u.pressure() {
+                crate::Pressure::Warning => s.warning += 1,
+                crate::Pressure::Critical => s.critical += 1,
+                crate::Pressure::Normal => {}
+            }
+        }
+    }
+    s
+}
+/// Filesystem mix: (fs, volume count, total bytes), largest first.
+pub fn filesystem_mix(snap: &DiskSnapshot) -> Vec<(String, usize, u64)> {
+    let mut map: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for v in &snap.volumes {
+        if v.is_pseudo() || !seen.insert(v.source.as_str()) {
+            continue;
+        }
+        let e = map.entry(v.filesystem.clone()).or_default();
+        e.0 += 1;
+        e.1 += v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0);
+    }
+    let mut out: Vec<_> = map.into_iter().map(|(f, (c, b))| (f, c, b)).collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const DISK: &str = "   8 0 sda 1000 0 80000 500 2000 0 160000 900 0 1200 1400\n   8 1 sda1 900 0 70000 400 1800 0 150000 800 0 1000 1200\n 259 0 nvme0n1 5000 0 400000 2000 6000 0 480000 3000 2 4000 5000\n";
+    #[test]
+    fn diskstats_and_whole() {
+        let v = parse_diskstats(DISK);
+        assert_eq!(v.len(), 3);
+        assert!(v[0].is_whole_disk() && !v[1].is_whole_disk() && v[2].is_whole_disk());
+        assert_eq!(v[0].write_bytes(), 160_000 * 512);
+    }
+    #[test]
+    fn io_tracker_rates_and_busy() {
+        let mut t = IoTracker::new();
+        t.update(&parse_diskstats(DISK), 1.0);
+        assert_eq!(t.total_read_bps(), 0.0);
+        let mut now = parse_diskstats(DISK);
+        now[0].sectors_read += 2048;
+        now[0].io_ms += 500;
+        now[0].weighted_io_ms += 1000;
+        now[1].sectors_read += 999_999;
+        t.update(&now, 1.0);
+        assert_eq!(t.total_read_bps(), 1024.0 * 1024.0);
+        let r = t.rate_for("sda").unwrap();
+        assert_eq!(r.busy_pct, 50.0);
+        assert_eq!(r.avg_queue, 1.0);
+        assert_eq!(t.read_history.len(), 1);
+    }
+    #[test]
+    fn mountinfo_with_optional_fields_and_escapes() {
+        let text = "36 25 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n37 36 8:1 /home/user /mnt/my\\040dir rw,relatime shared:2 - ext4 /dev/sda1 rw\nbad line\n";
+        let v = parse_mountinfo(text);
+        assert_eq!(v.len(), 2);
+        assert!(!v[0].is_bind());
+        assert!(v[1].is_bind());
+        assert_eq!(v[1].mount_point, "/mnt/my dir");
+        assert_eq!(v[1].source, "/dev/sda1");
+    }
+    fn vol(mp: &str, src: &str, fs: &str, total: u64, free: u64) -> Volume {
+        Volume {
+            mount_point: mp.into(),
+            source: src.into(),
+            filesystem: fs.into(),
+            usage: Some(Usage {
+                total_bytes: total,
+                free_bytes: free,
+                available_bytes: free,
+            }),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn capacity_dedupes_bind_mounts() {
+        let snap = DiskSnapshot {
+            volumes: vec![
+                vol("/", "/dev/sda1", "ext4", 1000, 100),
+                vol("/bind", "/dev/sda1", "ext4", 1000, 100),
+                vol("/data", "/dev/sdb1", "xfs", 2000, 1500),
+                vol("/proc", "proc", "proc", 0, 0),
+            ],
+            ..Default::default()
+        };
+        let s = capacity_summary(&snap);
+        assert_eq!((s.volumes, s.total_bytes, s.used_bytes), (2, 3000, 1400));
+        assert_eq!(s.warning, 1); // / at 90%
+        assert_eq!(filesystem_mix(&snap)[0].0, "xfs");
+    }
+    #[test]
+    fn sort_and_filter_volumes() {
+        let a = vol("/", "/dev/sda1", "ext4", 1000, 900);
+        let b = vol("/data", "/dev/sdb1", "xfs", 5000, 500);
+        let mut v = vec![&a, &b];
+        sort_volumes(&mut v, VolumeSort::UsedPct, true);
+        assert_eq!(v[0].mount_point, "/data");
+        assert_eq!(filter_volumes(&v, "XFS").len(), 1);
+        assert_eq!(VolumeSort::UsedPct.next(), VolumeSort::Total);
+    }
+    #[test]
+    fn ring_and_rate_format() {
+        let mut r = RingBuffer::new(2);
+        r.push(1.0);
+        r.push(3.0);
+        r.push(2.0);
+        assert_eq!(r.values(), [3.0, 2.0]);
+        assert_eq!(human_rate(1536.0), "1.5 KB/s");
+    }
+}

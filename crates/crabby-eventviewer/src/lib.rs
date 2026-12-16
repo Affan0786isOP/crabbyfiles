@@ -23,6 +23,13 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod analytics;
+
+pub use analytics::{
+    collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,
+    provider_rollup, sort_events, summary_line, time_histogram, EventSort, ProviderStat,
+};
+
 mod winmac;
 pub use winmac::{
     days_from_civil, mac_log_level, parse_iso8601_epoch, parse_mac_log_ndjson,
@@ -214,6 +221,8 @@ pub enum SourceKind {
     WindowsEventLog,
     MacUnifiedLog,
     Sample,
+    /// Crabby's own app log file (see analytics::crabby_sources).
+    CrabbyLog,
 }
 
 impl SourceKind {
@@ -225,6 +234,7 @@ impl SourceKind {
             SourceKind::WindowsEventLog => "Windows Event Log",
             SourceKind::MacUnifiedLog => "macOS unified log",
             SourceKind::Sample => "sample data",
+            SourceKind::CrabbyLog => "Crabby app log",
         }
     }
 }
@@ -331,6 +341,7 @@ pub fn discover_sources() -> Vec<Source> {
         out.push(s);
     }
 
+    out.extend(crabby_sources());
     out.extend(discover_log_files(Path::new("/var/log")));
     out
 }
@@ -400,6 +411,10 @@ pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> 
             load_log_file(Path::new(path), &source.id, limit)
         }
         SourceKind::Sample => Ok(sample_events()),
+        SourceKind::CrabbyLog => {
+            let path = source.id.strip_prefix("crabby:").unwrap_or(&source.detail);
+            load_log_file(Path::new(path), &source.id, limit)
+        }
         SourceKind::WindowsEventLog => {
             #[cfg(windows)]
             {
