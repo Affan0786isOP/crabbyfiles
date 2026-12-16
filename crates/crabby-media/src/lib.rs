@@ -13,12 +13,15 @@
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
 //!   language/forced/HI flags, track selection.
-//! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`]: pure-Rust
-//!   decoding. WAV/PCM, FLAC, and Ogg FLAC (RFC 5334 packets
-//!   reassembled into the FLAC decoder) decode to f32 PCM with
-//!   sample-accurate seek; MPEG Layers I/II synthesize PCM,
-//!   Layer III (MP3) and Ogg Vorbis/Opus are indexed (exact
-//!   duration/tags/seek map) but not synthesized yet, and say so.
+//! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
+//!   [`opus`]: pure-Rust decoding. WAV/PCM, FLAC, Ogg FLAC
+//!   (RFC 5334 packets reassembled into the FLAC decoder), and
+//!   Ogg Vorbis floor-1 (setup/floor/residue/IMDCT in
+//!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II synthesize
+//!   PCM. Layer III (MP3) and Ogg Opus are indexed (exact
+//!   duration/tags/seek map) but not synthesized yet, and say
+//!   so; [`opus`] is packet framing only, ahead of the CELT
+//!   design in `docs/OPUS_CELT_DESIGN.md`.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -42,12 +45,14 @@ pub mod library;
 pub mod mp3;
 pub mod mp3_synth;
 pub mod ogg;
+pub mod opus;
 pub mod output;
 pub mod player;
 pub mod playlist;
 pub mod resample;
 pub mod subtitles;
 pub mod track;
+pub mod vorbis;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
@@ -57,9 +62,11 @@ pub use ogg::{
     OggDecoder, OggDemux, OggDemuxInfo, OggFile, OggIndex, OggPacket, OggStreamInfo,
     VorbisSetupSummary,
 };
+pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacket};
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
 pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};
+pub use vorbis::{VorbisDecoder, VorbisSetup};

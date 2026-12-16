@@ -16,17 +16,24 @@
 //!   reassembled into a native FLAC stream and handed to
 //!   [`crate::flac::FlacDecoder`], so `.ogg`/`.oga` files carrying
 //!   FLAC produce real PCM with sample-accurate seek.
+//! - **Ogg Vorbis actually decodes** (floor 1): setup parsing,
+//!   floor/residue synthesis and IMDCT overlap-add live in
+//!   [`crate::vorbis`]. A stream whose mapping uses floor 0, or
+//!   whose setup header does not parse, stays indexed-only with
+//!   the precise reason in `unsupported_reason`.
 //!
-//! What is not: Vorbis and Opus PCM synthesis (codebooks/floor/
-//! residue/MDCT for Vorbis, SILK/CELT for Opus) is not implemented.
-//! Those streams are indexed (duration, tags, seek map) and
-//! `read_frames` returns an honest `Unsupported`, mirroring MP3.
+//! What is not: Opus PCM synthesis (SILK/CELT) is not implemented
+//! yet — see `docs/OPUS_CELT_DESIGN.md` for the CELT plan and
+//! [`crate::opus`] for the packet-framing milestone that has
+//! landed. Opus streams are indexed (duration, tags, seek map)
+//! and `read_frames` returns an honest `Unsupported`.
 //! The deepen2 demux/index API (`demux_ogg`, `OggIndex`, Vorbis
 //! setup summary, Opus TOC accounting) is merged below and tested
 //! against encoder-produced fixtures.
 
 use crate::decoder::{AudioFormat, DecodeError, DecodeResult, Decoder};
 use crate::flac::FlacDecoder;
+use crate::vorbis::{VorbisDecoder, VorbisSetup};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OggCodec {
@@ -50,8 +57,11 @@ impl OggCodec {
         matches!(self, OggCodec::Vorbis | OggCodec::Opus | OggCodec::Flac)
     }
     /// True when PCM synthesis exists for this codec today.
+    /// Per-stream exceptions still apply (e.g. a Vorbis stream
+    /// using floor 0); `OggDecoder::decodable` is authoritative
+    /// for a concrete file.
     pub fn decodable(&self) -> bool {
-        matches!(self, OggCodec::Flac)
+        matches!(self, OggCodec::Flac | OggCodec::Vorbis)
     }
 }
 
@@ -584,12 +594,35 @@ pub fn probe_ogg_head(data: &[u8]) -> Option<OggStreamInfo> {
         .find(|s| s.codec.is_audio())
 }
 
-/// Decoder for an Ogg file image. Ogg FLAC decodes for real via
-/// the native FLAC decoder; Vorbis/Opus are indexed only.
+enum OggInner {
+    Flac(FlacDecoder),
+    Vorbis(VorbisDecoder),
+}
+
+impl OggInner {
+    fn as_decoder(&self) -> &dyn Decoder {
+        match self {
+            OggInner::Flac(d) => d,
+            OggInner::Vorbis(d) => d,
+        }
+    }
+    fn as_decoder_mut(&mut self) -> &mut dyn Decoder {
+        match self {
+            OggInner::Flac(d) => d,
+            OggInner::Vorbis(d) => d,
+        }
+    }
+}
+
+/// Decoder for an Ogg file image. Ogg FLAC decodes via the
+/// native FLAC decoder and Ogg Vorbis (floor 1) via
+/// [`crate::vorbis`]; Opus and floor-0/invalid-setup Vorbis are
+/// indexed only, with the reason kept in `unsupported`.
 pub struct OggDecoder {
     info: OggStreamInfo,
     streams: Vec<OggStreamInfo>,
-    inner: Option<FlacDecoder>,
+    inner: Option<OggInner>,
+    unsupported: Option<String>,
     position: u64,
 }
 
@@ -616,6 +649,7 @@ impl OggDecoder {
                 ))
             })?;
         let info = streams[audio_idx].clone();
+        let mut unsupported: Option<String> = None;
         let inner = if info.codec == OggCodec::Flac {
             let logical = &parsed.streams[audio_idx];
             let (blocks, first_audio) = flac_split(logical)?;
@@ -637,14 +671,50 @@ impl OggDecoder {
             for packet in &logical.packets[first_audio..] {
                 native.extend_from_slice(&packet.data);
             }
-            Some(FlacDecoder::new(native)?)
+            Some(OggInner::Flac(FlacDecoder::new(native)?))
+        } else if info.codec == OggCodec::Vorbis {
+            let logical = &parsed.streams[audio_idx];
+            // Header packets: identification, comment, setup.
+            // A setup that does not parse (or uses floor 0) keeps
+            // the stream indexed-only with the reason named,
+            // rather than failing the whole open: tags/duration
+            // are still exact.
+            let attempt = (|| -> DecodeResult<VorbisDecoder> {
+                let id = logical
+                    .packets
+                    .first()
+                    .ok_or_else(|| DecodeError::Invalid("Vorbis stream has no packets".into()))?;
+                let setup_packet = logical.packets.get(2).ok_or_else(|| {
+                    DecodeError::Invalid("Vorbis stream is missing its setup header".into())
+                })?;
+                let setup = VorbisSetup::parse(&id.data, &setup_packet.data)?;
+                let audio: Vec<Vec<u8>> = logical.packets[3.min(logical.packets.len())..]
+                    .iter()
+                    .map(|p| p.data.clone())
+                    .collect();
+                VorbisDecoder::new(setup, audio, info.total_frames)
+            })();
+            match attempt {
+                Ok(decoder) => Some(OggInner::Vorbis(decoder)),
+                Err(e) => {
+                    unsupported = Some(format!(
+                        "Ogg Vorbis is indexed (duration/tags/seek map) but PCM synthesis                          is unavailable for this stream: {e}"
+                    ));
+                    None
+                }
+            }
         } else {
+            unsupported = Some(format!(
+                "{} is indexed (duration/tags/seek map) but PCM synthesis is not                  implemented yet (SILK/CELT; see docs/OPUS_CELT_DESIGN.md)",
+                info.codec.label()
+            ));
             None
         };
         Ok(Self {
             info,
             streams,
             inner,
+            unsupported,
             position: 0,
         })
     }
@@ -668,7 +738,7 @@ impl Decoder for OggDecoder {
     }
     fn format(&self) -> AudioFormat {
         if let Some(inner) = &self.inner {
-            return inner.format();
+            return inner.as_decoder().format();
         }
         self.info.format.unwrap_or(AudioFormat {
             sample_rate: 0,
@@ -680,18 +750,18 @@ impl Decoder for OggDecoder {
         // otherwise the Ogg granule total.
         self.inner
             .as_ref()
-            .and_then(|d| d.total_frames())
+            .and_then(|d| d.as_decoder().total_frames())
             .or(self.info.total_frames)
     }
     fn position_frames(&self) -> u64 {
         match &self.inner {
-            Some(inner) => inner.position_frames(),
+            Some(inner) => inner.as_decoder().position_frames(),
             None => self.position,
         }
     }
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()> {
         match &mut self.inner {
-            Some(inner) => inner.seek_frame(frame),
+            Some(inner) => inner.as_decoder_mut().seek_frame(frame),
             None => {
                 // The granule seek map is exact even though
                 // synthesis is missing.
@@ -705,11 +775,12 @@ impl Decoder for OggDecoder {
     }
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize> {
         match &mut self.inner {
-            Some(inner) => inner.read_frames(out, max_frames),
-            None => Err(DecodeError::Unsupported(format!(
-                "{} is indexed (duration/tags/seek map) but PCM synthesis is not implemented yet",
-                self.codec_name()
-            ))),
+            Some(inner) => inner.as_decoder_mut().read_frames(out, max_frames),
+            None => Err(DecodeError::Unsupported(
+                self.unsupported.clone().unwrap_or_else(|| {
+                    format!("{} PCM synthesis is not implemented yet", self.codec_name())
+                }),
+            )),
         }
     }
     fn decodable(&self) -> bool {
@@ -719,10 +790,7 @@ impl Decoder for OggDecoder {
         if self.inner.is_some() {
             None
         } else {
-            Some(format!(
-                "{} is indexed (duration/tags/seek map) but PCM synthesis is not implemented yet",
-                self.codec_name()
-            ))
+            self.unsupported.clone()
         }
     }
 }
@@ -1318,9 +1386,10 @@ impl OggIndex {
 
     pub fn synthesis_gap(&self) -> String {
         match &self.codec {
-            OggCodec::Vorbis => "Vorbis is demuxed/indexed (headers, setup structure, tags, \
-                 exact duration) but PCM synthesis (floor/residue/IMDCT) is not implemented yet"
-                .into(),
+            OggCodec::Vorbis => {
+                "Vorbis floor-1 synthesis decodes via OggDecoder; OggIndex is the                  index-only view"
+                    .into()
+            }
             OggCodec::Opus => "Opus is demuxed/indexed (TOC, tags, exact duration) but PCM \
                  synthesis (SILK/CELT) is not implemented yet"
                 .into(),
@@ -1534,6 +1603,9 @@ mod tests {
 
         let mut dec = OggDecoder::new(data).unwrap();
         assert_eq!(dec.codec_name(), "Ogg Vorbis");
+        // The synthetic setup packet is not a real setup header,
+        // so this stream stays indexed-only with the reason named
+        // (real encoder files decode; see the fixture test).
         assert!(!dec.decodable());
         assert_eq!(dec.total_frames(), Some(88_200));
         dec.seek_frame(999_999).unwrap();
@@ -1541,7 +1613,7 @@ mod tests {
         let mut out = Vec::new();
         match dec.read_frames(&mut out, 16) {
             Err(DecodeError::Unsupported(msg)) => {
-                assert!(msg.contains("not implemented"), "{msg}")
+                assert!(msg.contains("setup"), "{msg}")
             }
             other => panic!("expected Unsupported, got {other:?}"),
         }
@@ -1856,7 +1928,7 @@ mod tests_deepen2 {
         assert!(!idx.decodable());
         let mut out = Vec::new();
         match idx.read_frames(&mut out, 1024) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),
+            Err(DecodeError::Unsupported(m)) => assert!(m.contains("index-only"), "{m}"),
             other => panic!("expected Unsupported, got {other:?}"),
         }
         assert!(out.is_empty());
@@ -1918,6 +1990,58 @@ mod tests_deepen2 {
         assert_eq!(opus.total_frames, Some(12000));
         assert_eq!(opus.stream.crc_errors, 0);
         assert!(opus.opus_pre_skip.is_some());
+    }
+
+    #[test]
+    fn encoder_fixture_vorbis_synthesizes_tone() {
+        // Same libvorbis fixture as above: 440 Hz sine, 0.25 s,
+        // stereo 44.1 kHz. Synthesis must produce real PCM at
+        // the right pitch/level, not silence or noise.
+        let data = include_bytes!("../tests/fixtures/tone-vorbis.ogg").to_vec();
+        let mut dec = OggDecoder::new(data.clone()).unwrap();
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        assert_eq!(dec.total_frames(), Some(11025));
+        let mut pcm = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut pcm, 1024).unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+        let frames = pcm.len() / 2;
+        // Output is trimmed to the granule total exactly.
+        // (FFmpeg's decode of this fixture stops 128 frames
+        // early; the first 10897 frames match it at >130 dB SNR,
+        // measured during development — see vorbis.rs docs.)
+        assert_eq!(frames, 11025);
+        assert_eq!(dec.position_frames(), frames as u64);
+        let peak = pcm.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        let rms = (pcm.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!(peak > 0.085 && peak < 0.095, "peak {peak}");
+        assert!(rms > 0.06 && rms < 0.065, "rms {rms}");
+        // Stereo tone: channels track each other closely.
+        let max_diff = pcm
+            .chunks_exact(2)
+            .map(|f| (f[0] - f[1]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 0.02, "channel diff {max_diff}");
+        // Zero crossings of the left channel estimate the pitch.
+        let left: Vec<f32> = pcm.iter().step_by(2).copied().collect();
+        let crossings = left
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        let freq = crossings as f64 / 2.0 / (frames as f64 / 44100.0);
+        assert!((freq - 440.0).abs() < 10.0, "freq {freq}");
+
+        // Seek is exact: samples after seek_frame(5000) equal the
+        // sequential decode at the same position.
+        let mut dec = OggDecoder::new(data).unwrap();
+        dec.seek_frame(5000).unwrap();
+        assert_eq!(dec.position_frames(), 5000);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 256).unwrap(), 256);
+        assert_eq!(&tail[..], &pcm[5000 * 2..5256 * 2]);
     }
 
     #[test]
