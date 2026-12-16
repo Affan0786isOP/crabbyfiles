@@ -43,11 +43,13 @@ use crabby_core::archive::{
 
 pub mod agent;
 pub mod analysis;
+pub mod probe;
 pub use analysis::{
     analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
     ListingHealth,
 };
 use crabby_core::tar::{gzip, TarWriter};
+pub use probe::{probe_archive, ArchiveProbe};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -254,6 +256,9 @@ pub struct ArchiveDoc {
     pub format: ArchiveFormat,
     pub entries: Vec<EntryView>,
     pub archive_size: u64,
+    /// Structural probe (ZIP64/multi-disk/split/TAR variant/gzip
+    /// header) computed from the same bytes; see [`probe`].
+    pub probe: ArchiveProbe,
     data: Vec<u8>,
 }
 
@@ -273,12 +278,14 @@ impl ArchiveDoc {
         let format =
             detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
         let entries = build_entries(format, &data)?;
+        let probe = probe_archive(&display_name, &data);
         Ok(Self {
             path: None,
             display_name,
             format,
             entries,
             archive_size: data.len() as u64,
+            probe,
             data,
         })
     }
@@ -338,6 +345,10 @@ impl ArchiveDoc {
         }
         if self.has_encrypted() {
             out.push_str(&format!(", {} password-protected", self.encrypted_count()));
+        }
+        let notable = self.probe.notable_summary();
+        if !notable.is_empty() {
+            out.push_str(&format!(" [{notable}]"));
         }
         out
     }
@@ -427,6 +438,13 @@ impl ArchiveDoc {
         dest: &Path,
         overwrite: Overwrite,
     ) -> Result<ExtractReport> {
+        // A later split volume / multi-disk member cannot extract
+        // on its own, however clean its listing looked.
+        if self.probe.needs_other_volumes() {
+            return Err(ArchiveError::Unsupported(
+                "split/multi-disk archive: open the first volume with all volumes present",
+            ));
+        }
         // Validate names/types before creating dest at all.
         let mut entries: Vec<&EntryView> = Vec::new();
         for &index in indices {

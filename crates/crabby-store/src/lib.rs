@@ -40,8 +40,13 @@ use std::path::Path;
 pub mod agent;
 pub mod plan;
 pub use plan::{build_install_plan, InstallPlan, PlanStep, PlanStepStatus};
+pub mod channels;
 pub mod delta;
 pub mod remote;
+pub use channels::{
+    assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,
+    ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
+};
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
