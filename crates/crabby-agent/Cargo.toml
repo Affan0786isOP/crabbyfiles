@@ -3,7 +3,7 @@ name = "crabby-agent"
 version = "0.1.3"
 edition = "2021"
 license = "MIT"
-description = "Crabby suite semantic action bus: unified registry, MCP (stdio JSON-RPC) adapter, and permission-gated local IPC. Pure Rust, no external dependencies."
+description = "Crabby suite semantic action bus: unified registry, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, and permission-gated local IPC. Pure Rust; internal crates only."
 
 [[bin]]
 name = "crabby-agent-mcp"

@@ -2,8 +2,11 @@
 
 One registry for every suite app's semantic actions, exposed to
 agents over **MCP (stdio JSON-RPC)** and to local processes over an
-**authenticated Unix-socket IPC**. Implemented in
-`crates/crabby-agent` (pure Rust, no external dependencies; the
+**authenticated Unix-socket IPC**, both behind the host gate:
+host-owned sessions, transport-derived actor identity, and
+single-use plan-bound confirmation tokens
+([AGENT_MCP_HOST.md](AGENT_MCP_HOST.md)). Implemented in
+`crates/crabby-agent` (pure Rust, internal crates only; the
 JSON codec is in-crate and size/depth bounded). The file actions
 are the typed API from [AGENT_API.md](AGENT_API.md); calculator,
 clock, clipboard, and paint actions wrap those apps' `agent`
@@ -29,16 +32,24 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   Ungranted calls return `permission_denied` and are audited.
   Listing tools is not authorization; every call re-checks.
 - **Confirmation.** Mutations flagged `requires_confirmation`
-  run only when the host's server-side prompt approves, or when
-  the host explicitly enabled `--trust-client-confirmation`
-  (appropriate when the MCP host already prompted the user).
-  A client sending `_confirmed: true` cannot self-approve
-  otherwise. Refusals return `needs_confirmation` with the plan
-  text when the app can produce one (files always can).
+  are two-step. The first call validates and plans the exact
+  action/arguments and returns the plan plus a single-use
+  confirmation token (`needs_confirmation`); it executes only
+  after **host** approval — the host approver (GUI/terminal
+  prompt, or an explicit `--preapprove-confirmations` launch
+  policy) — when the agent re-calls with the same arguments
+  plus `_confirmation_token` before the token expires
+  (default 120 s). Issuance is not approval, and there is no
+  argument that asserts it: `_confirmed`, `actor`,
+  `permissions`, `session_id`, and friends in tool arguments
+  are stripped and ignored, so an agent cannot self-approve,
+  spoof identity, or widen grants. Replay, expiry, plan
+  substitution, and wrong-session presentation are distinct
+  audited errors. See [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
 - **Dry-run.** `_dry_run: true` (MCP) / `"dry_run": true` (IPC) /
   `--dry-run` (CLI) validates and describes without executing.
 - **Audit.** Every attempt — completed, denied, dry-run, failed,
-  including unauthenticated IPC requests — is appended with
+  approved, including unauthenticated IPC requests — is appended with
   sequence, time, actor, action, outcome, and undo id.
   `--audit-file` persists it as a hash-chained, fsynced,
   head-anchored append-only log (sequence continues across
@@ -70,7 +81,9 @@ to a host-chosen export root and never overwrites.
 --allow-all                     grant everything (confirmation still applies)
 --allow-trash                   enable files.trash
 --allow-content-search          enable content: search phrases
---trust-client-confirmation     honor client _confirmed:true
+--preapprove-confirmations      host approves every planned mutation (unattended)
+--confirmation-ttl SECS         confirmation token lifetime (default 120)
+--trust-client-confirmation     deprecated: ignored by MCP/IPC (in-process CLI only)
 --audit-file FILE               persistent hash-chained audit log (anchor: FILE.head)
 --no-audit-file                 MCP host: no default per-user audit log
 --trash-dir DIR                 agent trash directory
@@ -99,8 +112,7 @@ MCP host configuration example:
     "crabby": {
       "command": "crabby-agent-mcp",
       "args": ["--root-ro", "/home/user/Documents", "--readonly",
-               "--allow", "files.copy", "--root-rw", "/home/user/Documents/Inbox",
-               "--trust-client-confirmation"]
+               "--allow", "files.copy", "--root-rw", "/home/user/Documents/Inbox"]
     }
   }
 }
@@ -114,15 +126,24 @@ Example session (one JSON object per line):
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"files__search","arguments":{"root":"/home/user/Documents","query":"ext:pdf"}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"files__copy","arguments":{"src":"/home/user/Documents/a.pdf","dest":"/home/user/Documents/Inbox/a.pdf","_dry_run":true}}}
-{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"files__copy","arguments":{"src":"/home/user/Documents/a.pdf","dest":"/home/user/Documents/Inbox/a.pdf","_confirmed":true}}}
-{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bus__undo","arguments":{"undo_id":"undo-1","_confirmed":true}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"files__copy","arguments":{"src":"/home/user/Documents/a.pdf","dest":"/home/user/Documents/Inbox/a.pdf"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"files__copy","arguments":{"src":"/home/user/Documents/a.pdf","dest":"/home/user/Documents/Inbox/a.pdf","_confirmation_token":"ct_<from id 5, after host approval>"}}}
 ```
 
 Denials are tool results with `isError: true` and
 `structuredContent: {"code": "permission_denied", "message": …}`
 (stable codes: `permission_denied`, `needs_confirmation`,
-`unknown_action`, `invalid_input`, `not_found`, `conflict`,
-`failed`), so the calling agent can re-plan instead of retrying.
+`confirmation_denied`, `confirmation_expired`,
+`confirmation_replayed`, `confirmation_plan_mismatch`,
+`confirmation_wrong_session`, `unknown_action`,
+`invalid_input`, `not_found`, `conflict`, `failed`), so the
+calling agent can re-plan instead of retrying. A pending
+confirmation is `isError: true` with the plan and token in
+`structuredContent`; an already-approved plan returns
+`approved_pending_execution` (`isError: false`) telling the
+agent to re-call with the token. Without an approver or
+`--preapprove-confirmations`, gated mutations pend and expire
+unexecuted — grants alone never mutate unattended.
 
 ## Local IPC (Unix socket, authenticated)
 
@@ -132,8 +153,13 @@ otherwise. `serve-ipc` binds `<dir>/crabby-agent.sock` (mode
 `<dir>/crabby-agent.token` (0600). Each connection carries one
 bounded JSON line and must present the token (constant-time
 compare); unauthenticated requests are refused before dispatch
-and audited. With `--prompt`, confirmation-gated mutations ask
-on the server terminal — the client cannot self-approve.
+and audited. Actor identity and grants come from the host
+session bound to the server; `actor`/`confirmed`/`permissions`
+envelope fields are ignored. With `--prompt`,
+confirmation-gated mutations ask on the server terminal at plan
+time, and the client executes the approved plan once by
+presenting its confirmation token — the client cannot
+self-approve.
 
 ```sh
 # server (grants are server-side; the token only authenticates)
@@ -149,9 +175,10 @@ crabby-agent ipc --dir "$XDG_RUNTIME_DIR/crabby" call files.copy \
 Wire format (one line each way):
 
 ```json
-{"token":"<hex>","actor":"my-script","action":"clock.add_alarm","arguments":{"label":"Gym","hour":7,"minute":0,"days":[false,true,true,true,true,true,false]},"dry_run":false,"confirmed":false}
+{"token":"<hex>","action":"clock.add_alarm","arguments":{"label":"Gym","hour":7,"minute":0,"days":[false,true,true,true,true,true,false]},"dry_run":false}
+{"ok":false,"error":{"code":"needs_confirmation","message":"host approval required…","plan":"clock.add_alarm","confirmation_token":"ct_<hex>","expires_at":1730000120,"status":"pending"}}
+{"token":"<hex>","action":"clock.add_alarm","arguments":{"label":"Gym","hour":7,"minute":0,"days":[false,true,true,true,true,true,false]},"dry_run":false,"confirmation_token":"ct_<hex>"}
 {"ok":true,"result":{"id":1,"undo_id":"undo-1"}}
-{"ok":false,"error":{"code":"needs_confirmation","message":"confirmation required: …"}}
 ```
 
 Windows named pipes are not implemented yet; `serve-ipc` returns
@@ -171,8 +198,11 @@ registry with grant state; `crabby-agent call <action> '<json>'
 ## Limits and non-goals
 
 - Not an OS sandbox; it constrains callers whose only surface is
-  these actions. Same-user processes that can read the token
-  file are trusted to *ask*; grants and prompts still decide.
+  these actions. Same-user processes that can read the IPC token
+  file are trusted to *ask*; session grants and host approval
+  still decide. No GUI approval prompt is wired yet — the
+  approver hook exists; the stdio binary offers pending-expire
+  by default or explicit `--preapprove-confirmations`.
 - Suite app state in the standalone binaries is session-local
   (empty clock/clipboard, fresh canvas): the bus is ready to be
   hosted inside the running suite apps, which own real state.

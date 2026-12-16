@@ -5,16 +5,21 @@
 //! crabby-agent actions [--root-ro DIR] [--readonly] ...
 //! crabby-agent call <action> '<json-args>' [host options] [--dry-run] [--confirmed]
 //! crabby-agent serve-ipc --dir DIR [host options] [--prompt]
-//! crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run] [--confirmed]
+//! crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run]
+//! crabby-agent ipc --dir DIR call <action> '<json-args>' --confirmation-token TOKEN
 //! ```
 //! `demo` runs a self-contained tour (grants, denial, dry-run,
 //! confirmed mutation, undo, audit) in a temp workspace.
-//! `serve-ipc` binds the authenticated Unix socket; with
-//! `--prompt`, confirmation-gated mutations ask on the server
-//! terminal — the client cannot self-approve.
+//! `call` is in-process host code (the operator), so its
+//! `--confirmed` is the operator's own assertion. `serve-ipc`
+//! binds the authenticated Unix socket behind the host gate;
+//! with `--prompt`, confirmation-gated mutations ask on the
+//! server terminal at plan time, and the client then executes
+//! the approved plan once by presenting its confirmation
+//! token — the client cannot self-approve.
 
 use crabby_agent::bus::CallOptions;
-use crabby_agent::{now_unix, usage, HostOptions, Json, Registry};
+use crabby_agent::{now_unix, usage, ApprovalDecision, HostOptions, Json, Registry};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -137,26 +142,45 @@ fn serve_ipc(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let mut registry = match opts.build_registry() {
-        Ok(r) => r,
+    if opts.trust_client_confirmation {
+        eprintln!(
+            "crabby-agent serve-ipc: --trust-client-confirmation is deprecated and \
+             ignored; confirmation is host-approved via single-use tokens"
+        );
+    }
+    let mut host = match opts.build_host() {
+        Ok(h) => h,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
     if prompt {
-        registry.set_prompt(Box::new(|p| {
+        // Host approver: asked at plan time on the server
+        // terminal. Approval binds to the exact plan/token;
+        // the client still has to present the token to execute.
+        host.set_approver(Box::new(|request| {
             eprint!(
                 "permission prompt: {} wants {} — {}\napprove? [y/N] ",
-                p.actor,
-                p.action_id,
-                p.plan.as_deref().unwrap_or(&p.description)
+                request.actor, request.action_id, request.plan
             );
             let mut line = String::new();
-            std::io::stdin().read_line(&mut line).is_ok()
+            if std::io::stdin().read_line(&mut line).is_ok()
                 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            {
+                ApprovalDecision::Approve
+            } else {
+                ApprovalDecision::Deny
+            }
         }));
     }
+    let session = match opts.open_session(&mut host) {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     let server = match IpcServer::bind(std::path::Path::new(&dir)) {
         Ok(s) => s,
         Err(e) => {
@@ -170,7 +194,7 @@ fn serve_ipc(args: &[String]) -> i32 {
         server.token_path().display(),
         opts.grants
     );
-    match server.serve(&mut registry, None, &now_unix) {
+    match server.serve(&mut host, &session, None, &now_unix) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("serve: {e}");
@@ -190,7 +214,7 @@ fn ipc_client(args: &[String]) -> i32 {
     use crabby_agent::ipc::{client_call, read_token, request_json};
     let mut args: Vec<String> = args.to_vec();
     let Some(dir) = take_flag(&mut args, "--dir") else {
-        eprintln!("usage: crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run] [--confirmed]");
+        eprintln!("usage: crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run] [--confirmation-token TOKEN]");
         return 2;
     };
     if args.first().map(String::as_str) != Some("call") || args.len() < 2 {
@@ -206,10 +230,14 @@ fn ipc_client(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let opts = CallOptions {
-        dry_run: args.iter().any(|a| a == "--dry-run"),
-        confirmed: args.iter().any(|a| a == "--confirmed"),
-    };
+    if args.iter().any(|a| a == "--confirmed") {
+        eprintln!(
+            "crabby-agent ipc: --confirmed is ignored; the server host approves \
+             plans and issues single-use confirmation tokens"
+        );
+    }
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let confirmation_token = take_flag(&mut args, "--confirmation-token");
     let dir_path = std::path::Path::new(&dir);
     let token = match read_token(dir_path) {
         Ok(t) => t,
@@ -218,7 +246,13 @@ fn ipc_client(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let request = request_json(&token, "cli", &action, parsed, opts);
+    let request = request_json(
+        &token,
+        &action,
+        parsed,
+        dry_run,
+        confirmation_token.as_deref(),
+    );
     match client_call(&dir_path.join("crabby-agent.sock"), &request) {
         Ok(reply) => {
             println!("{}", reply.to_string_compact());

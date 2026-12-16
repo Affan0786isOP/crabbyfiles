@@ -12,12 +12,15 @@
 //!   action), or `*`. Ungranted calls are refused and audited.
 //! - **Confirmation for mutations.** Actions whose descriptor
 //!   says `requires_confirmation` run only when the host's
-//!   prompt callback approves, or when the host has opted into
-//!   trusting a client-supplied `confirmed: true`
-//!   ([`Registry::set_trust_client_confirmation`]). A client
-//!   cannot self-approve by default: `confirmed` alone does
-//!   nothing until the host opts in, because the grant +
-//!   confirmation policy lives server-side, not in the request.
+//!   prompt callback approves, when the host layer presents a
+//!   host-approved confirmation token (see [`crate::host`], the
+//!   only path transports may use), or — in-process host code
+//!   only — when the host opted into trusting a caller-supplied
+//!   `confirmed: true`
+//!   ([`Registry::set_trust_client_confirmation`]). Transports
+//!   must never forward agent-supplied confirmation, actor, or
+//!   permission fields into this layer; [`crate::host::Host`]
+//!   strips them and derives identity from the session.
 //! - **Dry-run.** `dry_run: true` validates/describes without
 //!   executing (files actions use the core agent's real plan).
 //! - **Audit.** Every attempt — completed, denied, dry-run,
@@ -232,6 +235,9 @@ pub enum AuditOutcome {
     Denied,
     DryRun,
     Failed,
+    /// Host approved a planned mutation (see [`crate::host`]);
+    /// execution, when it happens, is its own entry.
+    Approved,
 }
 
 impl AuditOutcome {
@@ -241,6 +247,7 @@ impl AuditOutcome {
             AuditOutcome::Denied => "denied",
             AuditOutcome::DryRun => "dry_run",
             AuditOutcome::Failed => "failed",
+            AuditOutcome::Approved => "approved",
         }
     }
 }
@@ -282,13 +289,29 @@ impl AuditEntry {
     }
 }
 
-/// Options accompanying one call, resolved by the transport.
+/// Options accompanying one in-process call.
+///
+/// `confirmed` is a caller assertion: it is honored only when
+/// host code opted into trusting it
+/// ([`Registry::set_trust_client_confirmation`]), which is
+/// appropriate solely for calls the host process itself makes
+/// (CLI, demo). Agent-facing transports must go through
+/// [`crate::host::Host`], which never forwards an agent's
+/// confirmation claim and disables trust on construction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions {
     pub dry_run: bool,
-    /// Client asserts a human confirmed. Only honored when the
-    /// host opted into trusting it (see module docs).
     pub confirmed: bool,
+}
+
+/// A validated, not-yet-executed action: the plan a host shows
+/// for approval. `descriptor` is the effective action for grant
+/// checks — for `bus.undo` that is the original action being
+/// undone, not the meta action itself.
+#[derive(Clone, Debug)]
+pub struct PlannedAction {
+    pub descriptor: ActionDescriptor,
+    pub plan: String,
 }
 
 struct UndoRecord {
@@ -357,10 +380,12 @@ impl Registry {
         &self.grants
     }
 
-    /// Host opt-in: honor client-supplied `confirmed: true`.
-    /// Appropriate when the client is the user's own MCP host
-    /// that already prompted; never appropriate for an
-    /// unauthenticated caller (there is no such transport here).
+    /// Host opt-in: honor caller-supplied `confirmed: true`.
+    /// In-process host code only (CLI/demo, where the caller is
+    /// the operator). Never wire this to an agent channel:
+    /// [`crate::host::Host::new`] force-disables it, and the
+    /// MCP/IPC transports strip confirmation claims instead of
+    /// forwarding them.
     pub fn set_trust_client_confirmation(&mut self, trust: bool) {
         self.trust_client_confirmation = trust;
     }
@@ -545,6 +570,21 @@ impl Registry {
         );
     }
 
+    /// Record a host-layer event (approval, denial, token
+    /// rejection) in the same audit log as action attempts.
+    /// Crate-internal: only [`crate::host`] may write these, so
+    /// an agent channel cannot forge approval entries.
+    pub(crate) fn record_host_event(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        outcome: AuditOutcome,
+        detail: String,
+        now_unix: i64,
+    ) {
+        self.record(actor, action_id, outcome, detail, None, now_unix);
+    }
+
     fn find(&self, action_id: &str) -> Option<(usize, ActionDescriptor)> {
         for (i, app) in self.apps.iter().enumerate() {
             for desc in app.descriptors() {
@@ -565,8 +605,9 @@ impl Registry {
         args: &Json,
         opts: CallOptions,
         app_idx: usize,
+        host_approved: bool,
     ) -> Result<bool, BusError> {
-        if !desc.requires_confirmation {
+        if !desc.requires_confirmation || host_approved {
             return Ok(true);
         }
         if opts.confirmed && self.trust_client_confirmation {
@@ -591,9 +632,123 @@ impl Registry {
         Err(BusError::NeedsConfirmation { plan })
     }
 
+    /// Validate one action and describe its effect without
+    /// executing it. Grant-checked and audited as a dry run
+    /// (including denials), exactly like a `dry_run` call.
+    /// This is what the host layer binds a confirmation token
+    /// to: approval is for this plan, not for the action in
+    /// general. `bus.undo` plans against the original action's
+    /// grant and descriptor.
+    pub fn plan(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        args: &Json,
+        now_unix: i64,
+    ) -> Result<PlannedAction, BusError> {
+        // Planning is audited and binds confirmation tokens, so
+        // it fails closed on a broken audit sink too.
+        if action_id != "bus.audit" {
+            self.audit_gate()?;
+        }
+        let planned = self.plan_inner(action_id, args);
+        match &planned {
+            Ok(planned) => self.record(
+                actor,
+                action_id,
+                AuditOutcome::DryRun,
+                planned.plan.clone(),
+                None,
+                now_unix,
+            ),
+            Err(e) => {
+                let outcome = if e.is_denial() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
+            }
+        }
+        planned
+    }
+
+    fn plan_inner(&mut self, action_id: &str, args: &Json) -> Result<PlannedAction, BusError> {
+        match action_id {
+            "bus.actions" | "bus.audit" => {
+                let desc = bus_descriptors()
+                    .into_iter()
+                    .find(|d| d.id == action_id)
+                    .expect("bus meta descriptor");
+                return Ok(PlannedAction {
+                    plan: desc.description.clone(),
+                    descriptor: desc,
+                });
+            }
+            "bus.undo" => {
+                let undo_id = args.get("undo_id").and_then(Json::as_str).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "bus.undo requires undo_id".into(),
+                    }
+                })?;
+                let record = self.undos.iter().find(|u| u.id == undo_id).ok_or_else(|| {
+                    BusError::NotFound {
+                        reason: format!("no undo record {undo_id}"),
+                    }
+                })?;
+                if record.used {
+                    return Err(BusError::Conflict {
+                        reason: format!("{undo_id} was already undone"),
+                    });
+                }
+                let original = record.action_id.clone();
+                let plan = format!("Undo {original} ({})", record.token.description);
+                let descriptor = self
+                    .find(&original)
+                    .map(|(_, desc)| desc)
+                    .unwrap_or_else(|| {
+                        bus_descriptors()
+                            .into_iter()
+                            .find(|d| d.id == "bus.undo")
+                            .expect("bus meta descriptor")
+                    });
+                let granted = self.is_granted(&descriptor)
+                    || self.grants.iter().any(|g| g == "*" || g == "bus.*");
+                if !granted {
+                    return Err(BusError::PermissionDenied {
+                        reason: format!("undo of {original} is not granted to this caller"),
+                    });
+                }
+                return Ok(PlannedAction { descriptor, plan });
+            }
+            _ => {}
+        }
+        let Some((app_idx, desc)) = self.find(action_id) else {
+            return Err(BusError::UnknownAction {
+                id: action_id.to_string(),
+            });
+        };
+        if !self.is_granted(&desc) {
+            return Err(BusError::PermissionDenied {
+                reason: format!("{action_id} is not granted to this caller"),
+            });
+        }
+        let plan = self.apps[app_idx].plan(&desc.name, args)?;
+        Ok(PlannedAction {
+            descriptor: desc,
+            plan,
+        })
+    }
+
     /// Execute (or dry-run) one semantic action by qualified id.
     /// Also serves the `bus.actions` / `bus.audit` / `bus.undo`
     /// meta actions so every transport gets them for free.
+    ///
+    /// In-process host API: `actor` and `opts.confirmed` are
+    /// caller assertions here. Agent-facing transports must use
+    /// [`crate::host::Host`] instead, which derives the actor
+    /// from a host-owned session and requires a host-approved,
+    /// single-use confirmation token for gated mutations.
     pub fn call(
         &mut self,
         actor: &str,
@@ -602,10 +757,63 @@ impl Registry {
         opts: CallOptions,
         now_unix: i64,
     ) -> Result<Json, BusError> {
-        // Fail closed on a broken audit sink, except for reading
-        // the audit log itself.
+        self.call_inner(actor, action_id, args, opts, now_unix, false)
+    }
+
+    /// Execute an action the host layer has already approved
+    /// via a single-use confirmation token. Crate-internal so
+    /// no transport can reach it without going through
+    /// [`crate::host::Host::execute`]; grants are still
+    /// re-checked here.
+    pub(crate) fn call_approved(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        args: &Json,
+        now_unix: i64,
+    ) -> Result<Json, BusError> {
+        self.call_inner(
+            actor,
+            action_id,
+            args,
+            CallOptions {
+                dry_run: false,
+                confirmed: true,
+            },
+            now_unix,
+            true,
+        )
+    }
+
+    fn call_inner(
+        &mut self,
+        actor: &str,
+        action_id: &str,
+        args: &Json,
+        opts: CallOptions,
+        now_unix: i64,
+        host_approved: bool,
+    ) -> Result<Json, BusError> {
+        // Fail closed on a broken audit sink (host-approved path
+        // included), except for reading the audit log itself.
         if action_id != "bus.audit" {
             self.audit_gate()?;
+        }
+        if opts.dry_run {
+            // Planning is uniform, meta actions included: a
+            // dry-run `bus.undo` must describe the undo, never
+            // perform it.
+            let planned = self.plan(actor, action_id, args, now_unix)?;
+            return Ok(Json::obj(vec![
+                ("dry_run", Json::Bool(true)),
+                ("action", Json::s(action_id)),
+                ("plan", Json::s(planned.plan)),
+                ("mutates", Json::Bool(planned.descriptor.mutates)),
+                (
+                    "requires_confirmation",
+                    Json::Bool(planned.descriptor.requires_confirmation),
+                ),
+            ]));
         }
         match action_id {
             "bus.actions" => {
@@ -649,7 +857,7 @@ impl Registry {
                         reason: "bus.undo requires undo_id".into(),
                     })?
                     .to_string();
-                return self.undo(actor, &undo_id, opts, now_unix);
+                return self.undo_inner(actor, &undo_id, opts, now_unix, host_approved);
             }
             _ => {}
         }
@@ -684,41 +892,7 @@ impl Registry {
             return Err(err);
         }
 
-        if opts.dry_run {
-            return match self.apps[app_idx].plan(&desc.name, args) {
-                Ok(plan) => {
-                    self.record(
-                        actor,
-                        action_id,
-                        AuditOutcome::DryRun,
-                        plan.clone(),
-                        None,
-                        now_unix,
-                    );
-                    Ok(Json::obj(vec![
-                        ("dry_run", Json::Bool(true)),
-                        ("action", Json::s(action_id)),
-                        ("plan", Json::s(plan)),
-                        ("mutates", Json::Bool(desc.mutates)),
-                        (
-                            "requires_confirmation",
-                            Json::Bool(desc.requires_confirmation),
-                        ),
-                    ]))
-                }
-                Err(e) => {
-                    let outcome = if e.is_denial() {
-                        AuditOutcome::Denied
-                    } else {
-                        AuditOutcome::Failed
-                    };
-                    self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
-                    Err(e)
-                }
-            };
-        }
-
-        let confirmed = match self.confirm(actor, &desc, args, opts, app_idx) {
+        let confirmed = match self.confirm(actor, &desc, args, opts, app_idx, host_approved) {
             Ok(c) => c,
             Err(e) => {
                 self.record(
@@ -782,12 +956,25 @@ impl Registry {
     }
 
     /// Reverse one earlier mutation by its undo id.
+    /// In-process host API; see [`Registry::call`] for why
+    /// transports must not call this with agent-supplied input.
     pub fn undo(
         &mut self,
         actor: &str,
         undo_id: &str,
         opts: CallOptions,
         now_unix: i64,
+    ) -> Result<Json, BusError> {
+        self.undo_inner(actor, undo_id, opts, now_unix, false)
+    }
+
+    fn undo_inner(
+        &mut self,
+        actor: &str,
+        undo_id: &str,
+        opts: CallOptions,
+        now_unix: i64,
+        host_approved: bool,
     ) -> Result<Json, BusError> {
         self.audit_gate()?;
         let Some(pos) = self.undos.iter().position(|u| u.id == undo_id) else {
@@ -839,6 +1026,7 @@ impl Registry {
             return Err(err);
         }
         if self.undos[pos].requires_confirmation
+            && !host_approved
             && !(opts.confirmed && self.trust_client_confirmation)
         {
             let plan = Some(format!(

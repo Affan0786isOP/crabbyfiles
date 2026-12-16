@@ -13,34 +13,47 @@
 //! - One request per connection, one bounded JSON line each
 //!   way, with a read timeout — no long-lived unauthenticated
 //!   sessions, no framing ambiguity.
-//! - Grants, confirmation prompts, audit, and undo are the
-//!   registry's, identical to MCP. The token authenticates
-//!   *which local process may ask*; grants decide *what it may
-//!   do*; the server-side prompt decides mutations.
+//! - Grants, confirmation, audit, and undo go through the
+//!   host gate ([`crate::host`]), identical to MCP. The bearer
+//!   token authenticates *which local process may ask*; the
+//!   host-owned session bound to the server decides actor
+//!   identity and grants; host approval decides mutations.
+//!   `actor`, `confirmed`, or `permissions` fields in a
+//!   request envelope are ignored — a client cannot assert
+//!   identity or approve itself. Confirmation-gated actions
+//!   are two-step: request returns a plan + single-use token,
+//!   then the same action/arguments plus
+//!   `confirmation_token` executes it once after host
+//!   approval.
 //!
 //! Windows named pipes are not implemented yet (the single-
 //! instance guard in `platform` shows the pattern); `serve`
 //! returns `Unsupported` there rather than falling back to TCP.
 
-use crate::bus::{CallOptions, Registry};
+use crate::host::{Host, SessionId};
 use crate::json::{Json, MAX_JSON_BYTES};
 
-/// One IPC request envelope.
+/// One IPC request envelope. Deliberately has no actor,
+/// confirmation, or permission fields: those are host-owned
+/// (see module docs). `confirmation_token` presents a token
+/// issued by an earlier planned request.
 pub fn request_json(
     token: &str,
-    actor: &str,
     action: &str,
     arguments: Json,
-    opts: CallOptions,
+    dry_run: bool,
+    confirmation_token: Option<&str>,
 ) -> Json {
-    Json::obj(vec![
+    let mut pairs = vec![
         ("token", Json::s(token)),
-        ("actor", Json::s(actor)),
         ("action", Json::s(action)),
         ("arguments", arguments),
-        ("dry_run", Json::Bool(opts.dry_run)),
-        ("confirmed", Json::Bool(opts.confirmed)),
-    ])
+        ("dry_run", Json::Bool(dry_run)),
+    ];
+    if let Some(confirmation_token) = confirmation_token {
+        pairs.push(("confirmation_token", Json::s(confirmation_token)));
+    }
+    Json::obj(pairs)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -54,18 +67,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Dispatch one parsed IPC request against the registry.
+/// Dispatch one parsed IPC request through the host gate.
 /// Transport-independent so it is unit-testable without sockets.
+/// The session is the server's; envelope fields asserting
+/// actor/confirmation/permissions are never read.
 pub fn handle_request(
-    registry: &mut Registry,
+    host: &mut Host,
+    session: &SessionId,
     expected_token: &str,
     request: &Json,
     now_unix: i64,
 ) -> Json {
-    let actor = request
-        .get("actor")
-        .and_then(Json::as_str)
-        .unwrap_or("ipc-client");
+    let actor = host
+        .session_actor(session)
+        .unwrap_or("ipc-client")
+        .to_string();
     let presented = request.get("token").and_then(Json::as_str).unwrap_or("");
     if expected_token.is_empty()
         || !constant_time_eq(presented.as_bytes(), expected_token.as_bytes())
@@ -74,8 +90,8 @@ pub fn handle_request(
             .get("action")
             .and_then(Json::as_str)
             .unwrap_or("<none>");
-        registry.record_external_denial(
-            actor,
+        host.registry_mut().record_external_denial(
+            &actor,
             action,
             "unauthenticated IPC request refused".into(),
             now_unix,
@@ -99,18 +115,22 @@ pub fn handle_request(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| Json::obj(vec![]));
-    let opts = CallOptions {
-        dry_run: request
-            .get("dry_run")
-            .and_then(Json::as_bool)
-            .unwrap_or(false),
-        confirmed: request
-            .get("confirmed")
-            .and_then(Json::as_bool)
-            .unwrap_or(false),
+    let dry_run = request
+        .get("dry_run")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let confirmation_token = request.get("confirmation_token").and_then(Json::as_str);
+    let outcome = match confirmation_token {
+        Some(token) => host
+            .execute(session, token, action, &arguments, now_unix)
+            .map(|result| (false, result)),
+        None => host
+            .request(session, action, &arguments, dry_run, now_unix)
+            .map(|outcome| outcome.to_json()),
     };
-    match registry.call(actor, action, &arguments, opts, now_unix) {
-        Ok(result) => Json::obj(vec![("ok", Json::Bool(true)), ("result", result)]),
+    match outcome {
+        Ok((false, result)) => Json::obj(vec![("ok", Json::Bool(true)), ("result", result)]),
+        Ok((true, error)) => Json::obj(vec![("ok", Json::Bool(false)), ("error", error)]),
         Err(e) => Json::obj(vec![("ok", Json::Bool(false)), ("error", e.to_json())]),
     }
 }
@@ -179,14 +199,15 @@ mod unix {
         /// so audit/undo order is total.
         pub fn serve(
             &self,
-            registry: &mut Registry,
+            host: &mut Host,
+            session: &SessionId,
             max_requests: Option<usize>,
             now: &dyn Fn() -> i64,
         ) -> std::io::Result<()> {
             let mut handled = 0usize;
             for stream in self.listener.incoming() {
                 let stream = stream?;
-                self.handle_conn(registry, stream, now)?;
+                self.handle_conn(host, session, stream, now)?;
                 handled += 1;
                 if max_requests.is_some_and(|max| handled >= max) {
                     return Ok(());
@@ -197,7 +218,8 @@ mod unix {
 
         fn handle_conn(
             &self,
-            registry: &mut Registry,
+            host: &mut Host,
+            session: &SessionId,
             stream: UnixStream,
             now: &dyn Fn() -> i64,
         ) -> std::io::Result<()> {
@@ -208,7 +230,7 @@ mod unix {
             let mut limited = std::io::Read::take(&mut reader, (MAX_JSON_BYTES + 2) as u64);
             std::io::BufRead::read_line(&mut limited, &mut line)?;
             let response = match Json::parse(line.trim()) {
-                Ok(request) => handle_request(registry, &self.token, &request, now()),
+                Ok(request) => handle_request(host, session, &self.token, &request, now()),
                 Err(e) => Json::obj(vec![
                     ("ok", Json::Bool(false)),
                     (
