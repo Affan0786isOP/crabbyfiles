@@ -76,23 +76,27 @@ Destination parents must already exist — agents create folders
 explicitly with `CreateDir`, so a typo cannot silently sprout a tree.
 Rename takes a bare file name, never a path. The trash directory and
 audit file must lie outside every granted root — `Agent::new` rejects
-overlap instead of trusting the host to remember — and an audit sink
-whose parent does not exist fails at construction rather than silently
-dropping appends. `ReadText` reads at most cap+1 bytes (regular files
+overlap instead of trusting the host to remember — and the audit log
+is opened and fully verified at construction, so a corrupt,
+truncated, symlinked, or unwritable sink fails there rather than
+silently dropping appends. A sink failure mid-session is sticky
+(`agent.audit_sink_error()`) and gates further work. `ReadText` reads at most cap+1 bytes (regular files
 only), so the read cap bounds memory, not just the returned string.
 
 ## Audit format
 
-One JSON object per line when `with_audit_file` is set (keep the file
-and the trash directory **outside** the granted roots so the agent
-cannot tamper with its own trail):
+With `with_audit_file` set, the trail is a persistent append-only
+log: one JSON object per line, hash-chained to its predecessor,
+fsynced on append, with a `<file>.head` anchor that makes tail
+truncation detectable and a sequence that continues across
+sessions. Keep the file (and its anchor) and the trash directory
+**outside** the granted roots so the agent cannot tamper with its
+own trail. Full format, threat model, and privacy rules:
+`docs/AGENT_AUDIT_PERSISTENCE.md`.
 
-```json
-{"seq":3,"unix_time":1766000000,"actor":"assistant","kind":"trash","paths":["/home/user/Documents/old.txt"],"outcome":"completed","detail":"ok"}
-```
-
-`agent.audit_log()` returns the same records in memory;
-`agent.audit_jsonl()` renders them as JSON lines.
+`agent.audit_log()` returns this session's records in memory (a
+bounded ring; each carries the persisted entry's `hash` when one
+was written); `agent.audit_jsonl()` renders them as JSON lines.
 
 ## Confirmation is the host's job (for now)
 

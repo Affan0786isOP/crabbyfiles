@@ -33,8 +33,12 @@
 //!   describes the effect without mutating anything, so a host UI can
 //!   show an approval prompt for exactly what would happen.
 //! - **Audit + undo.** [`Agent::audit_log`] records actor, request kind,
-//!   paths, and outcome for every attempt, optionally appended as JSON
-//!   lines to a file. Mutations push an inverse onto the undo stack;
+//!   paths, and outcome for every attempt. With
+//!   [`AgentPolicy::with_audit_file`] the trail is also persisted as a
+//!   hash-chained, fsynced, head-anchored append-only log
+//!   (`foundation::audit`; see `docs/AGENT_AUDIT_PERSISTENCE.md`) whose
+//!   sequence continues across sessions, and sink failures fail closed
+//!   instead of being swallowed. Mutations push an inverse onto the undo stack;
 //!   undoing a copy trashes the copy rather than deleting it, so a
 //!   mistaken undo is itself recoverable.
 //!
@@ -47,9 +51,11 @@
 //! See `docs/AGENT_API.md` for the full guide.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+use foundation::audit::{Anchor as AuditAnchor, AuditConfig, AuditRecord, PersistentAuditLog};
 
 use crate::entry::{list_directory, now_unix, Entry};
 use crate::ops::{copy_path, move_path, rename_path, ConflictPolicy, OpError};
@@ -121,9 +127,14 @@ pub struct AgentPolicy {
     pub max_copy_files: u64,
     /// Cap on bytes returned by one text read. Default 1 MiB.
     pub max_read_bytes: usize,
-    /// Optional append-only JSON-lines audit sink. Keep it outside the
-    /// granted roots so the agent cannot tamper with its own trail.
+    /// Optional persistent audit sink: a hash-chained, fsynced,
+    /// head-anchored append-only log (`foundation::audit`). Keep it
+    /// outside the granted roots so the agent cannot tamper with its
+    /// own trail (enforced at construction). A sibling
+    /// `<audit_file>.head` anchor file is maintained beside it.
     pub audit_file: Option<PathBuf>,
+    /// Durability/rotation tunables for `audit_file`.
+    pub audit_config: AuditConfig,
 }
 
 impl Default for AgentPolicy {
@@ -138,6 +149,7 @@ impl Default for AgentPolicy {
             max_copy_files: 10_000,
             max_read_bytes: 1 << 20,
             audit_file: None,
+            audit_config: AuditConfig::default(),
         }
     }
 }
@@ -174,6 +186,11 @@ impl AgentPolicy {
 
     pub fn with_audit_file(mut self, path: impl Into<PathBuf>) -> AgentPolicy {
         self.audit_file = Some(path.into());
+        self
+    }
+
+    pub fn with_audit_config(mut self, config: AuditConfig) -> AgentPolicy {
+        self.audit_config = config;
         self
     }
 
@@ -412,7 +429,9 @@ impl AuditOutcome {
 /// One append-only audit record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
-    /// Monotonic sequence number within this agent, starting at 1.
+    /// Monotonic sequence number. With a persistent audit file it
+    /// continues across sessions (recovered from the verified log);
+    /// in-memory only, it starts at 1 per agent.
     pub seq: u64,
     pub unix_time: i64,
     pub actor: String,
@@ -420,6 +439,11 @@ pub struct AuditEntry {
     pub paths: Vec<PathBuf>,
     pub outcome: AuditOutcome,
     pub detail: String,
+    /// Hex hash-chain commitment of the persisted entry, when a
+    /// persistent audit file recorded it; `None` for in-memory-only
+    /// entries and for the entry whose sink write failed (see
+    /// [`Agent::audit_sink_error`]).
+    pub hash: Option<String>,
 }
 
 impl AuditEntry {
@@ -430,8 +454,12 @@ impl AuditEntry {
             .iter()
             .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
             .collect();
+        let hash = match &self.hash {
+            Some(h) => format!("\"{}\"", json_escape(h)),
+            None => "null".to_string(),
+        };
         format!(
-            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\"}}",
+            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\",\"hash\":{}}}",
             self.seq,
             self.unix_time,
             json_escape(&self.actor),
@@ -439,6 +467,7 @@ impl AuditEntry {
             paths.join(","),
             self.outcome.label(),
             json_escape(&self.detail),
+            hash,
         )
     }
 }
@@ -675,8 +704,15 @@ pub struct Agent {
     /// Canonical trash directory (created on construction). Keep it
     /// outside the granted roots.
     trash_dir: PathBuf,
+    /// In-memory ring of this session's entries (oldest dropped
+    /// past the cap); the persistent log, when configured, is the
+    /// complete trail.
     audit: Vec<AuditEntry>,
     next_seq: u64,
+    audit_sink: Option<PersistentAuditLog>,
+    /// Sticky sink failure: once set, plan/execute refuse new work
+    /// (fail closed) until the host rebuilds the agent.
+    audit_error: Option<String>,
     undo_stack: Vec<Record>,
     redo_stack: Vec<Record>,
 }
@@ -783,25 +819,21 @@ impl Agent {
                     ),
                 });
             }
-            // Fail at construction, not silently on every append, when
-            // the sink can never be written.
-            match audit_resolved.parent() {
-                Some(parent) if parent.is_dir() => {}
-                _ => {
-                    return Err(AgentError::InvalidInput {
-                        reason: format!(
-                            "audit file parent does not exist: {}",
-                            audit_file.display()
-                        ),
-                    })
-                }
-            }
-            if audit_resolved.is_dir() {
-                return Err(AgentError::InvalidInput {
-                    reason: format!("audit file is a directory: {}", audit_file.display()),
-                });
-            }
         }
+        // Open (and fully verify) the persistent audit log at
+        // construction: a corrupt, truncated, symlinked, or
+        // already-open trail fails here, not silently on append.
+        let audit_sink = match &policy.audit_file {
+            Some(audit_file) => Some(
+                PersistentAuditLog::open(audit_file.clone(), policy.audit_config).map_err(|e| {
+                    AgentError::Io {
+                        reason: format!("audit sink {}: {e}", audit_file.display()),
+                    }
+                })?,
+            ),
+            None => None,
+        };
+        let next_seq = audit_sink.as_ref().map(|s| s.head().seq + 1).unwrap_or(1);
         fs::create_dir_all(&trash_dir)?;
         let trash_dir = fs::canonicalize(&trash_dir)?;
         Ok(Agent {
@@ -810,7 +842,9 @@ impl Agent {
             roots,
             trash_dir,
             audit: Vec::new(),
-            next_seq: 1,
+            next_seq,
+            audit_sink,
+            audit_error: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
@@ -830,6 +864,31 @@ impl Agent {
 
     pub fn audit_log(&self) -> &[AuditEntry] {
         &self.audit
+    }
+
+    /// The sticky persistent-audit sink failure, if one occurred.
+    /// While set, [`Agent::plan`] and [`Agent::execute`] refuse new
+    /// work: an attempt that cannot be audited must not run. The
+    /// host should surface this and rebuild the agent (reopening
+    /// re-verifies the log and recovers crash-window states).
+    pub fn audit_sink_error(&self) -> Option<&str> {
+        self.audit_error.as_deref()
+    }
+
+    /// Anchored head (seq + hash) of the persistent audit log, if
+    /// one is configured. Hosts can record this externally to
+    /// detect even a consistent rewrite of log + anchor.
+    pub fn audit_head(&self) -> Option<AuditAnchor> {
+        self.audit_sink.as_ref().map(|s| s.head())
+    }
+
+    fn audit_gate(&self) -> AgentResult<()> {
+        match &self.audit_error {
+            Some(reason) => Err(AgentError::Io {
+                reason: format!("audit sink failed earlier, refusing unaudited work: {reason}"),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Whole audit log as JSON lines (one object per line).
@@ -857,10 +916,13 @@ impl Agent {
     /// Validate a request and describe its effect, without mutating
     /// anything. Audited as a dry run (including denials).
     pub fn plan(&mut self, request: &AgentRequest) -> AgentResult<AgentPlan> {
+        self.audit_gate()?;
         match self.validate(request) {
             Ok(validated) => {
                 let plan = validated.plan(request.kind(), request.is_mutation());
-                self.record_audit(request, AuditOutcome::DryRun, plan.description.clone());
+                // A plan mutates nothing, so a sink failure can be
+                // reported as the call's error outright.
+                self.record_audit(request, AuditOutcome::DryRun, plan.description.clone())?;
                 Ok(plan)
             }
             Err(e) => {
@@ -869,7 +931,9 @@ impl Agent {
                 } else {
                     AuditOutcome::Failed
                 };
-                self.record_audit(request, outcome, e.to_string());
+                // The denial is the primary error; a sink failure is
+                // sticky and gates the next call (audit_sink_error).
+                let _ = self.record_audit(request, outcome, e.to_string());
                 Err(e)
             }
         }
@@ -877,6 +941,7 @@ impl Agent {
 
     /// Validate and execute a request. Every attempt is audited.
     pub fn execute(&mut self, request: AgentRequest) -> AgentResult<AgentResponse> {
+        self.audit_gate()?;
         let result = self.validate(&request).and_then(|v| self.run(v));
         match &result {
             Ok(response) => {
@@ -905,7 +970,11 @@ impl Agent {
                     }
                     _ => "ok".to_string(),
                 };
-                self.record_audit(&request, AuditOutcome::Completed, detail);
+                // The mutation already happened; a sink failure
+                // cannot un-happen it, so it is surfaced via the
+                // sticky audit_sink_error and gates all further
+                // work rather than misreporting this call as failed.
+                let _ = self.record_audit(&request, AuditOutcome::Completed, detail);
             }
             Err(e) => {
                 let outcome = if e.is_denial() {
@@ -913,32 +982,100 @@ impl Agent {
                 } else {
                     AuditOutcome::Failed
                 };
-                self.record_audit(&request, outcome, e.to_string());
+                let _ = self.record_audit(&request, outcome, e.to_string());
             }
         }
         result
     }
 
-    fn record_audit(&mut self, request: &AgentRequest, outcome: AuditOutcome, detail: String) {
-        let entry = AuditEntry {
+    /// Record one attempt in memory and, when configured, in the
+    /// persistent hash-chained log. Sink failures are returned and
+    /// made sticky (`audit_error`); the in-memory entry is kept
+    /// either way, with `hash: None` marking the unpersisted one.
+    fn record_audit(
+        &mut self,
+        request: &AgentRequest,
+        outcome: AuditOutcome,
+        detail: String,
+    ) -> AgentResult<()> {
+        /// In-memory ring cap; the persistent log is unbounded
+        /// (subject to its rotation policy).
+        const AUDIT_RING_CAP: usize = 4096;
+        let unix_time = now_unix();
+        let paths = request.audit_paths();
+        // Privacy: search query text is never recorded, only its
+        // length (plan descriptions embed the query, so rebuild
+        // the detail for search requests instead of trusting it).
+        let detail = match request {
+            AgentRequest::Search { root, query, .. } => match outcome {
+                AuditOutcome::Completed | AuditOutcome::DryRun => format!(
+                    "Search under {} (query {} chars)",
+                    root.display(),
+                    query.chars().count()
+                ),
+                AuditOutcome::Denied | AuditOutcome::Failed => {
+                    if query.is_empty() {
+                        detail
+                    } else {
+                        detail.replace(query.as_str(), "<query>")
+                    }
+                }
+            },
+            _ => detail,
+        };
+        // Detail for the persisted record: paths are part of the
+        // trail (as before), file contents and secrets never are.
+        // Search query text is recorded by length only.
+        let persisted_detail = if paths.is_empty() {
+            detail.clone()
+        } else {
+            let joined = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{detail} [{joined}]")
+        };
+        let mut entry = AuditEntry {
             seq: self.next_seq,
-            unix_time: now_unix(),
+            unix_time,
             actor: self.actor.clone(),
             kind: request.kind(),
-            paths: request.audit_paths(),
+            paths,
             outcome,
             detail,
+            hash: None,
         };
-        self.next_seq += 1;
-        if let Some(file) = &self.policy.audit_file {
-            // Best-effort append; the in-memory log stays authoritative
-            // for this session. A failed sink must not fail the request
-            // after the fact, but it is visible via audit_log() vs file.
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(file) {
-                let _ = writeln!(f, "{}", entry.to_json());
+        let mut result = Ok(());
+        let actor = self.actor.clone();
+        if let Some(sink) = &mut self.audit_sink {
+            match sink.append(AuditRecord {
+                unix_time,
+                actor: &actor,
+                action: request.kind(),
+                outcome: outcome.label(),
+                detail: &persisted_detail,
+            }) {
+                Ok(stored) => {
+                    entry.seq = stored.seq;
+                    entry.hash = Some(stored.hash_hex());
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    self.audit_error = Some(reason.clone());
+                    result = Err(AgentError::Io {
+                        reason: format!("audit sink append failed: {reason}"),
+                    });
+                }
             }
         }
+        self.next_seq = entry.seq + 1;
         self.audit.push(entry);
+        if self.audit.len() > AUDIT_RING_CAP {
+            let excess = self.audit.len() - AUDIT_RING_CAP;
+            self.audit.drain(..excess);
+        }
+        result
     }
 
     // -- policy resolution -------------------------------------------------
@@ -2030,9 +2167,23 @@ mod tests {
         let jsonl = agent.audit_jsonl();
         assert_eq!(jsonl.lines().count(), 3);
         assert!(jsonl.contains("\"actor\":\"audited-agent\""));
+        // On disk is the persistent hash-chained format (see
+        // docs/AGENT_AUDIT_PERSISTENCE.md), not the in-memory
+        // rendering; the hashes agree between the two.
         let on_disk = fs::read_to_string(&audit_file).unwrap();
         assert_eq!(on_disk.lines().count(), 3);
-        assert_eq!(on_disk.trim_end(), jsonl);
+        assert!(on_disk.contains("\"prev\":\"0000"));
+        for entry in log {
+            let hash = entry.hash.as_ref().unwrap();
+            assert!(on_disk.contains(hash), "hash {hash} not on disk");
+            assert!(jsonl.contains(hash));
+        }
+        let report = foundation::audit::verify_file(
+            &audit_file,
+            Some(&foundation::audit::anchor_path_for(&audit_file)),
+        )
+        .unwrap();
+        assert_eq!(report.head_seq, 3);
     }
 
     #[test]
@@ -2131,12 +2282,13 @@ mod tests {
             Agent::new("a", policy, &f.trash),
             Err(AgentError::InvalidInput { .. })
         ));
-        // Audit parent that does not exist fails fast, not silently.
+        // Audit parent that does not exist fails fast at sink
+        // open, not silently on append.
         let policy = AgentPolicy::read_write(&f.root)
             .with_audit_file(f.dir.path().join("missing/audit.jsonl"));
         assert!(matches!(
             Agent::new("a", policy, &f.trash),
-            Err(AgentError::InvalidInput { .. })
+            Err(AgentError::Io { .. })
         ));
         // Conflicting duplicate grants for one root are ambiguous.
         let policy = AgentPolicy::read_write(&f.root).grant(&f.root, Access::ReadOnly);
@@ -2302,6 +2454,84 @@ mod tests {
                 conflict: AgentConflict::Fail,
             }),
             Err(AgentError::NotFound { .. })
+        ));
+    }
+    #[test]
+    fn persistent_audit_seq_continues_and_tamper_refused() {
+        let f = fixture("agent-audit-persist");
+        fs::write(f.root.join("a.txt"), b"x").unwrap();
+        let audit_file = f.outside.join("audit.jsonl");
+        let policy = || {
+            AgentPolicy::read_write(&f.root)
+                .with_trash(true)
+                .with_audit_file(&audit_file)
+        };
+        {
+            let mut agent = Agent::new("test-agent", policy(), &f.trash).unwrap();
+            agent.execute(list(&f.root)).unwrap();
+            // Denied attempts are persisted too.
+            let _ = agent.execute(list(&f.outside));
+            assert_eq!(agent.audit_log().len(), 2);
+            assert!(agent.audit_log().iter().all(|e| e.hash.is_some()));
+            assert_eq!(agent.audit_head().unwrap().seq, 2);
+            assert!(agent.audit_sink_error().is_none());
+        }
+        {
+            // New session: sequence continues, does not reset.
+            let mut agent = Agent::new("test-agent", policy(), &f.trash).unwrap();
+            agent.execute(list(&f.root)).unwrap();
+            assert_eq!(agent.audit_log()[0].seq, 3);
+            assert_eq!(agent.audit_head().unwrap().seq, 3);
+        }
+        // Truncating the tail is caught by the anchor at open.
+        let text = fs::read_to_string(&audit_file).unwrap();
+        let first_line = text.lines().next().unwrap().to_string();
+        fs::write(&audit_file, format!("{first_line}\n")).unwrap();
+        assert!(matches!(
+            Agent::new("test-agent", policy(), &f.trash),
+            Err(AgentError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn persistent_audit_search_query_not_recorded() {
+        let f = fixture("agent-audit-privacy");
+        fs::write(f.root.join("needle.txt"), b"x").unwrap();
+        let audit_file = f.outside.join("audit.jsonl");
+        let mut agent = Agent::new(
+            "test-agent",
+            AgentPolicy::read_only(&f.root).with_audit_file(&audit_file),
+            &f.trash,
+        )
+        .unwrap();
+        let request = AgentRequest::Search {
+            root: f.root.clone(),
+            query: "needle-secret-query".into(),
+            include_hidden: false,
+            limit: None,
+        };
+        agent.plan(&request).unwrap();
+        agent.execute(request).unwrap();
+        drop(agent);
+        let persisted = fs::read_to_string(&audit_file).unwrap();
+        assert!(
+            !persisted.contains("needle-secret-query"),
+            "query text leaked into audit log: {persisted}"
+        );
+        assert!(persisted.contains("query 19 chars"), "{persisted}");
+    }
+
+    #[test]
+    fn audit_file_inside_root_still_refused() {
+        let f = fixture("agent-audit-inside-root");
+        let inside = f.root.join("audit.jsonl");
+        assert!(matches!(
+            Agent::new(
+                "test-agent",
+                AgentPolicy::read_write(&f.root).with_audit_file(&inside),
+                &f.trash,
+            ),
+            Err(AgentError::InvalidInput { .. })
         ));
     }
 }

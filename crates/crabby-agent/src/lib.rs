@@ -37,7 +37,11 @@ pub struct HostOptions {
     /// Grant patterns: `readonly`, `files.*`, `files.list`, `*`.
     pub grants: Vec<String>,
     pub trust_client_confirmation: bool,
+    /// Persistent hash-chained audit log path (see
+    /// `docs/AGENT_AUDIT_PERSISTENCE.md`). The MCP host defaults
+    /// this to [`default_audit_file`] unless `--no-audit-file`.
     pub audit_file: Option<PathBuf>,
+    pub no_audit_file: bool,
     pub trash_dir: Option<PathBuf>,
     pub export_root: Option<PathBuf>,
     pub actor: String,
@@ -69,6 +73,7 @@ impl HostOptions {
                 "--allow-content-search" => opts.allow_content_search = true,
                 "--trust-client-confirmation" => opts.trust_client_confirmation = true,
                 "--audit-file" => opts.audit_file = Some(value(&opts)?.into()),
+                "--no-audit-file" => opts.no_audit_file = true,
                 "--trash-dir" => opts.trash_dir = Some(value(&opts)?.into()),
                 "--export-root" => opts.export_root = Some(value(&opts)?.into()),
                 "--actor" => opts.actor = value(&opts)?,
@@ -114,7 +119,7 @@ impl HostOptions {
         }
         registry.set_trust_client_confirmation(self.trust_client_confirmation);
         if let Some(file) = &self.audit_file {
-            registry.set_audit_file(file.clone());
+            registry.set_audit_file(file.clone())?;
         }
         Ok(registry)
     }
@@ -130,10 +135,39 @@ pub fn usage() -> &'static str {
      \x20 --allow-trash        enable files.trash (needs a read-write root)\n\
      \x20 --allow-content-search  enable content: search phrases\n\
      \x20 --trust-client-confirmation  honor client _confirmed:true\n\
-     \x20 --audit-file FILE    append audit JSON lines\n\
+     \x20 --audit-file FILE    persistent hash-chained audit log (anchor: FILE.head)
+     \x20 --no-audit-file      MCP host: do not default to the per-user audit log\n\
      \x20 --trash-dir DIR      agent trash directory\n\
      \x20 --export-root DIR    confine paint.export here (default: first --root-rw)\n\
      \x20 --actor NAME         actor name recorded in audit"
+}
+
+/// Default per-user audit log location for hosts that persist by
+/// default (the MCP server): `$XDG_DATA_HOME/crabby-agent/audit.jsonl`
+/// or `~/.local/share/...` on Unix, `%LOCALAPPDATA%\\CrabbyAgent\\audit.jsonl`
+/// on Windows, `~/Library/Application Support/CrabbyAgent/audit.jsonl`
+/// on macOS. `None` when no home/data dir can be determined. The
+/// parent directory is NOT created here; the host creates it so a
+/// failure is reported in host context.
+pub fn default_audit_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("CrabbyAgent").join("audit.jsonl"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyAgent/audit.jsonl"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("crabby-agent/audit.jsonl"));
+        }
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/crabby-agent/audit.jsonl"))
+    }
 }
 
 pub fn now_unix() -> i64 {
