@@ -498,7 +498,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.push(search, "search-field");
     if app.demo {
         let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 18.0;
+        let cw = text.width(label, 11.0) + 42.0;
         chrome::status_pill(
             text,
             &mut p,
@@ -837,7 +837,7 @@ fn draw_list(
                 if entry.sensitive { pal.danger } else { CRAB },
             );
         }
-        let preview = text.fit(&entry.preview(), 14.5, w - 172.0);
+        let preview = text.fit(&entry.preview(), 14.5, w - 204.0);
         text.draw_bold(p, &preview, x + 64.0, cy + 30.0, 14.5, pal.ink);
         let meta = format!(
             "{} · {} · {}{}",
@@ -859,7 +859,7 @@ fn draw_list(
             },
         );
         // Pin + copy buttons.
-        let pin_r = Rect::new(x + w - 92.0, cy + 14.0, 38.0, 36.0);
+        let pin_r = Rect::new(x + w - 126.0, cy + 14.0, 38.0, 36.0);
         chrome::list_row(p, pin_r, pal, pin_r.contains(app.hover), false);
         pin_icon(
             p,
@@ -867,7 +867,7 @@ fn draw_list(
             if entry.pinned { CRAB } else { pal.faint },
             entry.pinned,
         );
-        let copy_r = Rect::new(x + w - 48.0, cy + 14.0, 38.0, 36.0);
+        let copy_r = Rect::new(x + w - 82.0, cy + 14.0, 72.0, 36.0);
         chrome::button(
             text,
             p,
@@ -966,7 +966,16 @@ fn draw_detail(
             masked_preview(&entry.text)
         )
     };
-    let mut cy = y + 64.0;
+    // Preview card fills the pane above the facts card.
+    let facts_pre = entry.detail_facts();
+    let fact_h_pre = 34.0 + facts_pre.len() as f32 * 24.0;
+    let preview_bottom = y + h - 150.0 - fact_h_pre - 32.0;
+    if preview_bottom > y + 110.0 {
+        let preview_card = Rect::new(x + 18.0, y + 52.0, w - 36.0, preview_bottom - (y + 52.0));
+        p.rounded_rect(preview_card, 10.0, pal.card);
+        p.border(preview_card, 10.0, 1.0, pal.border);
+    }
+    let mut cy = y + 84.0;
     for para in body.split('\n') {
         if para.is_empty() {
             cy += 12.0;
@@ -976,13 +985,58 @@ fn draw_detail(
             if cy > y + h - 190.0 {
                 break;
             }
-            text.draw(p, &line, x + 20.0, cy, 14.5, pal.ink);
+            text.draw(p, &line, x + 34.0, cy, 14.5, pal.ink);
             cy += 21.0;
         }
         if cy > y + h - 190.0 {
-            text.draw(p, "…", x + 20.0, cy, 14.5, pal.muted);
+            text.draw(p, "…", x + 34.0, cy, 14.5, pal.muted);
             break;
         }
+    }
+    // Kind-specific facts card: fills the detail pane with
+    // useful, honest metadata instead of empty paper.
+    let facts = entry.detail_facts();
+    let fact_h = 34.0 + facts.len() as f32 * 24.0;
+    let fact_y = (y + h - 150.0 - fact_h - 18.0).max(cy + 14.0);
+    let fact_card = Rect::new(x + 18.0, fact_y, w - 36.0, fact_h);
+    p.rounded_rect(fact_card, 10.0, pal.card);
+    p.border(fact_card, 10.0, 1.0, pal.border);
+    if entry.kind == EntryKind::Color && !entry.sensitive {
+        if let Some(c) = parse_color(&entry.text) {
+            p.rounded_rect(
+                Rect::new(fact_card.x() + 14.0, fact_y + 10.0, 26.0, 26.0),
+                7.0,
+                Color::from_argb_u32(c),
+            );
+            p.border(
+                Rect::new(fact_card.x() + 14.0, fact_y + 10.0, 26.0, 26.0),
+                7.0,
+                1.0,
+                pal.border,
+            );
+        }
+    }
+    text.draw_bold(
+        p,
+        "Details",
+        fact_card.x() + 52.0,
+        fact_y + 27.0,
+        12.5,
+        pal.ink,
+    );
+    for (i, (label, value)) in facts.iter().enumerate() {
+        let ry = fact_y + 52.0 + i as f32 * 24.0;
+        text.draw(p, label, fact_card.x() + 16.0, ry, 12.5, pal.faint);
+        let shown = text.fit(value, 12.5, fact_card.width() - 150.0);
+        text.draw_right(
+            p,
+            &shown,
+            fact_card.right() - 16.0,
+            ry,
+            12.5,
+            pal.muted,
+            false,
+        );
     }
     // Metadata.
     let meta_y = y + h - 150.0;

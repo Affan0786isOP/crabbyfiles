@@ -2312,8 +2312,59 @@ fn quick_tile_rect(body: Rect, i: usize) -> Rect {
         94.0,
     )
 }
-fn notif_action_rect(row: Rect) -> Rect {
-    Rect::new(row.right() - 132.0, row.center().y - 16.0, 116.0, 32.0)
+
+/// Notification center layout, shared by draw + click: cards
+/// grouped by app with a header row per group. Returns
+/// (item index, card rect) plus (app, count, header rect).
+fn notif_panel_layout(
+    body: Rect,
+    items: &[Notification],
+) -> (Vec<(usize, Rect)>, Vec<(String, usize, Rect)>) {
+    let mut cards = Vec::new();
+    let mut headers = Vec::new();
+    let mut y = body.y() + 48.0;
+    for (app, idxs) in group_notifications_by_app(items) {
+        if y + 30.0 > body.bottom() - 36.0 {
+            break;
+        }
+        headers.push((app, idxs.len(), Rect::new(body.x(), y, body.width(), 26.0)));
+        y += 30.0;
+        for i in idxs {
+            if y + 92.0 > body.bottom() - 36.0 {
+                break;
+            }
+            cards.push((i, Rect::new(body.x(), y, body.width(), 92.0)));
+            y += 100.0;
+        }
+        y += 6.0;
+    }
+    (cards, headers)
+}
+/// Action buttons on a notification card, right-aligned along
+/// the card footer. Widths are label-length based so draw and
+/// click agree without a font handle in the click path.
+fn notif_card_action_rects(card: Rect, labels: &[&str]) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    let mut rx = card.right() - 14.0;
+    for label in labels.iter().rev() {
+        let bw = (34.0 + label.chars().count() as f32 * 7.6).clamp(76.0, 170.0);
+        rx -= bw;
+        rects.push(Rect::new(rx, card.bottom() - 42.0, bw, 30.0));
+        rx -= 8.0;
+    }
+    rects.reverse();
+    rects
+}
+fn notif_dismiss_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 40.0, card.y() + 8.0, 28.0, 28.0)
+}
+fn clip_row_rect(body: Rect, i: usize) -> Rect {
+    Rect::new(
+        body.x(),
+        body.y() + 48.0 + i as f32 * 66.0,
+        body.width(),
+        58.0,
+    )
 }
 
 /// Quick Settings lock-preview button (below the steppers).
@@ -3153,6 +3204,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         View::Notifications => {
             let cb = clear_btn_rect(body);
             p.rounded_rect(cb, 9.0, pal.card);
+            p.border(cb, 9.0, 1.0, pal.border);
             text.draw(
                 p,
                 "Clear all",
@@ -3164,7 +3216,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 &format!(
-                    "{} notifications · {} unread",
+                    "{} notifications \u{b7} {} unread",
                     shell.notifications.items().len(),
                     shell.notifications.unread()
                 ),
@@ -3183,69 +3235,156 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     pal.faint,
                 );
             }
-            for (i, n) in shell.notifications.items().iter().take(6).enumerate() {
-                let row = Rect::new(
-                    body.x(),
-                    body.y() + 48.0 + i as f32 * 74.0,
-                    body.width(),
-                    66.0,
+            let items = shell.notifications.items();
+            let (cards, headers) = notif_panel_layout(body, items);
+            for (app, count, hr) in &headers {
+                text.draw(p, app, hr.x() + 2.0, hr.y() + 18.0, 13.5, pal.muted);
+                let label = format!("{count}");
+                let chip = Rect::new(
+                    hr.x() + 10.0 + text.width(app, 13.5),
+                    hr.y() + 3.0,
+                    22.0,
+                    18.0,
                 );
-                p.rounded_rect(row, 12.0, if n.read { pal.card } else { pal.card_hover });
+                p.rounded_rect(chip, 9.0, pal.card_hover);
+                text.draw(
+                    p,
+                    &label,
+                    chip.center().x - text.width(&label, 11.0) / 2.0,
+                    chip.center().y + 4.0,
+                    11.0,
+                    pal.muted,
+                );
+            }
+            let now = unix_now();
+            for (i, row) in &cards {
+                let n = &items[*i];
+                p.rounded_rect(*row, 14.0, if n.read { pal.card } else { pal.card_hover });
+                p.border(*row, 14.0, 1.0, pal.border);
+                if n.urgency == Urgency::Critical {
+                    p.rounded_rect(
+                        Rect::new(row.x(), row.y() + 12.0, 5.0, row.height() - 24.0),
+                        2.5,
+                        shell.theme.danger,
+                    );
+                }
+                // App tile with initial.
+                let tile = Rect::new(row.x() + 14.0, row.y() + 14.0, 38.0, 38.0);
+                p.rounded_rect(tile, 10.0, accent(shell));
+                let initial = n
+                    .app
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "C".into());
+                text.draw(
+                    p,
+                    &initial,
+                    tile.center().x - text.width(&initial, 17.0) / 2.0,
+                    tile.center().y + 6.0,
+                    17.0,
+                    Color::WHITE,
+                );
                 if !n.read {
                     p.circle(
-                        Point::new(row.x() + 18.0, row.y() + 20.0),
-                        5.0,
+                        Point::new(row.x() + 62.0, row.y() + 22.0),
+                        4.0,
                         accent(shell),
                     );
                 }
                 text.draw(
                     p,
-                    &text.fit(&n.title, 16.0, row.width() - 60.0),
-                    row.x() + 34.0,
-                    row.y() + 26.0,
+                    &text.fit(&n.title, 16.0, row.width() - 190.0),
+                    row.x() + 72.0,
+                    row.y() + 28.0,
                     16.0,
                     pal.text,
                 );
-                if let Some(action) = n
+                let age = relative_age_label(now, n.created_unix);
+                text.draw(
+                    p,
+                    &age,
+                    row.right() - 48.0 - text.width(&age, 12.0),
+                    row.y() + 26.0,
+                    12.0,
+                    pal.faint,
+                );
+                // Dismiss X.
+                let dr = notif_dismiss_rect(*row);
+                if dr.contains(shell.hover) {
+                    p.rounded_rect(dr, 8.0, pal.card_hover);
+                }
+                let c = dr.center();
+                p.line(
+                    Point::new(c.x - 5.0, c.y - 5.0),
+                    Point::new(c.x + 5.0, c.y + 5.0),
+                    1.8,
+                    pal.muted,
+                );
+                p.line(
+                    Point::new(c.x + 5.0, c.y - 5.0),
+                    Point::new(c.x - 5.0, c.y + 5.0),
+                    1.8,
+                    pal.muted,
+                );
+                if !n.body.is_empty() {
+                    text.draw(
+                        p,
+                        &text.fit(&n.body, 13.0, row.width() - 100.0),
+                        row.x() + 72.0,
+                        row.y() + 50.0,
+                        13.0,
+                        pal.faint,
+                    );
+                }
+                // Every non-default action is a real button.
+                let actions: Vec<&NotificationAction> = n
                     .actions
                     .iter()
-                    .find(|a| a.id != "default")
-                    .or_else(|| n.actions.first())
-                {
-                    let br = notif_action_rect(row);
-                    p.rounded_rect(br, 8.0, accent(shell));
-                    let label = text.fit(&action.label, 13.0, br.width() - 12.0);
+                    .filter(|a| a.id != "default")
+                    .take(3)
+                    .collect();
+                let labels: Vec<&str> = actions.iter().map(|a| a.label.as_str()).collect();
+                for (j, br) in notif_card_action_rects(*row, &labels).iter().enumerate() {
+                    let primary = j == 0;
+                    p.rounded_rect(
+                        *br,
+                        9.0,
+                        if primary {
+                            accent(shell)
+                        } else if br.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    if !primary {
+                        p.border(*br, 9.0, 1.0, pal.border);
+                    }
+                    let label = text.fit(labels[j], 13.0, br.width() - 16.0);
                     text.draw(
                         p,
                         &label,
                         br.center().x - text.width(&label, 13.0) / 2.0,
                         br.center().y + 5.0,
                         13.0,
-                        Color::WHITE,
+                        if primary { Color::WHITE } else { pal.text },
                     );
                 }
-                let mut sub = if n.body.is_empty() {
-                    n.app.clone()
-                } else {
-                    format!("{} · {}", n.app, n.body)
-                };
-                if !n.actions.is_empty() {
-                    let labels: Vec<&str> = n.actions.iter().map(|a| a.label.as_str()).collect();
-                    sub = format!("{sub}  [{}]", labels.join("] ["));
-                }
-                text.draw(
-                    p,
-                    &text.fit(&sub, 13.0, row.width() - 60.0),
-                    row.x() + 34.0,
-                    row.y() + 50.0,
-                    13.0,
-                    pal.faint,
-                );
             }
+            text.draw(
+                p,
+                "Click a notification to open it \u{b7} X dismisses \u{b7} actions run in the sending app",
+                body.x(),
+                body.bottom() - 10.0,
+                12.0,
+                pal.faint,
+            );
         }
         View::Clipboard => {
             let cb = clear_btn_rect(body);
             p.rounded_rect(cb, 9.0, pal.card);
+            p.border(cb, 9.0, 1.0, pal.border);
             text.draw(
                 p,
                 "Clear",
@@ -3256,7 +3395,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Click an entry to copy it back. Secrets are masked.",
+                &format!(
+                    "{} entries \u{b7} click to copy back \u{b7} secrets are masked",
+                    shell.clipboard.entries().len()
+                ),
                 body.x(),
                 body.y() + 24.0,
                 15.0,
@@ -3272,20 +3414,43 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     pal.faint,
                 );
             }
-            for (i, e) in shell.clipboard.entries().iter().take(8).enumerate() {
-                let row = Rect::new(
-                    body.x(),
-                    body.y() + 48.0 + i as f32 * 52.0,
-                    body.width(),
-                    44.0,
-                );
+            for (i, e) in shell.clipboard.entries().iter().take(7).enumerate() {
+                let row = clip_row_rect(body, i);
+                if row.bottom() > body.bottom() - 36.0 {
+                    break;
+                }
                 p.rounded_rect(
                     row,
-                    10.0,
+                    12.0,
                     if row.contains(shell.hover) {
                         pal.card_hover
                     } else {
                         pal.card
+                    },
+                );
+                p.border(row, 12.0, 1.0, pal.border);
+                // Kind chip.
+                let kind = clipboard_kind_label(e);
+                let chip = Rect::new(row.x() + 14.0, row.center().y - 13.0, 74.0, 26.0);
+                p.rounded_rect(
+                    chip,
+                    13.0,
+                    if kind == "Secret" {
+                        shell.theme.danger.with_alpha(36)
+                    } else {
+                        pal.selected
+                    },
+                );
+                text.draw(
+                    p,
+                    kind,
+                    chip.center().x - text.width(kind, 12.0) / 2.0,
+                    chip.center().y + 4.5,
+                    12.0,
+                    if kind == "Secret" {
+                        shell.theme.danger
+                    } else {
+                        pal.text
                     },
                 );
                 // Sensitive entries are masked in the panel too:
@@ -3294,13 +3459,51 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 let one_line = clipboard_preview(e);
                 text.draw(
                     p,
-                    &text.fit(&one_line, 14.0, row.width() - 32.0),
-                    row.x() + 16.0,
-                    row.center().y + 5.0,
-                    14.0,
+                    &text.fit(&one_line, 14.5, row.width() - 230.0),
+                    row.x() + 102.0,
+                    row.y() + 26.0,
+                    14.5,
                     pal.text,
                 );
+                let meta = format!(
+                    "{} chars \u{b7} {} line{}",
+                    e.chars().count(),
+                    e.lines().count().max(1),
+                    if e.lines().count() > 1 { "s" } else { "" }
+                );
+                text.draw(p, &meta, row.x() + 102.0, row.y() + 46.0, 12.0, pal.faint);
+                // Copy button.
+                let br = Rect::new(row.right() - 92.0, row.center().y - 16.0, 78.0, 32.0);
+                p.rounded_rect(
+                    br,
+                    9.0,
+                    if br.contains(shell.hover) {
+                        accent(shell)
+                    } else {
+                        pal.card_hover
+                    },
+                );
+                text.draw(
+                    p,
+                    "Copy",
+                    br.center().x - text.width("Copy", 13.0) / 2.0,
+                    br.center().y + 5.0,
+                    13.0,
+                    if br.contains(shell.hover) {
+                        Color::WHITE
+                    } else {
+                        pal.text
+                    },
+                );
             }
+            text.draw(
+                p,
+                "Pin, search and reveal live in Crabby Clipboard \u{b7} this panel is the quick copy-back list",
+                body.x(),
+                body.bottom() - 10.0,
+                12.0,
+                pal.faint,
+            );
         }
         View::Calculator => {
             let gw = (body.width() * 0.60).clamp(320.0, 540.0);
@@ -4718,58 +4921,57 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.persist_notifications();
                 return;
             }
-            let items: Vec<Notification> = shell
-                .notifications
-                .items()
-                .iter()
-                .take(6)
-                .cloned()
-                .collect();
-            for (i, n) in items.iter().enumerate() {
-                let row = Rect::new(
-                    body.x(),
-                    body.y() + 48.0 + i as f32 * 74.0,
-                    body.width(),
-                    66.0,
-                );
-                if row.contains(pt) {
-                    // Action chip first, then default action, else dismiss.
-                    let chip_action = n
-                        .actions
-                        .iter()
-                        .find(|a| a.id != "default")
-                        .or_else(|| n.actions.first());
-                    if notif_action_rect(row).contains(pt) {
-                        if let Some(action) = chip_action {
-                            shell.service_send(ServiceCommand::InvokeAction {
-                                id: n.id as u32,
-                                action: action.id.clone(),
-                            });
-                            if !n.resident {
-                                shell.notifications.dismiss(n.id);
-                            }
-                            shell.persist_notifications();
-                            shell.status = "Notification action sent".into();
-                            return;
-                        }
-                    }
-                    if let Some(action) = n.actions.iter().find(|a| a.id == "default") {
+            let items: Vec<Notification> = shell.notifications.items().to_vec();
+            let (cards, _) = notif_panel_layout(body, &items);
+            for (i, row) in cards {
+                if !row.contains(pt) {
+                    continue;
+                }
+                let n = &items[i];
+                if notif_dismiss_rect(row).contains(pt) {
+                    shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                    shell.notifications.dismiss(n.id);
+                    shell.status = "Notification dismissed".into();
+                    shell.persist_notifications();
+                    return;
+                }
+                let actions: Vec<&NotificationAction> = n
+                    .actions
+                    .iter()
+                    .filter(|a| a.id != "default")
+                    .take(3)
+                    .collect();
+                let labels: Vec<&str> = actions.iter().map(|a| a.label.as_str()).collect();
+                for (j, br) in notif_card_action_rects(row, &labels).iter().enumerate() {
+                    if br.contains(pt) {
                         shell.service_send(ServiceCommand::InvokeAction {
                             id: n.id as u32,
-                            action: action.id.clone(),
+                            action: actions[j].id.clone(),
                         });
                         if !n.resident {
                             shell.notifications.dismiss(n.id);
                         }
-                        shell.status = "Notification opened".into();
-                    } else {
-                        shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
-                        shell.notifications.dismiss(n.id);
-                        shell.status = "Notification dismissed".into();
+                        shell.persist_notifications();
+                        shell.status = "Notification action sent".into();
+                        return;
                     }
-                    shell.persist_notifications();
-                    return;
                 }
+                if let Some(action) = n.actions.iter().find(|a| a.id == "default") {
+                    shell.service_send(ServiceCommand::InvokeAction {
+                        id: n.id as u32,
+                        action: action.id.clone(),
+                    });
+                    if !n.resident {
+                        shell.notifications.dismiss(n.id);
+                    }
+                    shell.status = "Notification opened".into();
+                } else {
+                    shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                    shell.notifications.dismiss(n.id);
+                    shell.status = "Notification dismissed".into();
+                }
+                shell.persist_notifications();
+                return;
             }
         }
         View::Quick => {
@@ -4816,14 +5018,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.status = "Clipboard history cleared".into();
                 return;
             }
-            let entries: Vec<String> = shell.clipboard.entries().iter().take(8).cloned().collect();
+            let entries: Vec<String> = shell.clipboard.entries().iter().take(7).cloned().collect();
             for (i, e) in entries.iter().enumerate() {
-                let row = Rect::new(
-                    body.x(),
-                    body.y() + 48.0 + i as f32 * 52.0,
-                    body.width(),
-                    44.0,
-                );
+                let row = clip_row_rect(body, i);
                 if row.contains(pt) {
                     shell.pending_clipboard_set = Some(e.clone());
                     shell.status = "Copied to clipboard".into();
