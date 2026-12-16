@@ -19,3 +19,12 @@ crabby-calculator = { path = "../crabby-calculator" }
 crabby-clock = { path = "../crabby-clock" }
 crabby-clipboard = { path = "../crabby-clipboard" }
 crabby-paint = { path = "../crabby-paint" }
+crabby-browser = { path = "../crabby-browser" }
+crabby-mail = { path = "../crabby-mail" }
+crabby-calendar = { path = "../crabby-calendar" }
+crabby-notes = { path = "../crabby-notes" }
+crabby-media = { path = "../crabby-media" }
+crabby-pdf = { path = "../crabby-pdf" }
+crabby-archive = { path = "../crabby-archive" }
+crabby-backup = { path = "../crabby-backup" }
+crabby-store = { path = "../crabby-store" }

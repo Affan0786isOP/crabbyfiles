@@ -1316,6 +1316,7 @@ pub fn register_suite(
     policy: AgentPolicy,
     trash_dir: PathBuf,
     export_root: Option<PathBuf>,
+    p1: &crate::apps_p1::P1Options,
     now_unix: i64,
 ) -> Result<(), BusError> {
     registry.register(Box::new(FilesApp::new(actor, policy, trash_dir)?));
@@ -1331,6 +1332,7 @@ pub fn register_suite(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         export_root,
     )));
+    crate::apps_p1::register_p1(registry, p1);
     let _ = now_unix;
     Ok(())
 }

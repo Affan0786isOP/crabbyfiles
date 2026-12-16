@@ -57,6 +57,59 @@ applies underneath bus grants. Clipboard sensitive reads stay off
 unless the host enables them in code; `paint.export` is confined
 to a host-chosen export root and never overwrites.
 
+## P1 apps (browser, mail, calendar, notes, media, pdf, archive, backup, store)
+
+Descriptors are derived from each facade's own `actions()` catalog
+(91 verbs) plus three facade methods the catalogs omit
+(`pdf.add_highlight`, `backup.list_snapshots`, `backup.history`),
+so the registry cannot drift from what the apps enforce. Honest
+availability is part of the descriptor: verbs the facade marks
+unavailable carry `[unavailable: <reason>]`, are registered as
+mutating + confirmation-required (never covered by `readonly`),
+and dispatch refuses with the facade's reason. That includes
+`browser.start_download`, `browser.set_privacy_settings`,
+`mail.delete_permanently`, `mail.sync_account`,
+`calendar.import_ics`, `calendar.send_invitation`,
+`notes.purge_note`, and `notes.export_notes` — there is no
+permanent-delete verb anywhere in the registry (trash only).
+`mail.send_message` dispatches to the facade, which always
+refuses: no SMTP transport/credentials are wired to it, and
+`mail.queue_draft` only queues to the Outbox. `store.install`
+requires a verified signed manifest (`store.load_manifest`)
+under a host-pinned key (`--store-key-hex`); with no key pinned
+both refuse. Archive extract/create are confined to
+`--archive-root` (default: the export root; none = refused), and
+replacing files is its own verb (`archive.extract_replace`,
+likewise `backup.execute_restore_overwrite`) gated by
+`--allow-overwrite`.
+
+Sensitive surfaces stay default-off in the facades even when the
+bus grants the action, until the host opts in: browser history
+(`--allow-history`), mail bodies (`--allow-mail-body`) and
+queueing (`--allow-mail-queue`), calendar details
+(`--allow-calendar-details`), note bodies (`--allow-notes-body`),
+PDF text (`--allow-pdf-text`), archive entry contents
+(`--allow-archive-content`), backup pruning
+(`--allow-backup-prune`), and media filesystem scan
+(`--allow-media-scan`). Sensitive reads and every control attempt
+are audited by the facades as well as the bus. Destructive verbs
+(trash, delete, clear, prune, uninstall, install, extract,
+restore, …) require confirmation; undo ids exist where a real
+inverse exists (notes trash/restore/pin/archive, mail
+read/flag), and other mutations state their undo story in the
+result `note`.
+
+Confirmation separation: the agent cannot supply actor,
+permissions, or confirmation state. MCP strips `actor`,
+`permissions`, `confirmed` (and underscore variants) from tool
+arguments; only `_confirmed` is read, and it is honored only
+when the host enabled `--trust-client-confirmation`. Residual
+limitation: in that mode `_confirmed` is still a caller
+assertion, not a host-issued token — there are no host
+confirmation tokens in the base yet. Hosts that need proof of
+human approval should use the server-side prompt (`--prompt` on
+IPC, or the `Registry::set_prompt` callback when embedding).
+
 ## Host options (both binaries)
 
 ```text
@@ -71,6 +124,19 @@ to a host-chosen export root and never overwrites.
 --trash-dir DIR                 agent trash directory
 --export-root DIR               confine paint.export (default: first --root-rw)
 --actor NAME                    audit actor name
+--allow-history                 browser history reads (audited)
+--allow-mail-body               mail body reads (audited)
+--allow-mail-queue              queue drafts to Outbox (never sends)
+--allow-calendar-details        event details/export (audited)
+--allow-notes-body              note body reads (audited)
+--allow-pdf-text                PDF text reads (audited)
+--allow-archive-content         archive entry reads (audited)
+--allow-overwrite               archive/backup overwrite verbs
+--allow-backup-prune            backup retention pruning
+--allow-media-scan              media filesystem scan
+--archive-root DIR              confine archive extract/create (default: export root)
+--store-key-hex HEX             pin store signing key (none = no installs)
+--store-channel NAME            expected manifest channel (default stable)
 ```
 
 With no roots, files actions are denied by the core policy even
@@ -169,9 +235,11 @@ registry with grant state; `crabby-agent call <action> '<json>'
   these actions. Same-user processes that can read the token
   file are trusted to *ask*; grants and prompts still decide.
 - Suite app state in the standalone binaries is session-local
-  (empty clock/clipboard, fresh canvas): the bus is ready to be
-  hosted inside the running suite apps, which own real state.
-  Files actions operate on real granted roots today.
+  (empty clock/clipboard, fresh canvas; empty P1 mail/calendar/
+  notes/media/backup state, sample PDF/archive documents, no
+  store key): the bus is ready to be hosted inside the running
+  suite apps, which own real state. Files actions operate on
+  real granted roots today.
 - One registry, serialized calls: audit sequence and undo order
   are total. IPC handles one request per connection.
 - No MCP resources/prompts/sampling yet; tools only.

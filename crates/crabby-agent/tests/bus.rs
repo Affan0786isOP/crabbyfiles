@@ -275,8 +275,10 @@ fn suite_actions_and_registry_listing() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5 + bus 3
-    assert_eq!(list.len(), 35);
+    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5
+    // + P1 apps 94 (browser 16, mail 13, calendar 10, notes 16,
+    // media 9, pdf 9, archive 6, backup 9, store 6) + bus 3
+    assert_eq!(list.len(), 129);
     assert!(list.iter().any(|a| {
         a.get("id").and_then(Json::as_str) == Some("files.trash")
             && a.get("allowed").and_then(Json::as_bool) == Some(false)

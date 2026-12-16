@@ -202,7 +202,13 @@ impl std::error::Error for BusError {}
 /// The suite facades prefix permission failures consistently.
 pub fn classify(message: String) -> BusError {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("permission denied") || lower.contains("outside granted roots") {
+    if lower.contains("permission denied")
+        || lower.contains("outside granted roots")
+        || lower.contains("not available")
+        || lower.contains("unavailable")
+        || lower.contains("no smtp")
+        || lower.starts_with("refused")
+    {
         BusError::PermissionDenied { reason: message }
     } else if lower.contains("confirmation required") {
         BusError::NeedsConfirmation { plan: None }

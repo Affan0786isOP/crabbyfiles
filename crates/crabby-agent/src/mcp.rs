@@ -14,6 +14,14 @@
 //! stripped before dispatch: `_dry_run` (plan only) and
 //! `_confirmed` (client asserts a human approved — honored
 //! only when the host enabled trust-client-confirmation).
+//! Caller-asserted authority fields (`actor`, `permissions`,
+//! `confirmed`, and their underscore variants) are stripped
+//! too: identity, grants, and confirmation state are host-side
+//! only, never agent-supplied. Note the residual limitation:
+//! when the host enables trust-client-confirmation, `_confirmed`
+//! is still a caller assertion, not a host-issued token; hosts
+//! that need proof should use the server-side prompt callback
+//! instead (see `bus`).
 //!
 //! Nothing here opens a socket. Stdout is protocol-only; all
 //! diagnostics go to stderr.
@@ -180,6 +188,19 @@ fn tools_call(registry: &mut Registry, actor: &str, params: &Json, now_unix: i64
             .remove("_confirmed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // Authority is host-side only: drop anything that looks
+        // like caller-asserted identity/grants/confirmation so
+        // adapters can never see (or be confused by) it.
+        for key in [
+            "actor",
+            "_actor",
+            "permissions",
+            "_permissions",
+            "confirmed",
+            "dry_run",
+        ] {
+            map.remove(key);
+        }
     }
     match registry.call(actor, &action_id(name), &arguments, opts, now_unix) {
         Ok(result) => Json::obj(vec![
