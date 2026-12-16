@@ -1,4 +1,7 @@
-//! App localization: message catalogs for en/es/fr/de/ru/ja/ar wired
+//! App localization: full message catalogs for en/es/fr/de/ru/ja/ar
+//! plus partial core catalogs for hi/pt/zh/ko/it (`i18n_extra`,
+//! labeled "(partial)" in the picker, English fallback for deeper
+//! dialogs) wired
 //! into the main chrome (sidebar, toolbar, headers, context menus,
 //! status bar, settings, confirm dialogs) and, via
 //! `i18n_dialogs`, the deeper dialogs (properties, batch rename,
@@ -17,8 +20,10 @@
 use foundation::i18n::{format_date, format_number, Date, Locale, MessageCatalog, PluralCategory};
 use std::sync::{OnceLock, RwLock};
 
-/// Shipped languages: (id, native name shown in Settings).
-pub(crate) const LANGUAGES: [(&str, &str); 7] = [
+/// Languages with a complete catalog (every key in `STRINGS` and
+/// `i18n_dialogs`): (id, native name shown in Settings). Row order
+/// in those tables matches this order.
+pub(crate) const FULL_LANGUAGES: [(&str, &str); 7] = [
     ("en", "English"),
     ("es", "Español"),
     ("fr", "Français"),
@@ -26,6 +31,35 @@ pub(crate) const LANGUAGES: [(&str, &str); 7] = [
     ("ru", "Русский"),
     ("ja", "日本語"),
     ("ar", "العربية"),
+];
+
+/// Languages with a partial core catalog (`i18n_extra`): main
+/// chrome translated, deeper dialogs fall back to English. The
+/// picker label says so in each language. Row order in
+/// `EXTRA_STRINGS` matches this order.
+pub(crate) const EXTRA_LANGUAGES: [(&str, &str); 5] = [
+    ("hi", "हिन्दी (आंशिक)"),
+    ("pt", "Português (parcial)"),
+    ("zh", "中文（部分）"),
+    ("ko", "한국어 (부분)"),
+    ("it", "Italiano (parziale)"),
+];
+
+/// All shipped languages for the Settings picker: full first,
+/// then partial.
+pub(crate) const LANGUAGES: [(&str, &str); 12] = [
+    FULL_LANGUAGES[0],
+    FULL_LANGUAGES[1],
+    FULL_LANGUAGES[2],
+    FULL_LANGUAGES[3],
+    FULL_LANGUAGES[4],
+    FULL_LANGUAGES[5],
+    FULL_LANGUAGES[6],
+    EXTRA_LANGUAGES[0],
+    EXTRA_LANGUAGES[1],
+    EXTRA_LANGUAGES[2],
+    EXTRA_LANGUAGES[3],
+    EXTRA_LANGUAGES[4],
 ];
 
 #[cfg(test)]
@@ -1722,12 +1756,26 @@ fn catalog() -> &'static MessageCatalog {
     CATALOG.get_or_init(|| {
         let mut cat = MessageCatalog::new("en");
         for (key, row) in STRINGS.iter().chain(crate::i18n_dialogs::all_strings()) {
-            for (i, (id, _)) in LANGUAGES.iter().enumerate() {
+            for (i, (id, _)) in FULL_LANGUAGES.iter().enumerate() {
+                cat.add(id, key, row[i]);
+            }
+        }
+        for (key, row) in crate::i18n_extra::EXTRA_STRINGS {
+            for (i, (id, _)) in EXTRA_LANGUAGES.iter().enumerate() {
                 cat.add(id, key, row[i]);
             }
         }
         for (key, per_lang) in PLURALS {
-            for (i, (id, _)) in LANGUAGES.iter().enumerate() {
+            for (i, (id, _)) in FULL_LANGUAGES.iter().enumerate() {
+                if let Some(forms) = per_lang.get(i) {
+                    for (category, template) in *forms {
+                        cat.add_plural(id, key, *category, template);
+                    }
+                }
+            }
+        }
+        for (key, per_lang) in crate::i18n_extra::EXTRA_PLURALS {
+            for (i, (id, _)) in EXTRA_LANGUAGES.iter().enumerate() {
                 if let Some(forms) = per_lang.get(i) {
                     for (category, template) in *forms {
                         cat.add_plural(id, key, *category, template);
@@ -1953,12 +2001,16 @@ mod tests {
             assert!(seen.insert(*key), "duplicate catalog key {key}");
             let expected = placeholders(row[0]);
             for (i, cell) in row.iter().enumerate() {
-                assert!(!cell.trim().is_empty(), "{key} missing {}", LANGUAGES[i].0);
+                assert!(
+                    !cell.trim().is_empty(),
+                    "{key} missing {}",
+                    FULL_LANGUAGES[i].0
+                );
                 assert_eq!(
                     placeholders(cell),
                     expected,
                     "{key} placeholder mismatch in {}",
-                    LANGUAGES[i].0
+                    FULL_LANGUAGES[i].0
                 );
             }
         }
@@ -1967,7 +2019,7 @@ mod tests {
             assert!(
                 differing > rows.len() * 3 / 4,
                 "{} only {differing}/{} rows differ from English",
-                LANGUAGES[i].0,
+                FULL_LANGUAGES[i].0,
                 rows.len()
             );
         }
@@ -2029,10 +2081,30 @@ mod tests {
             "Kopieren"
         );
         assert_eq!(cat.format(&Locale::parse("ja"), "col.size", &[]), "サイズ");
-        // Unsupported language falls back to English strings.
+        // Partial languages resolve core chrome; unsupported
+        // languages fall back to English strings.
         assert_eq!(
             cat.format(&Locale::parse("pt-BR"), "menu.open", &[]),
+            "Abrir"
+        );
+        assert_eq!(cat.format(&Locale::parse("hi-IN"), "menu.open", &[]), "खोलें");
+        assert_eq!(cat.format(&Locale::parse("zh-CN"), "col.size", &[]), "大小");
+        assert_eq!(
+            cat.format(&Locale::parse("nl-NL"), "menu.open", &[]),
             "Open"
+        );
+        // Partial catalogs fall back to English for deeper dialogs.
+        assert_eq!(
+            cat.format(&Locale::parse("ko"), "settings.smb_signing", &[]),
+            "SMB signing"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("pt-BR"), "status.shown", 1.0, &[]),
+            "1 item"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("zh"), "status.selected", 3.0, &[]),
+            "已选择 3 个"
         );
         // Plural categories: ru few/many, ar zero/two, ja other.
         assert_eq!(
@@ -2071,7 +2143,8 @@ mod tests {
         assert!(resolve("ar").is_rtl());
         assert!(!resolve("ja").is_rtl());
         assert_eq!(lang_index("fr"), 2);
-        assert_eq!(lang_index("pt"), 0);
+        assert_eq!(lang_index("pt"), 8);
+        assert_eq!(lang_index("nl"), 0);
     }
 
     #[test]
@@ -2088,5 +2161,52 @@ mod tests {
         assert!(fmt_size(1536).contains('١'));
         assert!(fmt_date(1_766_000_000).contains('٢'));
         init("en");
+    }
+    #[test]
+    fn extra_catalog_completeness() {
+        // Partial catalogs: every key must exist in the full
+        // tables (no orphan translations), placeholder sets match
+        // English, cells non-empty and actually translated.
+        let english: std::collections::HashMap<&str, &str> = STRINGS
+            .iter()
+            .chain(crate::i18n_dialogs::all_strings())
+            .map(|(key, row)| (*key, row[0]))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for (key, row) in crate::i18n_extra::EXTRA_STRINGS {
+            assert!(seen.insert(*key), "duplicate extra key {key}");
+            let en = english
+                .get(key)
+                .unwrap_or_else(|| panic!("extra key {key} not in full catalog"));
+            let expected = placeholders(en);
+            for (i, cell) in row.iter().enumerate() {
+                assert!(
+                    !cell.trim().is_empty(),
+                    "{key} missing {}",
+                    EXTRA_LANGUAGES[i].0
+                );
+                assert_eq!(
+                    placeholders(cell),
+                    expected,
+                    "{key} placeholder mismatch in {}",
+                    EXTRA_LANGUAGES[i].0
+                );
+            }
+        }
+        for i in 0..EXTRA_LANGUAGES.len() {
+            let differing = crate::i18n_extra::EXTRA_STRINGS
+                .iter()
+                .filter(|(key, row)| row[i] != english[key])
+                .count();
+            assert!(
+                differing > crate::i18n_extra::EXTRA_STRINGS.len() * 3 / 4,
+                "{} only {differing} rows differ from English",
+                EXTRA_LANGUAGES[i].0
+            );
+        }
+        assert_eq!(
+            LANGUAGES.len(),
+            FULL_LANGUAGES.len() + EXTRA_LANGUAGES.len()
+        );
     }
 }

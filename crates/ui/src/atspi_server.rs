@@ -26,10 +26,13 @@
 //!   `A11yCommand`s to the app, which routes them through the same
 //!   paths as keyboard input; a `true` reply means "queued", and
 //!   the next snapshot shows the result.
-//! - Events are focus + `StateChanged:focused` only; no children/text/
-//!   selection/property change events, and no `Cache` add/remove
-//!   signals. Clients polling `GetChildren`/`Cache.GetItems` still see
-//!   current data.
+//! - Events come from a snapshot diff (`atspi::diff_events`):
+//!   `ChildrenChanged`, `StateChanged`, `PropertyChange`,
+//!   `TextChanged`/`TextCaretMoved`/`TextSelectionChanged`,
+//!   `SelectionChanged`, `BoundsChanged`, `Announcement` for
+//!   live-region nodes, `Cache` Add/RemoveAccessible, plus the
+//!   legacy `Event.Focus:focus`. The first snapshot emits only
+//!   `Cache.Ready`; clients discover it via `Cache.GetItems`.
 //! - Node ids come from the app's tree builder and are only as stable
 //!   as the tree shape; a structural change can renumber siblings.
 //! - Extents are window coordinates for every `coord_type` (the app
@@ -41,9 +44,9 @@
 
 use crate::accessibility::{A11yCommand, A11yNode, A11yShared, Role, SelectMode};
 use crate::atspi::{
-    self, AtspiRole, AtspiState, IFACE_ACCESSIBLE, IFACE_ACTION, IFACE_APPLICATION, IFACE_CACHE,
-    IFACE_COMPONENT, IFACE_EDITABLE_TEXT, IFACE_SELECTION, IFACE_SOCKET, IFACE_TEXT, IFACE_VALUE,
-    OBJECT_PATH_PREFIX, ROOT_OBJECT_PATH,
+    self, AtspiRole, AtspiState, EventData, TreeEvent, IFACE_ACCESSIBLE, IFACE_ACTION,
+    IFACE_APPLICATION, IFACE_CACHE, IFACE_COMPONENT, IFACE_EDITABLE_TEXT, IFACE_SELECTION,
+    IFACE_SOCKET, IFACE_TEXT, IFACE_VALUE, OBJECT_PATH_PREFIX, ROOT_OBJECT_PATH,
 };
 use platform::dbus::{Message, MessageType, Value, FLAG_NO_REPLY_EXPECTED};
 use platform::dbus_client::{self, BusAddress, ClientError, Connection};
@@ -259,8 +262,11 @@ fn serve_once(
         }
     };
 
+    // Cache v2: tell clients the cache is ready to query.
+    let _ = conn.send_signal(ROOT_OBJECT_PATH, IFACE_CACHE, "Ready", &[]);
+
     let mut last_version = u64::MAX;
-    let mut last_focused: Option<u64> = None;
+    let mut last_tree: Option<A11yNode> = None;
     while !stop.load(Ordering::SeqCst) {
         match conn.recv_message(Duration::from_millis(200))? {
             Some(message) => {
@@ -301,26 +307,23 @@ fn serve_once(
             None => {}
         }
 
-        // Focus events from snapshot diffs.
+        // Events from snapshot diffs (children/state/property/
+        // text/selection/bounds/announcement/cache + legacy focus).
         let (tree, version) = shared.snapshot();
         if version != last_version {
             last_version = version;
-            let focused = tree.as_ref().and_then(focused_node_id);
-            if focused != last_focused {
-                if let Some(old) = last_focused {
-                    emit_state_changed(&mut conn, &bus_name, old, false);
-                }
-                if let Some(new) = focused {
-                    emit_state_changed(&mut conn, &bus_name, new, true);
-                    let _ = conn.send_signal(
-                        &atspi::object_path(new),
-                        "org.a11y.atspi.Event.Focus",
-                        "focus",
-                        &event_args("", 0, &bus_name, new),
-                    );
-                }
-                last_focused = focused;
+            let events = atspi::diff_events(last_tree.as_ref(), tree.as_ref());
+            if !events.is_empty() {
+                emit_tree_events(
+                    &mut conn,
+                    config,
+                    tree.as_ref(),
+                    &bus_name,
+                    &desktop_ref,
+                    &events,
+                );
             }
+            last_tree = tree;
         }
     }
     Ok(())
@@ -338,17 +341,96 @@ fn event_args(detail: &str, detail1: i32, bus_name: &str, id: u64) -> Vec<Value>
     ]
 }
 
-fn emit_state_changed(conn: &mut Connection, bus_name: &str, id: u64, focused: bool) {
-    let _ = conn.send_signal(
-        &atspi::object_path(id),
-        "org.a11y.atspi.Event.Object",
-        "StateChanged",
-        &event_args("focused", i32::from(focused), bus_name, id),
-    );
+/// Emit diff events on the wire. Object events use the standard
+/// `(s i i v (so))` signature; `StateChanged:focused` gaining
+/// focus also emits the legacy `Event.Focus:focus` Orca listens
+/// for. Cache events go on the root object.
+fn emit_tree_events(
+    conn: &mut Connection,
+    config: &AtspiConfig,
+    tree: Option<&A11yNode>,
+    bus_name: &str,
+    desktop_ref: &Value,
+    events: &[TreeEvent],
+) {
+    for event in events {
+        match event {
+            TreeEvent::Object {
+                node_id,
+                member,
+                detail,
+                detail1,
+                detail2,
+                data,
+            } => {
+                let any_data = match data {
+                    EventData::None => Value::Int32(0),
+                    EventData::Int(v) => Value::Int32(*v),
+                    EventData::Double(v) => Value::Double(*v),
+                    EventData::Text(s) => Value::String(s.clone()),
+                    EventData::Ref(id) => atspi::object_ref(bus_name, *id),
+                    EventData::Bounds(x, y, w, h) => Value::Struct(vec![
+                        Value::Int32(*x),
+                        Value::Int32(*y),
+                        Value::Int32(*w),
+                        Value::Int32(*h),
+                    ]),
+                };
+                let args = vec![
+                    Value::String(detail.clone()),
+                    Value::Int32(*detail1),
+                    Value::Int32(*detail2),
+                    Value::variant(any_data).expect("event any_data variant"),
+                    atspi::object_ref(bus_name, *node_id),
+                ];
+                let _ = conn.send_signal(
+                    &atspi::object_path(*node_id),
+                    "org.a11y.atspi.Event.Object",
+                    member,
+                    &args,
+                );
+                if *member == "StateChanged" && detail == "focused" && *detail1 == 1 {
+                    let _ = conn.send_signal(
+                        &atspi::object_path(*node_id),
+                        "org.a11y.atspi.Event.Focus",
+                        "focus",
+                        &event_args("", 0, bus_name, *node_id),
+                    );
+                }
+            }
+            TreeEvent::CacheAdd { node_id } => {
+                // AddAccessible carries the full cache item struct,
+                // built exactly as Cache.GetItems builds it.
+                if let Some(item) = tree.and_then(|t| {
+                    let ctx = Ctx {
+                        config,
+                        tree: Some(t),
+                        bus_name,
+                        desktop_ref,
+                        shared: None,
+                    };
+                    ctx.cache_item_for(*node_id)
+                }) {
+                    let _ =
+                        conn.send_signal(ROOT_OBJECT_PATH, IFACE_CACHE, "AddAccessible", &[item]);
+                }
+            }
+            TreeEvent::CacheRemove { node_id } => {
+                let _ = conn.send_signal(
+                    ROOT_OBJECT_PATH,
+                    IFACE_CACHE,
+                    "RemoveAccessible",
+                    &[atspi::object_ref(bus_name, *node_id)],
+                );
+            }
+        }
+    }
 }
 
 /// The deepest focused node (the window node is always "focused" in
-/// our tree, so prefer any focused descendant over it).
+/// our tree, so prefer any focused descendant over it). Test helper
+/// now that focus events come from the snapshot diff.
+#[cfg(test)]
 fn focused_node_id(root: &A11yNode) -> Option<u64> {
     fn walk(node: &A11yNode, depth: usize, best: &mut Option<(usize, u64)>) {
         if node.state.focused && best.map_or(true, |(d, _)| depth >= d) {
@@ -753,19 +835,13 @@ impl Ctx<'_> {
         ])
     }
 
-    fn cache_items(
-        &self,
-        node: &A11yNode,
-        parent: Option<&A11yNode>,
-        index: i32,
-        out: &mut Vec<Value>,
-    ) {
+    fn cache_item(&self, node: &A11yNode, parent: Option<&A11yNode>, index: i32) -> Value {
         let target = Target::Node {
             node,
             parent,
             index,
         };
-        out.push(Value::Struct(vec![
+        Value::Struct(vec![
             atspi::object_ref(self.bus_name, node.id),
             root_ref(self.bus_name),
             self.parent_ref(&target),
@@ -782,7 +858,38 @@ impl Ctx<'_> {
             atspi::get_role_reply(node),
             atspi::get_description_reply(node),
             atspi::get_state_reply(node),
-        ]));
+        ])
+    }
+
+    /// Cache item for one node id in the current tree (the
+    /// `AddAccessible` payload), or `None` if it already vanished.
+    fn cache_item_for(&self, id: u64) -> Option<Value> {
+        fn find<'a>(
+            node: &'a A11yNode,
+            parent: Option<&'a A11yNode>,
+            index: i32,
+            id: u64,
+        ) -> Option<(&'a A11yNode, Option<&'a A11yNode>, i32)> {
+            if node.id == id {
+                return Some((node, parent, index));
+            }
+            node.children
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| find(c, Some(node), i as i32, id))
+        }
+        let (node, parent, index) = find(self.tree?, None, 0, id)?;
+        Some(self.cache_item(node, parent, index))
+    }
+
+    fn cache_items(
+        &self,
+        node: &A11yNode,
+        parent: Option<&A11yNode>,
+        index: i32,
+        out: &mut Vec<Value>,
+    ) {
+        out.push(self.cache_item(node, parent, index));
         for (i, child) in node.children.iter().enumerate() {
             self.cache_items(child, Some(node), i as i32, out);
         }
@@ -1239,6 +1346,9 @@ impl Ctx<'_> {
             (IFACE_APPLICATION, "AtspiVersion") if matches!(target, Target::Root) => {
                 Some(Value::String("2.1".to_string()))
             }
+            // Cache interface version 2 (Ready signal + GetItems
+            // struct form we serve).
+            (IFACE_CACHE, "version") if matches!(target, Target::Root) => Some(Value::UInt32(2)),
             _ => None,
         }
     }
@@ -1282,6 +1392,7 @@ impl Ctx<'_> {
                             "Text",
                         ],
                         IFACE_SELECTION => &["NSelectedChildren"],
+                        IFACE_CACHE => &["version"],
                         _ => &[],
                     };
                     let entries = names
@@ -1840,34 +1951,48 @@ mod tests {
             ])]
         );
 
-        // Focus change -> StateChanged + Event.Focus signals. Move
-        // focus to the list (rebuild with different focused node).
-        let mut b = A11yTreeBuilder::new();
-        let item = b.node(
-            Role::ListItem,
-            "file.txt",
-            Rect::new(240.0, 96.0, 600.0, 36.0),
-        );
-        let list = b
-            .node(Role::List, "Files", Rect::new(240.0, 96.0, 600.0, 400.0))
-            .state(A11yState {
-                focused: true,
-                ..Default::default()
-            })
-            .children(vec![item]);
-        let tree2 = b
-            .node(
-                Role::Window,
-                "CrabbyFiles — /home",
-                Rect::new(0.0, 0.0, 1180.0, 760.0),
-            )
-            .children(vec![list]);
+        // Focus change + a new row -> StateChanged, Event.Focus,
+        // ChildrenChanged and Cache.AddAccessible signals. Same
+        // numeric ids as sample_tree (item 0, list 1, window 2),
+        // plus the added row at id 4.
+        let tree2 = A11yNode::new(
+            window_id,
+            Role::Window,
+            "CrabbyFiles — /home",
+            Rect::new(0.0, 0.0, 1180.0, 760.0),
+        )
+        .children(vec![A11yNode::new(
+            window_id - 1,
+            Role::List,
+            "Files",
+            Rect::new(240.0, 96.0, 600.0, 400.0),
+        )
+        .state(A11yState {
+            focused: true,
+            ..Default::default()
+        })
+        .children(vec![
+            A11yNode::new(
+                item_id,
+                Role::ListItem,
+                "file.txt",
+                Rect::new(240.0, 96.0, 600.0, 36.0),
+            ),
+            A11yNode::new(
+                4,
+                Role::ListItem,
+                "new.txt",
+                Rect::new(240.0, 132.0, 600.0, 36.0),
+            ),
+        ])]);
         shared.set(tree2);
 
         let mut saw_focus_event = false;
         let mut saw_state_changed = false;
-        for _ in 0..6 {
-            if saw_focus_event && saw_state_changed {
+        let mut saw_children_changed = false;
+        let mut saw_cache_add = false;
+        for _ in 0..16 {
+            if saw_focus_event && saw_state_changed && saw_children_changed && saw_cache_add {
                 break;
             }
             let message = recv(&mut reader, &mut buf);
@@ -1886,11 +2011,26 @@ mod tests {
                 (Some("org.a11y.atspi.Event.Object"), Some("StateChanged")) => {
                     saw_state_changed = true;
                 }
+                (Some("org.a11y.atspi.Event.Object"), Some("ChildrenChanged")) => {
+                    saw_children_changed = true;
+                    let args = message.body_values().unwrap();
+                    assert_eq!(args.len(), 5);
+                    assert_eq!(args[0], Value::String("add".into()));
+                }
+                (Some(IFACE_CACHE), Some("AddAccessible")) => {
+                    saw_cache_add = true;
+                    let args = message.body_values().unwrap();
+                    assert_eq!(args.len(), 1);
+                    // Full cache item struct ((so)(so)(so)iiassusau).
+                    assert_eq!(args[0].signature().unwrap(), "((so)(so)(so)iiassusau)");
+                }
                 _ => {}
             }
         }
         assert!(saw_focus_event, "no Event.Focus signal");
         assert!(saw_state_changed, "no StateChanged signal");
+        assert!(saw_children_changed, "no ChildrenChanged signal");
+        assert!(saw_cache_add, "no Cache.AddAccessible signal");
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&dir);

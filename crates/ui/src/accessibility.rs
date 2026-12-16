@@ -160,6 +160,19 @@ impl A11yCommand {
     }
 }
 
+/// Live-region politeness for status announcements (AT-SPI
+/// `Announcement`, UIA live region, NSAccessibility announcement).
+/// `None` for ordinary nodes: only nodes the app explicitly marks
+/// announce, so a constantly-changing status bar does not spam a
+/// screen reader on every navigation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveRegion {
+    #[default]
+    None,
+    Polite,
+    Assertive,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct A11yNode {
     pub id: u64,
@@ -178,6 +191,7 @@ pub struct A11yNode {
     /// Text selection as character offsets `(start, end)`; equal
     /// values are a bare caret. TextField nodes only.
     pub text_selection: Option<(usize, usize)>,
+    pub live: LiveRegion,
 }
 
 impl A11yNode {
@@ -193,6 +207,7 @@ impl A11yNode {
             action_id: None,
             range: None,
             text_selection: None,
+            live: LiveRegion::None,
         }
     }
     pub fn value(mut self, v: impl Into<String>) -> Self {
@@ -221,6 +236,10 @@ impl A11yNode {
     }
     pub fn text_selection(mut self, start: usize, end: usize) -> Self {
         self.text_selection = Some((start, end));
+        self
+    }
+    pub fn live(mut self, live: LiveRegion) -> Self {
+        self.live = live;
         self
     }
 

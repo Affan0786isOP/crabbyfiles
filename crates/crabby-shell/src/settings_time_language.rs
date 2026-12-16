@@ -55,11 +55,14 @@ pub fn valid_hostname(s: &str) -> bool {
     })
 }
 
-// ---------- locales: the 7 supported languages ----------
+// ---------- locales: the 17 supported languages ----------
 
 /// Supported display languages. Deliberately diverse: LTR Latin,
-/// Devanagari, CJK, and RTL Arabic, so layout/format code paths for
-/// script direction and non-Latin digits/month names are exercised.
+/// Cyrillic, Devanagari, CJK, Hangul, and RTL Arabic, so
+/// layout/format code paths for script direction and non-Latin
+/// digits/month names are exercised. This list and the app
+/// catalog (`crates/app/src/i18n.rs`) now agree on ru/hi/pt/zh/
+/// ko/it; the app marks its partial catalogs as such in the picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Locale {
     EnUs,
@@ -69,6 +72,16 @@ pub enum Locale {
     HiIn,
     JaJp,
     ArEg,
+    RuRu,
+    PtBr,
+    ZhCn,
+    KoKr,
+    ItIt,
+    NlNl,
+    PlPl,
+    TrTr,
+    UkUa,
+    IdId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +100,7 @@ pub struct LocaleInfo {
 }
 
 #[rustfmt::skip]
-pub const LOCALES: [LocaleInfo; 7] = [
+pub const LOCALES: [LocaleInfo; 17] = [
     LocaleInfo { locale: Locale::EnUs, code: "en-US", english_name: "English (United States)", native_name: "English (United States)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H12, default_first_weekday: Weekday::Sunday, default_date_format: DateFormat::MonthDayYear, },
     LocaleInfo { locale: Locale::EsEs, code: "es-ES", english_name: "Spanish (Spain)", native_name: "Español (España)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
     LocaleInfo { locale: Locale::FrFr, code: "fr-FR", english_name: "French (France)", native_name: "Français (France)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
@@ -95,10 +108,20 @@ pub const LOCALES: [LocaleInfo; 7] = [
     LocaleInfo { locale: Locale::HiIn, code: "hi-IN", english_name: "Hindi (India)", native_name: "हिन्दी (भारत)", script: "Devanagari", rtl: false, default_hour_cycle: HourCycle::H12, default_first_weekday: Weekday::Sunday, default_date_format: DateFormat::DayMonthYear, },
     LocaleInfo { locale: Locale::JaJp, code: "ja-JP", english_name: "Japanese (Japan)", native_name: "日本語（日本）", script: "Japanese", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Sunday, default_date_format: DateFormat::YearMonthDay, },
     LocaleInfo { locale: Locale::ArEg, code: "ar-EG", english_name: "Arabic (Egypt)", native_name: "العربية (مصر)", script: "Arabic", rtl: true, default_hour_cycle: HourCycle::H12, default_first_weekday: Weekday::Saturday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::RuRu, code: "ru-RU", english_name: "Russian (Russia)", native_name: "Русский (Россия)", script: "Cyrillic", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::PtBr, code: "pt-BR", english_name: "Portuguese (Brazil)", native_name: "Português (Brasil)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Sunday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::ZhCn, code: "zh-CN", english_name: "Chinese (Simplified, China)", native_name: "中文（简体，中国）", script: "Han", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::YearMonthDay, },
+    LocaleInfo { locale: Locale::KoKr, code: "ko-KR", english_name: "Korean (South Korea)", native_name: "한국어 (대한민국)", script: "Hangul", rtl: false, default_hour_cycle: HourCycle::H12, default_first_weekday: Weekday::Sunday, default_date_format: DateFormat::YearMonthDay, },
+    LocaleInfo { locale: Locale::ItIt, code: "it-IT", english_name: "Italian (Italy)", native_name: "Italiano (Italia)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::NlNl, code: "nl-NL", english_name: "Dutch (Netherlands)", native_name: "Nederlands (Nederland)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::PlPl, code: "pl-PL", english_name: "Polish (Poland)", native_name: "Polski (Polska)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::TrTr, code: "tr-TR", english_name: "Turkish (Türkiye)", native_name: "Türkçe (Türkiye)", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::UkUa, code: "uk-UA", english_name: "Ukrainian (Ukraine)", native_name: "Українська (Україна)", script: "Cyrillic", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
+    LocaleInfo { locale: Locale::IdId, code: "id-ID", english_name: "Indonesian (Indonesia)", native_name: "Bahasa Indonesia", script: "Latin", rtl: false, default_hour_cycle: HourCycle::H24, default_first_weekday: Weekday::Monday, default_date_format: DateFormat::DayMonthYear, },
 ];
 
 impl Locale {
-    pub const ALL: [Locale; 7] = [
+    pub const ALL: [Locale; 17] = [
         Locale::EnUs,
         Locale::EsEs,
         Locale::FrFr,
@@ -106,6 +129,16 @@ impl Locale {
         Locale::HiIn,
         Locale::JaJp,
         Locale::ArEg,
+        Locale::RuRu,
+        Locale::PtBr,
+        Locale::ZhCn,
+        Locale::KoKr,
+        Locale::ItIt,
+        Locale::NlNl,
+        Locale::PlPl,
+        Locale::TrTr,
+        Locale::UkUa,
+        Locale::IdId,
     ];
     pub fn info(self) -> &'static LocaleInfo {
         LOCALES.iter().find(|i| i.locale == self).unwrap()
@@ -176,6 +209,61 @@ impl Locale {
                 "نوفمبر",
                 "ديسمبر",
             ],
+            Locale::RuRu => [
+                "янв.",
+                "февр.",
+                "мар.",
+                "апр.",
+                "мая",
+                "июн.",
+                "июл.",
+                "авг.",
+                "сент.",
+                "окт.",
+                "нояб.",
+                "дек.",
+            ],
+            Locale::PtBr => [
+                "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.",
+                "nov.", "dez.",
+            ],
+            Locale::ZhCn => [
+                "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
+                "12月",
+            ],
+            Locale::KoKr => [
+                "1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월",
+                "12월",
+            ],
+            Locale::ItIt => [
+                "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+            ],
+            Locale::NlNl => [
+                "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+            ],
+            Locale::PlPl => [
+                "sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
+            ],
+            Locale::TrTr => [
+                "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+            ],
+            Locale::UkUa => [
+                "січ.",
+                "лют.",
+                "бер.",
+                "квіт.",
+                "трав.",
+                "черв.",
+                "лип.",
+                "серп.",
+                "вер.",
+                "жовт.",
+                "лист.",
+                "груд.",
+            ],
+            Locale::IdId => [
+                "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+            ],
         }
     }
     /// Short weekday names, Monday first.
@@ -196,6 +284,16 @@ impl Locale {
                 "السبت",
                 "الأحد",
             ],
+            Locale::RuRu => ["пн", "вт", "ср", "чт", "пт", "сб", "вс"],
+            Locale::PtBr => ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."],
+            Locale::ZhCn => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
+            Locale::KoKr => ["월", "화", "수", "목", "금", "토", "일"],
+            Locale::ItIt => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"],
+            Locale::NlNl => ["ma", "di", "wo", "do", "vr", "za", "zo"],
+            Locale::PlPl => ["pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."],
+            Locale::TrTr => ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"],
+            Locale::UkUa => ["пн", "вт", "ср", "чт", "пт", "сб", "нд"],
+            Locale::IdId => ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"],
         }
     }
 }
@@ -283,6 +381,96 @@ pub fn ui_string(locale: Locale, key: UiKey) -> &'static str {
         (ArEg, Speech) => "الكلام",
         (ArEg, AgentPermissions) => "أذونات الوكيل",
         (ArEg, AuditLog) => "سجل التدقيق",
+        (RuRu, TimeAndLanguage) => "Время и язык",
+        (RuRu, TimeZone) => "Часовой пояс",
+        (RuRu, DateAndTime) => "Дата и время",
+        (RuRu, Region) => "Регион",
+        (RuRu, Language) => "Язык",
+        (RuRu, Keyboard) => "Клавиатура",
+        (RuRu, Speech) => "Речь",
+        (RuRu, AgentPermissions) => "Разрешения агента",
+        (RuRu, AuditLog) => "Журнал аудита",
+        (PtBr, TimeAndLanguage) => "Hora e idioma",
+        (PtBr, TimeZone) => "Fuso horário",
+        (PtBr, DateAndTime) => "Data e hora",
+        (PtBr, Region) => "Região",
+        (PtBr, Language) => "Idioma",
+        (PtBr, Keyboard) => "Teclado",
+        (PtBr, Speech) => "Fala",
+        (PtBr, AgentPermissions) => "Permissões do agente",
+        (PtBr, AuditLog) => "Registro de auditoria",
+        (ZhCn, TimeAndLanguage) => "时间和语言",
+        (ZhCn, TimeZone) => "时区",
+        (ZhCn, DateAndTime) => "日期和时间",
+        (ZhCn, Region) => "区域",
+        (ZhCn, Language) => "语言",
+        (ZhCn, Keyboard) => "键盘",
+        (ZhCn, Speech) => "语音",
+        (ZhCn, AgentPermissions) => "代理权限",
+        (ZhCn, AuditLog) => "审计日志",
+        (KoKr, TimeAndLanguage) => "시간 및 언어",
+        (KoKr, TimeZone) => "표준 시간대",
+        (KoKr, DateAndTime) => "날짜 및 시간",
+        (KoKr, Region) => "지역",
+        (KoKr, Language) => "언어",
+        (KoKr, Keyboard) => "키보드",
+        (KoKr, Speech) => "음성",
+        (KoKr, AgentPermissions) => "에이전트 권한",
+        (KoKr, AuditLog) => "감사 로그",
+        (ItIt, TimeAndLanguage) => "Ora e lingua",
+        (ItIt, TimeZone) => "Fuso orario",
+        (ItIt, DateAndTime) => "Data e ora",
+        (ItIt, Region) => "Area geografica",
+        (ItIt, Language) => "Lingua",
+        (ItIt, Keyboard) => "Tastiera",
+        (ItIt, Speech) => "Voce",
+        (ItIt, AgentPermissions) => "Autorizzazioni agente",
+        (ItIt, AuditLog) => "Registro di controllo",
+        (NlNl, TimeAndLanguage) => "Tijd en taal",
+        (NlNl, TimeZone) => "Tijdzone",
+        (NlNl, DateAndTime) => "Datum en tijd",
+        (NlNl, Region) => "Regio",
+        (NlNl, Language) => "Taal",
+        (NlNl, Keyboard) => "Toetsenbord",
+        (NlNl, Speech) => "Spraak",
+        (NlNl, AgentPermissions) => "Agentmachtigingen",
+        (NlNl, AuditLog) => "Auditlogboek",
+        (PlPl, TimeAndLanguage) => "Czas i język",
+        (PlPl, TimeZone) => "Strefa czasowa",
+        (PlPl, DateAndTime) => "Data i godzina",
+        (PlPl, Region) => "Region",
+        (PlPl, Language) => "Język",
+        (PlPl, Keyboard) => "Klawiatura",
+        (PlPl, Speech) => "Mowa",
+        (PlPl, AgentPermissions) => "Uprawnienia agenta",
+        (PlPl, AuditLog) => "Dziennik audytu",
+        (TrTr, TimeAndLanguage) => "Saat ve dil",
+        (TrTr, TimeZone) => "Saat dilimi",
+        (TrTr, DateAndTime) => "Tarih ve saat",
+        (TrTr, Region) => "Bölge",
+        (TrTr, Language) => "Dil",
+        (TrTr, Keyboard) => "Klavye",
+        (TrTr, Speech) => "Konuşma",
+        (TrTr, AgentPermissions) => "Aracı izinleri",
+        (TrTr, AuditLog) => "Denetim günlüğü",
+        (UkUa, TimeAndLanguage) => "Час і мова",
+        (UkUa, TimeZone) => "Часовий пояс",
+        (UkUa, DateAndTime) => "Дата й час",
+        (UkUa, Region) => "Регіон",
+        (UkUa, Language) => "Мова",
+        (UkUa, Keyboard) => "Клавіатура",
+        (UkUa, Speech) => "Мовлення",
+        (UkUa, AgentPermissions) => "Дозволи агента",
+        (UkUa, AuditLog) => "Журнал аудиту",
+        (IdId, TimeAndLanguage) => "Waktu & bahasa",
+        (IdId, TimeZone) => "Zona waktu",
+        (IdId, DateAndTime) => "Tanggal & waktu",
+        (IdId, Region) => "Wilayah",
+        (IdId, Language) => "Bahasa",
+        (IdId, Keyboard) => "Keyboard",
+        (IdId, Speech) => "Suara",
+        (IdId, AgentPermissions) => "Izin agen",
+        (IdId, AuditLog) => "Log audit",
     }
 }
 
@@ -816,7 +1004,16 @@ pub const REGIONS: &[RegionInfo] = &[
     RegionInfo { code: "JP", name: "Japan", default_format_locale: Locale::JaJp, currency: "JPY", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
     RegionInfo { code: "EG", name: "Egypt", default_format_locale: Locale::ArEg, currency: "EGP", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
     RegionInfo { code: "AU", name: "Australia", default_format_locale: Locale::EnUs, currency: "AUD", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
-    RegionInfo { code: "BR", name: "Brazil", default_format_locale: Locale::EsEs, currency: "BRL", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "BR", name: "Brazil", default_format_locale: Locale::PtBr, currency: "BRL", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "RU", name: "Russia", default_format_locale: Locale::RuRu, currency: "RUB", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "CN", name: "China", default_format_locale: Locale::ZhCn, currency: "CNY", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "KR", name: "South Korea", default_format_locale: Locale::KoKr, currency: "KRW", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "IT", name: "Italy", default_format_locale: Locale::ItIt, currency: "EUR", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "NL", name: "Netherlands", default_format_locale: Locale::NlNl, currency: "EUR", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "PL", name: "Poland", default_format_locale: Locale::PlPl, currency: "PLN", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "TR", name: "Türkiye", default_format_locale: Locale::TrTr, currency: "TRY", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "UA", name: "Ukraine", default_format_locale: Locale::UkUa, currency: "UAH", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
+    RegionInfo { code: "ID", name: "Indonesia", default_format_locale: Locale::IdId, currency: "IDR", units: MeasurementUnits::Metric, temperature: TemperatureUnit::Celsius, paper: PaperSize::A4, },
 ];
 
 pub fn region_info(code: &str) -> Option<&'static RegionInfo> {
@@ -828,7 +1025,8 @@ pub fn region_info(code: &str) -> Option<&'static RegionInfo> {
 /// Currencies the picker offers (subset of ISO 4217 covering
 /// `REGIONS` plus common trade currencies).
 pub const CURRENCIES: &[&str] = &[
-    "USD", "EUR", "GBP", "JPY", "INR", "EGP", "CAD", "AUD", "BRL", "CHF", "CNY",
+    "USD", "EUR", "GBP", "JPY", "INR", "EGP", "CAD", "AUD", "BRL", "CHF", "CNY", "RUB", "KRW",
+    "PLN", "TRY", "UAH", "IDR",
 ];
 
 pub fn valid_currency(code: &str) -> bool {
@@ -867,8 +1065,14 @@ impl RegionSettings {
     /// (decimal, group): de/es use 1.234,56; fr 1 234,56; rest 1,234.56.
     pub fn number_separators(&self) -> (char, char) {
         match self.format_locale {
-            Locale::DeDe | Locale::EsEs => (',', '.'),
-            Locale::FrFr => (',', ' '),
+            Locale::DeDe
+            | Locale::EsEs
+            | Locale::PtBr
+            | Locale::ItIt
+            | Locale::NlNl
+            | Locale::TrTr
+            | Locale::IdId => (',', '.'),
+            Locale::FrFr | Locale::RuRu | Locale::PlPl | Locale::UkUa => (',', ' '),
             _ => ('.', ','),
         }
     }
@@ -996,6 +1200,16 @@ pub const KEYBOARD_LAYOUTS: &[KeyboardLayout] = &[
     KeyboardLayout { id: "in-hi", label: "Hindi (InScript)", locale: Locale::HiIn, ime_required: true, },
     KeyboardLayout { id: "jp", label: "Japanese", locale: Locale::JaJp, ime_required: true, },
     KeyboardLayout { id: "eg-ar", label: "Arabic (Egypt)", locale: Locale::ArEg, ime_required: true, },
+    KeyboardLayout { id: "ru", label: "Russian", locale: Locale::RuRu, ime_required: false, },
+    KeyboardLayout { id: "br", label: "Portuguese (Brazil, ABNT2)", locale: Locale::PtBr, ime_required: false, },
+    KeyboardLayout { id: "cn", label: "Chinese (Pinyin)", locale: Locale::ZhCn, ime_required: true, },
+    KeyboardLayout { id: "kr", label: "Korean", locale: Locale::KoKr, ime_required: true, },
+    KeyboardLayout { id: "it", label: "Italian", locale: Locale::ItIt, ime_required: false, },
+    KeyboardLayout { id: "nl", label: "Dutch", locale: Locale::NlNl, ime_required: false, },
+    KeyboardLayout { id: "pl", label: "Polish (programmers)", locale: Locale::PlPl, ime_required: false, },
+    KeyboardLayout { id: "tr", label: "Turkish (Q)", locale: Locale::TrTr, ime_required: false, },
+    KeyboardLayout { id: "ua", label: "Ukrainian", locale: Locale::UkUa, ime_required: false, },
+    KeyboardLayout { id: "id", label: "Indonesian", locale: Locale::IdId, ime_required: false, },
 ];
 
 pub fn keyboard_layout(id: &str) -> Option<&'static KeyboardLayout> {
@@ -3765,9 +3979,9 @@ mod tests {
     }
 
     #[test]
-    fn seven_locales_complete() {
-        assert_eq!(Locale::ALL.len(), 7);
-        assert_eq!(LOCALES.len(), 7);
+    fn seventeen_locales_complete() {
+        assert_eq!(Locale::ALL.len(), 17);
+        assert_eq!(LOCALES.len(), 17);
         for locale in Locale::ALL {
             assert_eq!(Locale::from_code(locale.code()), Some(locale));
             assert_eq!(
@@ -3792,7 +4006,10 @@ mod tests {
             }
         }
         assert_eq!(Locale::from_code("hi"), Some(Locale::HiIn));
-        assert_eq!(Locale::from_code("pt-BR"), None);
+        assert_eq!(Locale::from_code("pt-BR"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_code("ru"), Some(Locale::RuRu));
+        assert_eq!(Locale::from_code("zh"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_code("xx-YY"), None);
         assert!(Locale::ArEg.is_rtl());
         assert!(!Locale::JaJp.is_rtl());
         // Non-English UI strings are actually translated.

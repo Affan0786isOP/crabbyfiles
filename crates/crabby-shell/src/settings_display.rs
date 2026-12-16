@@ -1415,8 +1415,10 @@ pub struct BackendCapabilities {
     pub brightness: Support,
 }
 
-/// What each platform backend can really do today. Windows/macOS are
-/// stubs: the model and UI work, applying changes does not (yet).
+/// What each platform backend can really do today. Windows/macOS
+/// enumerate/read via stock tools and Windows sets brightness via
+/// WMI (`settings_backends_platform`); mode setting has no stock
+/// exact CLI on either and stays honestly not-implemented.
 pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
     match platform {
         Platform::Linux => BackendCapabilities {
@@ -1439,32 +1441,40 @@ pub fn backend_capabilities(platform: Platform) -> BackendCapabilities {
             brightness: Support::ReadOnly("reads /sys/class/backlight"),
         },
         Platform::Windows => BackendCapabilities {
-            enumerate_monitors: Support::NotImplemented(
-                "Windows display backend not written yet (EnumDisplayDevices / CCD APIs)",
+            enumerate_monitors: Support::ReadOnly("reads Win32_VideoController via PowerShell CIM"),
+            read_modes: Support::ReadOnly("current mode/refresh from Win32_VideoController"),
+            apply_mode: Support::NotImplemented(
+                "no stock Windows CLI sets an exact display mode; preference stored",
             ),
-            read_modes: Support::NotImplemented("Windows display backend not written yet"),
-            apply_mode: Support::NotImplemented("Windows display backend not written yet"),
             apply_scale_orientation: Support::NotImplemented(
-                "Windows display backend not written yet",
+                "no stock Windows CLI for scale/orientation; preference stored",
             ),
-            night_light: Support::NotImplemented("Windows display backend not written yet"),
-            hdr: Support::NotImplemented("Windows display backend not written yet"),
-            color_profile: Support::NotImplemented("Windows display backend not written yet"),
-            brightness: Support::NotImplemented("Windows display backend not written yet"),
+            night_light: Support::NotImplemented(
+                "Night Light has no documented stock CLI; preference stored",
+            ),
+            hdr: Support::NotImplemented("HDR toggle has no stock CLI; preference stored"),
+            color_profile: Support::NotImplemented(
+                "ICC profile assignment not wired; preference stored",
+            ),
+            brightness: Support::Supported,
         },
         Platform::MacOs => BackendCapabilities {
-            enumerate_monitors: Support::NotImplemented(
-                "macOS display backend not written yet (CoreGraphics CGDisplay)",
+            enumerate_monitors: Support::ReadOnly("reads system_profiler SPDisplaysDataType"),
+            read_modes: Support::ReadOnly("current resolution from system_profiler"),
+            apply_mode: Support::NotImplemented(
+                "no stock macOS CLI sets an exact display mode; preference stored",
             ),
-            read_modes: Support::NotImplemented("macOS display backend not written yet"),
-            apply_mode: Support::NotImplemented("macOS display backend not written yet"),
             apply_scale_orientation: Support::NotImplemented(
-                "macOS display backend not written yet",
+                "no stock macOS CLI for scale/orientation; preference stored",
             ),
-            night_light: Support::NotImplemented("macOS display backend not written yet"),
-            hdr: Support::NotImplemented("macOS display backend not written yet"),
-            color_profile: Support::NotImplemented("macOS display backend not written yet"),
-            brightness: Support::NotImplemented("macOS display backend not written yet"),
+            night_light: Support::NotImplemented("Night Shift has no stock CLI; preference stored"),
+            hdr: Support::NotImplemented("HDR toggle has no stock CLI; preference stored"),
+            color_profile: Support::NotImplemented(
+                "ColorSync profile assignment not wired; preference stored",
+            ),
+            brightness: Support::NotImplemented(
+                "macOS has no stock CLI for exact brightness; preference stored",
+            ),
         },
         Platform::Other => BackendCapabilities {
             enumerate_monitors: Support::NotImplemented("no display backend for this platform"),
@@ -2226,11 +2236,14 @@ mod tests {
     }
 
     #[test]
-    fn platform_stubs_are_honest() {
+    fn platform_capabilities_are_honest() {
         let win = backend_capabilities(Platform::Windows);
         assert!(matches!(win.apply_mode, Support::NotImplemented(_)));
         let mac = backend_capabilities(Platform::MacOs);
-        assert!(matches!(mac.enumerate_monitors, Support::NotImplemented(_)));
+        assert!(matches!(mac.enumerate_monitors, Support::ReadOnly(_)));
+        assert!(matches!(mac.apply_mode, Support::NotImplemented(_)));
+        assert!(matches!(win.enumerate_monitors, Support::ReadOnly(_)));
+        assert!(matches!(win.brightness, Support::Supported));
         let linux = backend_capabilities(Platform::Linux);
         assert!(matches!(linux.enumerate_monitors, Support::ReadOnly(_)));
         // Even on Linux, applying modes is not claimed as done.

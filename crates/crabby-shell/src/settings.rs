@@ -9,9 +9,10 @@
 //! power_supply, statvfs, CUPS config, mimeapps.list, autostart
 //! entries); rows that only persist a preference say "stored" in
 //! their description until a backend applies them. On Windows/macOS
-//! the Linux readouts are absent and rows say "not available on
-//! <platform> yet" instead of inventing values; stored preferences
-//! still work. Telemetry is not a preference: Crabby collects none,
+//! the platform backends in `settings_backends_platform` provide
+//! the readouts/writes stock OS tools allow (osascript/netsh/
+//! tzutil/pmset/...); what no stock tool can do stays stored with
+//! the reason in the status suffix, never a fake success. Telemetry is not a preference: Crabby collects none,
 //! so the row is locked off. Consequential writes (empty trash,
 //! radio toggle, default app/printer, startup toggle, power plan,
 //! enabling agent access, reset) require confirmation first — see
@@ -310,20 +311,44 @@ pub const CLEANUP_SCHEDULES: [&str; 3] = ["never", "monthly", "weekly"];
 pub const PRINTER_COLORS: [&str; 2] = ["color", "grayscale"];
 pub const CAPTURE_QUALITIES: [&str; 3] = ["720p", "1080p", "1440p"];
 pub const LOCK_AFTER_MINS: [u16; 5] = [0, 1, 5, 15, 30];
-pub const LANGUAGES: [(&str, &str); 6] = [
+/// Display languages offered in Time & Language, mirroring the
+/// `settings_time_language::LOCALES` catalog (17). Existing ids
+/// (`en-us`, `es`, ...) are kept for config compatibility.
+pub const LANGUAGES: [(&str, &str); 17] = [
     ("en-us", "English"),
     ("es", "Spanish"),
-    ("hi", "Hindi"),
-    ("de", "German"),
     ("fr", "French"),
+    ("de", "German"),
+    ("hi", "Hindi"),
     ("ja", "Japanese"),
+    ("ar", "Arabic"),
+    ("ru", "Russian"),
+    ("pt-br", "Portuguese"),
+    ("zh-cn", "Chinese"),
+    ("ko", "Korean"),
+    ("it", "Italian"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("id", "Indonesian"),
 ];
-pub const KEYBOARD_LAYOUTS: [(&str, &str); 5] = [
+pub const KEYBOARD_LAYOUTS: [(&str, &str); 15] = [
     ("us", "US"),
     ("uk", "UK"),
     ("de", "German"),
     ("fr", "French"),
     ("in", "Indian"),
+    ("ru", "Russian"),
+    ("br", "Brazilian"),
+    ("cn", "Chinese"),
+    ("kr", "Korean"),
+    ("it", "Italian"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("ua", "Ukrainian"),
+    ("id", "Indonesian"),
 ];
 pub const TIME_FORMATS: [(&str, &str); 2] = [("24h", "24-hour"), ("12h", "12-hour")];
 pub const DATE_FORMATS: [(&str, &str); 3] = [
@@ -1712,53 +1737,94 @@ pub fn snapshot() -> Snapshot {
     // timeout, gated on the tool existing (and, for display modes,
     // on a graphical session) so headless snapshots stay fast and
     // honest. Absent tool = None = row says stored/unavailable.
-    let (audio_live, radio_live, display_modes_live, battery_detail, time_locale_live) =
-        if platform == "Linux" {
-            use crate::settings_backends as backends;
-            let caps = backends::Capabilities::probe(&backends::path_dirs());
-            let runner = backends::SystemRunner {
-                timeout: std::time::Duration::from_millis(700),
+    let (audio_live, radio_live, display_modes_live, battery_detail, time_locale_live) = if platform
+        == "Linux"
+    {
+        use crate::settings_backends as backends;
+        let caps = backends::Capabilities::probe(&backends::path_dirs());
+        let runner = backends::SystemRunner {
+            timeout: std::time::Duration::from_millis(700),
+        };
+        let audio = backends::read_audio_state(&runner, &caps).map(|a| a.label());
+        let radio = backends::read_radio_state(&runner, &caps).map(|r| {
+            let on_off = |v: Option<bool>| match v {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unknown",
             };
-            let audio = backends::read_audio_state(&runner, &caps).map(|a| a.label());
-            let radio = backends::read_radio_state(&runner, &caps).map(|r| {
-                let on_off = |v: Option<bool>| match v {
-                    Some(true) => "on",
-                    Some(false) => "off",
-                    None => "unknown",
-                };
-                format!("Wi-Fi {}, airplane {}", on_off(r.wifi), on_off(r.airplane))
-            });
-            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-            let display = if wayland || std::env::var_os("DISPLAY").is_some() {
-                let outs = backends::read_display_outputs(&runner, &caps, wayland);
-                let labels: Vec<String> = outs
-                    .iter()
-                    .filter(|o| o.connected)
-                    .map(|o| o.label())
-                    .collect();
-                (!labels.is_empty()).then(|| labels.join(", "))
-            } else {
-                None
+            format!("Wi-Fi {}, airplane {}", on_off(r.wifi), on_off(r.airplane))
+        });
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let display = if wayland || std::env::var_os("DISPLAY").is_some() {
+            let outs = backends::read_display_outputs(&runner, &caps, wayland);
+            let labels: Vec<String> = outs
+                .iter()
+                .filter(|o| o.connected)
+                .map(|o| o.label())
+                .collect();
+            (!labels.is_empty()).then(|| labels.join(", "))
+        } else {
+            None
+        };
+        let battery =
+            backends::read_battery_detail(Path::new("/sys/class/power_supply")).map(|b| b.label());
+        let time_locale = backends::read_time_locale(&runner, &caps).and_then(|s| {
+            let mut parts = Vec::new();
+            if let Some(z) = &s.timezone {
+                parts.push(z.clone());
+            }
+            if let Some(ntp) = s.ntp {
+                parts.push(format!("NTP {}", if ntp { "on" } else { "off" }));
+            }
+            if let Some(l) = &s.locale {
+                parts.push(l.clone());
+            }
+            (!parts.is_empty()).then(|| parts.join(", "))
+        });
+        (audio, radio, display, battery, time_locale)
+    } else {
+        // Windows/macOS stock-tool readouts (osascript/netsh/
+        // tzutil/pmset/system_profiler/WMI...). Absent tool =
+        // None = row says stored/unavailable, same contract.
+        use crate::settings_backends as backends;
+        use crate::settings_backends_platform as platform_backends;
+        let platform = crate::settings_display::Platform::current();
+        let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+        let runner = backends::SystemRunner {
+            timeout: std::time::Duration::from_millis(700),
+        };
+        let audio =
+            platform_backends::read_audio_state_for(platform, &runner, &caps).map(|a| a.label());
+        let radio = platform_backends::read_radio_state_for(platform, &runner, &caps).map(|r| {
+            let on_off = |v: Option<bool>| match v {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unknown",
             };
-            let battery = backends::read_battery_detail(Path::new("/sys/class/power_supply"))
-                .map(|b| b.label());
-            let time_locale = backends::read_time_locale(&runner, &caps).and_then(|s| {
+            format!("Wi-Fi {}, airplane {}", on_off(r.wifi), on_off(r.airplane))
+        });
+        let labels: Vec<String> =
+            platform_backends::read_display_outputs_for(platform, &runner, &caps)
+                .iter()
+                .filter(|o| o.connected)
+                .map(|o| o.label())
+                .collect();
+        let display = (!labels.is_empty()).then(|| labels.join(", "));
+        let battery =
+            platform_backends::read_battery_for(platform, &runner, &caps).map(|b| b.label());
+        let time_locale = platform_backends::read_time_locale_for(platform, &runner, &caps)
+            .and_then(|s| {
                 let mut parts = Vec::new();
                 if let Some(z) = &s.timezone {
                     parts.push(z.clone());
-                }
-                if let Some(ntp) = s.ntp {
-                    parts.push(format!("NTP {}", if ntp { "on" } else { "off" }));
                 }
                 if let Some(l) = &s.locale {
                     parts.push(l.clone());
                 }
                 (!parts.is_empty()).then(|| parts.join(", "))
             });
-            (audio, radio, display, battery, time_locale)
-        } else {
-            (None, None, None, None, None)
-        };
+        (audio, radio, display, battery, time_locale)
+    };
     let info = crate::sys_info();
     let accounts = std::fs::read_to_string("/etc/passwd")
         .map(|t| parse_passwd(&t))
@@ -4267,14 +4333,54 @@ fn run_argv(argv: &[String]) -> bool {
             .unwrap_or(false)
 }
 
+/// Execute a backend plan and render the honest status suffix.
+/// Empty plans (no stock backend on this platform) report the
+/// platform-specific stored reason instead of a generic stub text.
+pub fn backend_plan_suffix(
+    platform: crate::settings_display::Platform,
+    id: &str,
+    plan: &crate::settings_backends::BackendPlan,
+    confirmed: bool,
+) -> String {
+    use crate::settings_backends as backends;
+    if plan.alternatives.is_empty() {
+        if let Some(reason) = crate::settings_backends_platform::stored_reason(platform, id) {
+            return format!(" (stored; {reason})");
+        }
+    }
+    backends::execute_plan(&backends::SystemRunner::default(), plan, confirmed).suffix()
+}
+
+/// Wi-Fi toggle suffix on any platform (discovers the macOS
+/// device / Windows adapter name a plan needs). Caller gates
+/// confirmation; `confirmed` is forwarded to the plan executor.
+pub fn wifi_backend_suffix(on: bool, confirmed: bool) -> String {
+    use crate::settings_backends as backends;
+    use crate::settings_backends_platform as platform_backends;
+    let platform = crate::settings_display::Platform::current();
+    let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+    let runner = backends::SystemRunner::default();
+    let device = platform_backends::wifi_device_for(platform, &runner, &caps);
+    let plan = platform_backends::plan_wifi_for(platform, &caps, on, device.as_deref());
+    backend_plan_suffix(platform, "network.wifi", &plan, confirmed)
+}
+
 /// System write behind a confirmed dynamic choice; returns a
 /// status suffix saying honestly whether it landed or the choice
 /// is only stored. Shared by the GUI (main.rs) and AgentApi so
 /// both paths write identically. Callers gate confirmation and
 /// (for agents) `apply_system_writes` before calling.
 pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &str) -> String {
+    use crate::settings_backends as backends;
+    use crate::settings_backends_platform as platform_backends;
+    let platform = crate::settings_display::Platform::current();
     match id {
         "printers.default" => {
+            // lpoptions is CUPS: present on Linux and macOS, not
+            // Windows (no stock default-printer CLI there).
+            if platform == crate::settings_display::Platform::Windows {
+                return " (stored; no stock default-printer CLI on Windows)".into();
+            }
             let args = lpoptions_default_args(value);
             if run_argv(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()) {
                 " (applied via lpoptions)".into()
@@ -4283,17 +4389,43 @@ pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &s
             }
         }
         "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
+            if platform != crate::settings_display::Platform::Linux {
+                // Windows: UserChoice hash blocks direct writes.
+                // macOS: duti when installed (browser role only,
+                // value must be a bundle id).
+                if platform == crate::settings_display::Platform::MacOs
+                    && id == "default_apps.browser"
+                {
+                    let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+                    if let Ok(plan) = platform_backends::plan_default_browser_mac(&caps, value) {
+                        if !plan.alternatives.is_empty() {
+                            return backend_plan_suffix(platform, id, &plan, true);
+                        }
+                    }
+                }
+                let reason = platform_backends::stored_reason(platform, id)
+                    .unwrap_or("no backend on this platform");
+                return format!(" (stored; {reason})");
+            }
             let role = id.trim_start_matches("default_apps.");
             match set_default_app_mimes(default_app_mimes(role), value) {
                 Ok(()) => " (written to mimeapps.list)".into(),
                 Err(e) => format!(" (stored; mimeapps write failed: {e})"),
             }
         }
-        "time.timezone" => match timedatectl_args(value) {
-            Some(argv) if run_argv(&argv) => " (applied via timedatectl)".into(),
-            _ => " (stored; timedatectl unavailable or needs admin)".into(),
-        },
+        "time.timezone" => {
+            let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+            match platform_backends::plan_timezone_for(platform, &caps, value) {
+                Ok(plan) => backend_plan_suffix(platform, id, &plan, true),
+                Err(e) => format!(" (stored; {e})"),
+            }
+        }
         "display.resolution" => {
+            if platform != crate::settings_display::Platform::Linux {
+                let reason = platform_backends::stored_reason(platform, id)
+                    .unwrap_or("no backend on this platform");
+                return format!(" (stored; {reason})");
+            }
             let connector = snap.monitors.first().map(|m| m.id.0.as_str()).unwrap_or("");
             match xrandr_args(connector, value, &s.display_orientation) {
                 Some(argv) if run_argv(&argv) => " (applied via xrandr)".into(),
@@ -4759,37 +4891,33 @@ impl AgentApi {
                     ));
                 }
                 let (effect, mut status) = apply(&mut self.settings, id, Action::Toggle);
-                if self.apply_system_writes && matches!(id, "network.wifi" | "network.airplane") {
-                    // Confirmed above via requires_confirmation; run
-                    // the same nmcli/rfkill plan the UI effect uses.
+                if self.apply_system_writes && id == "network.wifi" {
+                    // Confirmed above via requires_confirmation.
+                    status.push_str(&wifi_backend_suffix(self.settings.wifi, confirmed));
+                }
+                if self.apply_system_writes && id == "network.airplane" {
                     use crate::settings_backends as backends;
-                    let caps = backends::Capabilities::probe(&backends::path_dirs());
-                    let plan = if id == "network.wifi" {
-                        backends::plan_wifi(&caps, self.settings.wifi)
-                    } else {
-                        backends::plan_airplane(&caps, self.settings.airplane_mode)
-                    };
-                    let outcome = backends::execute_plan(
-                        &backends::SystemRunner::default(),
-                        &plan,
-                        confirmed,
+                    use crate::settings_backends_platform as platform_backends;
+                    let platform = crate::settings_display::Platform::current();
+                    let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+                    let plan = platform_backends::plan_airplane_for(
+                        platform,
+                        &caps,
+                        self.settings.airplane_mode,
                     );
-                    status.push_str(&outcome.suffix());
+                    status.push_str(&backend_plan_suffix(platform, id, &plan, confirmed));
                 }
                 if id == "bluetooth.enabled" && self.apply_system_writes {
-                    let args = rfkill_bluetooth_args(want);
-                    let ok = std::process::Command::new(args[0])
-                        .args(&args[1..])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map(|st| st.success())
-                        .unwrap_or(false);
-                    status.push_str(if ok {
-                        " (applied via rfkill)"
-                    } else {
-                        " (stored; rfkill unavailable)"
-                    });
+                    use crate::settings_backends as backends;
+                    use crate::settings_backends_platform as platform_backends;
+                    let platform = crate::settings_display::Platform::current();
+                    let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+                    let plan = platform_backends::plan_bluetooth_for(platform, &caps, want);
+                    // The bluetooth row is not confirmation-gated
+                    // (unlike wifi/airplane); the toggle itself is
+                    // the authorized action, as with the old rfkill
+                    // path.
+                    status.push_str(&backend_plan_suffix(platform, id, &plan, true));
                 }
                 Ok((effect, status))
             }
@@ -4850,25 +4978,40 @@ impl AgentApi {
                 let mut status = format!("{}: {pct_value}%", desc.label);
                 if self.apply_system_writes {
                     use crate::settings_backends as backends;
-                    let outcome = match id {
+                    use crate::settings_backends_platform as platform_backends;
+                    let platform = crate::settings_display::Platform::current();
+                    let suffix = match id {
                         "sound.volume" => {
-                            let caps = backends::Capabilities::probe(&backends::path_dirs());
-                            let plan = backends::plan_volume(
+                            let caps = platform_backends::ToolCaps::probe(&backends::path_dirs());
+                            let plan = platform_backends::plan_volume_for(
+                                platform,
                                 &caps,
                                 self.settings.volume_pct,
                                 self.settings.muted,
                             );
-                            backends::execute_plan(&backends::SystemRunner::default(), &plan, true)
+                            backend_plan_suffix(platform, id, &plan, true)
                         }
-                        "display.brightness" => backends::apply_brightness(
-                            Path::new("/sys/class/backlight"),
-                            self.settings.brightness_pct,
-                        ),
-                        _ => backends::ApplyOutcome::StoredOnly {
-                            reason: "no backend".into(),
-                        },
+                        "display.brightness" => {
+                            if platform == crate::settings_display::Platform::Linux {
+                                backends::apply_brightness(
+                                    Path::new("/sys/class/backlight"),
+                                    self.settings.brightness_pct,
+                                )
+                                .suffix()
+                            } else {
+                                let caps =
+                                    platform_backends::ToolCaps::probe(&backends::path_dirs());
+                                let plan = platform_backends::plan_brightness_for(
+                                    platform,
+                                    &caps,
+                                    self.settings.brightness_pct,
+                                );
+                                backend_plan_suffix(platform, id, &plan, true)
+                            }
+                        }
+                        _ => " (stored; no backend)".to_string(),
                     };
-                    status.push_str(&outcome.suffix());
+                    status.push_str(&suffix);
                 }
                 Ok((effect, status))
             }

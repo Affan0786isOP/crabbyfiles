@@ -2,11 +2,11 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**301 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**310 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
-- [accessibility-i18n](#accessibility-i18n) — 6 shots. Accessibility themes and internationalization (Arabic, Spanish)
+- [accessibility-i18n](#accessibility-i18n) — 11 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/browser](#appsbrowser) — 11 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup
@@ -28,7 +28,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/views-themes](#file-explorerviews-themes) — 12 shots. File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qa-contact-sheets) — 3 shots. QA contact sheets grouping many screens
-- [settings](#settings) — 35 shots. Settings / Control Center categories and confirmations
+- [settings](#settings) — 39 shots. Settings / Control Center categories and confirmations
 - [shell/desktop-taskbar](#shelldesktop-taskbar) — 17 shots. Desktop, taskbar, tray, utilities and toasts
 - [shell/launcher](#shelllauncher) — 10 shots. Start/launcher (Windows, Linux and Crabby styles) and suite tiles
 - [shell/login-lock](#shelllogin-lock) — 43 shots. Login greeter and lock screen (preview)
@@ -40,7 +40,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 
 ## accessibility-i18n
 
-Accessibility themes and internationalization (Arabic, Spanish)
+Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian; hi/pt/zh/ko/it are partial core catalogs)
 
 ### dark.png
 <img src="accessibility-i18n/dark.png" width="720" alt="dark.png">
@@ -56,6 +56,21 @@ Accessibility themes and internationalization (Arabic, Spanish)
 
 ### i18n-es.png
 <img src="accessibility-i18n/i18n-es.png" width="720" alt="i18n-es.png">
+
+### i18n-hi-settings.png
+<img src="accessibility-i18n/i18n-hi-settings.png" width="720" alt="i18n-hi-settings.png">
+
+### i18n-it-settings.png
+<img src="accessibility-i18n/i18n-it-settings.png" width="720" alt="i18n-it-settings.png">
+
+### i18n-ko-settings.png
+<img src="accessibility-i18n/i18n-ko-settings.png" width="720" alt="i18n-ko-settings.png">
+
+### i18n-pt-settings.png
+<img src="accessibility-i18n/i18n-pt-settings.png" width="720" alt="i18n-pt-settings.png">
+
+### i18n-zh-settings.png
+<img src="accessibility-i18n/i18n-zh-settings.png" width="720" alt="i18n-zh-settings.png">
 
 ### light.png
 <img src="accessibility-i18n/light.png" width="720" alt="light.png">
@@ -551,6 +566,18 @@ Settings / Control Center categories and confirmations
 
 ### settings.png
 <img src="settings/settings.png" width="720" alt="settings.png">
+
+### settings-accessibility-dark.png
+<img src="settings/settings-accessibility-dark.png" width="720" alt="settings-accessibility-dark.png">
+
+### settings-time-language-dark.png
+<img src="settings/settings-time-language-dark.png" width="720" alt="settings-time-language-dark.png">
+
+### settings-time-language-glass.png
+<img src="settings/settings-time-language-glass.png" width="720" alt="settings-time-language-glass.png">
+
+### settings-time-language-light.png
+<img src="settings/settings-time-language-light.png" width="720" alt="settings-time-language-light.png">
 
 ## shell/desktop-taskbar
 
