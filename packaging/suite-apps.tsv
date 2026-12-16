@@ -55,6 +55,7 @@ store	crabby-store	Crabby Store	tools	System;PackageManager;Utility;	Crabby suit
 task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;Utility;	CPU, memory and process manager	false	Task Manager		tasks;processes;cpu;memory;		crabby-task-manager	false
 agent	crabby-agent	Crabby Agent	tools	System;Utility;	Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)	true	Agent CLI		agent;automation;actions;		crabby-agent	true
 agent-mcp	crabby-agent-mcp	Crabby Agent MCP	tools	System;Utility;	MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)	true	MCP Server		mcp;agent;automation;		crabby-agent	true
+compat	crabby-compat	Crabby Compat	tools	System;Utility;	Proton/Wine detection and dry-run launch/VM plans (plan-only CLI, executes nothing)	true	Compat CLI		compat;proton;wine;vm;		crabby-compat	true
 shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)	false	Desktop Shell		shell;taskbar;launcher;start menu;		crabby-shell	false
 launcher	crabby-launcher	Crabby Launcher	shell	System;Utility;	Suite app registry and customizable Start menu (Windows/Linux/Crabby)	true	App Launcher		launcher;start menu;apps;		crabby-launcher	false
 notifications	crabby-notifications	Crabby Notifications	shell	System;Utility;	Notification center with grouping, focus modes and history	true	Notification Center		notifications;alerts;history;		crabby-notifications	false
