@@ -2872,18 +2872,52 @@ impl Offset {
     }
 }
 
-/// One axis of `overflow`. `Hidden` covers the scrollable
-/// values `hidden|auto|scroll`: they clip descendants to the
-/// padding box and establish a block formatting context. This
-/// slice paints the clip only -- no scrollbars and no scroll
-/// offsets are invented for `auto`/`scroll`. `Clip`
-/// (`overflow: clip`) clips without establishing a BFC.
+/// One axis of `overflow`. `Hidden`, `Auto` and `Scroll` are
+/// the scrollable values: they clip descendants to the padding
+/// box and establish a block formatting context. `Auto` shows
+/// an overlay scrollbar only when content overflows the axis,
+/// `Scroll` always shows one, and both translate descendants
+/// by the caller-held scroll offset (see [`ScrollState`] /
+/// [`ScrollBox`]). `Hidden` clips with no scrollbar and no
+/// offset, exactly as before. `Clip` (`overflow: clip`) clips
+/// without establishing a BFC and never scrolls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Overflow {
     #[default]
     Visible,
     Clip,
     Hidden,
+    Auto,
+    Scroll,
+}
+
+impl Overflow {
+    /// `hidden|auto|scroll`: clips, establishes a BFC, and a
+    /// `visible` partner axis computes to `auto` (CSS Overflow).
+    pub fn is_scrollable(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)
+    }
+    /// `auto|scroll`: user-scrollable with a scrollbar.
+    pub fn is_user_scrollable(self) -> bool {
+        matches!(self, Overflow::Auto | Overflow::Scroll)
+    }
+}
+
+/// Effective per-axis overflow: a `visible` axis paired with a
+/// scrollable one computes to `auto`; `clip` + `visible` stays
+/// one-axis clipping.
+pub fn effective_overflow(x: Overflow, y: Overflow) -> (Overflow, Overflow) {
+    let ex = if x == Overflow::Visible && y.is_scrollable() {
+        Overflow::Auto
+    } else {
+        x
+    };
+    let ey = if y == Overflow::Visible && x.is_scrollable() {
+        Overflow::Auto
+    } else {
+        y
+    };
+    (ex, ey)
 }
 
 #[derive(Clone, Debug)]
@@ -3720,7 +3754,9 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 let parse_axis = |p: &str| match p.to_ascii_lowercase().as_str() {
                     "visible" => Some(Overflow::Visible),
                     "clip" => Some(Overflow::Clip),
-                    "hidden" | "auto" | "scroll" => Some(Overflow::Hidden),
+                    "hidden" => Some(Overflow::Hidden),
+                    "auto" => Some(Overflow::Auto),
+                    "scroll" => Some(Overflow::Scroll),
                     _ => None,
                 };
                 let parts: Vec<Overflow> = v.split_whitespace().filter_map(parse_axis).collect();
@@ -3738,7 +3774,7 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                     _ => {}
                 }
                 style.overflow_bfc =
-                    style.overflow_x == Overflow::Hidden || style.overflow_y == Overflow::Hidden;
+                    style.overflow_x.is_scrollable() || style.overflow_y.is_scrollable();
             }
             _ => {}
         }
@@ -4133,6 +4169,279 @@ impl FormState {
     }
 }
 
+/// Caller-held scroll offsets for `overflow:auto/scroll`
+/// boxes, keyed by [`ScrollBox::key`] (stable per document:
+/// tag + document-order index + id). Offsets are in the same
+/// zoomed document px as the display list. The engine clamps
+/// each offset to the box's scrollable range at layout time,
+/// so callers may store raw wheel/drag results; the applied
+/// (clamped) offset is reported back on [`ScrollBox`].
+/// `overflow:hidden`/`clip` boxes never read this state.
+#[derive(Clone, Debug, Default)]
+pub struct ScrollState {
+    offsets: HashMap<String, (f32, f32)>,
+}
+
+impl ScrollState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Stored (unclamped) offset for a box key; (0, 0) if none.
+    pub fn get(&self, key: &str) -> (f32, f32) {
+        self.offsets.get(key).copied().unwrap_or((0.0, 0.0))
+    }
+    pub fn set(&mut self, key: &str, x: f32, y: f32) {
+        self.offsets
+            .insert(key.to_string(), (x.max(0.0), y.max(0.0)));
+    }
+    /// Add a wheel/drag delta, clamped to the given maxima.
+    /// Returns the new stored offset.
+    pub fn scroll_by(&mut self, key: &str, dx: f32, dy: f32, max_x: f32, max_y: f32) -> (f32, f32) {
+        let (x, y) = self.get(key);
+        let next = (
+            (x + dx).clamp(0.0, max_x.max(0.0)),
+            (y + dy).clamp(0.0, max_y.max(0.0)),
+        );
+        self.offsets.insert(key.to_string(), next);
+        next
+    }
+    pub fn clear(&mut self) {
+        self.offsets.clear();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+}
+
+/// Overlay scrollbar thickness in zoomed px (the track strip
+/// painted over the padding-box edge, Windows 11 / macOS
+/// overlay style; it takes no layout space, so `auto` never
+/// reflows content when a bar appears).
+pub const SCROLLBAR_W: f32 = 14.0;
+/// Minimum thumb length in zoomed px, so very long content
+/// still leaves a grabbable thumb.
+pub const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+/// Thumb (start, length) along a track of `track_len` for a
+/// viewport of `viewport_len` over content of `content_len`
+/// scrolled by `offset`. All in the same px space. The thumb
+/// length is the visible fraction of the track, floored at
+/// [`SCROLLBAR_MIN_THUMB`] (or the whole track when shorter);
+/// the start maps the offset linearly over the free track.
+pub fn scrollbar_thumb(
+    track_len: f32,
+    viewport_len: f32,
+    content_len: f32,
+    offset: f32,
+) -> (f32, f32) {
+    let track = track_len.max(0.0);
+    if track == 0.0 || content_len <= viewport_len || content_len <= 0.0 {
+        return (0.0, track);
+    }
+    let len = (track * viewport_len / content_len)
+        .max(SCROLLBAR_MIN_THUMB.min(track))
+        .min(track);
+    let max_offset = content_len - viewport_len;
+    let frac = (offset / max_offset).clamp(0.0, 1.0);
+    ((track - len) * frac, len)
+}
+
+/// Inverse of [`scrollbar_thumb`]: the scroll offset for a
+/// thumb whose start sits `thumb_start` px into the track
+/// (thumb dragging). Clamped to the scrollable range.
+pub fn scrollbar_offset_for_thumb(
+    track_len: f32,
+    viewport_len: f32,
+    content_len: f32,
+    thumb_start: f32,
+) -> f32 {
+    let max_offset = (content_len - viewport_len).max(0.0);
+    if max_offset == 0.0 {
+        return 0.0;
+    }
+    let (_, len) = scrollbar_thumb(track_len, viewport_len, content_len, 0.0);
+    let free = (track_len - len).max(0.0);
+    if free == 0.0 {
+        return 0.0;
+    }
+    (thumb_start / free).clamp(0.0, 1.0) * max_offset
+}
+
+/// Which part of a scrollbar a point hit. Track hits page
+/// toward the click; thumb hits start a drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbarHit {
+    VerticalThumb,
+    VerticalTrackBefore,
+    VerticalTrackAfter,
+    HorizontalThumb,
+    HorizontalTrackBefore,
+    HorizontalTrackAfter,
+}
+
+impl ScrollbarHit {
+    pub fn is_vertical(self) -> bool {
+        matches!(
+            self,
+            ScrollbarHit::VerticalThumb
+                | ScrollbarHit::VerticalTrackBefore
+                | ScrollbarHit::VerticalTrackAfter
+        )
+    }
+}
+
+/// One laid-out `overflow:auto/scroll` box: its padding box
+/// (the scroll viewport), the scrollable content extent, the
+/// applied offset, and scrollbar geometry for the shell to
+/// paint and hit-test. All coordinates are zoomed document px,
+/// the display-list space. Content was already translated by
+/// (`scroll_x`, `scroll_y`) and clipped to the padding box
+/// during layout; the shell only paints the bars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollBox {
+    /// Stable per-document key for [`ScrollState`].
+    pub key: String,
+    /// Padding box (scroll viewport).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Scrollable content extent from the padding-box origin,
+    /// at least the viewport size on each axis.
+    pub content_w: f32,
+    pub content_h: f32,
+    /// Applied (clamped) offset the content was translated by.
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    /// Effective overflow per axis (visible partner of a
+    /// scrollable axis already computed to `auto`).
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    /// Stacking key, like [`Paint::z`]; hit tests run topmost
+    /// (largest z, then latest) first.
+    pub z: i32,
+    /// Ancestor overflow clip, if any: the part of this box
+    /// that actually paints / can be hit.
+    pub clip: Option<ClipRect>,
+}
+
+impl ScrollBox {
+    pub fn max_x(&self) -> f32 {
+        (self.content_w - self.w).max(0.0)
+    }
+    pub fn max_y(&self) -> f32 {
+        (self.content_h - self.h).max(0.0)
+    }
+    /// `scroll` always shows its bar; `auto` only on overflow.
+    pub fn shows_vbar(&self) -> bool {
+        self.overflow_y == Overflow::Scroll
+            || (self.overflow_y == Overflow::Auto && self.max_y() > 0.0)
+    }
+    pub fn shows_hbar(&self) -> bool {
+        self.overflow_x == Overflow::Scroll
+            || (self.overflow_x == Overflow::Auto && self.max_x() > 0.0)
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        if !(px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h) {
+            return false;
+        }
+        match self.clip {
+            Some(c) => px >= c.x && px < c.right() && py >= c.y && py < c.bottom(),
+            None => true,
+        }
+    }
+    /// Vertical track strip at the padding box's right edge,
+    /// shortened by the horizontal bar when both show.
+    pub fn vbar_track(&self) -> Option<ClipRect> {
+        if !self.shows_vbar() {
+            return None;
+        }
+        let corner = if self.shows_hbar() { SCROLLBAR_W } else { 0.0 };
+        Some(ClipRect {
+            x: self.x + self.w - SCROLLBAR_W,
+            y: self.y,
+            w: SCROLLBAR_W,
+            h: (self.h - corner).max(0.0),
+        })
+    }
+    /// Horizontal track strip at the padding box's bottom edge.
+    pub fn hbar_track(&self) -> Option<ClipRect> {
+        if !self.shows_hbar() {
+            return None;
+        }
+        let corner = if self.shows_vbar() { SCROLLBAR_W } else { 0.0 };
+        Some(ClipRect {
+            x: self.x,
+            y: self.y + self.h - SCROLLBAR_W,
+            w: (self.w - corner).max(0.0),
+            h: SCROLLBAR_W,
+        })
+    }
+    pub fn vbar_thumb(&self) -> Option<ClipRect> {
+        let track = self.vbar_track()?;
+        let (start, len) = scrollbar_thumb(track.h, self.h, self.content_h, self.scroll_y);
+        Some(ClipRect {
+            x: track.x,
+            y: track.y + start,
+            w: track.w,
+            h: len,
+        })
+    }
+    pub fn hbar_thumb(&self) -> Option<ClipRect> {
+        let track = self.hbar_track()?;
+        let (start, len) = scrollbar_thumb(track.w, self.w, self.content_w, self.scroll_x);
+        Some(ClipRect {
+            x: track.x + start,
+            y: track.y,
+            w: len,
+            h: track.h,
+        })
+    }
+    /// Scrollbar part under a point, if any. Points clipped
+    /// away by an ancestor overflow box do not hit.
+    pub fn scrollbar_hit(&self, px: f32, py: f32) -> Option<ScrollbarHit> {
+        if !self.contains(px, py) {
+            return None;
+        }
+        let in_rect = |r: ClipRect| px >= r.x && px < r.right() && py >= r.y && py < r.bottom();
+        if let (Some(track), Some(thumb)) = (self.vbar_track(), self.vbar_thumb()) {
+            if in_rect(track) {
+                return Some(if in_rect(thumb) {
+                    ScrollbarHit::VerticalThumb
+                } else if py < thumb.y {
+                    ScrollbarHit::VerticalTrackBefore
+                } else {
+                    ScrollbarHit::VerticalTrackAfter
+                });
+            }
+        }
+        if let (Some(track), Some(thumb)) = (self.hbar_track(), self.hbar_thumb()) {
+            if in_rect(track) {
+                return Some(if in_rect(thumb) {
+                    ScrollbarHit::HorizontalThumb
+                } else if px < thumb.x {
+                    ScrollbarHit::HorizontalTrackBefore
+                } else {
+                    ScrollbarHit::HorizontalTrackAfter
+                });
+            }
+        }
+        None
+    }
+    /// Copy shifted by (dx, dy): the shell stores screen-space
+    /// boxes from the last draw for wheel/drag routing.
+    pub fn translated(&self, dx: f32, dy: f32) -> ScrollBox {
+        let mut out = self.clone();
+        out.x += dx;
+        out.y += dy;
+        if let Some(clip) = &mut out.clip {
+            clip.x += dx;
+            clip.y += dy;
+        }
+        out
+    }
+}
+
 /// Paint-time clip rectangle in zoomed document coordinates
 /// (the same space as the `Paint` item carrying it): the
 /// intersection of every ancestor overflow box's padding box.
@@ -4290,6 +4599,9 @@ pub struct Layout {
     pub items: Vec<Paint>,
     pub links: Vec<LinkHit>,
     pub controls: Vec<ControlHit>,
+    /// `overflow:auto/scroll` boxes with scrollbar geometry,
+    /// sorted by stacking key like paint.
+    pub scroll_boxes: Vec<ScrollBox>,
     pub height: f32,
     /// Body background if the page set one.
     pub background: Option<CssColor>,
@@ -4302,6 +4614,19 @@ pub struct Layout {
 impl Layout {
     pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
         self.controls.iter().rev().find(|c| c.contains(x, y))
+    }
+    /// Topmost scroll box under a point (wheel routing):
+    /// innermost/latest wins among stacked boxes.
+    pub fn scroll_box_at(&self, x: f32, y: f32) -> Option<&ScrollBox> {
+        self.scroll_boxes.iter().rev().find(|b| b.contains(x, y))
+    }
+    /// Topmost scrollbar part under a point (thumb drag /
+    /// track paging), with its box.
+    pub fn scrollbar_at(&self, x: f32, y: f32) -> Option<(&ScrollBox, ScrollbarHit)> {
+        self.scroll_boxes
+            .iter()
+            .rev()
+            .find_map(|b| b.scrollbar_hit(x, y).map(|hit| (b, hit)))
     }
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         self.links
@@ -4418,7 +4743,9 @@ struct Ctx<'a> {
     items: Vec<Paint>,
     links: Vec<LinkHit>,
     controls: Vec<ControlHit>,
+    scroll_boxes: Vec<ScrollBox>,
     form_state: &'a FormState,
+    scroll_state: &'a ScrollState,
     /// Element pointer -> document-order index (stable control keys).
     element_index: HashMap<usize, usize>,
     /// Document-order index -> element (deferred abspos lookup).
@@ -4481,6 +4808,31 @@ pub fn layout_document_viewport(
     zoom: f32,
     measure: Measure,
     form_state: &FormState,
+) -> Layout {
+    layout_document_viewport_with_scroll(
+        doc,
+        viewport_width,
+        viewport_height,
+        zoom,
+        measure,
+        form_state,
+        &ScrollState::default(),
+    )
+}
+
+/// Like [`layout_document_viewport`], with caller-held scroll
+/// offsets for `overflow:auto/scroll` boxes. Content of those
+/// boxes is translated by the clamped offset and clipped to
+/// the padding box; the resulting [`Layout::scroll_boxes`]
+/// carry the geometry the shell paints/hit-tests bars from.
+pub fn layout_document_viewport_with_scroll(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+    scroll_state: &ScrollState,
 ) -> Layout {
     let zoom = zoom.clamp(0.25, 5.0);
     fn index_elements<'a>(
@@ -4701,7 +5053,9 @@ pub fn layout_document_viewport(
         items: Vec::new(),
         links: Vec::new(),
         controls: Vec::new(),
+        scroll_boxes: Vec::new(),
         form_state,
+        scroll_state,
         element_index,
         elements,
         form_stack: Vec::new(),
@@ -4766,10 +5120,12 @@ pub fn layout_document_viewport(
     ctx.items.sort_by_key(|item| item.z());
     ctx.links.sort_by_key(|link| link.z);
     ctx.controls.sort_by_key(|control| control.z);
+    ctx.scroll_boxes.sort_by_key(|b| b.z);
     Layout {
         items: ctx.items,
         links: ctx.links,
         controls: ctx.controls,
+        scroll_boxes: ctx.scroll_boxes,
         height: height * zoom,
         background,
         anchors: ctx
@@ -5071,7 +5427,7 @@ impl Ctx<'_> {
     /// since marks (flex/grid items, floats).
     fn shift_relative(
         &mut self,
-        marks: (usize, usize, usize),
+        marks: (usize, usize, usize, usize),
         style: &ComputedStyle,
         container_w: f32,
     ) {
@@ -5211,6 +5567,7 @@ impl Ctx<'_> {
         // block and fixed boxes are emitted outside this
         // slice, so they escape the clip, as in CSS.
         let clip_start = self.marks();
+        let anchors_start = self.anchors.len();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box). The frame collects them
         // until this box's height is final.
@@ -5288,6 +5645,10 @@ impl Ctx<'_> {
         {
             self.form_stack.pop();
         }
+        // Natural (unclamped) content height: the scrollable
+        // extent when this box is overflow:auto/scroll with a
+        // fixed height.
+        let natural_content_h = content_h;
         let content_h = forced_h
             .or(style.height)
             .map(|h| h.max(content_h.min(h)))
@@ -5324,7 +5685,78 @@ impl Ctx<'_> {
             // outside it.
             self.floats.truncate(floats_before);
         }
+        // Scrollable overflow: translate descendants by the
+        // clamped caller-held offset, then clip to the padding
+        // box below. Translation happens before the clip so
+        // the clip rect itself never moves; nested clips and
+        // nested scroll boxes inside the slice move with the
+        // content (shift_slices shifts their clips too).
+        // overflow:hidden/clip axes take no offset and record
+        // no ScrollBox: their behavior is unchanged.
+        let (eff_x, eff_y) = effective_overflow(style.overflow_x, style.overflow_y);
+        let mut pending_scroll_box = None;
+        if eff_x.is_user_scrollable() || eff_y.is_user_scrollable() {
+            let bw = style.border_width;
+            let pad = ClipRect {
+                x: (box_x + bw) * self.zoom,
+                y: (box_y + bw) * self.zoom,
+                w: (box_w - bw * 2.0).max(0.0) * self.zoom,
+                h: (box_h - bw * 2.0).max(0.0) * self.zoom,
+            };
+            let natural_h = (style.padding[0] + natural_content_h + style.padding[2]) * self.zoom;
+            let (content_w, content_h) = self.scrollable_extent(clip_start, pad, natural_h);
+            let idx = self
+                .element_index
+                .get(&(el as *const Element as usize))
+                .copied()
+                .unwrap_or(0);
+            let key = format!("{}#{}:{}", el.tag, idx, el.attr("id").unwrap_or(""));
+            let (want_x, want_y) = self.scroll_state.get(&key);
+            let scroll_x = if eff_x.is_user_scrollable() {
+                want_x.clamp(0.0, (content_w - pad.w).max(0.0))
+            } else {
+                0.0
+            };
+            let scroll_y = if eff_y.is_user_scrollable() {
+                want_y.clamp(0.0, (content_h - pad.h).max(0.0))
+            } else {
+                0.0
+            };
+            if scroll_x != 0.0 || scroll_y != 0.0 {
+                let end = self.marks();
+                self.shift_slices(
+                    clip_start,
+                    end,
+                    -scroll_x / self.zoom,
+                    -scroll_y / self.zoom,
+                );
+                for (_, anchor_y) in &mut self.anchors[anchors_start..] {
+                    *anchor_y = (*anchor_y - scroll_y / self.zoom).max(0.0);
+                }
+            }
+            pending_scroll_box = Some(ScrollBox {
+                key,
+                x: pad.x,
+                y: pad.y,
+                w: pad.w,
+                h: pad.h,
+                content_w,
+                content_h,
+                scroll_x,
+                scroll_y,
+                overflow_x: eff_x,
+                overflow_y: eff_y,
+                z: self.z_key(3),
+                clip: None,
+            });
+        }
         self.apply_overflow_clip(clip_start, &style, box_x, box_y, box_w, box_h);
+        if let Some(scroll_box) = pending_scroll_box {
+            // Pushed after this box's own clip so the bar itself
+            // is not clipped by it; ancestors clip it via
+            // apply_overflow_clip's scroll-box pass.
+            self.scroll_boxes.push(scroll_box);
+        }
         if let Some(bg) = style.background {
             self.items.insert(
                 insert_at,
@@ -5387,8 +5819,13 @@ impl Ctx<'_> {
         let mut inline: Vec<InlineWord> = Vec::new();
         let mut list_index = 0usize;
         // (slice start, slice end, desired dy, natural y, height)
-        let mut sticky: Vec<((usize, usize, usize), (usize, usize, usize), f32, f32, f32)> =
-            Vec::new();
+        let mut sticky: Vec<(
+            (usize, usize, usize, usize),
+            (usize, usize, usize, usize),
+            f32,
+            f32,
+            f32,
+        )> = Vec::new();
         for child in &el.children {
             match child {
                 Node::Text(text) => {
@@ -5590,8 +6027,8 @@ impl Ctx<'_> {
     /// marks by (dx, dy) in unzoomed coordinates.
     fn shift_slices(
         &mut self,
-        start: (usize, usize, usize),
-        end: (usize, usize, usize),
+        start: (usize, usize, usize, usize),
+        end: (usize, usize, usize, usize),
         dx: f32,
         dy: f32,
     ) {
@@ -5622,6 +6059,14 @@ impl Ctx<'_> {
             control.x += dx;
             control.y += dy;
         }
+        for b in &mut self.scroll_boxes[start.3..end.3] {
+            b.x += dx;
+            b.y += dy;
+            if let Some(clip) = &mut b.clip {
+                clip.x += dx;
+                clip.y += dy;
+            }
+        }
     }
 
     /// Extend an item's background/border fills from natural
@@ -5630,8 +6075,8 @@ impl Ctx<'_> {
     /// span the full height grow; bottom-edge fills move down.
     fn stretch_slice(
         &mut self,
-        start: (usize, usize, usize),
-        end: (usize, usize, usize),
+        start: (usize, usize, usize, usize),
+        end: (usize, usize, usize, usize),
         ih: f32,
         target: f32,
     ) {
@@ -5646,6 +6091,13 @@ impl Ctx<'_> {
         let Some(top) = top else { return };
         let ih_z = ih * self.zoom;
         let target_z = target * self.zoom;
+        for b in &mut self.scroll_boxes[start.3..end.3] {
+            let rel_y = b.y - top;
+            if (rel_y + b.h - ih_z).abs() < 2.0 && b.h > ih_z * 0.5 {
+                b.h = target_z - rel_y;
+                b.content_h = b.content_h.max(b.h);
+            }
+        }
         for item in &mut self.items[start.0..end.0] {
             if let Some(clip) = item.clip_mut() {
                 let rel_y = clip.y - top;
@@ -5666,8 +6118,102 @@ impl Ctx<'_> {
         }
     }
 
-    fn marks(&self) -> (usize, usize, usize) {
-        (self.items.len(), self.links.len(), self.controls.len())
+    fn marks(&self) -> (usize, usize, usize, usize) {
+        (
+            self.items.len(),
+            self.links.len(),
+            self.controls.len(),
+            self.scroll_boxes.len(),
+        )
+    }
+
+    /// Scrollable content extent (zoomed) of the slice emitted
+    /// since `start`, measured from the padding-box origin.
+    /// Paint bounds already clipped by a nested overflow box
+    /// count only where they paint, so inner clipped content
+    /// does not inflate the outer scroll range. Negative
+    /// (left/top) overflow is not scrollable in LTR and is
+    /// clipped away, as in browsers. Text width uses the
+    /// approximate measure; block backgrounds/borders (the
+    /// usual extent) are exact.
+    fn scrollable_extent(
+        &self,
+        start: (usize, usize, usize, usize),
+        pad: ClipRect,
+        natural_h: f32,
+    ) -> (f32, f32) {
+        let mut right = pad.right();
+        let mut bottom = pad.y + natural_h.max(pad.h);
+        let mut grow = |bounds: ClipRect, clip: Option<ClipRect>| {
+            let visible = match clip {
+                Some(clip) => bounds.intersect(clip),
+                None => bounds,
+            };
+            if visible.w > 0.0 && visible.h > 0.0 {
+                right = right.max(visible.right());
+                bottom = bottom.max(visible.bottom());
+            }
+        };
+        for item in &self.items[start.0..] {
+            let bounds = match item {
+                Paint::Fill { x, y, w, h, .. }
+                | Paint::Image { x, y, w, h, .. }
+                | Paint::Control { x, y, w, h, .. } => ClipRect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                },
+                Paint::Text {
+                    x,
+                    y,
+                    text,
+                    size,
+                    bold,
+                    ..
+                } => ClipRect {
+                    x: *x,
+                    y: y - size,
+                    w: approx_measure(text, *size, *bold, None),
+                    h: size * 1.35,
+                },
+            };
+            grow(bounds, item.clip());
+        }
+        for link in &self.links[start.1..] {
+            grow(
+                ClipRect {
+                    x: link.x,
+                    y: link.y,
+                    w: link.w,
+                    h: link.h,
+                },
+                None,
+            );
+        }
+        for control in &self.controls[start.2..] {
+            grow(
+                ClipRect {
+                    x: control.x,
+                    y: control.y,
+                    w: control.w,
+                    h: control.h,
+                },
+                None,
+            );
+        }
+        for b in &self.scroll_boxes[start.3..] {
+            grow(
+                ClipRect {
+                    x: b.x,
+                    y: b.y,
+                    w: b.w,
+                    h: b.h,
+                },
+                b.clip,
+            );
+        }
+        ((right - pad.x).max(pad.w), (bottom - pad.y).max(pad.h))
     }
 
     /// Clip descendant paint emitted since `start` to this
@@ -5684,15 +6230,15 @@ impl Ctx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn apply_overflow_clip(
         &mut self,
-        start: (usize, usize, usize),
+        start: (usize, usize, usize, usize),
         style: &ComputedStyle,
         box_x: f32,
         box_y: f32,
         box_w: f32,
         box_h: f32,
     ) {
-        let clip_x = style.overflow_x != Overflow::Visible || style.overflow_y == Overflow::Hidden;
-        let clip_y = style.overflow_y != Overflow::Visible || style.overflow_x == Overflow::Hidden;
+        let clip_x = style.overflow_x != Overflow::Visible || style.overflow_y.is_scrollable();
+        let clip_y = style.overflow_y != Overflow::Visible || style.overflow_x.is_scrollable();
         if !clip_x && !clip_y {
             return;
         }
@@ -5752,6 +6298,13 @@ impl Ctx<'_> {
             control.y = hit.y;
             control.w = hit.w;
             control.h = hit.h;
+        }
+        // Nested scrollers paint/hit only inside this clip too.
+        for b in &mut self.scroll_boxes[start.3..] {
+            b.clip = Some(match b.clip {
+                Some(existing) => existing.intersect(rect),
+                None => rect,
+            });
         }
     }
 
@@ -5952,7 +6505,7 @@ impl Ctx<'_> {
             // heights are whatever content needs).
             let total_gap = style.gap_row * (items.len().saturating_sub(1)) as f32;
             let mut cursor = y;
-            let mut placed: Vec<(usize, usize, usize, f32, f32)> = Vec::new();
+            let mut placed: Vec<(usize, usize, usize, usize, f32, f32)> = Vec::new();
             for (i, item) in items.iter().enumerate() {
                 let align = item.style.align_self.unwrap_or(style.align_items);
                 let iw = widths[i].min(w);
@@ -5974,7 +6527,7 @@ impl Ctx<'_> {
                     _ => 0.0,
                 };
                 self.shift_relative(marks, &item.style, w);
-                placed.push((marks.0, marks.1, marks.2, cursor, h));
+                placed.push((marks.0, marks.1, marks.2, marks.3, cursor, h));
                 cursor += h + style.gap_row;
             }
             let natural = (cursor - style.gap_row - y).max(0.0);
@@ -5989,13 +6542,13 @@ impl Ctx<'_> {
                 if free > 0.0 && total_grow > 0.0 {
                     let mut shift = 0.0f32;
                     for (i, item) in items.iter().enumerate() {
-                        let (ia, la, ca, _iy, _ih) = placed[i];
+                        let (ia, la, ca, sa, _iy, _ih) = placed[i];
                         if shift != 0.0 {
                             let end = placed
                                 .get(i + 1)
-                                .map(|p| (p.0, p.1, p.2))
+                                .map(|p| (p.0, p.1, p.2, p.3))
                                 .unwrap_or_else(|| self.marks());
-                            self.shift_slices((ia, la, ca), end, 0.0, shift);
+                            self.shift_slices((ia, la, ca, sa), end, 0.0, shift);
                         }
                         if item.style.flex_grow > 0.0 {
                             let extra = free * item.style.flex_grow / total_grow;
@@ -6027,14 +6580,14 @@ impl Ctx<'_> {
                         _ => (0.0, 0.0),
                     };
                     if start_off != 0.0 || extra != 0.0 {
-                        for (i, &(ia, la, ca, _iy, _ih)) in placed.iter().enumerate() {
+                        for (i, &(ia, la, ca, sa, _iy, _ih)) in placed.iter().enumerate() {
                             let dy = start_off + extra * i as f32;
                             if dy != 0.0 {
                                 let end = placed
                                     .get(i + 1)
-                                    .map(|p| (p.0, p.1, p.2))
+                                    .map(|p| (p.0, p.1, p.2, p.3))
                                     .unwrap_or_else(|| self.marks());
-                                self.shift_slices((ia, la, ca), end, 0.0, dy);
+                                self.shift_slices((ia, la, ca, sa), end, 0.0, dy);
                             }
                         }
                     }
@@ -6100,11 +6653,15 @@ impl Ctx<'_> {
         let mut cursor_y = y;
         // (line start marks, line end marks, line height) and
         // per-item slices, for the align-content post-pass.
-        let mut line_ranges: Vec<((usize, usize, usize), (usize, usize, usize), f32)> = Vec::new();
+        let mut line_ranges: Vec<(
+            (usize, usize, usize, usize),
+            (usize, usize, usize, usize),
+            f32,
+        )> = Vec::new();
         let mut flex_items: Vec<(
             usize,
-            (usize, usize, usize),
-            (usize, usize, usize),
+            (usize, usize, usize, usize),
+            (usize, usize, usize, usize),
             f32,
             AlignItems,
             bool,
@@ -6198,7 +6755,7 @@ impl Ctx<'_> {
                 }
             };
             // Layout items, then align on the cross axis.
-            let mut placed: Vec<(usize, (usize, usize, usize), f32, f32, f32)> = Vec::new();
+            let mut placed: Vec<(usize, (usize, usize, usize, usize), f32, f32, f32)> = Vec::new();
             let mut line_h = 0.0f32;
             for (k, &i) in line.iter().enumerate() {
                 let item = &items[i];
@@ -6702,7 +7259,7 @@ impl Ctx<'_> {
         }
         struct Placed {
             idx: usize,
-            marks: (usize, usize, usize),
+            marks: (usize, usize, usize, usize),
             h: f32,
         }
         let mut placed: Vec<Placed> = Vec::new();
@@ -10312,7 +10869,7 @@ mod tests {
     #[test]
     fn overflow_override_scrollable_and_clip_axis() {
         // A later `visible` overrides an earlier `hidden`;
-        // `auto` clips like `hidden` (no scrollbars invented);
+        // `auto` clips like `hidden` at offset 0 (scrollbars tested below);
         // `overflow-x: clip` alone clips only horizontally and
         // does not establish a BFC.
         let html = "<html><head><style>body{margin:0}\
@@ -10358,6 +10915,349 @@ mod tests {
         // But the float still paints clipped to the clip box.
         let fclip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("float clip");
         assert!(fclip.h < 80.0, "{fclip:?}");
+    }
+
+    fn laid_out_scroll(html: &str, state: &ScrollState) -> Layout {
+        let doc = parse_html(html, "https://example.com/");
+        layout_document_viewport_with_scroll(
+            &doc,
+            900.0,
+            800.0,
+            1.0,
+            &approx_measure,
+            &FormState::default(),
+            state,
+        )
+    }
+
+    #[test]
+    fn scrollbar_thumb_geometry_and_inverse() {
+        // Viewport 100 of content 400 in a 100px track: thumb
+        // is a quarter of the track, travelling the free 75px.
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 400.0, 0.0), (0.0, 25.0));
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 400.0, 150.0), (37.5, 25.0));
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 400.0, 300.0), (75.0, 25.0));
+        // Past-the-end offsets clamp to the track end.
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 400.0, 999.0), (75.0, 25.0));
+        // No overflow: thumb fills the track.
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 100.0, 0.0), (0.0, 100.0));
+        assert_eq!(scrollbar_thumb(100.0, 100.0, 40.0, 0.0), (0.0, 100.0));
+        // Very long content floors at the minimum thumb.
+        let (start, len) = scrollbar_thumb(100.0, 100.0, 100_000.0, 99_900.0);
+        assert_eq!(len, SCROLLBAR_MIN_THUMB);
+        assert_eq!(start, 100.0 - SCROLLBAR_MIN_THUMB);
+        // Dragging inverts the mapping (round trip).
+        for offset in [0.0, 40.0, 150.0, 299.0, 300.0] {
+            let (start, _) = scrollbar_thumb(100.0, 100.0, 400.0, offset);
+            let back = scrollbar_offset_for_thumb(100.0, 100.0, 400.0, start);
+            assert!(
+                (back - offset).abs() < 0.01,
+                "{offset} -> {start} -> {back}"
+            );
+        }
+        assert_eq!(scrollbar_offset_for_thumb(100.0, 100.0, 400.0, -50.0), 0.0);
+        assert_eq!(
+            scrollbar_offset_for_thumb(100.0, 100.0, 400.0, 500.0),
+            300.0
+        );
+        assert_eq!(scrollbar_offset_for_thumb(100.0, 100.0, 100.0, 50.0), 0.0);
+    }
+
+    #[test]
+    fn overflow_auto_scrolls_content_under_clip() {
+        // 300px of content in a 100px auto box: a scroll box
+        // with 200px of travel, thumb a third of the track.
+        let html = "<html><head><style>body{margin:0}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .kid{width:200px;height:300px;background:red}\
+            </style></head><body>\
+            <div class=\"scroller\" id=\"s\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1);
+        let b = &layout.scroll_boxes[0];
+        assert_eq!((b.x, b.y, b.w, b.h), (0.0, 0.0, 200.0, 100.0));
+        assert_eq!((b.content_w, b.content_h), (200.0, 300.0));
+        assert_eq!((b.max_x(), b.max_y()), (0.0, 200.0));
+        assert!(b.shows_vbar() && !b.shows_hbar());
+        assert_eq!(b.scroll_y, 0.0);
+        let thumb = b.vbar_thumb().expect("v thumb");
+        assert_eq!(thumb.x, 200.0 - SCROLLBAR_W);
+        assert!((thumb.h - 100.0 / 3.0).abs() < 0.01, "{thumb:?}");
+        assert_eq!(thumb.y, 0.0);
+        // Unscrolled kid paints at the top, clipped to the box.
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 0.0);
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0
+            })
+        );
+
+        // Scrolled 60px: kid translates up under the same
+        // unmoved clip; the thumb moves proportionally.
+        let mut state = ScrollState::new();
+        state.set(&b.key, 0.0, 60.0);
+        let layout = laid_out_scroll(html, &state);
+        let b = &layout.scroll_boxes[0];
+        assert_eq!(b.scroll_y, 60.0);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -60.0);
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0
+            }),
+            "clip stays on the padding box while content moves"
+        );
+        let thumb = b.vbar_thumb().expect("v thumb");
+        assert!(
+            (thumb.y - (100.0 - 100.0 / 3.0) * 0.3).abs() < 0.01,
+            "{thumb:?}"
+        );
+
+        // Past-the-end and negative stored offsets clamp.
+        state.set(&b.key, 0.0, 9999.0);
+        let layout = laid_out_scroll(html, &state);
+        assert_eq!(layout.scroll_boxes[0].scroll_y, 200.0);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -200.0);
+        let thumb = layout.scroll_boxes[0].vbar_thumb().expect("v thumb");
+        assert!(
+            (thumb.y + thumb.h - 100.0).abs() < 0.01,
+            "thumb ends at track end"
+        );
+    }
+
+    #[test]
+    fn overflow_scroll_always_bars_auto_only_on_overflow() {
+        // scroll shows bars even when content fits; auto with
+        // fitting content records a box but shows no bar;
+        // hidden/clip record no box and ignore stored offsets.
+        let html = "<html><head><style>body{margin:0}\
+            .box{width:200px;height:100px}\
+            .kid{width:100px;height:50px;background:red}\
+            </style></head><body>\
+            <div class=\"box\" style=\"overflow:scroll\"><div class=\"kid\"></div></div>\
+            <div class=\"box\" style=\"overflow:auto\"><div class=\"kid\"></div></div>\
+            <div class=\"box\" style=\"overflow:hidden\"><div class=\"kid\"></div></div>\
+            <div class=\"box\" style=\"overflow:clip\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 2, "only scroll + auto");
+        let (scroll_box, auto_box) = (&layout.scroll_boxes[0], &layout.scroll_boxes[1]);
+        assert!(scroll_box.shows_vbar() && scroll_box.shows_hbar());
+        assert_eq!(scroll_box.max_y(), 0.0);
+        // Fitting content: thumb fills the (corner-shortened) track.
+        let thumb = scroll_box.vbar_thumb().expect("v thumb");
+        assert_eq!(thumb.h, 100.0 - SCROLLBAR_W);
+        assert!(!auto_box.shows_vbar() && !auto_box.shows_hbar());
+        assert!(auto_box.vbar_track().is_none() && auto_box.hbar_track().is_none());
+    }
+
+    #[test]
+    fn overflow_hidden_ignores_scroll_state() {
+        // hidden keeps pre-scroll behavior exactly: no box, no
+        // translation, even if a stale offset is stored under
+        // a guessed key.
+        let html = "<html><head><style>body{margin:0}\
+            .clip{width:200px;height:100px;overflow:hidden}\
+            .kid{width:200px;height:300px;background:red}\
+            </style></head><body>\
+            <div class=\"clip\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let mut state = ScrollState::new();
+        state.set("div#4:", 0.0, 80.0);
+        let layout = laid_out_scroll(html, &state);
+        assert!(layout.scroll_boxes.is_empty());
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 0.0);
+    }
+
+    #[test]
+    fn overflow_auto_horizontal_and_hit_testing() {
+        // Wide relative-shifted kid: 350px extent in a 200px
+        // box. Both bars show (visible y computes to auto is
+        // not needed here; overflow:auto sets both axes).
+        let html = "<html><head><style>body{margin:0}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .kid{position:relative;left:150px;width:200px;height:300px;background:red}\
+            </style></head><body>\
+            <div class=\"scroller\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        let b = &layout.scroll_boxes[0];
+        assert_eq!((b.content_w, b.content_h), (350.0, 300.0));
+        assert_eq!((b.max_x(), b.max_y()), (150.0, 200.0));
+        assert!(b.shows_vbar() && b.shows_hbar());
+        // Tracks shorten at the corner.
+        assert_eq!(b.vbar_track().expect("vt").h, 100.0 - SCROLLBAR_W);
+        assert_eq!(b.hbar_track().expect("ht").w, 200.0 - SCROLLBAR_W);
+        // Hit results: thumb at top of v track, track below it,
+        // h thumb at left, track right of it, corner and
+        // content miss.
+        let (hit_box, hit) = layout.scrollbar_at(193.0, 5.0).expect("v thumb hit");
+        assert_eq!(hit, ScrollbarHit::VerticalThumb);
+        assert_eq!(hit_box.key, b.key);
+        assert_eq!(
+            layout.scrollbar_at(193.0, 80.0).map(|(_, h)| h),
+            Some(ScrollbarHit::VerticalTrackAfter)
+        );
+        assert_eq!(
+            layout.scrollbar_at(5.0, 93.0).map(|(_, h)| h),
+            Some(ScrollbarHit::HorizontalThumb)
+        );
+        assert_eq!(
+            layout.scrollbar_at(180.0, 93.0).map(|(_, h)| h),
+            Some(ScrollbarHit::HorizontalTrackAfter)
+        );
+        assert_eq!(
+            layout.scrollbar_at(193.0, 93.0),
+            None,
+            "corner hits neither"
+        );
+        assert_eq!(
+            layout.scrollbar_at(50.0, 50.0),
+            None,
+            "content is not a bar"
+        );
+        assert!(layout.scroll_box_at(50.0, 50.0).is_some());
+        assert!(layout.scroll_box_at(250.0, 50.0).is_none());
+
+        // Horizontal offset translates the kid left; track
+        // before the thumb appears once scrolled.
+        let mut state = ScrollState::new();
+        state.set(&b.key, 150.0, 0.0);
+        let layout = laid_out_scroll(html, &state);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).0, 0.0);
+        assert_eq!(
+            layout.scrollbar_at(5.0, 93.0).map(|(_, h)| h),
+            Some(ScrollbarHit::HorizontalTrackBefore)
+        );
+        let thumb = layout.scroll_boxes[0].hbar_thumb().expect("h thumb");
+        assert!((thumb.x + thumb.w - (200.0 - SCROLLBAR_W)).abs() < 0.01);
+    }
+
+    #[test]
+    fn scrolled_link_hits_move_and_clip() {
+        // A link below the fold is not clickable unscrolled;
+        // after scrolling it into view its hit box is where it
+        // paints, and the previously visible link is gone.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .scroller{width:200px;height:40px;overflow:auto}\
+            .spacer{height:80px}\
+            </style></head><body>\
+            <div class=\"scroller\"><p><a href=\"/top\">TopLink</a></p>\
+            <div class=\"spacer\"></div><p><a href=\"/deep\">DeepLink</a></p></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.link_at(5.0, 5.0), Some("https://example.com/top"));
+        assert_eq!(layout.link_at(5.0, 35.0), None, "deep link clipped away");
+        let key = layout.scroll_boxes[0].key.clone();
+        let mut state = ScrollState::new();
+        state.set(&key, 0.0, 80.0);
+        let layout = laid_out_scroll(html, &state);
+        assert_eq!(layout.link_at(5.0, 5.0), None, "top link scrolled out");
+        // Deep link baseline was ~80+21.6+16; scrolled by 80
+        // its hit box sits around y=21..42, clipped to 40.
+        assert_eq!(layout.link_at(5.0, 30.0), Some("https://example.com/deep"));
+    }
+
+    #[test]
+    fn nested_scroller_moves_with_outer_scroll() {
+        // Inner scroller inside an outer scroller: outer
+        // offset moves the inner box (and its bar geometry),
+        // inner offset still applies to its own content, and
+        // the inner box carries the outer clip.
+        let html = "<html><head><style>body{margin:0}\
+            .outer{width:300px;height:120px;overflow:auto}\
+            .spacer{height:60px}\
+            .inner{width:200px;height:80px;overflow:auto}\
+            .kid{width:200px;height:240px;background:red}\
+            .tail{height:200px}\
+            </style></head><body>\
+            <div class=\"outer\"><div class=\"spacer\"></div>\
+            <div class=\"inner\"><div class=\"kid\"></div></div>\
+            <div class=\"tail\"></div></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 2);
+        let inner = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 200.0)
+            .expect("inner box")
+            .clone();
+        let outer = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 300.0)
+            .expect("outer box")
+            .clone();
+        assert_eq!(inner.y, 60.0);
+        assert_eq!(
+            inner.clip,
+            Some(ClipRect {
+                x: 0.0,
+                y: 0.0,
+                w: 300.0,
+                h: 120.0
+            })
+        );
+        let mut state = ScrollState::new();
+        state.set(&outer.key, 0.0, 50.0);
+        state.set(&inner.key, 0.0, 30.0);
+        let layout = laid_out_scroll(html, &state);
+        let inner2 = layout
+            .scroll_boxes
+            .iter()
+            .find(|b| b.w == 200.0)
+            .expect("inner box");
+        assert_eq!(inner2.y, 10.0, "inner box moved up by outer offset");
+        assert_eq!(inner2.scroll_y, 30.0);
+        // Kid: natural y 60, minus outer 50, minus inner 30.
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, -20.0);
+        // Kid clip is the intersection of both padding boxes
+        // (inner moved to y=10..90, outer 0..120).
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 10.0,
+                w: 200.0,
+                h: 80.0
+            })
+        );
+    }
+
+    #[test]
+    fn visible_axis_paired_with_scrollable_computes_to_auto() {
+        // overflow-y:auto alone: x computes to auto too, so a
+        // wide kid gets a horizontal bar; overflow-x:clip with
+        // overflow-y:auto clips x with no bar but scrolls y.
+        let html = "<html><head><style>body{margin:0}\
+            .a{width:200px;height:100px;overflow-y:auto}\
+            .b{width:200px;height:100px;overflow-x:clip;overflow-y:auto}\
+            .kid{position:relative;left:150px;width:200px;height:300px;background:red}\
+            </style></head><body>\
+            <div class=\"a\"><div class=\"kid\"></div></div>\
+            <div class=\"b\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 2);
+        assert_eq!(layout.scroll_boxes[0].overflow_x, Overflow::Auto);
+        assert!(layout.scroll_boxes[0].shows_hbar());
+        assert_eq!(layout.scroll_boxes[1].overflow_x, Overflow::Clip);
+        assert!(!layout.scroll_boxes[1].shows_hbar());
+        assert!(layout.scroll_boxes[1].shows_vbar());
+        assert_eq!(layout.scroll_boxes[1].max_x(), 150.0, "extent known");
+        assert_eq!(
+            layout.scroll_boxes[1].scroll_x, 0.0,
+            "clip axis never offsets"
+        );
     }
 
     #[test]
