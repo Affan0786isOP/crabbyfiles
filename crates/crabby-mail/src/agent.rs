@@ -15,8 +15,8 @@
 //! Sending: queueing a draft to the Outbox needs the separate
 //! `can_send` permission and always requires explicit
 //! confirmation, even when the host disabled confirmation for
-//! ordinary control actions. The IMAP/SMTP protocol layer exists
-//! (`protocol` module) but this facade holds no account
+//! ordinary control actions. Live IMAP/SMTP sync exists in the
+//! GUI (`wiring` module) but this facade holds no account
 //! credentials or transport, so a queued draft is labelled
 //! queued, never sent, and `send_message` always refuses. There is
 //! deliberately no permanent-delete verb (trash only, like the
@@ -788,7 +788,7 @@ impl AgentApi {
                     now,
                     "queue_draft",
                     format!(
-                        "draft {draft_id} {:?} to {:?} queued in Outbox (not sent: no SMTP yet)",
+                        "draft {draft_id} {:?} to {:?} queued in Outbox (not sent: the GUI sync cycle sends it via SMTP)",
                         draft.subject, draft.to
                     ),
                     true,

@@ -2,19 +2,22 @@
 //! platform/render/text/theme crates, no frameworks, no new
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
-//! Local-first and honest about it: IMAP sync and SMTP sending
-//! are implemented in the core crate over TLS with a persistent
-//! offline Outbox queue, but until an account is configured the
-//! mailbox is labeled demo data persisted as JSON under the app
-//! data dir, and composed mail is never shown as sent before the
-//! server accepts it.
+//! Local-first and honest about it: the Account dialog configures
+//! IMAP/SMTP servers (STARTTLS or implicit TLS only), Sync now
+//! runs multi-folder IMAP sync plus the SMTP Outbox drain on a
+//! background thread, and the password is held for the session
+//! only (or read once from CRABBY_MAIL_PASSWORD), never saved.
+//! Until an account is configured the mailbox is labeled demo
+//! data, and composed mail is never shown as sent before the
+//! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose]
+//!   crabby-mail [--theme light|dark|glass] [--view inbox|compose|account]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_mail::*;
@@ -178,6 +181,13 @@ struct ComposeState {
     field: usize,
 }
 
+struct SetupState {
+    form: AccountSetupForm,
+    /// 0..=8: name, email, IMAP host/port/user, SMTP
+    /// host/port/user, password.
+    field: usize,
+}
+
 struct App {
     theme: Theme,
     store: MailStore,
@@ -190,15 +200,24 @@ struct App {
     hover: Point,
     status: String,
     compose: Option<ComposeState>,
+    setup: Option<SetupState>,
+    session: SyncSession,
+    vault: SessionVault,
+    /// Background sync worker result: updated store + outcome.
+    sync_rx: Option<Receiver<(MailStore, CycleOutcome)>>,
     /// Persist mutations to the JSON store (off for --render).
     persist: bool,
 }
 
 impl App {
     fn new(theme: Theme, store: MailStore, persist: bool) -> Self {
+        // Prefer a configured account over the demo mailbox so a
+        // saved account is what opens on the next launch.
         let account_id = store
             .accounts
-            .first()
+            .iter()
+            .find(|a| account_is_configured(Some(a)))
+            .or_else(|| store.accounts.first())
             .map(|a| a.id.clone())
             .unwrap_or_default();
         let folder_id = store
@@ -221,7 +240,185 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: String::new(),
             compose: None,
+            setup: None,
+            session: SyncSession::default(),
+            // Screenshots never read the environment credential.
+            vault: if persist {
+                SessionVault::from_env()
+            } else {
+                SessionVault::empty()
+            },
+            sync_rx: None,
             persist,
+        }
+    }
+
+    fn is_syncing(&self) -> bool {
+        self.session.phase == SyncPhase::Connecting
+    }
+
+    fn refresh_session(&mut self) {
+        let account_id = self.account_id.clone();
+        self.session.refresh(&self.store, &account_id, now_unix());
+    }
+
+    fn open_setup(&mut self) {
+        let mut form = AccountSetupForm::from_account(self.account());
+        if let Some(err) = &self.session.last_error {
+            form.notice = err.clone();
+        }
+        self.setup = Some(SetupState { form, field: 1 });
+        self.search_focused = false;
+    }
+
+    fn open_demo_setup(&mut self) {
+        self.setup = Some(SetupState {
+            form: AccountSetupForm::demo(),
+            field: 8,
+        });
+        // Matches the masked demo password in the form; this is
+        // an obvious fake and render mode never contacts a server.
+        self.vault.set_session("demo-app-password".into());
+    }
+
+    /// Save the setup form into the store + session vault. The
+    /// password never reaches the JSON store; saving alone does
+    /// not claim Connected.
+    fn save_setup(&mut self, sync_after: bool) {
+        let Some(state) = &mut self.setup else {
+            return;
+        };
+        let existing = self.account_id.clone();
+        match state.form.apply(
+            &mut self.store,
+            Some(&existing),
+            self.vault.has_credential(),
+        ) {
+            Ok((account_id, secret)) => {
+                self.account_id = account_id;
+                if let Some(password) = secret {
+                    // Straight into the session vault; the form
+                    // copy was already cleared by apply().
+                    self.vault.set_session(password);
+                }
+                self.setup = None;
+                self.folder_id = self
+                    .store
+                    .system_folder(&self.account_id, FolderKind::Inbox)
+                    .map(|f| f.id.clone())
+                    .unwrap_or_default();
+                self.selected = self
+                    .store
+                    .folder_messages(&self.folder_id)
+                    .first()
+                    .map(|m| m.id.clone());
+                self.session.phase = SyncPhase::Ready;
+                self.session.last_error = None;
+                self.refresh_session();
+                self.save();
+                self.status = format!(
+                    "Account saved - {} - not synced yet",
+                    self.vault.kind().label()
+                );
+                if sync_after {
+                    self.start_sync();
+                }
+            }
+            Err(errors) => {
+                self.status = format!("Account not saved: {}", errors.join(" "));
+            }
+        }
+    }
+
+    /// Start one IMAP sync + SMTP outbox cycle on a background
+    /// thread. Manual sync also requeues failed entries.
+    /// Returns false (with the reason in status, opening setup
+    /// when that is the fix) when a cycle cannot start.
+    fn start_sync(&mut self) -> bool {
+        if self.is_syncing() {
+            self.status = "Sync already running...".into();
+            return false;
+        }
+        for entry in self
+            .store
+            .outbox_queue
+            .iter_mut()
+            .filter(|q| q.account_id == self.account_id && q.state == QueueState::Failed)
+        {
+            entry.requeue(now_unix());
+        }
+        let account_id = self.account_id.clone();
+        if let Err(err) = self.session.begin(
+            &self.store,
+            &account_id,
+            self.vault.has_credential(),
+            now_unix(),
+        ) {
+            self.status = err;
+            self.open_setup();
+            return false;
+        }
+        let Some(secret) = self.vault.secret() else {
+            self.status = "No password available for this session.".into();
+            self.open_setup();
+            return false;
+        };
+        self.status = "Syncing (IMAP + Outbox)...".into();
+        let mut store = self.store.clone();
+        let (tx, rx) = channel();
+        self.sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = perform_live_cycle(&mut store, &account_id, &secret, now_unix());
+            let _ = tx.send((store, outcome));
+        });
+        true
+    }
+
+    /// Collect a finished background cycle, if any. While a
+    /// cycle runs, mutating input is ignored (see click/key
+    /// handlers) so replacing the store cannot lose edits.
+    fn poll_sync(&mut self) -> bool {
+        let Some(rx) = &self.sync_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((store, outcome)) => {
+                self.sync_rx = None;
+                self.store = store;
+                if self.store.folder(&self.folder_id).is_none() {
+                    self.folder_id = self
+                        .store
+                        .system_folder(&self.account_id, FolderKind::Inbox)
+                        .map(|f| f.id.clone())
+                        .unwrap_or_default();
+                }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.store.message(id).is_none())
+                {
+                    self.selected = self
+                        .store
+                        .folder_messages(&self.folder_id)
+                        .first()
+                        .map(|m| m.id.clone());
+                }
+                let account_id = self.account_id.clone();
+                self.session
+                    .finish(&self.store, &account_id, &outcome, now_unix());
+                self.status = self.session.status_line(now_unix());
+                self.save();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.sync_rx = None;
+                self.session.phase = SyncPhase::Failed;
+                self.session.last_error =
+                    Some("Sync worker stopped unexpectedly; mail stays queued.".into());
+                self.status = self.session.status_line(now_unix());
+                true
+            }
         }
     }
 
@@ -470,8 +667,21 @@ impl App {
                     self.selected = Some(format!("outbox-{}", draft.id));
                 }
                 self.store.drafts.retain(|d| d.id != draft.id);
-                self.status = entry.state.label().into();
+                self.refresh_session();
                 self.save();
+                if account_is_configured(self.account()) && self.vault.has_credential() {
+                    // Wired send path: queue first (offline-safe),
+                    // then drain through SMTP in the sync cycle.
+                    self.status = "Queued in Outbox - sending via SMTP...".into();
+                    self.start_sync();
+                } else if account_is_configured(self.account()) {
+                    self.status =
+                        "Queued in Outbox - enter the session password via Account to send.".into();
+                } else {
+                    self.status =
+                        "Queued in Outbox - configure an account via Account to send.".into();
+                }
+                let _ = entry;
             }
             Err(errors) => {
                 self.status = format!("Cannot queue: {}", errors.join("; "));
@@ -484,6 +694,8 @@ impl App {
 struct Layout {
     header: Rect,
     search: Rect,
+    account_btn: Rect,
+    sync_btn: Rect,
     new_mail: Rect,
     theme_btns: [Rect; 3],
     sidebar: Rect,
@@ -496,17 +708,21 @@ fn layout(w: f32, h: f32) -> Layout {
     let seg_w = 64.0 * 3.0;
     let theme_x = w - 20.0 - seg_w;
     let new_mail = Rect::new(theme_x - 12.0 - 122.0, 12.0, 122.0, 36.0);
-    let search_x = 452.0f32.min(new_mail.x() - 240.0).max(300.0);
+    let sync_btn = Rect::new(new_mail.x() - 10.0 - 104.0, 12.0, 104.0, 36.0);
+    let account_btn = Rect::new(sync_btn.x() - 10.0 - 104.0, 12.0, 104.0, 36.0);
+    let search_x = 400.0f32.min(account_btn.x() - 200.0).max(284.0);
     let search = Rect::new(
         search_x,
         12.0,
-        (new_mail.x() - 16.0 - search_x).max(120.0),
+        (account_btn.x() - 14.0 - search_x).max(110.0),
         36.0,
     );
     let body_h = (h - HEADER_H - FOOTER_H).max(120.0);
     Layout {
         header: Rect::new(0.0, 0.0, w, HEADER_H),
         search,
+        account_btn,
+        sync_btn,
         new_mail,
         theme_btns: [
             Rect::new(theme_x, 12.0, 64.0, 36.0),
@@ -523,6 +739,15 @@ fn layout(w: f32, h: f32) -> Layout {
         ),
         footer: Rect::new(0.0, h - FOOTER_H, w, FOOTER_H),
     }
+}
+
+fn account_card_rect(l: &Layout) -> Rect {
+    Rect::new(
+        l.sidebar.x() + 14.0,
+        l.sidebar.y() + 14.0,
+        l.sidebar.width() - 28.0,
+        82.0,
+    )
 }
 
 fn folder_rows(app: &App, l: &Layout) -> Vec<(String, Rect)> {
@@ -937,6 +1162,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.compose.is_some() {
         draw_compose(app, text, &mut p, w, h);
     }
+    if app.setup.is_some() {
+        draw_setup(app, text, &mut p, w, h);
+    }
 }
 
 fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -1024,6 +1252,28 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     }
 
+    // Account setup + manual sync (IMAP + Outbox drain).
+    for (r, label) in [
+        (l.account_btn, "Account"),
+        (
+            l.sync_btn,
+            if app.is_syncing() {
+                "Syncing..."
+            } else {
+                "Sync now"
+            },
+        ),
+    ] {
+        let fill = if r.contains(app.hover) && !app.is_syncing() {
+            Color::WHITE.with_alpha(44)
+        } else {
+            Color::WHITE.with_alpha(24)
+        };
+        p.rounded_rect(r, 10.0, fill);
+        p.border(r, 10.0, 1.0, Color::WHITE.with_alpha(48));
+        text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, NAVY_TEXT);
+    }
+
     // New mail.
     let nm = l.new_mail;
     p.rounded_rect(nm, 10.0, BRAND);
@@ -1075,13 +1325,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.fill_rect(l.sidebar, NAVY);
     }
 
-    // Account card.
-    let card = Rect::new(
-        l.sidebar.x() + 14.0,
-        l.sidebar.y() + 14.0,
-        l.sidebar.width() - 28.0,
-        82.0,
-    );
+    // Account card (click opens account setup).
+    let card = account_card_rect(l);
     p.rounded_rect(card, 12.0, Color::WHITE.with_alpha(16));
     p.border(card, 12.0, 1.0, Color::WHITE.with_alpha(36));
     if let Some(acc) = app.account() {
@@ -1103,17 +1348,27 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             12.5,
             NAVY_MUTED,
         );
-        // Honest connection state: green only when actually
-        // connected, red on failure, amber otherwise.
-        let dot = match acc.sync_state {
-            SyncState::Connected => Color::rgb(0x22, 0xc5, 0x5e),
-            SyncState::Failed => Color::rgb(0xef, 0x44, 0x44),
-            _ => Color::rgb(0xf5, 0x9e, 0x0b),
-        };
+        // Honest connection state from the sync session: green
+        // only after a completed cycle, red on failure, amber
+        // otherwise. Demo data keeps its own label.
+        let (dot, label) =
+            if acc.sync_state == SyncState::DemoLocal && !account_is_configured(Some(acc)) {
+                (
+                    Color::rgb(0xf5, 0x9e, 0x0b),
+                    acc.sync_state.label().to_string(),
+                )
+            } else {
+                let dot = match app.session.phase {
+                    SyncPhase::Connected => Color::rgb(0x22, 0xc5, 0x5e),
+                    SyncPhase::Failed => Color::rgb(0xef, 0x44, 0x44),
+                    _ => Color::rgb(0xf5, 0x9e, 0x0b),
+                };
+                (dot, app.session.phase.label().to_string())
+            };
         p.circle(Point::new(card.x() + 20.0, card.bottom() - 15.0), 4.0, dot);
         text.draw(
             p,
-            acc.sync_state.label(),
+            &text.fit(&label, 12.0, card.width() - 48.0),
             card.x() + 31.0,
             card.bottom() - 11.0,
             12.0,
@@ -1254,9 +1509,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.5,
         NAVY_MUTED,
     );
+    let queue_label =
+        QueueStatus::summarize(&app.store, &app.account_id, now_unix()).label(now_unix());
     text.draw(
         p,
-        "Local store: mailbox.json",
+        &text.fit(&queue_label, 12.5, l.sidebar.width() - 48.0),
         l.sidebar.x() + 24.0,
         info_y + 44.0,
         12.5,
@@ -1502,7 +1759,7 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         );
         text.draw_center(
             p,
-            "Your mail stays on this device in P1.",
+            "Configure an account via Account, or keep using local demo data.",
             cx,
             cy + 80.0,
             13.0,
@@ -1660,8 +1917,25 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         t.border,
     );
 
+    // HTML-only mail: safe extracted text, never rendered HTML.
+    let mut body_top = body_top;
+    if msg.is_html_only() {
+        let note = Rect::new(x, body_top - 4.0, content_w, 30.0);
+        p.rounded_rect(note, 8.0, t.control);
+        p.border(note, 8.0, 1.0, t.border);
+        text.draw(
+            p,
+            "HTML mail shown as safe text - images and links are not loaded.",
+            note.x() + 12.0,
+            note.center().y + 4.5,
+            12.0,
+            t.text_muted,
+        );
+        body_top = note.bottom() + 14.0;
+    }
+
     // Body.
-    let lines = text.wrap(&msg.body_text, 14.5, content_w);
+    let lines = text.wrap(&msg.display_body(), 14.5, content_w);
     let max_lines = ((l.reading.bottom() - body_top - 84.0) / 21.0)
         .floor()
         .max(0.0) as usize;
@@ -1722,26 +1996,28 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
 
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.fill_rect(l.footer, NAVY_DEEP);
+    let now = now_unix();
     let left = if app.status.is_empty() {
-        {
+        if account_is_configured(app.account()) || app.session.phase != SyncPhase::NotConfigured {
+            app.session.status_line(now)
+        } else {
             let queued = app.store.outbox_queue.len();
-            let base = match app.account().map(|a| a.sync_state) {
-                Some(SyncState::Connected) => "Connected via IMAP/SMTP over TLS".to_string(),
-                Some(SyncState::Offline) | Some(SyncState::OfflineStub) => {
-                    "Offline - queued mail will retry".to_string()
-                }
-                Some(SyncState::Failed) => "Connection failed - mail stays queued".to_string(),
-                _ => "Demo mailbox - no account connected - IMAP/SMTP ready when configured"
-                    .to_string(),
-            };
             if queued > 0 {
-                format!("{base} - {queued} queued in Outbox")
+                format!(
+                    "Demo mailbox - no account connected - {queued} queued in Outbox (Account to configure)"
+                )
             } else {
-                base
+                "Demo mailbox - no account connected - Account to configure IMAP/SMTP".to_string()
             }
         }
     } else {
         app.status.clone()
+    };
+    let left_color = match app.session.phase {
+        SyncPhase::Failed => Color::rgb(0xf8, 0x71, 0x71),
+        SyncPhase::Offline => Color::rgb(0xfb, 0xbf, 0x24),
+        SyncPhase::Connected => Color::rgb(0x86, 0xef, 0xac),
+        _ => NAVY_MUTED,
     };
     text.draw(
         p,
@@ -1749,7 +2025,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         20.0,
         l.footer.center().y + 4.0,
         12.0,
-        NAVY_MUTED,
+        left_color,
     );
     let unread: usize = app
         .display_folders()
@@ -1901,7 +2177,13 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // Honest send state + validation, left of the buttons.
     let errors = draft.validate();
     let note = if errors.is_empty() {
-        "Queues in Outbox until connected.".to_string()
+        if account_is_configured(app.account()) && app.vault.has_credential() {
+            "Queues in Outbox, then sends via SMTP.".to_string()
+        } else if account_is_configured(app.account()) {
+            "Queues in Outbox until the session password is entered.".to_string()
+        } else {
+            "Queues in Outbox until an account is configured.".to_string()
+        }
     } else {
         format!("To queue: {}", errors.join("; "))
     };
@@ -1945,10 +2227,369 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+// ---------- account setup dialog ----------
+
+fn setup_card(w: f32, h: f32) -> Rect {
+    let cw = 780.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// Field rects in SetupState::field order, plus the two TLS
+/// cycle buttons (IMAP, SMTP) and footer buttons
+/// (Cancel, Save, Save + Sync).
+fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3]) {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let half = (w - 16.0) / 2.0;
+    let host_w = w - 16.0 - 92.0 - 12.0 - 168.0;
+    let row = |y: f32| card.y() + y;
+    let fields = [
+        Rect::new(x, row(92.0), half, 38.0),               // display name
+        Rect::new(x + half + 16.0, row(92.0), half, 38.0), // email
+        Rect::new(x, row(168.0), host_w, 38.0),            // IMAP host
+        Rect::new(x + host_w + 12.0, row(168.0), 92.0, 38.0), // IMAP port
+        Rect::new(x, row(232.0), w, 38.0),                 // IMAP username
+        Rect::new(x, row(308.0), host_w, 38.0),            // SMTP host
+        Rect::new(x + host_w + 12.0, row(308.0), 92.0, 38.0), // SMTP port
+        Rect::new(x, row(372.0), w, 38.0),                 // SMTP username
+        Rect::new(x, row(436.0), w, 38.0),                 // password
+    ];
+    let tls = [
+        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(168.0), 168.0, 38.0),
+        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(308.0), 168.0, 38.0),
+    ];
+    let sync = Rect::new(
+        card.right() - 28.0 - 150.0,
+        card.bottom() - 58.0,
+        150.0,
+        38.0,
+    );
+    let save = Rect::new(sync.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
+    let cancel = Rect::new(x, card.bottom() - 58.0, 104.0, 38.0);
+    (fields, tls, [cancel, save, sync])
+}
+
+fn tls_label(tls: TlsMode) -> &'static str {
+    match tls {
+        TlsMode::ImplicitTls => "Implicit TLS",
+        TlsMode::StartTls => "STARTTLS",
+        TlsMode::None => "Plaintext (refused)",
+    }
+}
+
+fn cycle_tls(tls: TlsMode) -> TlsMode {
+    // Plaintext is never offered: credentials require TLS.
+    match tls {
+        TlsMode::ImplicitTls => TlsMode::StartTls,
+        _ => TlsMode::ImplicitTls,
+    }
+}
+
+fn setup_field_value<'a>(form: &'a AccountSetupForm, field: usize) -> &'a str {
+    match field {
+        0 => &form.display_name,
+        1 => &form.email,
+        2 => &form.imap_host,
+        3 => &form.imap_port,
+        4 => &form.imap_username,
+        5 => &form.smtp_host,
+        6 => &form.smtp_port,
+        7 => &form.smtp_username,
+        _ => &form.password,
+    }
+}
+
+fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut String {
+    match field {
+        0 => &mut form.display_name,
+        1 => &mut form.email,
+        2 => &mut form.imap_host,
+        3 => &mut form.imap_port,
+        4 => &mut form.imap_username,
+        5 => &mut form.smtp_host,
+        6 => &mut form.smtp_port,
+        7 => &mut form.smtp_username,
+        _ => &mut form.password,
+    }
+}
+
+fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    let Some(state) = &app.setup else { return };
+    let form = &state.form;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = setup_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+
+    crab_mark(p, card.x() + 36.0, card.y() + 34.0, 11.0);
+    text.draw_bold(
+        p,
+        "Mail account",
+        card.x() + 58.0,
+        card.y() + 40.0,
+        18.0,
+        t.text,
+    );
+    text.draw_right(
+        p,
+        app.vault.kind().label(),
+        card.right() - 28.0,
+        card.y() + 40.0,
+        12.0,
+        t.text_muted,
+    );
+
+    let (fields, tls_btns, buttons) = setup_rects(card);
+    let labels = [
+        "Display name",
+        "Email address",
+        "IMAP server",
+        "Port",
+        "IMAP username (blank = email)",
+        "SMTP server",
+        "Port",
+        "SMTP username (blank = email)",
+        "Password / app password (session only, never saved)",
+    ];
+    let placeholders = [
+        "Your name",
+        "you@example.com",
+        "imap.example.com",
+        "993",
+        "you@example.com",
+        "smtp.example.com",
+        "587",
+        "you@example.com",
+        if app.vault.has_credential() {
+            "Leave blank to keep the current session password"
+        } else {
+            "Held in memory for this session only"
+        },
+    ];
+    for i in 0..9 {
+        let r = fields[i];
+        text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
+        let focused = state.field == i;
+        p.rounded_rect(r, 10.0, t.dialog_card());
+        p.border(
+            r,
+            10.0,
+            if focused { 1.6 } else { 1.0 },
+            if focused { BRAND } else { t.border },
+        );
+        let value = setup_field_value(form, i);
+        if value.is_empty() {
+            text.draw(
+                p,
+                placeholders[i],
+                r.x() + 14.0,
+                r.center().y + 5.0,
+                13.5,
+                t.text_faint,
+            );
+        } else {
+            // Password renders masked; the value never reaches
+            // the screen, a log, or the store.
+            let shown = if i == 8 {
+                "*".repeat(value.chars().count().min(32))
+            } else {
+                text.fit(value, 14.0, r.width() - 28.0)
+            };
+            text.draw(p, &shown, r.x() + 14.0, r.center().y + 5.0, 14.0, t.text);
+            if focused {
+                let cx = r.x() + 14.0 + text.width(&shown, 14.0) + 2.0;
+                p.line(
+                    Point::new(cx, r.center().y - 8.0),
+                    Point::new(cx, r.center().y + 8.0),
+                    1.6,
+                    BRAND,
+                );
+            }
+        }
+    }
+    // Section captions above the server rows.
+    text.draw_bold(
+        p,
+        "Incoming (IMAP)",
+        fields[2].x() + 2.0,
+        fields[2].y() - 30.0,
+        12.5,
+        t.text,
+    );
+    text.draw_bold(
+        p,
+        "Outgoing (SMTP)",
+        fields[5].x() + 2.0,
+        fields[5].y() - 30.0,
+        12.5,
+        t.text,
+    );
+    for (i, r) in tls_btns.iter().enumerate() {
+        let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
+        button(
+            text,
+            p,
+            *r,
+            tls_label(tls),
+            t.control,
+            t.text,
+            Some(t.border),
+            app.hover,
+        );
+    }
+
+    // Errors first (red), then the honest-limits notice.
+    let mut note_y = fields[8].bottom() + 26.0;
+    if !form.errors.is_empty() {
+        for err in form.errors.iter().take(3) {
+            text.draw(
+                p,
+                &text.fit(err, 12.5, card.width() - 56.0),
+                card.x() + 28.0,
+                note_y,
+                12.5,
+                t.danger,
+            );
+            note_y += 19.0;
+        }
+    } else if !form.notice.is_empty() {
+        text.draw(
+            p,
+            &text.fit(&form.notice, 12.5, card.width() - 56.0),
+            card.x() + 28.0,
+            note_y,
+            12.5,
+            t.text_muted,
+        );
+        note_y += 19.0;
+    }
+    let limits = "Password/app-password auth over TLS only. No OAuth, IDLE push, or APPEND yet; \
+                  sync runs on demand and after queueing mail.";
+    for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
+        text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
+        note_y += 17.0;
+    }
+
+    button(
+        text,
+        p,
+        buttons[0],
+        "Cancel",
+        t.control,
+        t.text,
+        Some(t.border),
+        app.hover,
+    );
+    button(
+        text,
+        p,
+        buttons[1],
+        "Save",
+        t.control,
+        t.text,
+        Some(t.border),
+        app.hover,
+    );
+    button(
+        text,
+        p,
+        buttons[2],
+        "Save + Sync",
+        BRAND,
+        Color::WHITE,
+        None,
+        app.hover,
+    );
+}
+
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
+
+    if app.setup.is_some() {
+        let card = setup_card(w, h);
+        let (fields, tls_btns, buttons) = setup_rects(card);
+        for (i, r) in fields.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.setup {
+                    state.field = i;
+                }
+                return;
+            }
+        }
+        for (i, r) in tls_btns.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.setup {
+                    if i == 0 {
+                        state.form.imap_tls = cycle_tls(state.form.imap_tls);
+                        // Keep the conventional port in step when
+                        // it still holds the other mode's default.
+                        if state.form.imap_port == "993" && state.form.imap_tls == TlsMode::StartTls
+                        {
+                            state.form.imap_port = "143".into();
+                        } else if state.form.imap_port == "143"
+                            && state.form.imap_tls == TlsMode::ImplicitTls
+                        {
+                            state.form.imap_port = "993".into();
+                        }
+                    } else {
+                        state.form.smtp_tls = cycle_tls(state.form.smtp_tls);
+                        if state.form.smtp_port == "587"
+                            && state.form.smtp_tls == TlsMode::ImplicitTls
+                        {
+                            state.form.smtp_port = "465".into();
+                        } else if state.form.smtp_port == "465"
+                            && state.form.smtp_tls == TlsMode::StartTls
+                        {
+                            state.form.smtp_port = "587".into();
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if buttons[0].contains(pt) {
+            // Closing discards the typed password with the form.
+            app.setup = None;
+            app.status = "Account setup cancelled".into();
+        } else if buttons[1].contains(pt) {
+            app.save_setup(false);
+        } else if buttons[2].contains(pt) {
+            app.save_setup(true);
+        }
+        return;
+    }
+
+    // While a sync cycle runs on the worker thread, only theme
+    // switching is allowed, so the store swap on completion
+    // cannot discard edits made mid-cycle.
+    if app.is_syncing() {
+        for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+            .iter()
+            .enumerate()
+        {
+            if l.theme_btns[i].contains(pt) {
+                app.theme = match kind {
+                    ThemeKind::Light => Theme::light(),
+                    ThemeKind::Dark => Theme::dark(),
+                    ThemeKind::Glass => Theme::glass(),
+                };
+                return;
+            }
+        }
+        app.status = "Syncing (IMAP + Outbox)...".into();
+        return;
+    }
 
     if app.compose.is_some() {
         let card = compose_card(w, h);
@@ -1984,6 +2625,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             };
             return;
         }
+    }
+    if l.account_btn.contains(pt) || account_card_rect(&l).contains(pt) {
+        app.open_setup();
+        return;
+    }
+    if l.sync_btn.contains(pt) {
+        app.start_sync();
+        return;
     }
     if l.new_mail.contains(pt) {
         app.new_mail();
@@ -2053,7 +2702,23 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.compose.is_some() {
+    if app.setup.is_some() {
+        let field = app.setup.as_ref().unwrap().field;
+        // Ports accept digits only; other fields reject controls.
+        let filtered: String = s
+            .chars()
+            .filter(|c| {
+                if field == 3 || field == 6 {
+                    c.is_ascii_digit()
+                } else {
+                    !c.is_control()
+                }
+            })
+            .collect();
+        if let Some(state) = &mut app.setup {
+            setup_field_mut(&mut state.form, field).push_str(&filtered);
+        }
+    } else if app.compose.is_some() {
         let field = app.compose.as_ref().unwrap().field;
         compose_edit(app, |d| match field {
             0 => {
@@ -2077,7 +2742,12 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.compose.is_some() {
+    if app.setup.is_some() {
+        let field = app.setup.as_ref().unwrap().field;
+        if let Some(state) = &mut app.setup {
+            setup_field_mut(&mut state.form, field).pop();
+        }
+    } else if app.compose.is_some() {
         let field = app.compose.as_ref().unwrap().field;
         compose_edit(app, |d| match field {
             0 => {
@@ -2136,6 +2806,10 @@ fn print_once() {
         SMTP_IMPLEMENTED
     );
     println!(
+        "  Account setup: Account dialog in the window (IMAP/SMTP over TLS); \
+         password session-only or {PASSWORD_ENV}, never saved."
+    );
+    println!(
         "  Local store: {}",
         store_path_in(&app_data_dir()).display()
     );
@@ -2188,6 +2862,11 @@ fn main() {
         // Screenshots always use the fresh labeled demo mailbox so
         // they are deterministic and never show real user mail.
         let mut app = App::new(theme_from(choice), demo_mailbox(now_unix()), false);
+        if args.view == ViewChoice::Account {
+            app.open_demo_setup();
+            // Show a queued entry in the footer/sidebar surfaces.
+            app.status = "Screenshot demo values - no real account is contacted.".into();
+        }
         if args.view == ViewChoice::Compose {
             let mut draft = ComposeDraft::new("demo-compose", &app.account_id, now_unix());
             draft.to = vec!["maya@example.com".into()];
@@ -2212,8 +2891,20 @@ fn main() {
         }
     };
     let mut app = App::new(theme_from(choice), store, true);
+    app.refresh_session();
     if args.view == ViewChoice::Compose {
         app.new_mail();
+    }
+    if args.view == ViewChoice::Account {
+        app.open_setup();
+    }
+    // An env credential is an explicit opt-in to live sync at
+    // startup; a session password syncs when entered instead.
+    if app.setup.is_none()
+        && account_is_configured(app.account())
+        && app.vault.kind() == CredentialSourceKind::Environment
+    {
+        app.start_sync();
     }
 
     let config = WindowConfig {
@@ -2230,7 +2921,7 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = true;
+        let mut dirty = app.poll_sync() || app.is_syncing();
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2256,7 +2947,10 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.compose.is_some() {
+                    if app.setup.is_some() {
+                        app.setup = None;
+                        app.status = "Account setup cancelled".into();
+                    } else if app.compose.is_some() {
                         app.autosave_compose();
                         app.compose = None;
                         app.status = "Draft autosaved locally".into();
@@ -2268,12 +2962,16 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.compose {
+                    if let Some(state) = &mut app.setup {
+                        state.field = (state.field + 1) % 9;
+                    } else if let Some(state) = &mut app.compose {
                         state.field = (state.field + 1) % 4;
                     }
                 }
                 Key::Enter => {
-                    if app.compose.is_some() {
+                    if app.setup.is_some() {
+                        app.save_setup(true);
+                    } else if app.compose.is_some() {
                         let field = app.compose.as_ref().unwrap().field;
                         if field == 3 {
                             handle_text(&mut app, "\n");
@@ -2288,7 +2986,16 @@ fn main() {
                 Key::Char('s') if modifiers.primary() && app.compose.is_some() => {
                     app.save_draft_and_close()
                 }
-                Key::Char('n') if modifiers.primary() && app.compose.is_none() => app.new_mail(),
+                Key::Char('n')
+                    if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
+                {
+                    app.new_mail()
+                }
+                Key::Char('r')
+                    if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
+                {
+                    app.start_sync();
+                }
                 _ => dirty = false,
             },
             _ => {}
