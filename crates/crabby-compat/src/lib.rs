@@ -1,8 +1,9 @@
 //! Crabby Compatibility: Proton/Wine launcher *detection* and
-//! dry-run planning, prefix lifecycle/profile/association
-//! management, runtime version-probe plans, a seamless-VM design
-//! subset with image/snapshot model, and opt-in failure learning.
-//! Pure std, no dependencies.
+//! dry-run planning, an execution harness that can run a validated
+//! plan on explicit request (dry-run by default), prefix
+//! lifecycle/profile/association management, runtime version-probe
+//! plans, a seamless-VM design subset with image/snapshot model,
+//! and opt-in failure learning. Pure std, no dependencies.
 //!
 //! Honesty rules (same as the rest of Crabby):
 //! - Detection and inspection really probe the filesystem
@@ -11,11 +12,15 @@
 //!   actually exist on disk, with structural checks (PE header,
 //!   qcow2 header, prefix markers) instead of trusting names.
 //! - Launch, VM, snapshot, and prefix create/delete support
-//!   produce *plans* (argv + env + warnings). Nothing in this
-//!   crate executes Wine, Proton, QEMU, or a guest program, and
-//!   no recursive delete exists here. The one write outside the
-//!   crate's own text stores is `association::install_association`,
-//!   scoped to a caller-supplied config directory.
+//!   produce *plans* (argv + env + warnings). The `exec` harness
+//!   is the one place a plan can become a process: dry-run by
+//!   default, re-validated at spawn time, argv-only (never a
+//!   shell), timeout + bounded capture, absent tool = honest
+//!   `Unavailable`. No recursive delete exists here. Writes
+//!   outside the crate's own text stores are
+//!   `association::install_association` (caller-supplied config
+//!   directory) and, on explicit Execute only, creating the
+//!   plan's Wine prefix directory.
 //! - Failure learning is local, bounded, opt-in, and explainable:
 //!   a fresh store records nothing until consent is granted, and
 //!   recommendations cite the recorded counts. No telemetry leaves
@@ -23,6 +28,7 @@
 
 pub mod association;
 pub mod detection;
+pub mod exec;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -39,6 +45,13 @@ pub use association::{
 pub use detection::{
     classify_windows_binary, detect_runtimes, parse_version_key, BinaryKind, PeArch, ProbeRoots,
     RuntimeInstall, RuntimeKind, RuntimeSource,
+};
+pub use exec::{
+    decide_route, execute, host_elf_arch, plan_native_launch, plan_qemu_user_launch,
+    plan_tool_version_probe, plan_version_probe_exec, plan_vm_launch, plan_wine_launch, probe_tool,
+    probe_tools, render_posix_command_line, render_windows_command_line, shell_escape_posix,
+    sniff_bytes, sniff_file, windows_escape_arg, CommandPlan, ElfArch, ExecError, ExecMode,
+    ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
 };
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,

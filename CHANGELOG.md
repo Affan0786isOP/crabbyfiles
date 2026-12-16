@@ -7,6 +7,18 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (compat execution harness, 2026-12-16)
+- **Compat execution harness** (`crates/crabby-compat/src/exec.rs`):
+  PE/ELF/MSI/batch/shebang sniffing, honest wine/qemu tool probing
+  (absent = unavailable), routing (Wine/Proton, native, qemu-user,
+  seamless VM, rejected), validated argv command plans (prefix and
+  disk-image paths checked, display escaping for POSIX/Windows,
+  timeout, bounded capture, exit-code/signal reporting), and
+  dry-run-by-default execution (`crabby-compat tools|run|vm-run`,
+  `--execute` to spawn). Verified with fake wine/qemu fixtures and
+  native launches only; no real Wine/QEMU on this VM, so no real
+  guest run is claimed. See `docs/COMPATIBILITY.md`.
+
 ### Added / Fixed (morning5 integration, 2026-12-16)
 - **CI portability fixes**: case-insensitive rename conflicts are
   now detected honestly (no silent overwrite on case-insensitive
