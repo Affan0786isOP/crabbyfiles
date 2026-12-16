@@ -619,7 +619,7 @@ fn text_rows(module: &str, text: &str) -> Vec<Row> {
                 module,
                 key,
                 humanize(key),
-                format!("{key} - stored preference (model default)"),
+                "Stored preference (model default); asks first".into(),
                 kind,
             ))
         })

@@ -191,6 +191,11 @@ pub struct Capabilities {
     pub localectl: bool,
     pub upower: bool,
     pub ip: bool,
+    pub gsettings: bool,
+    pub powerprofilesctl: bool,
+    pub bluetoothctl: bool,
+    pub lpoptions: bool,
+    pub xset: bool,
 }
 
 impl Capabilities {
@@ -209,6 +214,11 @@ impl Capabilities {
             localectl: has("localectl"),
             upower: has("upower"),
             ip: has("ip"),
+            gsettings: has("gsettings"),
+            powerprofilesctl: has("powerprofilesctl"),
+            bluetoothctl: has("bluetoothctl"),
+            lpoptions: has("lpoptions"),
+            xset: has("xset"),
         }
     }
     pub fn audio_backend(&self) -> Option<&'static str> {
@@ -1240,6 +1250,11 @@ mod tests {
             localectl: true,
             upower: true,
             ip: true,
+            gsettings: true,
+            powerprofilesctl: true,
+            bluetoothctl: true,
+            lpoptions: true,
+            xset: true,
         }
     }
 

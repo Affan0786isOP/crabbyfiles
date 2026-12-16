@@ -842,6 +842,18 @@ impl Shell {
                             status.push_str(" (stored; xrandr unavailable)");
                         }
                     }
+                    Effect::SystemPlan => {
+                        // Confirmation dialog already gated this
+                        // write; execute the backend plan and report
+                        // applied vs stored honestly.
+                        status.push_str(&settings::system_plan_suffix(
+                            &self.snapshot,
+                            &self.settings,
+                            id,
+                            true,
+                        ));
+                        self.snapshot = settings::snapshot();
+                    }
                     Effect::None => {}
                 }
             }
