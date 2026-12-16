@@ -11,6 +11,7 @@
 //!   crabby-installer --persistence-plan
 //!   crabby-installer --check-persistence [persistence.conf]
 //!   crabby-installer --first-boot-plan
+//!   crabby-installer --config-bundle
 //!
 //! PROTOTYPE, DRY-RUN ONLY: this program never opens, partitions,
 //! formats or writes a disk. Demo disks/requirements are labelled
@@ -775,7 +776,7 @@ fn draw_installer(
             );
             y += 26.0;
             for (i, (city, zone)) in TIMEZONES.iter().enumerate() {
-                let r = Rect::new(x, y + i as f32 * 52.0, cw, 44.0);
+                let r = Rect::new(x, y + i as f32 * 48.0, cw, 42.0);
                 row(
                     text,
                     p,
@@ -789,6 +790,35 @@ fn draw_installer(
                     &format!("tz:{i}"),
                 );
             }
+            // Generated-config preview (dry-run plan text).
+            let py = y + TIMEZONES.len() as f32 * 48.0 + 14.0;
+            let profile = crabby_installer::LocaleProfile::from_state(&app.state);
+            let strip = Rect::new(x, py, cw, 54.0);
+            p.rounded_rect(strip, 12.0, pal.surface1);
+            p.border(strip, 12.0, 1.0, pal.border);
+            text.draw_bold(
+                p,
+                "Would write (plan only)",
+                x + 16.0,
+                py + 22.0,
+                12.5,
+                pal.ink,
+            );
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "/etc/timezone: {}    /etc/localtime -> /usr/share/zoneinfo/{}",
+                        profile.timezone, profile.timezone
+                    ),
+                    12.0,
+                    cw - 32.0,
+                ),
+                x + 16.0,
+                py + 42.0,
+                12.0,
+                pal.muted,
+            );
         }
         Step::Keyboard => {
             text.draw(
@@ -828,6 +858,8 @@ fn draw_installer(
                 &mut app.hits,
                 "kb_test",
             );
+            let profile = crabby_installer::LocaleProfile::from_state(&app.state);
+            text.draw(p, &text.fit(&format!("Would write (plan only): /etc/vconsole.conf KEYMAP={}  -  /etc/default/keyboard XKBLAYOUT=\"{}\"", profile.keyboard, profile.keyboard), 12.0, cw), x, fy + 72.0, 12.0, pal.muted);
         }
         Step::Partitions => draw_partitions(app, text, p, x, y, cw, pal),
         Step::Users => {
@@ -964,7 +996,7 @@ fn draw_installer(
                         pal.ink,
                     );
                 }
-                y += 16.0 + lines.len() as f32 * 16.0;
+                y += 13.0 + lines.len() as f32 * 15.0;
                 p.line(
                     Point::new(x, y + 2.0),
                     Point::new(x + cw, y + 2.0),
@@ -972,6 +1004,53 @@ fn draw_installer(
                     pal.border,
                 );
                 y += 8.0;
+            }
+            // Deep validation + bootloader panel (configgen).
+            {
+                let panel = Rect::new(x, y + 6.0, cw, 62.0);
+                p.rounded_rect(panel, 12.0, pal.surface1);
+                match crabby_installer::build_config_bundle(&app.state) {
+                    Ok(bundle) => {
+                        p.border(panel, 12.0, 1.2, pal.good);
+                        text.draw_bold(
+                            p,
+                            &format!(
+                                "Plan validation: PASS  -  {} config files generated (dry run)",
+                                bundle.files.len()
+                            ),
+                            x + 16.0,
+                            y + 30.0,
+                            13.0,
+                            pal.ink,
+                        );
+                        text.draw(p, &text.fit(&format!("Bootloader: {}  -  {} warning(s), placeholder UUIDs replaced after format", bundle.bootloader.label(), bundle.report.warnings().len()), 12.0, cw - 32.0), x + 16.0, y + 52.0, 12.0, pal.muted);
+                    }
+                    Err(report) => {
+                        p.border(panel, 12.0, 1.2, pal.danger);
+                        text.draw_bold(
+                            p,
+                            &format!(
+                                "Plan validation: {} error(s) - fix before installing",
+                                report.errors().len()
+                            ),
+                            x + 16.0,
+                            y + 30.0,
+                            13.0,
+                            pal.danger,
+                        );
+                        if let Some(first) = report.errors().first() {
+                            text.draw(
+                                p,
+                                &text.fit(&first.message, 12.0, cw - 32.0),
+                                x + 16.0,
+                                y + 52.0,
+                                12.0,
+                                pal.muted,
+                            );
+                        }
+                    }
+                }
+                y += 74.0;
             }
             if app.state.mode == PartitionMode::EraseDisk {
                 let disk = app
@@ -1847,6 +1926,7 @@ struct Args {
     persistence_plan: bool,
     check_persistence: Option<Option<String>>,
     first_boot_plan: bool,
+    config_bundle: bool,
     help: bool,
 }
 
@@ -1862,6 +1942,7 @@ fn parse_args() -> Result<Args, String> {
         persistence_plan: false,
         check_persistence: None,
         first_boot_plan: false,
+        config_bundle: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -1874,6 +1955,7 @@ fn parse_args() -> Result<Args, String> {
             "--json" => a.json = true,
             "--persistence-plan" => a.persistence_plan = true,
             "--first-boot-plan" => a.first_boot_plan = true,
+            "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -1918,6 +2000,7 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --persistence-plan
        crabby-installer --check-persistence [persistence.conf]
        crabby-installer --first-boot-plan
+       crabby-installer --config-bundle   (generated config + bootloader, dry run)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
@@ -2004,6 +2087,20 @@ fn main() {
                 println!("FAIL: {problem}");
             }
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.config_bundle {
+        let mut state = InstallerState::demo();
+        state.erase_acknowledged = true;
+        match crabby_installer::build_config_bundle(&state) {
+            Ok(bundle) => print!("{}", bundle.render_manifest()),
+            Err(report) => {
+                for issue in report.errors() {
+                    eprintln!("ERROR [{}] {}", issue.code, issue.message);
+                }
+                std::process::exit(1);
+            }
         }
         return;
     }
