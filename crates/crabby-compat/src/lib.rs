@@ -52,7 +52,9 @@ pub use profile::{
     ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
 pub use vm::{
-    build_vm_plan, detect_qemu, validate_vm_spec, GuestOs, HostCaps, SeamlessVmSpec, VmPlan,
+    build_vm_plan, detect_qemu, hypervisor_caps, preferred_hypervisor, snapshot_plan_allowed,
+    validate_vm_spec, ClipboardPolicy, GuestOs, GuestWindowState, HostCaps, HostOs,
+    HypervisorAvailability, HypervisorCap, HypervisorKind, SeamlessVmSpec, SnapshotPolicy, VmPlan,
     VmState,
 };
 pub use vmimage::{
