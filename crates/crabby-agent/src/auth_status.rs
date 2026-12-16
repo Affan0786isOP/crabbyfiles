@@ -231,7 +231,7 @@ impl AuthStatusProvider for UnavailableAuthStatusProvider {}
 /// Shared provider handle: one host provider backs all three
 /// surface adapters. `Arc<Mutex<..>>` because registry apps
 /// are `Send` (the host may move them between threads).
-pub type SharedAuthStatusProvider = Arc<Mutex<dyn AuthStatusProvider + Send>>;
+pub type SharedAuthStatusProvider = Arc<Mutex<dyn AuthStatusProvider + Send + 'static>>;
 
 pub fn unavailable_provider() -> SharedAuthStatusProvider {
     Arc::new(Mutex::new(UnavailableAuthStatusProvider))
@@ -239,7 +239,7 @@ pub fn unavailable_provider() -> SharedAuthStatusProvider {
 
 fn lock_provider<'a>(
     provider: &'a SharedAuthStatusProvider,
-) -> MutexGuard<'a, dyn AuthStatusProvider + Send + 'a> {
+) -> MutexGuard<'a, dyn AuthStatusProvider + Send + 'static> {
     provider.lock().unwrap_or_else(|e| e.into_inner())
 }
 
