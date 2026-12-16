@@ -71,7 +71,7 @@ def test_checker(rows, tmp):
     check(proc.returncode == 0 and "36 rows" in proc.stdout,
           f"catalog checker passes ({proc.stdout.strip()})")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
-    check(proc.returncode == 0, "validate-distro.sh passes")
+    check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
     # Negative fixture: only what the checker reads.
     fixture = tmp / "fixture"
