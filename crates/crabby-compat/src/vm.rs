@@ -706,6 +706,9 @@ mod tests {
         }
     }
 
+    // Unix-host fixture paths (/home/u/...): not absolute on
+    // Windows, where validation correctly rejects them.
+    #[cfg(unix)]
     #[test]
     fn valid_windows_spec_plans_spice_seamless() {
         let mut spec = SeamlessVmSpec::windows_default("win-apps", PathBuf::from("/vm/win.qcow2"));
@@ -770,6 +773,9 @@ mod tests {
         assert_eq!(s.transition(RunningWindowed).unwrap(), RunningWindowed);
     }
 
+    // Unix-host fixture paths (/home/u/...): not absolute on
+    // Windows, where validation correctly rejects them.
+    #[cfg(unix)]
     #[test]
     fn sensitive_shared_roots_rejected_subdir_allowed() {
         for bad in ["/", "/etc", "/home", "/home/u", "/root", "relative/dir"] {

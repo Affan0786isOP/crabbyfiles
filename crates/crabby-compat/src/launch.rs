@@ -788,6 +788,9 @@ mod tests {
         assert!(plan.warnings.iter().any(|w| w.contains("virtual desktop")));
     }
 
+    // Unix-host fixture paths (/home/u/...): not absolute on
+    // Windows, where validation correctly rejects them.
+    #[cfg(unix)]
     #[test]
     fn cwd_defaults_to_program_dir_and_confines_explicit_cwd() {
         let plan = build_launch_plan(&req(BinaryKind::PeExecutable), &[wine()], None).unwrap();
