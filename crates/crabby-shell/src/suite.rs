@@ -1114,6 +1114,19 @@ mod tests {
             if a.id == "crabbyfiles" {
                 continue;
             }
+            // Shell surfaces are nodisplay rows in the single
+            // catalog (packaging/suite-apps.tsv): installers
+            // generate their NoDisplay entries, so no checked-in
+            // visible .desktop may exist for them here
+            // (check-suite-catalog.py enforces the same rule).
+            if matches!(a.id, "crabby-widgets" | "crabby-lock" | "crabby-login") {
+                assert!(
+                    !dir.join(format!("{}.desktop", a.id)).exists(),
+                    "{} is a shell surface; its NoDisplay entry is installer-generated",
+                    a.id
+                );
+                continue;
+            }
             let path = dir.join(format!("{}.desktop", a.id));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));

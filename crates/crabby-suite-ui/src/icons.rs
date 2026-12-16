@@ -1176,7 +1176,7 @@ mod tests {
             );
             assert_ne!(icon.glyph, IconGlyph::Generic, "{}", icon.slug);
         }
-        assert_eq!(SUITE_ICONS.len(), 28);
+        assert_eq!(SUITE_ICONS.len(), 32);
     }
 
     #[test]

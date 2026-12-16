@@ -741,7 +741,9 @@ mod tests {
     #[test]
     fn unavailable_backend_fails_closed_without_penalty() {
         let mut c = controller();
-        let mut auth = UnavailableAuthenticator::new("Preview only: does not log you in (no auth backend wired)");
+        let mut auth = UnavailableAuthenticator::new(
+            "Preview only: does not log you in (no auth backend wired)",
+        );
         assert!(auth.backend_label().contains("does not log you in"));
         for i in 0..6 {
             type_pw(&mut c, "secret");
