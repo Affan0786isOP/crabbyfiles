@@ -24,11 +24,12 @@ pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot};
 pub use model::{
-    format_media_time, preview_notification, relative_age, should_lock, AccessibilitySettings,
-    AuthOutcome, Authenticator, AutoLockPolicy, BatteryState, BatteryStatus, CredentialEntry,
-    CredentialKind, DemoAuthenticator, LockController, LockNotification, LockPhase, LockTrigger,
-    LockoutPolicy, LockoutState, MediaSession, NetworkKind, NetworkStatus, NotificationPreview,
-    NotificationPrivacy, PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
+    caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
+    should_lock, AccessibilitySettings, AuthOutcome, Authenticator, AutoLockPolicy, BatteryState,
+    BatteryStatus, CredentialEntry, CredentialKind, DemoAuthenticator, EntryFeedback,
+    LockController, LockNotification, LockPhase, LockTrigger, LockoutPolicy, LockoutState,
+    MediaSession, NetworkKind, NetworkStatus, NotificationPreview, NotificationPrivacy,
+    PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use time::{

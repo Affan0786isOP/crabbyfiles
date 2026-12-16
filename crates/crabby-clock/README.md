@@ -1,8 +1,9 @@
 # Crabby Clock
 
 Standalone clock app for the Crabby suite: analog + digital
-world clock, stopwatch with laps, multiple countdown timers,
-and repeating alarms with snooze — on the shared Crabby UI
+world clock with DST rules, stopwatch with laps, multiple
+countdown timers, repeating alarms with snooze, and focus
+(pomodoro) cycles — on the shared Crabby UI
 engine (own platform/render/text/theme crates, pure Rust, no
 frameworks, no webview, no new dependencies, no emojis).
 
@@ -21,19 +22,23 @@ cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --store ~/alarms.cra
 cargo run --manifest-path crates/crabby-clock/Cargo.toml -- --theme glass --tab alarms --render out.png
 ```
 
-Alarms persist only with `--store PATH` (atomic
-write-temp-then-rename). Stopwatch and timers are session
-state by design.
+Alarms, timers and focus state persist only with
+`--store PATH` (atomic write-temp-then-rename; legacy v1
+alarm files still load). A running timer records its absolute
+end, so one that expired while the app was closed restores
+as Finished. The stopwatch is session state by design.
 
 ## Window
 
 Light, Dark and Glass themes. Tabs: Clock (analog face,
-digital time, 16-city world clock with day/night icons),
-Stopwatch (laps with fastest/slowest highlighting and
-average), Timer (presets, custom durations, progress bars),
-Alarms (editor with repeat days, toggle switches, snooze /
-dismiss banner when ringing). Space starts/pauses the
-stopwatch, L records a lap.
+digital time, next-alarm countdown, 16-city world clock with
+day/night icons and DST badges), Stopwatch (laps with
+fastest/slowest highlighting and average), Timer (presets,
+custom durations, progress bars), Alarms (editor with repeat
+days, toggle switches, snooze / dismiss banner when
+ringing), Focus (pomodoro cycles with progress ring, cycle
+dots, configurable durations and totals). Space
+starts/pauses the stopwatch or focus phase, L records a lap.
 
 Local offset discovery follows the Crabby Shell precedent:
 `--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else
@@ -42,9 +47,11 @@ source was used.
 
 ## Honest limits
 
-- No timezone database: offsets are fixed standard-time
-  offsets, so daylight-saving transitions are **not**
-  applied. The world clock labels this.
+- DST is a current-rules engine (US/EU/Australia/New
+  Zealand families), not a full timezone database:
+  historical rule changes are not modelled, and Cairo's
+  Friday-based DST is not encoded, so it may be an hour off
+  in its DST season. The world clock labels this.
 - Alarms ring only while Crabby Clock is running; there is
   no system alarm service wired up yet.
 - The agent API is a library facade with permissions,
@@ -57,12 +64,15 @@ source was used.
   fixed-offset formatting, offset discovery, durations.
 - `model` — stopwatch, countdown timers, alarms (next
   trigger, repeat days, snooze, triggered-between window),
-  world cities. All state machines take `now` as a parameter
-  for deterministic tests.
-- `persist` — strict line-oriented alarm store, atomic save.
-- `agent` — semantic facade: list/next-alarm reads,
-  add/enable/delete alarm and add timer behind permissions +
-  confirmation, audit trail.
+  focus cycles, world cities. All state machines take `now`
+  as a parameter for deterministic tests.
+- `dst` — DST rule families, effective offset and next
+  transition per city.
+- `persist` — strict line-oriented v2 store (alarms, timers,
+  focus), atomic save, legacy v1 alarm files still load.
+- `agent` — semantic facade: list/next-alarm/world-clock/
+  focus reads, add/enable/delete alarm and add timer behind
+  permissions + confirmation, audit trail.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

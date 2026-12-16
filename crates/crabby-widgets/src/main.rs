@@ -405,6 +405,14 @@ impl App {
                         self.persist();
                     }
                 }
+                "w-duplicate" => match self.board.duplicate(wid) {
+                    Ok(new_id) => {
+                        self.selected = Some(new_id);
+                        self.status = "Widget duplicated with its settings; board saved.".into();
+                        self.persist();
+                    }
+                    Err(e) => self.status = e,
+                },
                 "w-remove" => {
                     self.dialog = Dialog::ConfirmRemove(wid);
                     self.focus = None;
@@ -722,6 +730,20 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         BOARD_COLUMNS
     );
     text.draw(p, &count, BOARD_PAD + 262.0, y + 22.0, 12.5, pal.muted);
+    let live = app
+        .board
+        .widgets
+        .iter()
+        .filter(|wd| wd.kind.refresh_interval_secs().is_some())
+        .count();
+    text.draw(
+        p,
+        &format!("{live} live sources · layout saved per board"),
+        BOARD_PAD + 262.0 + text.width(&count, 12.5) + 18.0,
+        y + 22.0,
+        12.5,
+        pal.faint,
+    );
     if app.demo {
         let label = "DEMO BOARD";
         let cw = text.width(label, 11.0) + 18.0;

@@ -23,6 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod retention;
 mod winmac;
 pub use winmac::{
     days_from_civil, mac_log_level, parse_iso8601_epoch, parse_mac_log_ndjson,
@@ -866,11 +867,20 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
-    /// Case-insensitive substring over message, provider, source.
+    /// Case-insensitive search: every whitespace-separated term must
+    /// appear somewhere in message, provider, source or level label.
     pub query: String,
     pub levels: LevelSet,
     /// Restrict to one source id; None means every loaded source.
     pub source: Option<String>,
+    /// Restrict to one provider (unit/program), case-insensitive
+    /// exact match; None means every provider.
+    pub provider: Option<String>,
+    /// Inclusive sort-key bounds (epoch seconds for journal events).
+    /// Events with no known time (sort_key <= 0) are excluded when
+    /// either bound is set, rather than silently passing.
+    pub from_key: Option<i64>,
+    pub to_key: Option<i64>,
 }
 
 impl Filter {
@@ -883,12 +893,33 @@ impl Filter {
                 return false;
             }
         }
-        let q = self.query.trim().to_ascii_lowercase();
-        q.is_empty()
-            || e.message.to_ascii_lowercase().contains(&q)
-            || e.provider.to_ascii_lowercase().contains(&q)
-            || e.source.to_ascii_lowercase().contains(&q)
-            || e.level.label().to_ascii_lowercase().contains(&q)
+        if let Some(provider) = &self.provider {
+            if !e.provider.eq_ignore_ascii_case(provider.trim()) {
+                return false;
+            }
+        }
+        if self.from_key.is_some() || self.to_key.is_some() {
+            if e.sort_key <= 0 {
+                return false;
+            }
+            if self.from_key.is_some_and(|from| e.sort_key < from) {
+                return false;
+            }
+            if self.to_key.is_some_and(|to| e.sort_key > to) {
+                return false;
+            }
+        }
+        let hay = format!(
+            "{} {} {} {}",
+            e.message,
+            e.provider,
+            e.source,
+            e.level.label()
+        )
+        .to_ascii_lowercase();
+        self.query
+            .split_whitespace()
+            .all(|term| hay.contains(&term.to_ascii_lowercase()))
     }
 }
 

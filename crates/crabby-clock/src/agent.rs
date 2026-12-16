@@ -6,7 +6,8 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::model::{Alarm, CountdownTimer};
+use crate::dst::effective_offset;
+use crate::model::{Alarm, CountdownTimer, FocusSession, WORLD_CITIES};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -46,6 +47,7 @@ pub struct ActionInfo {
 pub struct AgentApi {
     pub alarms: Vec<Alarm>,
     pub timers: Vec<CountdownTimer>,
+    pub focus: FocusSession,
     pub offset_min: i32,
     pub permissions: AgentPermissions,
     next_id: u64,
@@ -69,6 +71,7 @@ impl AgentApi {
         Self {
             alarms,
             timers,
+            focus: FocusSession::default(),
             offset_min,
             permissions,
             next_id,
@@ -112,6 +115,28 @@ impl AgentApi {
             .min_by_key(|(_, t)| *t))
     }
 
+    /// World-clock cities with the offset/DST in force at `now_unix`
+    /// (current rule families, not a full tz database).
+    pub fn world_clock(&self, now_unix: i64) -> Result<Vec<(&'static str, i32, bool)>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the clock".into());
+        }
+        Ok(WORLD_CITIES
+            .iter()
+            .map(|city| {
+                let (offset, dst) = effective_offset(city, now_unix);
+                (city.name, offset, dst)
+            })
+            .collect())
+    }
+
+    pub fn focus_state(&self) -> Result<&FocusSession, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the clock".into());
+        }
+        Ok(&self.focus)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -138,7 +163,14 @@ impl AgentApi {
                 description: "Next alarm trigger time",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
-                reason: read_reason,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "world_clock",
+                description: "World-clock cities with effective offset and DST flag",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
             },
             ActionInfo {
                 name: "add_alarm",
