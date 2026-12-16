@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_image_viewer::edit::{
     auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
 };
+use crabby_image_viewer::filters::{apply_filter, render_export, Filter, Resample};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary};
 use crabby_image_viewer::{
     apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
@@ -176,7 +177,16 @@ struct App {
     albums_open: bool,
     compare_before: bool,
     history: EditHistory,
-    preview_cache: Option<(usize, EditStack, Image)>,
+    /// Spatial filter applied after the edit stack (preview +
+    /// export share it via `filters::render_export`).
+    filter: Filter,
+    export_format: ExportFormat,
+    /// Long-edge cap for export; 0 = full size.
+    export_max_dim: u32,
+    resample: Resample,
+    /// Keyboard-focused slider row in the Edit panel (Tab).
+    edit_focus: usize,
+    preview_cache: Option<(usize, EditStack, Filter, Image)>,
     album_filter: Option<Vec<usize>>,
     album_title: String,
     edit_drag: Option<(usize, EditStack)>,
@@ -214,6 +224,11 @@ impl App {
             albums_open: false,
             compare_before: false,
             history: EditHistory::default(),
+            filter: Filter::None,
+            export_format: ExportFormat::Ppm,
+            export_max_dim: 0,
+            resample: Resample::Bicubic,
+            edit_focus: 0,
             preview_cache: None,
             album_filter: None,
             album_title: String::new(),
@@ -283,6 +298,7 @@ impl App {
         self.fields.clear();
         self.error = None;
         self.history = EditHistory::default();
+        self.filter = Filter::None;
         self.preview_cache = None;
         self.compare_before = false;
         self.transform = ViewTransform::default();
@@ -582,8 +598,8 @@ impl App {
     /// per (item, stack) so slider drags stay fluid.
     fn edited_preview(&mut self) -> Option<Image> {
         let stack = self.history.current();
-        if let Some((idx, cached_stack, img)) = &self.preview_cache {
-            if *idx == self.index && *cached_stack == stack {
+        if let Some((idx, cached_stack, cached_filter, img)) = &self.preview_cache {
+            if *idx == self.index && *cached_stack == stack && *cached_filter == self.filter {
                 return Some(img.clone());
             }
         }
@@ -596,21 +612,30 @@ impl App {
         } else {
             src.clone()
         };
-        let rendered = stack.render(&small);
-        self.preview_cache = Some((self.index, stack, rendered.clone()));
+        let rendered = apply_filter(&stack.render(&small), self.filter);
+        self.preview_cache = Some((self.index, stack, self.filter, rendered.clone()));
         Some(rendered)
     }
 
-    /// Export the full-resolution edited image as PPM next to the
-    /// original (demo: current directory) and persist the sidecar.
+    /// Export through the real pipeline (edit stack -> filter ->
+    /// resize-to-fit -> encode) next to the original (demo:
+    /// current directory) and persist the sidecar. Formats are
+    /// PPM/BMP only: there is no JPEG/PNG encoder in the engine,
+    /// and the panel says so instead of faking one.
     fn export_edited(&mut self) {
         let Some(src) = self.image.clone() else {
             self.status = "Nothing to export".into();
             return;
         };
         let stack = self.history.current();
-        let rendered = stack.render(&src);
-        let bytes = ExportFormat::Ppm.encode(&rendered);
+        let (bytes, out_w, out_h) = render_export(
+            &stack,
+            &src,
+            self.filter,
+            self.export_max_dim,
+            self.resample,
+            self.export_format,
+        );
         let item = self.current().cloned();
         let out_path = match item.as_ref().and_then(|i| i.path.clone()) {
             Some(path) => {
@@ -618,9 +643,12 @@ impl App {
                     .file_stem()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "photo".into());
-                path.with_file_name(format!("{stem}-edited.ppm"))
+                path.with_file_name(format!("{stem}-edited.{}", self.export_format.extension()))
             }
-            None => PathBuf::from("crabby-edited-demo.ppm"),
+            None => PathBuf::from(format!(
+                "crabby-edited-demo.{}",
+                self.export_format.extension()
+            )),
         };
         match std::fs::write(&out_path, bytes) {
             Ok(()) => {
@@ -629,9 +657,9 @@ impl App {
                     let _ = std::fs::write(&sidecar, stack.to_sidecar());
                 }
                 self.status = format!(
-                    "Exported {}x{} to {}",
-                    rendered.width,
-                    rendered.height,
+                    "Exported {out_w}x{out_h} {} (filter: {}) to {}",
+                    self.export_format.extension().to_uppercase(),
+                    self.filter.label(),
                     out_path.display()
                 );
             }
@@ -1332,8 +1360,10 @@ fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
         panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
-        sliders_top: top + 196.0,
-        slider_row_h: 32.0,
+        sliders_top: top + 136.0,
+        // Density-token row height, clamped so filters + export
+        // options still fit the panel at large densities.
+        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
     }
 }
 
@@ -1347,6 +1377,25 @@ fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
     )
 }
 
+/// Filter chips in the Edit panel (engine `filters::Filter`).
+const FILTERS: [(Filter, &str); 9] = [
+    (Filter::None, "None"),
+    (Filter::GaussianBlur { sigma: 2.0 }, "Blur"),
+    (
+        Filter::Sharpen {
+            amount: 1.2,
+            sigma: 1.0,
+        },
+        "Sharpen",
+    ),
+    (Filter::EdgeDetect, "Edge"),
+    (Filter::Emboss, "Emboss"),
+    (Filter::Median3, "Median"),
+    (Filter::Pixelate { block: 12 }, "Pixelate"),
+    (Filter::Posterize { levels: 5 }, "Posterize"),
+    (Filter::Invert, "Invert"),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum EditBtn {
     Undo,
@@ -1358,9 +1407,13 @@ enum EditBtn {
     Compare,
     Export,
     Aspect(usize),
+    Filter(usize),
+    Format,
+    MaxDim,
+    ResampleKind,
 }
 
-fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
+fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
     let x = layout.panel.x() + 16.0;
     let inner = layout.panel.width() - 32.0;
     let y = layout.sliders_top + 10.0 * layout.slider_row_h + 8.0;
@@ -1412,10 +1465,54 @@ fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
             label.to_string(),
         ));
     }
+    // Filter chips (3x3).
+    for (i, (_, label)) in FILTERS.iter().enumerate() {
+        let col = i % 3;
+        let row = i / 3;
+        out.push((
+            Rect::new(
+                x + col as f32 * (inner / 3.0),
+                y + 126.0 + row as f32 * 32.0,
+                inner / 3.0 - 6.0,
+                28.0,
+            ),
+            EditBtn::Filter(i),
+            label.to_string(),
+        ));
+    }
+    // Export options: format / size cap / resampler (cycle).
+    let size_label = if app.export_max_dim == 0 {
+        "Full size".to_string()
+    } else {
+        format!("Max {}px", app.export_max_dim)
+    };
+    let options = [
+        (
+            EditBtn::Format,
+            app.export_format.extension().to_uppercase(),
+        ),
+        (EditBtn::MaxDim, size_label),
+        (EditBtn::ResampleKind, app.resample.label().to_string()),
+    ];
+    for (i, (btn, label)) in options.into_iter().enumerate() {
+        out.push((
+            Rect::new(
+                x + i as f32 * (inner / 3.0),
+                y + 228.0,
+                inner / 3.0 - 6.0,
+                30.0,
+            ),
+            btn,
+            label,
+        ));
+    }
     out.push((
-        Rect::new(x, y + 122.0, inner, 38.0),
+        Rect::new(x, y + 264.0, inner, 36.0),
         EditBtn::Export,
-        "Export edited copy (PPM)".to_string(),
+        format!(
+            "Export edited copy ({})",
+            app.export_format.extension().to_uppercase()
+        ),
     ));
     out
 }
@@ -1459,7 +1556,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
 
     // Histogram of the edited preview.
-    let hist_rect = Rect::new(x, panel.y() + 66.0, panel.width() - 32.0, 92.0);
+    let hist_rect = Rect::new(x, panel.y() + 60.0, panel.width() - 32.0, 66.0);
     p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(&preview);
@@ -1501,6 +1598,18 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             ("Straighten", stack.straighten_deg, -15.0, 15.0)
         };
         let row_y = layout.sliders_top + i as f32 * layout.slider_row_h;
+        if i == app.edit_focus {
+            p.rounded_rect(
+                Rect::new(
+                    x - 6.0,
+                    row_y - 3.0,
+                    panel.width() - 20.0,
+                    layout.slider_row_h,
+                ),
+                7.0,
+                ACCENT.with_alpha(28),
+            );
+        }
         text.draw(p, label, x, row_y + 14.0, 12.5, theme.text);
         let track = edit_slider_track(&layout, i);
         let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
@@ -1561,14 +1670,25 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
     }
 
+    // Filter heading above the chips.
+    text.draw(
+        p,
+        &format!("Filter · {}", app.filter.label()),
+        x,
+        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 122.0,
+        12.0,
+        theme.text_muted,
+    );
     // Buttons.
-    for (r, btn, label) in edit_buttons(&layout) {
+    for (r, btn, label) in edit_buttons(app, &layout) {
         let enabled = match btn {
             EditBtn::Undo => app.history.can_undo(),
             EditBtn::Redo => app.history.can_redo(),
             _ => true,
         };
-        let accent = btn == EditBtn::Export || (btn == EditBtn::Compare && app.compare_before);
+        let accent = btn == EditBtn::Export
+            || (btn == EditBtn::Compare && app.compare_before)
+            || matches!(btn, EditBtn::Filter(i) if FILTERS[i].0 == app.filter);
         let style = if accent {
             suite::Btn::Accent
         } else {
@@ -1593,7 +1713,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         };
         text.centered(p, &label, r, 12.5, color);
     }
-    let crop_label = if stack.crop.is_full() {
+    let _crop_label = if stack.crop.is_full() {
         "Crop: full frame".to_string()
     } else {
         let (ow, oh) = app
@@ -1603,14 +1723,6 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             .unwrap_or((0, 0));
         format!("Crop output: {ow} × {oh} px")
     };
-    text.draw(
-        p,
-        &crop_label,
-        x,
-        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 178.0,
-        12.0,
-        theme.text_muted,
-    );
 }
 
 fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1886,6 +1998,24 @@ fn edit_slider_label(index: usize) -> &'static str {
     }
 }
 
+/// Keyboard slider adjustment (Tab focuses, arrows nudge).
+fn edit_slider_nudge(app: &mut App, dir: f32) {
+    let i = app.edit_focus.min(9);
+    let stack = app.history.current();
+    let sliders = stack.adj.sliders();
+    let (value, min, max) = if i < 9 {
+        let (_, v, lo, hi) = sliders[i];
+        (v, lo, hi)
+    } else {
+        (stack.straighten_deg, -15.0, 15.0)
+    };
+    let frac = ((value - min) / (max - min) + dir * 0.04).clamp(0.0, 1.0);
+    let start = app.history.current();
+    edit_slider_value(app, i, frac);
+    app.history.commit_from(edit_slider_label(i), start);
+    app.status = format!("{} (Tab focus, arrows adjust)", edit_slider_label(i));
+}
+
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let layout = edit_layout(w, h);
     for i in 0..10 {
@@ -1904,7 +2034,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             return;
         }
     }
-    for (r, btn, _) in edit_buttons(&layout) {
+    for (r, btn, _) in edit_buttons(app, &layout) {
         if !r.contains(pt) {
             continue;
         }
@@ -1933,8 +2063,10 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 }
             }
             EditBtn::Reset => {
-                if app.history.reset() {
-                    app.status = "Edits reset".into();
+                let had_filter = !app.filter.is_none();
+                app.filter = Filter::None;
+                if app.history.reset() || had_filter {
+                    app.status = "Edits and filter reset".into();
                     app.preview_cache = None;
                 }
             }
@@ -1952,6 +2084,46 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             }
             EditBtn::Compare => app.compare_before = !app.compare_before,
             EditBtn::Export => app.export_edited(),
+            EditBtn::Filter(i) => {
+                app.filter = FILTERS[i].0;
+                app.preview_cache = None;
+                app.status = format!(
+                    "Filter: {} (preview + export; original untouched)",
+                    app.filter.label()
+                );
+            }
+            EditBtn::Format => {
+                app.export_format = match app.export_format {
+                    ExportFormat::Ppm => ExportFormat::Bmp,
+                    ExportFormat::Bmp => ExportFormat::Ppm,
+                };
+                app.status = format!(
+                    "Export format {} (PPM/BMP only: no JPEG/PNG encoder yet)",
+                    app.export_format.extension().to_uppercase()
+                );
+            }
+            EditBtn::MaxDim => {
+                app.export_max_dim = match app.export_max_dim {
+                    0 => 2048,
+                    2048 => 1024,
+                    1024 => 640,
+                    _ => 0,
+                };
+                app.status = if app.export_max_dim == 0 {
+                    "Export at full size".into()
+                } else {
+                    format!("Export capped at {}px long edge", app.export_max_dim)
+                };
+            }
+            EditBtn::ResampleKind => {
+                app.resample = match app.resample {
+                    Resample::Bicubic => Resample::AreaAverage,
+                    Resample::AreaAverage => Resample::Bilinear,
+                    Resample::Bilinear => Resample::Nearest,
+                    Resample::Nearest => Resample::Bicubic,
+                };
+                app.status = format!("Resampler: {}", app.resample.label());
+            }
             EditBtn::Aspect(i) => {
                 if let Some(img) = &app.image {
                     let preset = AspectPreset::ALL[i];
@@ -1988,6 +2160,9 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
                 app.info = false;
             }
         }
+        Key::Tab if app.edit_open => app.edit_focus = (app.edit_focus + 1) % 10,
+        Key::Left if app.edit_open => edit_slider_nudge(app, -1.0),
+        Key::Right if app.edit_open => edit_slider_nudge(app, 1.0),
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -2015,6 +2190,15 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             'i' => app.do_action(Action::Info, vp),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
+            'f' if app.edit_open => {
+                let cur = FILTERS
+                    .iter()
+                    .position(|(f, _)| *f == app.filter)
+                    .unwrap_or(0);
+                app.filter = FILTERS[(cur + 1) % FILTERS.len()].0;
+                app.preview_cache = None;
+                app.status = format!("Filter: {}", app.filter.label());
+            }
             'f' => app.chrome = !app.chrome,
             '+' | '=' => app.zoom_by(vp, vp.center(), 1.25),
             '-' | '_' => app.zoom_by(vp, vp.center(), 1.0 / 1.25),
@@ -2174,7 +2358,13 @@ fn main() {
             stack.adj.vignette = 0.35;
             stack.straighten_deg = -1.5;
             app.history.apply("Crop 3:2", stack);
-            app.status = "Non-destructive edit · original untouched".into();
+            app.filter = Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0,
+            };
+            app.export_format = ExportFormat::Bmp;
+            app.export_max_dim = 2048;
+            app.status = "Non-destructive edit + Sharpen filter · original untouched".into();
         }
         "exif" | "info" => app.info = true,
         "zoom" => {
@@ -2449,5 +2639,46 @@ fn main() {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn filter_and_export_options_drive_pipeline() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        app.edit_open = true;
+        // Filter chip click path (same code as mouse).
+        let layout = edit_layout(1280.0, 800.0);
+        let (rect, _, _) = edit_buttons(&app, &layout)
+            .into_iter()
+            .find(|(_, b, _)| *b == EditBtn::Filter(8))
+            .unwrap();
+        edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
+        assert_eq!(app.filter, Filter::Invert);
+        assert!(app.edited_preview().is_some());
+        // Format / size / resample cycle honestly.
+        for btn in [EditBtn::Format, EditBtn::MaxDim, EditBtn::ResampleKind] {
+            let layout = edit_layout(1280.0, 800.0);
+            let (rect, _, _) = edit_buttons(&app, &layout)
+                .into_iter()
+                .find(|(_, b, _)| *b == btn)
+                .unwrap();
+            edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
+        }
+        assert_eq!(app.export_format, ExportFormat::Bmp);
+        assert_eq!(app.export_max_dim, 2048);
+        // Keyboard: Tab focus + arrow nudge changes a slider.
+        let before = app.history.current().adj.exposure_ev;
+        key(
+            &mut app,
+            Key::Right,
+            false,
+            Rect::new(0.0, 0.0, 900.0, 700.0),
+        );
+        assert!(app.history.current().adj.exposure_ev > before);
     }
 }

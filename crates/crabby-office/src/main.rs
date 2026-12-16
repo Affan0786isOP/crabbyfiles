@@ -196,6 +196,20 @@ fn main() {
             );
         }
     }
+    // Screenshot QA: CRABBY_OFFICE_RIBBON=0..4 selects a ribbon
+    // tab; Sheets demo render shows two worksheet tabs.
+    if let Ok(v) = std::env::var("CRABBY_OFFICE_RIBBON") {
+        if let Ok(i) = v.parse::<usize>() {
+            app.ribbon_tab = i.min(4);
+        }
+    }
+    if render.is_some() && demo && app.mode == crabby_office::ui::AppMode::Sheets {
+        app.add_sheet();
+        app.switch_sheet(0);
+        app.status =
+            "Demo workbook: two sheets on the bottom tabs; Save/Export write the active sheet."
+                .into();
+    }
     if let Some(initial) = &args.open_prompt {
         app.begin_open();
         app.open_prompt = Some(initial.clone());
@@ -273,15 +287,12 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
                         app.activate("act:redo")
                     }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
-                        let (name, payload) = app.save_payload();
-                        match std::fs::write(&name, payload) {
-                            Ok(()) => {
-                                app.status = format!("Saved {name} in the working directory.")
-                            }
-                            Err(e) => app.status = format!("Save failed: {e}"),
-                        }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_to_disk(),
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
+                        app.export_to_disk()
                     }
+                    PKey::PageDown if primary => app.activate("act:sheet-next"),
+                    PKey::PageUp if primary => app.activate("act:sheet-prev"),
                     PKey::Enter => app.enter(),
                     PKey::Backspace => app.backspace(),
                     PKey::Tab => {

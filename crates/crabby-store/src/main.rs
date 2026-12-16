@@ -168,6 +168,9 @@ struct App {
     real_downloading: HashSet<String>,
     cancel_download: Arc<AtomicBool>,
     checking: bool,
+    /// Update channel policy (engine channels module).
+    channel: Channel,
+    channel_dialog: bool,
 }
 
 enum RemoteMsg {
@@ -241,6 +244,8 @@ impl App {
             real_downloading: HashSet::new(),
             cancel_download: Arc::new(AtomicBool::new(false)),
             checking: false,
+            channel: Channel::Stable,
+            channel_dialog: false,
         }
     }
 
@@ -438,6 +443,92 @@ impl App {
     /// Fetch the configured remote manifest on a worker thread.
     /// With no config this is an honest no-op status, never a
     /// pretend check.
+    /// Channel dialog lines: switch assessment, offer policy
+    /// evaluation and rollback refusal, all engine-computed.
+    /// Honest state: with no verified remote manifest, offers
+    /// and rollback cannot be promised.
+    fn channel_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("Current channel: {}", self.channel.name())];
+        let installed = self.store.installed();
+        if let Some((id, version)) = installed.first() {
+            for target in [Channel::Stable, Channel::Beta, Channel::Nightly] {
+                if target == self.channel {
+                    continue;
+                }
+                let verdict = assess_channel_switch(&self.channel, &target, version, None);
+                lines.push(format!(
+                    "Switch to {}: {}",
+                    target.name(),
+                    match verdict {
+                        ChannelSwitch::NoChange => "no change".to_string(),
+                        ChannelSwitch::MoreFrequent =>
+                            "more frequent builds; offers may appear".to_string(),
+                        ChannelSwitch::Seamless => "seamless".to_string(),
+                        ChannelSwitch::WaitForCatchUp { .. } =>
+                            "wait for the channel to catch up (never downgrade)".to_string(),
+                        ChannelSwitch::UnknownTarget =>
+                            "target latest unknown until a verified manifest is fetched"
+                                .to_string(),
+                    }
+                ));
+            }
+            lines.push(format!(
+                "Assessed against {id} v{version} (first installed)."
+            ));
+        }
+        match &self.remote_manifest {
+            Some(manifest) => {
+                let installed_vec: Vec<(String, Version)> = installed
+                    .iter()
+                    .map(|(id, v)| ((*id).clone(), (*v).clone()))
+                    .collect();
+                let offers = check_updates(&installed_vec, manifest);
+                let policy = UpdatePolicy {
+                    channel: self.channel.clone(),
+                    ..Default::default()
+                };
+                let evaluated =
+                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, 0);
+                if evaluated.is_empty() {
+                    lines.push("Policy: no offers in the verified manifest.".into());
+                }
+                for (offer, decision) in evaluated.iter().take(4) {
+                    lines.push(format!(
+                        "{} v{}: {}",
+                        offer.app_id,
+                        offer.available,
+                        decision.label()
+                    ));
+                }
+            }
+            None => lines
+                .push("No verified remote manifest yet: offer policy cannot be evaluated.".into()),
+        }
+        // Rollback is refused without a verified manifest; show
+        // the engine refusal instead of a fake rollback button.
+        if let Some((id, version)) = installed.first() {
+            let empty = Manifest {
+                channel: self.channel.name().to_string(),
+                generated_at: String::new(),
+                entries: Vec::new(),
+            };
+            if let Err(refusal) = plan_rollback(
+                id,
+                version,
+                version,
+                &empty,
+                false,
+                &self.channel,
+                false,
+                false,
+            ) {
+                lines.push(format!("Rollback: {}", refusal.label()));
+            }
+        }
+        lines.push("Click channel buttons below to switch policy channel.".into());
+        lines
+    }
+
     fn start_check(&mut self) {
         let Some(config) = self.remote_config.clone() else {
             self.status =
@@ -659,6 +750,7 @@ struct Layout {
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
     check_updates: Option<Rect>,
+    channel_btn: Option<Rect>,
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -678,6 +770,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_action = None;
     let mut detail_uninstall = None;
     let mut check_updates = None;
+    let mut channel_btn = None;
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
@@ -704,6 +797,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
             check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
+            channel_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
         }
         let top = top_h() + 14.0 + 44.0;
         for (i, entry) in app.visible().iter().enumerate() {
@@ -724,6 +818,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_action,
         detail_uninstall,
         check_updates,
+        channel_btn,
     }
 }
 
@@ -941,6 +1036,94 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         12.0,
         theme.text_faint,
     );
+    if app.channel_dialog {
+        draw_channel_dialog(app, text, &mut p, w, h);
+    }
+}
+
+fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let lines = app.channel_lines();
+    let dw = (w - 160.0).min(680.0);
+    let dh = (138.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn channel_buttons(app: &App, w: f32, h: f32) -> Vec<(Channel, Rect)> {
+    let d = channel_dialog_rect(app, w, h);
+    [Channel::Stable, Channel::Beta, Channel::Nightly]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            (
+                ch,
+                Rect::new(
+                    d.x() + 24.0 + i as f32 * 128.0,
+                    d.bottom() - 56.0,
+                    116.0,
+                    36.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = suite::palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = channel_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        "Update channel",
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        "Esc to close",
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.channel_lines() {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.wrap(&line, 13.0, d.width() - 48.0, 1).join(""),
+            d.x() + 24.0,
+            ly,
+            13.0,
+            theme.text,
+        );
+        ly += 25.0;
+    }
+    for (ch, r) in channel_buttons(app, w, h) {
+        draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
+    }
+    draw_button(
+        p,
+        text,
+        theme,
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+        "Close",
+        false,
+        app.hover,
+    );
 }
 
 fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32) {
@@ -1096,6 +1279,17 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 "Check for updates"
             },
             true,
+            app.hover,
+        );
+    }
+    if let Some(btn) = lay.channel_btn {
+        draw_button(
+            p,
+            text,
+            theme,
+            btn,
+            &format!("Channel: {}...", app.channel.name()),
+            false,
             app.hover,
         );
     }
@@ -1361,6 +1555,22 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let lay = layout(app, w, h);
     let pt = Point::new(x, y);
+    if app.channel_dialog {
+        let d = channel_dialog_rect(app, w, h);
+        for (ch, r) in channel_buttons(app, w, h) {
+            if r.contains(pt) {
+                app.channel = ch;
+                app.status = format!("Update channel policy: {}", app.channel.name());
+                return;
+            }
+        }
+        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
+            || !d.contains(pt)
+        {
+            app.channel_dialog = false;
+        }
+        return;
+    }
     for (view, rect) in &lay.nav_items {
         if rect.contains(pt) {
             app.view = *view;
@@ -1393,6 +1603,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if let Some(btn) = lay.check_updates {
         if btn.contains(pt) {
             app.start_check();
+            return;
+        }
+    }
+    if let Some(btn) = lay.channel_btn {
+        if btn.contains(pt) {
+            app.channel_dialog = true;
+            app.status =
+                "Update channel: switch assessment and rollback policy. Esc closes.".into();
             return;
         }
     }
@@ -1971,6 +2189,7 @@ fn main() {
                     Some("updates") => View::Updates,
                     Some("library") => View::Library,
                     Some("detail") => View::Detail,
+                    Some("channel") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -2070,6 +2289,9 @@ fn main() {
     };
     let mut app = App::new(theme);
     app.view = start_view;
+    if args.iter().any(|a| a == "channel") {
+        app.channel_dialog = true;
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -2120,7 +2342,9 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 Key::Escape => {
-                    if app.view == View::Detail {
+                    if app.channel_dialog {
+                        app.channel_dialog = false;
+                    } else if app.view == View::Detail {
                         app.view = View::Home;
                     } else {
                         app.query.clear();
@@ -2143,5 +2367,30 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn channel_lines_assess_switch_and_refuse_unverified_rollback() {
+        let app = App::new(suite::theme_for(ThemeKind::Light));
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Current channel: stable")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Switch to beta")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Rollback:") && l.contains("not verified")),
+            "{lines:?}"
+        );
     }
 }

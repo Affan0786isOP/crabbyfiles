@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**772 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (36 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host, the installer prototype and Office); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk). Morning-6 distro/Settings round (2026-12-16) added `apps/installer/morning6-installer-manifest-{light,dark,glass}.png` (Summary step with digest-sealed install manifest + preflight refusal; 770 to 773 after the visual and Office rounds; integrator recounted 773 PNGs on disk, sha256 audit finds no exact duplicates). Visual QA + v0.2 release prep (2026-12-16) audited every PNG (no exact duplicates; one all-black `shell/desktop-taskbar/crabby-screenshot-20261215-233048.png` removed as a blank frame), added canonical `apps/office/office-{light,dark,glass}.png` (Office was missing from the render script), recaptured archive/calculator/notes after shared-chrome truncation fixes in `crabby-suite-ui`, and removed the three `morning6-archive-*.png` shots the recapture made exact duplicates of the canonical archive shots (773 to 772); index recounted against disk.
+**772 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (36 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host, the installer prototype and Office); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk). Morning-6 distro/Settings round (2026-12-16) added `apps/installer/morning6-installer-manifest-{light,dark,glass}.png` (Summary step with digest-sealed install manifest + preflight refusal; 770 to 773 after the visual and Office rounds; integrator recounted 773 PNGs on disk, sha256 audit finds no exact duplicates). Visual QA + v0.2 release prep (2026-12-16) audited every PNG (no exact duplicates; one all-black `shell/desktop-taskbar/crabby-screenshot-20261215-233048.png` removed as a blank frame), added canonical `apps/office/office-{light,dark,glass}.png` (Office was missing from the render script), recaptured archive/calculator/notes after shared-chrome truncation fixes in `crabby-suite-ui`, and removed the three `morning6-archive-*.png` shots the recapture made exact duplicates of the canonical archive shots (773 to 772); index recounted against disk. GUI-wiring depth round (2026-12-16) added 33 Light/Dark/Glass shots for newly wired panels/dialogs (Paint layer masks, Image Viewer filters/export options, Office File ribbon + sheet tabs, Calculator stats analysis + graph derivative/integral, Clock city DST detail, Clipboard transforms, Archive Inspect, Backup health/compare, Store update channel; 773 to 806); index recounted against disk, sha256 audit finds no exact duplicates.
 
 ## Index
 
@@ -11,16 +11,18 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 7 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 9 shots. Crabby Backup
+- [apps/archive](#appsarchive) — 13 shots. Crabby Archive manager
+- [apps/backup](#appsbackup) — 12 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 41 shots. Crabby Browser engine, reader and JavaScript pages
-- [apps/calculator](#appscalculator) — 9 shots. Crabby Calculator
+- [apps/calculator](#appscalculator) — 15 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 12 shots. Crabby Calendar
-- [apps/clipboard](#appsclipboard) — 9 shots. Crabby Clipboard history
-- [apps/clock](#appsclock) — 6 shots. Crabby Clock
+- [apps/clipboard](#appsclipboard) — 12 shots. Crabby Clipboard history
+- [apps/clock](#appsclock) — 9 shots. Crabby Clock
 - [apps/devmgr](#appsdevmgr) — 9 shots. Crabby Device Manager
 - [apps/diskmgr](#appsdiskmgr) — 6 shots. Crabby Disk Management
 - [apps/eventviewer](#appseventviewer) — 6 shots. Crabby Event Viewer
 - [apps/firewall](#appsfirewall) — 6 shots. Crabby Firewall
-- [apps/image-viewer](#appsimageviewer) — 12 shots. Crabby Image Viewer and EXIF
+- [apps/image-viewer](#appsimageviewer) — 15 shots. Crabby Image Viewer and EXIF
 - [apps/installer](#appsinstaller) — 15 shots. Crabby Installer prototype (dry-run, Light/Dark/Glass)
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
@@ -31,6 +33,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 27 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 3 shots. Crabby Paint
+- [apps/office](#appsoffice) — 30 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/paint](#appspaint) — 6 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 9 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 9 shots. Crabby Recovery
@@ -38,7 +42,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/security](#appssecurity) — 12 shots. Crabby Security Center
 - [apps/services](#appsservices) — 6 shots. Crabby Services
 - [apps/shell](#appsshell) — 3 shots. Crabby Shell desktop
-- [apps/store](#appsstore) — 9 shots. Crabby Store
+- [apps/store](#appsstore) — 12 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 6 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 15 shots. Crabby Terminal
@@ -211,6 +215,19 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ### archive-tar-probe-light.png
 <img src="apps/archive/archive-tar-probe-light.png" width="720" alt="archive-tar-probe-light.png">
 
+### morning6-archive-dark.png
+<img src="apps/archive/morning6-archive-dark.png" width="720" alt="morning6-archive-dark.png">
+
+### morning6-archive-glass.png
+<img src="apps/archive/morning6-archive-glass.png" width="720" alt="morning6-archive-glass.png">
+### morning6-archive-light.png
+<img src="apps/archive/morning6-archive-light.png" width="720" alt="morning6-archive-light.png">
+### archive-inspect-light.png
+<img src="apps/archive/archive-inspect-light.png" width="720" alt="archive-inspect-light.png">
+### archive-inspect-dark.png
+<img src="apps/archive/archive-inspect-dark.png" width="720" alt="archive-inspect-dark.png">
+### archive-inspect-glass.png
+<img src="apps/archive/archive-inspect-glass.png" width="720" alt="archive-inspect-glass.png">
 ## apps/backup
 
 Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh backup`.
@@ -241,6 +258,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 
 ### morning6-backup-light.png
 <img src="apps/backup/morning6-backup-light.png" width="720" alt="morning6-backup-light.png">
+
+### backup-health-light.png
+<img src="apps/backup/backup-health-light.png" width="720" alt="backup-health-light.png">
+
+### backup-health-dark.png
+<img src="apps/backup/backup-health-dark.png" width="720" alt="backup-health-dark.png">
+
+### backup-health-glass.png
+<img src="apps/backup/backup-health-glass.png" width="720" alt="backup-health-glass.png">
 
 ## apps/browser
 
@@ -400,6 +426,24 @@ Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regen
 ### calculator-light.png
 <img src="apps/calculator/calculator-light.png" width="720" alt="calculator-light.png">
 
+### calculator-stats-analysis-light.png
+<img src="apps/calculator/calculator-stats-analysis-light.png" width="720" alt="calculator-stats-analysis-light.png">
+
+### calculator-stats-analysis-dark.png
+<img src="apps/calculator/calculator-stats-analysis-dark.png" width="720" alt="calculator-stats-analysis-dark.png">
+
+### calculator-stats-analysis-glass.png
+<img src="apps/calculator/calculator-stats-analysis-glass.png" width="720" alt="calculator-stats-analysis-glass.png">
+
+### calculator-graph-derivative-light.png
+<img src="apps/calculator/calculator-graph-derivative-light.png" width="720" alt="calculator-graph-derivative-light.png">
+
+### calculator-graph-derivative-dark.png
+<img src="apps/calculator/calculator-graph-derivative-dark.png" width="720" alt="calculator-graph-derivative-dark.png">
+
+### calculator-graph-derivative-glass.png
+<img src="apps/calculator/calculator-graph-derivative-glass.png" width="720" alt="calculator-graph-derivative-glass.png">
+
 ## apps/calendar
 
 Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh calendar`.
@@ -471,6 +515,15 @@ Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png`
 ### overnight4-shell-clipboard-light.png
 <img src="apps/clipboard/overnight4-shell-clipboard-light.png" width="720" alt="overnight4-shell-clipboard-light.png">
 
+### clipboard-transform-light.png
+<img src="apps/clipboard/clipboard-transform-light.png" width="720" alt="clipboard-transform-light.png">
+
+### clipboard-transform-dark.png
+<img src="apps/clipboard/clipboard-transform-dark.png" width="720" alt="clipboard-transform-dark.png">
+
+### clipboard-transform-glass.png
+<img src="apps/clipboard/clipboard-transform-glass.png" width="720" alt="clipboard-transform-glass.png">
+
 ## apps/clock
 
 Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clock`.
@@ -492,6 +545,15 @@ Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with
 
 ### clock-light.png
 <img src="apps/clock/clock-light.png" width="720" alt="clock-light.png">
+
+### clock-city-detail-light.png
+<img src="apps/clock/clock-city-detail-light.png" width="720" alt="clock-city-detail-light.png">
+
+### clock-city-detail-dark.png
+<img src="apps/clock/clock-city-detail-dark.png" width="720" alt="clock-city-detail-dark.png">
+
+### clock-city-detail-glass.png
+<img src="apps/clock/clock-city-detail-glass.png" width="720" alt="clock-city-detail-glass.png">
 
 ## apps/devmgr
 
@@ -629,6 +691,15 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 
 ### morning6-image-viewer-light.png
 <img src="apps/image-viewer/morning6-image-viewer-light.png" width="720" alt="morning6-image-viewer-light.png">
+
+### viewer-edit-filter-light.png
+<img src="apps/image-viewer/viewer-edit-filter-light.png" width="720" alt="viewer-edit-filter-light.png">
+
+### viewer-edit-filter-dark.png
+<img src="apps/image-viewer/viewer-edit-filter-dark.png" width="720" alt="viewer-edit-filter-dark.png">
+
+### viewer-edit-filter-glass.png
+<img src="apps/image-viewer/viewer-edit-filter-glass.png" width="720" alt="viewer-edit-filter-glass.png">
 
 ## apps/installer
 
@@ -961,6 +1032,24 @@ Apps Office screenshots.
 ### office-open-writer-odt-light.png
 <img src="apps/office/office-open-writer-odt-light.png" width="720" alt="office-open-writer-odt-light.png">
 
+### office-file-ribbon-light.png
+<img src="apps/office/office-file-ribbon-light.png" width="720" alt="office-file-ribbon-light.png">
+
+### office-file-ribbon-dark.png
+<img src="apps/office/office-file-ribbon-dark.png" width="720" alt="office-file-ribbon-dark.png">
+
+### office-file-ribbon-glass.png
+<img src="apps/office/office-file-ribbon-glass.png" width="720" alt="office-file-ribbon-glass.png">
+
+### office-sheet-tabs-light.png
+<img src="apps/office/office-sheet-tabs-light.png" width="720" alt="office-sheet-tabs-light.png">
+
+### office-sheet-tabs-dark.png
+<img src="apps/office/office-sheet-tabs-dark.png" width="720" alt="office-sheet-tabs-dark.png">
+
+### office-sheet-tabs-glass.png
+<img src="apps/office/office-sheet-tabs-glass.png" width="720" alt="office-sheet-tabs-glass.png">
+
 ## apps/paint
 
 Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh paint`.
@@ -973,6 +1062,15 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 
 ### paint-light.png
 <img src="apps/paint/paint-light.png" width="720" alt="paint-light.png">
+
+### paint-mask-light.png
+<img src="apps/paint/paint-mask-light.png" width="720" alt="paint-mask-light.png">
+
+### paint-mask-dark.png
+<img src="apps/paint/paint-mask-dark.png" width="720" alt="paint-mask-dark.png">
+
+### paint-mask-glass.png
+<img src="apps/paint/paint-mask-glass.png" width="720" alt="paint-mask-glass.png">
 
 ## apps/pdf
 
@@ -1167,6 +1265,15 @@ Crabby Store. Suite polish round 2: `store-light/dark/glass.png` regenerate with
 
 ### store-updates-light.png
 <img src="apps/store/store-updates-light.png" width="720" alt="store-updates-light.png">
+
+### store-channel-light.png
+<img src="apps/store/store-channel-light.png" width="720" alt="store-channel-light.png">
+
+### store-channel-dark.png
+<img src="apps/store/store-channel-dark.png" width="720" alt="store-channel-dark.png">
+
+### store-channel-glass.png
+<img src="apps/store/store-channel-glass.png" width="720" alt="store-channel-glass.png">
 
 ## apps/system-tools
 

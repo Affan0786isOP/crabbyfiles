@@ -45,11 +45,13 @@ pub struct OfficeApp {
     pub ribbon_tab: usize,
     pub doc: Document,
     pub sheet: Sheet,
-    /// Further worksheets from an imported workbook. Sheets is
-    /// still a single-sheet surface, so these are retained in
-    /// memory (and counted in the status line) but not shown
-    /// or saved yet — see GAPS.md.
-    pub extra_sheets: Vec<Sheet>,
+    /// Other worksheets of the workbook, each with its original
+    /// tab index. The bottom sheet tabs switch the active sheet
+    /// in place (edits are kept); Save/Export write the active
+    /// sheet only, which the status line states honestly.
+    pub extra_sheets: Vec<(usize, Sheet)>,
+    /// Tab index of the active sheet within the workbook.
+    pub sheet_index: usize,
     pub deck: Deck,
     pub hover: Point,
     pub hits: Hits,
@@ -90,6 +92,7 @@ impl OfficeApp {
                 Sheet::default()
             },
             extra_sheets: Vec::new(),
+            sheet_index: 0,
             deck: if demo { Deck::demo() } else { Deck::default() },
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
@@ -124,7 +127,12 @@ impl OfficeApp {
             ImportedOffice::Sheets { mut sheets, report } => {
                 let active = report.active_sheet.min(sheets.len().saturating_sub(1));
                 self.sheet = sheets.remove(active);
-                self.extra_sheets = sheets;
+                self.sheet_index = active;
+                self.extra_sheets = sheets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, sh)| (if i >= active { i + 1 } else { i }, sh))
+                    .collect();
                 self.mode = AppMode::Sheets;
                 self.sheet_edit = None;
             }
@@ -142,9 +150,9 @@ impl OfficeApp {
             format!("{source_name}: {summary}")
         } else {
             format!(
-                "{source_name}: {summary} {} more sheet(s) imported but not shown \
-                 (single-sheet surface).",
-                self.extra_sheets.len()
+                "{source_name}: {summary} {} sheet(s) on the bottom tabs; \
+                 Save/Export write the active sheet.",
+                self.extra_sheets.len() + 1
             )
         };
     }
@@ -158,6 +166,19 @@ impl OfficeApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        // Crabby own formats and plain interchange formats open
+        // directly into their surface (round-trip with Save /
+        // Export); OOXML/ODF goes through the read-only importer.
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "crabdoc" | "crabsheet" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
+        ) {
+            return self.open_text_format(path, &name, &ext);
+        }
         match import_path(path) {
             Ok(imported) => {
                 self.load_imported(imported, &name);
@@ -172,13 +193,154 @@ impl OfficeApp {
         }
     }
 
+    fn open_text_format(&mut self, path: &std::path::Path, name: &str, ext: &str) -> bool {
+        let fail = |app: &mut Self, e: String| {
+            app.open_prompt = None;
+            app.status = format!("Could not open {name}. Current document unchanged.");
+            app.open_error = Some(format!("{name}: {e}"));
+            false
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return fail(self, e.to_string()),
+        };
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        match ext {
+            "crabdoc" => match Document::from_own_format(&text) {
+                Ok(doc) => {
+                    self.doc = doc;
+                    self.mode = AppMode::Writer;
+                    self.writer_block = 0;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "crabsheet" => match Sheet::from_own_format(&text) {
+                Ok(sheet) => {
+                    self.sheet = sheet;
+                    self.extra_sheets.clear();
+                    self.sheet_index = 0;
+                    self.mode = AppMode::Sheets;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "crabdeck" => match Deck::from_own_format(&text) {
+                Ok(deck) => {
+                    self.deck = deck;
+                    self.mode = AppMode::Slides;
+                    self.selected_shape = None;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "md" | "markdown" => {
+                self.doc = Document::from_markdown(stem, &text);
+                self.mode = AppMode::Writer;
+                self.writer_block = 0;
+            }
+            "txt" => {
+                self.doc = Document::from_plain_text(stem, &text);
+                self.mode = AppMode::Writer;
+                self.writer_block = 0;
+            }
+            "csv" => {
+                self.sheet = Sheet::from_csv(stem, &text);
+                self.extra_sheets.clear();
+                self.sheet_index = 0;
+                self.mode = AppMode::Sheets;
+            }
+            _ => return fail(self, "unsupported format".into()),
+        }
+        self.demo = false;
+        self.source_name = Some(name.to_string());
+        self.open_error = None;
+        self.open_prompt = None;
+        self.sheet_edit = None;
+        self.status = format!("Opened {name} into {}.", self.mode.name());
+        true
+    }
+
+    /// Switch the active worksheet by tab index, keeping edits
+    /// on every sheet. Returns false for an unknown tab.
+    pub fn switch_sheet(&mut self, index: usize) -> bool {
+        if index == self.sheet_index {
+            return true;
+        }
+        let Some(pos) = self.extra_sheets.iter().position(|(i, _)| *i == index) else {
+            return false;
+        };
+        let (_, target) = self.extra_sheets.remove(pos);
+        let old = std::mem::replace(&mut self.sheet, target);
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.status = format!(
+            "Sheet {} of {}: {}. Save/Export write this sheet.",
+            index + 1,
+            self.extra_sheets.len() + 1,
+            self.sheet.name
+        );
+        true
+    }
+
+    pub fn add_sheet(&mut self) {
+        let index = self
+            .extra_sheets
+            .iter()
+            .map(|(i, _)| *i)
+            .chain([self.sheet_index])
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let old = std::mem::replace(&mut self.sheet, Sheet::new(format!("Sheet{}", index + 1)));
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.status = format!("Added {}.", self.sheet.name);
+    }
+
+    /// Save button / Ctrl+S: really write the Crabby format file
+    /// (the imported Office source is never overwritten).
+    pub fn save_to_disk(&mut self) {
+        let (name, payload) = self.save_payload();
+        self.status = match std::fs::write(&name, payload) {
+            Ok(()) => format!(
+                "Saved {name} in the working directory.{}",
+                if self.mode == AppMode::Sheets && !self.extra_sheets.is_empty() {
+                    " Active sheet only; other tabs are not in this file."
+                } else {
+                    ""
+                }
+            ),
+            Err(e) => format!("Save failed: {e}"),
+        };
+    }
+
+    /// Interchange export payload: Writer Markdown, Sheets CSV,
+    /// Slides outline text (all engine serializers).
+    pub fn export_payload(&self) -> (String, String) {
+        let (name, _) = self.save_payload();
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        match self.mode {
+            AppMode::Writer => (format!("{stem}.md"), self.doc.to_markdown()),
+            AppMode::Sheets => (format!("{stem}.csv"), self.sheet.to_csv()),
+            AppMode::Slides => (format!("{stem}-outline.txt"), self.deck.outline()),
+        }
+    }
+
+    pub fn export_to_disk(&mut self) {
+        let (name, payload) = self.export_payload();
+        self.status = match std::fs::write(&name, payload) {
+            Ok(()) => format!("Exported {name} in the working directory."),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
     /// File > Open / Ctrl+O: raise the in-window path prompt.
     pub fn begin_open(&mut self) {
         self.open_error = None;
         self.open_prompt = Some(String::new());
-        self.status =
-            "Type a path to a .docx/.xlsx/.pptx/.odt/.ods/.odp file, Enter to open, Esc to cancel."
-                .into();
+        self.status = "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.".into();
     }
 
     /// Confirm the Open prompt (Enter while it is up).
@@ -297,6 +459,12 @@ impl OfficeApp {
             if let Ok(i) = n.parse::<usize>() {
                 self.writer_block = i;
                 self.status = "Jumped to heading. Typing appends to this paragraph.".into();
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("sheet-tab:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.switch_sheet(i);
             }
             return;
         }
@@ -494,13 +662,36 @@ impl OfficeApp {
             (_, "open") => self.begin_open(),
             (_, "open-confirm") => self.confirm_open(),
             (_, "open-cancel") | (_, "dismiss-error") => self.escape(),
-            (_, "save") => {
-                self.status = match &self.source_name {
-                    Some(src) => format!(
-                        "Use Ctrl+S to save a Crabby format copy. {src} itself is never overwritten (import is read-only)."
-                    ),
-                    None => "Use Ctrl+S in the window to save the Crabby format file.".into(),
-                };
+            (_, "save") => self.save_to_disk(),
+            (_, "export") => self.export_to_disk(),
+            (_, "new") => {
+                match self.mode {
+                    AppMode::Writer => {
+                        self.doc = Document::default();
+                        self.writer_block = 0;
+                    }
+                    AppMode::Sheets => {
+                        self.sheet = Sheet::default();
+                        self.extra_sheets.clear();
+                        self.sheet_index = 0;
+                    }
+                    AppMode::Slides => {
+                        self.deck = Deck::default();
+                        self.selected_shape = None;
+                    }
+                }
+                self.demo = false;
+                self.source_name = None;
+                self.status = format!("New blank {} document.", self.mode.name());
+            }
+            (_, "sheet-add") => self.add_sheet(),
+            (_, "sheet-next") => {
+                let total = self.extra_sheets.len() + 1;
+                self.switch_sheet((self.sheet_index + 1) % total);
+            }
+            (_, "sheet-prev") => {
+                let total = self.extra_sheets.len() + 1;
+                self.switch_sheet((self.sheet_index + total - 1) % total);
             }
             _ => {
                 self.status = format!("{action} is not wired for {} yet.", self.mode.name());
@@ -727,14 +918,17 @@ const fn b(id: &'static str, label: &'static str, glyph: &'static str) -> Ribbon
 fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
-    // (File > Open is the in-window path prompt; Save explains
-    // Ctrl+S rather than faking a native dialog.)
+    // (File > Open is the in-window path prompt; Save/Export
+    // really write Crabby/interchange files to the working
+    // directory; there is no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
             label: "File",
             buttons: vec![
+                b("act:new", "New", "plus"),
                 b("act:open", "Open", "open"),
                 b("act:save", "Save", "save"),
+                b("act:export", "Export", "export"),
                 b("act:undo", "Undo", "undo"),
                 b("act:redo", "Redo", "redo"),
             ],
@@ -968,6 +1162,36 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     Point::new(cx + 4.5, cy - 3.0),
                 ],
                 CRAB,
+            );
+        }
+        "export" => {
+            // Tray with an up arrow (drawn, not a glyph font).
+            p.line(Point::new(cx, cy + 3.0), Point::new(cx, cy - 9.0), 2.2, ink);
+            p.polygon(
+                &[
+                    Point::new(cx, cy - 12.0),
+                    Point::new(cx - 5.0, cy - 5.0),
+                    Point::new(cx + 5.0, cy - 5.0),
+                ],
+                ink,
+            );
+            p.line(
+                Point::new(cx - 10.0, cy + 4.0),
+                Point::new(cx - 10.0, cy + 10.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 10.0, cy + 4.0),
+                Point::new(cx + 10.0, cy + 10.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 10.0, cy + 10.0),
+                Point::new(cx + 10.0, cy + 10.0),
+                2.2,
+                ink,
             );
         }
         "save" => {
@@ -2242,6 +2466,63 @@ fn draw_sheets(
         false,
     );
 
+    // Sheet tabs along the grid bottom (density-token height):
+    // every imported worksheet is reachable and editable here.
+    {
+        let tab_h = crabby_suite_ui::density_metrics()
+            .control_h
+            .clamp(26.0, 32.0);
+        let ty = grid.bottom() - tab_h - 4.0;
+        let mut tx = grid.x() + 10.0;
+        let mut tabs: Vec<(usize, String)> = app
+            .extra_sheets
+            .iter()
+            .map(|(i, sh)| (*i, sh.name.clone()))
+            .collect();
+        tabs.push((app.sheet_index, app.sheet.name.clone()));
+        tabs.sort_by_key(|(i, _)| *i);
+        for (index, name) in tabs {
+            let label = text.fit(&name, 12.0, 130.0);
+            let tw = (text.width(&label, 12.0) + 28.0).min(158.0);
+            if tx + tw > grid.right() - 46.0 {
+                break;
+            }
+            let r = Rect::new(tx, ty, tw, tab_h);
+            let active = index == app.sheet_index;
+            p.rounded_rect(r, 8.0, if active { pal.accent_soft } else { pal.chip });
+            p.border(
+                r,
+                8.0,
+                if active { 1.6 } else { 1.0 },
+                if active { CRAB } else { pal.border },
+            );
+            text.draw_center(
+                p,
+                &label,
+                r.center().x,
+                r.center().y + 4.5,
+                12.0,
+                if active { pal.ink } else { pal.muted },
+                active,
+            );
+            app.hits.push(r, format!("sheet-tab:{index}"));
+            tx += tw + 6.0;
+        }
+        let add = Rect::new(tx, ty, 36.0, tab_h);
+        p.rounded_rect(add, 8.0, pal.chip);
+        p.border(add, 8.0, 1.0, pal.border);
+        text.draw_center(
+            p,
+            "+",
+            add.center().x,
+            add.center().y + 5.0,
+            16.0,
+            pal.ink,
+            true,
+        );
+        app.hits.push(add, "act:sheet-add");
+    }
+
     // Inspector: chart + stats + functions.
     let insp = Rect::new(
         area.x() + grid_w + 14.0,
@@ -3270,5 +3551,52 @@ mod tests {
         app.escape();
         assert!(app.open_prompt.is_none());
         assert_eq!(app.doc.word_count(), before);
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn sheet_tabs_switch_and_export_payloads() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.add_sheet();
+        assert_eq!(app.sheet_index, 1);
+        assert_eq!(app.extra_sheets.len(), 1);
+        assert!(app.switch_sheet(0));
+        assert_eq!(app.sheet.name, "Harbor Budget");
+        assert!(!app.switch_sheet(99));
+        let (name, csv) = app.export_payload();
+        assert!(name.ends_with(".csv"), "{name}");
+        assert!(!csv.is_empty());
+        app.mode = AppMode::Writer;
+        let (name, md) = app.export_payload();
+        assert!(name.ends_with(".md"), "{name}");
+        assert!(!md.is_empty());
+        app.mode = AppMode::Slides;
+        let (name, outline) = app.export_payload();
+        assert!(name.ends_with("-outline.txt"), "{name}");
+        assert!(!outline.is_empty());
+    }
+
+    #[test]
+    fn open_text_formats_round_trip() {
+        let dir = std::env::temp_dir().join("crabby-office-gui-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("notes.md");
+        std::fs::write(&md, "# Title\n\nHello Crabby\n").unwrap();
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        assert!(app.open_path(&md));
+        assert_eq!(app.mode, AppMode::Writer);
+        let csv = dir.join("data.csv");
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+        assert!(app.open_path(&csv));
+        assert_eq!(app.mode, AppMode::Sheets);
+        // Save really writes (working dir), status says so.
+        app.activate("act:save");
+        assert!(app.status.starts_with("Saved"), "{}", app.status);
+        let (name, _) = app.save_payload();
+        let _ = std::fs::remove_file(&name);
     }
 }
