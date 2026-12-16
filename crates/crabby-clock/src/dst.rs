@@ -18,11 +18,11 @@
 //!   to first Sunday of April 03:00 daylight.
 //! - New Zealand: last Sunday of September 02:00 standard to
 //!   first Sunday of April 03:00 daylight.
-//! - Brazil abolished DST in 2019; Hawaii, UAE, India,
-//!   Singapore, Japan and Egypt entries here use no DST rule
-//!   (Egypt reintroduced DST in 2023 with Friday-based dates
-//!   this small engine does not encode, so Cairo may be an
-//!   hour off during its DST season; labelled in the UI).
+//! - Egypt (reintroduced 2023): last Friday of April 00:00
+//!   standard to last Thursday of October 24:00 daylight.
+//! - Brazil abolished DST in 2019 and Mexico in 2022; Hawaii,
+//!   UAE, India, Singapore, Japan, Korea and South Africa
+//!   entries here use no DST rule.
 
 use crate::model::WorldCity;
 use crate::time::{civil_from_unix, days_from_civil, days_in_month, weekday_from_days};
@@ -34,13 +34,15 @@ pub enum DstRule {
     Eu,
     Australia,
     NewZealand,
+    Egypt,
 }
 
 /// The rule family for a world-clock city, by name.
 pub fn rule_for_city(city: &WorldCity) -> DstRule {
     match city.name {
-        "Anchorage" | "Los Angeles" | "Denver" | "Chicago" | "New York" => DstRule::Us,
-        "London" | "Berlin" => DstRule::Eu,
+        "Anchorage" | "Los Angeles" | "Denver" | "Chicago" | "New York" | "Toronto" => DstRule::Us,
+        "London" | "Berlin" | "Paris" => DstRule::Eu,
+        "Cairo" => DstRule::Egypt,
         "Sydney" => DstRule::Australia,
         "Auckland" => DstRule::NewZealand,
         _ => DstRule::None,
@@ -85,6 +87,13 @@ fn season(rule: DstRule, std_min: i32, year: i64) -> Option<(i64, i64)> {
         DstRule::Australia => Some((
             local_unix(year, 10, nth_weekday(year, 10, 0, 1), 2, std_min),
             local_unix(year + 1, 4, nth_weekday(year + 1, 4, 0, 1), 3, dst_min),
+        )),
+        DstRule::Egypt => Some((
+            // Last Friday of April at 00:00 standard time.
+            local_unix(year, 4, last_weekday(year, 4, 5), 0, std_min),
+            // Last Thursday of October at 24:00 daylight time
+            // (= Friday 00:00 daylight).
+            local_unix(year, 10, last_weekday(year, 10, 4) + 1, 0, dst_min),
         )),
         DstRule::NewZealand => Some((
             local_unix(year, 9, last_weekday(year, 9, 0), 2, std_min),
@@ -136,6 +145,125 @@ pub fn next_transition(city: &WorldCity, unix: i64) -> Option<(i64, bool)> {
         }
     }
     best
+}
+
+/// How a local wall-clock time maps to real instants in a city.
+/// Spring-forward gaps and fall-back repeats are real; callers
+/// (alarm editors, meeting planners) must not silently pick one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalResolution {
+    /// Exactly one instant has this wall time.
+    Unique(i64),
+    /// Fall-back: the wall time occurs twice (earlier, later),
+    /// one hour apart, daylight first.
+    Ambiguous(i64, i64),
+    /// Spring-forward: the wall time never occurs. The value
+    /// is the transition instant (first valid moment after).
+    Nonexistent(i64),
+}
+
+/// Resolve a local date/time in `city` to Unix instant(s).
+/// `hour` 0..=23, `minute`/`second` 0..=59; invalid fields
+/// return None.
+pub fn resolve_local(
+    city: &WorldCity,
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<LocalResolution> {
+    if hour > 23 || minute > 59 || second > 59 || !(1..=12).contains(&month) {
+        return None;
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let wall = days_from_civil(year, month, day) * 86_400
+        + hour as i64 * 3600
+        + minute as i64 * 60
+        + second as i64;
+    // Candidate instants under standard and daylight offsets;
+    // keep those whose effective offset matches the assumption.
+    let mut valid = Vec::new();
+    for offset in [city.offset_min, city.offset_min + 60] {
+        let instant = wall - offset as i64 * 60;
+        if effective_offset(city, instant).0 == offset && !valid.contains(&instant) {
+            valid.push(instant);
+        }
+    }
+    valid.sort_unstable();
+    match valid.len() {
+        1 => Some(LocalResolution::Unique(valid[0])),
+        2 => Some(LocalResolution::Ambiguous(valid[0], valid[1])),
+        _ => {
+            // In the gap: the next transition is the first
+            // valid instant at/after the requested wall time.
+            let probe = wall - city.offset_min as i64 * 60 - 7200;
+            let transition = next_transition(city, probe)
+                .map(|(t, _)| t)
+                .unwrap_or(wall - city.offset_min as i64 * 60);
+            Some(LocalResolution::Nonexistent(transition))
+        }
+    }
+}
+
+/// Minutes until the next DST transition, for "clocks go back
+/// in 12 days" labels. None for no-DST cities.
+pub fn minutes_until_transition(city: &WorldCity, unix: i64) -> Option<i64> {
+    next_transition(city, unix).map(|(t, _)| (t - unix) / 60)
+}
+
+/// Overlap window (Unix start, end) on the UTC day containing
+/// `day_unix` where every city in `cities` is inside local
+/// business hours [start_hour, end_hour). Computed at 15-minute
+/// resolution against DST-effective offsets, so a transition
+/// day is handled by the offsets actually in force. Returns
+/// the longest contiguous overlap, or None if there is none.
+/// Honest limit: business hours are the caller's convention,
+/// weekends/holidays are not modelled.
+pub fn business_overlap(
+    cities: &[&WorldCity],
+    day_unix: i64,
+    start_hour: u32,
+    end_hour: u32,
+) -> Option<(i64, i64)> {
+    if cities.is_empty() || start_hour >= end_hour || end_hour > 24 {
+        return None;
+    }
+    let day_start = day_unix.div_euclid(86_400) * 86_400;
+    let step = 900i64; // 15 minutes
+    let mut best: Option<(i64, i64)> = None;
+    let mut run_start: Option<i64> = None;
+    for i in 0..=(86_400 / step) {
+        let t = day_start + i * step;
+        let ok = i < 86_400 / step
+            && cities.iter().all(|city| {
+                let (offset, _) = effective_offset(city, t);
+                let hour = civil_from_unix(t, offset).hour;
+                hour >= start_hour && hour < end_hour
+            });
+        match (ok, run_start) {
+            (true, None) => run_start = Some(t),
+            (false, Some(start)) => {
+                if best.map(|(a, b)| t - start > b - a).unwrap_or(true) {
+                    best = Some((start, t));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// Cities sorted by effective offset at `unix` (west to east),
+/// for a world list that stays ordered across DST changes.
+pub fn cities_by_offset<'a>(cities: &[&'a WorldCity], unix: i64) -> Vec<&'a WorldCity> {
+    let mut out = cities.to_vec();
+    out.sort_by_key(|c| effective_offset(c, unix).0);
+    out
 }
 
 #[cfg(test)]
@@ -232,5 +360,71 @@ mod tests {
         assert!(!after);
         assert_eq!(when, utc(2026, 11, 1, 6));
         assert_eq!(next_transition(city("Tokyo"), utc(2026, 7, 15, 12)), None);
+    }
+
+    #[test]
+    fn egypt_dst_2026() {
+        let cairo = city("Cairo");
+        // Winter +2, summer +3 (DST since 2023).
+        assert_eq!(effective_offset(cairo, utc(2026, 1, 15, 12)), (120, false));
+        assert_eq!(effective_offset(cairo, utc(2026, 7, 15, 12)), (180, true));
+        // Starts last Fri of Apr 2026 (24th) 00:00 +2 = 23 Apr 22:00 UTC.
+        assert_eq!(effective_offset(cairo, utc(2026, 4, 23, 21)).1, false);
+        assert_eq!(effective_offset(cairo, utc(2026, 4, 23, 22)).1, true);
+        // Ends last Thu of Oct 2026 (29th) 24:00 +3 = 29 Oct 21:00 UTC.
+        assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 20)).1, true);
+        assert_eq!(effective_offset(cairo, utc(2026, 10, 29, 21)).1, false);
+    }
+
+    #[test]
+    fn local_resolution_gap_and_repeat() {
+        let ny = city("New York");
+        // Ordinary time is unique.
+        match resolve_local(ny, 2026, 7, 15, 12, 0, 0).unwrap() {
+            LocalResolution::Unique(t) => assert_eq!(t, utc(2026, 7, 15, 16)),
+            other => panic!("{other:?}"),
+        }
+        // 8 Mar 2026 02:30 never happens in New York.
+        match resolve_local(ny, 2026, 3, 8, 2, 30, 0).unwrap() {
+            LocalResolution::Nonexistent(t) => assert_eq!(t, utc(2026, 3, 8, 7)),
+            other => panic!("{other:?}"),
+        }
+        // 1 Nov 2026 01:30 happens twice (EDT then EST).
+        match resolve_local(ny, 2026, 11, 1, 1, 30, 0).unwrap() {
+            LocalResolution::Ambiguous(a, b) => {
+                assert_eq!(a, utc(2026, 11, 1, 5) + 1800);
+                assert_eq!(b - a, 3600);
+            }
+            other => panic!("{other:?}"),
+        }
+        // No-DST city is always unique; invalid fields rejected.
+        assert!(matches!(
+            resolve_local(city("Tokyo"), 2026, 3, 8, 2, 30, 0),
+            Some(LocalResolution::Unique(_))
+        ));
+        assert!(resolve_local(ny, 2026, 2, 30, 12, 0, 0).is_none());
+        assert!(resolve_local(ny, 2026, 1, 1, 24, 0, 0).is_none());
+    }
+
+    #[test]
+    fn business_overlap_and_ordering() {
+        let ny = city("New York");
+        let london = city("London");
+        let tokyo = city("Tokyo");
+        // NY + London 9-17 in January: 14:00-17:00 UTC.
+        let (a, b) = business_overlap(&[ny, london], utc(2026, 1, 15, 0), 9, 17).unwrap();
+        assert_eq!((a, b), (utc(2026, 1, 15, 14), utc(2026, 1, 15, 17)));
+        // NY + Tokyo business hours never overlap on a UTC day.
+        assert!(business_overlap(&[ny, tokyo], utc(2026, 1, 15, 0), 9, 17).is_none());
+        // Summer DST shifts London: overlap starts 13:00 UTC.
+        let (a, _) = business_overlap(&[ny, london], utc(2026, 7, 15, 0), 9, 17).unwrap();
+        assert_eq!(a, utc(2026, 7, 15, 13));
+        let ordered = cities_by_offset(&[tokyo, ny, london], utc(2026, 1, 15, 12));
+        assert_eq!(
+            ordered.iter().map(|c| c.name).collect::<Vec<_>>(),
+            vec!["New York", "London", "Tokyo"]
+        );
+        assert!(minutes_until_transition(ny, utc(2026, 1, 15, 12)).unwrap() > 0);
+        assert_eq!(minutes_until_transition(tokyo, utc(2026, 1, 15, 12)), None);
     }
 }

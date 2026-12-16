@@ -15,15 +15,17 @@
 pub mod agent;
 pub mod model;
 pub mod persist;
+pub mod transform;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
 pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
-    EntryKind, History, Source,
+    EntryKind, History, HistoryStats, RetentionPolicy, Source,
 };
 pub use persist::{deserialize_history, load_history, save_history, serialize_history};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use transform::{apply as apply_transform, apply_text, Transform};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
