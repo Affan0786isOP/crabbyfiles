@@ -12,7 +12,8 @@
 //! Overlay, Darken, Lighten, Difference, Exclusion, Hard/Soft Light,
 //! Color Dodge/Burn). Layers may carry a grayscale mask (255 = fully
 //! shown, 0 = hidden) honoured by flatten/merge and transformed with
-//! the layer. Honest limits: no text layers and no adjustment layers;
+//! the layer. Honest limits: no text layers (the text tool rasterizes
+//! into the active layer) and no adjustment layers;
 //! adjustments apply destructively to the active layer (undoable).
 
 use crate::canvas::{blend_over, Canvas};

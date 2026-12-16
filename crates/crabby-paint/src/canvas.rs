@@ -8,8 +8,8 @@
 //! upper layers; the UI paints the background colour when
 //! erasing on the Background layer.
 //!
-//! Layers/selection live in `document`. Honest limits: no text tool,
-//! PNG export uses the shared suite-ui
+//! Layers/selection live in `document`; typed text rasterizes
+//! via `text_tool`. Honest limits: PNG export uses the shared suite-ui
 //! encoder (filtered, compressed), BMP export is 32-bit uncompressed.
 
 /// Blend `src` over `dst` (both ARGB, non-premultiplied).
