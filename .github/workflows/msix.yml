@@ -1,0 +1,77 @@
+# Microsoft Store MSIX pack proof.
+#
+# Every run packs an UNSIGNED .msix with placeholder identity using
+# a stub binary: this proves manifest + MakeAppx, nothing more.
+# A real submission package needs (a) the release binary and
+# (b) the exact Partner Center identity values, supplied via the
+# workflow_dispatch inputs below once Roshan reserves the name.
+# The Store re-signs the package after certification; no code
+# signing certificate is involved. See
+# packaging/windows/msix/README.md for the submission checklist.
+name: MSIX (Microsoft Store)
+on:
+  push:
+    paths:
+      - "packaging/windows/msix/**"
+      - "assets/icons/**"
+      - ".github/workflows/msix.yml"
+  pull_request:
+    paths:
+      - "packaging/windows/msix/**"
+      - "assets/icons/**"
+      - ".github/workflows/msix.yml"
+  workflow_dispatch:
+    inputs:
+      full_build:
+        description: "Build the real release binary instead of a stub"
+        type: boolean
+        default: false
+      identity_name:
+        description: "Partner Center Package/Identity/Name (blank = placeholder)"
+        type: string
+        default: ""
+      publisher:
+        description: "Partner Center Publisher, e.g. CN=... (blank = placeholder)"
+        type: string
+        default: ""
+      publisher_display_name:
+        description: "Partner Center PublisherDisplayName (blank = CrabbyFiles)"
+        type: string
+        default: ""
+jobs:
+  msix-pack:
+    name: MSIX pack (unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate manifest template + version rules
+        shell: pwsh
+        run: python packaging/windows/msix/test-msix.py
+      - name: Build CrabbyFiles (release)
+        if: github.event_name == 'workflow_dispatch' && inputs.full_build
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --release -p crabbyfiles
+      - name: Pack MSIX
+        shell: pwsh
+        env:
+          ID_NAME: ${{ inputs.identity_name }}
+          ID_PUB: ${{ inputs.publisher }}
+          ID_DISP: ${{ inputs.publisher_display_name }}
+          FULL: ${{ inputs.full_build }}
+        run: |
+          $args = @()
+          if ($env:FULL -ne 'true') { $args += '-StubBinary' }
+          if ($env:ID_NAME) { $args += @('-IdentityName', $env:ID_NAME) }
+          if ($env:ID_PUB) { $args += @('-Publisher', $env:ID_PUB) }
+          if ($env:ID_DISP) { $args += @('-PublisherDisplayName', $env:ID_DISP) }
+          pwsh packaging/windows/msix/build-msix.ps1 @args
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-msix
+          path: dist/msix/*.msix
+          retention-days: 14
+          if-no-files-found: error
