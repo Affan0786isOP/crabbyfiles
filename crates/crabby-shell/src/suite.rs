@@ -572,6 +572,8 @@ pub enum AppSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherApp {
     pub name: String,
+    /// Short label used when the full name cannot fit a grid cell.
+    pub short_name: String,
     pub description: String,
     pub exec: String,
     pub icon: SuiteIcon,
@@ -588,6 +590,7 @@ impl From<&SuiteApp> for LauncherApp {
     fn from(a: &SuiteApp) -> Self {
         LauncherApp {
             name: a.name.to_string(),
+            short_name: a.short_name.to_string(),
             description: a.description.to_string(),
             exec: a.exec.to_string(),
             icon: a.icon,
@@ -613,6 +616,7 @@ fn installed_app(a: &DesktopApp) -> LauncherApp {
         .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
     LauncherApp {
         name: a.name.clone(),
+        short_name: a.name.clone(),
         description: if a.comment.is_empty() {
             a.categories.trim_matches(';').replace(';', " · ")
         } else {
