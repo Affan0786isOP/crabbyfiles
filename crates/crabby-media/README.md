@@ -33,6 +33,17 @@ missing synthesis stage.
 - **Subtitles** (`src/subtitles.rs`): sidecar discovery
   (`movie.en.forced.srt`), language/forced/HI flags, SRT/WebVTT cue
   parsing and lookup, auto-selection by preferred language, cycling.
+- **Smart playlists** (`src/smart.rs`): rule-based selection
+  (text/number/range rules over title/artist/album/genre/kind/
+  year/duration/rating/play count/last played, match all/any,
+  nine sort orders, limits, text persistence) with live-evaluated
+  presets (Most Played, Recently Added, Forgotten Favorites,
+  Short & Sweet, Long Listen, Never Played).
+- **Audio analysis** (`src/analysis.rs`): waveform min/max/RMS
+  buckets, loudness (peak/RMS/crest dBFS, clipping fraction),
+  Hann-windowed radix-2 FFT, log-frequency spectrogram, spectral
+  centroid and dominant frequency from decoded PCM (synthetic
+  demo signal is labeled as such in the UI).
 - **UI** (`src/main.rs`): library + now-playing + up-next on the
   Crabby engine, Light/Dark/Glass, navy/crab/paper identity, vector
   icons (no emoji), click/keyboard transport, live search.

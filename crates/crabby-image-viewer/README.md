@@ -3,8 +3,17 @@
 Standalone photo viewer on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
 no webview). Gallery/filmstrip, zoom/pan/rotate, EXIF info
-panel, slideshow. The library half is window-free and
-unit-tested (`gallery`, `view`, `exif` modules).
+panel, slideshow, an Albums surface (folder/month/favorites/
+top-rated groupings over a ratings/tags/favorites library model),
+and a non-destructive editor (crop aspect presets, rotate/flip,
+straighten, exposure/brightness/contrast/highlights/shadows/
+saturation/temperature/tint/vignette sliders, histogram with
+clipping readout, auto-enhance, labeled undo/redo, before/after
+compare). Edits persist in a `<photo>.crabbyedit` text sidecar and
+export writes a new PPM copy — the original is never modified
+(BMP encoding is also in the library; JPEG/PNG encode is not
+claimed). The library half is window-free and unit-tested
+(`gallery`, `view`, `exif`, `edit`, `library` modules).
 
 ```sh
 cargo run -p crabby-image-viewer -- [photo-or-folder ...]
