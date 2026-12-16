@@ -30,20 +30,23 @@
 //! the CONDSTORE read side (`SELECT (CONDSTORE)`, HIGHESTMODSEQ,
 //! `CHANGEDSINCE` flag fetch, RFC 4551) are implemented and
 //! mock-server tested below, and wired in `crate::wiring`
-//! (IDLE push-triggered resync, sent mail APPENDed to the server
-//! Sent folder). SASL XOAUTH2 is implemented for IMAP and SMTP;
-//! the OAuth2 authorization flow itself is designed in
-//! `crate::oauth` / docs/CRABBY_MAIL_OAUTH.md and needs a
-//! registered client id before it can be offered in UI.
+//! (persistent IDLE session, incremental sync with CONDSTORE
+//! flag refresh + expunge reconciliation + UIDVALIDITY
+//! relabeling, pending-APPEND queue, draft upload). SASL
+//! XOAUTH2 is implemented for IMAP and SMTP and driven by the
+//! OAuth2 flow in `crate::oauth` (docs/CRABBY_MAIL_OAUTH.md),
+//! which completes with a configured client id until Crabby
+//! registers its own.
 //!
 //! Honest limits: no QRESYNC (VANISHED is parsed/applied if a
 //! server sends it, but QRESYNC is never requested), no SASL-IR,
 //! no CRAM-MD5, no LITERAL+ (APPEND always uses a synchronizing
 //! literal), and TLS is the foundation TLS
 //! 1.3-only client (servers requiring TLS 1.2 will fail the
-//! handshake). Account setup and the session/env credential
-//! source live in `crate::wiring`; until an account is
-//! configured the window opens on the labeled demo mailbox.
+//! handshake). Account setup and the credential source
+//! (session/env/OS-keychain/OAuth) live in `crate::wiring`;
+//! until an account is configured the window opens on the
+//! labeled demo mailbox.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -74,7 +77,7 @@ impl Secret {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    fn expose(&self) -> &str {
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -94,6 +97,69 @@ impl Drop for Secret {
             *b = 0;
         }
         std::hint::black_box(&self.0);
+    }
+}
+
+/// How a connect authenticates: a password / app password, or
+/// an OAuth2 access token presented via SASL XOAUTH2. Both are
+/// `Secret`s (redacted, zero-on-drop, refused on plaintext by
+/// the protocol methods); the distinction is only which SASL
+/// mechanism is spoken.
+pub enum AuthCredential {
+    Password(Secret),
+    XOAuth2(Secret),
+}
+
+impl AuthCredential {
+    pub fn password(value: impl Into<String>) -> AuthCredential {
+        AuthCredential::Password(Secret::new(value))
+    }
+    pub fn xoauth2(access_token: impl Into<String>) -> AuthCredential {
+        AuthCredential::XOAuth2(Secret::new(access_token))
+    }
+    pub fn secret(&self) -> &Secret {
+        match self {
+            AuthCredential::Password(s) | AuthCredential::XOAuth2(s) => s,
+        }
+    }
+    pub fn is_oauth(&self) -> bool {
+        matches!(self, AuthCredential::XOAuth2(_))
+    }
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            AuthCredential::Password(_) => "password",
+            AuthCredential::XOAuth2(_) => "OAuth (XOAUTH2)",
+        }
+    }
+    /// Authenticate an IMAP client (LOGIN or AUTHENTICATE
+    /// XOAUTH2, per credential kind).
+    pub fn authenticate_imap<T: Transport>(
+        &self,
+        client: &mut ImapClient<T>,
+        username: &str,
+    ) -> MailResult<()> {
+        match self {
+            AuthCredential::Password(secret) => client.login(username, secret),
+            AuthCredential::XOAuth2(token) => client.authenticate_xoauth2(username, token),
+        }
+    }
+    /// Authenticate an SMTP client (AUTH PLAIN/LOGIN or AUTH
+    /// XOAUTH2, per credential kind).
+    pub fn authenticate_smtp<T: Transport>(
+        &self,
+        client: &mut SmtpClient<T>,
+        username: &str,
+    ) -> MailResult<()> {
+        match self {
+            AuthCredential::Password(secret) => client.authenticate(username, secret),
+            AuthCredential::XOAuth2(token) => client.authenticate_xoauth2(username, token),
+        }
+    }
+}
+
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AuthCredential::{} (<redacted>)", self.kind_label())
     }
 }
 
@@ -602,6 +668,13 @@ pub struct ImapSearch {
     pub text_contains: Option<String>,
     /// RFC 3501 date, e.g. `1-Dec-2026` (validated, no injection).
     pub since: Option<String>,
+    /// `HEADER Message-ID <value>` — used to check whether a
+    /// sent message already reached the server Sent folder
+    /// before re-APPENDing it.
+    pub header_message_id: Option<String>,
+    /// UID set/range criteria, e.g. `101:*` for incremental
+    /// sync (validated as a UID set, no injection).
+    pub uid_range: Option<String>,
 }
 
 impl ImapSearch {
@@ -627,6 +700,13 @@ impl ImapSearch {
                 return invalid(format!("bad SINCE date {v:?}"));
             }
             parts.push(format!("SINCE {v}"));
+        }
+        if let Some(v) = &self.header_message_id {
+            parts.push(format!("HEADER Message-ID {}", imap_quote(v)?));
+        }
+        if let Some(v) = &self.uid_range {
+            validate_uid_set(v)?;
+            parts.push(format!("UID {v}"));
         }
         if parts.is_empty() {
             parts.push("ALL".into());
@@ -1201,15 +1281,10 @@ impl<T: Transport> ImapClient<T> {
     /// wiring layer loops on.
     pub fn idle_wait(&mut self, timeout: Duration) -> MailResult<Vec<IdleEvent>> {
         self.idle_start()?;
-        let deadline = std::time::Instant::now() + timeout;
         let mut events = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match self.idle_poll(remaining) {
-                Ok(IdleEvent::Timeout) => break,
+        if !timeout.is_zero() {
+            match self.idle_poll(timeout) {
+                Ok(IdleEvent::Timeout) => {}
                 Ok(event) => {
                     let bye = matches!(event, IdleEvent::Bye(_));
                     events.push(event);
@@ -1217,7 +1292,6 @@ impl<T: Transport> ImapClient<T> {
                         self.idle_tag = None;
                         return Ok(events);
                     }
-                    break;
                 }
                 Err(e) => {
                     let _ = self.idle_done();
@@ -2746,6 +2820,14 @@ pub struct SyncReport {
     pub imported: usize,
     pub already_present: usize,
     pub uid_validity: Option<u64>,
+    /// Local copies removed because another client expunged /
+    /// moved them (labelled UID no longer on the server).
+    pub removed: usize,
+    /// Existing messages whose flags changed server-side.
+    pub flags_refreshed: usize,
+    /// Folders whose UIDVALIDITY changed since the last sync
+    /// (labels stripped, messages re-matched by Message-ID).
+    pub validity_changed_folders: usize,
 }
 
 /// Log in over an already-connected IMAP client, mirror the
@@ -2764,6 +2846,90 @@ pub fn sync_with_client<T: Transport>(
     now_unix: i64,
     limit: usize,
 ) -> MailResult<SyncReport> {
+    // Borrow the caller's secret without copying it into a new
+    // allocation: AuthCredential owns its Secret, so the
+    // password path goes through the shared core below with a
+    // borrowed view.
+    sync_with_client_auth_view(
+        store,
+        account_id,
+        client,
+        &AuthView::Password(secret),
+        now_unix,
+        limit,
+    )
+}
+
+/// Like [`sync_with_client`], authenticating with a password or
+/// an OAuth2 access token (XOAUTH2) per `auth`.
+pub fn sync_with_client_auth<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    auth: &AuthCredential,
+    now_unix: i64,
+    limit: usize,
+) -> MailResult<SyncReport> {
+    sync_with_client_auth_view(
+        store,
+        account_id,
+        client,
+        &AuthView::from_credential(auth),
+        now_unix,
+        limit,
+    )
+}
+
+/// Borrowed credential view so the legacy `&Secret` entry
+/// points share the auth core without copying the secret.
+enum AuthView<'a> {
+    Password(&'a Secret),
+    XOAuth2(&'a Secret),
+}
+
+impl<'a> AuthView<'a> {
+    fn from_credential(auth: &'a AuthCredential) -> AuthView<'a> {
+        match auth {
+            AuthCredential::Password(s) => AuthView::Password(s),
+            AuthCredential::XOAuth2(s) => AuthView::XOAuth2(s),
+        }
+    }
+    fn secret(&self) -> &Secret {
+        match self {
+            AuthView::Password(s) | AuthView::XOAuth2(s) => s,
+        }
+    }
+    fn authenticate_imap<T: Transport>(
+        &self,
+        client: &mut ImapClient<T>,
+        username: &str,
+    ) -> MailResult<()> {
+        match self {
+            AuthView::Password(s) => client.login(username, s),
+            AuthView::XOAuth2(s) => client.authenticate_xoauth2(username, s),
+        }
+    }
+    fn authenticate_smtp<T: Transport>(
+        &self,
+        client: &mut SmtpClient<T>,
+        username: &str,
+    ) -> MailResult<()> {
+        match self {
+            AuthView::Password(s) => client.authenticate(username, s),
+            AuthView::XOAuth2(s) => client.authenticate_xoauth2(username, s),
+        }
+    }
+}
+
+fn sync_with_client_auth_view<T: Transport>(
+    store: &mut MailStore,
+    account_id: &str,
+    client: &mut ImapClient<T>,
+    auth: &AuthView<'_>,
+    now_unix: i64,
+    limit: usize,
+) -> MailResult<SyncReport> {
+    let secret = auth.secret();
     let account = store
         .account(account_id)
         .cloned()
@@ -2773,7 +2939,7 @@ pub fn sync_with_client<T: Transport>(
     ))?;
     let mut report = SyncReport::default();
     let result = (|| -> MailResult<()> {
-        client.login(&config.username, secret)?;
+        auth.authenticate_imap(client, &config.username)?;
         let mut remote_folders = client.list_folders()?;
         report.folders_seen = remote_folders.len();
         for remote in &remote_folders {
@@ -2865,7 +3031,52 @@ pub fn sync_with_client<T: Transport>(
     }
 }
 
-/// Import the newest `limit` messages of one selected folder.
+/// Local label tying a message to its server identity in one
+/// folder: `imap:<uidvalidity>:<uid>` for Inbox (legacy shape),
+/// `imap:<folder>:<uidvalidity>:<uid>` elsewhere.
+pub fn imap_label(remote: &RemoteFolder, uid_validity: Option<u64>, uid: u64) -> String {
+    let validity = uid_validity.map(|v| v.to_string()).unwrap_or_default();
+    if remote.kind == FolderKind::Inbox {
+        format!("imap:{validity}:{uid}")
+    } else {
+        format!("imap:{}:{validity}:{uid}", remote.name.to_ascii_lowercase())
+    }
+}
+
+/// Parse an `imap:` label for `remote` into (uidvalidity, uid).
+/// Validity must be numeric (or empty for servers that never
+/// reported one), which keeps another folder's label from
+/// parsing as this folder's.
+pub fn parse_imap_label(label: &str, remote: &RemoteFolder) -> Option<(String, u64)> {
+    let prefix = if remote.kind == FolderKind::Inbox {
+        "imap:".to_string()
+    } else {
+        format!("imap:{}:", remote.name.to_ascii_lowercase())
+    };
+    let rest = label.strip_prefix(&prefix)?;
+    let (validity, uid) = rest.rsplit_once(':')?;
+    if !validity.is_empty() && !validity.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((validity.to_string(), uid.parse::<u64>().ok()?))
+}
+
+/// Import the newest `limit` messages of one selected folder,
+/// reconciling against what is already local:
+///
+/// - UIDVALIDITY change: stale `imap:` labels are stripped and
+///   messages re-matched by Message-ID (never duplicated, never
+///   deleted on a validity change alone).
+/// - Expunge reconciliation: a local message whose labelled UID
+///   no longer exists on the server was deleted/moved by
+///   another client and is removed locally. Messages without a
+///   label for this folder (locally filed Sent copies, drafts)
+///   are never touched.
+/// - Flag refresh: CONDSTORE `CHANGEDSINCE` when the server
+///   supports it and a modseq is on file, otherwise one batched
+///   header FETCH per 50 known UIDs (not one round trip each).
+/// - New UIDs in the window are fetched in full; Message-ID
+///   dedupe attaches the label to the existing copy.
 #[allow(clippy::too_many_arguments)]
 fn sync_one_folder<T: Transport>(
     store: &mut MailStore,
@@ -2877,66 +3088,203 @@ fn sync_one_folder<T: Transport>(
     limit: usize,
     report: &mut SyncReport,
 ) -> MailResult<()> {
-    let info = client.select(&remote.name)?;
+    let info = if client.supports_condstore() {
+        client.select_condstore(&remote.name)?
+    } else {
+        client.select(&remote.name)?
+    };
     if remote.kind == FolderKind::Inbox {
         report.inbox_exists = info.exists;
         report.uid_validity = info.uid_validity;
     }
+    let validity = info.uid_validity.map(|v| v.to_string()).unwrap_or_default();
+    let prior = store
+        .folder_sync
+        .iter()
+        .find(|f| f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&remote.name))
+        .cloned();
+
+    // UIDVALIDITY changed since the labels were written (or a
+    // legacy store has labels from another validity): strip the
+    // stale labels so UIDs are never trusted across validities.
+    if !validity.is_empty() {
+        let mut stripped = false;
+        for msg in store
+            .messages
+            .iter_mut()
+            .filter(|m| m.account_id == account_id && m.folder_id == local_id)
+        {
+            let before = msg.labels.len();
+            msg.labels
+                .retain(|label| match parse_imap_label(label, remote) {
+                    Some((label_validity, _)) => label_validity == validity,
+                    None => true,
+                });
+            stripped |= msg.labels.len() != before;
+        }
+        if stripped {
+            report.validity_changed_folders += 1;
+        }
+    }
+
     let mut uids = client.search(&ImapSearch::default())?;
     uids.sort_unstable();
+    uids.dedup();
+    let server_uids: std::collections::HashSet<u64> = uids.iter().copied().collect();
     let take_from = uids.len().saturating_sub(limit.max(1));
-    for uid in &uids[take_from..] {
-        // Inbox keeps the legacy label shape so stores synced by
-        // the Inbox-only code still de-duplicate.
-        let label = if remote.kind == FolderKind::Inbox {
-            format!(
-                "imap:{}:{}",
-                info.uid_validity.map(|v| v.to_string()).unwrap_or_default(),
-                uid
-            )
-        } else {
-            format!(
-                "imap:{}:{}:{}",
-                remote.name.to_ascii_lowercase(),
-                info.uid_validity.map(|v| v.to_string()).unwrap_or_default(),
-                uid
-            )
-        };
-        let existing = store.messages.iter().position(|m| {
-            m.account_id == account_id
-                && m.folder_id == local_id
-                && m.labels.iter().any(|l| l == &label)
-        });
-        if let Some(pos) = existing {
-            report.already_present += 1;
-            // Refresh flags from a cheap header fetch.
-            if let Ok(headers) = client.fetch_headers(&uid.to_string()) {
-                if let Some(h) = headers.first() {
-                    store.messages[pos].flags = h.flags;
+    let window: Vec<u64> = uids[take_from..].to_vec();
+
+    // Known local copies by UID (labels for this folder only).
+    let mut known: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (pos, msg) in store.messages.iter().enumerate() {
+        if msg.account_id != account_id || msg.folder_id != local_id {
+            continue;
+        }
+        for label in &msg.labels {
+            if let Some((_, uid)) = parse_imap_label(label, remote) {
+                known.insert(uid, pos);
+            }
+        }
+    }
+
+    // Expunge reconciliation: labelled UIDs the server no
+    // longer has are gone. Collect message ids first; indices
+    // shift on removal.
+    let vanished: std::collections::HashSet<String> = known
+        .iter()
+        .filter(|(uid, _)| !server_uids.contains(uid))
+        .map(|(_, pos)| store.messages[*pos].id.clone())
+        .collect();
+    if !vanished.is_empty() {
+        let before = store.messages.len();
+        store.messages.retain(|m| !vanished.contains(&m.id));
+        report.removed += before - store.messages.len();
+        // Rebuild the index map after removal.
+        known.clear();
+        for (pos, msg) in store.messages.iter().enumerate() {
+            if msg.account_id != account_id || msg.folder_id != local_id {
+                continue;
+            }
+            for label in &msg.labels {
+                if let Some((_, uid)) = parse_imap_label(label, remote) {
+                    known.insert(uid, pos);
                 }
             }
+        }
+    }
+
+    let existing_window: Vec<u64> = window
+        .iter()
+        .copied()
+        .filter(|uid| known.contains_key(uid))
+        .collect();
+    report.already_present += existing_window.len();
+
+    // Flag refresh for the known window.
+    if !existing_window.is_empty() {
+        let prior_modseq = prior.as_ref().and_then(|p| p.highest_modseq);
+        let condstore_done = match (client.supports_condstore(), prior_modseq) {
+            (true, Some(modseq)) => {
+                let uid_set = existing_window
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                match client.fetch_changed_since(&uid_set, modseq) {
+                    Ok(changed) => {
+                        for (uid, flags, _) in changed {
+                            if let Some(pos) = known.get(&uid) {
+                                if store.messages[*pos].flags != flags {
+                                    store.messages[*pos].flags = flags;
+                                    report.flags_refreshed += 1;
+                                }
+                            }
+                        }
+                        true
+                    }
+                    // A CONDSTORE failure must not lose the flag
+                    // sync: fall through to batched headers.
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !condstore_done {
+            for chunk in existing_window.chunks(50) {
+                let uid_set = chunk
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if let Ok(headers) = client.fetch_headers(&uid_set) {
+                    for header in headers {
+                        if let Some(uid) = header.uid {
+                            if let Some(pos) = known.get(&uid) {
+                                if store.messages[*pos].flags != header.flags {
+                                    store.messages[*pos].flags = header.flags;
+                                    report.flags_refreshed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Import new UIDs in the window.
+    for uid in &window {
+        if known.contains_key(uid) {
             continue;
         }
         let Some(message) = client.fetch_message(*uid)? else {
             continue;
         };
-        let mid = message.parsed.message_id.clone();
-        if let Some(mid) = &mid {
-            if store.messages.iter().any(|m| {
+        let label = imap_label(remote, info.uid_validity, *uid);
+        let flags = message.flags;
+        if let Some(mid) = &message.parsed.message_id {
+            if let Some(pos) = store.messages.iter().position(|m| {
                 m.account_id == account_id
                     && m.folder_id == local_id
                     && m.message_id_header.as_deref() == Some(mid.as_str())
             }) {
+                // Same message already local (validity change or
+                // locally filed copy): attach the server label
+                // and refresh flags instead of duplicating.
+                if !store.messages[pos].labels.contains(&label) {
+                    store.messages[pos].labels.push(label);
+                }
+                store.messages[pos].flags = flags;
                 report.already_present += 1;
                 continue;
             }
         }
-        let flags = message.flags;
         let mut msg = message.parsed.into_message(account_id, local_id, now_unix);
         msg.flags = flags;
         msg.labels.push(label);
         store.add_message(msg);
         report.imported += 1;
+    }
+
+    // Persist incremental state for the next cycle.
+    let state = crate::FolderSyncState {
+        account_id: account_id.to_string(),
+        remote_folder: remote.name.clone(),
+        uid_validity: info
+            .uid_validity
+            .or(prior.as_ref().and_then(|p| p.uid_validity)),
+        highest_modseq: info
+            .highest_modseq
+            .or(prior.as_ref().and_then(|p| p.highest_modseq)),
+        last_uid: uids.last().copied().unwrap_or(0),
+    };
+    match store
+        .folder_sync
+        .iter_mut()
+        .find(|f| f.account_id == account_id && f.remote_folder.eq_ignore_ascii_case(&remote.name))
+    {
+        Some(existing) => *existing = state,
+        None => store.folder_sync.push(state),
     }
     Ok(())
 }
@@ -2948,6 +3296,30 @@ pub fn sync_account(
     store: &mut MailStore,
     account_id: &str,
     secret: &Secret,
+    now_unix: i64,
+) -> MailResult<SyncReport> {
+    sync_account_auth_view(store, account_id, &AuthView::Password(secret), now_unix)
+}
+
+/// Like [`sync_account`], with password or XOAUTH2 auth.
+pub fn sync_account_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> MailResult<SyncReport> {
+    sync_account_auth_view(
+        store,
+        account_id,
+        &AuthView::from_credential(auth),
+        now_unix,
+    )
+}
+
+fn sync_account_auth_view(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthView<'_>,
     now_unix: i64,
 ) -> MailResult<SyncReport> {
     let config = store
@@ -2973,7 +3345,7 @@ pub fn sync_account(
             return Err(e);
         }
     };
-    let result = sync_with_client(store, account_id, &mut client, secret, now_unix, 100);
+    let result = sync_with_client_auth_view(store, account_id, &mut client, auth, now_unix, 100);
     let _ = client.logout();
     result
 }
@@ -3022,6 +3394,30 @@ pub fn send_queued(
     secret: &Secret,
     now_unix: i64,
 ) -> MailResult<DrainReport> {
+    send_queued_auth_view(store, account_id, &AuthView::Password(secret), now_unix)
+}
+
+/// Like [`send_queued`], with password or XOAUTH2 auth.
+pub fn send_queued_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> MailResult<DrainReport> {
+    send_queued_auth_view(
+        store,
+        account_id,
+        &AuthView::from_credential(auth),
+        now_unix,
+    )
+}
+
+fn send_queued_auth_view(
+    store: &mut MailStore,
+    account_id: &str,
+    auth: &AuthView<'_>,
+    now_unix: i64,
+) -> MailResult<DrainReport> {
     let account = store
         .account(account_id)
         .cloned()
@@ -3044,7 +3440,7 @@ pub fn send_queued(
         });
     }
     let mut client = SmtpClient::connect(&config, &ehlo_domain_for(&account.email))?;
-    client.authenticate(&config.username, secret)?;
+    auth.authenticate_smtp(&mut client, &config.username)?;
     let report = send_queued_with_client(store, account_id, &mut client, now_unix);
     client.quit();
     Ok(report)
@@ -3058,8 +3454,25 @@ pub fn send_message(
     secret: &Secret,
     msg: &OutgoingMessage,
 ) -> MailResult<SmtpReceipt> {
+    send_message_auth_view(config, &AuthView::Password(secret), msg)
+}
+
+/// Like [`send_message`], with password or XOAUTH2 auth.
+pub fn send_message_auth(
+    config: &ServerConfig,
+    auth: &AuthCredential,
+    msg: &OutgoingMessage,
+) -> MailResult<SmtpReceipt> {
+    send_message_auth_view(config, &AuthView::from_credential(auth), msg)
+}
+
+fn send_message_auth_view(
+    config: &ServerConfig,
+    auth: &AuthView<'_>,
+    msg: &OutgoingMessage,
+) -> MailResult<SmtpReceipt> {
     let mut client = SmtpClient::connect(config, &ehlo_domain_for(&msg.from.email))?;
-    client.authenticate(&config.username, secret)?;
+    auth.authenticate_smtp(&mut client, &config.username)?;
     let receipt = client.send_outgoing(msg);
     client.quit();
     receipt
@@ -4342,5 +4755,268 @@ mod tests {
         );
         assert_eq!(report.flags_updated, 0);
         assert!(report.needs_resync);
+    }
+
+    // ---------------- incremental sync mock ----------------
+
+    #[derive(Clone)]
+    struct FolderState {
+        uids: Vec<u64>,
+        uid_validity: u64,
+        modseq: u64,
+        /// UID whose flags flipped to \Seen via CHANGEDSINCE.
+        seen_uid: Option<u64>,
+    }
+
+    /// Stateful single-folder IMAP mock with CONDSTORE, so a
+    /// test can mutate the "server" between sync cycles.
+    fn stateful_imap_handler(
+        state: std::sync::Arc<std::sync::Mutex<FolderState>>,
+    ) -> impl FnOnce(&mut BufReader<TcpStream>, &mut TcpStream, &Transcript) {
+        move |r, w, t| {
+            send(w, "* OK mock ready\r\n");
+            loop {
+                let line = recv(r, t);
+                if line.is_empty() {
+                    return;
+                }
+                let tag = tag_of(&line).to_string();
+                let upper = line.to_ascii_uppercase();
+                let snapshot = state.lock().unwrap().clone();
+                if upper.contains(" CAPABILITY") {
+                    send(
+                        w,
+                        "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 IDLE UIDPLUS CONDSTORE\r\n",
+                    );
+                    send(w, &format!("{tag} OK capability done\r\n"));
+                } else if upper.contains(" LOGIN") || upper.contains("AUTHENTICATE XOAUTH2") {
+                    send(w, &format!("{tag} OK authenticated\r\n"));
+                } else if upper.contains(" LIST") {
+                    send(w, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    send(w, &format!("{tag} OK list done\r\n"));
+                } else if upper.contains(" SELECT") {
+                    send(w, &format!("* {} EXISTS\r\n", snapshot.uids.len()));
+                    send(
+                        w,
+                        &format!("* OK [UIDVALIDITY {}] validity\r\n", snapshot.uid_validity),
+                    );
+                    send(
+                        w,
+                        &format!("* OK [HIGHESTMODSEQ {}] modseq\r\n", snapshot.modseq),
+                    );
+                    send(w, &format!("{tag} OK [READ-WRITE] selected\r\n"));
+                } else if upper.contains("UID SEARCH") {
+                    let list = snapshot
+                        .uids
+                        .iter()
+                        .map(|u| u.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    send(w, &format!("* SEARCH {list}\r\n"));
+                    send(w, &format!("{tag} OK search done\r\n"));
+                } else if upper.contains("CHANGEDSINCE") {
+                    if let Some(uid) = snapshot.seen_uid {
+                        send(
+                            w,
+                            &format!(
+                                "* 1 FETCH (UID {uid} FLAGS (\\Seen) MODSEQ {})\r\n",
+                                snapshot.modseq
+                            ),
+                        );
+                    }
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains("UID FETCH") && upper.contains("HEADER.FIELDS") {
+                    // Batched header fetch: report flags per UID.
+                    for uid in &snapshot.uids {
+                        let flags = if snapshot.seen_uid == Some(*uid) {
+                            "(\\Seen)"
+                        } else {
+                            "()"
+                        };
+                        send(
+                            w,
+                            &format!(
+                                "* 1 FETCH (UID {uid} FLAGS {flags} RFC822.SIZE {} \
+                                 BODY[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID \
+                                 IN-REPLY-TO REFERENCES)] {{{}}}\r\n",
+                                FULL_MSG.len(),
+                                HEADER_BLOCK.len()
+                            ),
+                        );
+                        send(w, HEADER_BLOCK);
+                        send(w, ")\r\n");
+                    }
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains("UID FETCH") {
+                    // UID FETCH <uid> (BODY.PEEK[] ...)
+                    let uid: u64 = line
+                        .split_whitespace()
+                        .nth(3)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    let raw = format!(
+                        "From: Maya Chen <maya@example.com>\r\n\
+                         To: demo@crabby.local\r\n\
+                         Subject: Message {uid}\r\n\
+                         Date: Tue, 15 Dec 2026 10:00:00 +0000\r\n\
+                         Message-ID: <msg-{uid}@example.com>\r\n\
+                         \r\nBody {uid}\r\n"
+                    );
+                    send(
+                        w,
+                        &format!("* 1 FETCH (UID {uid} FLAGS () BODY[] {{{}}}\r\n", raw.len()),
+                    );
+                    send(w, &raw);
+                    send(w, ")\r\n");
+                    send(w, &format!("{tag} OK fetch done\r\n"));
+                } else if upper.contains(" LOGOUT") {
+                    send(w, "* BYE mock closing\r\n");
+                    send(w, &format!("{tag} OK logout done\r\n"));
+                    return;
+                } else {
+                    send(w, &format!("{tag} BAD unknown command\r\n"));
+                }
+            }
+        }
+    }
+
+    fn incremental_store() -> (MailStore, String) {
+        let mut store = MailStore::new();
+        let acc = store.add_account("Demo", "demo@crabby.local");
+        store.accounts[0].imap = Some(ServerConfig {
+            host: "imap.example.com".into(),
+            port: 993,
+            tls: TlsMode::ImplicitTls,
+            username: "demo@crabby.local".into(),
+        });
+        (store, acc)
+    }
+
+    #[test]
+    fn incremental_sync_reconciles_expunge_flags_and_new_mail() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+        }));
+        let (port, transcript, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.removed, 0);
+        assert_eq!(store.folder_sync.len(), 1);
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(10));
+        assert_eq!(store.folder_sync[0].last_uid, 2);
+
+        // Another client expunges UID 1, marks UID 2 read, and
+        // UID 3 arrives. CONDSTORE reports the flag change.
+        {
+            let mut s = state.lock().unwrap();
+            s.uids = vec![2, 3];
+            s.modseq = 11;
+            s.seen_uid = Some(2);
+        }
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.imported, 1, "only UID 3 is new");
+        assert_eq!(report.removed, 1, "UID 1 was expunged elsewhere");
+        assert_eq!(report.flags_refreshed, 1, "UID 2 marked read via CONDSTORE");
+        assert_eq!(store.folder_sync[0].highest_modseq, Some(11));
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let subjects: Vec<&str> = store
+            .folder_messages(&inbox)
+            .iter()
+            .map(|m| m.subject.as_str())
+            .collect();
+        assert_eq!(subjects.len(), 2);
+        assert!(subjects.contains(&"Message 2") && subjects.contains(&"Message 3"));
+        let msg2 = store
+            .folder_messages(&inbox)
+            .into_iter()
+            .find(|m| m.subject == "Message 2")
+            .unwrap();
+        assert!(msg2.flags.read);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("SELECT \"INBOX\" (CONDSTORE)"), "{sent}");
+        assert!(sent.contains("CHANGEDSINCE 10"), "{sent}");
+    }
+
+    #[test]
+    fn uidvalidity_change_relabels_without_duplicates_or_deletes() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1, 2],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+        }));
+        let (port, _t, server) = mock_server(stateful_imap_handler(state.clone()));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let secret = Secret::new("fake-password-123");
+        sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_000, 100).unwrap();
+        // Server rebuilt the mailbox: new UIDVALIDITY, same
+        // messages under the same UIDs.
+        state.lock().unwrap().uid_validity = 888;
+        let report =
+            sync_with_client(&mut store, &acc, &mut client, &secret, 1_700_000_100, 100).unwrap();
+        assert_eq!(report.validity_changed_folders, 1);
+        assert_eq!(report.imported, 0, "Message-ID dedupe, no duplicates");
+        assert_eq!(report.removed, 0, "validity change alone deletes nothing");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let msgs = store.folder_messages(&inbox);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs
+            .iter()
+            .all(|m| m.labels.iter().any(|l| l.starts_with("imap:888:"))));
+        assert!(msgs
+            .iter()
+            .all(|m| !m.labels.iter().any(|l| l.starts_with("imap:777:"))));
+        client.logout().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sync_authenticates_with_xoauth2_not_login() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FolderState {
+            uids: vec![1],
+            uid_validity: 777,
+            modseq: 10,
+            seen_uid: None,
+        }));
+        let (port, transcript, server) = mock_server(stateful_imap_handler(state));
+        let (mut store, acc) = incremental_store();
+        let mut client = ImapClient::new(connect_mock(port, true)).unwrap();
+        let auth = AuthCredential::xoauth2("fake-access-token");
+        assert_eq!(
+            format!("{auth:?}"),
+            "AuthCredential::OAuth (XOAUTH2) (<redacted>)"
+        );
+        let report =
+            sync_with_client_auth(&mut store, &acc, &mut client, &auth, 1_700_000_000, 100)
+                .unwrap();
+        assert_eq!(report.imported, 1);
+        client.logout().unwrap();
+        server.join().unwrap();
+        let sent = transcript.lock().unwrap().join("\n");
+        assert!(sent.contains("AUTHENTICATE XOAUTH2"), "{sent}");
+        assert!(!sent.contains(" LOGIN"), "{sent}");
+        assert!(
+            !sent.contains("fake-access-token"),
+            "token only base64 on the wire"
+        );
     }
 }

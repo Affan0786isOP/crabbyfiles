@@ -2255,7 +2255,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             v.push(toggle(
                 "display.night_light",
                 "Night light",
-                "Stored; warm filter pending compositor support",
+                "Applied via gsettings (GNOME) when present, else stored; asks first",
                 s.night_light,
             ));
             v
@@ -2306,7 +2306,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 toggle(
                     "sound.system_sounds",
                     "System sounds",
-                    "Stored preference",
+                    "Applied via gsettings (GNOME) when present, else stored; asks first",
                     s.system_sounds,
                 ),
             ]
@@ -2362,7 +2362,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 toggle(
                     "network.metered",
                     "Metered connection",
-                    "Stored; limits background data when backends honor it",
+                    "Applied to the active connection via nmcli when present, else stored; asks first",
                     s.metered_connection,
                 ),
             ]
@@ -2402,20 +2402,20 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 toggle(
                     "power.battery_saver",
                     "Battery saver",
-                    "Stored; reduces background work when backends honor it",
+                    "Applied via powerprofilesctl/pmset when present, else stored; asks first",
                     s.battery_saver,
                 ),
                 minutes_choice(
                     "power.screen_off",
                     "Turn screen off",
-                    "Stored; idle handling pending compositor wiring",
+                    "Asks first; else stored",
                     &SCREEN_OFF_MINS,
                     s.screen_off_min,
                 ),
                 minutes_choice(
                     "power.sleep",
                     "Sleep after",
-                    "Stored; suspend wiring pending",
+                    "Asks first; else stored",
                     &SLEEP_MINS,
                     s.sleep_min,
                 ),
@@ -2539,7 +2539,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 toggle(
                     "bluetooth.discoverable",
                     "Discoverable",
-                    "Stored; BlueZ wiring pending",
+                    "Applied via bluetoothctl/blueutil when present, else stored; asks first",
                     s.bluetooth_discoverable,
                 ),
                 info(
@@ -2607,13 +2607,13 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             v.push(toggle(
                 "printers.duplex",
                 "Two-sided printing",
-                "Stored default for Crabby apps",
+                "CUPS default via lpoptions when present, else stored; asks first",
                 s.printer_duplex,
             ));
             v.push(choice(
                 "printers.color",
                 "Color",
-                "Stored default for Crabby apps",
+                "CUPS default via lpoptions; asks first",
                 &PRINTER_COLORS,
                 &s.printer_color,
             ));
@@ -3040,7 +3040,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "time.language",
                     "Language",
                     &format!(
-                        "System locale: {}; stored for Crabby apps",
+                        "System locale: {}; asks first",
                         snap.locale.as_deref().unwrap_or("unknown")
                     ),
                     &LANGUAGES,
@@ -3050,7 +3050,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                     "time.keyboard_layout",
                     "Keyboard layout",
                     &format!(
-                        "Console keymap: {}; stored, compositor applies it",
+                        "Console keymap: {}; asks first",
                         snap.keymap.as_deref().unwrap_or("unknown")
                     ),
                     &KEYBOARD_LAYOUTS,
@@ -3257,6 +3257,31 @@ pub enum Effect {
     Airplane,
     /// Resolution/orientation changed; shell tries xrandr.
     DisplayMode,
+    /// A confirmation-gated backend plan exists for this row
+    /// (sleep/screen-off timeouts, locale, keyboard layout,
+    /// night light, system sounds, metered, battery saver,
+    /// Bluetooth discoverable, printer defaults). The caller
+    /// executes it via [`system_plan_suffix`] and appends the
+    /// honest applied-vs-stored suffix.
+    SystemPlan,
+}
+
+/// Row ids whose write is a confirmation-gated backend plan.
+pub fn is_system_plan_id(id: &str) -> bool {
+    matches!(
+        id,
+        "power.sleep"
+            | "power.screen_off"
+            | "time.language"
+            | "time.keyboard_layout"
+            | "display.night_light"
+            | "sound.system_sounds"
+            | "network.metered"
+            | "power.battery_saver"
+            | "bluetooth.discoverable"
+            | "printers.duplex"
+            | "printers.color"
+    )
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -3456,8 +3481,8 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
         ("sound.system_sounds", Action::Toggle) => {
             s.system_sounds = !s.system_sounds;
             (
-                Effect::None,
-                format!("System sounds {} (stored)", on_off(s.system_sounds)),
+                Effect::SystemPlan,
+                format!("System sounds {}", on_off(s.system_sounds)),
             )
         }
         ("network.wifi", Action::Toggle) => {
@@ -3552,11 +3577,18 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                     if id == "network.airplane" && on {
                         s.wifi = false;
                     }
+                    if is_system_plan_id(id) {
+                        return (
+                            Effect::SystemPlan,
+                            format!("{} {}", toggle_label(id), on_off(on)),
+                        );
+                    }
+                    if id == "bluetooth.enabled" {
+                        return (Effect::Bluetooth, format!("Bluetooth {}", on_off(on)));
+                    }
                     let stored = !matches!(
                         id,
-                        "personalization.taskbar_clock"
-                            | "accessibility.high_contrast"
-                            | "bluetooth.enabled"
+                        "personalization.taskbar_clock" | "accessibility.high_contrast"
                     );
                     (
                         Effect::None,
@@ -3608,6 +3640,16 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
             format!("{label}: never (stored)")
         } else {
             format!("{label}: {v} min (stored)")
+        }
+    };
+    // Backend-plan rows: the caller appends the applied/stored
+    // suffix, so the base status carries no "(stored)".
+    let mins_plan_status = |label: &str, v: Option<u16>, cur: u16| {
+        let v = v.unwrap_or(cur);
+        if v == 0 {
+            format!("{label}: never")
+        } else {
+            format!("{label}: {v} min")
         }
     };
     match id {
@@ -3685,11 +3727,17 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         }
         "power.screen_off" => {
             let v = set_mins(&mut s.screen_off_min, &SCREEN_OFF_MINS, i);
-            (Effect::None, mins_status("Screen off", v, s.screen_off_min))
+            (
+                Effect::SystemPlan,
+                mins_plan_status("Screen off", v, s.screen_off_min),
+            )
         }
         "power.sleep" => {
             let v = set_mins(&mut s.sleep_min, &SLEEP_MINS, i);
-            (Effect::None, mins_status("Sleep after", v, s.sleep_min))
+            (
+                Effect::SystemPlan,
+                mins_plan_status("Sleep after", v, s.sleep_min),
+            )
         }
         "accounts.lock_after" => {
             let v = set_mins(&mut s.lock_after_min, &LOCK_AFTER_MINS, i);
@@ -3711,8 +3759,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         "printers.color" => {
             set_str(&mut s.printer_color, &PRINTER_COLORS, i);
             (
-                Effect::None,
-                format!("Printer color: {} (stored)", title_case(&s.printer_color)),
+                Effect::SystemPlan,
+                format!("Printer color: {}", title_case(&s.printer_color)),
             )
         }
         "gaming.capture_quality" => {
@@ -3724,11 +3772,11 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         }
         "time.language" => {
             let label = set_pair(&mut s.language, &LANGUAGES, i).unwrap_or("English");
-            (Effect::None, format!("Language: {label} (stored)"))
+            (Effect::SystemPlan, format!("Language: {label}"))
         }
         "time.keyboard_layout" => {
             let label = set_pair(&mut s.keyboard_layout, &KEYBOARD_LAYOUTS, i).unwrap_or("US");
-            (Effect::None, format!("Keyboard layout: {label} (stored)"))
+            (Effect::SystemPlan, format!("Keyboard layout: {label}"))
         }
         "time.time_format" => {
             let label = set_pair(&mut s.time_format, &TIME_FORMATS, i).unwrap_or("24-hour");
@@ -4003,6 +4051,72 @@ pub fn confirmation_for(
             "Apply",
             false,
         ),
+        ("power.sleep", Action::Choice(_)) => c(
+            "Change sleep timeout?",
+            "Crabby will set the system sleep timeout via gsettings/powercfg/pmset when available. If no backend answers, the choice is only stored.".into(),
+            "Set timeout",
+            false,
+        ),
+        ("power.screen_off", Action::Choice(_)) => c(
+            "Change screen-off timeout?",
+            "Crabby will set the display sleep timeout via gsettings/xset/powercfg/pmset when available. If no backend answers, the choice is only stored.".into(),
+            "Set timeout",
+            false,
+        ),
+        ("time.language", Action::Choice(_)) => c(
+            "Change language / locale?",
+            "Crabby will set the system locale via localectl/defaults/Set-Culture when available (may need admin approval and a re-login). If that fails, the choice is only stored.".into(),
+            "Set language",
+            false,
+        ),
+        ("time.keyboard_layout", Action::Choice(_)) => c(
+            "Change keyboard layout?",
+            "Crabby will set the system keyboard layout via localectl when available (may need admin approval). If that fails, the choice is only stored.".into(),
+            "Set layout",
+            false,
+        ),
+        ("display.night_light", Action::Toggle) => c(
+            if s.night_light { "Turn night light off?" } else { "Turn night light on?" },
+            "Applied via gsettings (GNOME color settings) when available; otherwise the preference is only stored.".into(),
+            if s.night_light { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("sound.system_sounds", Action::Toggle) => c(
+            if s.system_sounds { "Turn system sounds off?" } else { "Turn system sounds on?" },
+            "Applied via gsettings (GNOME sound settings) when available; otherwise the preference is only stored.".into(),
+            if s.system_sounds { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("network.metered", Action::Toggle) => c(
+            if s.metered_connection { "Mark connection unmetered?" } else { "Mark connection metered?" },
+            "The active NetworkManager connection's metered flag will be set via nmcli when available; otherwise the preference is only stored.".into(),
+            "Apply",
+            false,
+        ),
+        ("power.battery_saver", Action::Toggle) => c(
+            if s.battery_saver { "Turn battery saver off?" } else { "Turn battery saver on?" },
+            "Applied via powerprofilesctl (Linux) or pmset Low Power Mode (macOS) when available; otherwise the preference is only stored.".into(),
+            if s.battery_saver { "Turn off" } else { "Turn on" },
+            false,
+        ),
+        ("bluetooth.discoverable", Action::Toggle) => c(
+            if s.bluetooth_discoverable { "Stop being discoverable?" } else { "Become discoverable?" },
+            "Other Bluetooth devices will be able to see this device while discoverable. Applied via bluetoothctl/blueutil when available; otherwise the preference is only stored.".into(),
+            "Apply",
+            false,
+        ),
+        ("printers.duplex", Action::Toggle) => c(
+            "Change two-sided printing default?",
+            "The CUPS default for your printer will be set via lpoptions when available; otherwise the preference is only stored.".into(),
+            "Set default",
+            false,
+        ),
+        ("printers.color", Action::Choice(_)) => c(
+            "Change printer color default?",
+            "The CUPS default for your printer will be set via lpoptions when available; otherwise the preference is only stored.".into(),
+            "Set default",
+            false,
+        ),
         _ if id.starts_with("default_apps.") && id != "default_apps.terminal" && matches!(action, Action::Choice(_)) => c(
             "Change default app?",
             "This writes the default handler in ~/.config/mimeapps.list for your account.".into(),
@@ -4048,7 +4162,8 @@ pub fn id_requires_confirmation(id: &str) -> bool {
             | "time.timezone"
             | "display.resolution"
             | "display.orientation"
-    ) || is_sensitive(id)
+    ) || is_system_plan_id(id)
+        || is_sensitive(id)
         || (id.starts_with("default_apps.") && id != "default_apps.terminal")
         || id.starts_with("startup.entry:")
 }
@@ -4363,6 +4478,90 @@ pub fn wifi_backend_suffix(on: bool, confirmed: bool) -> String {
     let device = platform_backends::wifi_device_for(platform, &runner, &caps);
     let plan = platform_backends::plan_wifi_for(platform, &caps, on, device.as_deref());
     backend_plan_suffix(platform, "network.wifi", &plan, confirmed)
+}
+
+/// Build + execute the backend plan for a system-plan row
+/// ([`is_system_plan_id`]) from the already-updated stored
+/// preference, returning the honest applied-vs-stored suffix.
+/// Callers gate confirmation first (GUI dialog / agent
+/// `confirmed`); `confirmed=false` makes the executor refuse and
+/// the suffix says so. Shared by GUI and AgentApi.
+pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bool) -> String {
+    use crate::settings_backends as backends;
+    use crate::settings_backends_platform as pb;
+    let platform = crate::settings_display::Platform::current();
+    let caps = pb::ToolCaps::probe(&backends::path_dirs());
+    let plan = match id {
+        "power.sleep" => pb::plan_sleep_timeout_for(platform, &caps, s.sleep_min as u32),
+        "power.screen_off" => pb::plan_screen_off_for(platform, &caps, s.screen_off_min as u32),
+        "time.language" => match pb::plan_locale_for(platform, &caps, &s.language) {
+            Ok(plan) => plan,
+            Err(e) => return format!(" (stored; {e})"),
+        },
+        "time.keyboard_layout" => {
+            match pb::plan_keyboard_layout_for(platform, &caps, &s.keyboard_layout) {
+                Ok(plan) => plan,
+                Err(e) => return format!(" (stored; {e})"),
+            }
+        }
+        "display.night_light" => pb::plan_night_light_for(platform, &caps, s.night_light),
+        "sound.system_sounds" => pb::plan_system_sounds_for(platform, &caps, s.system_sounds),
+        "network.metered" => {
+            // Discover the active connection the flag belongs to;
+            // no active connection = stored, with the reason.
+            let runner = backends::SystemRunner::default();
+            let conn = if caps.linux.nmcli {
+                use backends::CommandRunner as _;
+                runner
+                    .run(&[
+                        "nmcli".to_string(),
+                        "-t".into(),
+                        "-f".into(),
+                        "NAME,TYPE".into(),
+                        "connection".into(),
+                        "show".into(),
+                        "--active".into(),
+                    ])
+                    .ok()
+                    .filter(|o| o.success)
+                    .and_then(|o| pb::parse_nmcli_active_connection(&o.stdout))
+            } else {
+                None
+            };
+            pb::plan_metered_for(platform, &caps, conn.as_deref(), s.metered_connection)
+        }
+        "power.battery_saver" => pb::plan_battery_saver_for(platform, &caps, s.battery_saver),
+        "bluetooth.discoverable" => {
+            pb::plan_bluetooth_discoverable_for(platform, &caps, s.bluetooth_discoverable)
+        }
+        "printers.duplex" | "printers.color" => {
+            let printer = if !s.default_printer.is_empty() {
+                Some(s.default_printer.as_str())
+            } else {
+                snap.system_default_printer.as_deref()
+            };
+            let (key, value) = if id == "printers.duplex" {
+                (
+                    "sides",
+                    if s.printer_duplex {
+                        "two-sided-long-edge"
+                    } else {
+                        "one-sided"
+                    },
+                )
+            } else if s.printer_color == "grayscale" {
+                ("print-color-mode", "monochrome")
+            } else {
+                ("print-color-mode", "color")
+            };
+            match pb::plan_printer_option_for(platform, &caps, printer, key, value) {
+                Ok(plan) => plan,
+                Err(e) => return format!(" (stored; {e})"),
+            }
+        }
+        _ => return String::new(),
+    };
+    backend_plan_suffix(platform, id, &plan, confirmed)
 }
 
 /// System write behind a confirmed dynamic choice; returns a
@@ -4919,6 +5118,21 @@ impl AgentApi {
                     // path.
                     status.push_str(&backend_plan_suffix(platform, id, &plan, true));
                 }
+                if effect == Effect::SystemPlan {
+                    if self.apply_system_writes {
+                        // Confirmation was enforced above unless the
+                        // host disabled it (which is itself consent).
+                        let ok = confirmed || !self.permissions.require_confirmation;
+                        status.push_str(&system_plan_suffix(
+                            &self.snapshot,
+                            &self.settings,
+                            id,
+                            ok,
+                        ));
+                    } else {
+                        status.push_str(" (stored; system writes disabled for agent)");
+                    }
+                }
                 Ok((effect, status))
             }
             "choice" => {
@@ -4964,7 +5178,21 @@ impl AgentApi {
                             )
                         })?,
                 };
-                Ok(apply(&mut self.settings, id, Action::Choice(index)))
+                let (effect, mut status) = apply(&mut self.settings, id, Action::Choice(index));
+                if effect == Effect::SystemPlan {
+                    if self.apply_system_writes {
+                        let ok = confirmed || !self.permissions.require_confirmation;
+                        status.push_str(&system_plan_suffix(
+                            &self.snapshot,
+                            &self.settings,
+                            id,
+                            ok,
+                        ));
+                    } else {
+                        status.push_str(" (stored; system writes disabled for agent)");
+                    }
+                }
+                Ok((effect, status))
             }
             "stepper" => {
                 let pct_value: u8 = value
@@ -5398,6 +5626,69 @@ mod tests {
     }
 
     #[test]
+    fn system_plan_rows_are_gated_and_carry_effect() {
+        let snap = test_snapshot();
+        let mut s = Settings::default();
+        // Every system-plan row: confirmation + id flag + Effect.
+        for (id, action) in [
+            ("power.sleep", Action::Choice(2)),
+            ("power.screen_off", Action::Choice(3)),
+            ("time.language", Action::Choice(4)),
+            ("time.keyboard_layout", Action::Choice(1)),
+            ("printers.color", Action::Choice(1)),
+            ("display.night_light", Action::Toggle),
+            ("sound.system_sounds", Action::Toggle),
+            ("network.metered", Action::Toggle),
+            ("power.battery_saver", Action::Toggle),
+            ("bluetooth.discoverable", Action::Toggle),
+            ("printers.duplex", Action::Toggle),
+        ] {
+            assert!(is_system_plan_id(id), "{id}");
+            assert!(id_requires_confirmation(id), "{id}");
+            assert!(
+                confirmation_for(id, action, &s, &snap).is_some(),
+                "{id} must ask first"
+            );
+            let (fx, status) = apply(&mut s, id, action);
+            assert_eq!(fx, Effect::SystemPlan, "{id}");
+            assert!(
+                !status.contains("(stored)"),
+                "{id} base status must not claim stored; suffix decides: {status}"
+            );
+        }
+        assert_eq!(s.sleep_min, 30);
+        assert_eq!(s.screen_off_min, 10);
+        assert_eq!(s.language, "hi");
+        assert_eq!(s.keyboard_layout, "uk");
+        assert_eq!(s.printer_color, "grayscale");
+        // Bluetooth radio toggle now carries its real effect in the
+        // GUI path too (was Effect::None via the generic toggle).
+        let (fx, _) = apply(&mut s, "bluetooth.enabled", Action::Toggle);
+        assert_eq!(fx, Effect::Bluetooth);
+        // Row descriptions no longer claim these are stored-only.
+        for cat in [
+            Category::Power,
+            Category::Display,
+            Category::Sound,
+            Category::Network,
+            Category::Bluetooth,
+            Category::Printers,
+            Category::TimeLanguage,
+        ] {
+            for row in rows(cat, &s, &snap) {
+                if is_system_plan_id(&row.id) {
+                    assert!(
+                        row.desc.to_ascii_lowercase().contains("asks first"),
+                        "{} desc: {}",
+                        row.id,
+                        row.desc
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_category_has_bounded_rows_and_aliases_resolve() {
         let snap = test_snapshot();
         let s = Settings::default();
@@ -5563,7 +5854,15 @@ mod tests {
         assert!(api.settings.location);
         api.set("sound.volume", "35%", false).unwrap();
         assert_eq!(api.settings.volume_pct, 35);
-        api.set("power.screen_off", "5 min", false).unwrap();
+        // System-plan choice: confirmation-gated, and with system
+        // writes disabled the status honestly says stored.
+        assert!(api.set("power.screen_off", "5 min", false).is_err());
+        let (fx, status) = api.set("power.screen_off", "5 min", true).unwrap();
+        assert_eq!(fx, Effect::SystemPlan);
+        assert!(
+            status.contains("stored; system writes disabled"),
+            "{status}"
+        );
         assert_eq!(api.settings.screen_off_min, 5);
         // Consequential ids need confirmation.
         let err = api.set("bluetooth.enabled", "off", false).unwrap_err();

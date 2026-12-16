@@ -1330,7 +1330,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     fn temp_wav(name: &str, samples: &[i16], rate: u32, channels: u16) -> PathBuf {
-        let dir = std::env::temp_dir().join("crabby-media-test");
+        let dir = std::env::temp_dir().join(format!("crabby-media-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, wav_i16(rate, channels, samples)).unwrap();
@@ -1435,13 +1435,16 @@ mod tests {
             frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
             data.extend_from_slice(&frame);
         }
-        let dir = std::env::temp_dir().join("crabby-media-test");
+        let dir = std::env::temp_dir().join(format!("crabby-media-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("engine.mp3");
         std::fs::write(&path, data).unwrap();
         let engine = Engine::with_factory(Box::new(|_| Box::new(NullSink::default())));
         engine.load_and_play(path);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Generous deadline: the null sink paces in realtime and
+        // loaded CI machines starve the engine thread; this test
+        // checks completion, not timing.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !engine.finished() {
             assert!(Instant::now() < deadline, "mp3 playback stalled");
             assert!(engine.error().is_none(), "{:?}", engine.error());
@@ -1457,7 +1460,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pipe_sink_writes_exact_pcm_bytes() {
-        let dir = std::env::temp_dir().join("crabby-media-test");
+        let dir = std::env::temp_dir().join(format!("crabby-media-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out_path = dir.join("pipe.raw");
         let _ = std::fs::remove_file(&out_path);
@@ -1563,7 +1566,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resampling_pipe_sink_writes_converted_pcm() {
-        let dir = std::env::temp_dir().join("crabby-media-test");
+        let dir = std::env::temp_dir().join(format!("crabby-media-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out_path = dir.join("pipe-resampled.raw");
         let _ = std::fs::remove_file(&out_path);
