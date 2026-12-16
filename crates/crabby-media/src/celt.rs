@@ -14,26 +14,27 @@
 //! values relative to the per-band means ([`BAND_MEANS`]);
 //! add the mean for the absolute log2 band energy.
 //!
-//! What is not: PVQ shape decoding, denormalisation, IMDCT
-//! synthesis, anti-collapse and the post-filter. Decoding
-//! therefore stops after fine energy, before the residual:
-//! the final energy refinement ([`finalise_energies`]) is
-//! provided for the PVQ stage to call once it has consumed
-//! the residual, because its raw bits are read after the
-//! residual's raw bits. Nothing here makes Opus
+//! PVQ shape decoding, denormalisation and IMDCT synthesis
+//! live in [`crate::celt_synth`] (milestone 4), which
+//! continues from the range decoder this module returns
+//! positioned after fine energy; the final energy
+//! refinement ([`finalise_energies`]) is called there once
+//! the residual is consumed, because its raw bits are read
+//! after the residual's raw bits. Nothing here makes Opus
 //! `decodable()`; that stays honestly false until PCM
-//! synthesis exists and passes the design doc's SNR gate.
+//! synthesis passes the design doc's SNR gate (it does not
+//! yet — see the honesty note in [`crate::celt_synth`]).
 //!
 //! Honesty note on allocation exactness: the allocation
 //! procedure and tables follow RFC 6716 (Table 55 band
 //! edges, Table 57 static allocation, Table 58 trim PDF and
-//! the §4.3.3 procedure), but the per-band caps are computed
-//! from a required-bits estimate (fine-energy maximum plus
-//! the PVQ codebook size at one pulse per coefficient)
-//! rather than transcribed from the reference cap table, and
-//! no reference-trace comparison has been run yet. Caps only
-//! bind at high rates, but until that comparison exists this
-//! module must not be described as bit-exact allocation
+//! the §4.3.3 procedure), and per-band caps are derived
+//! from the pulse-cache / split-angle cost recursion rather
+//! than transcribed from the reference cap table. No
+//! reference-trace comparison has proven the allocation
+//! bit-exact, and high-rate decode decorrelation (see
+//! [`crate::celt_synth`]) means some stage is still inexact;
+//! this module must not be described as bit-exact allocation
 //! (design milestone 3's go/no-go gate is still open).
 
 use crate::decoder::{DecodeError, DecodeResult};
@@ -82,7 +83,7 @@ pub const BAND_MEANS: [f32; NB_BANDS] = [
 
 /// `log2(band width)` in eighth bits, per band (used by the
 /// fine-energy split in allocation).
-const LOG_N: [i32; NB_BANDS] = [
+pub(crate) const LOG_N: [i32; NB_BANDS] = [
     0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36,
 ];
 
@@ -383,6 +384,25 @@ impl<'a> RangeDecoder<'a> {
         }
     }
 
+    /// [`RangeDecoder::uint`] for totals up to 2^32, as
+    /// needed for PVQ codebook indices (RFC 6716 §4.3.4.2
+    /// caps codebooks at 32 bits, so the total itself may
+    /// not fit in a `u32`). Same §4.1.5 procedure: low bits
+    /// raw, high bits range-coded.
+    pub fn uint_wide(&mut self, total: u64) -> u64 {
+        debug_assert!(total >= 2 && total <= 1 << 32);
+        let ft = total - 1;
+        let ftb = 64 - ft.leading_zeros();
+        if ftb > 8 {
+            let low_bits = ftb - 8;
+            let low = self.bits(low_bits) as u64;
+            let high = self.uniform(((ft >> low_bits) + 1) as u32) as u64;
+            (high << low_bits) | low
+        } else {
+            self.uniform(total as u32) as u64
+        }
+    }
+
     /// Read `bits` (at most 25) raw bits from the end of
     /// the frame, least-significant bit first (§4.1.4).
     pub fn bits(&mut self, bits: u32) -> u32 {
@@ -621,6 +641,23 @@ impl CeltEnergyState {
         config: u8,
         channels: usize,
     ) -> DecodeResult<CeltFrameAnalysis> {
+        Ok(self.decode_frame_continuing(frame, config, channels)?.0)
+    }
+
+    /// As [`CeltEnergyState::decode_frame`], but also return
+    /// the range decoder positioned exactly after fine
+    /// energy, so the PVQ residual stage
+    /// ([`crate::celt_synth`]) can continue decoding the
+    /// same frame. The caller must call
+    /// [`CeltEnergyState::commit_energies`] after the final
+    /// energy refinement so the inter-frame predictor sees
+    /// the refined energies.
+    pub fn decode_frame_continuing<'a>(
+        &mut self,
+        frame: &'a [u8],
+        config: u8,
+        channels: usize,
+    ) -> DecodeResult<(CeltFrameAnalysis, RangeDecoder<'a>)> {
         let end_band = celt_end_band(config).ok_or_else(|| {
             DecodeError::Unsupported(format!(
                 "Opus config {config} is not CELT-only; SILK/Hybrid decoding is not implemented"
@@ -653,7 +690,7 @@ impl CeltEnergyState {
             }
             let mut allocation = CeltAllocation::default();
             allocation.coded_bands = 0;
-            return Ok(CeltFrameAnalysis {
+            let analysis = CeltFrameAnalysis {
                 header,
                 lm,
                 channels,
@@ -663,7 +700,8 @@ impl CeltEnergyState {
                 allocation,
                 tell: dec.tell(),
                 tell_frac: dec.tell_frac(),
-            });
+            };
+            return Ok((analysis, dec));
         }
 
         if dec.tell() + 16 <= total_bits && dec.bit_logp(1) {
@@ -700,7 +738,7 @@ impl CeltEnergyState {
         allocation.spread = spread;
         self.decode_fine_energies(&mut dec, end_band, channels, &allocation.fine_bits);
 
-        Ok(CeltFrameAnalysis {
+        let analysis = CeltFrameAnalysis {
             header,
             lm,
             channels,
@@ -710,7 +748,15 @@ impl CeltEnergyState {
             allocation,
             tell: dec.tell(),
             tell_frac: dec.tell_frac(),
-        })
+        };
+        Ok((analysis, dec))
+    }
+
+    /// Adopt refined band energies (after
+    /// [`finalise_energies`]) as the predictor state for
+    /// the next frame.
+    pub fn commit_energies(&mut self, energies: &[[f32; NB_BANDS]; 2]) {
+        self.old_energies = *energies;
     }
 
     fn decode_coarse_energies(
@@ -856,7 +902,7 @@ fn decode_tf(
 /// log2 of the PVQ codebook size V(n, k), computed in the
 /// log domain from the recurrence
 /// V(n,k) = V(n-1,k) + V(n,k-1) + V(n-1,k-1).
-fn log2_pvq_codebook(n: usize, k: usize) -> f64 {
+pub(crate) fn log2_pvq_codebook(n: usize, k: usize) -> f64 {
     if k == 0 {
         return 0.0;
     }
@@ -882,10 +928,55 @@ fn log2_pvq_codebook(n: usize, k: usize) -> f64 {
     prev[k]
 }
 
+/// Pulse-cache maximum cost for a leaf dimension, eighth
+/// bits: the largest permitted pulse count (at most 128)
+/// whose PVQ codebook fits in 32 bits (cost at most 256
+/// eighth bits). This is the leaf term of the cap
+/// recursion below.
+fn pulse_cache_max_cost(n: usize) -> i32 {
+    let mut best = 0i32;
+    let mut i = 0usize;
+    loop {
+        let k = if i < 8 {
+            i
+        } else {
+            (8 + (i & 7)) << ((i >> 3) - 1)
+        };
+        if k > 128 {
+            break;
+        }
+        if k > 0 {
+            let cost = (log2_pvq_codebook(n, k) * 8.0 - 1e-9).ceil() as i32;
+            if cost > 256 {
+                break;
+            }
+            best = cost;
+        }
+        i += 1;
+    }
+    best
+}
+
+fn round_div(num: i32, den: i32) -> i32 {
+    if den <= 0 {
+        return 0;
+    }
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        -((-num + den / 2) / den)
+    }
+}
+
 /// Maximum useful allocation for a band, eighth bits.
-/// Computed estimate (see module honesty note): maximum
-/// fine energy plus the PVQ codebook size at one pulse per
-/// coefficient, plus one bit per channel of overhead.
+/// Computed by the cap recursion of RFC 6716 §4.3.3: start
+/// from the lowest-level PVQ leaf of a fully split band
+/// (its pulse-cache maximum cost), then double per split
+/// level adding the average split-angle cost, add the
+/// joint-stereo angle cost for stereo, and finally the
+/// fine-energy allocation the total implies. The result
+/// is quantised through the static-cap form
+/// `(cap_static + 64) * channels * bins / 4`.
 fn band_caps(lm: usize, channels: usize) -> [i32; NB_BANDS] {
     // Caps depend only on (LM, channels); cache the PVQ
     // codebook-size computation across frames.
@@ -905,13 +996,61 @@ fn band_caps(lm: usize, channels: usize) -> [i32; NB_BANDS] {
 }
 
 fn band_cap_eighth_bits(band: usize, lm: usize, channels: usize) -> i32 {
-    let n = band_bins(band, lm);
+    let range = (EBANDS[band + 1] - EBANDS[band]) as i32;
+    let n = band_bins(band, lm) as i32;
     if n == 1 {
         return channels as i32 * (1 + MAX_FINE_BITS) * 8;
     }
-    let dim = n * channels;
-    let pvq_eighth = (log2_pvq_codebook(dim, dim) * 8.0) as i32;
-    channels as i32 * MAX_FINE_BITS * 8 + pvq_eighth + channels as i32 * 8
+    // Lowest split level: partition while LM != -1 and the
+    // dimension exceeds 2, so the leaf is the first level
+    // (from -1 upward) whose dimension is at most 2, or
+    // LM = -1 for wide bands.
+    let dim_at = |level: i32| -> i32 {
+        if level < 0 {
+            range / 2
+        } else {
+            range << level
+        }
+    };
+    let mut leaf_level = -1i32;
+    while leaf_level < lm as i32 && dim_at(leaf_level) <= 2 {
+        leaf_level += 1;
+    }
+    let mut dim = dim_at(leaf_level).max(1);
+    let mut max_bits = pulse_cache_max_cost(dim as usize);
+    // Mono split levels: each doubling adds the average
+    // theta cost. The nominal theta allocation is
+    // alloc/dof + offset (see celt_synth::quant_band);
+    // its measured average cost is 459/512 of nominal,
+    // capped at 57 eighth bits (nominal cap 64).
+    for level in (leaf_level + 1)..=(lm as i32) {
+        max_bits <<= 1;
+        let offset = ((LOG_N[band] + (level << 3)) >> 1) - 4;
+        let dof = 2 * dim - 1;
+        let qb = round_div(459 * (max_bits + dof * offset), 512 * dof - 459).min(57);
+        max_bits += qb.max(0);
+        dim <<= 1;
+    }
+    if channels == 2 {
+        // Joint-stereo split angle: average cost factor
+        // 487/512 (512/512 for the two-phase N=2 case,
+        // whose offset is larger and dof one smaller).
+        let twophase = dim == 2;
+        let offset = ((LOG_N[band] + ((lm as i32) << 3)) >> 1) - if twophase { 16 } else { 4 };
+        let ndof = 2 * dim - 1 - twophase as i32;
+        let factor = if twophase { 512 } else { 487 };
+        let cap = if twophase { 64 } else { 61 };
+        let qb = round_div(factor * (max_bits + ndof * offset), 512 * ndof - factor).min(cap);
+        max_bits += qb.max(0);
+    }
+    // Fine-energy allocation implied by the total, using
+    // the same offset form as the allocation fine split.
+    let offset = ((LOG_N[band] + ((lm as i32) << 3)) >> 1) - FINE_OFFSET;
+    let ndof = channels as i32 * dim + (channels == 2 && dim > 2) as i32;
+    let fine = round_div(max_bits + ndof * offset, (ndof - 1) << 3).clamp(0, MAX_FINE_BITS);
+    max_bits += channels as i32 * fine * 8;
+    let cap_static = 4 * max_bits / (channels as i32 * n) - 64;
+    (cap_static + 64) * channels as i32 * n / 4
 }
 
 #[allow(clippy::too_many_arguments)]

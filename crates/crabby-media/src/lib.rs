@@ -20,12 +20,13 @@
 //!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II/III (MP3,
 //!   ISO tables in [`mp3_l3_tables`], reservoir/granule decode
 //!   in [`mp3_synth`]) synthesize PCM. Ogg Opus is indexed
-//!   (exact duration/tags/seek map) but not synthesized yet,
-//!   and says so; [`opus`] is packet framing, and [`celt`]
-//!   decodes CELT range-coded header/energies/allocation ahead
-//!   of PVQ/IMDCT synthesis (design:
-//!   `docs/OPUS_CELT_DESIGN.md`). Neither makes Opus decodable
-//!   yet.
+//!   (exact duration/tags/seek map) but not exposed for
+//!   playback synthesis yet, and says so; [`opus`] is packet
+//!   framing, and [`celt`] decodes CELT range-coded
+//!   header/energies/allocation plus PVQ/IMDCT synthesis
+//!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
+//!   but not yet bit-exact at high rates / 20 ms frames.
+//!   Neither makes Opus decodable yet (`decodable()` false).
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -50,6 +51,7 @@
 pub mod agent;
 pub mod analysis;
 pub mod celt;
+pub mod celt_synth;
 pub mod decoder;
 pub mod demo;
 pub mod flac;
@@ -73,6 +75,7 @@ pub use celt::{
     celt_end_band, finalise_energies, CeltAllocation, CeltEnergyState, CeltFrameAnalysis,
     CeltHeader, RangeDecoder,
 };
+pub use celt_synth::CeltDecoder;
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use ogg::{
