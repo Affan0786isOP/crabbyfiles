@@ -93,7 +93,9 @@ library facade, not a network endpoint.
 - Banners are drawn by this window, not the OS. Action
   buttons record the invocation; app callbacks are not wired.
 - No sound engine yet, so there are no per-app sound settings.
-- Quiet-hours clock uses UTC minutes until the suite shares a
-  local-offset helper.
+- Quiet-hours/schedule clock uses UTC (offset 0) until the
+  suite shares a local-offset helper; the model already
+  accepts a caller-supplied offset (`set_clock_from_unix`),
+  and DST rules are the caller's job.
 
 See `docs/NOTIFICATIONS.md` for the full design.

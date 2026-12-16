@@ -33,6 +33,14 @@
 //! - Restore is plan-first: [`plan_restore`] classifies every file
 //!   against the target (copy / overwrite / skip / keep-both / fail)
 //!   before [`execute_restore`] touches anything.
+//! - Integrity is deep, not manifest-deep: [`verify_snapshot`] also
+//!   flags files present on disk but absent from the manifest, and
+//!   [`integrity`] checks the parent chain across snapshots and
+//!   plans repairs from hash-verified donor snapshots. Note the
+//!   honest limit: a manifest has no signature, so someone who can
+//!   rewrite both a file and its manifest entry defeats local
+//!   verification; this catches corruption and partial tampering,
+//!   not a fully privileged attacker.
 //!
 //! Scheduling here is a model ([`Schedule::next_after`]), not a
 //! daemon: nothing runs in the background yet. That integration
@@ -48,6 +56,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use foundation::crypto::Sha256;
 
 pub mod agent;
+pub mod integrity;
 
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_NAME: &str = "manifest.txt";
@@ -427,6 +436,10 @@ impl SnapshotManifest {
     }
 
     pub fn from_text(text: &str) -> Result<Self> {
+        // Singleton records seen so far; a second header/snapshot/job/
+        // created/parent line means a hand-edited or spliced manifest,
+        // and silently taking the last one would hide that.
+        let mut seen_singletons: Vec<&str> = Vec::new();
         let mut m = SnapshotManifest {
             version: 0,
             snapshot_id: String::new(),
@@ -444,6 +457,15 @@ impl SnapshotManifest {
             let parts: Vec<&str> = line.split('\t').collect();
             let bad =
                 |what: &str| BackupError::Invalid(format!("manifest line {}: {what}", lineno + 1));
+            if matches!(
+                parts[0],
+                "crabby-backup-manifest" | "snapshot" | "job" | "created" | "parent"
+            ) {
+                if seen_singletons.contains(&parts[0]) {
+                    return Err(bad(&format!("duplicate {} record", parts[0])));
+                }
+                seen_singletons.push(parts[0]);
+            }
             match parts[0] {
                 "crabby-backup-manifest" => {
                     m.version = parts
@@ -480,17 +502,23 @@ impl SnapshotManifest {
                     }
                     let rel_path = unescape(parts[1]);
                     check_rel_path(&rel_path)?;
+                    if !is_sha256_hex(parts[4]) {
+                        return Err(bad("sha256 is not 64 hex digits"));
+                    }
+                    if m.files.iter().any(|f| f.rel_path == rel_path) {
+                        return Err(bad(&format!("duplicate file record {rel_path:?}")));
+                    }
                     m.files.push(FileEntry {
                         rel_path,
                         size: parts[2].parse().map_err(|_| bad("bad size"))?,
                         modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
-                        sha256_hex: parts[4].to_string(),
+                        sha256_hex: parts[4].to_ascii_lowercase(),
                     });
                 }
                 other => return Err(bad(&format!("unknown record {other:?}"))),
             }
         }
-        if m.version == 0 || m.snapshot_id.is_empty() {
+        if m.version == 0 || m.snapshot_id.is_empty() || m.job_id.is_empty() {
             return invalid("manifest is missing its header");
         }
         m.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -511,6 +539,13 @@ pub fn check_rel_path(rel: &str) -> Result<()> {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
     Ok(())
+}
+
+/// Exactly 64 hex digits (either case; writers emit lowercase and
+/// the parser normalizes). Anything else in a manifest or a
+/// quarantine record is corruption or hand-editing, not a hash.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn escape(s: &str) -> String {
@@ -1005,27 +1040,35 @@ pub struct VerifyReport {
     pub ok: usize,
     pub missing: Vec<String>,
     pub corrupt: Vec<String>,
+    /// Files (or symlinks) present under `files/` that the manifest
+    /// does not list. A snapshot is supposed to be immutable and
+    /// exactly its manifest, so unlisted content is tampering, a
+    /// half-finished manual edit, or disk-level confusion — never
+    /// silently ignored, and never auto-deleted by verification.
+    pub extra: Vec<String>,
 }
 
 impl VerifyReport {
     pub fn is_healthy(&self) -> bool {
-        self.missing.is_empty() && self.corrupt.is_empty()
+        self.missing.is_empty() && self.corrupt.is_empty() && self.extra.is_empty()
     }
     pub fn summary(&self) -> String {
         if self.is_healthy() {
             format!("{} files verified OK", self.ok)
         } else {
             format!(
-                "{} ok, {} missing, {} corrupt",
+                "{} ok, {} missing, {} corrupt, {} unlisted",
                 self.ok,
                 self.missing.len(),
-                self.corrupt.len()
+                self.corrupt.len(),
+                self.extra.len()
             )
         }
     }
 }
 
-/// Re-hash every file in a snapshot and compare with its manifest.
+/// Re-hash every file in a snapshot and compare with its manifest,
+/// and walk `files/` for content the manifest does not list.
 pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
         BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
@@ -1054,7 +1097,55 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
             Err(_) => report.corrupt.push(f.rel_path.clone()),
         }
     }
+    let listed: std::collections::BTreeSet<&str> =
+        manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+    let mut on_disk = Vec::new();
+    collect_snapshot_files(&snapshot_dir.join("files"), "", &mut on_disk, &mut report);
+    on_disk.sort();
+    report.extra = on_disk
+        .into_iter()
+        .filter(|rel| !listed.contains(rel.as_str()))
+        .collect();
     Ok(report)
+}
+
+/// Recursive listing of `files/` as POSIX rel-paths. Symlinks are
+/// reported as entries and never followed; an unreadable directory
+/// is recorded as corrupt (its contents cannot be vouched for)
+/// rather than silently skipped.
+fn collect_snapshot_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<String>,
+    report: &mut VerifyReport,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => return,
+        Err(_) => {
+            if !prefix.is_empty() {
+                report.corrupt.push(prefix.to_string());
+            }
+            return;
+        }
+    };
+    let mut names: Vec<_> = entries.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    for entry in names {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match fs::symlink_metadata(entry.path()) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                collect_snapshot_files(&entry.path(), &rel, out, report)
+            }
+            Ok(_) => out.push(rel),
+            Err(_) => report.corrupt.push(rel),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- restore

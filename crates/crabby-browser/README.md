@@ -58,11 +58,35 @@ Real today:
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
-- Privacy settings model (tracking protection levels, third-party
-  cookies, Do Not Track, HTTPS-only, clear-on-exit, search
-  engine) with config-string roundtrip, and clear-data with a
-  counted report. Cookie/cache stores are modeled counters until
-  the engine owns real ones.
+- **Cookies + HTTP cache** (`src/netstate.rs`, pure Rust, no new
+  dependencies): real cookie jar (Domain/Path scoping, Secure,
+  HttpOnly, SameSite Strict/Lax/None with Lax-by-default,
+  `__Secure-`/`__Host-` prefixes, Max-Age/Expires with a 400-day
+  cap, per-domain and total caps, third-party blocking enforced
+  from the privacy setting, `document.cookie` on the same jar)
+  and a real HTTP cache (Cache-Control max-age/no-store/no-cache/
+  must-revalidate, Expires, Last-Modified heuristic freshness,
+  ETag/Last-Modified revalidation with 304 reuse, Vary handling,
+  Set-Cookie never stored or replayed, LRU eviction to a 64 MiB
+  cap). Persistence is opt-in: `open_net_state(dir)` stores
+  `cookies.txt` plus hash-named cache entries under that
+  directory with containment checks; the default state is
+  in-memory only and nothing is written to disk silently.
+- **Forms** (`src/forms.rs`): forms and controls collected from
+  the DOM in document order (text-like/hidden/checkbox/radio/
+  submit/textarea/select/button), HTML successful-controls rules
+  (disabled, unnamed, unchecked, non-submitter buttons excluded;
+  fieldset[disabled] with the first-legend exception), editable
+  values, required/email/url/number validation, and real
+  submission: GET mutates the action query, POST encodes
+  urlencoded / text/plain / multipart, through the engine fetch
+  with cookies, cache invalidation, and redirect method
+  rewriting (303 and 301/302 turn POST into GET, 307/308 keep
+  the body). File/image inputs are labeled and not submitted.
+- Privacy settings (tracking protection levels, third-party
+  cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
+  search engine) with config-string roundtrip, and clear-data
+  with a counted report that empties the real jar/cache.
 - Internal pages: start, history, bookmarks, downloads,
   settings, about; menu, find bar, clear-data dialog, reader.
 
@@ -71,9 +95,11 @@ subset, not a full engine (no classes/modules/regex/async; see
 `JS_ARCHITECTURE.md`); images/fonts are not fetched (images show
 as alt-text placeholders); no flex/grid/floats/positioning or
 pseudo/attribute selectors (such rules are dropped, content
-still flows as blocks); forms cannot be submitted; no
-cookies/cache (back/forward and tab switches refetch or ask for
-Reload); fetch and script execution are synchronous; charsets
+still flows as blocks); form controls are modeled and
+submittable through the backend but not yet rendered as editable
+widgets in the shell; same-site checks use the last two host
+labels (no Public Suffix List yet, stricter not looser); fetch
+and script execution are synchronous; charsets
 beyond UTF-8/windows-1252 decode lossy. Heavy JS sites may
 render partially -- use Reader view. This is a growing slice,
 not a general-purpose browser engine yet.
@@ -98,6 +124,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 ## Layout
 
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
+- `src/netstate.rs` -- cookie jar + HTTP cache.
+- `src/forms.rs` -- form model, encoding, submission.
 - `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
 - `src/gzip.rs` -- own DEFLATE inflate, gzip/zlib wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).

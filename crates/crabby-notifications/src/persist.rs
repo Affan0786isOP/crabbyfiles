@@ -11,6 +11,7 @@ use crate::model::{
     AppPermission, Center, CloseReason, FocusMode, HistoryEntry, Notification, NotificationAction,
     QuietHours, Source, Urgency,
 };
+use crate::schedule::{days_tag, parse_days, FocusSchedule, ScheduleSet};
 
 const HEADER: &str = "crabby-notifications 1";
 
@@ -89,6 +90,20 @@ pub fn serialize(center: &Center) -> String {
         center.quiet_hours.end_min,
         u8::from(center.quiet_hours.enabled)
     ));
+    // Focus schedules: `schedule` lines after `focus`. Older
+    // stores have none; older binaries skip the unknown line
+    // kind, so the format stays backward/forward compatible.
+    for s in center.schedules.schedules() {
+        out.push_str(&format!(
+            "schedule\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            esc(&s.name),
+            s.mode.tag(),
+            days_tag(s.days),
+            s.start_min,
+            s.end_min,
+            u8::from(s.enabled)
+        ));
+    }
     for p in &center.permissions {
         out.push_str(&format!(
             "app\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -156,6 +171,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut permissions = Vec::new();
     let mut focus = FocusMode::Off;
     let mut quiet = QuietHours::default();
+    let mut schedules = ScheduleSet::new();
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first().copied() {
@@ -166,6 +182,24 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     end_min: f[3].parse().unwrap_or(7 * 60),
                     enabled: f[4] == "1",
                 };
+            }
+            Some("schedule") if f.len() >= 7 => {
+                // Invalid rows (bad mode/days/times, duplicate
+                // name, over cap) are skipped, never fatal,
+                // like every other malformed line.
+                let parsed = (|| {
+                    let mode = FocusMode::parse(f[2])?;
+                    let days = parse_days(f[3])?;
+                    let start: u16 = f[4].parse().ok()?;
+                    let end: u16 = f[5].parse().ok()?;
+                    let mut schedule =
+                        FocusSchedule::new(unesc(f[1]), mode, days, start, end).ok()?;
+                    schedule.enabled = f[6] == "1";
+                    Some(schedule)
+                })();
+                if let Some(schedule) = parsed {
+                    let _ = schedules.add(schedule);
+                }
             }
             Some("app") if f.len() >= 7 => permissions.push(AppPermission {
                 app_id: unesc(f[1]),
@@ -226,6 +260,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     }
     let mut center = Center::default();
     center.restore(items, history, permissions, focus, quiet);
+    center.schedules = schedules;
     Ok(center)
 }
 
@@ -272,6 +307,34 @@ mod tests {
             .unwrap();
         assert_eq!(with_actions.urgency, Urgency::Critical);
         assert_eq!(with_actions.actions.len(), 2);
+    }
+
+    #[test]
+    fn schedules_roundtrip_and_bad_rows_skipped() {
+        let mut c = Center::default();
+        c.schedules
+            .add(crate::schedule::FocusSchedule::work_focus())
+            .unwrap();
+        let mut night = crate::schedule::FocusSchedule::weeknight_dnd();
+        night.enabled = false;
+        c.schedules.add(night).unwrap();
+        let back = deserialize(&serialize(&c)).unwrap();
+        assert_eq!(back.schedules.schedules(), c.schedules.schedules());
+        assert!(!back.schedules.schedules()[1].enabled);
+        // Hand-edited garbage rows are skipped; the valid one loads.
+        let text = format!(
+            "{HEADER}\nschedule\tBad\toff\tmon\t60\t120\t1\n\
+             schedule\tBad2\tfocus\tfunday\t60\t120\t1\n\
+             schedule\tBad3\tfocus\tmon\t120\t120\t1\n\
+             schedule\tGood\tdnd\tmon-fri\t1320\t420\t1\n\
+             schedule\tgood\tdnd\tmon\t60\t120\t1\n"
+        );
+        let back = deserialize(&text).unwrap();
+        assert_eq!(back.schedules.len(), 1);
+        assert_eq!(back.schedules.schedules()[0].name, "Good");
+        // A pre-schedule store (no schedule lines) still loads.
+        let old = format!("{HEADER}\nfocus\toff\t1320\t420\t0\n");
+        assert!(deserialize(&old).unwrap().schedules.is_empty());
     }
 
     #[test]

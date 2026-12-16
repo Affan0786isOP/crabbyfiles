@@ -21,7 +21,8 @@
 //! fetched or rendered. There is deliberately no
 //! start-download verb (that would fake a transfer), no
 //! bookmark import (bulk state replacement), and no way to
-//! read cookie/cache contents (modeled counters only).
+//! read cookie/cache contents (counts only, from the real
+//! engine jar/cache; values are never exposed).
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
@@ -681,6 +682,18 @@ impl AgentApi {
         now: i64,
     ) -> Result<ClearReport, String> {
         self.gate_destructive("clear_data", confirmed, now)?;
+        // Counts come from the real engine jar/cache, and the
+        // clear empties them, not just the counters.
+        self.stores = DataStores {
+            cookie_count: crate::engine::cookie_count(),
+            cache_bytes: crate::engine::cache_bytes(),
+        };
+        if selection.cookies {
+            crate::engine::clear_cookies();
+        }
+        if selection.cache {
+            crate::engine::clear_cache();
+        }
         let report = apply_clear(
             selection,
             &mut self.history,

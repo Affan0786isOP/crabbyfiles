@@ -1,6 +1,7 @@
 //! Crabby Notes core: note model, notebooks/tags/pin/archive/trash,
 //! a markdown-subset parser producing structured blocks, checklist
-//! state, attachment metadata, full-text search, local persistence,
+//! state, attachment metadata, revision history (auto-snapshot per
+//! edit session, restore, line diff), full-text search, local persistence,
 //! markdown import/export, and a semantic agent facade (`agent`:
 //! permissions, confirmation, audit; bodies behind their own grant).
 //!
@@ -20,7 +21,10 @@ pub use agent::{
     NoteSummary, SearchHit as AgentSearchHit,
 };
 pub use markdown::{parse_inline, parse_markdown, Block, Span};
-pub use model::{demo_store, Attachment, Id, Note, Notebook, Store, View};
+pub use model::{
+    demo_store, diff_bodies, Attachment, Id, Note, NoteRevision, Notebook, RevisionDiff, Store,
+    View, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
+};
 pub use persist::{
     deserialize_store, export_all_markdown, export_note_markdown, import_into, import_markdown_dir,
     load_store, parse_imported_markdown, save_store, serialize_store, slugify, ImportedNote,

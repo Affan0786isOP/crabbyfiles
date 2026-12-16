@@ -13,6 +13,9 @@ new dependencies). Container/codec work is reused read-only from
   tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta), RAR5
   stored entries (compressed RAR entries list only). Contents
   table with size, packed size, ratio, method, protection state.
+  ZIP entries carry their central-directory DOS timestamp as
+  `modified_unix` (UTC-naive, like other tools display) and the
+  model can sort newest-first (`SortKey::ModifiedDesc`).
 - Extract all / extract selected, with preflight path-slip
   protection: `..`, absolute paths, drive letters, and link entries
   abort the whole extraction before anything is written.

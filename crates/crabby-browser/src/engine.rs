@@ -25,9 +25,17 @@
 //! inflate in [`crate::gzip`]. JavaScript runs in the own subset
 //! interpreter in [`crate::js`].
 //!
+//! Cookies and the HTTP cache live in [`crate::netstate`] and are
+//! wired into fetch: `Set-Cookie` is stored (including on
+//! redirects), matching cookies are sent, fresh cache entries are
+//! served without a network round trip and stale ones revalidate
+//! with ETag/Last-Modified. Forms ([`crate::forms`]) submit real
+//! GET/POST requests through the same path.
+//!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
 //! images/fonts are not fetched, no flex/grid/floats/positioning,
-//! no forms submission, no cookies/cache, synchronous fetch.
+//! synchronous fetch, form controls are modeled but not yet
+//! rendered as editable widgets by the shell.
 //! Nothing here uses a webview, C library, or external crate.
 
 use std::fmt;
@@ -330,7 +338,7 @@ impl Document {
                         failed += 1;
                         continue;
                     }
-                    match fetch_subresource(&url) {
+                    match fetch_subresource_from(&url, &self.source_url.clone()) {
                         Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
                             sheets.push(parse_css(&fetched.body));
                             loaded += 1;
@@ -720,7 +728,10 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         ));
     }
     if root.count_tag("form") > 0 {
-        notes.push("forms are shown but cannot be submitted yet".into());
+        notes.push(
+            "form controls are modeled for submission; editable form widgets are not rendered yet"
+                .into(),
+        );
     }
     Document {
         root,
@@ -2254,6 +2265,8 @@ pub struct Fetched {
     pub body: String,
     pub is_html: bool,
     pub truncated: bool,
+    /// Served from the HTTP cache (fresh, or revalidated by 304).
+    pub from_cache: bool,
 }
 
 #[derive(Debug)]
@@ -2293,29 +2306,204 @@ enum FetchKind {
     Subresource,
 }
 
+/// Process-wide cookie jar + HTTP cache. In-memory by default;
+/// the shell may call [`open_net_state`] to persist under a
+/// profile directory. Nothing touches disk before that.
+fn net_state() -> &'static std::sync::Mutex<crate::netstate::NetState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<crate::netstate::NetState>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(crate::netstate::NetState::new()))
+}
+
+fn lock_net() -> std::sync::MutexGuard<'static, crate::netstate::NetState> {
+    net_state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Open persistent cookie/cache storage under `dir`
+/// (`cookies.txt` + `cache/`), replacing the in-memory state.
+pub fn open_net_state(dir: &std::path::Path) -> std::io::Result<()> {
+    let state = crate::netstate::NetState::open(dir)?;
+    *lock_net() = state;
+    Ok(())
+}
+
+pub fn set_block_third_party_cookies(block: bool) {
+    lock_net().block_third_party_cookies = block;
+}
+
+pub fn cookie_count() -> usize {
+    lock_net().cookies.len()
+}
+
+pub fn cache_bytes() -> u64 {
+    lock_net().cache.bytes()
+}
+
+pub fn clear_cookies() -> usize {
+    let mut state = lock_net();
+    let n = state.cookies.clear();
+    state.save_cookies();
+    n
+}
+
+pub fn clear_cache() -> u64 {
+    lock_net().cache.clear()
+}
+
+/// `document.cookie` getter for a document URL.
+pub fn document_cookie(url: &str) -> String {
+    lock_net()
+        .cookies
+        .document_cookie(url, crate::netstate::now_unix())
+}
+
+/// `document.cookie = "..."` write. HttpOnly is refused.
+pub fn set_document_cookie(url: &str, value: &str) -> bool {
+    let mut state = lock_net();
+    let stored = state
+        .cookies
+        .store_from_script(url, value, crate::netstate::now_unix());
+    if stored {
+        state.save_cookies();
+    }
+    stored
+}
+
+/// Who a request is for, for cookie SameSite/third-party rules.
+#[derive(Clone, Debug)]
+struct RequestContext {
+    top_level_host: Option<String>,
+    top_level_navigation: bool,
+}
+
+impl RequestContext {
+    fn navigation() -> Self {
+        RequestContext {
+            top_level_host: None,
+            top_level_navigation: true,
+        }
+    }
+    fn subresource(top_level_url: Option<&str>) -> Self {
+        RequestContext {
+            top_level_host: top_level_url
+                .and_then(|u| parse_absolute(u))
+                .map(|u| u.host),
+            top_level_navigation: false,
+        }
+    }
+}
+
+/// One HTTP request to send (form submissions carry a body).
+#[derive(Clone, Debug)]
+pub struct HttpRequest {
+    pub method: String,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub fn get() -> Self {
+        HttpRequest {
+            method: "GET".into(),
+            content_type: None,
+            body: Vec::new(),
+        }
+    }
+    pub fn post(content_type: &str, body: Vec<u8>) -> Self {
+        HttpRequest {
+            method: "POST".into(),
+            content_type: Some(content_type.to_string()),
+            body,
+        }
+    }
+    fn is_get(&self) -> bool {
+        self.method.eq_ignore_ascii_case("GET")
+    }
+}
+
 /// Fetch one document. Synchronous (labeled limit); callers run it
 /// on navigation. Supports file/data/http/https only.
 pub fn fetch(url: &str) -> FetchResult<Fetched> {
-    fetch_kind(url, FetchKind::Document)
+    fetch_kind(
+        url,
+        FetchKind::Document,
+        &HttpRequest::get(),
+        &RequestContext::navigation(),
+    )
+}
+
+/// Top-level navigation initiated from another page (link
+/// click): SameSite=Strict cookies are withheld cross-site,
+/// Lax cookies are sent on the GET, as in real browsers.
+pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
+    let ctx = RequestContext {
+        top_level_host: parse_absolute(initiator_url).map(|u| u.host),
+        top_level_navigation: true,
+    };
+    fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
+}
+
+/// Fetch a document with an explicit method/body (form POST).
+/// Only http/https carry a body; file/data refuse non-GET.
+pub fn fetch_request(url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
+    fetch_kind(
+        url,
+        FetchKind::Document,
+        request,
+        &RequestContext::navigation(),
+    )
 }
 
 /// Fetch a text subresource (external CSS/JS, JS `fetch()`).
 /// Same transports and caps as [`fetch`], but CSS/JS/JSON/plain
 /// text content types are accepted and binary is refused.
 pub fn fetch_subresource(url: &str) -> FetchResult<Fetched> {
-    fetch_kind(url, FetchKind::Subresource)
+    fetch_kind(
+        url,
+        FetchKind::Subresource,
+        &HttpRequest::get(),
+        &RequestContext::subresource(None),
+    )
 }
 
-fn fetch_kind(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
+/// Subresource fetch that knows its top-level document, so
+/// third-party cookie rules can apply.
+pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fetched> {
+    fetch_kind(
+        url,
+        FetchKind::Subresource,
+        &HttpRequest::get(),
+        &RequestContext::subresource(Some(top_level_url)),
+    )
+}
+
+fn fetch_kind(
+    url: &str,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("data:") {
+        if !request.is_get() {
+            return Err(FetchError::Unsupported(
+                "only GET can load a data: URL".into(),
+            ));
+        }
         return fetch_data(url, kind);
     }
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     match parsed.scheme.as_str() {
-        "file" => fetch_file(&parsed, kind),
-        "http" | "https" => fetch_http(&parsed.display(), 0, kind),
+        "file" => {
+            if !request.is_get() {
+                return Err(FetchError::Unsupported(
+                    "only GET can load a file: URL".into(),
+                ));
+            }
+            fetch_file(&parsed, kind)
+        }
+        "http" | "https" => fetch_http(&parsed.display(), kind, request, ctx),
         other => Err(FetchError::Unsupported(format!(
             "scheme {other}:// cannot be loaded by the engine yet"
         ))),
@@ -2368,6 +2556,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         body: decode_body(&bytes, charset_of(&meta_lower)),
         is_html,
         truncated: false,
+        from_cache: false,
     })
 }
 
@@ -2422,6 +2611,7 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             ),
             is_html: true,
             truncated: entries.len() > 500,
+            from_cache: false,
         });
     }
     let bytes = std::fs::read(&path).map_err(io_err)?;
@@ -2459,6 +2649,7 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
         body: decode_body(bytes, None),
         is_html: is_html && kind == FetchKind::Document,
         truncated,
+        from_cache: false,
     })
 }
 
@@ -2681,18 +2872,96 @@ fn proxy_tunnel(proxy: &Proxy, host: &str, port: u16) -> FetchResult<TcpStream> 
     Ok(stream)
 }
 
-fn fetch_http(url: &str, redirects: usize, kind: FetchKind) -> FetchResult<Fetched> {
+fn fetch_http(
+    url: &str,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
+) -> FetchResult<Fetched> {
     let scheme = url.split("://").next().unwrap_or("http");
     let host = parse_absolute(url).map(|u| u.host).unwrap_or_default();
     let proxy = proxy_from_env(scheme, &host);
-    fetch_http_via(url, redirects, proxy.as_ref(), kind)
+    fetch_http_via_ctx(url, 0, proxy.as_ref(), kind, request, ctx)
 }
 
+/// Test-facing wrapper (proxy tests): plain navigation GET.
+#[cfg(test)]
 fn fetch_http_via(
     url: &str,
     redirects: usize,
     proxy: Option<&Proxy>,
     kind: FetchKind,
+) -> FetchResult<Fetched> {
+    fetch_http_via_ctx(
+        url,
+        redirects,
+        proxy,
+        kind,
+        &HttpRequest::get(),
+        &RequestContext::navigation(),
+    )
+}
+
+/// Build a `Fetched` from response parts. `body` must already be
+/// content-encoding-decoded.
+fn fetched_from_parts(
+    url: &str,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    kind: FetchKind,
+    from_cache: bool,
+) -> FetchResult<Fetched> {
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let is_html = match mime {
+        "text/html" | "application/xhtml+xml" => kind == FetchKind::Document,
+        "text/plain" => false,
+        "" => kind == FetchKind::Document && sniff_html(body),
+        other
+            if kind == FetchKind::Subresource
+                && (other.starts_with("text/")
+                    || matches!(
+                        other,
+                        "application/javascript" | "application/ecmascript" | "application/json"
+                    )) =>
+        {
+            false
+        }
+        other => {
+            return Err(FetchError::Unsupported(format!(
+                "content type {other} cannot be rendered by the engine slice yet"
+            )))
+        }
+    };
+    let truncated = body.len() > MAX_BODY_BYTES;
+    let body_bytes = &body[..body.len().min(MAX_BODY_BYTES)];
+    Ok(Fetched {
+        final_url: url.to_string(),
+        status,
+        content_type: if mime.is_empty() {
+            "text/html".into()
+        } else {
+            mime.to_string()
+        },
+        body: decode_body(body_bytes, charset_of(&content_type)),
+        is_html,
+        truncated,
+        from_cache,
+    })
+}
+
+fn fetch_http_via_ctx(
+    url: &str,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+    request: &HttpRequest,
+    ctx: &RequestContext,
 ) -> FetchResult<Fetched> {
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
@@ -2701,6 +2970,29 @@ fn fetch_http_via(
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     let secure = parsed.scheme == "https";
     let port = parsed.port.unwrap_or(if secure { 443 } else { 80 });
+    let now = crate::netstate::now_unix();
+
+    // HTTP cache: fresh GET entries never touch the network;
+    // stale ones revalidate with their validators.
+    let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
+    if request.is_get() {
+        let lookup = lock_net().cache.lookup(url, now);
+        match lookup {
+            crate::netstate::CacheLookup::Fresh(entry) => {
+                return fetched_from_parts(
+                    url,
+                    entry.status,
+                    &entry.headers,
+                    &entry.body,
+                    kind,
+                    true,
+                );
+            }
+            crate::netstate::CacheLookup::Stale(entry) => stale_entry = Some(entry),
+            crate::netstate::CacheLookup::Miss => {}
+        }
+    }
+
     let mut path = parsed.path.clone();
     if let Some(q) = &parsed.query {
         path.push('?');
@@ -2727,12 +3019,43 @@ fn fetch_http_via(
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
     };
-    let request = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
+    let cookie_header = {
+        let state = lock_net();
+        let cookie_ctx = state.context(
+            ctx.top_level_host.clone(),
+            ctx.top_level_navigation,
+            request.is_get(),
+        );
+        state.cookies.cookie_header(url, &cookie_ctx, now)
+    };
+    let mut head = format!(
+        "{} {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
          User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n\
          Accept: {accept}\r\n\
-         Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
+         Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n",
+        request.method.to_ascii_uppercase()
     );
+    if let Some(cookie) = &cookie_header {
+        head.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if let Some(stale) = &stale_entry {
+        if let Some(etag) = &stale.etag {
+            head.push_str(&format!("If-None-Match: {etag}\r\n"));
+        }
+        if let Some(lm) = &stale.last_modified {
+            head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+        }
+    }
+    if !request.is_get() || !request.body.is_empty() {
+        if let Some(ct) = &request.content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n", request.body.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let mut wire = head.into_bytes();
+    wire.extend_from_slice(&request.body);
+
     let raw = if secure {
         // Existing foundation TLS 1.3 client: system roots,
         // hostname verification, ALPN http/1.1. No downgrade.
@@ -2749,7 +3072,7 @@ fn fetch_http_via(
             None => foundation::tls_client::TlsStream::connect(&parsed.host, port, &config)
                 .map_err(|e| FetchError::Tls(e.to_string()))?,
         };
-        stream.write_all(request.as_bytes()).map_err(io_err)?;
+        stream.write_all(&wire).map_err(io_err)?;
         read_capped(&mut stream)?
     } else {
         let (connect_host, connect_port) = match proxy {
@@ -2757,10 +3080,43 @@ fn fetch_http_via(
             None => (parsed.host.as_str(), port),
         };
         let mut stream = tcp_connect(connect_host, connect_port)?;
-        stream.write_all(request.as_bytes()).map_err(io_err)?;
+        stream.write_all(&wire).map_err(io_err)?;
         read_capped(&mut stream)?
     };
     let response = parse_http_response(&raw)?;
+
+    // Cookies are stored from every response, redirects included,
+    // before any status handling (a login 302 sets the session).
+    {
+        let mut state = lock_net();
+        let cookie_ctx = state.context(
+            ctx.top_level_host.clone(),
+            ctx.top_level_navigation,
+            request.is_get(),
+        );
+        let mut stored_any = false;
+        for (name, value) in &response.headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                stored_any |= state
+                    .cookies
+                    .store_from_header(url, value, &cookie_ctx, now);
+            }
+        }
+        if stored_any {
+            state.save_cookies();
+        }
+    }
+
+    if response.status == 304 {
+        if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
+            return fetched_from_parts(url, entry.status, &entry.headers, &entry.body, kind, true);
+        }
+        return Err(FetchError::Http {
+            status: 304,
+            reason: "Not Modified (no cached entry to reuse)".into(),
+        });
+    }
+
     if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
         if let Some(location) = response.header("location") {
             let next = resolve_url(url, location)
@@ -2770,7 +3126,16 @@ fn fetch_http_via(
                     "redirect to a blocked scheme was refused".into(),
                 ));
             }
-            return fetch_http_via(&next, redirects + 1, proxy, kind);
+            // 303 always becomes GET; 301/302 turn POST into GET
+            // (browser behavior); 307/308 preserve method + body.
+            let next_request = if response.status == 303
+                || (matches!(response.status, 301 | 302) && !request.is_get())
+            {
+                HttpRequest::get()
+            } else {
+                request.clone()
+            };
+            return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
         }
     }
     if !(200..300).contains(&response.status) {
@@ -2790,55 +3155,42 @@ fn fetch_http_via(
                     .map_err(FetchError::Unsupported)?;
         }
     }
-    let response = HttpResponse {
-        body: response_body,
-        ..response
-    };
-    let content_type = response
-        .header("content-type")
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = content_type.split(';').next().unwrap_or("").trim();
-    let is_html = match mime {
-        "text/html" | "application/xhtml+xml" => kind == FetchKind::Document,
-        "text/plain" => false,
-        "" => kind == FetchKind::Document && sniff_html(&response.body),
-        other
-            if kind == FetchKind::Subresource
-                && (other.starts_with("text/")
-                    || matches!(
-                        other,
-                        "application/javascript" | "application/ecmascript" | "application/json"
-                    )) =>
-        {
-            false
-        }
-        other => {
-            return Err(FetchError::Unsupported(format!(
-                "content type {other} cannot be rendered by the engine slice yet"
-            )))
-        }
-    };
-    let truncated = response.body.len() > MAX_BODY_BYTES;
-    let body_bytes = &response.body[..response.body.len().min(MAX_BODY_BYTES)];
-    Ok(Fetched {
-        final_url: url.to_string(),
-        status: response.status,
-        content_type: if mime.is_empty() {
-            "text/html".into()
-        } else {
-            mime.to_string()
-        },
-        body: decode_body(body_bytes, charset_of(&content_type)),
-        is_html,
-        truncated,
-    })
+    if request.is_get() {
+        // Store the decoded body; netstate strips Set-Cookie and
+        // Content-Encoding so a cache hit never replays either.
+        lock_net().cache.store(
+            url,
+            response.status,
+            &response.headers,
+            &response_body,
+            now,
+            false,
+        );
+    } else {
+        // Successful unsafe method invalidates the target URI
+        // (RFC 9111 4.4).
+        lock_net().cache.invalidate(url);
+    }
+    fetched_from_parts(
+        url,
+        response.status,
+        &response.headers,
+        &response_body,
+        kind,
+        false,
+    )
 }
 
 fn read_capped(stream: &mut dyn Read) -> FetchResult<Vec<u8>> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];
     loop {
+        // Stop as soon as the response is complete per its
+        // framing, instead of waiting for EOF: keep-alive servers
+        // may hold the socket open despite Connection: close.
+        if response_complete(&raw) {
+            break;
+        }
         let n = stream.read(&mut buf).map_err(io_err)?;
         if n == 0 {
             break;
@@ -2849,6 +3201,38 @@ fn read_capped(stream: &mut dyn Read) -> FetchResult<Vec<u8>> {
         }
     }
     Ok(raw)
+}
+
+/// Is `raw` a complete HTTP response (headers plus a body that
+/// satisfies Content-Length or the chunked terminator)?
+fn response_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body_len = raw.len() - (split + 4);
+    if head.contains("transfer-encoding:") && head.contains("chunked") {
+        // Terminal chunk, with or without trailers.
+        let body = &raw[split + 4..];
+        return body.ends_with(b"\r\n0\r\n\r\n")
+            || body.starts_with(b"0\r\n\r\n")
+            || body.windows(5).any(|w| w == b"\r\n0\r\n") && body.ends_with(b"\r\n\r\n");
+    }
+    for line in head.lines() {
+        if let Some(value) = line.strip_prefix("content-length:") {
+            if let Ok(len) = value.trim().parse::<usize>() {
+                return body_len >= len;
+            }
+        }
+    }
+    // No framing headers: only EOF completes the response,
+    // except bodyless statuses.
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    status == 204 || status == 304 || (100..200).contains(&status)
 }
 
 #[derive(Debug)]
@@ -3415,5 +3799,196 @@ mod tests {
             decode_body(&bytes, Some("windows-1252".into())),
             "caf\u{e9} \u{201c}x\u{201d}"
         );
+    }
+    /// Read one HTTP request (headers + Content-Length body).
+    fn read_request(stream: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= split + 4 + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[test]
+    fn cookies_stored_sent_and_cache_hit_against_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Request 1: /set plants a cookie and is cacheable.
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.contains("GET /set "), "{req}");
+            let body = "<html><body>planted</body></html>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Set-Cookie: crabby_sid=abc123; Path=/; HttpOnly\r\n\
+                         Cache-Control: max-age=60\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            // Request 2: /echo must carry the cookie. (The repeat
+            // /set fetch in between is a cache hit: no request.)
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.contains("GET /echo "), "{req}");
+            assert!(req.contains("Cookie: "), "{req}");
+            assert!(req.contains("crabby_sid=abc123"), "{req}");
+            let body = "<html><body>echo</body></html>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let first = fetch(&format!("http://127.0.0.1:{port}/set")).unwrap();
+        assert!(!first.from_cache);
+        let second = fetch(&format!("http://127.0.0.1:{port}/set")).unwrap();
+        assert!(second.from_cache, "fresh entry must not refetch");
+        assert!(second.body.contains("planted"));
+        let echo = fetch(&format!("http://127.0.0.1:{port}/echo")).unwrap();
+        assert!(echo.body.contains("echo"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cache_revalidates_with_etag_and_304() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let body = "<html><body>versioned</body></html>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Cache-Control: max-age=0\r\nETag: \"v42\"\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            // Revalidation: conditional request, 304 refresh.
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.contains("If-None-Match: \"v42\""), "{req}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\n\
+                      ETag: \"v42\"\r\nContent-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{port}/page");
+        assert!(!fetch(&url).unwrap().from_cache);
+        let revalidated = fetch(&url).unwrap();
+        assert!(revalidated.from_cache);
+        assert!(revalidated.body.contains("versioned"));
+        // Now fresh again: no third request reaches the server.
+        assert!(fetch(&url).unwrap().from_cache);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn form_post_then_303_redirect_with_cookie() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.starts_with("POST /login HTTP/1.1"), "{req}");
+            assert!(
+                req.contains("Content-Type: application/x-www-form-urlencoded"),
+                "{req}"
+            );
+            assert!(
+                req.contains("user=a%40example.com&pass=secret+word"),
+                "{req}"
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /home\r\n\
+                      Set-Cookie: crabby_session=xyz; Path=/; HttpOnly\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+            // 303 turns the follow-up into a GET carrying the
+            // session cookie set by the redirect response.
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.starts_with("GET /home HTTP/1.1"), "{req}");
+            assert!(req.contains("crabby_session=xyz"), "{req}");
+            let body = "<html><head><title>Home</title></head><body>Welcome</body></html>";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let html = format!(
+            "<form action=\"http://127.0.0.1:{port}/login\" method=\"post\">\
+             <input type=\"email\" name=\"user\">\
+             <input type=\"password\" name=\"pass\">\
+             <input type=\"submit\" value=\"Sign in\"></form>"
+        );
+        let doc = parse_html(&html, &format!("http://127.0.0.1:{port}/"));
+        let mut form = doc.forms().into_iter().next().unwrap();
+        assert!(form.set_value("user", "a@example.com"));
+        assert!(form.set_value("pass", "secret word"));
+        let fetched = crate::forms::submit_form(&form, None).unwrap();
+        assert_eq!(fetched.final_url, format!("http://127.0.0.1:{port}/home"));
+        assert!(fetched.body.contains("Welcome"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn document_cookie_roundtrip_through_js() {
+        let html = "<html><body><p id=\"out\">unset</p><script>\
+            document.cookie = 'crabby_js_pref=dark; Path=/';\
+            document.getElementById('out').textContent = document.cookie;\
+            </script></body></html>";
+        let mut doc = parse_html(html, "https://cookies.example.com/");
+        let report = crate::js::run_document_scripts(&mut doc);
+        assert_eq!(report.errors.len(), 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("crabby_js_pref=dark"),
+            "{}",
+            doc.plain_text()
+        );
+        assert!(document_cookie("https://cookies.example.com/").contains("crabby_js_pref=dark"));
     }
 }

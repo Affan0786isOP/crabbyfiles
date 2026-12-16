@@ -1,0 +1,594 @@
+//! Cross-snapshot integrity: parent-chain analysis and repair
+//! planning.
+//!
+//! [`verify_snapshot`] proves one snapshot matches its own manifest.
+//! This module answers the two questions that leaves open:
+//!
+//! 1. Does the *set* of snapshots form the chain the manifests claim?
+//!    ([`analyze_chain`] / [`verify_chain`]) — duplicate ids, a
+//!    manifest whose job or directory disagrees with where it lives,
+//!    parents that are missing, self-referential, younger than their
+//!    child, or not the previous snapshot, and the same content hash
+//!    recorded with two different sizes (impossible for real SHA-256
+//!    content, so at least one manifest is wrong).
+//! 2. When a snapshot is damaged, can it be repaired from its
+//!    siblings? ([`plan_repair`]) — for every missing/corrupt file,
+//!    find the newest other snapshot holding the same path with the
+//!    same hash, and *re-hash the donor file* before proposing it.
+//!    A donor whose bytes no longer match its own manifest is never
+//!    proposed. Files with no verified donor are reported
+//!    unrecoverable, not papered over.
+//!
+//! Planning only: nothing here writes. Executing a repair (copying
+//! donor bytes into a damaged snapshot) is deliberately not in this
+//! slice, so a plan can be shown to the user before anything mutates
+//! an "immutable" snapshot. Unlisted (`extra`) files are reported in
+//! the plan and never scheduled for deletion.
+//!
+//! Honest limit, same as the crate docs: manifests are unsigned. A
+//! writer who can rewrite a file *and* every manifest that lists it
+//! defeats local checks. This catches bit-rot, partial copies,
+//! interrupted prunes and single-file tampering — the failures that
+//! actually happen to local backups.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::{hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, Result, SnapshotInfo};
+
+// ---------------------------------------------------------------- chain
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainIssueKind {
+    /// Two snapshot directories claim the same snapshot id.
+    DuplicateId,
+    /// Manifest job id differs from the job being checked.
+    WrongJob,
+    /// Directory name differs from the manifest's snapshot id.
+    DirNameMismatch,
+    /// Parent id is not among the snapshots present. A warning for
+    /// the oldest snapshot (retention prunes a prefix, so its parent
+    /// legitimately being gone is expected); an issue anywhere else.
+    ParentMissing,
+    /// Parent is the snapshot itself.
+    ParentIsSelf,
+    /// Parent exists but is not the immediately preceding snapshot:
+    /// an intermediate snapshot was removed out of band (retention
+    /// only ever prunes a prefix, so it cannot explain a gap).
+    ParentNotPrevious,
+    /// Parent was created at or after its child.
+    ParentNotOlder,
+    /// A non-oldest snapshot records no parent at all.
+    NoParent,
+    /// Same SHA-256 recorded with two different sizes.
+    HashSizeConflict,
+}
+
+impl ChainIssueKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChainIssueKind::DuplicateId => "duplicate snapshot id",
+            ChainIssueKind::WrongJob => "manifest belongs to another job",
+            ChainIssueKind::DirNameMismatch => "directory name != manifest snapshot id",
+            ChainIssueKind::ParentMissing => "parent snapshot missing",
+            ChainIssueKind::ParentIsSelf => "snapshot is its own parent",
+            ChainIssueKind::ParentNotPrevious => "parent is not the previous snapshot",
+            ChainIssueKind::ParentNotOlder => "parent not older than child",
+            ChainIssueKind::NoParent => "no parent recorded",
+            ChainIssueKind::HashSizeConflict => "same hash, different sizes",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainIssue {
+    pub snapshot_id: String,
+    pub kind: ChainIssueKind,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainReport {
+    pub snapshots: usize,
+    /// Problems that mean the chain cannot be trusted as recorded.
+    pub issues: Vec<ChainIssue>,
+    /// Explainable anomalies (e.g. a pruned parent of the oldest
+    /// remaining snapshot). Surfaced, never hidden, not fatal.
+    pub warnings: Vec<ChainIssue>,
+    /// Sum of manifest file sizes across all snapshots.
+    pub logical_bytes: u64,
+    /// Sum over distinct content hashes (first size seen per hash).
+    /// Content-level accounting: it says what hard-linking *should*
+    /// save, not measured disk usage.
+    pub unique_content_bytes: u64,
+    pub distinct_contents: usize,
+}
+
+impl ChainReport {
+    pub fn is_sound(&self) -> bool {
+        self.issues.is_empty()
+    }
+    /// Bytes that exist in more than one snapshot (logical - unique).
+    pub fn duplicated_bytes(&self) -> u64 {
+        self.logical_bytes.saturating_sub(self.unique_content_bytes)
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} snapshots, {} issue(s), {} warning(s), {} logical / {} unique content",
+            self.snapshots,
+            self.issues.len(),
+            self.warnings.len(),
+            crate::human_bytes(self.logical_bytes),
+            crate::human_bytes(self.unique_content_bytes),
+        )
+    }
+}
+
+/// Pure chain analysis over snapshots in oldest-first order (the
+/// order [`list_snapshots`] returns). `expected_job_id` is checked
+/// against every manifest when given.
+pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) -> ChainReport {
+    let mut report = ChainReport {
+        snapshots: snapshots.len(),
+        ..Default::default()
+    };
+    let issue = |report: &mut ChainReport, id: &str, kind, detail: String| {
+        report.issues.push(ChainIssue {
+            snapshot_id: id.to_string(),
+            kind,
+            detail,
+        });
+    };
+
+    // id -> index (first occurrence wins; later ones are duplicates)
+    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, snap) in snapshots.iter().enumerate() {
+        if by_id.insert(snap.id.as_str(), i).is_some() {
+            issue(
+                &mut report,
+                &snap.id,
+                ChainIssueKind::DuplicateId,
+                format!("snapshot id {:?} appears more than once", snap.id),
+            );
+        }
+        if let Some(job) = expected_job_id {
+            if snap.manifest.job_id != job {
+                issue(
+                    &mut report,
+                    &snap.id,
+                    ChainIssueKind::WrongJob,
+                    format!("manifest job {:?}, expected {job:?}", snap.manifest.job_id),
+                );
+            }
+        }
+        if let Some(dir_name) = snap.dir.file_name().map(|n| n.to_string_lossy()) {
+            if dir_name != snap.manifest.snapshot_id {
+                issue(
+                    &mut report,
+                    &snap.id,
+                    ChainIssueKind::DirNameMismatch,
+                    format!(
+                        "directory {dir_name:?} holds manifest for {:?}",
+                        snap.manifest.snapshot_id
+                    ),
+                );
+            }
+        }
+    }
+
+    for (i, snap) in snapshots.iter().enumerate() {
+        match &snap.manifest.parent_id {
+            None => {
+                if i > 0 {
+                    issue(
+                        &mut report,
+                        &snap.id,
+                        ChainIssueKind::NoParent,
+                        "only the first snapshot may have no parent".into(),
+                    );
+                }
+            }
+            Some(parent) if parent == &snap.id => issue(
+                &mut report,
+                &snap.id,
+                ChainIssueKind::ParentIsSelf,
+                "parent_id equals its own snapshot id".into(),
+            ),
+            Some(parent) => match by_id.get(parent.as_str()) {
+                None => {
+                    let entry = ChainIssue {
+                        snapshot_id: snap.id.clone(),
+                        kind: ChainIssueKind::ParentMissing,
+                        detail: format!("parent {parent:?} is not present"),
+                    };
+                    if i == 0 {
+                        // Retention prunes a prefix: the oldest
+                        // remaining snapshot's parent being gone is
+                        // the normal post-prune state.
+                        report.warnings.push(entry);
+                    } else {
+                        report.issues.push(entry);
+                    }
+                }
+                Some(&pi) => {
+                    if pi + 1 != i {
+                        issue(
+                            &mut report,
+                            &snap.id,
+                            ChainIssueKind::ParentNotPrevious,
+                            format!(
+                                "parent {parent:?} is {} snapshot(s) back, not the previous one",
+                                i - pi
+                            ),
+                        );
+                    }
+                    if snapshots[pi].manifest.created_unix >= snap.manifest.created_unix {
+                        issue(
+                            &mut report,
+                            &snap.id,
+                            ChainIssueKind::ParentNotOlder,
+                            format!(
+                                "parent created {} >= child created {}",
+                                snapshots[pi].manifest.created_unix, snap.manifest.created_unix
+                            ),
+                        );
+                    }
+                }
+            },
+        }
+    }
+
+    // Content accounting + hash/size consistency.
+    let mut size_by_hash: BTreeMap<&str, u64> = BTreeMap::new();
+    for snap in snapshots {
+        for f in &snap.manifest.files {
+            report.logical_bytes += f.size;
+            match size_by_hash.get(f.sha256_hex.as_str()) {
+                None => {
+                    size_by_hash.insert(f.sha256_hex.as_str(), f.size);
+                }
+                Some(&known) if known != f.size => issue(
+                    &mut report,
+                    &snap.id,
+                    ChainIssueKind::HashSizeConflict,
+                    format!(
+                        "{}: hash {} recorded as both {known} and {} bytes",
+                        f.rel_path,
+                        &f.sha256_hex[..12.min(f.sha256_hex.len())],
+                        f.size
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+    }
+    report.distinct_contents = size_by_hash.len();
+    report.unique_content_bytes = size_by_hash.values().sum();
+    report
+}
+
+/// Chain analysis for a job's snapshots as they lie on disk.
+pub fn verify_chain(job: &BackupJob) -> ChainReport {
+    analyze_chain(&list_snapshots(job), Some(&job.id))
+}
+
+// ---------------------------------------------------------------- repair plan
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairAction {
+    pub rel_path: String,
+    pub expected_sha256: String,
+    pub size: u64,
+    /// Snapshot the verified donor bytes would come from.
+    pub donor_snapshot_id: String,
+    pub donor_path: PathBuf,
+    /// Where the bytes belong in the damaged snapshot.
+    pub target_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepairPlan {
+    pub snapshot_id: String,
+    /// Missing/corrupt files with a hash-verified donor, sorted by path.
+    pub actions: Vec<RepairAction>,
+    /// Missing/corrupt files no sibling can supply verified bytes for.
+    pub unrecoverable: Vec<String>,
+    /// Unlisted files found in the snapshot. Reported only; a repair
+    /// plan never deletes anything.
+    pub extra: Vec<String>,
+}
+
+impl RepairPlan {
+    pub fn is_fully_repairable(&self) -> bool {
+        self.unrecoverable.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{}: {} file(s) repairable from sibling snapshots, {} unrecoverable, {} unlisted",
+            self.snapshot_id,
+            self.actions.len(),
+            self.unrecoverable.len(),
+            self.extra.len()
+        )
+    }
+}
+
+/// Plan (never perform) repair of one snapshot of `job`.
+///
+/// Donors are searched newest-first among the job's other snapshots
+/// for the same rel-path with the same recorded hash and size, and a
+/// donor is only proposed after its bytes are re-hashed and match.
+/// That second check matters: hard-linked siblings share inodes, so
+/// corruption of a shared file corrupts every snapshot that links it
+/// — exactly the case where a manifest-only donor search would
+/// confidently propose rotten bytes.
+pub fn plan_repair(job: &BackupJob, snapshot_id: &str) -> Result<RepairPlan> {
+    let snapshots = list_snapshots(job);
+    let Some(target) = snapshots.iter().find(|s| s.id == snapshot_id) else {
+        return invalid(format!("no snapshot {snapshot_id:?} for job {:?}", job.id));
+    };
+    let verify = verify_snapshot(&target.dir)?;
+    let mut damaged: Vec<&str> = verify
+        .missing
+        .iter()
+        .chain(verify.corrupt.iter())
+        .map(|s| s.as_str())
+        .collect();
+    damaged.sort_unstable();
+    damaged.dedup();
+
+    let mut plan = RepairPlan {
+        snapshot_id: snapshot_id.to_string(),
+        extra: verify.extra.clone(),
+        ..Default::default()
+    };
+    for rel in damaged {
+        let Some(entry) = target.manifest.get(rel) else {
+            // Corrupt entry with no manifest record (e.g. unreadable
+            // directory): nothing authoritative to repair toward.
+            plan.unrecoverable.push(rel.to_string());
+            continue;
+        };
+        let mut donor: Option<RepairAction> = None;
+        for sibling in snapshots.iter().rev() {
+            if sibling.id == snapshot_id {
+                continue;
+            }
+            let Some(candidate) = sibling.manifest.get(rel) else {
+                continue;
+            };
+            if candidate.sha256_hex != entry.sha256_hex || candidate.size != entry.size {
+                continue;
+            }
+            let donor_path = sibling.dir.join("files").join(rel);
+            if fs::symlink_metadata(&donor_path)
+                .map(|m| m.file_type().is_symlink() || !m.is_file())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            match hash_file(&donor_path) {
+                Ok((size, hash)) if size == entry.size && hash == entry.sha256_hex => {
+                    donor = Some(RepairAction {
+                        rel_path: rel.to_string(),
+                        expected_sha256: entry.sha256_hex.clone(),
+                        size: entry.size,
+                        donor_snapshot_id: sibling.id.clone(),
+                        donor_path,
+                        target_path: target.dir.join("files").join(rel),
+                    });
+                    break;
+                }
+                // Manifest agrees but bytes do not: rotten donor,
+                // keep looking at older siblings.
+                _ => continue,
+            }
+        }
+        match donor {
+            Some(action) => plan.actions.push(action),
+            None => plan.unrecoverable.push(rel.to_string()),
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{run_backup, FileEntry, SnapshotManifest, MANIFEST_VERSION};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-integrity-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn snap(id: &str, created: u64, parent: Option<&str>, files: Vec<FileEntry>) -> SnapshotInfo {
+        SnapshotInfo {
+            id: id.into(),
+            dir: PathBuf::from(format!("/backups/job/snapshots/{id}")),
+            manifest: SnapshotManifest {
+                version: MANIFEST_VERSION,
+                snapshot_id: id.into(),
+                job_id: "job".into(),
+                job_name: "Job".into(),
+                created_unix: created,
+                parent_id: parent.map(str::to_string),
+                sources: vec!["/src".into()],
+                files,
+            },
+        }
+    }
+
+    fn entry(rel: &str, size: u64, hash_byte: &str) -> FileEntry {
+        FileEntry {
+            rel_path: rel.into(),
+            size,
+            modified_unix: 1,
+            sha256_hex: hash_byte.repeat(32),
+        }
+    }
+
+    #[test]
+    fn sound_chain_and_content_accounting() {
+        let snaps = vec![
+            snap("s1", 100, None, vec![entry("0/a", 10, "aa")]),
+            snap(
+                "s2",
+                200,
+                Some("s1"),
+                vec![entry("0/a", 10, "aa"), entry("0/b", 5, "bb")],
+            ),
+        ];
+        let r = analyze_chain(&snaps, Some("job"));
+        assert!(r.is_sound(), "{:?}", r.issues);
+        assert!(r.warnings.is_empty());
+        assert_eq!(r.logical_bytes, 25);
+        assert_eq!(r.unique_content_bytes, 15);
+        assert_eq!(r.duplicated_bytes(), 10);
+        assert_eq!(r.distinct_contents, 2);
+    }
+
+    #[test]
+    fn pruned_parent_of_oldest_is_warning_not_issue() {
+        let snaps = vec![
+            snap("s2", 200, Some("s1-pruned"), vec![]),
+            snap("s3", 300, Some("s2"), vec![]),
+        ];
+        let r = analyze_chain(&snaps, Some("job"));
+        assert!(r.is_sound(), "{:?}", r.issues);
+        assert_eq!(r.warnings.len(), 1);
+        assert_eq!(r.warnings[0].kind, ChainIssueKind::ParentMissing);
+    }
+
+    #[test]
+    fn chain_detects_gap_self_wrong_job_and_hash_conflict() {
+        let mut wrong = snap("s3", 300, Some("s1"), vec![entry("0/a", 99, "aa")]);
+        wrong.manifest.job_id = "other".into();
+        let snaps = vec![
+            snap("s1", 100, None, vec![entry("0/a", 10, "aa")]),
+            snap("s2", 200, Some("s2"), vec![]),
+            wrong,
+        ];
+        let r = analyze_chain(&snaps, Some("job"));
+        let kinds: Vec<_> = r.issues.iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&ChainIssueKind::ParentIsSelf), "{kinds:?}");
+        assert!(
+            kinds.contains(&ChainIssueKind::ParentNotPrevious),
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&ChainIssueKind::WrongJob), "{kinds:?}");
+        assert!(
+            kinds.contains(&ChainIssueKind::HashSizeConflict),
+            "{kinds:?}"
+        );
+        assert!(!r.is_sound());
+    }
+
+    #[test]
+    fn manifest_rejects_duplicates_and_bad_hashes() {
+        let base = snap("s1", 100, None, vec![entry("0/a", 10, "aa")]).manifest;
+        let text = base.to_text();
+        assert!(SnapshotManifest::from_text(&text).is_ok());
+        // duplicate file record
+        let file_line = text.lines().find(|l| l.starts_with("file\t")).unwrap();
+        let dup = format!("{text}{file_line}\n");
+        assert!(SnapshotManifest::from_text(&dup).is_err());
+        // malformed hash
+        let bad_hash = text.replace(&"aa".repeat(32), "not-a-hash");
+        assert!(SnapshotManifest::from_text(&bad_hash).is_err());
+        // duplicate singleton record (spliced manifest)
+        let dup_header = format!("{text}created\t999\n");
+        assert!(SnapshotManifest::from_text(&dup_header).is_err());
+        // uppercase hash is normalized, not rejected
+        let upper = text.replace(&"aa".repeat(32), &"AA".repeat(32));
+        let parsed = SnapshotManifest::from_text(&upper).unwrap();
+        assert_eq!(parsed.files[0].sha256_hex, "aa".repeat(32));
+    }
+
+    fn two_snapshot_job() -> (TempDir, BackupJob, String, String) {
+        let tmp = TempDir::new("repair");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "alpha").unwrap();
+        fs::write(src.join("b.txt"), "bravo").unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        let second = run_backup(&job, 1_765_086_400).unwrap();
+        (tmp, job, first.snapshot_id, second.snapshot_id)
+    }
+
+    #[test]
+    fn verify_flags_unlisted_files() {
+        let (_tmp, job, _first, second) = two_snapshot_job();
+        let dir = job.snapshots_dir().join(&second);
+        fs::write(dir.join("files/0-docs/stowaway.txt"), "not in manifest").unwrap();
+        let report = verify_snapshot(&dir).unwrap();
+        assert!(!report.is_healthy());
+        assert_eq!(report.extra, vec!["0-docs/stowaway.txt".to_string()]);
+        assert!(report.missing.is_empty() && report.corrupt.is_empty());
+        assert!(
+            report.summary().contains("1 unlisted"),
+            "{}",
+            report.summary()
+        );
+    }
+
+    #[test]
+    fn repair_plan_uses_verified_donor_and_reports_unrecoverable() {
+        let (_tmp, job, first, second) = two_snapshot_job();
+        let second_dir = job.snapshots_dir().join(&second);
+        // Damage the newest snapshot: delete a.txt there. Note the
+        // two snapshots hard-link unchanged files, so deleting the
+        // link leaves the donor inode intact in the first snapshot.
+        fs::remove_file(second_dir.join("files/0-docs/a.txt")).unwrap();
+        // Corrupt b.txt in BOTH snapshots by replacing each link
+        // with fresh bytes (breaking the hard link first), so no
+        // verified donor exists for it.
+        for id in [&first, &second] {
+            let p = job.snapshots_dir().join(id).join("files/0-docs/b.txt");
+            fs::remove_file(&p).unwrap();
+            fs::write(&p, "rotten").unwrap();
+        }
+        let plan = plan_repair(&job, &second).unwrap();
+        assert_eq!(plan.actions.len(), 1, "{}", plan.summary());
+        assert_eq!(plan.actions[0].rel_path, "0-docs/a.txt");
+        assert_eq!(plan.actions[0].donor_snapshot_id, first);
+        assert_eq!(plan.unrecoverable, vec!["0-docs/b.txt".to_string()]);
+        assert!(!plan.is_fully_repairable());
+        // Planning wrote nothing: the damaged file is still absent.
+        assert!(!second_dir.join("files/0-docs/a.txt").exists());
+        // Unknown snapshot is an error, not an empty plan.
+        assert!(plan_repair(&job, "nope").is_err());
+    }
+
+    #[test]
+    fn verify_chain_on_real_job() {
+        let (_tmp, job, _first, _second) = two_snapshot_job();
+        let r = verify_chain(&job);
+        assert!(r.is_sound(), "{:?}", r.issues);
+        assert_eq!(r.snapshots, 2);
+        assert!(r.duplicated_bytes() > 0, "unchanged files counted twice");
+    }
+}

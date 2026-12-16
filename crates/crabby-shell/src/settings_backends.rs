@@ -1,0 +1,1529 @@
+//! Real Linux backends behind Settings rows: plan/apply separated.
+//!
+//! Honesty contract (same as `settings`): a row may claim "applied"
+//! only when a backend here actually ran and succeeded. When the
+//! platform tool is absent or fails, the outcome is
+//! [`ApplyOutcome::StoredOnly`] with the reason, never a fake success.
+//!
+//! Safety rules:
+//! - Commands are argv arrays only. Nothing here builds a shell
+//!   string, and user-controlled values (desktop ids, output names,
+//!   modes, time zones) are validated before they enter an argv.
+//! - Writes are planned first ([`BackendPlan`]) and executed second
+//!   ([`execute_plan`]). Plans flagged `confirmation_required` refuse
+//!   to run unless the caller passes `confirmed = true` (the UI/agent
+//!   confirmation gate in `settings::confirmation_for`).
+//! - Reads are pure parsers over tool output / sysfs text, so tests
+//!   use fixtures and a [`MockRunner`] instead of real hardware.
+//! - No telemetry, no network access. `nmcli`/`rfkill`/`wpctl` etc.
+//!   are the platform's own interfaces, run locally with a timeout.
+//!
+//! Slices: audio volume/mute (wpctl -> pactl -> amixer), backlight
+//! brightness (sysfs), Wi-Fi/airplane/Bluetooth radios (nmcli ->
+//! rfkill), battery detail (power_supply sysfs + UPower text),
+//! display modes (xrandr / wlr-randr read, gated mode-set plan),
+//! default apps (xdg-mime), time zone / locale (timedatectl /
+//! localectl read, gated set-timezone plan).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// ---------- command runner (argv only, injectable for tests) ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            success: true,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+    pub fn fail(stderr: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+/// Runs one argv (program + args, never a shell). `Err` means the
+/// program could not be started at all (absent, not executable).
+pub trait CommandRunner {
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, String>;
+}
+
+/// Real runner: spawns argv directly, caps captured output, and
+/// kills the child after `timeout` so a hung tool cannot hang
+/// Settings. Stdout/stderr go to temp-free pipes via `output()`
+/// polling on a helper thread-free loop.
+pub struct SystemRunner {
+    pub timeout: Duration,
+}
+
+impl Default for SystemRunner {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_millis(1500),
+        }
+    }
+}
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, String> {
+        let (program, args) = argv.split_first().ok_or("empty argv")?;
+        let mut child = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{program}: {e}"))?;
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("{program}: timed out"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("{program}: {e}")),
+            }
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{program}: {e}"))?;
+        let cap = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(64 * 1024)]).into_owned();
+        Ok(CommandOutput {
+            success: out.status.success(),
+            stdout: cap(&out.stdout),
+            stderr: cap(&out.stderr),
+        })
+    }
+}
+
+/// Test runner: maps an exact argv (joined with spaces for fixture
+/// readability) to a canned result and records every call. Unmapped
+/// argv behaves like a missing tool.
+#[derive(Default)]
+pub struct MockRunner {
+    pub responses: std::collections::HashMap<String, Result<CommandOutput, String>>,
+    pub calls: std::cell::RefCell<Vec<Vec<String>>>,
+}
+
+impl MockRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn on(mut self, argv: &[&str], out: CommandOutput) -> Self {
+        self.responses.insert(argv.join(" "), Ok(out));
+        self
+    }
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.borrow().clone()
+    }
+}
+
+impl CommandRunner for MockRunner {
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        self.responses
+            .get(&argv.join(" "))
+            .cloned()
+            .unwrap_or_else(|| Err(format!("{}: not found (mock)", argv[0])))
+    }
+}
+
+/// Is `tool` an executable file in any of `dirs`? Pure PATH lookup;
+/// callers pass [`path_dirs`] in production and fixture dirs in tests.
+pub fn tool_in_dirs(tool: &str, dirs: &[PathBuf]) -> bool {
+    if tool.is_empty() || tool.contains('/') {
+        return false;
+    }
+    dirs.iter().any(|d| {
+        let p = d.join(tool);
+        p.is_file() && is_executable(&p)
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+#[cfg(not(unix))]
+fn is_executable(_p: &Path) -> bool {
+    true
+}
+
+pub fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default()
+}
+
+/// Which backend tools exist on this machine. Drives honest row
+/// descriptions ("applied via wpctl" vs "stored; no audio backend").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub wpctl: bool,
+    pub pactl: bool,
+    pub amixer: bool,
+    pub nmcli: bool,
+    pub rfkill: bool,
+    pub xrandr: bool,
+    pub wlr_randr: bool,
+    pub xdg_mime: bool,
+    pub timedatectl: bool,
+    pub localectl: bool,
+    pub upower: bool,
+    pub ip: bool,
+}
+
+impl Capabilities {
+    pub fn probe(dirs: &[PathBuf]) -> Self {
+        let has = |t: &str| tool_in_dirs(t, dirs);
+        Self {
+            wpctl: has("wpctl"),
+            pactl: has("pactl"),
+            amixer: has("amixer"),
+            nmcli: has("nmcli"),
+            rfkill: has("rfkill"),
+            xrandr: has("xrandr"),
+            wlr_randr: has("wlr-randr"),
+            xdg_mime: has("xdg-mime"),
+            timedatectl: has("timedatectl"),
+            localectl: has("localectl"),
+            upower: has("upower"),
+            ip: has("ip"),
+        }
+    }
+    pub fn audio_backend(&self) -> Option<&'static str> {
+        if self.wpctl {
+            Some("wpctl")
+        } else if self.pactl {
+            Some("pactl")
+        } else if self.amixer {
+            Some("amixer")
+        } else {
+            None
+        }
+    }
+    pub fn radio_backend(&self) -> Option<&'static str> {
+        if self.nmcli {
+            Some("nmcli")
+        } else if self.rfkill {
+            Some("rfkill")
+        } else {
+            None
+        }
+    }
+}
+
+// ---------- plan / apply ----------
+
+/// One planned backend write: ordered alternatives (each a sequence
+/// of argv steps that must all succeed), tried until one alternative
+/// fully succeeds. Planning never executes anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendPlan {
+    pub id: &'static str,
+    pub label: String,
+    /// (backend name, argv steps) in preference order.
+    pub alternatives: Vec<(&'static str, Vec<Vec<String>>)>,
+    pub confirmation_required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// A backend ran and every step exited successfully.
+    Applied { via: &'static str },
+    /// No backend could apply it; the preference is only stored.
+    StoredOnly { reason: String },
+    /// Refused: plan needs confirmation the caller did not give.
+    NeedsConfirmation,
+}
+
+impl ApplyOutcome {
+    pub fn applied(&self) -> bool {
+        matches!(self, ApplyOutcome::Applied { .. })
+    }
+    /// Honest status suffix, e.g. " (applied via wpctl)".
+    pub fn suffix(&self) -> String {
+        match self {
+            ApplyOutcome::Applied { via } => format!(" (applied via {via})"),
+            ApplyOutcome::StoredOnly { reason } => format!(" (stored; {reason})"),
+            ApplyOutcome::NeedsConfirmation => " (not applied; confirmation required)".into(),
+        }
+    }
+}
+
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+/// Execute a plan. Confirmation-gated plans refuse unconfirmed.
+/// Alternatives whose tool is absent (spawn error) or fails fall
+/// through to the next; only total failure yields `StoredOnly`.
+pub fn execute_plan(
+    runner: &dyn CommandRunner,
+    plan: &BackendPlan,
+    confirmed: bool,
+) -> ApplyOutcome {
+    if plan.confirmation_required && !confirmed {
+        return ApplyOutcome::NeedsConfirmation;
+    }
+    if plan.alternatives.is_empty() {
+        return ApplyOutcome::StoredOnly {
+            reason: "no backend available".into(),
+        };
+    }
+    let mut last_reason = String::new();
+    for (via, steps) in &plan.alternatives {
+        let mut ok = true;
+        for step in steps {
+            match runner.run(step) {
+                Ok(out) if out.success => {}
+                Ok(out) => {
+                    let msg = out.stderr.trim();
+                    last_reason = if msg.is_empty() {
+                        format!("{via} failed")
+                    } else {
+                        format!("{via}: {}", msg.lines().next().unwrap_or(msg))
+                    };
+                    ok = false;
+                    break;
+                }
+                Err(e) => {
+                    last_reason = format!("{via} unavailable ({e})");
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return ApplyOutcome::Applied { via };
+        }
+    }
+    ApplyOutcome::StoredOnly {
+        reason: if last_reason.is_empty() {
+            "backend unavailable".into()
+        } else {
+            last_reason
+        },
+    }
+}
+
+// ---------- audio: volume / mute ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioState {
+    pub pct: u8,
+    pub muted: bool,
+    pub backend: &'static str,
+}
+
+impl AudioState {
+    pub fn label(&self) -> String {
+        if self.muted {
+            format!("Muted ({}% via {})", self.pct, self.backend)
+        } else {
+            format!("{}% via {}", self.pct, self.backend)
+        }
+    }
+}
+
+/// `wpctl get-volume @DEFAULT_AUDIO_SINK@` -> "Volume: 0.60" or
+/// "Volume: 0.60 [MUTED]".
+pub fn parse_wpctl_volume(text: &str) -> Option<(u8, bool)> {
+    let muted = text.contains("[MUTED]");
+    let frac: f64 = text
+        .split_whitespace()
+        .find_map(|t| t.parse::<f64>().ok())?;
+    Some((((frac * 100.0).round()).clamp(0.0, 100.0) as u8, muted))
+}
+
+/// `pactl get-sink-volume @DEFAULT_SINK@` first "NN%" and
+/// `pactl get-sink-mute` "Mute: yes|no".
+pub fn parse_pactl_volume(volume_text: &str, mute_text: &str) -> Option<(u8, bool)> {
+    let pct = volume_text.split_whitespace().find_map(|t| {
+        t.trim_end_matches('%')
+            .parse::<i64>()
+            .ok()
+            .filter(|_| t.ends_with('%'))
+    })?;
+    let muted = mute_text.to_ascii_lowercase().contains("mute: yes");
+    Some((pct.clamp(0, 100) as u8, muted))
+}
+
+/// `amixer sget Master` -> "... [60%] [on]" / "[off]" when muted.
+pub fn parse_amixer_volume(text: &str) -> Option<(u8, bool)> {
+    let pct = text.split('[').find_map(|seg| {
+        let inner = seg.split(']').next()?;
+        inner.strip_suffix('%').and_then(|v| v.parse::<i64>().ok())
+    })?;
+    let muted = text.contains("[off]") && !text.contains("[on]");
+    Some((pct.clamp(0, 100) as u8, muted))
+}
+
+/// Read live volume/mute from the first backend that answers.
+pub fn read_audio_state(runner: &dyn CommandRunner, caps: &Capabilities) -> Option<AudioState> {
+    if caps.wpctl {
+        if let Ok(out) = runner.run(&argv(&["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])) {
+            if out.success {
+                if let Some((pct, muted)) = parse_wpctl_volume(&out.stdout) {
+                    return Some(AudioState {
+                        pct,
+                        muted,
+                        backend: "wpctl",
+                    });
+                }
+            }
+        }
+    }
+    if caps.pactl {
+        let vol = runner.run(&argv(&["pactl", "get-sink-volume", "@DEFAULT_SINK@"]));
+        let mute = runner.run(&argv(&["pactl", "get-sink-mute", "@DEFAULT_SINK@"]));
+        if let (Ok(v), Ok(m)) = (vol, mute) {
+            if v.success && m.success {
+                if let Some((pct, muted)) = parse_pactl_volume(&v.stdout, &m.stdout) {
+                    return Some(AudioState {
+                        pct,
+                        muted,
+                        backend: "pactl",
+                    });
+                }
+            }
+        }
+    }
+    if caps.amixer {
+        if let Ok(out) = runner.run(&argv(&["amixer", "sget", "Master"])) {
+            if out.success {
+                if let Some((pct, muted)) = parse_amixer_volume(&out.stdout) {
+                    return Some(AudioState {
+                        pct,
+                        muted,
+                        backend: "amixer",
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Volume+mute write plan. Only backends present in `caps` are
+/// planned, so an absent tool is an honest empty plan, not a spawn
+/// failure discovered later. Not confirmation-gated (routine,
+/// reversible, same as the existing UI steppers).
+pub fn plan_volume(caps: &Capabilities, pct: u8, muted: bool) -> BackendPlan {
+    let pct = pct.min(100);
+    let mut alternatives = Vec::new();
+    if caps.wpctl {
+        alternatives.push((
+            "wpctl",
+            vec![
+                argv(&[
+                    "wpctl",
+                    "set-mute",
+                    "@DEFAULT_AUDIO_SINK@",
+                    if muted { "1" } else { "0" },
+                ]),
+                argv(&[
+                    "wpctl",
+                    "set-volume",
+                    "@DEFAULT_AUDIO_SINK@",
+                    &format!("{pct}%"),
+                ]),
+            ],
+        ));
+    }
+    if caps.pactl {
+        alternatives.push((
+            "pactl",
+            vec![
+                argv(&[
+                    "pactl",
+                    "set-sink-mute",
+                    "@DEFAULT_SINK@",
+                    if muted { "1" } else { "0" },
+                ]),
+                argv(&[
+                    "pactl",
+                    "set-sink-volume",
+                    "@DEFAULT_SINK@",
+                    &format!("{pct}%"),
+                ]),
+            ],
+        ));
+    }
+    if caps.amixer {
+        alternatives.push((
+            "amixer",
+            vec![argv(&[
+                "amixer",
+                "sset",
+                "Master",
+                &format!("{pct}%"),
+                if muted { "mute" } else { "unmute" },
+            ])],
+        ));
+    }
+    BackendPlan {
+        id: "sound.volume",
+        label: if muted {
+            "Mute output".into()
+        } else {
+            format!("Volume {pct}%")
+        },
+        alternatives,
+        confirmation_required: false,
+    }
+}
+
+// ---------- brightness: backlight sysfs ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backlight {
+    pub device: String,
+    pub pct: u8,
+    pub raw: u64,
+    pub max: u64,
+    pub writable: bool,
+}
+
+fn read_u64(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// First backlight under `root` (production: `/sys/class/backlight`;
+/// tests: a fixture tree). Sorted for determinism.
+pub fn read_backlight(root: &Path) -> Option<Backlight> {
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        let dir = root.join(&name);
+        let (Some(raw), Some(max)) = (
+            read_u64(&dir.join("brightness")),
+            read_u64(&dir.join("max_brightness")),
+        ) else {
+            continue;
+        };
+        if max == 0 {
+            continue;
+        }
+        let pct = crate::settings::backlight_pct(raw, max)?;
+        // Writable probe without changing the value: open append.
+        let writable = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("brightness"))
+            .is_ok();
+        return Some(Backlight {
+            device: name,
+            pct,
+            raw,
+            max,
+            writable,
+        });
+    }
+    None
+}
+
+/// Raw sysfs value for `pct`. Never 0: a fully black panel can be
+/// unrecoverable without a second display, so 0% maps to the
+/// dimmest nonzero step (documented in the row description).
+pub fn brightness_raw(pct: u8, max: u64) -> u64 {
+    let v = (max as u128 * pct.min(100) as u128 + 50) / 100;
+    (v as u64).clamp(1, max.max(1))
+}
+
+/// Apply brightness under `root` and verify by reading back.
+/// `StoredOnly` when there is no device or the write is refused
+/// (common: sysfs backlight is root/video-group only).
+pub fn apply_brightness(root: &Path, pct: u8) -> ApplyOutcome {
+    let Some(bl) = read_backlight(root) else {
+        return ApplyOutcome::StoredOnly {
+            reason: "no backlight device".into(),
+        };
+    };
+    let want = brightness_raw(pct, bl.max);
+    let path = root.join(&bl.device).join("brightness");
+    match std::fs::write(&path, want.to_string()) {
+        Ok(()) => match read_u64(&path) {
+            Some(got) if got == want => ApplyOutcome::Applied { via: "backlight" },
+            // Some drivers quantize; accept any nonzero read-back
+            // within one percent step of the request.
+            Some(got) if got > 0 && got.abs_diff(want) <= (bl.max / 100).max(1) => {
+                ApplyOutcome::Applied { via: "backlight" }
+            }
+            _ => ApplyOutcome::StoredOnly {
+                reason: "backlight write did not take effect".into(),
+            },
+        },
+        Err(e) => ApplyOutcome::StoredOnly {
+            reason: format!("backlight not writable ({e})"),
+        },
+    }
+}
+
+// ---------- network radios ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RadioState {
+    pub wifi: Option<bool>,
+    pub wwan: Option<bool>,
+    pub bluetooth_soft_blocked: Option<bool>,
+    pub airplane: Option<bool>,
+}
+
+/// `nmcli radio` table:
+/// ```text
+/// WIFI-HW  WIFI     WWAN-HW  WWAN
+/// enabled  enabled  enabled  disabled
+/// ```
+/// Also accepts `nmcli -t radio` colon form when present.
+pub fn parse_nmcli_radio(text: &str) -> RadioState {
+    let mut st = RadioState::default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() >= 2 && lines[0].contains("WIFI") {
+        let heads: Vec<&str> = lines[0].split_whitespace().collect();
+        let vals: Vec<&str> = lines[1].split_whitespace().collect();
+        for (h, v) in heads.iter().zip(vals.iter()) {
+            let on = *v == "enabled";
+            match *h {
+                "WIFI" => st.wifi = Some(on),
+                "WWAN" => st.wwan = Some(on),
+                _ => {}
+            }
+        }
+    }
+    if let (Some(w), wwan) = (st.wifi, st.wwan) {
+        st.airplane = Some(!w && wwan != Some(true));
+    }
+    st
+}
+
+/// `rfkill list` blocks; reports whether any wlan/bluetooth device
+/// is soft-blocked (first match per type wins).
+pub fn parse_rfkill(text: &str) -> RadioState {
+    let mut st = RadioState::default();
+    let mut kind = "";
+    for line in text.lines() {
+        let l = line.trim();
+        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            kind = "wlan";
+        } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
+            kind = "bluetooth";
+        } else if let Some(v) = l.strip_prefix("Soft blocked:") {
+            let blocked = v.trim() == "yes";
+            match kind {
+                "wlan" if st.wifi.is_none() => st.wifi = Some(!blocked),
+                "bluetooth" if st.bluetooth_soft_blocked.is_none() => {
+                    st.bluetooth_soft_blocked = Some(blocked)
+                }
+                _ => {}
+            }
+        }
+    }
+    st
+}
+
+/// `ip -brief addr` -> (interface, state) pairs, loopback excluded.
+pub fn parse_ip_brief(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let name = f.next()?.split('@').next()?.to_string();
+            let state = f.next()?.to_string();
+            (name != "lo").then_some((name, state))
+        })
+        .collect()
+}
+
+pub fn read_radio_state(runner: &dyn CommandRunner, caps: &Capabilities) -> Option<RadioState> {
+    if caps.nmcli {
+        if let Ok(out) = runner.run(&argv(&["nmcli", "radio"])) {
+            if out.success {
+                let st = parse_nmcli_radio(&out.stdout);
+                if st.wifi.is_some() {
+                    return Some(st);
+                }
+            }
+        }
+    }
+    if caps.rfkill {
+        if let Ok(out) = runner.run(&argv(&["rfkill", "list"])) {
+            if out.success {
+                let st = parse_rfkill(&out.stdout);
+                if st.wifi.is_some() || st.bluetooth_soft_blocked.is_some() {
+                    return Some(st);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn radio_plan(
+    id: &'static str,
+    label: String,
+    caps: &Capabilities,
+    nmcli_args: &[&str],
+    rfkill_args: &[&str],
+) -> BackendPlan {
+    let mut alternatives = Vec::new();
+    if caps.nmcli {
+        alternatives.push(("nmcli", vec![argv(nmcli_args)]));
+    }
+    if caps.rfkill {
+        alternatives.push(("rfkill", vec![argv(rfkill_args)]));
+    }
+    BackendPlan {
+        id,
+        label,
+        alternatives,
+        // Radio toggles can drop connectivity: always confirm.
+        confirmation_required: true,
+    }
+}
+
+pub fn plan_wifi(caps: &Capabilities, on: bool) -> BackendPlan {
+    radio_plan(
+        "network.wifi",
+        format!("Wi-Fi {}", if on { "on" } else { "off" }),
+        caps,
+        &["nmcli", "radio", "wifi", if on { "on" } else { "off" }],
+        &["rfkill", if on { "unblock" } else { "block" }, "wlan"],
+    )
+}
+
+pub fn plan_airplane(caps: &Capabilities, on: bool) -> BackendPlan {
+    radio_plan(
+        "network.airplane",
+        format!("Airplane mode {}", if on { "on" } else { "off" }),
+        caps,
+        &["nmcli", "radio", "all", if on { "off" } else { "on" }],
+        &["rfkill", if on { "block" } else { "unblock" }, "all"],
+    )
+}
+
+pub fn plan_bluetooth(caps: &Capabilities, on: bool) -> BackendPlan {
+    radio_plan(
+        "bluetooth.enabled",
+        format!("Bluetooth {}", if on { "on" } else { "off" }),
+        caps,
+        &["nmcli", "radio", "bluetooth", if on { "on" } else { "off" }],
+        &["rfkill", if on { "unblock" } else { "block" }, "bluetooth"],
+    )
+}
+
+// ---------- power / battery ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatteryDetail {
+    pub name: String,
+    pub pct: Option<u8>,
+    pub status: String,
+    pub health_pct: Option<u8>,
+    pub cycle_count: Option<u64>,
+    pub ac_online: Option<bool>,
+}
+
+impl BatteryDetail {
+    pub fn label(&self) -> String {
+        let mut s = match self.pct {
+            Some(p) => format!("{}: {p}% ({})", self.name, self.status),
+            None => format!("{} ({})", self.name, self.status),
+        };
+        if let Some(h) = self.health_pct {
+            s.push_str(&format!(", health {h}%"));
+        }
+        if let Some(c) = self.cycle_count {
+            s.push_str(&format!(", {c} cycles"));
+        }
+        s
+    }
+}
+
+/// Detailed battery read from a power_supply root (fixture-friendly).
+/// Health = energy_full / energy_full_design (or charge_* pair).
+pub fn read_battery_detail(root: &Path) -> Option<BatteryDetail> {
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut detail: Option<BatteryDetail> = None;
+    let mut ac_online = None;
+    for name in names {
+        let dir = root.join(&name);
+        let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+        match kind.trim() {
+            "Battery" if detail.is_none() => {
+                let ratio = |full: &str, design: &str| -> Option<u8> {
+                    let (f, d) = (read_u64(&dir.join(full))?, read_u64(&dir.join(design))?);
+                    (d > 0).then(|| ((f as u128 * 100) / d as u128).min(100) as u8)
+                };
+                detail = Some(BatteryDetail {
+                    name: std::fs::read_to_string(dir.join("model_name"))
+                        .map(|m| m.trim().to_string())
+                        .ok()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| name.clone()),
+                    pct: read_u64(&dir.join("capacity")).map(|v| v.min(100) as u8),
+                    status: std::fs::read_to_string(dir.join("status"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| "Unknown".into()),
+                    health_pct: ratio("energy_full", "energy_full_design")
+                        .or_else(|| ratio("charge_full", "charge_full_design")),
+                    cycle_count: read_u64(&dir.join("cycle_count")).filter(|c| *c > 0),
+                    ac_online: None,
+                });
+            }
+            "Mains" => {
+                ac_online = read_u64(&dir.join("online")).map(|v| v != 0).or(ac_online);
+            }
+            _ => {}
+        }
+    }
+    if let Some(d) = &mut detail {
+        d.ac_online = ac_online;
+    }
+    detail
+}
+
+/// `upower -i /org/freedesktop/UPower/devices/battery_BAT0` text.
+pub fn parse_upower(text: &str) -> Option<BatteryDetail> {
+    let get = |key: &str| -> Option<String> {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == key).then(|| v.trim().to_string())
+        })
+    };
+    let pct = get("percentage")?
+        .trim_end_matches('%')
+        .parse::<f64>()
+        .ok()?;
+    Some(BatteryDetail {
+        name: get("model").unwrap_or_else(|| "Battery".into()),
+        pct: Some(pct.clamp(0.0, 100.0) as u8),
+        status: get("state").unwrap_or_else(|| "Unknown".into()),
+        health_pct: get("capacity")
+            .and_then(|v| v.trim_end_matches('%').parse::<f64>().ok())
+            .map(|v| v.clamp(0.0, 100.0) as u8),
+        cycle_count: None,
+        ac_online: None,
+    })
+}
+
+// ---------- display modes ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayOutput {
+    pub name: String,
+    pub connected: bool,
+    /// Current mode e.g. "1920x1080", when active.
+    pub current_mode: Option<String>,
+    pub current_refresh: Option<String>,
+    pub modes: Vec<String>,
+}
+
+impl DisplayOutput {
+    pub fn label(&self) -> String {
+        match (&self.current_mode, &self.current_refresh) {
+            (Some(m), Some(r)) => format!("{} {m}@{r}Hz", self.name),
+            (Some(m), None) => format!("{} {m}", self.name),
+            _ => format!(
+                "{} ({})",
+                self.name,
+                if self.connected {
+                    "connected, off"
+                } else {
+                    "disconnected"
+                }
+            ),
+        }
+    }
+}
+
+/// `xrandr --query`: output headers plus indented mode lines; the
+/// active refresh carries a `*`.
+pub fn parse_xrandr(text: &str) -> Vec<DisplayOutput> {
+    let mut out: Vec<DisplayOutput> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            let mut f = line.split_whitespace();
+            let (Some(name), Some(state)) = (f.next(), f.next()) else {
+                continue;
+            };
+            if state != "connected" && state != "disconnected" {
+                continue;
+            }
+            out.push(DisplayOutput {
+                name: name.to_string(),
+                connected: state == "connected",
+                current_mode: None,
+                current_refresh: None,
+                modes: Vec::new(),
+            });
+        } else if let Some(cur) = out.last_mut() {
+            let mut f = line.split_whitespace();
+            let Some(mode) = f.next() else { continue };
+            if !mode.contains('x') {
+                continue;
+            }
+            if !cur.modes.iter().any(|m| m == mode) {
+                cur.modes.push(mode.to_string());
+            }
+            for rate in f {
+                // Active rate is marked `60.00*`, preferred `60.00+`,
+                // both together `60.00*+`.
+                if rate.contains('*') {
+                    cur.current_mode = Some(mode.to_string());
+                    cur.current_refresh = Some(rate.trim_end_matches(['*', '+']).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `wlr-randr` output blocks with `Modes:` lines; current marked.
+pub fn parse_wlr_randr(text: &str) -> Vec<DisplayOutput> {
+    let mut out: Vec<DisplayOutput> = Vec::new();
+    let mut in_modes = false;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            let name = line.split_whitespace().next().unwrap_or("").to_string();
+            if !name.is_empty() {
+                out.push(DisplayOutput {
+                    name,
+                    connected: true,
+                    current_mode: None,
+                    current_refresh: None,
+                    modes: Vec::new(),
+                });
+                in_modes = false;
+            }
+            continue;
+        }
+        let l = line.trim();
+        if l.starts_with("Modes:") {
+            in_modes = true;
+            continue;
+        }
+        if l.contains(':') && !l.contains("Hz") {
+            in_modes = false;
+        }
+        if in_modes {
+            if let Some(cur) = out.last_mut() {
+                // "1920x1080 px, 60.000000 Hz (preferred, current)"
+                let mode = l.split_whitespace().next().unwrap_or("");
+                if mode.contains('x') {
+                    if !cur.modes.iter().any(|m| m == mode) {
+                        cur.modes.push(mode.to_string());
+                    }
+                    if l.contains("current") {
+                        cur.current_mode = Some(mode.to_string());
+                        cur.current_refresh = l
+                            .split(',')
+                            .nth(1)
+                            .and_then(|s| s.split_whitespace().next())
+                            .map(|r| {
+                                r.trim_end_matches("Hz")
+                                    .trim()
+                                    .trim_end_matches('0')
+                                    .trim_end_matches('.')
+                                    .to_string()
+                            });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read outputs: wlr-randr on Wayland, xrandr on X11. Caller gates
+/// on the session env so headless snapshots never spawn either.
+pub fn read_display_outputs(
+    runner: &dyn CommandRunner,
+    caps: &Capabilities,
+    wayland: bool,
+) -> Vec<DisplayOutput> {
+    if wayland && caps.wlr_randr {
+        if let Ok(out) = runner.run(&argv(&["wlr-randr"])) {
+            if out.success {
+                return parse_wlr_randr(&out.stdout);
+            }
+        }
+    }
+    if caps.xrandr {
+        if let Ok(out) = runner.run(&argv(&["xrandr", "--query"])) {
+            if out.success {
+                return parse_xrandr(&out.stdout);
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn valid_token(s: &str, extra: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// Mode-set plan (xrandr). Confirmation-gated: a bad mode can blank
+/// the screen. Output/mode/rate are strictly validated; the mode
+/// must be one the output actually advertised when `known` is given.
+pub fn plan_display_mode(
+    caps: &Capabilities,
+    output: &str,
+    mode: &str,
+    rate: Option<&str>,
+    known: Option<&DisplayOutput>,
+) -> Result<BackendPlan, String> {
+    if !valid_token(output, "-_") {
+        return Err(format!("invalid output name: {output}"));
+    }
+    let (w, h) = mode
+        .split_once('x')
+        .ok_or_else(|| format!("invalid mode: {mode}"))?;
+    if w.parse::<u32>().map(|v| v == 0).unwrap_or(true)
+        || h.parse::<u32>().map(|v| v == 0).unwrap_or(true)
+    {
+        return Err(format!("invalid mode: {mode}"));
+    }
+    if let Some(k) = known {
+        if k.name != output || !k.modes.iter().any(|m| m == mode) {
+            return Err(format!("{mode} is not an advertised mode of {output}"));
+        }
+    }
+    let mut steps = vec!["xrandr", "--output", output, "--mode", mode];
+    if let Some(r) = rate {
+        if r.parse::<f64>().map(|v| v <= 0.0).unwrap_or(true) {
+            return Err(format!("invalid refresh rate: {r}"));
+        }
+        steps.push("--rate");
+        steps.push(r);
+    }
+    Ok(BackendPlan {
+        id: "display.mode",
+        label: format!("{output} {mode}"),
+        alternatives: if caps.xrandr {
+            vec![("xrandr", vec![argv(&steps)])]
+        } else {
+            Vec::new()
+        },
+        confirmation_required: true,
+    })
+}
+
+// ---------- default apps (xdg-mime) ----------
+
+/// MIME types Crabby may set defaults for. Anything else is refused
+/// at plan time, so a stray id can never rewrite arbitrary handlers.
+pub const SETTABLE_MIMES: &[&str] = &[
+    "x-scheme-handler/http",
+    "x-scheme-handler/https",
+    "x-scheme-handler/mailto",
+    "inode/directory",
+    "text/plain",
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+];
+
+pub fn valid_desktop_id(id: &str) -> bool {
+    let stem = id.strip_suffix(".desktop").unwrap_or(id);
+    valid_token(stem, "-_.") && !stem.starts_with('.') && !stem.contains("..")
+}
+
+/// `xdg-mime query default <mime>` prints the desktop id or nothing.
+pub fn parse_xdg_mime_query(text: &str) -> Option<String> {
+    let v = text.trim();
+    (!v.is_empty() && valid_desktop_id(v)).then(|| v.to_string())
+}
+
+pub fn read_default_app(
+    runner: &dyn CommandRunner,
+    caps: &Capabilities,
+    mime: &str,
+) -> Option<String> {
+    if !caps.xdg_mime || !SETTABLE_MIMES.contains(&mime) {
+        return None;
+    }
+    let out = runner
+        .run(&argv(&["xdg-mime", "query", "default", mime]))
+        .ok()?;
+    out.success.then(|| parse_xdg_mime_query(&out.stdout))?
+}
+
+/// Default-app write plan via xdg-mime (which writes the user's
+/// mimeapps.list). Confirmation-gated, allowlisted MIME only.
+pub fn plan_default_app(
+    caps: &Capabilities,
+    mime: &str,
+    desktop_id: &str,
+) -> Result<BackendPlan, String> {
+    if !SETTABLE_MIMES.contains(&mime) {
+        return Err(format!("refusing to set default for {mime}"));
+    }
+    if !valid_desktop_id(desktop_id) {
+        return Err(format!("invalid desktop id: {desktop_id}"));
+    }
+    let desktop = if desktop_id.ends_with(".desktop") {
+        desktop_id.to_string()
+    } else {
+        format!("{desktop_id}.desktop")
+    };
+    Ok(BackendPlan {
+        id: "default_apps.set",
+        label: format!("Default for {mime}: {desktop}"),
+        alternatives: if caps.xdg_mime {
+            vec![(
+                "xdg-mime",
+                vec![argv(&["xdg-mime", "default", &desktop, mime])],
+            )]
+        } else {
+            Vec::new()
+        },
+        confirmation_required: true,
+    })
+}
+
+// ---------- time zone / locale ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimeLocaleState {
+    pub timezone: Option<String>,
+    pub ntp: Option<bool>,
+    pub locale: Option<String>,
+    pub keymap: Option<String>,
+}
+
+/// `timedatectl show` KEY=VALUE lines.
+pub fn parse_timedatectl_show(text: &str) -> TimeLocaleState {
+    let mut st = TimeLocaleState::default();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "Timezone" if !v.trim().is_empty() => st.timezone = Some(v.trim().into()),
+                "NTP" => st.ntp = Some(v.trim() == "yes"),
+                _ => {}
+            }
+        }
+    }
+    st
+}
+
+/// `localectl status` indented "System Locale: LANG=..." /
+/// "VC Keymap: us" lines.
+pub fn parse_localectl(text: &str) -> TimeLocaleState {
+    let mut st = TimeLocaleState::default();
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("System Locale:") {
+            st.locale = rest
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("LANG="))
+                .map(str::to_string);
+        } else if let Some(rest) = l.strip_prefix("VC Keymap:") {
+            let v = rest.trim();
+            if !v.is_empty() && v != "n/a" {
+                st.keymap = Some(v.to_string());
+            }
+        }
+    }
+    st
+}
+
+pub fn read_time_locale(
+    runner: &dyn CommandRunner,
+    caps: &Capabilities,
+) -> Option<TimeLocaleState> {
+    let mut st = TimeLocaleState::default();
+    let mut any = false;
+    if caps.timedatectl {
+        if let Ok(out) = runner.run(&argv(&["timedatectl", "show"])) {
+            if out.success {
+                let t = parse_timedatectl_show(&out.stdout);
+                st.timezone = t.timezone;
+                st.ntp = t.ntp;
+                any = true;
+            }
+        }
+    }
+    if caps.localectl {
+        if let Ok(out) = runner.run(&argv(&["localectl", "status"])) {
+            if out.success {
+                let l = parse_localectl(&out.stdout);
+                st.locale = l.locale;
+                st.keymap = l.keymap;
+                any = true;
+            }
+        }
+    }
+    any.then_some(st)
+}
+
+/// IANA zone shape: `Area/City` (optionally deeper), safe charset.
+/// `UTC` and `Etc/...` included; no `..`, no leading slash.
+pub fn valid_timezone(zone: &str) -> bool {
+    if zone == "UTC" {
+        return true;
+    }
+    let parts: Vec<&str> = zone.split('/').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| valid_token(p, "-_+") && !p.starts_with('.'))
+}
+
+/// Set-time-zone plan. Confirmation-gated and admin-mediated:
+/// timedatectl goes through polkit, so an unprivileged run fails
+/// honestly instead of Crabby escalating on its own.
+pub fn plan_set_timezone(caps: &Capabilities, zone: &str) -> Result<BackendPlan, String> {
+    if !valid_timezone(zone) {
+        return Err(format!("invalid time zone: {zone}"));
+    }
+    Ok(BackendPlan {
+        id: "time.timezone",
+        label: format!("Time zone {zone}"),
+        alternatives: if caps.timedatectl {
+            vec![(
+                "timedatectl",
+                vec![argv(&["timedatectl", "set-timezone", zone])],
+            )]
+        } else {
+            Vec::new()
+        },
+        confirmation_required: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps_all() -> Capabilities {
+        Capabilities {
+            wpctl: true,
+            pactl: true,
+            amixer: true,
+            nmcli: true,
+            rfkill: true,
+            xrandr: true,
+            wlr_randr: true,
+            xdg_mime: true,
+            timedatectl: true,
+            localectl: true,
+            upower: true,
+            ip: true,
+        }
+    }
+
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backends-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn audio_parsers_and_fallback_order() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.60\n"), Some((60, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.25 [MUTED]"), Some((25, true)));
+        assert_eq!(
+            parse_pactl_volume("Volume: front-left: 39321 /  60% / -13.29 dB", "Mute: yes"),
+            Some((60, true))
+        );
+        assert_eq!(
+            parse_amixer_volume("  Front Left: Playback 40 [63%] [-20.00dB] [on]"),
+            Some((63, false))
+        );
+        assert_eq!(
+            parse_amixer_volume("  Mono: Playback 0 [0%] [off]"),
+            Some((0, true))
+        );
+        // wpctl absent in caps -> plan starts at pactl, then amixer.
+        let mut caps = caps_all();
+        caps.wpctl = false;
+        let plan = plan_volume(&caps, 40, false);
+        assert_eq!(plan.alternatives[0].0, "pactl");
+        assert_eq!(plan.alternatives[1].0, "amixer");
+        // No audio tool at all -> honest stored-only, nothing runs.
+        let plan = plan_volume(&Capabilities::default(), 40, false);
+        let mock = MockRunner::new();
+        let out = execute_plan(&mock, &plan, true);
+        assert!(matches!(out, ApplyOutcome::StoredOnly { .. }));
+        assert!(mock.calls().is_empty());
+        assert!(out.suffix().contains("stored"));
+    }
+
+    #[test]
+    fn execute_plan_falls_through_and_gates_confirmation() {
+        let caps = caps_all();
+        // Wi-Fi plan needs confirmation; unconfirmed runs nothing.
+        let plan = plan_wifi(&caps, false);
+        let mock = MockRunner::new();
+        assert_eq!(
+            execute_plan(&mock, &plan, false),
+            ApplyOutcome::NeedsConfirmation
+        );
+        assert!(mock.calls().is_empty());
+        // nmcli fails, rfkill succeeds -> applied via rfkill.
+        let mock = MockRunner::new()
+            .on(
+                &["nmcli", "radio", "wifi", "off"],
+                CommandOutput::fail("Error: NetworkManager is not running"),
+            )
+            .on(&["rfkill", "block", "wlan"], CommandOutput::ok(""));
+        let out = execute_plan(&mock, &plan, true);
+        assert_eq!(out, ApplyOutcome::Applied { via: "rfkill" });
+        assert_eq!(mock.calls().len(), 2);
+        // Both fail -> stored-only naming the last backend.
+        let mock = MockRunner::new();
+        let out = execute_plan(&mock, &plan, true);
+        match out {
+            ApplyOutcome::StoredOnly { reason } => assert!(reason.contains("rfkill")),
+            other => panic!("expected stored-only, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_audio_state_uses_first_answering_backend() {
+        let caps = caps_all();
+        let mock = MockRunner::new().on(
+            &["amixer", "sget", "Master"],
+            CommandOutput::ok("  Mono: Playback 32 [50%] [on]"),
+        );
+        // wpctl/pactl unmapped in mock = missing -> amixer answers.
+        let st = read_audio_state(&mock, &caps).unwrap();
+        assert_eq!((st.pct, st.muted, st.backend), (50, false, "amixer"));
+        assert!(read_audio_state(&MockRunner::new(), &caps).is_none());
+    }
+
+    #[test]
+    fn brightness_fixture_round_trip_and_floor() {
+        let root = fixture_dir("backlight");
+        let dev = root.join("intel_backlight");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("brightness"), "500").unwrap();
+        std::fs::write(dev.join("max_brightness"), "1000").unwrap();
+        let bl = read_backlight(&root).unwrap();
+        assert_eq!((bl.pct, bl.device.as_str()), (50, "intel_backlight"));
+        assert_eq!(brightness_raw(0, 1000), 1, "never fully black");
+        assert_eq!(brightness_raw(100, 1000), 1000);
+        let out = apply_brightness(&root, 25);
+        assert_eq!(out, ApplyOutcome::Applied { via: "backlight" });
+        assert_eq!(
+            std::fs::read_to_string(dev.join("brightness")).unwrap(),
+            "250"
+        );
+        // Empty root -> honest stored-only.
+        let empty = fixture_dir("backlight-empty");
+        assert!(matches!(
+            apply_brightness(&empty, 50),
+            ApplyOutcome::StoredOnly { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn radio_and_ip_parsers() {
+        let st = parse_nmcli_radio(
+            "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  disabled enabled  disabled\n",
+        );
+        assert_eq!(st.wifi, Some(false));
+        assert_eq!(st.airplane, Some(true));
+        let st = parse_rfkill(
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n\
+             1: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no\n",
+        );
+        assert_eq!(st.wifi, Some(false));
+        assert_eq!(st.bluetooth_soft_blocked, Some(false));
+        let ifaces = parse_ip_brief("lo UNKNOWN 127.0.0.1/8\nwlan0 UP 192.168.1.5/24\neth0 DOWN\n");
+        assert_eq!(
+            ifaces,
+            [
+                ("wlan0".into(), "UP".into()),
+                ("eth0".into(), "DOWN".into())
+            ]
+        );
+        // Airplane plan argv is exact and gated.
+        let plan = plan_airplane(&caps_all(), true);
+        assert!(plan.confirmation_required);
+        assert_eq!(plan.alternatives[0].1[0], ["nmcli", "radio", "all", "off"]);
+        assert_eq!(plan.alternatives[1].1[0], ["rfkill", "block", "all"]);
+    }
+
+    #[test]
+    fn battery_detail_fixture_and_upower() {
+        let root = fixture_dir("power");
+        let bat = root.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        for (k, v) in [
+            ("type", "Battery"),
+            ("capacity", "73"),
+            ("status", "Discharging"),
+            ("model_name", "DELL 451-B"),
+            ("energy_full", "40000000"),
+            ("energy_full_design", "50000000"),
+            ("cycle_count", "212"),
+        ] {
+            std::fs::write(bat.join(k), v).unwrap();
+        }
+        let ac = root.join("AC");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("type"), "Mains").unwrap();
+        std::fs::write(ac.join("online"), "0").unwrap();
+        let d = read_battery_detail(&root).unwrap();
+        assert_eq!(d.pct, Some(73));
+        assert_eq!(d.health_pct, Some(80));
+        assert_eq!(d.cycle_count, Some(212));
+        assert_eq!(d.ac_online, Some(false));
+        assert!(d.label().contains("health 80%"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let d = parse_upower(
+            "  model:              DELL 451-B\n  state:              discharging\n  \
+             percentage:         73%\n  capacity:           80.5%\n",
+        )
+        .unwrap();
+        assert_eq!((d.pct, d.health_pct), (Some(73), Some(80)));
+    }
+
+    #[test]
+    fn display_parsers_and_mode_plan_validation() {
+        let outs = parse_xrandr(
+            "Screen 0: minimum 8 x 8, current 1920 x 1080\n\
+             HDMI-1 connected primary 1920x1080+0+0 (normal) 527mm x 296mm\n   \
+             1920x1080     60.00*+  59.94\n   1280x720      60.00\n\
+             DP-1 disconnected (normal)\n",
+        );
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].current_mode.as_deref(), Some("1920x1080"));
+        assert_eq!(outs[0].current_refresh.as_deref(), Some("60.00"));
+        assert_eq!(outs[0].modes.len(), 2);
+        assert!(!outs[1].connected);
+
+        let outs = parse_wlr_randr(
+            "HDMI-A-1 \"Dell\"\n  Enabled: yes\n  Modes:\n    \
+             1920x1080 px, 60.000000 Hz (preferred, current)\n    \
+             1280x720 px, 60.000000 Hz\n",
+        );
+        assert_eq!(outs[0].current_mode.as_deref(), Some("1920x1080"));
+        assert_eq!(outs[0].current_refresh.as_deref(), Some("60"));
+
+        let caps = caps_all();
+        let known = parse_xrandr(
+            "HDMI-1 connected 1920x1080+0+0\n   1920x1080 60.00*\n   1280x720 60.00\n",
+        )
+        .remove(0);
+        let plan =
+            plan_display_mode(&caps, "HDMI-1", "1280x720", Some("60"), Some(&known)).unwrap();
+        assert!(plan.confirmation_required);
+        assert_eq!(
+            plan.alternatives[0].1[0],
+            ["xrandr", "--output", "HDMI-1", "--mode", "1280x720", "--rate", "60"]
+        );
+        // Unadvertised mode / injection-shaped names are refused.
+        assert!(plan_display_mode(&caps, "HDMI-1", "9999x9999", None, Some(&known)).is_err());
+        assert!(plan_display_mode(&caps, "HDMI-1; rm -rf /", "1280x720", None, None).is_err());
+        assert!(plan_display_mode(&caps, "HDMI-1", "1280x720", Some("fast"), None).is_err());
+    }
+
+    #[test]
+    fn default_app_and_timezone_plans_validate() {
+        let caps = caps_all();
+        let plan = plan_default_app(&caps, "x-scheme-handler/http", "firefox").unwrap();
+        assert!(plan.confirmation_required);
+        assert_eq!(
+            plan.alternatives[0].1[0],
+            [
+                "xdg-mime",
+                "default",
+                "firefox.desktop",
+                "x-scheme-handler/http"
+            ]
+        );
+        assert!(plan_default_app(&caps, "application/x-executable", "firefox").is_err());
+        assert!(plan_default_app(&caps, "text/plain", "../evil").is_err());
+        assert_eq!(
+            parse_xdg_mime_query("firefox.desktop\n").as_deref(),
+            Some("firefox.desktop")
+        );
+        assert_eq!(parse_xdg_mime_query(""), None);
+
+        let plan = plan_set_timezone(&caps, "America/New_York").unwrap();
+        assert!(plan.confirmation_required);
+        assert_eq!(
+            plan.alternatives[0].1[0],
+            ["timedatectl", "set-timezone", "America/New_York"]
+        );
+        for bad in ["../etc/passwd", "/etc/localtime", "America", "A B/C", ""] {
+            assert!(plan_set_timezone(&caps, bad).is_err(), "{bad}");
+        }
+        assert!(valid_timezone("UTC"));
+        assert!(valid_timezone("America/Argentina/Buenos_Aires"));
+    }
+
+    #[test]
+    fn time_locale_parsers() {
+        let st = parse_timedatectl_show("Timezone=America/New_York\nNTP=yes\nLocalRTC=no\n");
+        assert_eq!(st.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(st.ntp, Some(true));
+        let st = parse_localectl(
+            "   System Locale: LANG=en_US.UTF-8\n       VC Keymap: us\n      X11 Layout: us\n",
+        );
+        assert_eq!(st.locale.as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(st.keymap.as_deref(), Some("us"));
+    }
+
+    #[test]
+    fn tool_detection_uses_given_dirs_only() {
+        let dir = fixture_dir("bin");
+        let tool = dir.join("wpctl");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let caps = Capabilities::probe(std::slice::from_ref(&dir));
+        assert!(caps.wpctl);
+        assert!(!caps.nmcli);
+        assert_eq!(caps.audio_backend(), Some("wpctl"));
+        assert_eq!(caps.radio_backend(), None);
+        assert!(!tool_in_dirs("../wpctl", &[dir.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

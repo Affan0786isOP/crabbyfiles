@@ -10,10 +10,14 @@
 //!   streams still render, but may show no outline and no
 //!   searchable text here (reported via `Scan::complete`).
 //! - Text extraction reads literal/hex strings in content
-//!   streams (FlateDecode via the render crate's own inflate).
-//!   It does not apply ToUnicode CMaps, so CID-keyed fonts can
-//!   extract as gibberish; standard Type1/TrueType WinAnsi text
-//!   (the common case) extracts cleanly.
+//!   streams (FlateDecode via the render crate's own inflate)
+//!   and applies each font's `/ToUnicode` CMap (see
+//!   [`crate::cmap`]), so CID-keyed subset fonts extract as real
+//!   Unicode; fonts without a CMap fall back to WinAnsi-ish
+//!   byte decoding. Font resources are resolved through the
+//!   page's `/Resources` (inline or referenced, inherited from
+//!   page-tree parents). Text drawn inside Form XObjects
+//!   (`Do`) is not extracted yet.
 
 use std::collections::{HashMap, HashSet};
 
@@ -108,7 +112,7 @@ pub fn scan(data: &[u8]) -> Scan {
     for page_obj in &out.page_objects {
         let text = objects
             .get(page_obj)
-            .map(|o| page_text(o, &objects))
+            .map(|o| page_text(*page_obj, o, &objects))
             .unwrap_or_default();
         out.page_texts.push(text);
     }
@@ -394,7 +398,7 @@ fn trailer_ref(data: &[u8], key: &str) -> Option<u32> {
 
 /// Read a PDF literal string body (after the opening paren).
 /// Returns decoded bytes and bytes consumed including ')'.
-fn read_literal(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
+pub(crate) fn read_literal(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
     let mut depth = 1usize;
     let mut i = start;
@@ -460,7 +464,15 @@ fn read_literal(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
-    let digits: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    decode_hex_bytes(hex.as_bytes())
+}
+
+pub(crate) fn decode_hex_bytes(hex: &[u8]) -> Vec<u8> {
+    let digits: Vec<u8> = hex
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_hexdigit())
+        .collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < digits.len() {
@@ -503,37 +515,269 @@ pub fn decode_pdf_string(bytes: &[u8]) -> String {
 
 // ---------------------------------------------------------- page text
 
-fn page_text(page: &Object, objects: &HashMap<u32, Object>) -> String {
+fn page_text(page_num: u32, page: &Object, objects: &HashMap<u32, Object>) -> String {
     let mut refs = dict_ref_list(&page.dict, "Contents");
     if refs.is_empty() {
         if let Some(r) = dict_ref(&page.dict, "Contents") {
             refs.push(r);
         }
     }
-    let mut text = String::new();
+    // A Contents array is one logical stream: concatenate before
+    // extracting so font state (Tf) carries across the pieces.
+    let mut content = Vec::new();
     for r in refs {
         if let Some(obj) = objects.get(&r) {
             if let Some(stream) = &obj.stream {
-                let decoded = if obj.dict.contains("FlateDecode") {
-                    render::image::inflate_zlib(stream).unwrap_or_else(|_| stream.clone())
-                } else {
-                    stream.clone()
-                };
-                text.push_str(&extract_text(&decoded));
+                content.extend_from_slice(&decode_stream(obj, stream));
+                content.push(b'\n');
             }
         }
     }
-    text.trim().to_string()
+    let fonts = page_fonts(page_num, page, objects);
+    extract_text_with_fonts(&content, &fonts).trim().to_string()
+}
+
+/// Filter-decode an object stream (FlateDecode via the render
+/// crate's inflate; anything else is passed through raw, which
+/// keeps uncompressed streams working and never fakes a decode).
+fn decode_stream(obj: &Object, stream: &[u8]) -> Vec<u8> {
+    if obj.dict.contains("FlateDecode") {
+        render::image::inflate_zlib(stream).unwrap_or_else(|_| stream.to_vec())
+    } else {
+        stream.to_vec()
+    }
+}
+
+// ---------------------------------------------------------- font / ToUnicode resolution
+
+/// Resource name -> ToUnicode map for every font on this page
+/// that carries one. Resolution walks the page dict then its
+/// `/Parent` chain (Resources are inheritable); a name defined
+/// closer to the page shadows the same name on an ancestor,
+/// even when the closer font has no CMap. `/Resources` and
+/// `/Font` may each be an indirect reference or an inline dict,
+/// and a font entry may itself be inline. Fonts hidden in
+/// object streams are invisible here (same honest scope as the
+/// rest of the scan) and simply get no map.
+fn page_fonts(
+    page_num: u32,
+    page: &Object,
+    objects: &HashMap<u32, Object>,
+) -> HashMap<String, crate::cmap::ToUnicode> {
+    let mut fonts = HashMap::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    visited.insert(page_num);
+    let mut dict = page.dict.clone();
+    for _ in 0..32 {
+        if let Some(font_dict) = resources_font_dict(&dict, objects) {
+            for (name, font_dict_text) in font_entries(&font_dict, objects) {
+                if !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(cmap) = font_tounicode(&font_dict_text, objects) {
+                    fonts.insert(name, cmap);
+                }
+            }
+        }
+        match dict_ref(&dict, "Parent") {
+            Some(parent) if visited.insert(parent) => match objects.get(&parent) {
+                Some(obj) => dict = obj.dict.clone(),
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    fonts
+}
+
+/// The `/Font` dictionary text inside a page/page-tree dict's
+/// `/Resources`, resolving references and inline dicts.
+fn resources_font_dict(dict: &str, objects: &HashMap<u32, Object>) -> Option<String> {
+    let resources = dict_value_dict(dict, "Resources", objects)?;
+    dict_value_dict(&resources, "Font", objects)
+}
+
+/// Value of `/Key` as dictionary text: `N G R` resolves through
+/// `objects`, `<< ... >>` is returned balanced-verbatim.
+fn dict_value_dict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<String> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    if rest.starts_with("<<") {
+        extract_balanced_dict(rest).map(|(text, _)| text.to_string())
+    } else {
+        let num = parse_ref(rest)?;
+        objects.get(&num).map(|o| o.dict.clone())
+    }
+}
+
+/// Balanced `<< ... >>` at the start of `s`: returns the dict
+/// text and bytes consumed. Literal strings inside are skipped
+/// as units so a `>>` inside a string cannot close the dict.
+fn extract_balanced_dict(s: &str) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    if !s.starts_with("<<") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                // Dict text is a latin-1 view; parens/escapes are
+                // ASCII, so byte scanning is exact.
+                let (_, used) = read_literal(bytes, i + 1);
+                i += 1 + used;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some((&s[..i], i));
+                }
+            }
+            b'<' => {
+                // Hex string: skip to its closing '>'.
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// PDF name unescaping: `#XX` hex escapes (e.g. `/F#31` is `F1`).
+/// Applied to resource names and content-stream `Tf` names alike
+/// so the two sides always meet.
+pub(crate) fn unescape_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Entries of a `/Font` dict: (resource name, font dict text).
+/// Values may be references or inline font dicts (skipped over
+/// as a unit so their inner names are not mistaken for fonts).
+fn font_entries(font_dict: &str, objects: &HashMap<u32, Object>) -> Vec<(String, String)> {
+    let bytes = font_dict.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(
+                bytes[end],
+                b'/' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'%'
+            )
+        {
+            end += 1;
+        }
+        if end == start {
+            i += 1;
+            continue;
+        }
+        let name = unescape_name(&font_dict[start..end]);
+        let rest = font_dict[end..].trim_start();
+        if rest.starts_with("<<") {
+            match extract_balanced_dict(rest) {
+                Some((text, used)) => {
+                    entries.push((name, text.to_string()));
+                    i = font_dict.len() - rest.len() + used;
+                }
+                None => break,
+            }
+        } else if let Some(num) = parse_ref(rest) {
+            if let Some(obj) = objects.get(&num) {
+                entries.push((name, obj.dict.clone()));
+            }
+            i = end;
+        } else {
+            i = end;
+        }
+    }
+    entries
+}
+
+/// A font dict's `/ToUnicode` CMap, if it has a usable one.
+/// Type0 fonts carry it on the parent dict; a few producers put
+/// it on the descendant CIDFont, so that is checked too.
+fn font_tounicode(
+    font_dict: &str,
+    objects: &HashMap<u32, Object>,
+) -> Option<crate::cmap::ToUnicode> {
+    let mut dicts = vec![font_dict.to_string()];
+    for descendant in dict_ref_list(font_dict, "DescendantFonts") {
+        if let Some(obj) = objects.get(&descendant) {
+            dicts.push(obj.dict.clone());
+        }
+    }
+    for dict in &dicts {
+        if let Some(num) = dict_ref(dict, "ToUnicode") {
+            if let Some(obj) = objects.get(&num) {
+                if let Some(stream) = &obj.stream {
+                    let cmap = crate::cmap::parse_cmap(&decode_stream(obj, stream));
+                    if !cmap.is_empty() {
+                        return Some(cmap);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Extract shown text from a content stream: Tj, TJ, ' and "
 /// operators; line breaks on Td/TD/T*/ET. Positioning is not
 /// reconstructed (search + snippets only, honestly scoped).
 pub fn extract_text(content: &[u8]) -> String {
+    extract_text_with_fonts(content, &HashMap::new())
+}
+
+/// As [`extract_text`], decoding each string through the
+/// ToUnicode CMap of the font selected by the most recent `Tf`
+/// operator (resource name -> map, from [`page_fonts`]). Fonts
+/// without a map — and text shown before any `Tf` — fall back
+/// to WinAnsi-ish byte decoding, as before.
+pub fn extract_text_with_fonts(
+    content: &[u8],
+    fonts: &HashMap<String, crate::cmap::ToUnicode>,
+) -> String {
     #[derive(Clone)]
     enum Tok {
-        Str(String),
+        /// Raw string bytes; decoded at show time, when the
+        /// active font is known.
+        Str(Vec<u8>),
         Num(f32),
+        Name(String),
         Word(String),
         Open,
         Close,
@@ -545,7 +789,7 @@ pub fn extract_text(content: &[u8]) -> String {
         match b {
             b'(' => {
                 let (bytes, used) = read_literal(content, i + 1);
-                toks.push(Tok::Str(decode_pdf_string(&bytes)));
+                toks.push(Tok::Str(bytes));
                 i += 1 + used;
             }
             b'<' if content.get(i + 1) != Some(&b'<') => {
@@ -554,8 +798,7 @@ pub fn extract_text(content: &[u8]) -> String {
                     .position(|&c| c == b'>')
                     .map(|e| i + e)
                     .unwrap_or(content.len());
-                let hex = String::from_utf8_lossy(&content[i + 1..end]);
-                toks.push(Tok::Str(decode_pdf_string(&decode_hex(&hex))));
+                toks.push(Tok::Str(decode_hex_bytes(&content[i + 1..end])));
                 i = end + 1;
             }
             b'[' => {
@@ -580,8 +823,14 @@ pub fn extract_text(content: &[u8]) -> String {
                 {
                     i += 1;
                 }
+                if start == i {
+                    i += 1; // stray delimiter; never spin
+                    continue;
+                }
                 let word = String::from_utf8_lossy(&content[start..i]).into_owned();
-                if let Ok(n) = word.parse::<f32>() {
+                if let Some(name) = word.strip_prefix('/') {
+                    toks.push(Tok::Name(unescape_name(name)));
+                } else if let Ok(n) = word.parse::<f32>() {
                     toks.push(Tok::Num(n));
                 } else if !word.is_empty() {
                     toks.push(Tok::Word(word));
@@ -590,8 +839,17 @@ pub fn extract_text(content: &[u8]) -> String {
         }
     }
 
+    let decode = |bytes: &[u8], font: &Option<String>| -> String {
+        match font.as_ref().and_then(|name| fonts.get(name)) {
+            Some(cmap) => cmap.decode(bytes),
+            None => decode_pdf_string(bytes),
+        }
+    };
+
     let mut out = String::new();
-    let mut last_str: Option<String> = None;
+    let mut last_str: Option<Vec<u8>> = None;
+    let mut last_name: Option<String> = None;
+    let mut current_font: Option<String> = None;
     let mut array: Vec<Tok> = Vec::new();
     let mut in_array = false;
     for tok in toks {
@@ -604,17 +862,19 @@ pub fn extract_text(content: &[u8]) -> String {
             Tok::Str(s) if in_array => array.push(Tok::Str(s)),
             Tok::Num(n) if in_array => array.push(Tok::Num(n)),
             Tok::Str(s) => last_str = Some(s),
+            Tok::Name(n) => last_name = Some(n),
             Tok::Num(_) => {}
             Tok::Word(w) => match w.as_str() {
+                "Tf" => current_font = last_name.take(),
                 "Tj" => {
                     if let Some(s) = last_str.take() {
-                        out.push_str(&s);
+                        out.push_str(&decode(&s, &current_font));
                     }
                 }
                 "TJ" => {
                     for item in array.drain(..) {
                         match item {
-                            Tok::Str(s) => out.push_str(&s),
+                            Tok::Str(s) => out.push_str(&decode(&s, &current_font)),
                             // Large negative kern = word gap.
                             Tok::Num(n) if n < -250.0 => out.push(' '),
                             _ => {}
@@ -624,7 +884,7 @@ pub fn extract_text(content: &[u8]) -> String {
                 "'" | "\"" => {
                     out.push('\n');
                     if let Some(s) = last_str.take() {
-                        out.push_str(&s);
+                        out.push_str(&decode(&s, &current_font));
                     }
                 }
                 "Td" | "TD" | "T*" | "ET" => {
@@ -687,5 +947,140 @@ mod tests {
         let s = scan(b"not a pdf at all");
         assert!(!s.complete);
         assert!(s.outline.is_empty());
+    }
+
+    /// zlib stream using stored (uncompressed) DEFLATE blocks —
+    /// enough to exercise the FlateDecode path without a
+    /// compressor dependency.
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for (idx, chunk) in data.chunks(65535).enumerate() {
+            let last = (idx + 1) * 65535 >= data.len();
+            out.push(u8::from(last));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    fn make_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn stream_obj(dict_extra: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< /Length {} {dict_extra} >>\nstream\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    #[test]
+    fn cid_font_text_extracts_via_tounicode() {
+        // F2: Type0 CID font, FlateDecode ToUnicode, resources
+        // inherited from the Pages node; content selects it via
+        // the escaped name /F#32. F1: plain WinAnsi, no CMap.
+        // F3: inline font dict inside a referenced Resources
+        // dict, selected in the first Contents stream and used
+        // in the second (font state carries across the array).
+        let cmap_f2 = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+            6 beginbfchar <0001> <0043> <0002> <0072> <0003> <0061> \
+            <0004> <0062> <0005> <0078> <0006> <0079> endbfchar";
+        let cmap_f3 = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+            2 beginbfchar <0001> <005A> <0002> <0071> endbfchar";
+        let content1 = b"BT /F#32 12 Tf <0001000200030004> Tj \
+            [<0005> -300 <0006>] TJ ET BT /F1 12 Tf ( plain) Tj ET";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 \
+               /Resources << /Font << /F2 7 0 R /F1 8 0 R >> >> >>"
+                .to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources 9 0 R /Contents [6 0 R 10 0 R] >>"
+                .to_vec(),
+            stream_obj("", content1),
+            stream_obj("", b"BT /F3 12 Tf"),
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEE+Subset \
+               /DescendantFonts [12 0 R] /ToUnicode 13 0 R >>"
+                .to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica \
+               /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+            b"<< /Font << /F3 << /Type /Font /Subtype /Type0 /ToUnicode 11 0 R >> >> >>".to_vec(),
+            stream_obj("", b"<00010002> Tj ET"),
+            stream_obj("", cmap_f3),
+            b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEE+Subset >>".to_vec(),
+            stream_obj("/Filter /FlateDecode", &zlib_stored(cmap_f2)),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(s.complete);
+        assert_eq!(s.page_texts.len(), 2);
+        assert!(
+            s.page_texts[0].contains("Crab"),
+            "CID codes via inherited-resource ToUnicode: {:?}",
+            s.page_texts[0]
+        );
+        assert!(
+            s.page_texts[0].contains("x y"),
+            "TJ array: {:?}",
+            s.page_texts[0]
+        );
+        assert!(
+            s.page_texts[0].contains("plain"),
+            "WinAnsi fallback font: {:?}",
+            s.page_texts[0]
+        );
+        assert!(
+            !s.page_texts[0].contains('\u{fffd}'),
+            "no unknown glyphs: {:?}",
+            s.page_texts[0]
+        );
+        assert_eq!(s.page_texts[1], "Zq", "inline font + contents-array carry");
+    }
+
+    #[test]
+    fn extract_switches_fonts_mid_stream() {
+        let mut fonts = HashMap::new();
+        fonts.insert(
+            "F2".to_string(),
+            crate::cmap::parse_cmap(
+                b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                  1 beginbfchar <0001> <03A9> endbfchar",
+            ),
+        );
+        let text = extract_text_with_fonts(
+            b"BT /F2 12 Tf <0001> Tj /F9 12 Tf (raw) Tj /F2 12 Tf <0001> Tj ET",
+            &fonts,
+        );
+        assert_eq!(text.trim(), "\u{3a9}raw\u{3a9}");
     }
 }

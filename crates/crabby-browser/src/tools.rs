@@ -349,9 +349,9 @@ impl PrivacySettings {
     }
 }
 
-/// Modeled cookie/cache stores. There is no engine yet, so these
-/// are counters the future engine will own; clear-data operates on
-/// them honestly as counts, not as real browser storage.
+/// Cookie/cache counts snapshot. The real stores live in
+/// `crate::netstate` (engine-owned); the shell/agent refresh this
+/// snapshot from them and clear-data empties the real stores.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DataStores {
     pub cookie_count: usize,

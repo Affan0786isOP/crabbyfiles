@@ -37,8 +37,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::engine::{
-    collapse_ws, escape_html, fetch_subresource, parse_html, resolve_url, Document, Element, Node,
-    Selector,
+    collapse_ws, document_cookie, escape_html, fetch_subresource_from, parse_html, resolve_url,
+    set_document_cookie, Document, Element, Node, Selector,
 };
 
 /// Hard execution bounds (labeled limit, see module docs).
@@ -2669,6 +2669,10 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Document => {
+                if name == "cookie" {
+                    // Real jar write; HttpOnly from script refused.
+                    set_document_cookie(&self.doc.source_url.clone(), &value.to_js_string());
+                }
                 if name == "title" {
                     let title = value.to_js_string();
                     self.doc.title = title.clone();
@@ -2745,7 +2749,7 @@ impl<'d> Interp<'d> {
                 .next()
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
-            "cookie" => Value::Str(String::new()), // no cookie jar yet (labeled)
+            "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
             "readyState" => Value::Str("complete".into()),
             "getElementById" => Value::native("getElementById", |interp, _t, args| {
                 let id = args.first().map(|v| v.to_js_string()).unwrap_or_default();
@@ -4212,7 +4216,7 @@ impl<'d> Interp<'d> {
                 let raw = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 let url =
                     resolve_url(&interp.doc.base_url.clone(), &raw).unwrap_or_else(|| raw.clone());
-                match fetch_subresource(&url) {
+                match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
                     Ok(fetched) => {
                         let body = fetched.body.clone();
                         let body_json = fetched.body.clone();
@@ -4469,7 +4473,7 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
                         .push(format!("script src {src} is not a loadable URL"));
                     continue;
                 };
-                match fetch_subresource(&url) {
+                match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
                     Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => fetched.body,
                     Ok(_) => {
                         report.skipped += 1;

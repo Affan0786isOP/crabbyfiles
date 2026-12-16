@@ -21,7 +21,10 @@
 //!   refused for extract/test; no decryption is attempted and no
 //!   password prompt is faked. ZIP detection reads the central
 //!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
-//!   flags, so this crate parses that one field itself); RAR5 uses
+//!   flags and timestamps, so this crate parses those central-
+//!   directory fields itself — including the DOS date/time, so
+//!   ZIP entries carry `modified_unix` like TAR/7z/RAR entries);
+//!   RAR5 uses
 //!   core's encryption-extra-record flag; 7z AES surfaces as core's
 //!   `Unsupported` error at open time and is reported as such.
 
@@ -121,10 +124,16 @@ fn zip_method_label(method: u16) -> String {
     }
 }
 
-/// General-purpose bit flags per ZIP central-directory entry, in
-/// entry order. Bit 0 = encrypted. `None` if the directory cannot
-/// be walked (caller then reports `Encryption::Unknown`).
-fn zip_entry_flags(data: &[u8]) -> Option<Vec<u16>> {
+/// Per-entry central-directory fields core's `ZipEntry` drops:
+/// general-purpose flags (bit 0 = encrypted) and the DOS
+/// modification date/time. `None` if the directory cannot be
+/// walked (caller then reports `Encryption::Unknown`).
+struct ZipEntryMeta {
+    flags: u16,
+    modified_unix: Option<i64>,
+}
+
+fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
     if data.len() < 22 {
         return None;
     }
@@ -147,7 +156,13 @@ fn zip_entry_flags(data: &[u8]) -> Option<Vec<u16>> {
         data[eocd + 18],
         data[eocd + 19],
     ]) as usize;
-    let mut flags = Vec::with_capacity(total);
+    // ZIP64 saturation markers: core's lister rejects ZIP64 as
+    // Unsupported before this matters, so report unreadable
+    // rather than walking a bogus directory.
+    if total == 0xFFFF || pos == 0xFFFF_FFFF {
+        return None;
+    }
+    let mut meta = Vec::with_capacity(total);
     for _ in 0..total {
         if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
             return None;
@@ -156,13 +171,62 @@ fn zip_entry_flags(data: &[u8]) -> Option<Vec<u16>> {
             data.get(pos + o..pos + o + 2)
                 .map(|s| u16::from_le_bytes([s[0], s[1]]))
         };
-        flags.push(u16at(8)?);
+        meta.push(ZipEntryMeta {
+            flags: u16at(8)?,
+            modified_unix: dos_datetime_to_unix(u16at(12)?, u16at(14)?),
+        });
         let name = u16at(28)? as usize;
         let extra = u16at(30)? as usize;
         let comment = u16at(32)? as usize;
         pos += 46 + name + extra + comment;
     }
-    Some(flags)
+    Some(meta)
+}
+
+/// ZIP DOS date/time -> Unix seconds. DOS times carry no
+/// timezone; they are interpreted as UTC (the same naive
+/// convention most archive tools display), with 2-second
+/// granularity and a 1980 epoch. Invalid fields (zeroed dates
+/// from some producers, month 13, Feb 30, ...) yield `None`
+/// instead of a fabricated timestamp.
+fn dos_datetime_to_unix(time: u16, date: u16) -> Option<i64> {
+    let year = 1980 + ((date >> 9) & 0x7f) as i64;
+    let month = ((date >> 5) & 0x0f) as u32;
+    let day = (date & 0x1f) as u32;
+    let hour = ((time >> 11) & 0x1f) as i64;
+    let minute = ((time >> 5) & 0x3f) as i64;
+    let second = ((time & 0x1f) as i64) * 2;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(month - 1) as usize];
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm), relative
+    // to 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 /// An opened archive: bytes retained so entries can be read/tested/
@@ -240,6 +304,13 @@ impl ArchiveDoc {
             }),
             SortKey::SizeDesc => out.sort_by_key(|e| std::cmp::Reverse(e.size)),
             SortKey::SizeAsc => out.sort_by_key(|e| e.size),
+            // Newest first; entries without a timestamp last,
+            // ties broken by name for a stable table.
+            SortKey::ModifiedDesc => out.sort_by(|a, b| {
+                b.modified_unix
+                    .cmp(&a.modified_unix)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
         }
         out
     }
@@ -394,6 +465,7 @@ pub enum SortKey {
     Name,
     SizeDesc,
     SizeAsc,
+    ModifiedDesc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,14 +533,16 @@ impl IntegrityReport {
 fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
     match format {
         ArchiveFormat::Zip => {
-            let flags = zip_entry_flags(data);
+            let meta = zip_entry_meta(data);
             Ok(list_zip(data)?
                 .into_iter()
                 .enumerate()
                 .map(|(index, e)| {
-                    let encryption = match (&flags, e.method) {
+                    let encryption = match (&meta, e.method) {
                         (_, 99) => Encryption::Yes,
-                        (Some(f), _) if f.get(index).is_some_and(|f| f & 1 != 0) => Encryption::Yes,
+                        (Some(m), _) if m.get(index).is_some_and(|m| m.flags & 1 != 0) => {
+                            Encryption::Yes
+                        }
                         (Some(_), _) => Encryption::No,
                         (None, _) => Encryption::Unknown("central directory flags unreadable"),
                     };
@@ -479,7 +553,10 @@ fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
                         size: e.uncompressed_size,
                         packed_size: Some(e.compressed_size),
                         is_dir: e.is_dir,
-                        modified_unix: None,
+                        modified_unix: meta
+                            .as_ref()
+                            .and_then(|m| m.get(index))
+                            .and_then(|m| m.modified_unix),
                         method: zip_method_label(e.method),
                         encryption,
                         is_link: unix_mode & 0o170000 == 0o120000,
@@ -1163,6 +1240,60 @@ mod tests {
         assert!(doc.test_integrity().is_clean());
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn zip_dos_timestamps_populate_modified_unix() {
+        // Known values, UTC-naive per dos_datetime_to_unix docs.
+        assert_eq!(dos_datetime_to_unix(0, 0x0021), Some(315_532_800)); // 1980-01-01
+        let date = ((2024 - 1980) << 9) | (2 << 5) | 29;
+        let time = (23 << 11) | (59 << 5) | 29; // 23:59:58
+        assert_eq!(dos_datetime_to_unix(time, date), Some(1_709_251_198));
+        // Invalid fields are None, never fabricated.
+        assert_eq!(dos_datetime_to_unix(0, 0), None);
+        assert_eq!(dos_datetime_to_unix(0, (44 << 9) | (13 << 5) | 1), None);
+        assert_eq!(dos_datetime_to_unix(0, (43 << 9) | (2 << 5) | 29), None); // 2023-02-29
+        assert_eq!(dos_datetime_to_unix(24 << 11, 0x0021), None);
+
+        // End to end: patch a created ZIP's central directory.
+        let mut bytes = create_archive(
+            CreateSpec {
+                format: CreateFormat::Zip,
+                level: CompressionLevel::Store,
+            },
+            &[
+                CreateItem {
+                    archive_name: "old.txt".into(),
+                    data: b"old".to_vec(),
+                    is_dir: false,
+                },
+                CreateItem {
+                    archive_name: "new.txt".into(),
+                    data: b"new".to_vec(),
+                    is_dir: false,
+                },
+            ],
+        )
+        .unwrap();
+        let mut cds = Vec::new();
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x01\x02" {
+                cds.push(i);
+            }
+            i += 1;
+        }
+        assert_eq!(cds.len(), 2);
+        for (cd, (t, d)) in cds.iter().zip([(0u16, 0x0021u16), (time, date)]) {
+            bytes[cd + 12..cd + 14].copy_from_slice(&t.to_le_bytes());
+            bytes[cd + 14..cd + 16].copy_from_slice(&d.to_le_bytes());
+        }
+        let doc = ArchiveDoc::open_bytes("times.zip".into(), bytes).unwrap();
+        assert_eq!(doc.entries[0].modified_unix, Some(315_532_800));
+        assert_eq!(doc.entries[1].modified_unix, Some(1_709_251_198));
+        let newest = doc.visible_entries("", SortKey::ModifiedDesc);
+        assert_eq!(newest[0].name, "new.txt");
+        assert_eq!(newest[1].name, "old.txt");
     }
 
     #[test]

@@ -7,10 +7,16 @@
 //! focus mode + quiet hours. Grouping is by app, with an
 //! optional per-notification thread key shown inside the group.
 //!
+//! Focus scheduling (named weekday windows, next-transition)
+//! lives in [`crate::schedule`]; the single legacy quiet-hours
+//! window below still works and combines with schedules.
+//!
 //! Times are Unix seconds supplied by the caller, so every rule
 //! is deterministic and unit-testable. Critical notifications
 //! never auto-expire (freedesktop convention); other urgencies
 //! expire at their deadline or a default TTL.
+
+use crate::schedule::{weekday_minute_from_unix, ScheduleSet};
 
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_BODY_CHARS: usize = 1000;
@@ -446,9 +452,16 @@ pub struct Center {
     pub permissions: Vec<AppPermission>,
     pub focus: FocusMode,
     pub quiet_hours: QuietHours,
-    /// Local minute-of-day used for quiet-hours decisions; the
-    /// GUI updates it each tick, tests set it directly.
+    /// Named weekday focus windows (work hours, weeknights,
+    /// ...). Combined with manual mode and quiet hours by
+    /// [`Center::effective_focus_at`].
+    pub schedules: ScheduleSet,
+    /// Local minute-of-day used for quiet-hours/schedule
+    /// decisions; the GUI updates it each tick (see
+    /// [`Center::set_clock_from_unix`]), tests set it directly.
     pub minute_of_day: u16,
+    /// Local weekday, 0 = Monday .. 6 = Sunday.
+    pub weekday: u8,
     next_id: u64,
     pub max_items: usize,
     pub max_history: usize,
@@ -462,7 +475,9 @@ impl Default for Center {
             permissions: Vec::new(),
             focus: FocusMode::Off,
             quiet_hours: QuietHours::default(),
+            schedules: ScheduleSet::new(),
             minute_of_day: 12 * 60,
+            weekday: 0,
             next_id: 1,
             max_items: DEFAULT_MAX_ITEMS,
             max_history: DEFAULT_MAX_HISTORY,
@@ -510,17 +525,61 @@ impl Center {
             .expect("just inserted")
     }
 
-    /// Effective focus mode after quiet hours: manual mode wins,
-    /// quiet hours raise Off to Do Not Disturb.
-    pub fn effective_focus(&self) -> FocusMode {
+    /// Set the local clock used for schedule/quiet-hours
+    /// decisions from Unix seconds and the local UTC offset
+    /// in minutes (e.g. -300 for EST). DST handling is the
+    /// caller's: pass the offset in force at `now_unix`.
+    pub fn set_clock_from_unix(&mut self, now_unix: i64, offset_min: i32) {
+        let (weekday, minute) = weekday_minute_from_unix(now_unix, offset_min);
+        self.weekday = weekday;
+        self.minute_of_day = minute;
+    }
+
+    /// Effective focus mode at a weekday/minute. Precedence:
+    /// a manual mode (anything but Off) wins outright, as
+    /// before; otherwise the strictest active schedule wins
+    /// (Do Not Disturb over Focus); otherwise legacy quiet
+    /// hours raise Off to Do Not Disturb.
+    pub fn effective_focus_at(&self, weekday: u8, minute: u16) -> FocusMode {
         if self.focus != FocusMode::Off {
             return self.focus;
         }
-        if self.quiet_hours.is_active(self.minute_of_day) {
+        if let Some(mode) = self.schedules.active_mode(weekday, minute) {
+            return mode;
+        }
+        if self.quiet_hours.is_active(minute) {
             FocusMode::DoNotDisturb
         } else {
             FocusMode::Off
         }
+    }
+
+    /// Effective focus mode at the center's current clock.
+    pub fn effective_focus(&self) -> FocusMode {
+        self.effective_focus_at(self.weekday, self.minute_of_day)
+    }
+
+    /// Minutes until the effective focus mode next changes on
+    /// its own (schedule/quiet-hours boundary), and the mode
+    /// it changes to. `None` when a manual mode is pinned on
+    /// (it changes only when the user changes it) or when no
+    /// enabled window ever changes the mode within a week.
+    /// Lets the shell label "Focus until 17:00" and schedule
+    /// a wake-up instead of polling.
+    pub fn next_focus_transition(&self) -> Option<(u32, FocusMode)> {
+        if self.focus != FocusMode::Off {
+            return None;
+        }
+        let current = self.effective_focus();
+        let start = u32::from(self.weekday % 7) * 1440 + u32::from(self.minute_of_day % 1440);
+        for delta in 1..=7 * 1440u32 {
+            let t = start + delta;
+            let mode = self.effective_focus_at(((t / 1440) % 7) as u8, (t % 1440) as u16);
+            if mode != current {
+                return Some((delta, mode));
+            }
+        }
+        None
     }
 
     fn decide(&self, perm: &AppPermission, urgency: Urgency) -> Delivery {
@@ -1315,6 +1374,67 @@ mod tests {
         assert_eq!(Urgency::from_dbus_byte(2), Urgency::Critical);
         assert_eq!(Urgency::Critical.dbus_byte(), 2);
         assert_eq!(FocusMode::parse("dnd"), Some(FocusMode::DoNotDisturb));
+    }
+
+    #[test]
+    fn schedules_drive_delivery_and_precedence() {
+        use crate::schedule::FocusSchedule;
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        // Tuesday 10:00: scheduled Focus silences normal mail,
+        // critical still banners.
+        c.weekday = 1;
+        c.minute_of_day = 10 * 60;
+        assert_eq!(c.effective_focus(), FocusMode::Focus);
+        assert!(matches!(
+            c.post(note("mail", "Hi"), NOW).unwrap().delivery,
+            Delivery::Silent(_)
+        ));
+        assert_eq!(
+            c.post(note("sec", "Alert").urgency(Urgency::Critical), NOW)
+                .unwrap()
+                .delivery,
+            Delivery::Banner
+        );
+        // Saturday 10:00: no window, banners flow.
+        c.weekday = 5;
+        assert_eq!(c.effective_focus(), FocusMode::Off);
+        assert_eq!(
+            c.post(note("mail", "Hi"), NOW).unwrap().delivery,
+            Delivery::Banner
+        );
+        // Manual mode still wins over a schedule.
+        c.weekday = 1;
+        c.focus = FocusMode::DoNotDisturb;
+        assert_eq!(c.effective_focus(), FocusMode::DoNotDisturb);
+        assert_eq!(c.next_focus_transition(), None);
+    }
+
+    #[test]
+    fn next_transition_combines_schedule_and_quiet_hours() {
+        use crate::schedule::FocusSchedule;
+        let mut c = Center::default();
+        c.schedules.add(FocusSchedule::work_focus()).unwrap();
+        c.quiet_hours = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        // Wed 16:30 Focus -> Off at 17:00.
+        c.weekday = 2;
+        c.minute_of_day = 16 * 60 + 30;
+        assert_eq!(c.next_focus_transition(), Some((30, FocusMode::Off)));
+        // Wed 21:00 Off -> quiet-hours DND at 22:00.
+        c.minute_of_day = 21 * 60;
+        assert_eq!(
+            c.next_focus_transition(),
+            Some((60, FocusMode::DoNotDisturb))
+        );
+        // Clock conversion: Tue 2026-12-15 22:05 UTC at UTC-5
+        // is Tue 17:05, just after work Focus ends.
+        c.set_clock_from_unix(1_797_372_330, -300);
+        assert_eq!((c.weekday, c.minute_of_day), (1, 17 * 60 + 5));
+        assert_eq!(c.effective_focus(), FocusMode::Off);
     }
 
     #[test]
