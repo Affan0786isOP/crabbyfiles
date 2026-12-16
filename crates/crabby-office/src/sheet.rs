@@ -221,6 +221,9 @@ enum Expr {
     Percent(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// Error literal written into a formula (`#REF!` after a
+    /// row/column delete, or imported as-is).
+    Err(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -241,6 +244,7 @@ enum BinOp {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
+    Err(String),
     Num(f64),
     Str(String),
     Ident(String),
@@ -363,6 +367,18 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 }
                 toks.push(Tok::Ident(chars[start..i].iter().collect()));
             }
+            '#' => {
+                // Error literal: #REF!, #VALUE!, #DIV/0!, #N/A, ...
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '#' | '/' | '!' | '?' | '.'))
+                {
+                    i += 1;
+                }
+                let text: String = chars[start..i].iter().collect();
+                toks.push(Tok::Err(text.to_ascii_uppercase()));
+            }
             _ => return Err("#NAME?".into()),
         }
     }
@@ -482,6 +498,7 @@ impl Parser {
     }
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.next() {
+            Some(Tok::Err(e)) => Ok(Expr::Err(e)),
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::LParen) => {
@@ -516,6 +533,7 @@ impl Parser {
                 if self.peek() == Some(&Tok::Colon) {
                     self.next();
                     match self.next() {
+                        Some(Tok::Err(e)) => Ok(Expr::Err(e)),
                         Some(Tok::Ident(end)) => {
                             let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
                             Ok(Expr::Range(addr, end))
@@ -734,6 +752,76 @@ impl Sheet {
         }
         self.recalc();
     }
+    /// Delete row `at`, shifting cells up. Formula refs below the
+    /// row shift up; a standalone ref to the deleted row becomes
+    /// `#REF!` (honest error, never a silently wrong value), while
+    /// a range endpoint on the deleted row keeps its row number so
+    /// the range shrinks onto the row that slides into place.
+    pub fn delete_row(&mut self, at: u32) {
+        self.checkpoint();
+        let old = std::mem::take(&mut self.cells);
+        for (addr, mut cell) in old {
+            if addr.row == at {
+                continue;
+            }
+            if cell.is_formula() {
+                cell.input = rewrite_refs(&cell.input, |a, other| {
+                    if a.row < at || (a.row == at && other.is_some_and(|o| o.row != at)) {
+                        Some(a)
+                    } else if a.row == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col, a.row - 1))
+                    }
+                });
+            }
+            let addr = if addr.row > at {
+                CellAddr::new(addr.col, addr.row - 1)
+            } else {
+                addr
+            };
+            self.cells.insert(addr, cell);
+        }
+        if self.selected.row > at {
+            self.selected.row -= 1;
+        }
+        self.recalc();
+    }
+
+    /// Delete column `at`, shifting cells left; formula refs are
+    /// rewritten exactly as in `delete_row`.
+    pub fn delete_col(&mut self, at: u32) {
+        self.checkpoint();
+        let old = std::mem::take(&mut self.cells);
+        for (addr, mut cell) in old {
+            if addr.col == at {
+                continue;
+            }
+            if cell.is_formula() {
+                cell.input = rewrite_refs(&cell.input, |a, other| {
+                    if a.col < at || (a.col == at && other.is_some_and(|o| o.col != at)) {
+                        Some(a)
+                    } else if a.col == at {
+                        None
+                    } else {
+                        Some(CellAddr::new(a.col - 1, a.row))
+                    }
+                });
+            }
+            let addr = if addr.col > at {
+                CellAddr::new(addr.col - 1, addr.row)
+            } else {
+                addr
+            };
+            self.cells.insert(addr, cell);
+        }
+        self.col_widths.remove(&at);
+        if self.selected.col > at {
+            self.selected.col -= 1;
+        }
+        self.recalc();
+    }
+
     /// Sort rows `[first..=last]` by the numeric/text value in
     /// `by_col` (stable). Formulas move with their row as text.
     pub fn sort_rows(&mut self, first: u32, last: u32, by_col: u32, ascending: bool) {
@@ -742,32 +830,37 @@ impl Sheet {
         }
         self.checkpoint();
         let max_col = self.used_range().map(|(c, _)| c).unwrap_or(by_col);
-        let mut rows: Vec<Vec<Option<Cell>>> = (first..=last)
+        let rows: Vec<Vec<Option<Cell>>> = (first..=last)
             .map(|r| {
                 (0..=max_col)
                     .map(|c| self.cells.get(&CellAddr::new(c, r)).cloned())
                     .collect()
             })
             .collect();
-        let key = |row: &Vec<Option<Cell>>| -> (u8, f64, String) {
-            match row.get(by_col as usize).and_then(|c| c.as_ref()) {
-                None => (2, 0.0, String::new()),
-                Some(cell) => match cell.input.trim().parse::<f64>() {
-                    Ok(n) => (0, n, String::new()),
-                    Err(_) => (1, 0.0, cell.input.to_lowercase()),
-                },
-            }
-        };
-        rows.sort_by(|a, b| {
-            let ord = key(a)
-                .partial_cmp(&key(b))
-                .unwrap_or(std::cmp::Ordering::Equal);
+        // Sort by the evaluated value, not the raw input text:
+        // formula cells (e.g. line totals) must order numerically,
+        // not lexicographically by their "=B2*C2" source.
+        let keys: Vec<(u8, f64, String)> = (first..=last)
+            .map(|r| {
+                let mut visiting = HashSet::new();
+                match self.eval_cell(CellAddr::new(by_col, r), &mut visiting) {
+                    CellValue::Number(n) => (0, n, String::new()),
+                    CellValue::Empty => (2, 0.0, String::new()),
+                    other => (1, 0.0, other.display().to_lowercase()),
+                }
+            })
+            .collect();
+        let mut keyed: Vec<((u8, f64, String), Vec<Option<Cell>>)> =
+            keys.into_iter().zip(rows).collect();
+        keyed.sort_by(|a, b| {
+            let ord = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal);
             if ascending {
                 ord
             } else {
                 ord.reverse()
             }
         });
+        let rows: Vec<Vec<Option<Cell>>> = keyed.into_iter().map(|(_, r)| r).collect();
         for r in first..=last {
             for c in 0..=max_col {
                 self.cells.remove(&CellAddr::new(c, r));
@@ -830,6 +923,7 @@ impl Sheet {
             )),
             Expr::Bin(a, op, b) => self.eval_bin(a, *op, b, visiting),
             Expr::Call(name, args) => self.eval_call(name, args, visiting),
+            Expr::Err(e) => Ok(CellValue::Error(e.clone())),
         }
     }
 
@@ -953,6 +1047,84 @@ impl Sheet {
                     return Err("#REF!".into());
                 }
                 return Ok(values[n as usize - 1].clone());
+            }
+            "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
+                // COUNTIF(range, criteria); SUMIF/AVERAGEIF(range,
+                // criteria[, sum_range]). Criteria: a value for
+                // equality, or a comparison string such as ">5",
+                // ">=abc", "<>done".
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let tested = self.arg_values(&args[0], visiting)?;
+                let criteria = self.eval(&args[1], visiting)?;
+                let summed = if args.len() == 3 {
+                    self.arg_values(&args[2], visiting)?
+                } else {
+                    tested.clone()
+                };
+                let mut count = 0usize;
+                let mut total = 0.0f64;
+                for (i, v) in tested.iter().enumerate() {
+                    if criteria_matches(v, &criteria) {
+                        count += 1;
+                        if let Some(CellValue::Number(n)) = summed.get(i) {
+                            total += n;
+                        }
+                    }
+                }
+                return Ok(CellValue::Number(match name {
+                    "COUNTIF" => count as f64,
+                    "SUMIF" => total,
+                    _ => {
+                        if count == 0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        total / count as f64
+                    }
+                }));
+            }
+            "VLOOKUP" => {
+                // VLOOKUP(lookup, range, col_index[, exact]):
+                // exact=FALSE/0 for an exact first-column match,
+                // otherwise the largest first-column value that is
+                // <= lookup (range assumed sorted, as in Excel).
+                if args.len() < 3 || args.len() > 4 {
+                    return Err("#VALUE!".into());
+                }
+                let lookup = self.eval(&args[0], visiting)?;
+                let Expr::Range(a, b) = &args[1] else {
+                    return Err("#VALUE!".into());
+                };
+                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
+                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                let col_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                if col_idx < 1 || c0 + (col_idx as u32) - 1 > c1 {
+                    return Err("#REF!".into());
+                }
+                let exact = match args.get(3) {
+                    Some(e) => !self.eval(e, visiting)?.truthy()?,
+                    None => false,
+                };
+                let mut best: Option<u32> = None;
+                for row in r0..=r1 {
+                    let key = self.eval_cell(CellAddr::new(c0, row), visiting);
+                    if exact {
+                        if criteria_matches(&key, &lookup) {
+                            best = Some(row);
+                            break;
+                        }
+                    } else if compare(&key, &lookup)
+                        .map(|o| o != std::cmp::Ordering::Greater)
+                        .unwrap_or(false)
+                    {
+                        best = Some(row);
+                    }
+                }
+                let Some(row) = best else {
+                    return Err("#N/A".into());
+                };
+                return Ok(self.eval_cell(CellAddr::new(c0 + col_idx as u32 - 1, row), visiting));
             }
             _ => {}
         }
@@ -1107,6 +1279,56 @@ impl Sheet {
                     .as_number()?
                     .max(0.0) as usize;
                 Ok(CellValue::Text(s.chars().skip(start - 1).take(n).collect()))
+            }
+            "MEDIAN" => {
+                let mut ns = nums(&values)?;
+                if ns.is_empty() {
+                    return Err("#NUM!".into());
+                }
+                ns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mid = ns.len() / 2;
+                Ok(CellValue::Number(if ns.len() % 2 == 1 {
+                    ns[mid]
+                } else {
+                    (ns[mid - 1] + ns[mid]) / 2.0
+                }))
+            }
+            "STDEV" | "STDEVP" | "VAR" | "VARP" => {
+                // STDEV/VAR are sample (n-1), STDEVP/VARP population.
+                let ns = nums(&values)?;
+                let population = name.ends_with('P');
+                if ns.is_empty() || (!population && ns.len() < 2) {
+                    return Err("#DIV/0!".into());
+                }
+                let mean = ns.iter().sum::<f64>() / ns.len() as f64;
+                let denom = if population {
+                    ns.len() as f64
+                } else {
+                    (ns.len() - 1) as f64
+                };
+                let var = ns.iter().map(|n| (n - mean) * (n - mean)).sum::<f64>() / denom;
+                Ok(CellValue::Number(if name.starts_with("STDEV") {
+                    var.sqrt()
+                } else {
+                    var
+                }))
+            }
+            "LARGE" | "SMALL" => {
+                // LARGE(range, k) / SMALL(range, k), 1-based. The
+                // flattened values include k as the last argument.
+                if values.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                let k = values.last().unwrap().as_number()? as i64;
+                let mut ns = nums(&values[..values.len() - 1])?;
+                if k < 1 || k as usize > ns.len() {
+                    return Err("#NUM!".into());
+                }
+                ns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                if name == "LARGE" {
+                    ns.reverse();
+                }
+                Ok(CellValue::Number(ns[k as usize - 1]))
             }
             "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
             _ => Err("#NAME?".into()),
@@ -1445,6 +1667,46 @@ fn literal_value(input: &str) -> CellValue {
     CellValue::Text(input.to_string())
 }
 
+/// COUNTIF-family criteria test: a comparison string (">5",
+/// ">=abc", "<>done", "=x") compares against the parsed operand;
+/// any other criteria value is an equality test (numbers compare
+/// numerically, text case-insensitively).
+fn criteria_matches(value: &CellValue, criteria: &CellValue) -> bool {
+    use std::cmp::Ordering;
+    if let CellValue::Text(t) = criteria {
+        let t = t.trim();
+        for (op, rest) in [
+            (">=", &t[2.min(t.len())..]),
+            ("<=", &t[2.min(t.len())..]),
+            ("<>", &t[2.min(t.len())..]),
+            (">", &t[1.min(t.len())..]),
+            ("<", &t[1.min(t.len())..]),
+            ("=", &t[1.min(t.len())..]),
+        ] {
+            if t.starts_with(op) {
+                let operand = match rest.trim().parse::<f64>() {
+                    Ok(n) => CellValue::Number(n),
+                    Err(_) => CellValue::Text(rest.trim().to_string()),
+                };
+                let Ok(ord) = compare(value, &operand) else {
+                    return false;
+                };
+                return match op {
+                    ">=" => ord != Ordering::Less,
+                    "<=" => ord != Ordering::Greater,
+                    "<>" => ord != Ordering::Equal,
+                    ">" => ord == Ordering::Greater,
+                    "<" => ord == Ordering::Less,
+                    _ => ord == Ordering::Equal,
+                };
+            }
+        }
+    }
+    compare(value, criteria)
+        .map(|o| o == Ordering::Equal)
+        .unwrap_or(false)
+}
+
 fn compare(l: &CellValue, r: &CellValue) -> Result<std::cmp::Ordering, String> {
     use std::cmp::Ordering;
     match (l, r) {
@@ -1465,11 +1727,25 @@ fn compare(l: &CellValue, r: &CellValue) -> Result<std::cmp::Ordering, String> {
     }
 }
 
-/// Rewrite refs in a formula when rows at/after `at_row` shift by
-/// `d_row` (column shift reserved; `d_col`/`at_col` unused = 0).
-fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> String {
-    let mut out = String::new();
+/// Rewrite every cell ref in a formula through `f`. `f` receives
+/// the ref and, for a range endpoint (`A1:B2`), the other
+/// endpoint; returning `None` writes `#REF!` (a range whose both
+/// endpoints die collapses to a single `#REF!`). Function names
+/// and string literals are copied verbatim; `$` absolute markers
+/// are dropped, matching the existing insert-row behaviour.
+fn rewrite_refs(
+    formula: &str,
+    f: impl Fn(CellAddr, Option<CellAddr>) -> Option<CellAddr>,
+) -> String {
+    // Tokenise into literal text and refs first so range pairs
+    // can see each other.
+    enum Part {
+        Text(String),
+        Ref(CellAddr),
+    }
     let chars: Vec<char> = formula.chars().collect();
+    let mut parts: Vec<Part> = Vec::new();
+    let mut lit = String::new();
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
@@ -1478,24 +1754,21 @@ fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> St
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            // A following '(' means a function name, not a ref.
-            if chars.get(i) == Some(&'(') {
-                out.push_str(&word);
-                continue;
-            }
-            match CellAddr::parse(&word) {
-                Some(addr) if addr.row >= at_row => {
-                    let new_row = (addr.row as i64 + d_row).max(0) as u32;
-                    out.push_str(&CellAddr::new(addr.col, new_row).name());
+            if chars.get(i) != Some(&'(') {
+                if let Some(addr) = CellAddr::parse(&word) {
+                    if !lit.is_empty() {
+                        parts.push(Part::Text(std::mem::take(&mut lit)));
+                    }
+                    parts.push(Part::Ref(addr));
+                    continue;
                 }
-                _ => out.push_str(&word),
             }
+            lit.push_str(&word);
         } else if chars[i] == '"' {
-            // Copy string literal verbatim.
-            out.push(chars[i]);
+            lit.push(chars[i]);
             i += 1;
             while i < chars.len() {
-                out.push(chars[i]);
+                lit.push(chars[i]);
                 if chars[i] == '"' {
                     i += 1;
                     break;
@@ -1503,11 +1776,68 @@ fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> St
                 i += 1;
             }
         } else {
-            out.push(chars[i]);
+            lit.push(chars[i]);
             i += 1;
         }
     }
+    if !lit.is_empty() {
+        parts.push(Part::Text(lit));
+    }
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        match &parts[idx] {
+            Part::Text(t) => out.push_str(t),
+            Part::Ref(addr) => {
+                // Range pair Ref ':' Ref?
+                let other = match (parts.get(idx + 1), parts.get(idx + 2)) {
+                    (Some(Part::Text(t)), Some(Part::Ref(o))) if t == ":" => Some(*o),
+                    _ => None,
+                };
+                let prev_other = if idx >= 2 {
+                    match (&parts[idx - 2], &parts[idx - 1]) {
+                        (Part::Ref(o), Part::Text(t)) if t == ":" => Some(*o),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                match f(*addr, other.or(prev_other)) {
+                    Some(new) => out.push_str(&new.name()),
+                    None => {
+                        out.push_str("#REF!");
+                        if other.is_some() {
+                            // Skip ':' and the other endpoint if it
+                            // also dies; if it survives, the range
+                            // becomes just that endpoint.
+                            if f(other.unwrap(), Some(*addr)).is_none() {
+                                idx += 2;
+                            } else {
+                                idx += 1; // drop ':' only
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
     out
+}
+
+/// Rewrite refs in a formula when rows at/after `at_row` shift by
+/// `d_row` (insert-row).
+fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> String {
+    rewrite_refs(formula, |addr, _| {
+        if addr.row >= at_row {
+            Some(CellAddr::new(
+                addr.col,
+                (addr.row as i64 + d_row).max(0) as u32,
+            ))
+        } else {
+            Some(addr)
+        }
+    })
 }
 
 fn csv_field(v: &str) -> String {
@@ -1721,6 +2051,72 @@ mod tests {
         s.insert_row(1);
         assert_eq!(s.input(CellAddr::parse("A4").unwrap()), "=SUM(A1:A3)");
         assert_eq!(num(&s, "A4"), 3.0);
+    }
+
+    #[test]
+    fn lookup_and_conditional_functions() {
+        let mut s = Sheet::from_csv("t", "item,qty,price\napple,10,2\npear,4,3\napple,6,2\n");
+        let set = |s: &mut Sheet, a: &str, f: &str| {
+            s.set(CellAddr::parse(a).unwrap(), f);
+        };
+        set(&mut s, "E1", "=COUNTIF(A2:A4,\"apple\")");
+        set(&mut s, "E2", "=SUMIF(A2:A4,\"apple\",B2:B4)");
+        set(&mut s, "E3", "=COUNTIF(B2:B4,\">5\")");
+        set(&mut s, "E4", "=AVERAGEIF(A2:A4,\"apple\",B2:B4)");
+        set(&mut s, "E5", "=VLOOKUP(\"pear\",A2:C4,3,FALSE)");
+        set(&mut s, "E6", "=VLOOKUP(\"missing\",A2:C4,2,FALSE)");
+        set(&mut s, "E7", "=MEDIAN(B2:B4)");
+        set(&mut s, "E8", "=LARGE(B2:B4,2)");
+        set(&mut s, "E9", "=SMALL(B2:B4,1)");
+        assert_eq!(num(&s, "E1"), 2.0);
+        assert_eq!(num(&s, "E2"), 16.0);
+        assert_eq!(num(&s, "E3"), 2.0);
+        assert_eq!(num(&s, "E4"), 8.0);
+        assert_eq!(num(&s, "E5"), 3.0);
+        assert_eq!(val(&s, "E6"), CellValue::Error("#N/A".into()));
+        assert_eq!(num(&s, "E7"), 6.0);
+        assert_eq!(num(&s, "E8"), 6.0);
+        assert_eq!(num(&s, "E9"), 4.0);
+        set(&mut s, "E10", "=STDEVP(B2:B4)");
+        assert!((num(&s, "E10") - 2.4944).abs() < 0.001);
+    }
+
+    #[test]
+    fn delete_row_and_col_shift_refs() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "1");
+        s.set(CellAddr::parse("A2").unwrap(), "2");
+        s.set(CellAddr::parse("A3").unwrap(), "4");
+        s.set(CellAddr::parse("B1").unwrap(), "=SUM(A1:A3)");
+        s.set(CellAddr::parse("B3").unwrap(), "=A2*10");
+        s.delete_row(1); // row 2
+        assert_eq!(num(&s, "A2"), 4.0);
+        assert_eq!(s.input(CellAddr::parse("B1").unwrap()), "=SUM(A1:A2)");
+        assert_eq!(num(&s, "B1"), 5.0);
+        // Standalone ref to the deleted row is an honest #REF!.
+        assert_eq!(
+            val(&s, "B2"),
+            CellValue::Error("#REF!".into()),
+            "input {}",
+            s.input(CellAddr::parse("B2").unwrap())
+        );
+        s.delete_col(0);
+        assert_eq!(s.input(CellAddr::parse("A1").unwrap()), "=SUM(#REF!)");
+        assert!(s.undo());
+        assert!(s.undo());
+        assert_eq!(num(&s, "B1"), 7.0);
+    }
+
+    #[test]
+    fn sort_uses_evaluated_formula_values() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "x");
+        s.set(CellAddr::parse("B1").unwrap(), "=9+1"); // 10
+        s.set(CellAddr::parse("A2").unwrap(), "y");
+        s.set(CellAddr::parse("B2").unwrap(), "=2+1"); // 3
+        s.sort_rows(0, 1, 1, true);
+        assert_eq!(val(&s, "A1"), CellValue::Text("y".into()));
+        assert_eq!(val(&s, "A2"), CellValue::Text("x".into()));
     }
 
     #[test]

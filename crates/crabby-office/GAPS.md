@@ -15,22 +15,37 @@ external dependencies, no telemetry):
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
   COUNTA, PRODUCT, ABS, SQRT, ROUND, POWER, MOD, IF, IFERROR,
   AND, OR, NOT, LEN, UPPER, LOWER, TRIM, CONCAT, LEFT, RIGHT,
-  MID, INDEX, PI; cycle detection (`#CYCLE!`), spreadsheet
-  error codes, number formats (General/0.00/Percent/Currency/
-  thousands), insert-row with formula-ref shifting, row sort,
-  undo/redo, CSV import/export, own format `CRABSHEET 1`
-  (`.crabsheet`).
+  MID, INDEX, PI, COUNTIF, SUMIF, AVERAGEIF, VLOOKUP
+  (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
+  LARGE/SMALL; cycle detection (`#CYCLE!`), spreadsheet
+  error codes (incl. `#REF!` literals after deletes), number
+  formats (General/0.00/Percent/Currency/thousands),
+  insert/delete row and column with formula-ref shifting,
+  row sort by evaluated values, undo/redo, CSV import/export,
+  own format `CRABSHEET 1` (`.crabsheet`).
 - **Slides**: decks of slides (Title / Title+Content /
-  Two Column / Section / Blank layouts), ordered shapes
+  Two Column / Section / Blank layouts, applied from the
+  inspector cards preserving title/body/notes/shapes), ordered shapes
   (text box, rect, rounded rect, ellipse, triangle, line,
   arrow, bar chart with data), z-order reorder, duplicate/
   move/delete slides, speaker notes, outline export, undo/
   redo, own format `CRABDECK 1` (`.crabdeck`).
 - **UI**: one window, app switcher + ribbon (File/Home/
   Insert/… tabs with grouped tools), Writer ruler + navigation
-  + style gallery, Sheets formula bar + grid + chart/stats
-  inspector, Slides thumbnail rail + canvas + notes + layout/
-  shape inspector, in Light/Dark/Glass on `crabby-suite-ui`.
+  + style gallery + computed page count/thumbnails/scrollbar
+  and scroll-to-current-paragraph, in-window Find prompt
+  (Ctrl+F, cycles matches), Sheets formula bar + grid whose
+  viewport follows the selection beyond A1:F15 + chart/stats/
+  clickable function-chip inspector, Slides thumbnail rail
+  (windowed for long decks) + canvas + click-to-edit speaker
+  notes + layout/shape inspector, unsaved-changes confirmation
+  before New/Open discards edits (dirty dot in title/status),
+  in Light/Dark/Glass on `crabby-suite-ui`. Every ribbon
+  button, layout card, function chip, style, nav entry, sheet
+  tab, slide thumbnail and shape is wired to a real action;
+  AutoSum sums the contiguous numeric run above/left (never a
+  self-reference) and Sort sorts the used range below the
+  header by the selected column, toggling direction.
 - **OOXML/ODF import (read-only)**: `.docx`, `.xlsx`, `.pptx`
   and `.odt`, `.ods`, `.odp` (plus macro-enabled/template
   variants; macros are never run) import into the three models
@@ -88,18 +103,25 @@ What does **not** exist — no compatibility is claimed:
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
   check, no images, no headers/footers beyond the drawn hints,
-  no pagination engine (page 2 thumbnail is illustrative), no
-  print/PDF export, no track changes or comments.
+  no true pagination engine (page count/thumbnails are computed
+  from laid-out block heights, but pages do not break the text
+  flow), no print/PDF export, no track changes or comments.
+  Find is wired; replace-all exists in the model but has no
+  GUI yet.
 - Sheets has no cross-sheet formulas and Save/Export write
   the active sheet only; no charts as
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
   named ranges, array formulas, a date/time cell type
-  (imported dates become ISO text), or VLOOKUP/XLOOKUP. Formula range expansion is capped.
+  (imported dates become ISO text), or XLOOKUP/HLOOKUP.
+  Formula range expansion is capped. There is no multi-cell
+  selection, copy/paste, fill handle, or column resize in the
+  window; Delete clears the selected cell.
 - Slides has no transitions/animations, no presenter view,
   no image shapes, no rotation (shapes are axis-aligned), no
-  freeform paths, and text editing appends to the selected
-  shape rather than offering an in-place caret.
+  freeform paths, no drag move/resize, and text editing appends
+  to the selected shape rather than offering an in-place caret.
+  Speaker notes are click-to-edit (append/backspace).
 - No collaboration, cloud sync, macros, or plug-ins.
 - Verification is VM/CI only: unit tests plus headless
   screenshot renders. Nothing here has been run on real
