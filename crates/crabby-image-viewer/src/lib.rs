@@ -9,12 +9,12 @@
 //!
 //! //! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
 //!   adjustments/vignette) with labeled undo/redo, histogram,
-//!   auto-enhance, text sidecar, PPM/BMP export.
+//!   auto-enhance, text sidecar, PNG/PPM/BMP export.
 //! - [`filters`]: convolution filters (blur/sharpen/edge/median/
 //!   pixelate/posterize), resampling (nearest/bilinear/bicubic/area),
 //!   and the composed edit->filter->resize->encode export pipeline.
 //! - [`library`]: albums (folder/month/favorites/top-rated/user),
-//!   ratings, tags, favorites, search.
+//!   ratings, tags, favorites, search, curation sidecar.
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, albums surface, editor panel, EXIF panel,

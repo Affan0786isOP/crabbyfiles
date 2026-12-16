@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Image Viewer + Paint release finish, 2026-12-16)
+- **Image Viewer library GUI**: Albums surface gained the
+  search/filter/sort control bar (text, favorites, minimum
+  stars, tag, five sorts; Results opens a sorted grid) and the
+  Info panel a Library curation card (favorite, star rating,
+  tag entry, add-to-album, New Album). Curation persists in a
+  versioned `.crabby-library` sidecar (tolerant of stale paths);
+  demo curation is in-memory and labelled. Grid/filmstrip show
+  favorite/rating overlays.
+- **Image Viewer PNG export**: the editor now exports PNG by
+  default via the shared `crabby-suite-ui` encoder (PPM/BMP
+  still selectable); the old "no PNG encoder" claim is gone.
+  JPEG encode remains unclaimed.
+- **Paint layered projects**: new `.crabbypaint` v1 format
+  (layers, masks, opacity, blend, active layer; caps + bounds
+  checks + checksum, corrupt files rejected) with Save Project
+  in the toolbar and magic-detected Open. PNG/BMP export still
+  flattens, labelled in the window.
+- **Paint Brush dynamics panel** (toolbar / `D`): presets
+  (Plain/Ink/Marker/Calligraphy) plus opacity, velocity
+  thinning, taper in/out, stabilizer and spacing sliders wired
+  into the live Brush/Pencil stroke path (`paint_ops`), with
+  fill tolerance and gradient angle controls. Mouse pressure
+  is 1.0 — no stylus pressure is claimed.
+- **Screenshots**: canonical Viewer/Paint Light/Dark/Glass
+  recaptured (Viewer canonical was pre-navy-chrome), plus
+  `viewer-library-*`, `viewer-exif-*` (curation card),
+  `viewer-edit-filter-*` (PNG export) and `paint-dynamics-*`.
+
 ### Added / Fixed (visual QA + v0.2 release prep, 2026-12-16)
 - **Shared-chrome truncation fixes** (`crabby-suite-ui`):
   `Text::fit` could overflow its box by one glyph and returned an

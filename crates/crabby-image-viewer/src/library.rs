@@ -5,6 +5,11 @@
 //! "5-star shots tagged coast". Pure model, clock-free (timestamps
 //! are injected Unix seconds), no filesystem access.
 //!
+//! Curation (favorites, ratings, tags, user albums) round-trips
+//! through a versioned text sidecar ([`PhotoLibrary::to_sidecar`]
+//! / [`PhotoLibrary::apply_sidecar`]) so the GUI can persist it
+//! next to the photos without ever touching the photos.
+//!
 //! Albums come in two kinds: *smart* groupings derived from the
 //! catalog (by folder, by month taken, favorites, top rated) and
 //! *user* albums the person curates by hand. Both surface as
@@ -238,6 +243,131 @@ impl PhotoLibrary {
             }
             None => false,
         }
+    }
+
+    /// Remove a tag (case-insensitive). False when absent.
+    pub fn remove_tag(&mut self, id: u64, tag: &str) -> bool {
+        match self.get_mut(id) {
+            Some(p) => {
+                let before = p.tags.len();
+                p.tags.retain(|t| !t.eq_ignore_ascii_case(tag.trim()));
+                p.tags.len() != before
+            }
+            None => false,
+        }
+    }
+
+    /// User albums only (the curated ones), in creation order.
+    pub fn user_albums(&self) -> &[Album] {
+        &self.user_albums
+    }
+
+    /// Serialize curation state as a versioned text sidecar.
+    /// One record per line, tab-separated, with `\\`, `\\t` and
+    /// `\\n` escaping so paths/tags/album names survive verbatim:
+    ///   crabby-library 1
+    ///   photo <path> <favorite 0/1> <rating> <tag>...
+    ///   album <name> <member path>...
+    /// Only photos with curation worth saving are written.
+    pub fn to_sidecar(&self) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+        }
+        let mut out = String::from("crabby-library 1\n");
+        for p in &self.photos {
+            if !p.favorite && p.rating == 0 && p.tags.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "photo\t{}\t{}\t{}",
+                esc(&p.path.display().to_string()),
+                p.favorite as u8,
+                p.rating.min(5)
+            ));
+            for tag in &p.tags {
+                out.push('\t');
+                out.push_str(&esc(tag));
+            }
+            out.push('\n');
+        }
+        for album in &self.user_albums {
+            out.push_str(&format!("album\t{}", esc(&album.name)));
+            for id in &album.photo_ids {
+                if let Some(p) = self.get(*id) {
+                    out.push('\t');
+                    out.push_str(&esc(&p.path.display().to_string()));
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Apply a sidecar written by [`PhotoLibrary::to_sidecar`].
+    /// Tolerant by design: unknown paths, malformed lines and a
+    /// wrong version header are skipped, never fatal — a stale
+    /// sidecar must not block opening the photos. Returns how
+    /// many photo records matched a known path.
+    pub fn apply_sidecar(&mut self, text: &str) -> usize {
+        fn unesc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('t') => out.push('\t'),
+                        Some('n') => out.push('\n'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("crabby-library 1") => {}
+            _ => return 0,
+        }
+        let mut applied = 0;
+        for line in lines {
+            let fields: Vec<String> = line.split('\t').map(unesc).collect();
+            match fields.first().map(String::as_str) {
+                Some("photo") if fields.len() >= 4 => {
+                    let path = PathBuf::from(&fields[1]);
+                    if let Some(photo) = self.photos.iter_mut().find(|p| p.path == path) {
+                        photo.favorite = fields[2] == "1";
+                        photo.rating = fields[3].parse::<u8>().unwrap_or(0).min(5);
+                        photo.tags = fields[4..]
+                            .iter()
+                            .filter(|t| !t.trim().is_empty())
+                            .cloned()
+                            .collect();
+                        applied += 1;
+                    }
+                }
+                Some("album") if fields.len() >= 2 => {
+                    let name = fields[1].trim().to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    self.create_album(&name);
+                    for member in &fields[2..] {
+                        let path = PathBuf::from(member);
+                        if let Some(id) = self.photos.iter().find(|p| p.path == path).map(|p| p.id)
+                        {
+                            self.add_to_album(&name, id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        applied
     }
 
     pub fn search<'a>(&'a self, query: &PhotoQuery) -> Vec<&'a PhotoEntry> {
@@ -570,6 +700,40 @@ mod tests {
         assert!(lib.set_rating(id, 9));
         assert_eq!(lib.get(id).unwrap().rating, 5); // clamped
         assert_eq!(lib.totals().0, 4);
+    }
+
+    #[test]
+    fn sidecar_round_trips_curation_and_tolerates_stale_paths() {
+        let mut lib = lib();
+        assert!(lib.create_album("Keepers"));
+        let dusk = lib.photos()[0].id;
+        assert!(lib.add_to_album("Keepers", dusk));
+        let text = lib.to_sidecar();
+        assert!(text.starts_with("crabby-library 1\n"));
+        // Fresh catalog over the same paths, plus a stale record.
+        let mut fresh = PhotoLibrary::new();
+        for p in lib.photos() {
+            let mut e = PhotoEntry::new(p.path.clone(), p.taken_secs);
+            e.size_bytes = p.size_bytes;
+            fresh.insert(e);
+        }
+        let stale = format!("{text}photo\t/gone/nope.jpg\t1\t5\tghost\nbogus line\n");
+        assert_eq!(fresh.apply_sidecar(&stale), 2);
+        assert!(fresh.photos()[0].favorite);
+        assert_eq!(fresh.photos()[0].rating, 5);
+        assert_eq!(fresh.photos()[0].tags, vec!["coast", "sunset"]);
+        let keepers = fresh
+            .user_albums()
+            .iter()
+            .find(|a| a.name == "Keepers")
+            .unwrap();
+        assert_eq!(keepers.photo_ids.len(), 1);
+        // Wrong version is a no-op, not a panic.
+        assert_eq!(fresh.apply_sidecar("crabby-library 99\n"), 0);
+        // remove_tag is case-insensitive.
+        let id = fresh.photos()[0].id;
+        assert!(fresh.remove_tag(id, "SUNSET"));
+        assert!(!fresh.remove_tag(id, "sunset"));
     }
 
     #[test]

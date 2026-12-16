@@ -8,37 +8,42 @@ copy/cut/paste/crop, layers with visibility/opacity/blend
 modes/merge, colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
-bounded undo/redo, zoom, and flattened PNG/BMP export — on
+bounded undo/redo, zoom, a Brush dynamics panel (presets plus
+opacity/velocity-thinning/taper/stabilizer/spacing sliders,
+fill tolerance and gradient angle, wired into the live stroke
+path), layered `.crabbypaint` project save/reopen, and flattened
+PNG/BMP export — on
 the shared Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
 no webview, no new dependencies, no emojis).
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching
-the root workspace. Suite integration only needs to add
-`crates/crabby-paint` to the root members list (and drop that
-table and this crate's `Cargo.lock`).
-
 ## Run
 
 ```sh
-cargo run --manifest-path crates/crabby-paint/Cargo.toml
-cargo run --manifest-path crates/crabby-paint/Cargo.toml -- --demo
-cargo run --manifest-path crates/crabby-paint/Cargo.toml -- --open photo.jpg
-cargo run --manifest-path crates/crabby-paint/Cargo.toml -- --theme glass --render out.png
+cargo run -p crabby-paint
+cargo run -p crabby-paint -- --demo
+cargo run -p crabby-paint -- --open photo.jpg
+cargo run -p crabby-paint -- --open art.crabbypaint
+cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 ```
 
-Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder.
-The path field in the toolbar is used by Open / Save PNG /
-Save BMP. Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]`
-brush size, P/B/A/E/G/S/L/R/O/I tool shortcuts.
+Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
+and `.crabbypaint` projects (detected by magic) with layers,
+masks, opacity and blend modes intact. The path field in the
+toolbar is used by Open / Save PNG / Save BMP / Save Project.
+Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
+D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
+tool shortcuts.
 
 ## Honest limits
 
-- No text tool and no layer masks yet; adjustments apply
-  destructively to the active layer (undoable).
-- Export flattens layers; there is no layered project format
-  yet, so layers do not survive save/reopen.
+- No text tool; adjustments apply destructively to the active
+  layer (undoable). Mouse pressure is 1.0 (the platform layer
+  reports no stylus pressure), so pressure dynamics are not
+  claimed — velocity thinning, taper and stabilizer are live.
+- PNG/BMP export flattens layers; use Save Project
+  (`.crabbypaint`, uncompressed v1 with checksum) to keep
+  layers/masks/blend across save/reopen.
 - PNG export uses the shared crabby-suite-ui encoder
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
@@ -54,9 +59,13 @@ brush size, P/B/A/E/G/S/L/R/O/I tool shortcuts.
   colour math, BMP encoder, engine decoder import, seeded
   demo artwork drawn with the same primitives.
 - `document` — layered document: named layers with
-  visibility, opacity and Normal/Multiply/Screen/Overlay
-  blend modes, merge-down, flatten, selection geometry, and
-  bounded whole-document undo history (byte-capped).
+  visibility, opacity, 12 blend modes and paintable masks,
+  merge-down, flatten, selection geometry, and bounded
+  whole-document undo history (byte-capped).
+- `paint_ops` — brush dynamics (pressure/velocity/taper/
+  spacing/stabilizer) and multi-stop gradient fills.
+- `project` — layered `.crabbypaint` format (defensive decode:
+  caps, bounds checks, checksum; corrupt files are rejected).
 - `agent` — semantic facade: info/pick reads, export/clear/
   filter control behind permissions + confirmation, audit.
 - `png` — dependency-free PNG writer (screenshot QA + export).
@@ -64,5 +73,5 @@ brush size, P/B/A/E/G/S/L/R/O/I tool shortcuts.
 ## Tests
 
 ```sh
-cargo test --manifest-path crates/crabby-paint/Cargo.toml
+cargo test -p crabby-paint --lib --bins
 ```
