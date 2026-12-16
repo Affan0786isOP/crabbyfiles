@@ -24,12 +24,17 @@
 pub mod app_install;
 pub mod configgen;
 pub mod firstboot;
+pub mod manifest;
 pub mod model;
 pub mod persistence;
 pub use crabby_suite_ui::png;
 
 pub use configgen::{build_config_bundle, BootloaderKind, ConfigBundle, LocaleProfile};
 pub use firstboot::{FirstBootState, FirstBootStep, ThemeChoice, UpdateChannel};
+pub use manifest::{
+    build_manifest, evaluate_preflight, execute_real as execute_manifest_real, verify_rendered,
+    InstallManifest, PreflightFacts, Refusal,
+};
 pub use model::{InstallPlan, InstallerState, Progress, Step};
 pub use persistence::{Encryption, PersistencePlan};
 pub use png::{encode_png_argb, encode_png_rgba};
