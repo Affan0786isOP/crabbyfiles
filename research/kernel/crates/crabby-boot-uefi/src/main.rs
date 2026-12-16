@@ -11,17 +11,22 @@
 //!   5. Memory map fetched and `ExitBootServices` called with the
 //!      standard retry loop (the map key invalidates on any
 //!      allocation, so no allocations happen inside the loop).
-//!   6. `kernel_main`: validates BootInfo, sanitizes the memory map,
-//!      initializes the frame allocator, draws the hello + boot
-//!      statistics to the framebuffer console, registers the built-in
-//!      driver descriptors, prints the smoke-test marker, halts.
+//!   6. `kernel_main` (stage 1, firmware stack): validates BootInfo,
+//!      sanitizes the memory map, discovers the ACPI MADT, builds
+//!      our own page tables (identity map + high guarded stacks +
+//!      uncacheable APIC/IOAPIC pages), loads our own GDT/TSS/IDT,
+//!      and switches to our own stack.
+//!   7. `kernel_stage2` (own stack): exception self-tests (int3,
+//!      guard-page fault), legacy PIC masked, LAPIC timer calibrated
+//!      against the PIT and running periodic, PS/2 keyboard on IRQ1
+//!      via the IOAPIC, interrupts enabled; waits for timer ticks
+//!      plus a decoded key press, draws the summary to the
+//!      framebuffer console, prints the smoke-test markers, halts.
 //!
-//! Honest limits (see ../../README.md for the full matrix): we still
-//! run on firmware page tables (identity map), firmware GDT/IDT, and
-//! the firmware stack. No interrupts are handled, no timer is
-//! programmed, no second CPU is started, no device beyond serial+GOP
-//! is touched. This proves the boot path and the core logic, nothing
-//! more.
+//! Honest limits (see ../../README.md for the full matrix): BSP
+//! only, no scheduler/heap/userspace, identity map is RW (no W^X
+//! yet), no PCI enumeration, no storage/network. We own the CPU
+//! state now; we are still not an operating system.
 //!
 //! UEFI bindings are hand-written raw structs (zero external
 //! dependencies, per the product dependency policy). The layouts
@@ -47,6 +52,10 @@ fn main() {
 
 #[cfg(target_os = "uefi")]
 mod uefi {
+    mod apic_hw;
+    mod cpu;
+    mod ps2_hw;
+
     use core::ffi::c_void;
     use core::fmt::Write as _;
     use crabby_kernel_core::bootinfo::{BootInfo, FramebufferInfo};
@@ -328,7 +337,7 @@ mod uefi {
         let _ = writeln!(serial, "CRABBY-BOOT-STAGE1 serial up");
         let _ = writeln!(
             serial,
-            "Crabby kernel research prototype (UEFI unified bootloader+kernel hello)"
+            "Crabby kernel research prototype (UEFI boot, own GDT/IDT/paging/stack, APIC+PS2 IRQ)"
         );
         con_out_print(
             system_table,
@@ -468,8 +477,32 @@ mod uefi {
         kernel_main(&boot_info)
     }
 
+    // ---- kernel stage 1 (firmware stack) -> stage 2 (own stack) ----
+
+    #[derive(Clone, Copy)]
+    struct Stage2State {
+        boot_info: BootInfo,
+        live_regions: usize,
+        truncated_regions: usize,
+        usable_mib: u64,
+        first_frame: u64,
+        driver_count: usize,
+        device_count: usize,
+        identity_gib: u64,
+        tables_used: u64,
+        frames_allocated: u64,
+        cr3: u64,
+        madt_found: bool,
+        madt: crabby_kernel_core::apic::MadtInfo,
+    }
+
+    static mut STAGE2: Option<Stage2State> = None;
+
     fn kernel_main(boot_info: &BootInfo) -> ! {
         let mut serial = Serial;
+        // Interrupts off until our IDT/APIC are ready; firmware
+        // interrupt state is not ours to inherit.
+        cpu::cli();
         let _ = writeln!(serial, "CRABBY-KERNEL-ENTRY exit-boot-services ok");
 
         if let Err(e) = boot_info.validate() {
@@ -511,8 +544,18 @@ mod uefi {
             }
         };
         let usable_mib = usable_bytes(&regions[..live]) / (1024 * 1024);
+        // Identity-map sizing must cover RAM (and ACPI/runtime
+        // regions we still read), not the reserved/MMIO holes the
+        // firmware map reports up to 1 TiB on q35. The framebuffer
+        // and sub-4-GiB MMIO window are accounted for separately.
+        let ram_end = regions[..live]
+            .iter()
+            .filter(|r| !matches!(r.kind, MemoryKind::Reserved | MemoryKind::Mmio))
+            .map(|r| r.end())
+            .max()
+            .unwrap_or(0);
         let mut frames = FrameAllocator::new(&regions[..live]);
-        let first_frame = frames.allocate_frame();
+        let first_frame = frames.allocate_frame().unwrap_or(0);
 
         // Driver registry: register the built-in descriptors.
         // No bus enumeration exists yet, so zero devices are
@@ -523,33 +566,458 @@ mod uefi {
         }
         let _ = Capabilities::NONE; // policy grants nothing pre-enumeration
 
-        // Compose the hello into the ring log first (survives even if
-        // both output paths are broken), then emit to serial + GOP.
+        // ACPI MADT discovery (while firmware identity paging is
+        // still active; our identity map preserves these addresses).
+        let (madt, madt_found) = match apic_hw::discover_madt(boot_info.rsdp_addr) {
+            Some(m) => (m, true),
+            None => (crabby_kernel_core::apic::MadtInfo::new(), false),
+        };
+        let _ =
+            writeln!(
+            serial,
+            "acpi madt: {} lapic={:#x} ioapics={} overrides={} cpus={} (enabled {}) pcat_pic={}",
+            if madt_found { "found" } else { "NOT FOUND (defaults)" },
+            madt.lapic_address,
+            madt.ioapic_count,
+            madt.override_count,
+            madt.lapic_count,
+            madt.lapic_enabled_count,
+            madt.pcat_compat
+        );
+
+        // ---- Own paging ----
+        // Identity-map RAM + framebuffer + the MMIO window below
+        // 4 GiB with 2 MiB pages; map stacks high with guard pages;
+        // split out uncacheable APIC/IOAPIC pages. See
+        // crabby_kernel_core::paging for the honest scope (RW
+        // identity, no W^X yet).
+        use crabby_kernel_core::paging as pg;
+        let fb_end = if boot_info.framebuffer_present != 0 {
+            boot_info.framebuffer.base + boot_info.framebuffer.size_bytes
+        } else {
+            0
+        };
+        let identity_gib = match pg::identity_gib_needed(ram_end.max(fb_end)) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = writeln!(serial, "FATAL: identity map sizing failed: {:?}", e);
+                halt_forever();
+            }
+        };
+        let kernel_stack_phys = cpu::alloc_contiguous(&mut frames, pg::KERNEL_STACK_PAGES)
+            .unwrap_or_else(|| {
+                let _ = writeln!(serial, "FATAL: kernel stack frames unavailable");
+                halt_forever();
+            });
+        let df_stack_phys =
+            cpu::alloc_contiguous(&mut frames, pg::IST_STACK_PAGES).unwrap_or_else(|| {
+                let _ = writeln!(serial, "FATAL: double-fault stack frames unavailable");
+                halt_forever();
+            });
+        let nmi_stack_phys = cpu::alloc_contiguous(&mut frames, pg::IST_STACK_PAGES)
+            .unwrap_or_else(|| {
+                let _ = writeln!(serial, "FATAL: NMI stack frames unavailable");
+                halt_forever();
+            });
+
+        let mut store = cpu::HwTableStore {
+            frames: &mut frames,
+        };
+        let identity = match pg::build_identity(&mut store, identity_gib) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(serial, "FATAL: identity map build failed: {:?}", e);
+                halt_forever();
+            }
+        };
+        let stack_flags = pg::flags::PRESENT | pg::flags::WRITABLE | pg::flags::NO_EXECUTE;
+        let map_stack = |store: &mut cpu::HwTableStore,
+                         base_va: u64,
+                         base_phys: u64,
+                         pages: u64|
+         -> Result<(), pg::PagingError> {
+            for i in 0..pages {
+                pg::map_page_4k(
+                    store,
+                    identity.root_phys,
+                    base_va + i * pg::PAGE_SIZE,
+                    base_phys + i * pg::PAGE_SIZE,
+                    stack_flags,
+                )?;
+            }
+            Ok(())
+        };
+        let stacks_mapped = map_stack(
+            &mut store,
+            pg::kernel_stack_base_va(),
+            kernel_stack_phys,
+            pg::KERNEL_STACK_PAGES,
+        )
+        .and_then(|_| {
+            map_stack(
+                &mut store,
+                pg::df_stack_guard_va() + pg::PAGE_SIZE,
+                df_stack_phys,
+                pg::IST_STACK_PAGES,
+            )
+        })
+        .and_then(|_| {
+            map_stack(
+                &mut store,
+                pg::nmi_stack_guard_va() + pg::PAGE_SIZE,
+                nmi_stack_phys,
+                pg::IST_STACK_PAGES,
+            )
+        });
+        if let Err(e) = stacks_mapped {
+            let _ = writeln!(serial, "FATAL: stack mapping failed: {:?}", e);
+            halt_forever();
+        }
+        // Uncacheable MMIO pages for LAPIC/IOAPIC (split from the
+        // identity huge pages). Failure here is non-fatal: the
+        // identity mapping still reaches the devices, just cached.
+        let ioapic_addr = madt
+            .ioapics
+            .iter()
+            .flatten()
+            .next()
+            .map(|i| i.address)
+            .unwrap_or(crabby_kernel_core::apic::DEFAULT_IOAPIC_BASE);
+        for mmio in [madt.lapic_address, ioapic_addr] {
+            let page = mmio & !(pg::PAGE_SIZE - 1);
+            if pg::map_page_4k(
+                &mut store,
+                identity.root_phys,
+                page,
+                page,
+                pg::flags::MMIO_UC,
+            )
+            .is_err()
+            {
+                let _ = writeln!(serial, "warn: MMIO UC mapping failed for {:#x}", page);
+            }
+        }
+
+        // Software-walk verification before trusting CR3 to it.
+        let walk_identity = pg::translate(&store, identity.root_phys, 0x10_0000);
+        let walk_stack = pg::translate(&store, identity.root_phys, pg::kernel_stack_top_va() - 8);
+        let walk_guard = pg::translate(&store, identity.root_phys, pg::kernel_stack_guard_va());
+        let walk_ok = matches!(walk_identity, Some(t) if t.phys == 0x10_0000)
+            && matches!(walk_stack, Some(t) if t.phys == kernel_stack_phys + pg::KERNEL_STACK_PAGES * pg::PAGE_SIZE - 8)
+            && walk_guard.is_none();
+        let _ = writeln!(
+            serial,
+            "paging: identity {} GiB, {} tables, walk identity/stack/guard {}",
+            identity_gib,
+            identity.tables_used,
+            if walk_ok { "ok" } else { "MISMATCH" }
+        );
+        if !walk_ok {
+            let _ = writeln!(serial, "FATAL: page-table walk verification failed");
+            halt_forever();
+        }
+        let frames_allocated = store.frames.allocated_frames();
+
+        // Load our page tables. Identity mapping makes this safe
+        // mid-function: code, firmware stack, serial, GOP all keep
+        // their addresses.
+        unsafe {
+            cpu::enable_nxe();
+            cpu::write_cr3(identity.root_phys);
+            cpu::enable_cr0_write_protect();
+        }
+        let cr3 = cpu::read_cr3();
+        // Prove the high stack mapping is live: write via the high
+        // VA, read back via the identity-mapped physical address.
+        let pattern: u64 = 0xC0FF_EE00_1234_5678;
+        let stack_test_va = pg::kernel_stack_top_va() - 16;
+        let stack_test_phys = kernel_stack_phys + pg::KERNEL_STACK_PAGES * pg::PAGE_SIZE - 16;
+        unsafe {
+            core::ptr::write_volatile(stack_test_va as *mut u64, pattern);
+        }
+        let readback = unsafe { core::ptr::read_volatile(stack_test_phys as *const u64) };
+        let _ = writeln!(
+            serial,
+            "paging: cr3={:#x} (expected {:#x}) high-stack write/read {}",
+            cr3,
+            identity.root_phys,
+            if readback == pattern {
+                "ok"
+            } else {
+                "MISMATCH"
+            }
+        );
+        if cr3 != identity.root_phys || readback != pattern {
+            let _ = writeln!(serial, "FATAL: paging switch verification failed");
+            halt_forever();
+        }
+
+        // ---- Own GDT/TSS/IDT (interrupts still off) ----
+        unsafe {
+            cpu::load_gdt_tss(
+                pg::kernel_stack_top_va(),
+                pg::df_stack_top_va(),
+                pg::nmi_stack_top_va(),
+            );
+            cpu::load_idt();
+        }
+        let _ = writeln!(
+            serial,
+            "gdt/idt loaded; switching to own stack at {:#x} (guard {:#x})",
+            pg::kernel_stack_top_va(),
+            pg::kernel_stack_guard_va()
+        );
+
+        unsafe {
+            *core::ptr::addr_of_mut!(STAGE2) = Some(Stage2State {
+                boot_info: *boot_info,
+                live_regions: live,
+                truncated_regions: truncated,
+                usable_mib,
+                first_frame,
+                driver_count: registry.driver_count(),
+                device_count: registry.device_count(),
+                identity_gib,
+                tables_used: identity.tables_used,
+                frames_allocated,
+                cr3,
+                madt_found,
+                madt,
+            });
+            cpu::switch_stack_and_call(pg::kernel_stack_top_va(), kernel_stage2);
+        }
+    }
+
+    /// Stage 2: running on our own stack, GDT/IDT, and page tables.
+    /// Self-test exceptions, bring up APIC timer + PS/2 keyboard
+    /// IRQ, then wait for both to prove themselves.
+    extern "C" fn kernel_stage2() -> ! {
+        use core::sync::atomic::Ordering;
+        use crabby_kernel_core::paging as pg;
+        use crabby_kernel_core::ps2::ScancodeDecoder;
+
+        let state = unsafe { (*core::ptr::addr_of!(STAGE2)).unwrap() };
+        let boot_info = &state.boot_info;
+        let mut serial = Serial;
+
+        let rsp = cpu::current_rsp();
+        let (cs, ss, tr) = cpu::selectors();
+        let (gdt_base, gdt_limit) = cpu::gdt_base_limit();
+        let (idt_base, idt_limit) = cpu::idt_base_limit();
+        let rsp_ok = rsp >= pg::kernel_stack_base_va() && rsp < pg::kernel_stack_top_va();
+        let _ = writeln!(
+            serial,
+            "CRABBY-KERNEL-STAGE2 own stack rsp={:#x} in-range={} cs={:#x} ss={:#x} tr={:#x}",
+            rsp, rsp_ok, cs, ss, tr
+        );
+        let _ = writeln!(
+            serial,
+            "gdt base={:#x} limit={} idt base={:#x} limit={} cr3={:#x}",
+            gdt_base,
+            gdt_limit,
+            idt_base,
+            idt_limit,
+            cpu::read_cr3()
+        );
+        if !rsp_ok || cs != crabby_kernel_core::x86::SEL_KERNEL_CODE {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL stack/selector verification");
+            halt_forever();
+        }
+
+        // Exception self-test 1: int3 must land in our handler and
+        // return.
+        unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
+        let breakpoints = cpu::BREAKPOINTS.load(Ordering::Relaxed);
+        let _ = writeln!(serial, "self-test int3: breakpoints={}", breakpoints);
+
+        // Exception self-test 2: read the stack guard page; the #PF
+        // handler must see CR2 in the guard page and skip the
+        // 2-byte faulting instruction.
+        cpu::EXPECT_GUARD_FAULT.store(true, Ordering::Relaxed);
+        let guard_addr = pg::kernel_stack_guard_va() + 0x123;
+        unsafe {
+            let _byte: u8;
+            core::arch::asm!(
+                "mov al, [rcx]",
+                in("rcx") guard_addr,
+                lateout("al") _byte,
+                options(nostack),
+            );
+        }
+        let guard_faults = cpu::GUARD_FAULTS.load(Ordering::Relaxed);
+        let guard_cr2 = cpu::GUARD_FAULT_CR2.load(Ordering::Relaxed);
+        let _ = writeln!(
+            serial,
+            "self-test guard page: faults={} cr2={:#x}",
+            guard_faults, guard_cr2
+        );
+        if breakpoints != 1 || guard_faults != 1 {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL exception self-tests");
+            halt_forever();
+        }
+
+        // ---- Interrupts: PIC off, LAPIC + IOAPIC + PS/2 ----
+        apic_hw::mask_legacy_pic();
+        let lapic = match apic_hw::init_lapic(&state.madt) {
+            Some(info) => info,
+            None => {
+                let _ = writeln!(serial, "CRABBY-KERNEL-FAIL no local APIC (CPUID)");
+                halt_forever();
+            }
+        };
+        let _ = writeln!(
+            serial,
+            "lapic: id={} version={:#x} mode={} mmio={:#x}",
+            lapic.id,
+            lapic.version,
+            if lapic.x2apic { "x2apic" } else { "xapic-mmio" },
+            lapic.mmio_base
+        );
+        let ioapic = apic_hw::init_ioapic(&state.madt, lapic.id);
+        match &ioapic {
+            Some(setup) => {
+                let _ = writeln!(
+                    serial,
+                    "ioapic: id={} version={:#x} max_entry={} keyboard gsi={} pin={} vector={:#x}",
+                    setup.id,
+                    setup.version,
+                    setup.max_redir_entry,
+                    setup.keyboard_gsi,
+                    setup.keyboard_pin,
+                    crabby_kernel_core::x86::VEC_KEYBOARD
+                );
+            }
+            None => {
+                let _ = writeln!(serial, "ioapic: keyboard routing unavailable");
+            }
+        }
+        let ps2 = ps2_hw::init();
+        let _ = writeln!(
+            serial,
+            "ps2: present={} self_test={} config={:#x} keyboard_ack={}",
+            ps2.controller_present, ps2.self_test_ok, ps2.config, ps2.keyboard_ack
+        );
+
+        let timer = apic_hw::start_timer_periodic(100);
+        let _ = writeln!(
+            serial,
+            "apic timer: {} hz nominal, divide={}, initial={}, calibrated={} ({} ticks/10ms via PIT)",
+            timer.hz, timer.divide, timer.initial_count, timer.calibrated,
+            timer.calibration_ticks_10ms
+        );
+        if ioapic.is_some() && ps2.controller_present {
+            apic_hw::unmask_keyboard_irq();
+        }
+
+        cpu::sti();
+        let _ = writeln!(serial, "CRABBY-KERNEL-IRQ-READY interrupts enabled");
+
+        // Phase A: prove the timer fires (spin, bounded by TSC so a
+        // dead timer fails instead of hanging).
+        let wait_start_tsc = cpu::rdtsc();
+        while cpu::ticks() < 5 {
+            if cpu::rdtsc().wrapping_sub(wait_start_tsc) > 5_000_000_000 {
+                let _ = writeln!(
+                    serial,
+                    "CRABBY-KERNEL-FAIL apic timer did not tick (ticks={})",
+                    cpu::ticks()
+                );
+                cpu::cli();
+                halt_forever();
+            }
+            cpu::pause();
+        }
+        let _ = writeln!(serial, "apic timer ticking: ticks={}", cpu::ticks());
+
+        // Phase B: wait for 50 ticks total (~0.5 s at 100 Hz) and a
+        // decoded keyboard key press, bounded by TSC. The QEMU
+        // smoke script injects a key via the monitor after seeing
+        // IRQ-READY; on real hardware a human presses one.
+        let mut decoder = ScancodeDecoder::new();
+        let mut key_pressed = false;
+        let mut last_ascii: u8 = 0;
+        while cpu::ticks() < 50 || !key_pressed {
+            if cpu::rdtsc().wrapping_sub(wait_start_tsc) > 30_000_000_000 {
+                break;
+            }
+            // Drain scancodes (mask IRQs around the ring pop).
+            loop {
+                cpu::cli();
+                let byte = ps2_hw::pop_scancode();
+                cpu::sti();
+                let Some(byte) = byte else { break };
+                if let Some(ev) = decoder.feed(byte) {
+                    let _ = write!(
+                        serial,
+                        "key: scancode={:#x} extended={} pressed={} ascii=",
+                        ev.code, ev.extended, ev.pressed
+                    );
+                    match ev.ascii {
+                        Some(b'\n') => {
+                            let _ = writeln!(serial, "<enter>");
+                        }
+                        Some(b' ') => {
+                            let _ = writeln!(serial, "<space>");
+                        }
+                        Some(c) if c.is_ascii_graphic() => {
+                            let _ = writeln!(serial, "'{}'", c as char);
+                        }
+                        Some(c) => {
+                            let _ = writeln!(serial, "<{:#x}>", c);
+                        }
+                        None => {
+                            let _ = writeln!(serial, "<none>");
+                        }
+                    }
+                    if ev.pressed {
+                        key_pressed = true;
+                        if let Some(c) = ev.ascii {
+                            last_ascii = c;
+                        }
+                    }
+                }
+            }
+            cpu::hlt();
+        }
+        let elapsed_tsc = cpu::rdtsc().wrapping_sub(wait_start_tsc);
+        let ticks = cpu::ticks();
+        let keyboard_irqs = cpu::KEYBOARD_IRQS.load(Ordering::Relaxed);
+
+        // Summary to ring log, serial, and framebuffer console.
         let log = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_LOG) };
         let _ = writeln!(log, "Crabby kernel prototype: hello from ring 0");
         let _ = writeln!(
             log,
-            "memory: {} regions ({} truncated), {} MiB usable",
-            live, truncated, usable_mib
+            "memory: {} regions ({} truncated), {} MiB usable, first frame {:#x}",
+            state.live_regions, state.truncated_regions, state.usable_mib, state.first_frame
         );
-        match first_frame {
-            Some(frame) => {
-                let _ = writeln!(log, "first free frame: {:#x}", frame);
-            }
-            None => {
-                let _ = writeln!(log, "first free frame: none (no usable memory)");
-            }
-        }
-        let _ = writeln!(log, "acpi rsdp: {:#x}", boot_info.rsdp_addr);
+        let _ = writeln!(
+            log,
+            "paging: own CR3 {:#x}, identity {} GiB ({} tables, {} frames), stacks high+guard",
+            state.cr3, state.identity_gib, state.tables_used, state.frames_allocated
+        );
+        let _ = writeln!(
+            log,
+            "cpu: own GDT/IDT/TSS, own stack, int3+guard-fault self-tests ok"
+        );
+        let _ = writeln!(
+            log,
+            "irq: apic timer {} ticks, keyboard {} irqs, spurious {}, apic errors {}, unexpected {}",
+            ticks,
+            keyboard_irqs,
+            cpu::SPURIOUS_IRQS.load(Ordering::Relaxed),
+            cpu::APIC_ERROR_IRQS.load(Ordering::Relaxed),
+            cpu::UNEXPECTED_IRQS.load(Ordering::Relaxed)
+        );
         let _ = writeln!(
             log,
             "drivers registered: {} (devices enumerated: {}, bound: 0 - no bus enumeration yet)",
-            registry.driver_count(),
-            registry.device_count()
+            state.driver_count, state.device_count
         );
         let _ = writeln!(
             log,
-            "status: firmware paging/GDT/IDT/stack still in use; no scheduler, no userspace"
+            "status: BSP only (madt_found={}); no scheduler/userspace/heap; identity RW (no W^X yet)",
+            state.madt_found
         );
 
         let mut replay = [0u8; 4096];
@@ -572,16 +1040,43 @@ mod uefi {
                     PixelFormat::from_gop(fb.pixel_format).unwrap(),
                 ) {
                     console.write_str(text);
-                    console.write_str("\nCRABBY-KERNEL-HELLO-OK\n");
+                    if key_pressed {
+                        console.write_str("\nCRABBY-KERNEL-CPU-IRQ-OK\n");
+                    }
+                    console.write_str("CRABBY-KERNEL-HELLO-OK\n");
                 }
             }
         }
+        let _ = writeln!(
+            serial,
+            "irq wait: ticks={} keyboard_irqs={} key_pressed={} last_ascii={:#x} dropped_scancodes={} elapsed_tsc={}",
+            ticks,
+            keyboard_irqs,
+            key_pressed,
+            last_ascii,
+            ps2_hw::dropped_scancodes(),
+            elapsed_tsc
+        );
+        if key_pressed && ticks >= 50 {
+            let _ = writeln!(serial, "CRABBY-KERNEL-CPU-IRQ-OK");
+        } else if ticks >= 50 {
+            let _ = writeln!(
+                serial,
+                "CRABBY-KERNEL-CPU-OK-NO-KEY (timer ok; no keyboard IRQ seen)"
+            );
+        } else {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL irq wait timed out");
+            cpu::cli();
+            halt_forever();
+        }
         let _ = writeln!(serial, "CRABBY-KERNEL-HELLO-OK");
+        cpu::cli();
         halt_forever();
     }
 
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
+        cpu::cli();
         let mut serial = Serial;
         let _ = writeln!(serial, "CRABBY-KERNEL-PANIC: {}", info.message());
         if let Some(loc) = info.location() {

@@ -1,0 +1,271 @@
+//! PS/2 keyboard scancode decoding (set 1, pure logic).
+//!
+//! The controller is programmed with translation on, so the bytes
+//! arriving on IRQ1 are set-1 make/break codes: bit 7 set means
+//! key release, 0xE0 prefixes extended keys. Decoding is a small
+//! state machine (prefix, shift, caps lock) and is host-tested;
+//! the port I/O that feeds it lives in the boot crate.
+//!
+//! Scope, honestly: enough to prove the IRQ path and echo typed
+//! characters. No keymap tables for other layouts, no typematic
+//! control, no mouse (IRQ12 stays masked).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    /// Raw set-1 scancode without the break bit.
+    pub code: u8,
+    pub extended: bool,
+    pub pressed: bool,
+    /// Decoded ASCII for printable keys on a US layout, if any.
+    pub ascii: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScancodeDecoder {
+    extended_pending: bool,
+    shift: bool,
+    caps_lock: bool,
+}
+
+impl ScancodeDecoder {
+    pub const fn new() -> Self {
+        ScancodeDecoder {
+            extended_pending: false,
+            shift: false,
+            caps_lock: false,
+        }
+    }
+
+    /// Feed one byte from the controller. Returns `None` for the
+    /// 0xE0 prefix byte itself (the event follows on the next byte).
+    pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
+        if byte == 0xE0 {
+            self.extended_pending = true;
+            return None;
+        }
+        let extended = self.extended_pending;
+        self.extended_pending = false;
+        let pressed = byte & 0x80 == 0;
+        let code = byte & 0x7F;
+        if !extended {
+            match code {
+                0x2A | 0x36 => self.shift = pressed, // left/right shift
+                0x3A if pressed => self.caps_lock = !self.caps_lock,
+                _ => {}
+            }
+        }
+        let ascii = if pressed && !extended {
+            decode_ascii(code, self.shift, self.caps_lock)
+        } else {
+            None
+        };
+        Some(KeyEvent {
+            code,
+            extended,
+            pressed,
+            ascii,
+        })
+    }
+}
+
+impl Default for ScancodeDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn decode_ascii(code: u8, shift: bool, caps: bool) -> Option<u8> {
+    // Letters: caps XOR shift selects upper case.
+    let letter = |lower: u8| -> u8 {
+        if shift ^ caps {
+            lower - 32
+        } else {
+            lower
+        }
+    };
+    let pick = |plain: u8, shifted: u8| -> u8 {
+        if shift {
+            shifted
+        } else {
+            plain
+        }
+    };
+    Some(match code {
+        0x01 => 0x1B, // Esc
+        0x02 => pick(b'1', b'!'),
+        0x03 => pick(b'2', b'@'),
+        0x04 => pick(b'3', b'#'),
+        0x05 => pick(b'4', b'$'),
+        0x06 => pick(b'5', b'%'),
+        0x07 => pick(b'6', b'^'),
+        0x08 => pick(b'7', b'&'),
+        0x09 => pick(b'8', b'*'),
+        0x0A => pick(b'9', b'('),
+        0x0B => pick(b'0', b')'),
+        0x0C => pick(b'-', b'_'),
+        0x0D => pick(b'=', b'+'),
+        0x0E => 0x08,  // Backspace
+        0x0F => b'\t', // Tab
+        0x10 => letter(b'q'),
+        0x11 => letter(b'w'),
+        0x12 => letter(b'e'),
+        0x13 => letter(b'r'),
+        0x14 => letter(b't'),
+        0x15 => letter(b'y'),
+        0x16 => letter(b'u'),
+        0x17 => letter(b'i'),
+        0x18 => letter(b'o'),
+        0x19 => letter(b'p'),
+        0x1A => pick(b'[', b'{'),
+        0x1B => pick(b']', b'}'),
+        0x1C => b'\n', // Enter
+        0x1E => letter(b'a'),
+        0x1F => letter(b's'),
+        0x20 => letter(b'd'),
+        0x21 => letter(b'f'),
+        0x22 => letter(b'g'),
+        0x23 => letter(b'h'),
+        0x24 => letter(b'j'),
+        0x25 => letter(b'k'),
+        0x26 => letter(b'l'),
+        0x27 => pick(b';', b':'),
+        0x28 => pick(b'\'', b'"'),
+        0x29 => pick(b'`', b'~'),
+        0x2B => pick(b'\\', b'|'),
+        0x2C => letter(b'z'),
+        0x2D => letter(b'x'),
+        0x2E => letter(b'c'),
+        0x2F => letter(b'v'),
+        0x30 => letter(b'b'),
+        0x31 => letter(b'n'),
+        0x32 => letter(b'm'),
+        0x33 => pick(b',', b'<'),
+        0x34 => pick(b'.', b'>'),
+        0x35 => pick(b'/', b'?'),
+        0x39 => b' ', // Space
+        _ => return None,
+    })
+}
+
+/// Fixed-capacity byte ring for IRQ-to-main handoff. The IRQ handler
+/// pushes raw scancodes (bounded, no allocation, drops on overflow
+/// and counts the drops); the main loop pops and decodes. Single
+/// producer (IRQ, IF cleared on entry) / single consumer (main,
+/// which must pop with interrupts briefly masked or accept the
+/// documented race) — the boot crate masks IRQs while popping.
+#[derive(Debug)]
+pub struct ScancodeRing<const N: usize> {
+    buf: [u8; N],
+    head: usize, // pop side
+    tail: usize, // push side
+    len: usize,
+    pub dropped: u64,
+}
+
+impl<const N: usize> ScancodeRing<N> {
+    pub const fn new() -> Self {
+        ScancodeRing {
+            buf: [0; N],
+            head: 0,
+            tail: 0,
+            len: 0,
+            dropped: 0,
+        }
+    }
+
+    pub fn push(&mut self, byte: u8) {
+        if self.len == N {
+            self.dropped += 1;
+            return;
+        }
+        self.buf[self.tail] = byte;
+        self.tail = (self.tail + 1) % N;
+        self.len += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let byte = self.buf[self.head];
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        Some(byte)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<const N: usize> Default for ScancodeRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_and_break_codes() {
+        let mut d = ScancodeDecoder::new();
+        let ev = d.feed(0x1E).unwrap(); // 'a' make
+        assert!(ev.pressed);
+        assert_eq!(ev.ascii, Some(b'a'));
+        let ev = d.feed(0x9E).unwrap(); // 'a' break
+        assert!(!ev.pressed);
+        assert_eq!(ev.code, 0x1E);
+        assert_eq!(ev.ascii, None);
+    }
+
+    #[test]
+    fn shift_and_caps() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x2A); // shift down
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        assert_eq!(d.feed(0x02).unwrap().ascii, Some(b'!'));
+        d.feed(0xAA); // shift up
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        d.feed(0x3A); // caps on
+        d.feed(0xBA);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        // Caps does not shift digits.
+        assert_eq!(d.feed(0x02).unwrap().ascii, Some(b'1'));
+    }
+
+    #[test]
+    fn extended_prefix() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0x48).unwrap(); // up arrow make
+        assert!(ev.extended && ev.pressed);
+        assert_eq!(ev.ascii, None);
+        // Prefix state does not leak into the next key.
+        let ev = d.feed(0x1E).unwrap();
+        assert!(!ev.extended);
+    }
+
+    #[test]
+    fn ring_wraps_and_counts_drops() {
+        let mut ring = ScancodeRing::<4>::new();
+        for b in [1u8, 2, 3, 4] {
+            ring.push(b);
+        }
+        ring.push(5); // full: dropped
+        assert_eq!(ring.dropped, 1);
+        assert_eq!(ring.pop(), Some(1));
+        ring.push(5); // wraps into the freed slot
+        assert_eq!(ring.pop(), Some(2));
+        assert_eq!(ring.pop(), Some(3));
+        assert_eq!(ring.pop(), Some(4));
+        assert_eq!(ring.pop(), Some(5));
+        assert_eq!(ring.pop(), None);
+        assert!(ring.is_empty());
+    }
+}
