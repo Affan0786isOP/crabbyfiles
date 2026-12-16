@@ -2544,6 +2544,10 @@ mod tests {
         // Whatever this machine is, the report must be complete and
         // every check must name its evidence.
         let report = probe_all(&AgentPolicy::new(), &ScanEngine::Unavailable);
+        // 6 base + malware; macOS adds FileVault/Gatekeeper checks.
+        #[cfg(target_os = "macos")]
+        assert_eq!(report.checks.len(), 9);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(report.checks.len(), 7);
         for c in &report.checks {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
