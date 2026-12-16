@@ -32,9 +32,18 @@
 //! [`WaylandWindow::create_layer_surface`] creates/configures a
 //! real layer surface on a second `wl_surface` with
 //! configure/ack/closed driven through
-//! [`crate::layer_shell::LayerLifecycle`]. Presenting buffers to
-//! layer surfaces and routing their input are not wired yet, so
-//! no visible panel/greeter is claimed from the bind alone.
+//! [`crate::layer_shell::LayerLifecycle`].
+//! [`WaylandWindow::present_layer_surface`] presents `wl_shm`
+//! buffers to it (per-surface buffer pool, per-surface
+//! fractional-scale + viewport when advertised, integer
+//! buffer-scale fallback, frames deferred until configure /
+//! buffer release), and pointer/keyboard input is routed by
+//! entered surface into a separate layer event queue
+//! ([`WaylandWindow::poll_layer_event`]) so panel input never
+//! lands in the toplevel. Not wired yet: driving layer surfaces
+//! from the shell binary, text-input/IME on layer surfaces,
+//! popups, and per-output placement choice. Mock-compositor
+//! verified only; no real-compositor claim.
 //!
 //! Known limitations, honestly: no cursor
 //! theming (`set_cursor` is a no-op), no touch, and key translation
@@ -46,7 +55,10 @@
 
 use crate::dnd;
 use crate::ime::{ComposeOutcome, ComposeState, DeadKey, TextInputV3State};
-use crate::layer_shell::{self, LayerLifecycle, LayerState, LayerSurfaceConfig};
+use crate::layer_shell::{
+    self, plan_presentation, route_input_surface, InputRoute, LayerLifecycle, LayerState,
+    LayerSurfaceConfig,
+};
 use crate::wayland::{
     decode_handshake_event, decode_message, encode_bind, encode_get_registry, encode_sync,
     ArgReader, ArgWriter, Global, HandshakeEvent, IdAllocator, Message, WL_DISPLAY_ID,
@@ -304,6 +316,7 @@ fn socket_path() -> Result<PathBuf, PlatformError> {
 
 mod op {
     pub const COMPOSITOR_CREATE_SURFACE: u16 = 0;
+    pub const COMPOSITOR_CREATE_REGION: u16 = 1;
     pub const SHM_CREATE_POOL: u16 = 0;
     pub const SHM_EVENT_FORMAT: u16 = 0;
     pub const SHM_POOL_CREATE_BUFFER: u16 = 0;
@@ -313,6 +326,7 @@ mod op {
     pub const SURFACE_DESTROY: u16 = 0;
     pub const SURFACE_ATTACH: u16 = 1;
     pub const SURFACE_DAMAGE: u16 = 2;
+    pub const SURFACE_SET_INPUT_REGION: u16 = 5;
     pub const SURFACE_COMMIT: u16 = 6;
     pub const SURFACE_SET_BUFFER_SCALE: u16 = 8;
     pub const SURFACE_DAMAGE_BUFFER: u16 = 9;
@@ -323,10 +337,15 @@ mod op {
     pub const OUTPUT_EVENT_SCALE: u16 = 3;
     // wp_fractional_scale_manager_v1 / wp_fractional_scale_v1
     pub const FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE: u16 = 1;
+    pub const FRACTIONAL_SCALE_DESTROY: u16 = 0;
     pub const FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE: u16 = 0;
     // wp_viewporter / wp_viewport
     pub const VIEWPORTER_GET_VIEWPORT: u16 = 1;
+    pub const VIEWPORT_DESTROY: u16 = 0;
     pub const VIEWPORT_SET_DESTINATION: u16 = 2;
+    // wl_region
+    pub const REGION_DESTROY: u16 = 0;
+    pub const REGION_ADD: u16 = 1;
     // zwp_text_input_manager_v3 / zwp_text_input_v3 requests
     pub const TEXT_INPUT_MANAGER_GET_TEXT_INPUT: u16 = 1;
     pub const TEXT_INPUT_ENABLE: u16 = 1;
@@ -823,14 +842,50 @@ struct PendingRead {
     finish_offer: Option<u32>,
 }
 
+/// Outcome of [`WaylandWindow::present_layer_surface`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPresentOutcome {
+    /// Buffer attached, damaged and committed.
+    Presented,
+    /// Stored as the pending frame; presented automatically
+    /// once the configure arrives and is acked.
+    DeferredAwaitingConfigure,
+    /// Stored as the pending frame; presented automatically
+    /// when the compositor releases a buffer.
+    DeferredBuffersBusy,
+}
+
+/// One event for a layer surface, kept apart from the toplevel
+/// [`Event`] queue: `layer_surface` is the
+/// `zwlr_layer_surface_v1` id from `create_layer_surface`, and
+/// `event` uses the same unified model (Resize = configured
+/// logical size, ScaleChanged = per-surface scale, mouse/key/
+/// focus routed by entered surface, Close = compositor closed
+/// the layer surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerSurfaceEvent {
+    pub layer_surface: u32,
+    pub event: Event,
+}
+
 /// One live `zwlr_layer_surface_v1` on its own `wl_surface`,
-/// created by [`WaylandWindow::create_layer_surface`]. Rendering
-/// to it and routing its input are not wired yet; this tracks
-/// the protocol lifecycle (configure/ack/closed) honestly.
+/// created by [`WaylandWindow::create_layer_surface`], with its
+/// own shm buffer pool and per-surface scale state (a panel on
+/// a 125% output must not inherit the toplevel's 150%).
 struct LiveLayerSurface {
     wl_surface: u32,
     config: LayerSurfaceConfig,
     lifecycle: LayerLifecycle,
+    buffers: Vec<ShmBuffer>,
+    pending_frame: Option<(Vec<u32>, u32, u32)>,
+    viewport: Option<u32>,
+    fractional_scale: Option<u32>,
+    fractional_120: Option<u32>,
+    preferred_buffer_scale: Option<i32>,
+    entered_outputs: HashSet<u32>,
+    last_viewport_dest: Option<(u32, u32)>,
+    last_buffer_scale: i32,
+    pointer_pos: (i32, i32),
 }
 
 pub struct WaylandWindow {
@@ -909,6 +964,14 @@ pub struct WaylandWindow {
     layer_shell: Option<u32>,
     layer_shell_version: u32,
     layer_surfaces: HashMap<u32, LiveLayerSurface>,
+    layer_queue: VecDeque<LayerSurfaceEvent>,
+    /// `wl_surface` the pointer / keyboard currently entered;
+    /// motion/button/key streams carry no surface, so routing
+    /// remembers the enter target.
+    pointer_surface: Option<u32>,
+    keyboard_surface: Option<u32>,
+    /// Layer surface key-repeat synthesis belongs to, if any.
+    repeat_layer: Option<u32>,
 }
 
 impl WaylandWindow {
@@ -1000,6 +1063,10 @@ impl WaylandWindow {
             layer_shell: None,
             layer_shell_version: 0,
             layer_surfaces: HashMap::new(),
+            layer_queue: VecDeque::new(),
+            pointer_surface: None,
+            keyboard_surface: None,
+            repeat_layer: None,
         };
 
         // Registry handshake: get_registry + sync, collect globals until
@@ -1202,7 +1269,8 @@ impl WaylandWindow {
         match self.layer_shell_version() {
             Some(v) => format!(
                 "layer-shell available (zwlr_layer_shell_v1 v{v}); \
-                 surface rendering/input not wired yet"
+                 buffer presentation + input routing wired, \
+                 shell binary not driving it yet"
             ),
             None => "layer-shell unavailable on this compositor \
                      (GNOME?); shell surfaces fall back to ordinary windows"
@@ -1211,13 +1279,13 @@ impl WaylandWindow {
     }
 
     /// Create a real layer surface on a fresh `wl_surface`:
-    /// `get_layer_surface`, the ordered configure requests, then
-    /// the initial commit (no buffer — the compositor replies
-    /// with `configure`, which dispatch acks). Returns the
-    /// `zwlr_layer_surface_v1` object id. Presenting buffers to
-    /// it is the next slice; until then it is a configured,
-    /// unmapped layer surface, and callers must not claim a
-    /// visible panel/greeter from it.
+    /// per-surface fractional-scale/viewport objects when those
+    /// globals exist, `get_layer_surface`, the ordered configure
+    /// requests, then the initial commit (no buffer — the
+    /// compositor replies with `configure`, which dispatch acks
+    /// and queues as a layer `Resize` event). Returns the
+    /// `zwlr_layer_surface_v1` object id for
+    /// [`Self::present_layer_surface`] / layer events.
     pub fn create_layer_surface(
         &mut self,
         config: LayerSurfaceConfig,
@@ -1236,6 +1304,35 @@ impl WaylandWindow {
             op::COMPOSITOR_CREATE_SURFACE,
             w.finish(),
         ))?;
+        // Per-surface scale objects, mirroring the toplevel:
+        // fractional preferred scale + viewport destination give
+        // true fractional scaling for this surface alone.
+        let mut fractional_scale = None;
+        if let Some(manager) = self.fractional_manager {
+            let id = self.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(wl_surface);
+            self.send(&Message::new(
+                manager,
+                op::FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE,
+                w.finish(),
+            ))?;
+            fractional_scale = Some(id);
+        }
+        let mut viewport = None;
+        if let Some(viewporter) = self.viewporter {
+            let id = self.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(wl_surface);
+            self.send(&Message::new(
+                viewporter,
+                op::VIEWPORTER_GET_VIEWPORT,
+                w.finish(),
+            ))?;
+            viewport = Some(id);
+        }
         let layer_surface = self.ids.alloc();
         self.send(&layer_shell::encode_get_layer_surface(
             shell,
@@ -1255,9 +1352,375 @@ impl WaylandWindow {
                 wl_surface,
                 config,
                 lifecycle: LayerLifecycle::default(),
+                buffers: Vec::new(),
+                pending_frame: None,
+                viewport,
+                fractional_scale,
+                fractional_120: None,
+                preferred_buffer_scale: None,
+                entered_outputs: HashSet::new(),
+                last_viewport_dest: None,
+                last_buffer_scale: 1,
+                pointer_pos: (0, 0),
             },
         );
         Ok(layer_surface)
+    }
+
+    /// Known scale for one layer surface in 120ths: its own
+    /// fractional preferred scale, else its preferred integer
+    /// buffer scale, else the max entered-output integer scale.
+    fn layer_scale_120(&self, surface: &LiveLayerSurface) -> Option<u32> {
+        if let Some(n) = surface.fractional_120 {
+            return Some(n);
+        }
+        if let Some(scale) = surface.preferred_buffer_scale {
+            return Some((scale.max(1) as u32) * 120);
+        }
+        surface
+            .entered_outputs
+            .iter()
+            .filter_map(|id| self.outputs.get(id))
+            .copied()
+            .max()
+            .map(|scale| (scale.max(1) as u32) * 120)
+    }
+
+    /// Per-surface scale factor (e.g. 1.25), once the compositor
+    /// has told us one; `None` before that / unknown surface.
+    /// Callers render layer frames at
+    /// `configured logical size * this factor` device pixels.
+    pub fn layer_surface_scale(&self, layer_surface: u32) -> Option<f32> {
+        let surface = self.layer_surfaces.get(&layer_surface)?;
+        self.layer_scale_120(surface).map(|n| n as f32 / 120.0)
+    }
+
+    /// Present a device-pixel framebuffer (`width`x`height`,
+    /// ARGB8888 words like [`Window::present`]) to a layer
+    /// surface: plan scale handling via
+    /// [`layer_shell::plan_presentation`], copy into the
+    /// surface's own shm pool, set viewport destination /
+    /// buffer scale as needed, attach + damage + commit.
+    ///
+    /// A frame offered before the first configure, or while
+    /// every buffer is compositor-busy, is stored and presented
+    /// automatically on configure-ack / buffer release
+    /// (deferred outcomes say so). A frame whose size does not
+    /// match the configured logical size at the surface's known
+    /// scale is an error naming the expected size — never a
+    /// silently stretched panel.
+    pub fn present_layer_surface(
+        &mut self,
+        layer_surface: u32,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+    ) -> Result<LayerPresentOutcome, String> {
+        if width == 0 || height == 0 {
+            return Err("framebuffer size is 0".into());
+        }
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|n| framebuffer.len() >= *n)
+            .ok_or("framebuffer shorter than width*height")?;
+        if self.closed {
+            return Err("wayland connection is closed".into());
+        }
+        let (wl_surface, logical, scale_120, viewport, may_commit) = {
+            let surface = self
+                .layer_surfaces
+                .get(&layer_surface)
+                .ok_or_else(|| format!("unknown layer surface {layer_surface}"))?;
+            if surface.lifecycle.is_closed() {
+                return Err("layer surface is closed; destroy it".into());
+            }
+            (
+                surface.wl_surface,
+                surface.lifecycle.configured_size(),
+                self.layer_scale_120(surface),
+                surface.viewport,
+                surface.lifecycle.may_commit_buffer(),
+            )
+        };
+        let Some(logical) = logical else {
+            if let Some(surface) = self.layer_surfaces.get_mut(&layer_surface) {
+                surface.pending_frame = Some((framebuffer[..pixels].to_vec(), width, height));
+            }
+            return Ok(LayerPresentOutcome::DeferredAwaitingConfigure);
+        };
+        if may_commit.is_err() {
+            // Configure arrived but its ack has not been sent yet
+            // (dispatch acks immediately, so this is defensive).
+            if let Some(surface) = self.layer_surfaces.get_mut(&layer_surface) {
+                surface.pending_frame = Some((framebuffer[..pixels].to_vec(), width, height));
+            }
+            return Ok(LayerPresentOutcome::DeferredAwaitingConfigure);
+        }
+        let plan = plan_presentation(
+            logical,
+            (width, height),
+            scale_120,
+            viewport.is_some(),
+            self.compositor_version,
+        )?;
+        if plan.buffer_scale != 1 && self.compositor_version < 3 {
+            return Err("integer buffer scale needs wl_compositor v3+ (set_buffer_scale)".into());
+        }
+        // Pick a free buffer of the right size from this
+        // surface's pool, else create one (up to 4), else defer
+        // until release — same discipline as the toplevel, but
+        // pools never mix, so a busy panel cannot starve or
+        // steal the explorer's buffers.
+        let mut wrong_size: Vec<ShmBuffer> = Vec::new();
+        let mut index = {
+            let surface = self.layer_surfaces.get_mut(&layer_surface).unwrap();
+            match surface
+                .buffers
+                .iter()
+                .position(|b| !b.busy && b.width == width && b.height == height)
+            {
+                Some(i) => Some(i),
+                None => {
+                    let mut i = 0;
+                    while i < surface.buffers.len() {
+                        if !surface.buffers[i].busy
+                            && (surface.buffers[i].width != width
+                                || surface.buffers[i].height != height)
+                        {
+                            wrong_size.push(surface.buffers.remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    None
+                }
+            }
+        };
+        for buf in wrong_size {
+            self.destroy_shm_buffer(buf);
+        }
+        if index.is_none() {
+            let pool_len = self
+                .layer_surfaces
+                .get(&layer_surface)
+                .map(|s| s.buffers.len())
+                .unwrap_or(0);
+            if pool_len >= 4 {
+                if let Some(surface) = self.layer_surfaces.get_mut(&layer_surface) {
+                    surface.pending_frame = Some((framebuffer[..pixels].to_vec(), width, height));
+                }
+                return Ok(LayerPresentOutcome::DeferredBuffersBusy);
+            }
+            match self.create_shm_buffer(width, height) {
+                Some(buf) => {
+                    let surface = self.layer_surfaces.get_mut(&layer_surface).unwrap();
+                    surface.buffers.push(buf);
+                    index = Some(surface.buffers.len() - 1);
+                }
+                None => return Err("could not create wl_shm buffer for layer surface".into()),
+            }
+        }
+        let index = index.unwrap();
+        let buffer_id = {
+            let surface = self.layer_surfaces.get_mut(&layer_surface).unwrap();
+            let buf = &mut surface.buffers[index];
+            unsafe {
+                ptr::copy_nonoverlapping(framebuffer.as_ptr() as *const u8, buf.ptr, pixels * 4);
+            }
+            buf.busy = true;
+            surface.pending_frame = None;
+            buf.id
+        };
+        // Double-buffered scale state, applied by the commit.
+        if let (Some(viewport), Some(dest)) = (viewport, plan.viewport_destination) {
+            let changed = {
+                let surface = self.layer_surfaces.get_mut(&layer_surface).unwrap();
+                if surface.last_viewport_dest != Some(dest) {
+                    surface.last_viewport_dest = Some(dest);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let mut w = ArgWriter::new();
+                w.int(dest.0 as i32);
+                w.int(dest.1 as i32);
+                self.send_best_effort(&Message::new(
+                    viewport,
+                    op::VIEWPORT_SET_DESTINATION,
+                    w.finish(),
+                ));
+            }
+        }
+        if self.compositor_version >= 3 {
+            let changed = {
+                let surface = self.layer_surfaces.get_mut(&layer_surface).unwrap();
+                if surface.last_buffer_scale != plan.buffer_scale {
+                    surface.last_buffer_scale = plan.buffer_scale;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let mut w = ArgWriter::new();
+                w.int(plan.buffer_scale);
+                self.send_best_effort(&Message::new(
+                    wl_surface,
+                    op::SURFACE_SET_BUFFER_SCALE,
+                    w.finish(),
+                ));
+            }
+        }
+        let mut w = ArgWriter::new();
+        w.object(buffer_id);
+        w.int(0);
+        w.int(0);
+        self.send_best_effort(&Message::new(wl_surface, op::SURFACE_ATTACH, w.finish()));
+        // Full damage: buffers rotate and may hold an older
+        // frame. damage_buffer is in device pixels, surface
+        // damage in logical coordinates.
+        let (dw, dh) = if plan.damage_buffer {
+            plan.device
+        } else {
+            plan.logical
+        };
+        let mut w = ArgWriter::new();
+        w.int(0);
+        w.int(0);
+        w.int(dw as i32);
+        w.int(dh as i32);
+        let damage_op = if plan.damage_buffer {
+            op::SURFACE_DAMAGE_BUFFER
+        } else {
+            op::SURFACE_DAMAGE
+        };
+        self.send_best_effort(&Message::new(wl_surface, damage_op, w.finish()));
+        self.send_best_effort(&Message::new(wl_surface, op::SURFACE_COMMIT, Vec::new()));
+        Ok(LayerPresentOutcome::Presented)
+    }
+
+    /// Set (or clear, with `None` = whole surface) the input
+    /// region of a layer surface in logical coordinates:
+    /// `Some(&[])` makes it click-through (wallpaper), a rect
+    /// list limits hits to e.g. the visible banner card.
+    /// Applied with a commit (no buffer change).
+    pub fn set_layer_input_region(
+        &mut self,
+        layer_surface: u32,
+        rects: Option<&[(i32, i32, i32, i32)]>,
+    ) -> Result<(), String> {
+        let wl_surface = self
+            .layer_surfaces
+            .get(&layer_surface)
+            .map(|s| s.wl_surface)
+            .ok_or_else(|| format!("unknown layer surface {layer_surface}"))?;
+        if let Some(rects) = rects {
+            if rects.len() > 256 || rects.iter().any(|r| r.2 <= 0 || r.3 <= 0) {
+                return Err("input region rects must be <=256 with positive size".into());
+            }
+        }
+        let region = match rects {
+            None => 0,
+            Some(rects) => {
+                let region = self.ids.alloc();
+                let mut w = ArgWriter::new();
+                w.new_id(region);
+                self.send_best_effort(&Message::new(
+                    self.compositor,
+                    op::COMPOSITOR_CREATE_REGION,
+                    w.finish(),
+                ));
+                for &(x, y, width, height) in rects {
+                    let mut w = ArgWriter::new();
+                    w.int(x);
+                    w.int(y);
+                    w.int(width);
+                    w.int(height);
+                    self.send_best_effort(&Message::new(region, op::REGION_ADD, w.finish()));
+                }
+                region
+            }
+        };
+        let mut w = ArgWriter::new();
+        w.object(region);
+        self.send_best_effort(&Message::new(
+            wl_surface,
+            op::SURFACE_SET_INPUT_REGION,
+            w.finish(),
+        ));
+        self.send_best_effort(&Message::new(wl_surface, op::SURFACE_COMMIT, Vec::new()));
+        if region != 0 {
+            // The compositor copies the region on
+            // set_input_region; the object can go.
+            self.send_best_effort(&Message::new(region, op::REGION_DESTROY, Vec::new()));
+        }
+        Ok(())
+    }
+
+    /// Drain one queued layer event without waiting.
+    pub fn next_layer_event(&mut self) -> Option<LayerSurfaceEvent> {
+        self.layer_queue.pop_front()
+    }
+
+    /// Wait up to `timeout` for a layer event, pumping the
+    /// connection (toplevel events queue as usual meanwhile).
+    pub fn poll_layer_event(&mut self, timeout: Duration) -> Option<LayerSurfaceEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.layer_queue.pop_front() {
+                return Some(event);
+            }
+            if self.closed || Instant::now() >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = self.pump(remaining);
+            self.synthesize_repeat();
+        }
+    }
+
+    /// (wl_surface, layer_surface) pairs for input routing.
+    fn layer_pairs(&self) -> Vec<(u32, u32)> {
+        self.layer_surfaces
+            .iter()
+            .map(|(id, s)| (s.wl_surface, *id))
+            .collect()
+    }
+
+    fn route_surface(&self, wl_surface: u32) -> InputRoute {
+        route_input_surface(wl_surface, self.surface, &self.layer_pairs())
+    }
+
+    /// Queue an input event where it belongs; input for a
+    /// surface we no longer own is dropped, never misrouted.
+    fn push_routed(&mut self, route: InputRoute, event: Event) {
+        match route {
+            InputRoute::Toplevel => self.queue.push_back(event),
+            InputRoute::Layer(layer_surface) => self.layer_queue.push_back(LayerSurfaceEvent {
+                layer_surface,
+                event,
+            }),
+            InputRoute::Unknown => {}
+        }
+    }
+
+    fn pointer_route(&self) -> InputRoute {
+        // Protocol guarantees enter before motion/button; the
+        // None case only covers a compositor that skipped it,
+        // where the toplevel is the historical target.
+        match self.pointer_surface {
+            Some(surface) => self.route_surface(surface),
+            None => InputRoute::Toplevel,
+        }
+    }
+
+    fn keyboard_route(&self) -> InputRoute {
+        match self.keyboard_surface {
+            Some(surface) => self.route_surface(surface),
+            None => InputRoute::Toplevel,
+        }
     }
 
     pub fn layer_surface_state(&self, layer_surface: u32) -> Option<LayerState> {
@@ -1270,13 +1733,39 @@ impl WaylandWindow {
         self.layer_surfaces.get(&layer_surface).map(|s| &s.config)
     }
 
-    /// Destroy a layer surface and its `wl_surface`. Ids are not
-    /// released locally: the compositor's `delete_id` does that.
+    /// Destroy a layer surface, its buffer pool, viewport /
+    /// fractional-scale objects and its `wl_surface`. Ids are
+    /// not released locally: the compositor's `delete_id` does
+    /// that. Input targets pointing at it are cleared so a
+    /// late motion/key stream cannot route to a dead surface.
     pub fn destroy_layer_surface(&mut self, layer_surface: u32) -> bool {
-        let Some(surface) = self.layer_surfaces.remove(&layer_surface) else {
+        let Some(mut surface) = self.layer_surfaces.remove(&layer_surface) else {
             return false;
         };
+        if self.pointer_surface == Some(surface.wl_surface) {
+            self.pointer_surface = None;
+        }
+        if self.keyboard_surface == Some(surface.wl_surface) {
+            self.keyboard_surface = None;
+            if self.repeat_layer == Some(layer_surface) {
+                self.repeat_key = None;
+                self.repeat_layer = None;
+            }
+        }
+        for buf in surface.buffers.drain(..) {
+            self.destroy_shm_buffer(buf);
+        }
         if !self.closed {
+            if let Some(viewport) = surface.viewport {
+                self.send_best_effort(&Message::new(viewport, op::VIEWPORT_DESTROY, Vec::new()));
+            }
+            if let Some(fractional) = surface.fractional_scale {
+                self.send_best_effort(&Message::new(
+                    fractional,
+                    op::FRACTIONAL_SCALE_DESTROY,
+                    Vec::new(),
+                ));
+            }
             self.send_best_effort(&layer_shell::encode_destroy_surface(layer_surface));
             self.send_best_effort(&Message::new(
                 surface.wl_surface,
@@ -1413,6 +1902,43 @@ impl WaylandWindow {
         unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, ms) };
     }
 
+    fn queue_layer(&mut self, layer_surface: u32, event: Event) {
+        self.layer_queue.push_back(LayerSurfaceEvent {
+            layer_surface,
+            event,
+        });
+    }
+
+    /// Tell a layer caller its scale (and logical size, when
+    /// configured) so it re-renders at the right device size.
+    fn notify_layer_scale(&mut self, layer_surface: u32) {
+        let Some(surface) = self.layer_surfaces.get(&layer_surface) else {
+            return;
+        };
+        let scale = self.layer_scale_120(surface).map(|n| n as f32 / 120.0);
+        let size = surface.lifecycle.configured_size();
+        if let Some(scale) = scale {
+            self.queue_layer(layer_surface, Event::ScaleChanged { scale });
+        }
+        if let Some((width, height)) = size {
+            self.queue_layer(layer_surface, Event::Resize { width, height });
+        }
+    }
+
+    /// Present a layer's stored pending frame, if any. A size
+    /// that no longer matches (configure/scale changed under
+    /// it) is dropped; the queued Resize/ScaleChanged tells
+    /// the caller to render a fresh frame.
+    fn present_pending_layer(&mut self, layer_surface: u32) {
+        let pending = self
+            .layer_surfaces
+            .get_mut(&layer_surface)
+            .and_then(|s| s.pending_frame.take());
+        if let Some((frame, width, height)) = pending {
+            let _ = self.present_layer_surface(layer_surface, &frame, width, height);
+        }
+    }
+
     fn dispatch(&mut self, msg: Message) {
         // Handshake-phase objects can still report errors/delete_id.
         if msg.object_id == WL_DISPLAY_ID {
@@ -1424,9 +1950,9 @@ impl WaylandWindow {
             return;
         }
         // Layer surfaces: configure -> ack immediately (the ack
-        // must precede the answering commit; buffer presentation
-        // is not wired yet), closed -> lifecycle only, caller
-        // destroys.
+        // must precede the answering commit), queue Resize for
+        // the caller, then present any frame deferred awaiting
+        // configure. Closed -> queue Close; caller destroys.
         if self.layer_surfaces.contains_key(&msg.object_id) {
             if let Some(event) = layer_shell::decode_event(&msg, msg.object_id) {
                 let ack = {
@@ -1443,8 +1969,117 @@ impl WaylandWindow {
                         surface.lifecycle.mark_acked(serial);
                     }
                 }
+                match event {
+                    layer_shell::LayerEvent::Configure { width, height, .. } => {
+                        self.queue_layer(msg.object_id, Event::Resize { width, height });
+                        self.present_pending_layer(msg.object_id);
+                    }
+                    layer_shell::LayerEvent::Closed => {
+                        self.queue_layer(msg.object_id, Event::Close);
+                    }
+                }
             }
             return;
+        }
+        // A layer surface's own wl_surface: output enter/leave
+        // and preferred buffer scale feed its per-surface scale.
+        if let Some(layer_surface) = self
+            .layer_surfaces
+            .iter()
+            .find(|(_, s)| s.wl_surface == msg.object_id)
+            .map(|(id, _)| *id)
+        {
+            let mut r = ArgReader::new(&msg.payload);
+            let changed = match msg.opcode {
+                op::SURFACE_EVENT_ENTER => r
+                    .object()
+                    .map(|output| {
+                        self.layer_surfaces
+                            .get_mut(&layer_surface)
+                            .unwrap()
+                            .entered_outputs
+                            .insert(output)
+                    })
+                    .unwrap_or(false),
+                op::SURFACE_EVENT_LEAVE => r
+                    .object()
+                    .map(|output| {
+                        self.layer_surfaces
+                            .get_mut(&layer_surface)
+                            .unwrap()
+                            .entered_outputs
+                            .remove(&output)
+                    })
+                    .unwrap_or(false),
+                op::SURFACE_EVENT_PREFERRED_BUFFER_SCALE => r
+                    .int()
+                    .map(|scale| {
+                        self.layer_surfaces
+                            .get_mut(&layer_surface)
+                            .unwrap()
+                            .preferred_buffer_scale = Some(scale.max(1));
+                        true
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if changed {
+                self.notify_layer_scale(layer_surface);
+            }
+            return;
+        }
+        // A layer surface's fractional-scale object.
+        if msg.opcode == op::FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE {
+            if let Some(layer_surface) = self
+                .layer_surfaces
+                .iter()
+                .find(|(_, s)| s.fractional_scale == Some(msg.object_id))
+                .map(|(id, _)| *id)
+            {
+                let mut r = ArgReader::new(&msg.payload);
+                if let Some(numerator) = r.uint() {
+                    if numerator > 0 {
+                        self.layer_surfaces
+                            .get_mut(&layer_surface)
+                            .unwrap()
+                            .fractional_120 = Some(numerator);
+                        self.notify_layer_scale(layer_surface);
+                    }
+                }
+                return;
+            }
+        }
+        // Buffer release: toplevel pool or a layer pool; a
+        // released layer buffer unblocks its pending frame.
+        if msg.opcode == op::BUFFER_EVENT_RELEASE {
+            if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == msg.object_id) {
+                buf.busy = false;
+                if self.configured {
+                    if let Some((frame, fw, fh)) = self.pending_frame.take() {
+                        self.present(&frame, fw, fh);
+                    }
+                }
+                return;
+            }
+            let layer_surface = self
+                .layer_surfaces
+                .iter()
+                .find(|(_, s)| s.buffers.iter().any(|b| b.id == msg.object_id))
+                .map(|(id, _)| *id);
+            if let Some(layer_surface) = layer_surface {
+                if let Some(buf) = self
+                    .layer_surfaces
+                    .get_mut(&layer_surface)
+                    .unwrap()
+                    .buffers
+                    .iter_mut()
+                    .find(|b| b.id == msg.object_id)
+                {
+                    buf.busy = false;
+                }
+                self.present_pending_layer(layer_surface);
+                return;
+            }
         }
         let mut r = ArgReader::new(&msg.payload);
         match (msg.object_id, msg.opcode) {
@@ -1549,16 +2184,6 @@ impl WaylandWindow {
             (id, _) if self.is_source(id) => self.dispatch_source(id, msg.opcode, &mut r),
             (id, _) if Some(id) == self.pointer => self.dispatch_pointer(msg.opcode, &mut r),
             (id, _) if Some(id) == self.keyboard => self.dispatch_keyboard(msg.opcode, &mut r),
-            (id, op::BUFFER_EVENT_RELEASE) if self.buffers.iter().any(|b| b.id == id) => {
-                if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == id) {
-                    buf.busy = false;
-                }
-                if self.configured {
-                    if let Some((frame, fw, fh)) = self.pending_frame.take() {
-                        self.present(&frame, fw, fh);
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1599,8 +2224,12 @@ impl WaylandWindow {
     fn dispatch_text_input(&mut self, opcode: u16, r: &mut ArgReader) {
         match opcode {
             op::TEXT_INPUT_EVENT_ENTER => {
-                let _surface = r.object();
-                self.ti_state.enter();
+                // Text-input is wired for the toplevel only; an
+                // enter for a layer surface must not activate IME
+                // text into the explorer. Layer IME is a gap.
+                if r.object() == Some(self.surface) {
+                    self.ti_state.enter();
+                }
             }
             op::TEXT_INPUT_EVENT_LEAVE => {
                 let _surface = r.object();
@@ -1689,25 +2318,64 @@ impl WaylandWindow {
                 if let Some(serial) = r.uint() {
                     self.last_serial = serial;
                 }
-                let _surface = r.object();
+                let surface = r.object();
+                self.pointer_surface = surface;
                 if let (Some(x), Some(y)) = (r.fixed(), r.fixed()) {
-                    self.pointer_pos = (x.to_f64().round() as i32, y.to_f64().round() as i32);
+                    let pos = (x.to_f64().round() as i32, y.to_f64().round() as i32);
+                    self.pointer_pos = pos;
+                    // Layer callers get the enter position as a
+                    // move (hover state); toplevel behaviour is
+                    // unchanged (no event on enter).
+                    if let Some(surface) = surface {
+                        let route = self.route_surface(surface);
+                        if let InputRoute::Layer(layer_surface) = route {
+                            if let Some(layer) = self.layer_surfaces.get_mut(&layer_surface) {
+                                layer.pointer_pos = pos;
+                            }
+                            let modifiers = self.modifiers;
+                            self.push_routed(
+                                route,
+                                Event::MouseMove {
+                                    x: pos.0,
+                                    y: pos.1,
+                                    modifiers,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             op::POINTER_EVENT_LEAVE => {
                 let _serial = r.uint();
-                let _surface = r.object();
-                self.queue.push_back(Event::PointerLeave);
+                let surface = r.object();
+                if self.pointer_surface == surface {
+                    self.pointer_surface = None;
+                }
+                if let Some(surface) = surface {
+                    let route = self.route_surface(surface);
+                    self.push_routed(route, Event::PointerLeave);
+                }
             }
             op::POINTER_EVENT_MOTION => {
                 let _time = r.uint();
                 if let (Some(x), Some(y)) = (r.fixed(), r.fixed()) {
-                    self.pointer_pos = (x.to_f64().round() as i32, y.to_f64().round() as i32);
-                    self.queue.push_back(Event::MouseMove {
-                        x: self.pointer_pos.0,
-                        y: self.pointer_pos.1,
-                        modifiers: self.modifiers,
-                    });
+                    let pos = (x.to_f64().round() as i32, y.to_f64().round() as i32);
+                    self.pointer_pos = pos;
+                    let route = self.pointer_route();
+                    if let InputRoute::Layer(layer_surface) = route {
+                        if let Some(layer) = self.layer_surfaces.get_mut(&layer_surface) {
+                            layer.pointer_pos = pos;
+                        }
+                    }
+                    let modifiers = self.modifiers;
+                    self.push_routed(
+                        route,
+                        Event::MouseMove {
+                            x: pos.0,
+                            y: pos.1,
+                            modifiers,
+                        },
+                    );
                 }
             }
             op::POINTER_EVENT_BUTTON => {
@@ -1718,23 +2386,34 @@ impl WaylandWindow {
                 let _time = r.uint();
                 if let (Some(button), Some(state)) = (r.uint(), r.uint()) {
                     let button = button_from_linux(button);
-                    let (x, y) = self.pointer_pos;
+                    let route = self.pointer_route();
+                    let (x, y) = match route {
+                        InputRoute::Layer(layer_surface) => self
+                            .layer_surfaces
+                            .get(&layer_surface)
+                            .map(|l| l.pointer_pos)
+                            .unwrap_or(self.pointer_pos),
+                        _ => self.pointer_pos,
+                    };
                     let modifiers = self.modifiers;
-                    self.queue.push_back(if state != 0 {
-                        Event::MouseDown {
-                            x,
-                            y,
-                            button,
-                            modifiers,
-                        }
-                    } else {
-                        Event::MouseUp {
-                            x,
-                            y,
-                            button,
-                            modifiers,
-                        }
-                    });
+                    self.push_routed(
+                        route,
+                        if state != 0 {
+                            Event::MouseDown {
+                                x,
+                                y,
+                                button,
+                                modifiers,
+                            }
+                        } else {
+                            Event::MouseUp {
+                                x,
+                                y,
+                                button,
+                                modifiers,
+                            }
+                        },
+                    );
                 }
             }
             op::POINTER_EVENT_AXIS => {
@@ -1748,13 +2427,26 @@ impl WaylandWindow {
                     } else {
                         (lines, 0.0)
                     };
-                    self.queue.push_back(Event::Wheel {
-                        x: self.pointer_pos.0,
-                        y: self.pointer_pos.1,
-                        delta_x: dx,
-                        delta_y: dy,
-                        modifiers: self.modifiers,
-                    });
+                    let route = self.pointer_route();
+                    let (x, y) = match route {
+                        InputRoute::Layer(layer_surface) => self
+                            .layer_surfaces
+                            .get(&layer_surface)
+                            .map(|l| l.pointer_pos)
+                            .unwrap_or(self.pointer_pos),
+                        _ => self.pointer_pos,
+                    };
+                    let modifiers = self.modifiers;
+                    self.push_routed(
+                        route,
+                        Event::Wheel {
+                            x,
+                            y,
+                            delta_x: dx,
+                            delta_y: dy,
+                            modifiers,
+                        },
+                    );
                 }
             }
             _ => {}
@@ -1782,11 +2474,25 @@ impl WaylandWindow {
                 if let Some(serial) = r.uint() {
                     self.last_serial = serial;
                 }
-                self.queue.push_back(Event::Focus(true));
+                let surface = r.object();
+                self.keyboard_surface = surface;
+                if let Some(surface) = surface {
+                    let route = self.route_surface(surface);
+                    self.push_routed(route, Event::Focus(true));
+                }
             }
             op::KEYBOARD_EVENT_LEAVE => {
+                let _serial = r.uint();
+                let surface = r.object();
+                if self.keyboard_surface == surface {
+                    self.keyboard_surface = None;
+                }
                 self.repeat_key = None;
-                self.queue.push_back(Event::Focus(false));
+                self.repeat_layer = None;
+                if let Some(surface) = surface {
+                    let route = self.route_surface(surface);
+                    self.push_routed(route, Event::Focus(false));
+                }
             }
             op::KEYBOARD_EVENT_MODIFIERS => {
                 let _serial = r.uint();
@@ -1824,34 +2530,44 @@ impl WaylandWindow {
                             .symbol(code, usize::from(modifiers.shift))
                             .map(|s| s.to_string());
                         if let Some(dead) = sym.as_deref().and_then(DeadKey::from_keysym_name) {
+                            let route = self.keyboard_route();
                             match self.compose.dead_key(dead) {
                                 ComposeOutcome::Pending(comp) => {
-                                    self.queue.push_back(Event::Preedit(Some(comp)));
+                                    self.push_routed(route, Event::Preedit(Some(comp)));
                                 }
                                 ComposeOutcome::Commit(text) => {
-                                    self.queue.push_back(Event::Preedit(None));
-                                    self.queue.push_back(Event::Text(text));
+                                    self.push_routed(route, Event::Preedit(None));
+                                    self.push_routed(route, Event::Text(text));
                                 }
                                 ComposeOutcome::Pass(_) => {}
                             }
                             return;
                         }
                     }
-                    self.queue.push_back(Event::Key {
-                        key,
-                        pressed,
-                        modifiers,
-                    });
+                    let route = self.keyboard_route();
+                    self.push_routed(
+                        route,
+                        Event::Key {
+                            key,
+                            pressed,
+                            modifiers,
+                        },
+                    );
                     if pressed {
-                        self.maybe_text(key, modifiers);
+                        self.maybe_text(key, modifiers, route);
                         if self.repeat_rate > 0 && self.repeat_delay >= 0 {
                             self.repeat_key = Some((
                                 key,
                                 Instant::now() + Duration::from_millis(self.repeat_delay as u64),
                             ));
+                            self.repeat_layer = match route {
+                                InputRoute::Layer(layer_surface) => Some(layer_surface),
+                                _ => None,
+                            };
                         }
                     } else if matches!(self.repeat_key, Some((k, _)) if k == key) {
                         self.repeat_key = None;
+                        self.repeat_layer = None;
                     }
                 }
             }
@@ -2268,7 +2984,7 @@ impl WaylandWindow {
         }
     }
 
-    fn maybe_text(&mut self, key: Key, modifiers: Modifiers) {
+    fn maybe_text(&mut self, key: Key, modifiers: Modifiers, route: InputRoute) {
         if modifiers.ctrl || modifiers.alt || modifiers.meta {
             return;
         }
@@ -2286,18 +3002,51 @@ impl WaylandWindow {
             if self.compose.is_composing() && text.chars().count() == 1 {
                 match self.compose.character(text.chars().next().unwrap()) {
                     ComposeOutcome::Commit(composed) => {
-                        self.queue.push_back(Event::Preedit(None));
-                        self.queue.push_back(Event::Text(composed));
+                        self.push_routed(route, Event::Preedit(None));
+                        self.push_routed(route, Event::Text(composed));
                         return;
                     }
                     _ => {}
                 }
             }
-            self.queue.push_back(Event::Text(text));
+            self.push_routed(route, Event::Text(text));
+        }
+    }
+
+    /// Synthesize a due key-repeat, routed to whichever
+    /// surface (toplevel or layer) the key was pressed on.
+    fn synthesize_repeat(&mut self) {
+        if let Some((key, at)) = self.repeat_key {
+            if self.repeat_rate > 0 && Instant::now() >= at {
+                let modifiers = self.modifiers;
+                let route = match self.repeat_layer {
+                    Some(layer_surface) => InputRoute::Layer(layer_surface),
+                    None => InputRoute::Toplevel,
+                };
+                self.push_routed(
+                    route,
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                    },
+                );
+                self.maybe_text(key, modifiers, route);
+                let interval = Duration::from_millis((1000 / self.repeat_rate.max(1)) as u64);
+                self.repeat_key = Some((key, Instant::now() + interval));
+            }
         }
     }
 
     fn create_buffer(&mut self, width: u32, height: u32) -> Option<usize> {
+        let buf = self.create_shm_buffer(width, height)?;
+        self.buffers.push(buf);
+        Some(self.buffers.len() - 1)
+    }
+
+    /// Create one `wl_shm` buffer (memfd + pool + buffer); the
+    /// caller owns it in whichever pool (toplevel or layer).
+    fn create_shm_buffer(&mut self, width: u32, height: u32) -> Option<ShmBuffer> {
         let stride = width.checked_mul(4)?;
         let len = (stride as usize).checked_mul(height as usize)?;
         let name = CString::new("crabbyfiles-shm").ok()?;
@@ -2352,20 +3101,25 @@ impl WaylandWindow {
         // The pool is no longer needed once the buffer exists.
         self.send_best_effort(&Message::new(pool, op::SHM_POOL_DESTROY, Vec::new()));
 
-        self.buffers.push(ShmBuffer {
+        Some(ShmBuffer {
             id: buffer,
             ptr: ptr as *mut u8,
             len,
             width,
             height,
             busy: false,
-        });
-        Some(self.buffers.len() - 1)
+        })
     }
 
     fn destroy_buffer(&mut self, index: usize) {
         let buf = self.buffers.remove(index);
-        self.send_best_effort(&Message::new(buf.id, op::BUFFER_DESTROY, Vec::new()));
+        self.destroy_shm_buffer(buf);
+    }
+
+    fn destroy_shm_buffer(&mut self, buf: ShmBuffer) {
+        if !self.closed {
+            self.send_best_effort(&Message::new(buf.id, op::BUFFER_DESTROY, Vec::new()));
+        }
         unsafe { munmap(buf.ptr as *mut c_void, buf.len) };
     }
 }
@@ -2421,20 +3175,7 @@ impl Window for WaylandWindow {
                 }
             }
         }
-        // Key repeat synthesis.
-        if let Some((key, at)) = self.repeat_key {
-            if self.repeat_rate > 0 && Instant::now() >= at {
-                let modifiers = self.modifiers;
-                self.queue.push_back(Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                });
-                self.maybe_text(key, modifiers);
-                let interval = Duration::from_millis((1000 / self.repeat_rate.max(1)) as u64);
-                self.repeat_key = Some((key, Instant::now() + interval));
-            }
-        }
+        self.synthesize_repeat();
         self.queue.pop_front()
     }
 
@@ -2908,6 +3649,16 @@ mod tests {
         layer_exclusive_zone: i32,
         layer_acked_serial: u32,
         layer_destroyed: bool,
+        layer_attached_buffer: u32,
+        layer_damage: Option<(i32, i32, i32, i32)>,
+        layer_viewport_dest: Option<(i32, i32)>,
+        layer_buffer_scale: Option<i32>,
+        layer_pool_pixels: Vec<u8>,
+        layer_commits: u32,
+        layer_input_region: Option<u32>,
+        layer_input_rects: Vec<(i32, i32, i32, i32)>,
+        layer_viewport_destroyed: bool,
+        layer_fractional_destroyed: bool,
     }
 
     struct Fake {
@@ -2932,6 +3683,14 @@ mod tests {
         layer_surface: u32,
         layer_wl_surface: u32,
         layer_configured_sent: bool,
+        layer_viewport: u32,
+        layer_fractional: u32,
+        layer_attached: bool,
+        layer_input_sent: bool,
+        pools: HashMap<u32, RawFd>,
+        buffer_fds: HashMap<u32, RawFd>,
+        region: u32,
+        region_rects: Vec<(i32, i32, i32, i32)>,
     }
 
     impl Fake {
@@ -3050,6 +3809,19 @@ mod tests {
                         self.layer_wl_surface = surface;
                     }
                 }
+                (id, op::COMPOSITOR_CREATE_REGION) if id == id_of("wl_compositor") => {
+                    self.region = r.new_id().unwrap();
+                    self.region_rects.clear();
+                }
+                (id, op::REGION_ADD) if id == self.region && id != 0 => {
+                    let rect = (
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                    );
+                    self.region_rects.push(rect);
+                }
                 (id, layer_shell::SHELL_GET_LAYER_SURFACE)
                     if id == id_of("zwlr_layer_shell_v1") && id != 0 =>
                 {
@@ -3075,6 +3847,7 @@ mod tests {
                     self.state.lock().unwrap().layer_destroyed = true;
                 }
                 (id, op::SURFACE_COMMIT) if id == self.layer_wl_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_commits += 1;
                     if !self.layer_configured_sent {
                         self.layer_configured_sent = true;
                         let mut w = ArgWriter::new();
@@ -3086,7 +3859,54 @@ mod tests {
                             layer_shell::SURFACE_EVENT_CONFIGURE,
                             w.finish(),
                         ));
+                    } else if self.layer_attached && !self.layer_input_sent {
+                        self.layer_input_sent = true;
+                        self.send_layer_input_events();
                     }
+                }
+                (id, op::SURFACE_ATTACH) if id == self.layer_wl_surface && id != 0 => {
+                    let buffer = r.object().unwrap();
+                    self.layer_attached = true;
+                    self.state.lock().unwrap().layer_attached_buffer = buffer;
+                    if let Some(fd) = self.buffer_fds.get(&buffer).copied() {
+                        let file =
+                            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+                        let mut pixels = vec![0u8; 16];
+                        file.read_exact_at(&mut pixels, 0).unwrap();
+                        self.state.lock().unwrap().layer_pool_pixels = pixels;
+                    }
+                }
+                (id, op::SURFACE_DAMAGE_BUFFER) if id == self.layer_wl_surface && id != 0 => {
+                    let d = (
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                    );
+                    self.state.lock().unwrap().layer_damage = Some(d);
+                }
+                (id, op::SURFACE_SET_BUFFER_SCALE) if id == self.layer_wl_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_buffer_scale = r.int();
+                }
+                (id, op::SURFACE_SET_INPUT_REGION) if id == self.layer_wl_surface && id != 0 => {
+                    let region = r.object().unwrap();
+                    let mut state = self.state.lock().unwrap();
+                    state.layer_input_region = Some(region);
+                    state.layer_input_rects = if region == 0 {
+                        Vec::new()
+                    } else {
+                        self.region_rects.clone()
+                    };
+                }
+                (id, op::VIEWPORT_SET_DESTINATION) if id == self.layer_viewport && id != 0 => {
+                    let dest = (r.int().unwrap(), r.int().unwrap());
+                    self.state.lock().unwrap().layer_viewport_dest = Some(dest);
+                }
+                (id, op::VIEWPORT_DESTROY) if id == self.layer_viewport && id != 0 => {
+                    self.state.lock().unwrap().layer_viewport_destroyed = true;
+                }
+                (id, op::FRACTIONAL_SCALE_DESTROY) if id == self.layer_fractional && id != 0 => {
+                    self.state.lock().unwrap().layer_fractional_destroyed = true;
                 }
                 (id, op::WM_BASE_GET_XDG_SURFACE) if id == id_of("xdg_wm_base") => {
                     self.xdg_surface = r.new_id().unwrap();
@@ -3108,18 +3928,35 @@ mod tests {
                     self.state.lock().unwrap().app_id = r.string().unwrap().unwrap();
                 }
                 (id, op::SHM_CREATE_POOL) if id == id_of("wl_shm") => {
-                    let _pool = r.new_id().unwrap();
+                    let pool = r.new_id().unwrap();
                     let _size = r.int().unwrap();
                     self.pool_fd = self.fds.pop_front();
+                    if let Some(fd) = self.pool_fd {
+                        self.pools.insert(pool, fd);
+                    }
+                }
+                (id, op::SHM_POOL_CREATE_BUFFER) if self.pools.contains_key(&id) => {
+                    let buffer = r.new_id().unwrap();
+                    if let Some(fd) = self.pools.get(&id).copied() {
+                        self.buffer_fds.insert(buffer, fd);
+                    }
                 }
                 (id, op::FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE)
                     if id == id_of("wp_fractional_scale_manager_v1") =>
                 {
                     let fractional = r.new_id().unwrap();
-                    let _surface = r.object().unwrap();
-                    // Preferred scale 180/120 = 150%.
+                    let surface = r.object().unwrap();
+                    // Toplevel preferred 180/120 = 150%; the layer
+                    // surface gets 150/120 = 125% so tests prove
+                    // per-surface scale, not the toplevel's.
+                    let numerator = if surface == self.layer_wl_surface && surface != 0 {
+                        self.layer_fractional = fractional;
+                        150
+                    } else {
+                        180
+                    };
                     let mut w = ArgWriter::new();
-                    w.uint(180);
+                    w.uint(numerator);
                     self.send(&Message::new(
                         fractional,
                         op::FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE,
@@ -3127,8 +3964,13 @@ mod tests {
                     ));
                 }
                 (id, op::VIEWPORTER_GET_VIEWPORT) if id == id_of("wp_viewporter") => {
-                    self.viewport = r.new_id().unwrap();
-                    let _surface = r.object().unwrap();
+                    let viewport = r.new_id().unwrap();
+                    let surface = r.object().unwrap();
+                    if surface == self.layer_wl_surface && surface != 0 {
+                        self.layer_viewport = viewport;
+                    } else {
+                        self.viewport = viewport;
+                    }
                 }
                 (id, op::VIEWPORT_SET_DESTINATION) if id == self.viewport && id != 0 => {
                     let dest = (r.int().unwrap(), r.int().unwrap());
@@ -3269,6 +4111,81 @@ mod tests {
                 _ => {}
             }
         }
+        fn send_layer_input_events(&mut self) {
+            // Release the presented buffer (unblocks a deferred
+            // frame), then pointer + keyboard input addressed to
+            // the layer surface only.
+            let buffer = self.state.lock().unwrap().layer_attached_buffer;
+            self.send(&Message::new(buffer, op::BUFFER_EVENT_RELEASE, Vec::new()));
+            let mut w = ArgWriter::new();
+            w.uint(11);
+            w.object(self.layer_wl_surface);
+            w.fixed(Fixed::from_int(100));
+            w.fixed(Fixed::from_int(24));
+            self.send(&Message::new(
+                self.pointer,
+                op::POINTER_EVENT_ENTER,
+                w.finish(),
+            ));
+            let mut w = ArgWriter::new();
+            w.uint(200);
+            w.fixed(Fixed::from_int(120));
+            w.fixed(Fixed::from_int(24));
+            self.send(&Message::new(
+                self.pointer,
+                op::POINTER_EVENT_MOTION,
+                w.finish(),
+            ));
+            for state in [1u32, 0] {
+                let mut w = ArgWriter::new();
+                w.uint(12);
+                w.uint(201);
+                w.uint(0x110);
+                w.uint(state);
+                self.send(&Message::new(
+                    self.pointer,
+                    op::POINTER_EVENT_BUTTON,
+                    w.finish(),
+                ));
+            }
+            let mut w = ArgWriter::new();
+            w.uint(13);
+            w.object(self.layer_wl_surface);
+            w.array(&[]);
+            self.send(&Message::new(
+                self.keyboard,
+                op::KEYBOARD_EVENT_ENTER,
+                w.finish(),
+            ));
+            for state in [1u32, 0] {
+                let mut w = ArgWriter::new();
+                w.uint(14);
+                w.uint(202);
+                w.uint(30); // evdev KEY_A, no modifiers sent
+                w.uint(state);
+                self.send(&Message::new(
+                    self.keyboard,
+                    op::KEYBOARD_EVENT_KEY,
+                    w.finish(),
+                ));
+            }
+            let mut w = ArgWriter::new();
+            w.uint(15);
+            w.object(self.layer_wl_surface);
+            self.send(&Message::new(
+                self.pointer,
+                op::POINTER_EVENT_LEAVE,
+                w.finish(),
+            ));
+            let mut w = ArgWriter::new();
+            w.uint(16);
+            w.object(self.layer_wl_surface);
+            self.send(&Message::new(
+                self.keyboard,
+                op::KEYBOARD_EVENT_LEAVE,
+                w.finish(),
+            ));
+        }
         fn send_input_events(&mut self) {
             // Buffer release.
             let buffer = self.state.lock().unwrap().attached_buffer;
@@ -3401,6 +4318,14 @@ mod tests {
             layer_surface: 0,
             layer_wl_surface: 0,
             layer_configured_sent: false,
+            layer_viewport: 0,
+            layer_fractional: 0,
+            layer_attached: false,
+            layer_input_sent: false,
+            pools: HashMap::new(),
+            buffer_fds: HashMap::new(),
+            region: 0,
+            region_rects: Vec::new(),
         };
         let server_thread = std::thread::spawn(move || fake.run());
 
@@ -3512,6 +4437,14 @@ mod tests {
             layer_surface: 0,
             layer_wl_surface: 0,
             layer_configured_sent: false,
+            layer_viewport: 0,
+            layer_fractional: 0,
+            layer_attached: false,
+            layer_input_sent: false,
+            pools: HashMap::new(),
+            buffer_fds: HashMap::new(),
+            region: 0,
+            region_rects: Vec::new(),
         };
         let server_thread = std::thread::spawn(move || fake.run());
         let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
@@ -3569,6 +4502,192 @@ mod tests {
     }
 
     #[test]
+    fn mock_compositor_layer_presentation_and_input() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let fake = Fake {
+            stream: server,
+            inbuf: Vec::new(),
+            fds: VecDeque::new(),
+            state: state.clone(),
+            registry: 0,
+            surface: 0,
+            xdg_surface: 0,
+            toplevel: 0,
+            seat: 0,
+            pointer: 0,
+            keyboard: 0,
+            pool_fd: None,
+            configured_sent: false,
+            attached: false,
+            events_sent: false,
+            viewport: 0,
+            text_input: 0,
+            advertise_layer_shell: true,
+            layer_surface: 0,
+            layer_wl_surface: 0,
+            layer_configured_sent: false,
+            layer_viewport: 0,
+            layer_fractional: 0,
+            layer_attached: false,
+            layer_input_sent: false,
+            pools: HashMap::new(),
+            buffer_fds: HashMap::new(),
+            region: 0,
+            region_rects: Vec::new(),
+        };
+        let server_thread = std::thread::spawn(move || fake.run());
+        let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
+        let id = win
+            .create_layer_surface(LayerSurfaceConfig::taskbar(48))
+            .unwrap();
+        // Frame before configure: deferred, not attached early.
+        // Mock configures 1920x48 logical at per-surface 125%
+        // (toplevel is 150%), so device size is 2400x60.
+        let frame = vec![0xFF112233u32; 2400 * 60];
+        assert_eq!(
+            win.present_layer_surface(id, &frame, 2400, 60).unwrap(),
+            LayerPresentOutcome::DeferredAwaitingConfigure
+        );
+        // Pump: fractional scale + configure/ack auto-presents.
+        for _ in 0..30 {
+            win.pump(Duration::from_millis(100)).unwrap();
+            if state.lock().unwrap().layer_attached_buffer != 0 {
+                break;
+            }
+        }
+        assert_eq!(win.layer_surface_scale(id), Some(1.25));
+        // All pool buffers busy -> frame defers; a buffer
+        // release presents it. (Busy is forced directly: the
+        // mock's release may already have been pumped above,
+        // which would make timing-based busy racy.)
+        let busy_buffer = {
+            let surface = win.layer_surfaces.get_mut(&id).unwrap();
+            for buf in &mut surface.buffers {
+                buf.busy = true;
+            }
+            surface.buffers[0].id
+        };
+        // Freeing is simulated by the release dispatch below;
+        // first fill remaining pool slots.
+        win.layer_surfaces.get_mut(&id).unwrap().buffers[0].busy = false;
+        let frame2 = vec![0xFF445566u32; 2400 * 60];
+        for _ in 0..4 {
+            assert_eq!(
+                win.present_layer_surface(id, &frame2, 2400, 60).unwrap(),
+                LayerPresentOutcome::Presented
+            );
+        }
+        assert_eq!(
+            win.present_layer_surface(id, &frame, 2400, 60).unwrap(),
+            LayerPresentOutcome::DeferredBuffersBusy
+        );
+        win.dispatch(Message::new(
+            busy_buffer,
+            op::BUFFER_EVENT_RELEASE,
+            Vec::new(),
+        ));
+        assert!(
+            win.layer_surfaces.get(&id).unwrap().pending_frame.is_none(),
+            "release presented the deferred frame"
+        );
+        // Wrong size at known scale: named error, no stretch.
+        let err = win.present_layer_surface(id, &frame, 1920, 48).unwrap_err();
+        assert!(err.contains("expected 2400x60"), "{err}");
+        // Input region: limit hits to a card, then clear.
+        win.set_layer_input_region(id, Some(&[(0, 0, 480, 48)]))
+            .unwrap();
+        assert!(win
+            .set_layer_input_region(id, Some(&[(0, 0, 0, 48)]))
+            .is_err());
+        // Pump release + layer input; release auto-presents frame2.
+        let mut layer_events = Vec::new();
+        for _ in 0..40 {
+            match win.poll_layer_event(Duration::from_millis(250)) {
+                Some(event) => {
+                    assert_eq!(event.layer_surface, id);
+                    let done = event.event == Event::Focus(false);
+                    layer_events.push(event.event);
+                    if done {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        // Layer input arrived on the layer queue...
+        assert!(
+            layer_events.contains(&Event::Resize {
+                width: 1920,
+                height: 48
+            }),
+            "{layer_events:?}"
+        );
+        assert!(
+            layer_events.iter().any(
+                |e| matches!(e, Event::ScaleChanged { scale } if (*scale - 1.25).abs() < 0.001)
+            ),
+            "{layer_events:?}"
+        );
+        assert!(layer_events
+            .iter()
+            .any(|e| matches!(e, Event::MouseMove { x: 120, y: 24, .. })));
+        assert!(layer_events.iter().any(|e| matches!(
+            e,
+            Event::MouseDown {
+                x: 120,
+                y: 24,
+                button: MouseButton::Left,
+                ..
+            }
+        )));
+        assert!(layer_events.contains(&Event::Focus(true)));
+        assert!(layer_events.iter().any(|e| matches!(
+            e,
+            Event::Key {
+                key: Key::Char('a'),
+                pressed: true,
+                ..
+            }
+        )));
+        assert!(layer_events.contains(&Event::Text("a".to_string())));
+        assert!(layer_events.contains(&Event::PointerLeave));
+        // ...and none of it leaked into the toplevel queue.
+        assert!(
+            !win.queue.iter().any(|e| matches!(
+                e,
+                Event::MouseDown { .. }
+                    | Event::MouseMove { x: 120, .. }
+                    | Event::Key { .. }
+                    | Event::Text(_)
+            )),
+            "toplevel queue leaked layer input: {:?}",
+            win.queue
+        );
+        assert!(win.destroy_layer_surface(id));
+        assert!(win.present_layer_surface(id, &frame, 2400, 60).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        drop(win);
+        server_thread.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_ne!(state.layer_attached_buffer, 0);
+        assert_eq!(state.layer_viewport_dest, Some((1920, 48)));
+        assert_eq!(state.layer_damage, Some((0, 0, 2400, 60)));
+        // Initial commit + auto-present + deferred frame2 +
+        // input-region commit.
+        assert!(state.layer_commits >= 4, "commits {}", state.layer_commits);
+        let expected: Vec<u8> = [0xFF112233u32; 4]
+            .iter()
+            .flat_map(|px| px.to_le_bytes())
+            .collect();
+        assert_eq!(state.layer_pool_pixels, expected);
+        assert_eq!(state.layer_input_rects, vec![(0, 0, 480, 48)]);
+        assert!(state.layer_viewport_destroyed);
+        assert!(state.layer_fractional_destroyed);
+        assert!(state.layer_destroyed);
+    }
+
+    #[test]
     fn mock_compositor_fractional_scale_and_text_input() {
         let (client, server) = UnixStream::pair().unwrap();
         let state = Arc::new(Mutex::new(FakeState::default()));
@@ -3594,6 +4713,14 @@ mod tests {
             layer_surface: 0,
             layer_wl_surface: 0,
             layer_configured_sent: false,
+            layer_viewport: 0,
+            layer_fractional: 0,
+            layer_attached: false,
+            layer_input_sent: false,
+            pools: HashMap::new(),
+            buffer_fds: HashMap::new(),
+            region: 0,
+            region_rects: Vec::new(),
         };
         let server_thread = std::thread::spawn(move || fake.run());
         let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
