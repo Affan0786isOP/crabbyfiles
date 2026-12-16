@@ -97,14 +97,14 @@ labeled implemented, what is a model or stub says so in the UI.
 
 ### Password vault (`crates/crabby-security/src/vault.rs`)
 
-Real encrypted-at-rest store; **no homebrew crypto and no new
-dependencies**. Composition, all from `foundation`'s audited
-pure-Rust crates (ADR 0002):
+Real encrypted-at-rest store; **no homebrew crypto**.
+Composition from pure-Rust crates (ADR 0002; see
+DEPENDENCY_AUDIT.md for the honest audit status of each):
 
 | Piece | Construction |
 | --- | --- |
-| Key derivation | PBKDF2-HMAC-SHA256 (RFC 8018) over RustCrypto `hmac`+`sha2`, 600,000 iterations by default (OWASP recommendation), 128-bit random salt; verified against published PBKDF2 test vectors |
-| Encryption | ChaCha20-Poly1305 AEAD (RFC 8439, RustCrypto `chacha20poly1305`), fresh 96-bit nonce per save, full file header (magic, version, KDF id, iterations, salt, nonce) as AEAD additional data so KDF-parameter tampering fails authentication |
+| Key derivation | Argon2id (RFC 9106 v0x13) via RustCrypto `argon2 =0.6.0`, OWASP defaults 19 MiB / t=2 / p=1, 128-bit random salt; verified against vectors cross-checked with the reference implementation. Legacy PBKDF2-HMAC-SHA256 vaults (600,000 iterations) still unlock and migrate to Argon2id on unlock/password change, with the password verified in constant time before re-keying |
+| Encryption | ChaCha20-Poly1305 AEAD (RFC 8439, RustCrypto `chacha20poly1305`), fresh 96-bit nonce per save, full file header (magic, version, KDF id, KDF parameters, salt, nonce) as AEAD additional data so KDF-parameter tampering fails authentication; header KDF parameters are also range-capped before derivation so a hostile file cannot force unbounded CPU/memory work |
 | Randomness | OS RNG (`/dev/urandom`, `BCryptGenRandom` on Windows) via `foundation::tls::fill_random`; generation refuses to proceed without it |
 | Entries | Logins, secure notes, passkey references (no secret — the private key stays on the authenticator), optional TOTP secret, favorites, timestamps; strict length-prefixed payload parser with caps |
 | Behavior | Lock/auto-lock model (5 min default), master-password change re-salts and upgrades the work factor, `needs_rehash` flags below-default vaults, reuse/weak/stale/no-TOTP health counts, case-insensitive search (never over secrets), CSV import (browser/manager shape), atomic `0600` save, header readable without the password for the locked UI |
@@ -112,12 +112,13 @@ pure-Rust crates (ADR 0002):
 
 Honest limits:
 
-- **Argon2id is not implemented.** It is the preferred
-  memory-hard KDF, but no audited Argon2 crate is in the
-  dependency tree yet. The format carries a KDF id byte (1 =
-  PBKDF2-HMAC-SHA256; 2 reserved for Argon2id and currently
-  refused) so migration needs no format break. PBKDF2 at 600k
-  iterations is the OWASP-accepted fallback until then.
+- **Argon2id audit status:** the RustCrypto `argon2` crate
+  carries no formal-audit statement we can cite. It is adopted
+  under ADR 0002's "audited OR widely deployed" criterion, the
+  same basis as `sha2`/`hmac` in the tree — a deployment-trust
+  argument, not an audit claim. Format v2 / KDF id 2 is
+  Argon2id; v1 / KDF id 1 PBKDF2 files remain readable and
+  migrate forward, but older builds cannot open v2 vaults.
 - In-memory hygiene is best-effort overwrite on lock/drop; memory
   is not `mlock`ed and swap/hibernation are out of scope.
 - **No plaintext export, by design.** Encrypted backup = copy the
