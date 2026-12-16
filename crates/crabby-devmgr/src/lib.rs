@@ -2129,19 +2129,19 @@ mod tests {
 
     #[test]
     fn host_enumeration_is_sorted_and_consistent() {
-        // On Linux CI/dev hosts this reads the real /sys; elsewhere it
-        // must honestly return nothing rather than fake devices.
+        // Linux reads /sys, macOS system_profiler, Windows PnP;
+        // other hosts must honestly return nothing, not fakes.
         let devices = enumerate_devices();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
-            assert!(!devices.is_empty(), "Linux host should enumerate devices");
+            assert!(!devices.is_empty(), "host should enumerate devices");
             let mut ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
             let n = ids.len();
             ids.sort();
             ids.dedup();
             assert_eq!(ids.len(), n, "device ids must be unique");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         assert!(devices.is_empty());
     }
 }
