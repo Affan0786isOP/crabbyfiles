@@ -1,14 +1,20 @@
 //! Layered Crabby Paint project format (`.crabbypaint`): the
 //! save/reopen format that preserves what PNG/BMP export flattens
 //! away — layer names, order, visibility, opacity, blend modes,
-//! masks and the active layer.
+//! masks, retained editable text objects and the active layer.
 //!
-//! Format v1 (all integers little-endian, no compression —
+//! Format v2 (all integers little-endian, no compression —
 //! honest and simple; a 960x640 two-layer project is ~5 MB):
-//! magic, width, height, active layer and layer count as u32s;
-//! per layer a length-prefixed UTF-8 name, visibility byte,
-//! opacity in milli-units, blend index, optional mask bytes and
-//! ARGB pixels; then a u64 FNV-1a checksum of all before it.
+//! magic, width, height, active layer and layer count as u32s,
+//! next text-object id as u64; per layer a length-prefixed
+//! UTF-8 name, visibility byte, opacity in milli-units, blend
+//! index, optional mask bytes, ARGB pixels, then its text
+//! objects (id, position/size/bounds as f32 bits, bold,
+//! colour, family + content strings, and the cropped glyph
+//! raster so the project displays identically without the
+//! font installed); then a u64 FNV-1a checksum of all before
+//! it. Format v1 files (no text objects) still decode; v2
+//! files need a build that knows editable text.
 //!
 //! Decoding is defensive: dimensions, layer count, name length
 //! and total pixels are capped before allocating, every read is
@@ -16,16 +22,22 @@
 //! is an error, never a panic or a half-loaded document.
 
 use crate::canvas::Canvas;
-use crate::document::{BlendMode, Document, Layer};
+use crate::document::{BlendMode, Document, Layer, TextObject};
+use crate::text_tool::{clamp_text_size, TEXT_MAX_CHARS};
 
 pub const PROJECT_EXTENSION: &str = "crabbypaint";
-const MAGIC: &[u8] = b"CRABBYPAINT1\n";
+const MAGIC: &[u8] = b"CRABBYPAINT2\n";
+const MAGIC_V1: &[u8] = b"CRABBYPAINT1\n";
 const MAX_DIM: u32 = 16_384;
 const MAX_LAYERS: u32 = 64;
 const MAX_NAME: usize = 256;
 /// 256 megapixels across all layers (~1 GB of ARGB worst case is
 /// still refused well before allocation by the byte-length check).
 const MAX_TOTAL_PIXELS: u64 = 256_000_000;
+/// Text-object caps on decode (per layer / per string): a
+/// hand-crafted file cannot make us allocate unboundedly.
+const MAX_TEXT_OBJECTS_PER_LAYER: u32 = 512;
+const MAX_FAMILY_BYTES: usize = 256;
 
 fn fnv1a(data: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -37,7 +49,7 @@ fn fnv1a(data: &[u8]) -> u64 {
 }
 
 pub fn is_project(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC)
+    bytes.starts_with(MAGIC) || bytes.starts_with(MAGIC_V1)
 }
 
 pub fn encode_project(doc: &Document) -> Vec<u8> {
@@ -47,6 +59,7 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
     out.extend_from_slice(&doc.height.to_le_bytes());
     out.extend_from_slice(&(doc.active as u32).to_le_bytes());
     out.extend_from_slice(&(doc.layers.len() as u32).to_le_bytes());
+    out.extend_from_slice(&doc.next_text_id.to_le_bytes());
     for layer in &doc.layers {
         let name = layer.name.as_bytes();
         let name = &name[..name.len().min(MAX_NAME)];
@@ -69,6 +82,34 @@ pub fn encode_project(doc: &Document) -> Vec<u8> {
         }
         for px in &layer.canvas.pixels {
             out.extend_from_slice(&px.to_le_bytes());
+        }
+        out.extend_from_slice(&(layer.text_objects.len() as u32).to_le_bytes());
+        for obj in &layer.text_objects {
+            out.extend_from_slice(&obj.id.to_le_bytes());
+            for v in [obj.x, obj.y, obj.size, obj.width, obj.height] {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            out.push(obj.bold as u8);
+            out.extend_from_slice(&obj.color.to_le_bytes());
+            // Truncate on a char boundary so our own file
+            // always decodes as UTF-8.
+            let mut family_len = obj.family.len().min(MAX_FAMILY_BYTES);
+            while family_len > 0 && !obj.family.is_char_boundary(family_len) {
+                family_len -= 1;
+            }
+            let family = &obj.family.as_bytes()[..family_len];
+            out.extend_from_slice(&(family.len() as u16).to_le_bytes());
+            out.extend_from_slice(family);
+            let text = obj.text.as_bytes();
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(text);
+            out.extend_from_slice(&obj.raster_origin_x.to_le_bytes());
+            out.extend_from_slice(&obj.raster_origin_y.to_le_bytes());
+            out.extend_from_slice(&obj.raster.width.to_le_bytes());
+            out.extend_from_slice(&obj.raster.height.to_le_bytes());
+            for px in &obj.raster.pixels {
+                out.extend_from_slice(&px.to_le_bytes());
+            }
         }
     }
     let sum = fnv1a(&out);
@@ -101,6 +142,15 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
 }
 
 pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
@@ -115,9 +165,10 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
     if fnv1a(body) != stored {
         return Err("project file is corrupt (checksum mismatch)".into());
     }
+    let v2 = bytes.starts_with(MAGIC);
     let mut r = Reader {
         data: body,
-        pos: MAGIC.len(),
+        pos: if v2 { MAGIC.len() } else { MAGIC_V1.len() },
     };
     let width = r.u32()?;
     let height = r.u32()?;
@@ -133,7 +184,11 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
     if pixels_per_layer * layer_count as u64 > MAX_TOTAL_PIXELS {
         return Err("project is too large to load safely".into());
     }
+    let next_text_id = if v2 { r.u64()?.max(1) } else { 1 };
     let n = pixels_per_layer as usize;
+    // Remaining raster-pixel budget shared by text objects, so
+    // many objects cannot multiply the allocation cap.
+    let mut raster_budget: u64 = MAX_TOTAL_PIXELS;
     let mut layers = Vec::with_capacity(layer_count as usize);
     for _ in 0..layer_count {
         let name_len = r.u16()? as usize;
@@ -161,6 +216,79 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
         }
         let canvas = Canvas::from_pixels(width, height, pixels)
             .ok_or_else(|| "project layer pixel count mismatch".to_string())?;
+        let mut text_objects = Vec::new();
+        if v2 {
+            let count = r.u32()?;
+            if count > MAX_TEXT_OBJECTS_PER_LAYER {
+                return Err(format!("project text object count {count} out of range"));
+            }
+            for _ in 0..count {
+                let id = r.u64()?;
+                let (x, y) = (r.f32()?, r.f32()?);
+                let size = clamp_text_size(r.f32()?);
+                let (bw, bh) = (r.f32()?, r.f32()?);
+                if ![x, y, bw, bh].iter().all(|v| v.is_finite())
+                    || bw < 0.0
+                    || bh < 0.0
+                    || bw > 1_000_000.0
+                    || bh > 1_000_000.0
+                {
+                    return Err("project text object geometry out of range".into());
+                }
+                let bold = r.u8()? != 0;
+                let color = r.u32()?;
+                let family_len = r.u16()? as usize;
+                if family_len > MAX_FAMILY_BYTES {
+                    return Err("project text family name too long".into());
+                }
+                let family = String::from_utf8(r.take(family_len)?.to_vec())
+                    .map_err(|_| "project text family is not UTF-8".to_string())?;
+                let text_len = r.u32()? as usize;
+                // TEXT_MAX_CHARS chars, worst case 4 bytes each.
+                if text_len > TEXT_MAX_CHARS * 4 {
+                    return Err("project text content too long".into());
+                }
+                let text = String::from_utf8(r.take(text_len)?.to_vec())
+                    .map_err(|_| "project text content is not UTF-8".to_string())?;
+                if text.trim().is_empty() {
+                    return Err("project text object is blank".into());
+                }
+                let raster_origin_x = r.i32()?;
+                let raster_origin_y = r.i32()?;
+                let (rw, rh) = (r.u32()?, r.u32()?);
+                let raster_pixels = rw as u64 * rh as u64;
+                if rw == 0 || rh == 0 || rw > MAX_DIM || rh > MAX_DIM {
+                    return Err("project text raster dimensions out of range".into());
+                }
+                raster_budget = raster_budget
+                    .checked_sub(raster_pixels)
+                    .ok_or_else(|| "project text rasters too large to load safely".to_string())?;
+                let raw = r.take((raster_pixels * 4) as usize)?;
+                let mut rpixels = Vec::with_capacity(raster_pixels as usize);
+                for i in 0..raster_pixels as usize {
+                    rpixels.push(u32::from_le_bytes(
+                        raw[i * 4..i * 4 + 4].try_into().unwrap(),
+                    ));
+                }
+                let raster = Canvas::from_pixels(rw, rh, rpixels)
+                    .ok_or_else(|| "project text raster pixel count mismatch".to_string())?;
+                text_objects.push(TextObject {
+                    id,
+                    x,
+                    y,
+                    text,
+                    size,
+                    bold,
+                    color,
+                    family,
+                    width: bw,
+                    height: bh,
+                    raster_origin_x,
+                    raster_origin_y,
+                    raster,
+                });
+            }
+        }
         layers.push(Layer {
             name,
             canvas,
@@ -168,16 +296,25 @@ pub fn decode_project(bytes: &[u8]) -> Result<Document, String> {
             opacity,
             blend,
             mask,
+            text_objects,
         });
     }
     if r.pos != body.len() {
         return Err("project file has trailing garbage".into());
     }
+    // Never reuse an id that a loaded object already carries,
+    // even if the stored counter was tampered down.
+    let max_id = layers
+        .iter()
+        .flat_map(|l| l.text_objects.iter().map(|o| o.id))
+        .max()
+        .unwrap_or(0);
     Ok(Document {
         width,
         height,
         active: active.min(layers.len() - 1),
         layers,
+        next_text_id: next_text_id.max(max_id + 1).max(1),
     })
 }
 
@@ -229,5 +366,70 @@ mod tests {
         assert!(decode_project(&flipped).unwrap_err().contains("checksum"));
         assert!(decode_project(b"PNG....").is_err());
         assert!(!is_project(b"PNG...."));
+    }
+    #[test]
+    fn project_round_trips_editable_text_objects() {
+        use crate::text_tool::{entry_from_object, make_text_object, TextEntry};
+        let font = crabby_text::load_ui_font().expect("UI font loads");
+        let mut doc = Document::new(320, 160, 0xffff_ffff);
+        doc.add_layer();
+        doc.layers[1].name = "Words".into();
+        let mut e = TextEntry::new(24.0, 30.0, 44.0, true, 0xff10_243e);
+        e.insert("Editable\ntext");
+        e.family = "DejaVu Serif".into();
+        let obj = make_text_object(&e, &font, 320, 160).unwrap();
+        let id = doc.add_text_object(obj).unwrap();
+        let bytes = encode_project(&doc);
+        assert!(bytes.starts_with(b"CRABBYPAINT2\n"));
+        let back = decode_project(&bytes).unwrap();
+        assert_eq!(back.text_object_count(), 1);
+        let loaded = back.text_object(1, id).expect("object survives round-trip");
+        assert_eq!(loaded.text, "Editable\ntext");
+        assert_eq!(loaded.family, "DejaVu Serif");
+        assert_eq!((loaded.x, loaded.y, loaded.size), (24.0, 30.0, 44.0));
+        assert!(loaded.bold);
+        assert_eq!(loaded.color, 0xff10_243e);
+        assert_eq!(
+            loaded.raster.pixels,
+            doc.text_object(1, id).unwrap().raster.pixels
+        );
+        // Export after reopen matches export before save, and
+        // the object is still editable (entry round-trips).
+        assert_eq!(back.flatten().pixels, doc.flatten().pixels);
+        let reopened = entry_from_object(loaded);
+        assert_eq!(reopened.text, "Editable\ntext");
+        assert_eq!(reopened.family, "DejaVu Serif");
+        // Ids are never reused after a load.
+        let mut back = back;
+        let obj2 = make_text_object(&e, &font, 320, 160).unwrap();
+        let id2 = back.add_text_object(obj2).unwrap();
+        assert_ne!(id2, id);
+    }
+
+    #[test]
+    fn project_v1_files_still_decode_without_text() {
+        // Hand-built v1 file: one 2x2 white layer, no text section.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CRABBYPAINT1\n");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // active
+        out.extend_from_slice(&1u32.to_le_bytes()); // layers
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(b"Bg");
+        out.push(1); // visible
+        out.extend_from_slice(&1000u16.to_le_bytes()); // opacity
+        out.push(0); // blend Normal
+        out.push(0); // no mask
+        for _ in 0..4 {
+            out.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        let sum = fnv1a(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        assert!(is_project(&out));
+        let doc = decode_project(&out).unwrap();
+        assert_eq!((doc.width, doc.height, doc.layers.len()), (2, 2, 1));
+        assert_eq!(doc.text_object_count(), 0);
+        assert!(doc.flatten().pixels.iter().all(|px| *px == 0xffff_ffff));
     }
 }

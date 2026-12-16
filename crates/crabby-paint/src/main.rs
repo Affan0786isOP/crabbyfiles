@@ -9,8 +9,10 @@
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
-//! a text tool (click, type, Ctrl+Enter rasterizes into the
-//! active layer; Enter is a new line, Esc cancels) with a
+//! a text tool (click, type, Ctrl+Enter commits a retained,
+//! re-editable text object on the active layer; click text to
+//! select it, drag to move, double-click to re-edit, Delete
+//! removes it; Enter is a new line, Esc cancels) with a
 //! font picker over the system family catalog (search, live
 //! preview in the chosen face, synthetic bold),
 //! rectangular selection with copy/cut/paste/crop, spray,
@@ -19,11 +21,13 @@
 //! velocity thinning, taper, stabilizer, spacing) plus fill
 //! tolerance and gradient angle into the live stroke path.
 //! Save Project writes a layered `.crabbypaint` file that
-//! reopens with layers/masks/blend intact.
-//! Honest limits, labelled in the window: committed text is
-//! pixels, not an editable text layer (synthetic bold, no
-//! IME composition, colour-bitmap fonts omitted from the
-//! picker because they rasterize empty), adjustments are
+//! reopens with layers/masks/blend and editable text intact.
+//! Honest limits, labelled in the window: text bold is
+//! synthetic, there is no IME composition, colour-bitmap
+//! fonts are omitted from the picker because they rasterize
+//! empty, brush/eraser paint beneath text objects and
+//! adjustments do not affect them (merge-down bakes text
+//! into pixels), adjustments are
 //! destructive (undoable), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
@@ -44,7 +48,8 @@ use crabby_paint::paint_ops::{
 use crabby_paint::png::encode_png_rgba;
 use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
-    clamp_text_size, commit_entry, commit_entry_with_font, TextEntry, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+    clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, TextEntry,
+    TEXT_SIZE_MAX, TEXT_SIZE_MIN,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -172,6 +177,20 @@ const FONT_PICKER_ROWS: usize = 8;
 /// logical advance width.
 type GlyphCache = std::collections::HashMap<(usize, char, u32), (AlphaBitmap, f32)>;
 
+/// Drag-move state for a selected text object. The pre-drag
+/// document snapshot becomes the single undo step if the
+/// object actually moved.
+struct TextDrag {
+    layer: usize,
+    id: u64,
+    start_x: f32,
+    start_y: f32,
+    obj_x: f32,
+    obj_y: f32,
+    snapshot: Document,
+    moved: bool,
+}
+
 struct App {
     kind: ThemeKind,
     hover: Point,
@@ -244,6 +263,18 @@ struct App {
     font_catalog: Option<FontCatalog>,
     font_picker: FontPicker,
     font_picker_open: bool,
+    /// Selected retained text object `(layer index, id)`:
+    /// click selects, drag moves, double-click / Edit
+    /// re-opens it, Delete removes it.
+    selected_text: Option<(usize, u64)>,
+    /// Text object currently being re-edited; it is excluded
+    /// from the composite while the entry preview is open.
+    editing_text: Option<(usize, u64)>,
+    /// In-progress drag-move of a selected text object.
+    text_drag: Option<TextDrag>,
+    /// Last click on a text object, for double-click-to-edit
+    /// (the platform layer reports no click count).
+    last_text_click: Option<(Instant, (usize, u64), f32, f32)>,
     /// Embedded fallback face, loaded once for preview rows.
     embedded_font: Option<Font>,
     /// Rasterized glyphs for picker rows/sample/entry
@@ -312,6 +343,10 @@ impl App {
             font_catalog: None,
             font_picker: FontPicker::default(),
             font_picker_open: false,
+            selected_text: None,
+            editing_text: None,
+            text_drag: None,
+            last_text_click: None,
             embedded_font: None,
             glyph_cache: std::collections::HashMap::new(),
         };
@@ -337,17 +372,23 @@ impl App {
             for (mx, my) in [(806.0, 262.0), (830.0, 248.0), (852.0, 262.0)] {
                 app.doc.layers[1].paint_mask_stamp(mx, my, 34.0, 0, 0.85);
             }
-            // Committed sample text, rasterized into Highlights
-            // by the same commit path the Text tool uses.
+            // Sample text as retained editable objects on
+            // Highlights, through the same make-object path
+            // the Text tool commits with: double-click the
+            // title to re-edit it.
             let mut title = TextEntry::new(34.0, 24.0, 54.0, true, 0xff10_243e);
             title.insert("Crabby Paint");
-            commit_entry(app.doc.active_canvas_mut(), &title);
+            if let Some(obj) = make_text_object_ui_font(&title, app.doc.width, app.doc.height) {
+                app.doc.add_text_object(obj);
+            }
             let mut subtitle = TextEntry::new(37.0, 92.0, 25.0, false, 0xff1d_4e89);
-            subtitle.insert("typed with the Text tool, committed to Highlights");
-            commit_entry(app.doc.active_canvas_mut(), &subtitle);
+            subtitle.insert("editable text: double-click to re-edit, drag to move");
+            if let Some(obj) = make_text_object_ui_font(&subtitle, app.doc.width, app.doc.height) {
+                app.doc.add_text_object(obj);
+            }
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.status =
-                "Demo: title text committed to Highlights (Text tool, T); the layer also carries a mask."
+                "Demo: title is editable text on Highlights (Text tool, T: double-click to re-edit); the layer also carries a mask."
                     .into();
         }
         app.refresh();
@@ -355,7 +396,10 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.canvas = self.doc.flatten();
+        // While a text object is being re-edited its old glyphs
+        // are hidden; the entry preview replaces them. Export
+        // uses plain flatten (see save_path).
+        self.canvas = self.doc.flatten_excluding(self.editing_text);
     }
 
     fn set_color(&mut self, color: u32) {
@@ -521,75 +565,217 @@ impl App {
         self.stroke_raw_last = None;
     }
 
-    /// Start (or restart) an in-canvas text entry at a canvas
-    /// point. Any previous entry is committed first, like
-    /// clicking away in classic Paint.
-    fn start_text_entry(&mut self, cx: f32, cy: f32) {
-        if self.text_entry.is_some() {
-            self.commit_text_entry();
+    /// Start a new in-canvas text entry at a canvas point.
+    /// Any previous entry is committed first, like clicking
+    /// away in classic Paint; false means that commit failed
+    /// and the old entry is still open.
+    fn start_text_entry(&mut self, cx: f32, cy: f32) -> bool {
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return false;
         }
         self.focus_path = false;
         self.focus_hex = false;
+        self.selected_text = None;
+        self.editing_text = None;
         let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
         entry.family = self.text_family.clone().unwrap_or_default();
         self.text_entry = Some(entry);
-        self.status = "Text: type, Enter = new line, Ctrl+Enter commits, Esc cancels.".into();
+        self.status =
+            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        true
     }
 
-    /// Rasterize the in-progress entry into the active layer as
-    /// one undo step. Size/bold/colour are read live from the
-    /// controls, so adjusting them mid-entry applies. A blank
-    /// entry commits nothing and adds no undo step.
-    fn commit_text_entry(&mut self) -> bool {
-        let Some(mut entry) = self.text_entry.take() else {
-            return false;
-        };
-        if entry.is_blank() {
-            self.status = "Empty text discarded; nothing committed.".into();
+    /// Resolve `family` to a loaded face in `text_font`
+    /// (empty family = UI font). Returns `Some(fell_back)` on
+    /// success — true when the requested family could not be
+    /// loaded and a fallback face is in use, so the status
+    /// line can say so — or `None` when no font loads at all.
+    /// Scanning the catalog happens at most once per session.
+    fn resolve_text_family(&mut self, family: &str) -> Option<bool> {
+        if family.is_empty() {
+            self.text_family = None;
+            self.text_font = None;
+            return Some(false);
+        }
+        if self.text_family.as_deref() == Some(family) && self.text_font.is_some() {
+            return Some(false);
+        }
+        self.ensure_font_catalog();
+        let catalog = self.font_catalog.as_ref()?;
+        let resolved = catalog.resolve(Some(family))?;
+        let fell_back = resolved.fell_back;
+        self.text_family = Some(resolved.family);
+        self.text_font = Some(resolved.font);
+        self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
+        Some(fell_back)
+    }
+
+    /// Re-open an existing text object for editing
+    /// (double-click / Edit button / Enter on a selection):
+    /// the entry carries its content and style, the controls
+    /// adopt its size/bold/colour/family, and the object is
+    /// hidden from the composite until commit/cancel.
+    fn start_edit_text(&mut self, layer: usize, id: u64) -> bool {
+        if self.text_entry.is_some() && !self.commit_text_entry() {
             return false;
         }
-        entry.size = self.text_size;
-        entry.bold = self.text_bold;
-        entry.color = self.color;
-        entry.family = self.text_family.clone().unwrap_or_default();
-        self.history.push(&self.doc);
-        // Chosen family rasterizes with its own face; no
-        // choice keeps the exact pre-picker UI-font path.
-        let touched = match &self.text_font {
-            Some(font) => commit_entry_with_font(self.doc.active_canvas_mut(), &entry, font),
-            None => commit_entry(self.doc.active_canvas_mut(), &entry),
-        };
-        if touched == 0 {
-            // No font or fully off-canvas: revert the undo step
-            // rather than leaving a no-op in history.
-            self.history.undo(&mut self.doc);
-            self.refresh();
-            self.status = "Text could not be rendered; nothing committed.".into();
+        let Some(obj) = self.doc.text_object(layer, id).cloned() else {
             return false;
-        }
+        };
+        self.doc.active = layer;
+        self.selected_text = Some((layer, id));
+        self.text_size = clamp_text_size(obj.size);
+        self.text_bold = obj.bold;
+        self.color = obj.color;
+        let fell_back = self.resolve_text_family(&obj.family);
+        self.editing_text = Some((layer, id));
+        self.text_entry = Some(entry_from_object(&obj));
+        self.focus_path = false;
+        self.focus_hex = false;
         self.refresh();
-        self.status = match &self.text_family {
-            Some(family) => format!(
-                "Text committed to {} in {family} (undoable). Click to add more.",
-                self.doc.active_layer().name
+        self.status = match fell_back {
+            Some(true) => format!(
+                "Editing text on {}: {} is not installed here, preview uses {}; Ctrl+Enter commits, Esc cancels.",
+                self.doc.layers[layer].name,
+                obj.family,
+                self.text_family_label()
             ),
-            None => format!(
-                "Text committed to {} (undoable). Click to add more.",
-                self.doc.active_layer().name
+            _ => format!(
+                "Editing text on {}: Ctrl+Enter commits, Esc cancels, empty text deletes it.",
+                self.doc.layers[layer].name
             ),
         };
         true
     }
 
-    /// Discard the in-progress entry. It was never rasterized,
-    /// so the canvas is untouched.
+    /// Commit the in-progress entry as a retained text object
+    /// (new, or replacing the object being re-edited) as one
+    /// undo step. Size/bold/colour/family are read live from
+    /// the controls. A blank new entry commits nothing and
+    /// adds no undo step; blanking an existing object deletes
+    /// it (undoable). A render failure keeps the entry open.
+    fn commit_text_entry(&mut self) -> bool {
+        let Some(mut entry) = self.text_entry.clone() else {
+            return false;
+        };
+        let editing = self.editing_text;
+        if entry.is_blank() {
+            self.text_entry = None;
+            self.editing_text = None;
+            if let Some((layer, id)) = editing {
+                self.history.push(&self.doc);
+                self.doc.remove_text_object(layer, id);
+                self.selected_text = None;
+                self.refresh();
+                self.status = "Text deleted (undoable).".into();
+                return true;
+            }
+            self.refresh();
+            self.status = "Empty text discarded; nothing committed.".into();
+            return true;
+        }
+        entry.size = self.text_size;
+        entry.bold = self.text_bold;
+        entry.color = self.color;
+        entry.family = self.text_family.clone().unwrap_or_default();
+        // Render from the model first: only a successful
+        // render earns an undo step.
+        let fell_back = match self.resolve_text_family(&entry.family.clone()) {
+            Some(f) => f,
+            None => {
+                self.status = "No font could be loaded; text entry kept open.".into();
+                return false;
+            }
+        };
+        entry.family = self.text_family.clone().unwrap_or_default();
+        let object = match &self.text_font {
+            Some(font) => make_text_object(&entry, font, self.doc.width, self.doc.height),
+            None => make_text_object_ui_font(&entry, self.doc.width, self.doc.height),
+        };
+        let Some(object) = object else {
+            self.status =
+                "Text could not be rendered (off-canvas?); entry kept open, Esc cancels.".into();
+            return false;
+        };
+        self.history.push(&self.doc);
+        let (layer, id) = match editing {
+            Some((layer, id)) if self.doc.replace_text_object(layer, id, object.clone()) => {
+                (layer, id)
+            }
+            // New text, or the edited object vanished under us
+            // (layer deleted mid-edit): land on the active layer.
+            _ => {
+                let layer = self.doc.active;
+                match self.doc.add_text_object(object) {
+                    Some(id) => (layer, id),
+                    None => {
+                        self.history.undo(&mut self.doc);
+                        self.refresh();
+                        self.status = "Text could not be stored; entry kept open.".into();
+                        return false;
+                    }
+                }
+            }
+        };
+        self.text_entry = None;
+        self.editing_text = None;
+        self.selected_text = Some((layer, id));
+        self.refresh();
+        let layer_name = self.doc.layers[layer].name.clone();
+        self.status = if fell_back {
+            format!(
+                "Editable text saved on {layer_name} in {} (requested family unavailable). Double-click to re-edit, drag to move.",
+                self.text_family_label()
+            )
+        } else {
+            match &self.text_family {
+                Some(family) => format!(
+                    "Editable text saved on {layer_name} in {family}. Double-click to re-edit, drag to move, Delete removes."
+                ),
+                None => format!(
+                    "Editable text saved on {layer_name}. Double-click to re-edit, drag to move, Delete removes."
+                ),
+            }
+        };
+        true
+    }
+
+    /// Discard the in-progress entry. A re-edited object
+    /// reappears unchanged; a new entry was never stored.
     fn cancel_text_entry(&mut self) -> bool {
         if self.text_entry.take().is_some() {
-            self.status = "Text entry cancelled; canvas unchanged.".into();
+            let was_editing = self.editing_text.take().is_some();
+            self.refresh();
+            self.status = if was_editing {
+                "Text edit cancelled; original text restored.".into()
+            } else {
+                "Text entry cancelled; canvas unchanged.".into()
+            };
             true
         } else {
             false
         }
+    }
+
+    /// Delete the selected text object (Delete key / panel
+    /// button), one undo step.
+    fn delete_selected_text(&mut self) -> bool {
+        if self.text_entry.is_some() {
+            return false;
+        }
+        let Some((layer, id)) = self.selected_text else {
+            return false;
+        };
+        self.history.push(&self.doc);
+        if self.doc.remove_text_object(layer, id).is_none() {
+            self.history.undo(&mut self.doc);
+            self.selected_text = None;
+            return false;
+        }
+        self.selected_text = None;
+        self.refresh();
+        self.status = "Text deleted (undoable).".into();
+        true
     }
 
     fn set_text_size_frac(&mut self, frac: f32) {
@@ -712,7 +898,53 @@ impl App {
             self.focus_hex = false;
             match self.tool {
                 Tool::Text => {
-                    self.start_text_entry(cx, cy);
+                    // Clicking existing text selects it (drag
+                    // moves it, a second click within 450 ms
+                    // re-edits it); clicking empty canvas
+                    // starts a new entry. An open entry commits
+                    // first either way.
+                    if self.text_entry.is_some() && !self.commit_text_entry() {
+                        return;
+                    }
+                    match self.doc.find_text_at(cx, cy) {
+                        Some((layer, id)) => {
+                            let now = Instant::now();
+                            let double = self.last_text_click.is_some_and(|(t, hit, lx, ly)| {
+                                hit == (layer, id)
+                                    && now.duration_since(t) < Duration::from_millis(450)
+                                    && (cx - lx).abs() < 8.0
+                                    && (cy - ly).abs() < 8.0
+                            });
+                            if double {
+                                self.last_text_click = None;
+                                self.start_edit_text(layer, id);
+                            } else {
+                                self.last_text_click = Some((now, (layer, id), cx, cy));
+                                self.selected_text = Some((layer, id));
+                                self.doc.active = layer;
+                                if let Some(obj) = self.doc.text_object(layer, id) {
+                                    self.text_drag = Some(TextDrag {
+                                        layer,
+                                        id,
+                                        start_x: cx,
+                                        start_y: cy,
+                                        obj_x: obj.x,
+                                        obj_y: obj.y,
+                                        snapshot: self.doc.clone(),
+                                        moved: false,
+                                    });
+                                }
+                                self.status = format!(
+                                    "Text selected on {}. Drag to move, double-click to re-edit, Delete removes.",
+                                    self.doc.layers[layer].name
+                                );
+                            }
+                        }
+                        None => {
+                            self.last_text_click = None;
+                            self.start_text_entry(cx, cy);
+                        }
+                    }
                 }
                 Tool::Picker => {
                     if let Some(px) = self.canvas.get(cx as i32, cy as i32) {
@@ -815,6 +1047,28 @@ impl App {
     fn pointer_move(&mut self, pt: Point) {
         self.hover = pt;
         self.cursor_canvas = self.to_canvas(pt).map(|(x, y)| (x as i32, y as i32));
+        if self.text_drag.is_some() {
+            // Drag-move a selected text object (clamped like
+            // drawing, so it cannot be lost off-canvas).
+            let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
+                .clamp(0.0, self.doc.width as f32 - 1.0);
+            let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
+                .clamp(0.0, self.doc.height as f32 - 1.0);
+            let (layer, id, nx, ny, moved) = {
+                let drag = self.text_drag.as_mut().unwrap();
+                let nx = drag.obj_x + (cx - drag.start_x);
+                let ny = drag.obj_y + (cy - drag.start_y);
+                if (nx - drag.obj_x).abs() > 0.5 || (ny - drag.obj_y).abs() > 0.5 {
+                    drag.moved = true;
+                }
+                (drag.layer, drag.id, nx, ny, drag.moved)
+            };
+            if moved {
+                self.doc.move_text_object(layer, id, nx, ny);
+                self.refresh();
+            }
+            return;
+        }
         if !self.drawing {
             return;
         }
@@ -893,6 +1147,14 @@ impl App {
     }
 
     fn pointer_up(&mut self) {
+        if let Some(drag) = self.text_drag.take() {
+            if drag.moved {
+                // One undo step for the whole drag.
+                self.history.push(&drag.snapshot);
+                self.status = "Text moved (undoable). Double-click to re-edit.".into();
+            }
+            return;
+        }
         self.finish_dynamic_stroke();
         if self.drawing && self.tool.is_shape() {
             if let (Some((sx, sy)), Some((ex, ey))) = (self.shape_start, self.shape_end) {
@@ -1000,7 +1262,7 @@ impl App {
                         Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
                         Tool::Picker => "Picker: click the canvas to sample a colour.".into(),
                         Tool::Text => {
-                            "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                            "Text: click and type, or click existing text to select/drag; double-click re-edits."
                                 .into()
                         }
                         _ => format!("{} tool.", tool.label()),
@@ -1108,6 +1370,14 @@ impl App {
             "text-cancel" => {
                 self.cancel_text_entry();
             }
+            "text-edit" => {
+                if let Some((layer, id)) = self.selected_text {
+                    self.start_edit_text(layer, id);
+                }
+            }
+            "text-delete" => {
+                self.delete_selected_text();
+            }
             "gradient-kind" => {
                 self.gradient_radial = !self.gradient_radial;
                 self.status = if self.gradient_radial {
@@ -1133,19 +1403,29 @@ impl App {
                 };
             }
             "undo" => {
-                if self.history.undo(&mut self.doc) {
+                // Undo while typing cancels the entry first
+                // (restoring a re-edited object), rather than
+                // rewinding the document under the preview.
+                if self.text_entry.is_some() {
+                    self.cancel_text_entry();
+                } else if self.history.undo(&mut self.doc) {
+                    self.selected_text = None;
                     self.refresh();
                     self.status = "Undone.".into();
                 }
             }
             "redo" => {
-                if self.history.redo(&mut self.doc) {
+                if self.text_entry.is_some() {
+                    self.cancel_text_entry();
+                } else if self.history.redo(&mut self.doc) {
+                    self.selected_text = None;
                     self.refresh();
                     self.status = "Redone.".into();
                 }
             }
             "new" => {
                 self.cancel_text_entry();
+                self.selected_text = None;
                 self.size_index = (self.size_index + 1) % SIZES.len();
                 let (w, h) = SIZES[self.size_index];
                 self.history.push(&self.doc);
@@ -1160,8 +1440,11 @@ impl App {
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                 self.doc.active_canvas_mut().clear(fill);
+                // Clearing a layer clears its text objects too.
+                self.doc.active_layer_mut().text_objects.clear();
+                self.selected_text = None;
                 self.refresh();
-                self.status = "Active layer cleared (undoable).".into();
+                self.status = "Active layer cleared, including its text (undoable).".into();
             }
             "flip-h" => self.doc_filter("Flipped horizontally", |d| d.flip_horizontal()),
             "flip-v" => self.doc_filter("Flipped vertically", |d| d.flip_vertical()),
@@ -1235,6 +1518,11 @@ impl App {
     }
 
     fn doc_filter(&mut self, done: &str, f: impl FnOnce(&mut Document)) {
+        // Commit typed text first so transforms reposition the
+        // stored object, not a stale entry preview.
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return;
+        }
         self.history.push(&self.doc);
         f(&mut self.doc);
         self.refresh();
@@ -1245,6 +1533,15 @@ impl App {
         let mut parts = rest.splitn(2, ':');
         let action = parts.next().unwrap_or("");
         let index: Option<usize> = parts.next().and_then(|v| v.parse().ok());
+        // Structural layer ops shift layer indices: commit any
+        // open entry and drop the text selection rather than
+        // letting it point at the wrong layer afterwards.
+        if matches!(action, "add" | "dup" | "del" | "up" | "down" | "merge") {
+            if self.text_entry.is_some() && !self.commit_text_entry() {
+                return;
+            }
+            self.selected_text = None;
+        }
         match action {
             "select" => {
                 if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
@@ -1255,6 +1552,11 @@ impl App {
             "eye" => {
                 if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
                     self.doc.layers[i].visible = !self.doc.layers[i].visible;
+                    if !self.doc.layers[i].visible
+                        && self.selected_text.is_some_and(|(l, _)| l == i)
+                    {
+                        self.selected_text = None;
+                    }
                     self.refresh();
                     self.status = format!(
                         "{} {}.",
@@ -1314,10 +1616,16 @@ impl App {
                 }
             }
             "merge" => {
+                let had_text = self.doc.text_object_count() > 0;
                 self.history.push(&self.doc);
                 if self.doc.merge_down() {
                     self.refresh();
-                    self.status = "Merged into the layer below (undoable).".into();
+                    self.status = if had_text {
+                        "Merged into the layer below; text on merged layers is now pixels (undoable)."
+                            .into()
+                    } else {
+                        "Merged into the layer below (undoable).".into()
+                    };
                 } else {
                     self.status = "Nothing below to merge into.".into();
                 }
@@ -1462,12 +1770,11 @@ impl App {
                     self.status = "Selection is outside the canvas.".into();
                     return;
                 };
-                self.history.push(&self.doc);
-                for layer in &mut self.doc.layers {
-                    layer.canvas.crop(clipped);
+                if self.text_entry.is_some() && !self.commit_text_entry() {
+                    return;
                 }
-                self.doc.width = clipped.width;
-                self.doc.height = clipped.height;
+                self.history.push(&self.doc);
+                self.doc.crop(clipped);
                 self.selection = None;
                 self.refresh();
                 self.status = format!(
@@ -1480,6 +1787,11 @@ impl App {
     }
 
     fn save_project(&mut self) {
+        // Typed-but-uncommitted text is part of what the user
+        // sees; commit it so the project contains it.
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return; // status already explains; do not save without the text
+        }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
         let bytes = encode_project(&self.doc);
@@ -1487,9 +1799,10 @@ impl App {
             Ok(()) => {
                 self.path = path.display().to_string();
                 self.status = format!(
-                    "Saved project {} ({} layers, masks/blend preserved, {} KB)",
+                    "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
                     self.doc.layers.len(),
+                    self.doc.text_object_count(),
                     bytes.len() / 1024
                 );
             }
@@ -1500,6 +1813,8 @@ impl App {
     }
 
     fn open_path(&mut self) {
+        self.cancel_text_entry();
+        self.selected_text = None;
         let path = PathBuf::from(self.path.trim());
         match std::fs::read(&path) {
             Ok(bytes) if is_project(&bytes) => match decode_project(&bytes) {
@@ -1541,7 +1856,12 @@ impl App {
     }
 
     fn save_path(&mut self, ext: &str) {
-        self.refresh(); // export is the flattened composite
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return; // status already explains; do not export without the text
+        }
+        // Export is the flattened composite (text objects
+        // baked in), never the edit-preview exclusion.
+        self.canvas = self.doc.flatten();
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(ext);
         let bytes = if ext == "png" {
@@ -2029,6 +2349,51 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     1.0,
                     Color::WHITE,
                 );
+            }
+        }
+        // Selected text object: dashed outline + corner
+        // handles (same language as the rectangular
+        // selection), only in the Text tool and not while
+        // that object is being re-edited (the entry box
+        // already frames it).
+        if app.tool == Tool::Text && app.text_entry.is_none() {
+            if let Some((layer, id)) = app.selected_text {
+                if let Some(obj) = app.doc.text_object(layer, id) {
+                    let cs = app.canvas_scale;
+                    let x0 = app.canvas_dest.x() + obj.x * cs - 6.0;
+                    let y0 = app.canvas_dest.y() + obj.y * cs - 6.0;
+                    let x1 = app.canvas_dest.x() + (obj.x + obj.width) * cs + 6.0;
+                    let y1 = app.canvas_dest.y() + (obj.y + obj.height) * cs + 6.0;
+                    let dash = |p: &mut Painter, a: Point, b: Point| {
+                        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                        let steps = (len / 7.0).ceil().max(1.0) as i32;
+                        for i in 0..steps {
+                            if i % 2 == 0 {
+                                let t0 = i as f32 / steps as f32;
+                                let t1 = ((i + 1) as f32 / steps as f32).min(1.0);
+                                p.line(
+                                    Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
+                                    Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
+                                    1.8,
+                                    CRAB,
+                                );
+                            }
+                        }
+                    };
+                    dash(&mut p, Point::new(x0, y0), Point::new(x1, y0));
+                    dash(&mut p, Point::new(x1, y0), Point::new(x1, y1));
+                    dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
+                    dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
+                    for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                        p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
+                        p.border(
+                            Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
+                            0.0,
+                            1.0,
+                            Color::WHITE,
+                        );
+                    }
+                }
             }
         }
         // In-progress text entry: dashed box, live preview in
@@ -2679,23 +3044,46 @@ fn draw_text_controls(
         app.hits.push(r, *id);
     }
     cy += 38.0;
-    // Commit / cancel while typing; honest hint otherwise.
-    if app.text_entry.is_some() {
-        let half = (w - 28.0 - 8.0) / 2.0;
-        for (i, (label, id, style)) in [
+    // Commit / cancel while typing; Edit / Delete for a
+    // selected object; honest hints otherwise.
+    let actions: Option<[(&str, &str, Btn); 2]> = if app.text_entry.is_some() {
+        Some([
             ("Commit", "text-commit", Btn::Accent),
             ("Cancel", "text-cancel", Btn::Normal),
-        ]
-        .iter()
-        .enumerate()
-        {
+        ])
+    } else if app.selected_text.is_some() {
+        Some([
+            ("Edit", "text-edit", Btn::Accent),
+            ("Delete", "text-delete", Btn::Normal),
+        ])
+    } else {
+        None
+    };
+    if let Some(actions) = actions {
+        let half = (w - 28.0 - 8.0) / 2.0;
+        for (i, (label, id, style)) in actions.iter().enumerate() {
             let r = Rect::new(x + 14.0 + i as f32 * (half + 8.0), cy, half, 30.0);
             small_button(text, p, r, label, *style, pal, r.contains(app.hover));
             app.hits.push(r, *id);
         }
         cy += 38.0;
     }
-    for line in ["Click canvas, type.", "Ctrl+Enter commits,", "Esc cancels."] {
+    let hints: [&str; 3] = if app.text_entry.is_some() {
+        ["Ctrl+Enter commits", "editable text,", "Esc cancels."]
+    } else if app.selected_text.is_some() {
+        [
+            "Drag to move.",
+            "Double-click re-edits.",
+            "Delete key removes.",
+        ]
+    } else {
+        [
+            "Click canvas, type.",
+            "Click text to select,",
+            "double-click to re-edit.",
+        ]
+    };
+    for line in hints {
         text.draw(p, line, x + 14.0, cy + 12.0, 11.0, pal.faint);
         cy += 15.0;
     }
@@ -3549,7 +3937,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|font] [--render out.png]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|font]
+                    [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
@@ -3563,20 +3952,24 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
 text (T: click canvas, type, Enter = new line, Ctrl+Enter
-commits into the active layer, Esc cancels; font picker,
-size 12-96 px and synthetic bold in the tools panel,
-primary colour).
+commits a retained editable text object on the active
+layer, Esc cancels; click text to select it, drag to move,
+double-click or Enter to re-edit, Delete removes it; font
+picker, size 12-96 px and synthetic bold in the tools
+panel, primary colour).
 Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop.
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
-Honest limits: committed text is pixels, not an editable
-text layer (synthetic bold, no IME composition,
-colour-bitmap fonts omitted from the picker),
+Honest limits: text bold is synthetic, no IME
+composition, colour-bitmap fonts omitted from the picker,
+brush/eraser paint beneath text objects and adjustments
+do not affect them (merge-down bakes text into pixels),
 adjustments are destructive (undoable),
-PNG/BMP export flattens layers, mouse pressure is 1.0.
+PNG/BMP export flattens layers (text included), mouse
+pressure is 1.0.
 ";
 
 fn main() {
@@ -3666,7 +4059,7 @@ fn main() {
     if args.view == "text" {
         // Text tool selected, controls visible, an entry in
         // progress over the grass; the title in the sky is the
-        // already-committed sample text from the demo seed.
+        // retained editable sample text from the demo seed.
         app.tool = Tool::Text;
         app.text_size = 44.0;
         app.text_bold = true;
@@ -3676,7 +4069,32 @@ fn main() {
             entry.insert("fresh paint");
         }
         app.status =
-            "Text tool: typing in progress (Ctrl+Enter commits to Highlights, Esc cancels).".into();
+            "Text tool: typing in progress (Ctrl+Enter commits editable text, Esc cancels).".into();
+    }
+    if args.view == "text-edit" {
+        // Re-editing the demo title object: entry box over the
+        // title with its content/style loaded, Edit/Delete
+        // controls replaced by Commit/Cancel, subtitle object
+        // still rendered beneath.
+        app.tool = Tool::Text;
+        if let Some((layer, id)) = app.doc.find_text_at(60.0, 50.0) {
+            app.start_edit_text(layer, id);
+        }
+        app.status =
+            "Editing text on Highlights: Ctrl+Enter commits, Esc cancels, empty text deletes it."
+                .into();
+    }
+    if args.view == "text-selected" {
+        // Demo title object selected (outline + handles,
+        // Edit/Delete panel controls), not being edited.
+        app.tool = Tool::Text;
+        app.selected_text = app.doc.find_text_at(60.0, 50.0);
+        if let Some((layer, _)) = app.selected_text {
+            app.doc.active = layer;
+        }
+        app.status =
+            "Text selected on Highlights. Drag to move, double-click to re-edit, Delete removes."
+                .into();
     }
     if let Some(open) = &args.open {
         app.path = open.clone();
@@ -3819,6 +4237,26 @@ fn main() {
                         PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
                             app.activate("open")
                         }
+                        PKey::Delete
+                            if app.tool == Tool::Text
+                                && app.text_entry.is_none()
+                                && app.selected_text.is_some()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            app.delete_selected_text();
+                        }
+                        PKey::Enter
+                            if app.tool == Tool::Text
+                                && app.text_entry.is_none()
+                                && app.selected_text.is_some()
+                                && !app.focus_path
+                                && !app.focus_hex =>
+                        {
+                            if let Some((layer, id)) = app.selected_text {
+                                app.start_edit_text(layer, id);
+                            }
+                        }
                         PKey::Backspace if app.text_entry.is_some() => {
                             if let Some(entry) = &mut app.text_entry {
                                 entry.backspace();
@@ -3903,7 +4341,7 @@ fn main() {
                             if let Some(tool) = tool {
                                 app.tool = tool;
                                 app.status = if tool == Tool::Text {
-                                    "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                                    "Text: click and type, or click existing text to select/drag; double-click re-edits."
                                     .into()
                                 } else {
                                     format!("{} tool.", tool.label())
@@ -4016,7 +4454,11 @@ mod gui_wiring_tests {
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
         app.activate(&format!("tool:{text_idx}"));
         assert_eq!(app.tool, Tool::Text);
-        assert!(app.status.contains("Ctrl+Enter"), "{}", app.status);
+        assert!(
+            app.status.contains("double-click re-edits"),
+            "{}",
+            app.status
+        );
         // Click places an entry; typing + Enter + more typing.
         app.pointer_down(Point::new(60.0, 60.0));
         assert!(app.text_entry.is_some());
@@ -4040,7 +4482,7 @@ mod gui_wiring_tests {
         app.activate("undo");
         assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
         app.activate("redo");
-        assert!(app.canvas.pixels.iter().any(|px| *px == 0xff10_243e));
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
 
         // Esc-cancel leaves the canvas byte-identical.
         let before = app.canvas.pixels.clone();
@@ -4052,7 +4494,7 @@ mod gui_wiring_tests {
         // Empty commit: no pixels, no undo step.
         let depth = app.history.undo_depth();
         app.pointer_down(Point::new(300.0, 300.0));
-        assert!(!app.commit_text_entry());
+        assert!(app.commit_text_entry(), "blank entry discarded cleanly");
         assert_eq!(app.history.undo_depth(), depth);
         assert_eq!(app.canvas.pixels, before);
 
@@ -4165,7 +4607,104 @@ mod gui_wiring_tests {
         app.open_path();
         assert_eq!(app.doc.layers.len(), layers_before);
         assert!(app.doc.layers[1].has_mask());
+        // Demo title + subtitle survive as editable objects.
+        assert_eq!(app.doc.text_object_count(), 2);
         assert!(app.status.contains("Opened project"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn editable_text_select_drag_double_click_edit_and_delete() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        app.tool = Tool::Text;
+        // Commit creates a retained object, not layer pixels.
+        app.pointer_down(Point::new(60.0, 60.0));
+        app.text_entry.as_mut().unwrap().insert("Crabby");
+        app.text_size = 48.0;
+        app.color = 0xff10_243e;
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object_count(), 1);
+        assert!(app.doc.layers[0]
+            .canvas
+            .pixels
+            .iter()
+            .all(|px| *px == BACKGROUND));
+        let (layer, id) = app.selected_text.expect("committed text is selected");
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
+
+        // Click selects (no new entry); drag moves as one
+        // undo step.
+        app.selected_text = None;
+        app.pointer_down(Point::new(80.0, 80.0));
+        assert_eq!(app.selected_text, Some((layer, id)));
+        assert!(
+            app.text_entry.is_none(),
+            "click on text must not start an entry"
+        );
+        app.pointer_move(Point::new(180.0, 160.0));
+        app.pointer_up();
+        let obj = app.doc.text_object(layer, id).unwrap();
+        assert!(
+            (obj.x - 160.0).abs() < 1.0 && (obj.y - 140.0).abs() < 1.0,
+            "moved to {},{}",
+            obj.x,
+            obj.y
+        );
+        app.activate("undo");
+        let obj = app.doc.text_object(layer, id).unwrap();
+        assert!((obj.x - 60.0).abs() < 1.0, "undo un-moves");
+        app.activate("redo");
+        assert!((app.doc.text_object(layer, id).unwrap().x - 160.0).abs() < 1.0);
+
+        // Double-click re-opens the object: old glyphs hidden
+        // while editing, content/style loaded.
+        app.pointer_down(Point::new(200.0, 170.0));
+        app.pointer_up();
+        app.pointer_down(Point::new(200.0, 170.0));
+        assert_eq!(app.editing_text, Some((layer, id)));
+        assert_eq!(app.text_entry.as_ref().unwrap().text, "Crabby");
+        assert!(
+            app.canvas.pixels.iter().all(|px| *px == BACKGROUND),
+            "old glyphs hidden under the edit preview"
+        );
+        // Cancel restores the original exactly.
+        assert!(app.cancel_text_entry());
+        assert!(app.canvas.pixels.contains(&0xff10_243e));
+
+        // Edit via the panel action, change text + colour,
+        // commit: export pixels change, no old ink remains.
+        app.selected_text = Some((layer, id));
+        app.activate("text-edit");
+        assert_eq!(app.editing_text, Some((layer, id)));
+        app.text_entry.as_mut().unwrap().text = "Hi".into();
+        app.color = 0xffc0_392b;
+        let before = app.doc.flatten().pixels;
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Hi");
+        assert_ne!(app.doc.flatten().pixels, before);
+        assert!(app.canvas.pixels.iter().all(|px| *px != 0xff10_243e));
+        assert!(app.canvas.pixels.contains(&0xffc0_392b));
+        // Undo restores the pre-edit object.
+        app.activate("undo");
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Crabby");
+        app.activate("redo");
+        assert_eq!(app.doc.text_object(layer, id).unwrap().text, "Hi");
+
+        // Delete via panel action, undoable.
+        app.selected_text = Some((layer, id));
+        app.activate("text-delete");
+        assert_eq!(app.doc.text_object_count(), 0);
+        assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
+        app.activate("undo");
+        assert_eq!(app.doc.text_object_count(), 1);
+
+        // Blanking an object in the editor deletes it.
+        app.selected_text = Some((layer, id));
+        app.activate("text-edit");
+        app.text_entry.as_mut().unwrap().text = "   ".into();
+        assert!(app.commit_text_entry());
+        assert_eq!(app.doc.text_object_count(), 0);
+        assert!(app.status.contains("deleted"), "{}", app.status);
     }
 }
