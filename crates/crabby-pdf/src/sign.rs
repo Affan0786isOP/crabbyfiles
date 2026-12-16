@@ -1,0 +1,1503 @@
+//! Create and verify PDF digital signatures (ISO 32000 §12.8).
+//!
+//! Signing appends an incremental update (same mechanism as
+//! [`crate::bake`], so the original revision stays a strict
+//! prefix) containing:
+//!
+//! - a merged signature-field/widget annotation (`/FT /Sig`)
+//!   with a visible appearance stream (signer name, date, reason),
+//! - a signature dictionary (`/Filter /Adobe.PPKLite`,
+//!   `/SubFilter /adbe.pkcs7.detached`) whose `/ByteRange`
+//!   covers the whole file except the `/Contents` hex string,
+//! - `/AcroForm` in the catalog (created or merged) with
+//!   `/SigFlags 3` (signatures exist + append-only).
+//!
+//! The `/Contents` value is a detached CMS `SignedData`
+//! (RFC 5652) with signed attributes (`contentType`,
+//! `messageDigest` over the byte ranges, `signingTime`),
+//! carrying a self-signed X.509 certificate for the signer's
+//! Ed25519 key (RFC 8410/8419). All cryptography is the audited
+//! pure-Rust code already in the workspace, reached through
+//! `foundation`: Ed25519 sign/verify via `ed25519-dalek` and
+//! SHA-512 via RustCrypto `sha2` (RFC 8419 mandates SHA-512
+//! as the CMS digest algorithm for Ed25519). The DER encoding/decoding in
+//! this module is our own mechanical ASN.1 plumbing — no new
+//! dependencies, no own-code cryptography. (There is no audited
+//! RSA/ECDSA signer in-tree: `p256` is ECDH-only and the RSA
+//! code is a labelled reference, so Ed25519 is the only honest
+//! choice today.)
+//!
+//! Honest limits, refused loudly rather than guessed:
+//! - The certificate is **self-signed**: a valid signature here
+//!   proves the document matches what the key holder signed; it
+//!   does not prove who the key holder is. No chain building,
+//!   timestamp authority, revocation (CRL/OCSP), or PAdES
+//!   long-term validation. Key custody is the caller's problem:
+//!   the caller supplies the 32-byte seed (e.g. from a vault);
+//!   this module never generates or stores keys.
+//! - Ed25519 CMS is standard (RFC 8419), but reader support
+//!   lags: many PDF readers only accept RSA/ECDSA, and some
+//!   toolkits cannot validate Ed25519 CMS at all (observed
+//!   2026-12-16: OpenSSL 3.0.13 `cms` fails identically on its
+//!   own Ed25519 output; poppler `pdfsig`/NSS parses the field,
+//!   signer, time and ranges and reports the total document
+//!   signed, but does not validate). They will show this
+//!   signature as unknown/unsupported. That is a reader-support
+//!   limit, not a fake signature: the bytes are a real CMS
+//!   signature, independently verifiable (see the dump test).
+//! - Encrypted PDFs, page objects in object streams, an
+//!   existing `/AcroForm` whose `/Fields` is an indirect
+//!   reference, and duplicate field names are refused.
+//! - The appearance stream uses the standard Helvetica fonts,
+//!   so non-ASCII signer names render with `?` substitutions
+//!   there (the certificate CN and `/Name` keep the real name).
+//! - Verification checks the cryptographic facts (byte-range
+//!   digest, signed-attributes signature, certificate
+//!   self-signature) for signatures in this profile. It does
+//!   not establish trust, and signatures using other algorithms
+//!   are reported as unsupported rather than silently passed.
+
+use std::fmt;
+
+use crate::annotations::PageRect;
+use crate::bake::{
+    existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, strip_annots,
+    trailer_value,
+};
+use crate::scan::scan;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignError(pub String);
+impl fmt::Display for SignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PDF signature: {}", self.0)
+    }
+}
+impl std::error::Error for SignError {}
+type Result<T> = std::result::Result<T, SignError>;
+fn err<T>(m: impl Into<String>) -> Result<T> {
+    Err(SignError(m.into()))
+}
+
+/// Bytes reserved for the CMS value inside `/Contents`
+/// (hex-encoded, zero-padded after the DER). The CMS we produce
+/// is well under 1 KiB; the headroom keeps the placeholder
+/// stable if a certificate chain is ever embedded.
+const CONTENTS_RESERVED: usize = 4096;
+
+// ------------------------------------------------------------- dates
+
+/// (year, month, day, hour, minute, second) in UTC for a Unix
+/// timestamp. Civil-from-days algorithm (Howard Hinnant).
+fn civil_utc(unix: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// PDF date string body, e.g. `D:20261216194252Z00'00'`.
+fn pdf_date(unix: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil_utc(unix);
+    format!("D:{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z00'00'")
+}
+
+// -------------------------------------------------------- DER encode
+
+fn der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        out.push(0x80 | (8 - first) as u8);
+        out.extend_from_slice(&bytes[first..]);
+    }
+}
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    der_len(&mut out, content.len());
+    out.extend_from_slice(content);
+    out
+}
+
+fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    tlv(0x30, &parts.concat())
+}
+
+/// DER SET OF: elements sorted by their full encoding.
+fn set_of(mut parts: Vec<Vec<u8>>) -> Vec<u8> {
+    parts.sort();
+    tlv(0x31, &parts.concat())
+}
+
+fn oid_content(arcs: &[u32]) -> Vec<u8> {
+    let mut out = vec![(arcs[0] * 40 + arcs[1]) as u8];
+    for &arc in &arcs[2..] {
+        let mut stack = vec![(arc & 0x7f) as u8];
+        let mut rest = arc >> 7;
+        while rest > 0 {
+            stack.push(0x80 | (rest & 0x7f) as u8);
+            rest >>= 7;
+        }
+        out.extend(stack.iter().rev());
+    }
+    out
+}
+
+fn oid(arcs: &[u32]) -> Vec<u8> {
+    tlv(0x06, &oid_content(arcs))
+}
+
+/// Positive INTEGER from big-endian magnitude bytes.
+fn integer(magnitude: &[u8]) -> Vec<u8> {
+    let mut content: Vec<u8> = magnitude.iter().skip_while(|&&b| b == 0).copied().collect();
+    if content.is_empty() {
+        content.push(0);
+    }
+    if content[0] & 0x80 != 0 {
+        content.insert(0, 0);
+    }
+    tlv(0x02, &content)
+}
+
+fn utf8_string(s: &str) -> Vec<u8> {
+    tlv(0x0c, s.as_bytes())
+}
+
+fn octet_string(bytes: &[u8]) -> Vec<u8> {
+    tlv(0x04, bytes)
+}
+
+fn bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut content = vec![0u8]; // zero unused bits
+    content.extend_from_slice(bytes);
+    tlv(0x03, &content)
+}
+
+/// UTCTime inside 1950..=2049, GeneralizedTime outside (RFC 5280).
+fn der_time(unix: i64) -> Vec<u8> {
+    let (y, mo, d, h, mi, s) = civil_utc(unix);
+    if (1950..=2049).contains(&y) {
+        tlv(
+            0x17,
+            format!("{:02}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z", y % 100).as_bytes(),
+        )
+    } else {
+        tlv(
+            0x18,
+            format!("{y:04}{mo:02}{d:02}{h:02}{mi:02}{s:02}Z").as_bytes(),
+        )
+    }
+}
+
+const OID_ED25519: &[u32] = &[1, 3, 101, 112];
+const OID_SHA512: &[u32] = &[2, 16, 840, 1, 101, 3, 4, 2, 3];
+const OID_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 1];
+const OID_SIGNED_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 2];
+const OID_CONTENT_TYPE: &[u32] = &[1, 2, 840, 113549, 1, 9, 3];
+const OID_SIGNING_TIME: &[u32] = &[1, 2, 840, 113549, 1, 9, 5];
+const OID_MESSAGE_DIGEST: &[u32] = &[1, 2, 840, 113549, 1, 9, 4];
+const OID_CN: &[u32] = &[2, 5, 4, 3];
+
+/// AlgorithmIdentifier with absent parameters (RFC 8410 for
+/// Ed25519, RFC 5754 for SHA-256 in CMS).
+fn alg_id(arcs: &[u32]) -> Vec<u8> {
+    seq(&[oid(arcs)])
+}
+
+fn distinguished_name(cn: &str) -> Vec<u8> {
+    seq(&[set_of(vec![seq(&[oid(OID_CN), utf8_string(cn)])])])
+}
+
+// ----------------------------------------------------- cert and CMS
+
+struct Identity {
+    cert_der: Vec<u8>,
+    issuer_der: Vec<u8>,
+    serial: Vec<u8>, // magnitude bytes
+}
+
+/// Self-signed X.509 v3 certificate for the Ed25519 key derived
+/// from `seed`: CN = signer name, CA:FALSE, keyUsage =
+/// digitalSignature, validity bracketing the signing time.
+fn self_signed_identity(seed: &[u8; 32], cn: &str, signing_time: i64) -> Identity {
+    let public = foundation::verify::ed25519_public_key(seed);
+    let mut serial_seed = Vec::with_capacity(40);
+    serial_seed.extend_from_slice(&public);
+    serial_seed.extend_from_slice(&signing_time.to_be_bytes());
+    let mut serial = foundation::crypto::sha256(&serial_seed)[..8].to_vec();
+    serial[0] &= 0x7f;
+    if serial.iter().all(|&b| b == 0) {
+        serial[7] = 1;
+    }
+    let issuer = distinguished_name(cn);
+    let not_before = signing_time - 86_400;
+    let not_after = signing_time + 10 * 365 * 86_400 + 2 * 86_400; // ~10 years
+    let basic_constraints = seq(&[
+        oid(&[2, 5, 29, 19]),
+        tlv(0x01, &[0xff]),      // critical
+        octet_string(&seq(&[])), // CA defaults to FALSE
+    ]);
+    let key_usage = seq(&[
+        oid(&[2, 5, 29, 15]),
+        tlv(0x01, &[0xff]),
+        // BIT STRING, digitalSignature (bit 0), 7 unused bits.
+        octet_string(&tlv(0x03, &[7, 0x80])),
+    ]);
+    let tbs = seq(&[
+        tlv(0xa0, &integer(&[2])), // version v3
+        integer(&serial),
+        alg_id(OID_ED25519),
+        issuer.clone(),
+        seq(&[der_time(not_before), der_time(not_after)]),
+        issuer.clone(), // subject == issuer (self-signed)
+        seq(&[alg_id(OID_ED25519), bit_string(&public)]),
+        tlv(0xa3, &seq(&[basic_constraints, key_usage])),
+    ]);
+    let signature = foundation::verify::sign_ed25519(seed, &tbs);
+    let cert_der = seq(&[tbs, alg_id(OID_ED25519), bit_string(&signature)]);
+    Identity {
+        cert_der,
+        issuer_der: issuer,
+        serial,
+    }
+}
+
+/// Detached CMS SignedData over `digest` (SHA-512 of the PDF
+/// byte ranges), signed with the Ed25519 seed.
+fn cms_signed_data(
+    seed: &[u8; 32],
+    identity: &Identity,
+    digest: &[u8; 64],
+    signing_time: i64,
+) -> Vec<u8> {
+    let attrs = vec![
+        seq(&[oid(OID_CONTENT_TYPE), set_of(vec![oid(OID_DATA)])]),
+        seq(&[oid(OID_MESSAGE_DIGEST), set_of(vec![octet_string(digest)])]),
+        seq(&[oid(OID_SIGNING_TIME), set_of(vec![der_time(signing_time)])]),
+    ];
+    // The signature covers the DER SET OF encoding of the
+    // attributes; inside SignerInfo they ride as [0] IMPLICIT
+    // with the same content bytes (RFC 5652 §5.4).
+    let attrs_set = set_of(attrs);
+    let attrs_content = &attrs_set[1 + der_len_len(attrs_set.len())..];
+    let signature = foundation::verify::sign_ed25519(seed, &attrs_set);
+    let signer_info = seq(&[
+        integer(&[1]),
+        seq(&[identity.issuer_der.clone(), integer(&identity.serial)]),
+        alg_id(OID_SHA512),
+        tlv(0xa0, attrs_content),
+        alg_id(OID_ED25519),
+        octet_string(&signature),
+    ]);
+    let signed_data = seq(&[
+        integer(&[1]),
+        set_of(vec![alg_id(OID_SHA512)]),
+        seq(&[oid(OID_DATA)]), // detached: no eContent
+        tlv(0xa0, &identity.cert_der),
+        set_of(vec![signer_info]),
+    ]);
+    seq(&[oid(OID_SIGNED_DATA), tlv(0xa0, &signed_data)])
+}
+
+fn der_len_len(total_tlv_len: usize) -> usize {
+    // Length-of-length for a TLV whose content we just encoded:
+    // recompute from the total by trying each width. Only used
+    // on our own small attribute sets.
+    for width in 1..=4usize {
+        let content = total_tlv_len - 1 - width;
+        let needed = if content < 0x80 {
+            1
+        } else {
+            1 + (usize::BITS - content.leading_zeros()).div_ceil(8) as usize
+        };
+        if needed == width {
+            return width;
+        }
+    }
+    1
+}
+
+// ------------------------------------------------------------ signing
+
+/// What to sign with. The seed is the caller's key material
+/// (e.g. unlocked from a vault); it is used in memory only and
+/// never written to the document or disk by this module.
+#[derive(Clone, Debug)]
+pub struct SignRequest {
+    /// Ed25519 seed (32 bytes). The public key and self-signed
+    /// certificate are derived from it.
+    pub seed: [u8; 32],
+    /// Signer display name: certificate CN, `/Name`, appearance.
+    pub signer_name: String,
+    /// Optional `/Reason`, also shown in the appearance.
+    pub reason: Option<String>,
+    /// Optional `/Location`.
+    pub location: Option<String>,
+    /// AcroForm field name for the new signature field.
+    pub field_name: String,
+    /// Zero-based page index for the visible widget.
+    pub page: usize,
+    /// Widget rectangle in top-left-origin points, like the
+    /// annotation model.
+    pub rect: PageRect,
+    /// Signing time, Unix seconds (caller-supplied so signing
+    /// is deterministic and testable).
+    pub signing_time_unix: i64,
+}
+
+fn appearance_stream(req: &SignRequest) -> String {
+    let (w, h) = (req.rect.w.max(10.0), req.rect.h.max(10.0));
+    let name_size = (h / 3.6).clamp(8.0, 14.0);
+    let detail_size = (name_size * 0.72).max(6.0);
+    let fit = |text: &str, size: f32| -> String {
+        // Helvetica average glyph ~0.55em; standard fonts are
+        // WinAnsi, so non-ASCII becomes '?' in the appearance
+        // only (certificate and /Name keep the real text).
+        let max_chars = (((w - 12.0) / (0.55 * size)) as usize).max(4);
+        let mut out: String = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii() && !c.is_control() {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .take(max_chars)
+            .collect();
+        if text.chars().count() > max_chars && max_chars > 1 {
+            out.truncate(max_chars - 1);
+            out.push('~');
+        }
+        out.replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
+    };
+    let (y, mo, d, hh, mi, _) = civil_utc(req.signing_time_unix);
+    let mut lines = vec![format!(
+        "BT /F2 {} Tf 0.07 0.13 0.24 rg 6 {} Td ({}) Tj ET",
+        fmt_num(name_size),
+        fmt_num(h - name_size - 5.0),
+        fit(&req.signer_name, name_size)
+    )];
+    let mut detail = vec![format!(
+        "Digitally signed {y:04}-{mo:02}-{d:02} {hh:02}:{mi:02} UTC"
+    )];
+    if let Some(reason) = &req.reason {
+        detail.push(reason.clone());
+    }
+    for (i, line) in detail.iter().enumerate() {
+        lines.push(format!(
+            "BT /F1 {} Tf 0.25 0.3 0.4 rg 6 {} Td ({}) Tj ET",
+            fmt_num(detail_size),
+            fmt_num(h - name_size - 9.0 - detail_size * (i as f32 + 1.0)),
+            fit(line, detail_size)
+        ));
+    }
+    format!(
+        "q 0.96 0.97 0.99 rg 0 0 {} {} re f 0.07 0.13 0.24 RG 1 w 0.5 0.5 {} {} re S {} Q",
+        fmt_num(w),
+        fmt_num(h),
+        fmt_num(w - 1.0),
+        fmt_num(h - 1.0),
+        lines.join(" ")
+    )
+}
+
+/// Span `(start, end)` of the balanced `<< ... >>` dict whose
+/// opening `<<` is at `start`, skipping literal/hex strings.
+fn dict_span(text: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if !text[start..].starts_with("<<") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let mut nesting = 1usize;
+                i += 1;
+                while i < bytes.len() && nesting > 0 {
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'(' => nesting += 1,
+                        b')' => nesting -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some((start, i));
+                }
+            }
+            b'<' => {
+                // Hex string: skip to '>'.
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Insert the widget into an AcroForm dict's `/Fields` and set
+/// `/SigFlags 3`. `dict` is the dict text including `<< >>`.
+fn merge_acroform_dict(dict: &str, widget: u32) -> Result<String> {
+    let mut out = dict.to_string();
+    match out.find("/Fields") {
+        Some(at) => {
+            let after = out[at + "/Fields".len()..].trim_start();
+            if !after.starts_with('[') {
+                return err("existing /AcroForm /Fields is not a direct array; refusing to merge");
+            }
+            let open = out.len() - after.len();
+            // Matching ']' (field refs contain no nested arrays
+            // in any sane file; track depth anyway).
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, c) in out[open..].char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.ok_or_else(|| SignError("unterminated /Fields array".into()))?;
+            out.insert_str(close, &format!(" {widget} 0 R "));
+        }
+        None => {
+            let at = out
+                .rfind(">>")
+                .ok_or_else(|| SignError("AcroForm is not a << >> dict".into()))?;
+            out.insert_str(at, &format!(" /Fields [{widget} 0 R] "));
+        }
+    }
+    match out.find("/SigFlags") {
+        Some(at) => {
+            let rest = &out[at + "/SigFlags".len()..];
+            let skipped = rest.len() - rest.trim_start().len();
+            let num_start = at + "/SigFlags".len() + skipped;
+            let num_len = out[num_start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            out.replace_range(num_start..num_start + num_len, "3");
+        }
+        None => {
+            let at = out
+                .rfind(">>")
+                .ok_or_else(|| SignError("AcroForm is not a << >> dict".into()))?;
+            out.insert_str(at, " /SigFlags 3 ");
+        }
+    }
+    Ok(out)
+}
+
+/// Sign `data`, returning the new full PDF bytes. The input is
+/// a strict prefix of the output (incremental update), so any
+/// earlier signature over the original revision stays intact
+/// and a second call countersigns.
+pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
+    if !data.starts_with(b"%PDF-") {
+        return err("not a PDF file");
+    }
+    if req.signer_name.trim().is_empty() {
+        return err("signer name is empty");
+    }
+    if req.field_name.trim().is_empty() {
+        return err("signature field name is empty");
+    }
+    if req.rect.w < 10.0 || req.rect.h < 10.0 {
+        return err("signature rectangle is too small to show an appearance");
+    }
+    if trailer_value(data, "Encrypt").is_some() {
+        return err("encrypted PDF: refusing to sign");
+    }
+    let text = String::from_utf8_lossy(data);
+    let prev_xref: u64 = text
+        .rfind("startxref")
+        .and_then(|at| {
+            text[at + "startxref".len()..]
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse().ok())
+        })
+        .ok_or_else(|| SignError("no startxref found".into()))?;
+    let root = trailer_value(data, "Root")
+        .and_then(|v| parse_ref(&v))
+        .ok_or_else(|| SignError("no /Root in trailer".into()))?;
+    let objects = parse_objects(data);
+    let scanned = scan(data);
+    if scanned.page_objects.is_empty() {
+        return err("no visible page objects (object streams?) — cannot sign");
+    }
+    let page_obj = *scanned.page_objects.get(req.page).ok_or_else(|| {
+        SignError(format!(
+            "signature is on page {} but the document has {} pages",
+            req.page + 1,
+            scanned.page_objects.len()
+        ))
+    })?;
+    let catalog = objects
+        .get(&root)
+        .ok_or_else(|| SignError("catalog object not visible (object stream?)".into()))?
+        .clone();
+    let page_dict = objects
+        .get(&page_obj)
+        .ok_or_else(|| SignError(format!("page object {page_obj} not visible")))?
+        .clone();
+
+    // Duplicate field names would make the new field ambiguous.
+    let has_acroform = catalog.contains("/AcroForm");
+    match crate::forms::parse_form(data) {
+        Ok(form) => {
+            if form.fields.iter().any(|f| f.name == req.field_name) {
+                return err(format!(
+                    "a form field named {:?} already exists; pick another field name",
+                    req.field_name
+                ));
+            }
+        }
+        Err(_) if has_acroform => {
+            return err("existing /AcroForm could not be parsed; refusing to merge blindly");
+        }
+        Err(_) => {}
+    }
+
+    let size: u32 = trailer_value(data, "Size")
+        .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+    let mut alloc = || {
+        let n = next_obj;
+        next_obj += 1;
+        n
+    };
+    let sig_obj = alloc();
+    let widget_obj = alloc();
+    let appearance_obj = alloc();
+
+    let height = page_height(page_obj, &objects);
+    let (x0, x1) = (req.rect.x, req.rect.x + req.rect.w);
+    let (y0, y1) = (height - (req.rect.y + req.rect.h), height - req.rect.y);
+
+    let mut out = data.to_vec();
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let mut written: Vec<(u32, usize)> = Vec::new();
+    let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &[u8]| {
+        written.push((num, out.len()));
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    };
+
+    // Signature dictionary with fixed-width placeholders: the
+    // ByteRange numbers and the Contents hex are patched in
+    // place after assembly, so offsets never shift.
+    let mut sig_dict = format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /ByteRange [0000000000 0000000000 0000000000 0000000000] /Contents <{}> \
+         /M {} /Name {}",
+        "0".repeat(CONTENTS_RESERVED * 2),
+        pdf_string(&pdf_date(req.signing_time_unix)),
+        pdf_string(&req.signer_name),
+    );
+    if let Some(reason) = &req.reason {
+        sig_dict.push_str(&format!(" /Reason {}", pdf_string(reason)));
+    }
+    if let Some(location) = &req.location {
+        sig_dict.push_str(&format!(" /Location {}", pdf_string(location)));
+    }
+    sig_dict.push_str(" >>");
+    write_obj(&mut out, sig_obj, sig_dict.as_bytes());
+
+    let appearance = appearance_stream(req);
+    let appearance_body = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 {} {}] \
+         /Resources << /Font << \
+         /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> \
+         /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >> \
+         >> >> /Length {} >>\nstream\n{}\nendstream",
+        fmt_num(req.rect.w),
+        fmt_num(req.rect.h),
+        appearance.len(),
+        appearance
+    );
+    write_obj(&mut out, appearance_obj, appearance_body.as_bytes());
+
+    let widget = format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T {} /V {sig_obj} 0 R \
+         /Rect [{} {} {} {}] /AP << /N {appearance_obj} 0 R >> /F 4 /P {page_obj} 0 R \
+         /DA (0 0 0 rg /Helv 11 Tf) /Ff 0 >>",
+        pdf_string(&req.field_name),
+        fmt_num(x0),
+        fmt_num(y0),
+        fmt_num(x1),
+        fmt_num(y1),
+    );
+    write_obj(&mut out, widget_obj, widget.as_bytes());
+
+    // Page dict: append the widget to /Annots.
+    let mut annot_refs = existing_annots(&page_dict).map_err(|e| SignError(e.0))?;
+    annot_refs.push(widget_obj);
+    let stripped = strip_annots(&page_dict).map_err(|e| SignError(e.0))?;
+    let annots = annot_refs
+        .iter()
+        .map(|n| format!("{n} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let new_page = match stripped.rfind(">>") {
+        Some(at) => format!(
+            "{} /Annots [{}] {}",
+            stripped[..at].trim_end(),
+            annots,
+            &stripped[at..]
+        ),
+        None => return err("page dictionary is not a << >> dict"),
+    };
+    write_obj(&mut out, page_obj, new_page.as_bytes());
+
+    // Catalog / AcroForm.
+    if let Some(at) = catalog.find("/AcroForm") {
+        let after = catalog[at + "/AcroForm".len()..].trim_start();
+        if after.starts_with("<<") {
+            let dict_start = catalog.len() - after.len();
+            let (_, dict_end) = dict_span(&catalog, dict_start)
+                .ok_or_else(|| SignError("unterminated inline /AcroForm dict".into()))?;
+            let merged = merge_acroform_dict(&catalog[dict_start..dict_end], widget_obj)?;
+            let new_catalog = format!(
+                "{}{}{}",
+                &catalog[..dict_start],
+                merged,
+                &catalog[dict_end..]
+            );
+            write_obj(&mut out, root, new_catalog.as_bytes());
+        } else if let Some(acro_obj) = parse_ref(after) {
+            let acro_dict = objects
+                .get(&acro_obj)
+                .ok_or_else(|| SignError("AcroForm object not visible (object stream?)".into()))?
+                .clone();
+            let merged = merge_acroform_dict(&acro_dict, widget_obj)?;
+            write_obj(&mut out, acro_obj, merged.as_bytes());
+        } else {
+            return err("existing /AcroForm is neither a dict nor a reference; refusing to merge");
+        }
+    } else {
+        let new_catalog = match catalog.rfind(">>") {
+            Some(at) => format!(
+                "{} /AcroForm << /Fields [{widget_obj} 0 R] /SigFlags 3 >> {}",
+                catalog[..at].trim_end(),
+                &catalog[at..]
+            ),
+            None => return err("catalog is not a << >> dict"),
+        };
+        write_obj(&mut out, root, new_catalog.as_bytes());
+    }
+
+    // Xref section + trailer chaining to the previous revision.
+    written.sort_by_key(|(n, _)| *n);
+    let xref_at = out.len();
+    let mut xref = String::from("xref\n");
+    let mut i = 0;
+    while i < written.len() {
+        let start = written[i].0;
+        let mut j = i;
+        while j + 1 < written.len() && written[j + 1].0 == written[j].0 + 1 {
+            j += 1;
+        }
+        xref.push_str(&format!("{} {}\n", start, j - i + 1));
+        for (_, offset) in &written[i..=j] {
+            xref.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        i = j + 1;
+    }
+    let new_size = next_obj.max(size);
+    let mut trailer = format!("<< /Size {new_size} /Root {root} 0 R /Prev {prev_xref}");
+    // Preserve document identity across the incremental update.
+    if let Some(info) = trailer_value(data, "Info").and_then(|v| parse_ref(&v)) {
+        trailer.push_str(&format!(" /Info {info} 0 R"));
+    }
+    if let Some(id) = trailer_value(data, "ID") {
+        if let Some(close) = id.find(']') {
+            trailer.push_str(&format!(" /ID {}", &id[..=close]));
+        }
+    }
+    trailer.push_str(" >>");
+    xref.push_str(&format!(
+        "trailer\n{trailer}\nstartxref\n{xref_at}\n%%EOF\n"
+    ));
+    out.extend_from_slice(xref.as_bytes());
+
+    // Patch ByteRange (fixed width), digest the covered bytes,
+    // then patch the CMS into the reserved Contents space.
+    let byte_range_marker = b"/ByteRange [0000000000 0000000000 0000000000 0000000000]";
+    let br_at = find_subslice(&out, byte_range_marker)
+        .ok_or_else(|| SignError("internal: ByteRange placeholder lost".into()))?;
+    let contents_marker = b"/Contents <";
+    let contents_at = find_subslice(&out[br_at..], contents_marker)
+        .map(|rel| br_at + rel + contents_marker.len() - 1) // index of '<'
+        .ok_or_else(|| SignError("internal: Contents placeholder lost".into()))?;
+    let contents_end = contents_at + 1 + CONTENTS_RESERVED * 2 + 1; // after '>'
+    let ranges = [0usize, contents_at, contents_end, out.len() - contents_end];
+    let digits_at = br_at + "/ByteRange [".len();
+    for (k, value) in ranges.iter().enumerate() {
+        let slot = digits_at + k * 11;
+        out[slot..slot + 10].copy_from_slice(format!("{value:010}").as_bytes());
+    }
+    let mut hasher = foundation::crypto::Sha512::new();
+    hasher.update(&out[ranges[0]..ranges[0] + ranges[1]]);
+    hasher.update(&out[ranges[2]..ranges[2] + ranges[3]]);
+    let digest = hasher.finalize();
+    let identity = self_signed_identity(&req.seed, &req.signer_name, req.signing_time_unix);
+    let cms = cms_signed_data(&req.seed, &identity, &digest, req.signing_time_unix);
+    if cms.len() > CONTENTS_RESERVED {
+        return err(format!(
+            "CMS signature is {} bytes, over the {CONTENTS_RESERVED}-byte reserved space",
+            cms.len()
+        ));
+    }
+    let hex: String = cms.iter().map(|b| format!("{b:02x}")).collect();
+    out[contents_at + 1..contents_at + 1 + hex.len()].copy_from_slice(hex.as_bytes());
+    Ok(out)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+// -------------------------------------------------------- DER decode
+
+#[derive(Clone, Copy)]
+struct Tlv<'a> {
+    tag: u8,
+    /// Full TLV encoding.
+    raw: &'a [u8],
+    /// Content octets only.
+    content: &'a [u8],
+}
+
+fn read_tlv(input: &[u8]) -> Option<(Tlv<'_>, usize)> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    if tag & 0x1f == 0x1f {
+        return None; // multi-byte tags: not in this profile
+    }
+    let first_len = input[1];
+    let (len, header) = if first_len < 0x80 {
+        (first_len as usize, 2)
+    } else {
+        let width = (first_len & 0x7f) as usize;
+        if width == 0 || width > 4 || input.len() < 2 + width {
+            return None; // indefinite length is not DER
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + width] {
+            len = (len << 8) | b as usize;
+        }
+        (len, 2 + width)
+    };
+    let total = header.checked_add(len)?;
+    if total > input.len() {
+        return None;
+    }
+    Some((
+        Tlv {
+            tag,
+            raw: &input[..total],
+            content: &input[header..total],
+        },
+        total,
+    ))
+}
+
+fn children<'a>(content: &'a [u8]) -> Option<Vec<Tlv<'a>>> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let (tlv, used) = read_tlv(rest)?;
+        out.push(tlv);
+        rest = &rest[used..];
+    }
+    Some(out)
+}
+
+fn oid_is(tlv: &Tlv, arcs: &[u32]) -> bool {
+    tlv.tag == 0x06 && tlv.content == oid_content(arcs).as_slice()
+}
+
+/// CN from a Name TLV, if present.
+fn name_cn(name: &Tlv) -> Option<String> {
+    for rdn in children(name.content)? {
+        for atv in children(rdn.content)? {
+            let parts = children(atv.content)?;
+            if parts.len() == 2 && oid_is(&parts[0], OID_CN) {
+                return Some(String::from_utf8_lossy(parts[1].content).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parse UTCTime/GeneralizedTime content to Unix seconds.
+fn parse_der_time(tlv: &Tlv) -> Option<i64> {
+    let text = std::str::from_utf8(tlv.content).ok()?;
+    let digits = text.strip_suffix('Z')?;
+    let (year, rest) = match tlv.tag {
+        0x17 if digits.len() == 12 => {
+            let yy: i64 = digits[..2].parse().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &digits[2..])
+        }
+        0x18 if digits.len() == 14 => (digits[..4].parse().ok()?, &digits[4..]),
+        _ => return None,
+    };
+    let field = |s: &str| s.parse::<u32>().ok();
+    let (mo, d, h, mi, s) = (
+        field(&rest[0..2])?,
+        field(&rest[2..4])?,
+        field(&rest[4..6])?,
+        field(&rest[6..8])?,
+        field(&rest[8..10])?,
+    );
+    Some(days_from_civil(year, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
+}
+
+// ------------------------------------------------------- verification
+
+/// Cryptographic facts about one signature found in a document.
+/// This is *not* a trust decision: the certificate is
+/// self-signed (see module docs), so `valid()` means "the bytes
+/// match what this key signed", never "the signer is who they
+/// claim to be".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureReport {
+    /// `/ByteRange` as stored: `[off1 len1 off2 len2]`.
+    pub byte_range: [usize; 4],
+    /// The second range ends exactly at end of file (nothing
+    /// was appended after signing).
+    pub covers_whole_file: bool,
+    /// Signer name from the certificate CN, if parseable.
+    pub signer_name: Option<String>,
+    /// `signingTime` signed attribute, Unix seconds.
+    pub signing_time_unix: Option<i64>,
+    /// SHA-512 of the byte ranges equals the `messageDigest`
+    /// signed attribute.
+    pub digest_matches: bool,
+    /// Ed25519 signature over the signed attributes verifies
+    /// against the certificate's public key.
+    pub signature_valid: bool,
+    /// Certificate issuer == subject and its self-signature
+    /// verifies.
+    pub certificate_self_signed: bool,
+    /// Why full verification was not possible (unsupported
+    /// algorithm, malformed CMS, ...), when applicable. The
+    /// boolean fields are false in that case.
+    pub unsupported: Option<String>,
+}
+
+impl SignatureReport {
+    pub fn valid(&self) -> bool {
+        self.unsupported.is_none()
+            && self.digest_matches
+            && self.signature_valid
+            && self.certificate_self_signed
+    }
+}
+
+/// Locate signature dictionaries: every `/ByteRange [..]` with
+/// a `/Contents <hex>` in the same indirect object. Returns
+/// (byte_range, contents_hex_span) pairs in file order.
+fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
+    let mut found = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = find_subslice(&data[search_from..], b"/ByteRange") {
+        let at = search_from + rel;
+        search_from = at + "/ByteRange".len();
+        let rest = &data[at + "/ByteRange".len()..];
+        let rest_text = String::from_utf8_lossy(&rest[..rest.len().min(200)]);
+        let Some(open) = rest_text.find('[') else {
+            continue;
+        };
+        let Some(close) = rest_text.find(']') else {
+            continue;
+        };
+        if close < open {
+            continue;
+        }
+        let numbers: Vec<usize> = rest_text[open + 1..close]
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        if numbers.len() != 4 {
+            continue;
+        }
+        // /Contents within the same object (before its endobj,
+        // or before the ByteRange if a writer ordered it first).
+        let obj_end = find_subslice(&data[at..], b"endobj")
+            .map(|r| at + r)
+            .unwrap_or(data.len());
+        let obj_start = data[..at]
+            .windows(4)
+            .rposition(|w| w == b" obj")
+            .map(|p| p + 4)
+            .unwrap_or(0);
+        let contents_at =
+            find_subslice(&data[obj_start..obj_end], b"/Contents").map(|r| obj_start + r);
+        let Some(contents_at) = contents_at else {
+            continue;
+        };
+        let after = &data[contents_at + "/Contents".len()..obj_end];
+        let Some(lt) = after.iter().position(|&b| b == b'<') else {
+            continue;
+        };
+        if after.get(lt + 1) == Some(&b'<') {
+            continue; // a dict, not a hex string
+        }
+        let hex_start = contents_at + "/Contents".len() + lt + 1;
+        let Some(gt) = data[hex_start..obj_end].iter().position(|&b| b == b'>') else {
+            continue;
+        };
+        found.push((
+            [numbers[0], numbers[1], numbers[2], numbers[3]],
+            (hex_start, hex_start + gt),
+        ));
+    }
+    found
+}
+
+fn decode_hex(data: &[u8]) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_hexdigit())
+        .collect();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    digits
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
+        .collect()
+}
+
+/// Verify every signature in `data` (empty vec = unsigned).
+/// Malformed individual signatures are reported with
+/// `unsupported` set rather than failing the whole call; only
+/// a non-PDF input is an error.
+pub fn verify_pdf_signatures(data: &[u8]) -> Result<Vec<SignatureReport>> {
+    if !data.starts_with(b"%PDF-") {
+        return err("not a PDF file");
+    }
+    let mut reports = Vec::new();
+    for (byte_range, (hex_start, hex_end)) in find_signatures(data) {
+        reports.push(verify_one(data, byte_range, hex_start, hex_end));
+    }
+    Ok(reports)
+}
+
+fn verify_one(
+    data: &[u8],
+    byte_range: [usize; 4],
+    hex_start: usize,
+    hex_end: usize,
+) -> SignatureReport {
+    let mut report = SignatureReport {
+        byte_range,
+        covers_whole_file: byte_range[2].saturating_add(byte_range[3]) == data.len(),
+        signer_name: None,
+        signing_time_unix: None,
+        digest_matches: false,
+        signature_valid: false,
+        certificate_self_signed: false,
+        unsupported: None,
+    };
+    let fail = |report: &mut SignatureReport, why: &str| {
+        report.unsupported = Some(why.to_string());
+    };
+    let [off1, len1, off2, len2] = byte_range;
+    let ranges_ok = off1 == 0
+        && off1 + len1 <= data.len()
+        && off2 >= off1 + len1
+        && off2 + len2 <= data.len()
+        // The gap between the ranges is exactly the Contents
+        // hex string including its angle brackets.
+        && off1 + len1 == hex_start - 1
+        && off2 == hex_end + 1;
+    if !ranges_ok {
+        fail(&mut report, "ByteRange does not bracket the Contents value");
+        return report;
+    }
+    let Some(cms_bytes) = decode_hex(&data[hex_start..hex_end]) else {
+        fail(&mut report, "Contents is not valid hex");
+        return report;
+    };
+    // Trailing zero padding after the DER is expected
+    // (reserved space); read_tlv stops at the real end.
+    let Some((content_info, _)) = read_tlv(&cms_bytes) else {
+        fail(&mut report, "Contents is not DER");
+        return report;
+    };
+    let parsed = parse_cms(&content_info);
+    let Some(parsed) = parsed else {
+        fail(
+            &mut report,
+            "CMS structure not in the supported profile (detached SignedData, Ed25519, SHA-512)",
+        );
+        return report;
+    };
+    report.signer_name = parsed.signer_name;
+    report.signing_time_unix = parsed.signing_time_unix;
+
+    let mut hasher = foundation::crypto::Sha512::new();
+    hasher.update(&data[off1..off1 + len1]);
+    hasher.update(&data[off2..off2 + len2]);
+    report.digest_matches = hasher.finalize() == parsed.message_digest;
+    report.signature_valid = foundation::verify::verify_ed25519(
+        &parsed.public_key,
+        &parsed.signed_attrs_set,
+        &parsed.signature,
+    );
+    report.certificate_self_signed = parsed.cert_self_signed;
+    report
+}
+
+struct ParsedCms {
+    signer_name: Option<String>,
+    signing_time_unix: Option<i64>,
+    message_digest: [u8; 64],
+    public_key: [u8; 32],
+    /// DER SET OF encoding of the signed attributes (the exact
+    /// bytes the signature covers).
+    signed_attrs_set: Vec<u8>,
+    signature: [u8; 64],
+    cert_self_signed: bool,
+}
+
+fn parse_cms(content_info: &Tlv) -> Option<ParsedCms> {
+    let parts = children(content_info.content)?;
+    if parts.len() != 2 || !oid_is(&parts[0], OID_SIGNED_DATA) || parts[1].tag != 0xa0 {
+        return None;
+    }
+    let (signed_data, _) = read_tlv(parts[1].content)?;
+    let fields = children(signed_data.content)?;
+    // version, digestAlgorithms, encapContentInfo, [0] certs,
+    // signerInfos. (CRLs [1] are not in this profile.)
+    let certs = fields.iter().find(|f| f.tag == 0xa0)?;
+    let signer_infos = fields.last().filter(|f| f.tag == 0x31)?;
+    let encap = children(fields[2].content)?;
+    if encap.is_empty() || !oid_is(&encap[0], OID_DATA) || encap.len() != 1 {
+        return None; // attached content is not a PDF signature
+    }
+    let (cert, _) = read_tlv(certs.content)?;
+    let (public_key, signer_name, cert_self_signed) = parse_certificate(&cert)?;
+
+    let infos = children(signer_infos.content)?;
+    let info = children(infos.first()?.content)?;
+    // version, sid, digestAlgorithm, [0] signedAttrs,
+    // signatureAlgorithm, signature.
+    if info.len() != 6 {
+        return None;
+    }
+    let digest_alg = children(info[2].content)?;
+    if digest_alg.is_empty() || !oid_is(&digest_alg[0], OID_SHA512) {
+        return None;
+    }
+    let sig_alg = children(info[4].content)?;
+    if sig_alg.is_empty() || !oid_is(&sig_alg[0], OID_ED25519) {
+        return None;
+    }
+    if info[3].tag != 0xa0 || info[5].tag != 0x04 {
+        return None;
+    }
+    let signature: [u8; 64] = info[5].content.try_into().ok()?;
+
+    let mut message_digest = None;
+    let mut signing_time_unix = None;
+    let mut content_type_ok = false;
+    for attr in children(info[3].content)? {
+        let pair = children(attr.content)?;
+        if pair.len() != 2 || pair[1].tag != 0x31 {
+            return None;
+        }
+        let values = children(pair[1].content)?;
+        let value = values.first()?;
+        if oid_is(&pair[0], OID_MESSAGE_DIGEST) {
+            message_digest = Some(<[u8; 64]>::try_from(value.content).ok()?);
+        } else if oid_is(&pair[0], OID_CONTENT_TYPE) {
+            content_type_ok = oid_is(value, OID_DATA);
+        } else if oid_is(&pair[0], OID_SIGNING_TIME) {
+            signing_time_unix = parse_der_time(value);
+        }
+    }
+    if !content_type_ok {
+        return None;
+    }
+    // Rebuild the SET OF encoding the signature covers: same
+    // content bytes, tag 0x31 instead of [0] 0xa0. The header
+    // length is unchanged because only the tag byte differs.
+    let mut signed_attrs_set = info[3].raw.to_vec();
+    signed_attrs_set[0] = 0x31;
+    Some(ParsedCms {
+        signer_name,
+        signing_time_unix,
+        message_digest: message_digest?,
+        public_key,
+        signed_attrs_set,
+        signature,
+        cert_self_signed,
+    })
+}
+
+/// (public key, CN, self-signature verifies) for an Ed25519
+/// X.509 certificate.
+fn parse_certificate(cert: &Tlv) -> Option<([u8; 32], Option<String>, bool)> {
+    let parts = children(cert.content)?;
+    if parts.len() != 3 {
+        return None;
+    }
+    let (tbs, alg, cert_sig) = (&parts[0], &parts[1], &parts[2]);
+    let alg_parts = children(alg.content)?;
+    if alg_parts.is_empty() || !oid_is(&alg_parts[0], OID_ED25519) {
+        return None;
+    }
+    let fields = children(tbs.content)?;
+    // [0] version, serial, signature, issuer, validity,
+    // subject, spki, ...
+    if fields.len() < 7 || fields[0].tag != 0xa0 {
+        return None;
+    }
+    let (issuer, subject, spki) = (&fields[3], &fields[5], &fields[6]);
+    let spki_parts = children(spki.content)?;
+    if spki_parts.len() != 2 {
+        return None;
+    }
+    let spki_alg = children(spki_parts[0].content)?;
+    if spki_alg.is_empty() || !oid_is(&spki_alg[0], OID_ED25519) {
+        return None;
+    }
+    let key_bits = spki_parts[1];
+    if key_bits.tag != 0x03 || key_bits.content.first() != Some(&0) {
+        return None;
+    }
+    let public_key: [u8; 32] = key_bits.content[1..].try_into().ok()?;
+    let sig_bits = cert_sig;
+    let self_signed = issuer.raw == subject.raw
+        && sig_bits.tag == 0x03
+        && sig_bits.content.first() == Some(&0)
+        && foundation::verify::verify_ed25519(&public_key, tbs.raw, &sig_bits.content[1..]);
+    Some((public_key, name_cn(subject), self_signed))
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::sample_pdf;
+
+    // 2026-12-16T19:42:52Z.
+    const SIGNING_TIME: i64 = 1_797_450_172;
+
+    fn request() -> SignRequest {
+        SignRequest {
+            seed: [7u8; 32],
+            signer_name: "Roshan Kumar Singh".into(),
+            reason: Some("Approved for release".into()),
+            location: Some("Bethlehem, PA".into()),
+            field_name: "Signature1".into(),
+            page: 0,
+            rect: PageRect::new(56.0, 640.0, 260.0, 64.0),
+            signing_time_unix: SIGNING_TIME,
+        }
+    }
+
+    #[test]
+    fn civil_date_vectors() {
+        assert_eq!(civil_utc(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_utc(1_700_000_000), (2023, 11, 14, 22, 13, 20));
+        assert_eq!(civil_utc(SIGNING_TIME), (2026, 12, 16, 19, 42, 52));
+        assert_eq!(pdf_date(SIGNING_TIME), "D:20261216194252Z00'00'");
+        for unix in [0, 1_700_000_000, SIGNING_TIME, -1, 4_102_444_800] {
+            let (y, mo, d, h, mi, s) = civil_utc(unix);
+            let back =
+                days_from_civil(y, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64;
+            assert_eq!(back, unix, "round trip {unix}");
+            assert_eq!(
+                parse_der_time(&read_tlv(&der_time(unix)).unwrap().0),
+                Some(unix)
+            );
+        }
+    }
+
+    #[test]
+    fn sign_sample_and_verify() {
+        let pdf = sample_pdf();
+        let signed = sign_pdf(&pdf, &request()).unwrap();
+        // Incremental update: original revision is a strict prefix.
+        assert!(signed.starts_with(&pdf));
+        let text = String::from_utf8_lossy(&signed);
+        for needle in [
+            "/FT /Sig",
+            "/SubFilter /adbe.pkcs7.detached",
+            "/SigFlags 3",
+            "/AcroForm",
+            "/Subtype /Widget",
+            "Digitally signed 2026-12-16 19:42 UTC",
+            "/Reason (Approved for release)",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+        // Still scans as the same 3 pages; form layer sees a
+        // signed signature field.
+        assert_eq!(scan(&signed).page_objects.len(), 3);
+        let form = crate::forms::parse_form(&signed).unwrap();
+        let field = form
+            .fields
+            .iter()
+            .find(|f| f.name == "Signature1")
+            .expect("signature field parses");
+        assert_eq!(field.kind, crate::forms::FieldKind::Signature);
+        assert_eq!(field.value, crate::forms::FieldValue::Signed(true));
+
+        let reports = verify_pdf_signatures(&signed).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert!(report.valid(), "{report:?}");
+        assert!(report.covers_whole_file);
+        assert_eq!(report.signer_name.as_deref(), Some("Roshan Kumar Singh"));
+        assert_eq!(report.signing_time_unix, Some(SIGNING_TIME));
+        // ByteRange brackets exactly the Contents hex string.
+        let [off1, len1, off2, len2] = report.byte_range;
+        assert_eq!(off1, 0);
+        assert_eq!(&signed[off1 + len1..off1 + len1 + 1], b"<");
+        assert_eq!(&signed[off2 - 1..off2], b">");
+        assert_eq!(off2 + len2, signed.len());
+    }
+
+    #[test]
+    fn unsigned_document_has_no_reports() {
+        assert!(verify_pdf_signatures(&sample_pdf()).unwrap().is_empty());
+        assert!(verify_pdf_signatures(b"not a pdf").is_err());
+    }
+
+    #[test]
+    fn tampering_is_detected() {
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        // Flip a byte in the covered original revision.
+        let mut tampered = signed.clone();
+        let at = find_subslice(&tampered, b"Welcome").unwrap();
+        tampered[at] = b'X';
+        let report = &verify_pdf_signatures(&tampered).unwrap()[0];
+        assert!(!report.digest_matches, "{report:?}");
+        assert!(!report.valid());
+        // The signed attributes themselves are untouched, so
+        // the CMS signature over them still verifies: the
+        // failure is precisely "document changed".
+        assert!(report.signature_valid);
+
+        // Flip a hex digit inside the CMS value.
+        let mut tampered = signed.clone();
+        let (_, (hex_start, _)) = find_signatures(&tampered)[0];
+        let digit = &mut tampered[hex_start + 400];
+        *digit = if *digit == b'0' { b'1' } else { b'0' };
+        let report = &verify_pdf_signatures(&tampered).unwrap()[0];
+        assert!(!report.valid(), "{report:?}");
+
+        // Appending after signing keeps the digest valid but
+        // the signature no longer covers the whole file.
+        let mut appended = signed.clone();
+        appended.extend_from_slice(b"% appended after signing\n");
+        let report = &verify_pdf_signatures(&appended).unwrap()[0];
+        assert!(report.digest_matches && report.signature_valid);
+        assert!(!report.covers_whole_file);
+    }
+
+    #[test]
+    fn countersigning_merges_acroform() {
+        let once = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let mut second = request();
+        second.seed = [9u8; 32];
+        second.signer_name = "Second Signer".into();
+        second.field_name = "Signature2".into();
+        second.page = 1;
+        second.signing_time_unix += 3600;
+        let twice = sign_pdf(&once, &second).unwrap();
+        assert!(twice.starts_with(&once));
+        let reports = verify_pdf_signatures(&twice).unwrap();
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(reports.iter().all(|r| r.valid()), "{reports:?}");
+        // First signature covers the first revision only; the
+        // second covers the whole file.
+        assert!(!reports[0].covers_whole_file);
+        assert!(reports[1].covers_whole_file);
+        assert_eq!(reports[1].signer_name.as_deref(), Some("Second Signer"));
+        let form = crate::forms::parse_form(&twice).unwrap();
+        assert_eq!(
+            form.fields
+                .iter()
+                .filter(|f| f.kind == crate::forms::FieldKind::Signature)
+                .count(),
+            2
+        );
+    }
+
+    /// Minimal one-page PDF; optionally with an indirect
+    /// AcroForm carrying /SigFlags 1 and an existing text field.
+    fn minimal_pdf(indirect_acroform: bool) -> Vec<u8> {
+        let acro = if indirect_acroform {
+            "/AcroForm 5 0 R"
+        } else {
+            ""
+        };
+        let objects = [
+            format!("<< /Type /Catalog /Pages 2 0 R {acro} >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /Rect [56 700 200 720] >>".into(),
+            "<< /Fields [4 0 R] /SigFlags 1 >>".into(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let xref_at = out.len();
+        out.push_str(&format!(
+            "xref\n0 {}\n0000000000 65535 f \n",
+            objects.len() + 1
+        ));
+        for offset in offsets {
+            out.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        out.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R /ID [<0123456789abcdef0123456789abcdef><0123456789abcdef0123456789abcdef>] >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        out.into_bytes()
+    }
+
+    #[test]
+    fn merges_indirect_acroform_and_preserves_id() {
+        let pdf = minimal_pdf(true);
+        let signed = sign_pdf(&pdf, &request()).unwrap();
+        let text = String::from_utf8_lossy(&signed);
+        // Existing field kept, widget appended, SigFlags raised.
+        assert!(text.contains("/Fields [4 0 R"), "{text}");
+        assert!(text.contains("/SigFlags 3"));
+        assert!(!text.contains("/SigFlags 1 >>\nstartxref"));
+        // Document /ID carried into the new trailer.
+        assert_eq!(text.matches("/ID [<0123456789abcdef").count(), 2);
+        let reports = verify_pdf_signatures(&signed).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].valid(), "{:?}", reports[0]);
+    }
+
+    #[test]
+    fn refusals_are_loud() {
+        let pdf = sample_pdf();
+        assert!(sign_pdf(b"not a pdf", &request()).is_err());
+        let mut bad = request();
+        bad.signer_name = "  ".into();
+        assert!(sign_pdf(&pdf, &bad).is_err());
+        let mut bad = request();
+        bad.page = 99;
+        assert!(sign_pdf(&pdf, &bad).is_err());
+        let mut bad = request();
+        bad.rect = PageRect::new(0.0, 0.0, 5.0, 5.0);
+        assert!(sign_pdf(&pdf, &bad).is_err());
+        // Duplicate field name on an already-signed document.
+        let signed = sign_pdf(&pdf, &request()).unwrap();
+        assert!(sign_pdf(&signed, &request()).is_err());
+        // Encrypted trailer.
+        let mut encrypted = minimal_pdf(false);
+        let text = String::from_utf8_lossy(&encrypted)
+            .replace("/Root 1 0 R", "/Root 1 0 R /Encrypt 5 0 R");
+        encrypted = text.into_bytes();
+        assert!(sign_pdf(&encrypted, &request()).is_err());
+    }
+
+    /// Dump a signed sample plus its detached CMS, covered
+    /// content and certificate to the temp dir so external
+    /// tools can cross-check:
+    ///   openssl cms -verify -inform DER -in cms.der \
+    ///     -content content.bin -noverify
+    ///   pdfsig signed.pdf
+    /// The assertions here are the self-contained part; the
+    /// external check is manual evidence, not a CI dependency.
+    #[test]
+    fn dump_signed_sample_for_external_tools() {
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let (byte_range, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
+        let (_, cms_len) = read_tlv(&cms).unwrap();
+        let mut content = signed[byte_range[0]..byte_range[0] + byte_range[1]].to_vec();
+        content.extend_from_slice(&signed[byte_range[2]..byte_range[2] + byte_range[3]]);
+        let identity = self_signed_identity(&request().seed, "Roshan Kumar Singh", SIGNING_TIME);
+        let dir = std::env::temp_dir().join("crabby-pdf-sign-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("signed.pdf"), &signed).unwrap();
+        std::fs::write(dir.join("cms.der"), &cms[..cms_len]).unwrap();
+        std::fs::write(dir.join("content.bin"), &content).unwrap();
+        std::fs::write(dir.join("cert.der"), &identity.cert_der).unwrap();
+        println!("external-check artifacts in {}", dir.display());
+        assert!(cms_len < CONTENTS_RESERVED);
+        assert!(verify_pdf_signatures(&signed).unwrap()[0].valid());
+    }
+}

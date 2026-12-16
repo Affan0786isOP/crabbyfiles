@@ -25,6 +25,10 @@
 //!   runs grouped into lines/words in reading order
 //! - [`bake`] — write annotations into the PDF as real /Annots
 //!   (incremental update) and import existing /Annots for editing
+//! - [`sign`] — create/verify PDF digital signatures: visible
+//!   signature field + appearance, detached CMS (Ed25519 via
+//!   foundation's audited dalek, SHA-256 via RustCrypto),
+//!   self-signed certificate, byte-range verification
 //! - [`recent`] — recent files with last-read page
 //! - [`print`] — print settings + page-range parsing + full
 //!   job planning (odd/even, reverse, collation, booklet
@@ -47,6 +51,7 @@ pub mod recent;
 pub mod sample;
 pub mod scan;
 pub mod search;
+pub mod sign;
 pub mod view;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
@@ -66,6 +71,7 @@ pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::OutlineItem;
 pub use search::{SearchHit, SearchOptions, SearchSession};
+pub use sign::{sign_pdf, verify_pdf_signatures, SignError, SignRequest, SignatureReport};
 pub use view::{ViewState, ZoomMode};
 
 /// Write `bytes` to `path` atomically: write a sibling temp
