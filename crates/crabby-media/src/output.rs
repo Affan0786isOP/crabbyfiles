@@ -1425,8 +1425,10 @@ mod tests {
     }
 
     #[test]
-    fn engine_reports_mp3_honestly() {
-        // Synthetic MP3 frames: indexable, not decodable.
+    fn engine_plays_mp3() {
+        // Synthetic MP3 frames (zeroed side info = silent
+        // granules): Layer III decodes, so the engine plays
+        // them through the sink with no error.
         let mut data = Vec::new();
         for _ in 0..10 {
             let mut frame = vec![0u8; 417];
@@ -1440,13 +1442,13 @@ mod tests {
         let engine = Engine::with_factory(Box::new(|_| Box::new(NullSink::default())));
         engine.load_and_play(path);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.error().is_none() {
-            assert!(Instant::now() < deadline, "no error reported");
+        while !engine.finished() {
+            assert!(Instant::now() < deadline, "mp3 playback stalled");
+            assert!(engine.error().is_none(), "{:?}", engine.error());
             std::thread::sleep(Duration::from_millis(2));
         }
-        let err = engine.error().unwrap();
-        assert!(err.contains("not implemented"), "{err}");
-        assert!(!engine.is_real());
+        assert!(engine.error().is_none());
+        assert!(engine.position_secs().unwrap_or(0.0) > 0.2);
     }
 
     // Uses `sh -c 'cat > file'` as the pipe command; Windows has

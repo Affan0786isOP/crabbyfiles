@@ -575,7 +575,7 @@ impl Player {
         if self.state != PlaybackState::Playing {
             return false;
         }
-        // Backend error (e.g. MP3 not synthesized, device failure):
+        // Backend error (e.g. Opus not synthesized, device failure):
         // stop rather than churn through the queue.
         if self.output.error().is_some() {
             self.state = PlaybackState::Stopped;

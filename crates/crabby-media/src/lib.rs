@@ -17,10 +17,12 @@
 //!   [`opus`]: pure-Rust decoding. WAV/PCM, FLAC, Ogg FLAC
 //!   (RFC 5334 packets reassembled into the FLAC decoder), and
 //!   Ogg Vorbis floor-1 (setup/floor/residue/IMDCT in
-//!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II synthesize
-//!   PCM. Layer III (MP3) and Ogg Opus are indexed (exact
-//!   duration/tags/seek map) but not synthesized yet, and say
-//!   so; [`opus`] is packet framing only, ahead of the CELT
+//!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II/III (MP3,
+//!   ISO tables in [`mp3_l3_tables`], reservoir/granule decode
+//!   in [`mp3_synth`]) synthesize PCM. Ogg Opus is indexed
+//!   (exact duration/tags/seek map) but not synthesized yet,
+//!   and says so; [`opus`] is packet framing only, ahead of
+//!   the CELT
 //!   design in `docs/OPUS_CELT_DESIGN.md`.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
@@ -43,6 +45,7 @@ pub mod demo;
 pub mod flac;
 pub mod library;
 pub mod mp3;
+pub mod mp3_l3_tables;
 pub mod mp3_synth;
 pub mod ogg;
 pub mod opus;

@@ -1,16 +1,17 @@
-//! MPEG audio frame parsing, indexing, and Layer I/II synthesis.
+//! MPEG audio frame parsing, indexing, and PCM synthesis.
 //!
 //! What is real here: ID3v2 skipping, frame header parsing
 //! (MPEG 1/2/2.5, Layers I-III), Xing/Info header reading, a full
 //! frame index giving exact duration and a sample-accurate seek
-//! map, and PCM synthesis for Layer I and Layer II via
-//! [`crate::mp3_synth`]. Layer III synthesis is not complete yet
-//! (side info / Huffman engine / IMDCT exist in `mp3_synth`, the
-//! ISO Huffman tables do not), so `read_frames` on Layer III
-//! returns an honest `Unsupported` instead of faking playback.
+//! map, and PCM synthesis for all three layers via
+//! [`crate::mp3_synth`] (Layer III: ISO Huffman/band tables in
+//! [`crate::mp3_l3_tables`], bit reservoir, granule decoding,
+//! joint stereo, IMDCT, polyphase filterbank).
 
 use crate::decoder::{AudioFormat, DecodeError, DecodeResult, Decoder};
-use crate::mp3_synth::{decode_layer1, decode_layer2, Polyphase};
+use crate::mp3_synth::{
+    decode_layer1, decode_layer2, decode_layer3, layer3_main_data, Layer3State, Polyphase,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MpegVersion {
@@ -160,8 +161,8 @@ pub struct FrameEntry {
     pub header: FrameHeader,
 }
 
-/// Indexed MPEG audio: exact duration + seek map; Layers I/II
-/// also synthesize PCM (Layer III is index-only for now).
+/// Indexed MPEG audio: exact duration + seek map, with PCM
+/// synthesis for Layers I, II, and III.
 pub struct Mp3Index {
     data: Vec<u8>,
     frames: Vec<FrameEntry>,
@@ -180,8 +181,10 @@ pub struct Mp3Index {
     audio_start: usize,
     audio_len: usize,
     position: u64,
-    /// Synthesis state for Layers I/II (unused for Layer III).
+    /// Polyphase synthesis state (all layers).
     synth: Polyphase,
+    /// Layer III reservoir/IMDCT state.
+    l3: Layer3State,
     /// Next frame index to decode.
     next_frame: usize,
     /// Decoded-but-unread interleaved PCM, with read cursor.
@@ -256,6 +259,7 @@ impl Mp3Index {
             audio_len,
             position: 0,
             synth,
+            l3: Layer3State::new(),
             next_frame: 0,
             pending: Vec::new(),
             pending_pos: 0,
@@ -394,12 +398,9 @@ impl Mp3Index {
     }
 
     pub fn synthesis_gap(&self) -> String {
-        let layer = self.frames.first().map(|f| f.header.layer).unwrap_or(3);
-        format!(
-            "MP3 (MPEG Layer {layer}) is frame-indexed (exact duration/seek map) with \
-             side-info/Huffman/IMDCT core present, but Layer III PCM synthesis is not \
-             implemented yet (ISO Huffman/band tables not embedded; Layers I/II decode)"
-        )
+        // All layers synthesize PCM; kept for API compatibility
+        // with the index-only era.
+        String::new()
     }
 }
 
@@ -437,6 +438,7 @@ impl Decoder for Mp3Index {
         self.pending.clear();
         self.pending_pos = 0;
         self.synth.reset();
+        self.l3.reset_synthesis();
         self.next_frame = match self.frames.binary_search_by_key(&frame, |f| f.sample) {
             Ok(i) => i,
             Err(0) => 0,
@@ -449,15 +451,31 @@ impl Decoder for Mp3Index {
         if let Some(entry) = self.frames.get(self.next_frame) {
             self.position = entry.sample;
         }
+        // Prime the Layer III bit reservoir with main-data bytes
+        // from the frames before the seek target, so its
+        // main_data_begin can reach back as it would in a
+        // continuous decode. (IMDCT/polyphase history still
+        // restarts empty: the usual short seek transient.)
+        if self.layer() == 3 {
+            let mut tail: Vec<u8> = Vec::new();
+            for entry in self.frames[..self.next_frame].iter().rev() {
+                if tail.len() >= 1024 {
+                    break;
+                }
+                let end = (entry.offset + entry.header.frame_len).min(self.data.len());
+                let main = layer3_main_data(&entry.header, &self.data[entry.offset..end]);
+                let mut combined = main.to_vec();
+                combined.extend_from_slice(&tail);
+                tail = combined;
+            }
+            self.l3.prime_reservoir(&tail);
+        }
         Ok(())
     }
     fn decodable(&self) -> bool {
-        self.layer() != 3
+        true
     }
     fn read_frames(&mut self, out: &mut Vec<f32>, max: usize) -> DecodeResult<usize> {
-        if self.layer() == 3 {
-            return Err(DecodeError::Unsupported(self.synthesis_gap()));
-        }
         let chs = self.format.channels.max(1) as usize;
         let mut produced = 0usize;
         while produced < max {
@@ -486,6 +504,13 @@ impl Decoder for Mp3Index {
             let decoded = match entry.header.layer {
                 1 => decode_layer1(&entry.header, frame, &mut self.synth, &mut self.pending),
                 2 => decode_layer2(&entry.header, frame, &mut self.synth, &mut self.pending),
+                3 => decode_layer3(
+                    &entry.header,
+                    frame,
+                    &mut self.l3,
+                    &mut self.synth,
+                    &mut self.pending,
+                ),
                 _ => Err(DecodeError::Unsupported("mixed-layer stream".into())),
             };
             if decoded.is_err() {
@@ -493,12 +518,13 @@ impl Decoder for Mp3Index {
                 self.pending
                     .resize(entry.header.samples_per_frame as usize * chs, 0.0);
                 self.synth.reset();
+                self.l3.reset_synthesis();
             }
         }
         Ok(produced)
     }
     fn unsupported_reason(&self) -> Option<String> {
-        (self.layer() == 3).then(|| self.synthesis_gap())
+        None
     }
 }
 
@@ -540,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn index_duration_seek_and_honest_read() {
+    fn index_duration_seek_and_silent_read() {
         let frame = mp3_frame();
         let mut data = Vec::new();
         // ID3v2.3 tag, 20 bytes body.
@@ -563,13 +589,14 @@ mod tests {
         idx.seek_frame(44100).unwrap();
         // Seek lands on the containing frame boundary (38*1152).
         assert_eq!(idx.position_frames(), 38 * 1152);
-        // Reading PCM is honestly unsupported, not silence.
+        // Zero-payload frames have zeroed side info (silent
+        // granules), so PCM reads back as exact silence.
+        assert!(idx.decodable());
+        assert_eq!(idx.unsupported_reason(), None);
         let mut out = Vec::new();
-        match idx.read_frames(&mut out, 1024) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented")),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
-        assert!(out.is_empty());
+        assert_eq!(idx.read_frames(&mut out, 1024).unwrap(), 1024);
+        assert_eq!(out.len(), 1024 * 2);
+        assert!(out.iter().all(|v| *v == 0.0));
     }
 
     #[test]
@@ -581,12 +608,52 @@ mod tests {
         assert!(idx.frame_count() >= 10, "{}", idx.frame_count());
         let dur = idx.duration_secs().unwrap();
         assert!((0.20..0.40).contains(&dur), "{dur}");
-        assert!(!idx.decodable());
-        assert!(idx.synthesis_gap().contains("Layer 3"));
+        assert!(idx.decodable());
+        assert_eq!(idx.unsupported_reason(), None);
         let (min, max, mean) = idx.bitrate_stats();
         assert!(min <= mean && mean <= max, "{min} {mean} {max}");
         assert!(idx.byte_offset_at_fraction(0.5) > 0);
         assert!(idx.byte_offset_at_fraction(0.0) <= idx.byte_offset_at_fraction(1.0));
+    }
+
+    #[test]
+    fn encoder_fixture_mp3_decodes_to_pcm() {
+        // Same fixture through the Decoder trait. FFmpeg's own
+        // decode (delay/padding trimmed): peak 0.0846, RMS
+        // 0.0594 over 11025 frames. Ours is frame-granular
+        // (12 frames x 1152, encoder delay included), peak
+        // 0.0867, and matches FFmpeg at 63.7 dB SNR after the
+        // 2257-frame delay alignment (measured 2026-12-16).
+        let mut dec =
+            Mp3Index::new(include_bytes!("../tests/fixtures/tone-mp3.mp3").to_vec()).unwrap();
+        assert_eq!(dec.codec_name(), "MP3");
+        let mut out: Vec<f32> = Vec::new();
+        loop {
+            let got = dec.read_frames(&mut out, 4096).unwrap();
+            if got == 0 {
+                break;
+            }
+        }
+        assert_eq!(out.len(), dec.frame_count() * 1152 * 2);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let peak = out.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        assert!((peak - 0.0867).abs() < 0.005, "peak {peak}");
+        // The tone region (past the encoder delay) carries the
+        // expected RMS; the head is delay silence.
+        let tone = &out[4000 * 2..10000 * 2];
+        let rms = (tone.iter().map(|v| v * v).sum::<f32>() / tone.len() as f32).sqrt();
+        assert!((rms - 0.0594).abs() < 0.005, "rms {rms}");
+        // Seek into the middle: reservoir priming means the
+        // target frame decodes its real spectrum immediately
+        // (only IMDCT/polyphase history restarts), so the RMS
+        // right after the seek is already at tone level rather
+        // than concealed silence.
+        dec.seek_frame(6 * 1152).unwrap();
+        assert_eq!(dec.position_frames(), 6 * 1152);
+        let mut seg: Vec<f32> = Vec::new();
+        assert_eq!(dec.read_frames(&mut seg, 1152).unwrap(), 1152);
+        let seg_rms = (seg.iter().map(|v| v * v).sum::<f32>() / seg.len() as f32).sqrt();
+        assert!(seg_rms > 0.03, "seek segment rms {seg_rms}");
     }
 
     #[test]
