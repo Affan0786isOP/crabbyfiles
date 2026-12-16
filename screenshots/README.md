@@ -2791,3 +2791,47 @@ First-boot (OOBE) wizard for Crabby Linux: welcome, appearance, default apps, pr
 
 ### first-boot-welcome-light.png
 <img src="system/first-boot/first-boot-welcome-light.png" width="720" alt="first-boot-welcome-light.png">
+
+## core/explorer-browser-finish (2026-12-16)
+
+Explorer type-ahead select and Browser form pickers (select
+dropdown, color palette + hex, file dialog), Light/Dark/Glass.
+12 shots added in this branch (835 PNGs on disk in this branch;
+the counts in the header above predate several merges and need
+an integrator recount).
+
+### file-explorer/explorer-depth/type-ahead-light.png
+<img src="file-explorer/explorer-depth/type-ahead-light.png" width="720" alt="type-ahead-light.png">
+
+### file-explorer/explorer-depth/type-ahead-dark.png
+<img src="file-explorer/explorer-depth/type-ahead-dark.png" width="720" alt="type-ahead-dark.png">
+
+### file-explorer/explorer-depth/type-ahead-glass.png
+<img src="file-explorer/explorer-depth/type-ahead-glass.png" width="720" alt="type-ahead-glass.png">
+
+### apps/browser/browser-picker-select-light.png
+<img src="apps/browser/browser-picker-select-light.png" width="720" alt="browser-picker-select-light.png">
+
+### apps/browser/browser-picker-select-dark.png
+<img src="apps/browser/browser-picker-select-dark.png" width="720" alt="browser-picker-select-dark.png">
+
+### apps/browser/browser-picker-select-glass.png
+<img src="apps/browser/browser-picker-select-glass.png" width="720" alt="browser-picker-select-glass.png">
+
+### apps/browser/browser-picker-color-light.png
+<img src="apps/browser/browser-picker-color-light.png" width="720" alt="browser-picker-color-light.png">
+
+### apps/browser/browser-picker-color-dark.png
+<img src="apps/browser/browser-picker-color-dark.png" width="720" alt="browser-picker-color-dark.png">
+
+### apps/browser/browser-picker-color-glass.png
+<img src="apps/browser/browser-picker-color-glass.png" width="720" alt="browser-picker-color-glass.png">
+
+### apps/browser/browser-picker-file-light.png
+<img src="apps/browser/browser-picker-file-light.png" width="720" alt="browser-picker-file-light.png">
+
+### apps/browser/browser-picker-file-dark.png
+<img src="apps/browser/browser-picker-file-dark.png" width="720" alt="browser-picker-file-dark.png">
+
+### apps/browser/browser-picker-file-glass.png
+<img src="apps/browser/browser-picker-file-glass.png" width="720" alt="browser-picker-file-glass.png">

@@ -723,6 +723,9 @@ struct App {
     closed_tabs: Vec<crabby_core::TabState>,
     /// Breadcrumb ellipsis dropdown, when open.
     crumb_overflow: Option<CrumbOverflow>,
+    /// Type-ahead select buffer (typing in the file list jumps to
+    /// the first name with that prefix, Explorer-style).
+    typeahead: Option<explorer_depth::TypeAhead>,
     palette: Option<Palette>,
     batch: Option<BatchDlg>,
     nearby: Option<NearbyDlg>,
@@ -854,6 +857,7 @@ impl App {
             dual_dragging: false,
             closed_tabs: Vec::new(),
             crumb_overflow: None,
+            typeahead: None,
             palette: None,
             batch: None,
             nearby: None,
@@ -2571,6 +2575,7 @@ impl App {
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
         self.draw_crumb_overflow(&mut p, text, w);
+        self.draw_typeahead(&mut p, text, w, h);
         self.draw_candidates(&mut p, text, w, h);
         // Context menu on top
         if let Some(menu) = &self.menu {
@@ -3624,6 +3629,27 @@ impl App {
             self.menu = None;
             return false;
         }
+        // Explorer navigation keys: Alt+Up parent folder,
+        // Alt+Left/Right back/forward through tab history.
+        if mods.alt && !mods.primary() && self.focus == Focus::None && !self.terminal.focused {
+            match key {
+                Key::Up => {
+                    if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
+                        self.navigate(parent);
+                    }
+                    return false;
+                }
+                Key::Left => {
+                    self.go_history(-1);
+                    return false;
+                }
+                Key::Right => {
+                    self.go_history(1);
+                    return false;
+                }
+                _ => {}
+            }
+        }
         if mods.alt && key == Key::Enter {
             self.show_properties();
             return false;
@@ -3771,6 +3797,10 @@ impl App {
                     }
                     'v' if mods.shift => {
                         self.toggle_preview();
+                        return false;
+                    }
+                    'z' if self.focus == Focus::None && mods.shift => {
+                        self.redo_op();
                         return false;
                     }
                     'z' if self.focus == Focus::None && !mods.shift => {
@@ -3942,7 +3972,9 @@ impl App {
             }
             Key::F(5) => self.reload(),
             Key::Escape => {
-                if self.kb_focus.is_some() {
+                if self.typeahead.take().is_some() {
+                    // Escape dismisses the type-ahead chip only.
+                } else if self.kb_focus.is_some() {
                     self.kb_focus = None;
                 } else if !self.search.text().is_empty() {
                     self.search.set_text("");
@@ -3994,7 +4026,18 @@ impl App {
                     field.insert(s);
                 }
             }
-            Focus::None => {}
+            Focus::None => {
+                // Typing in the file list is type-ahead select
+                // (never while a menu/archive/network listing owns
+                // the surface; overlays already returned above).
+                if self.menu.is_none()
+                    && self.archive.session.is_none()
+                    && self.network.session.is_none()
+                    && !self.quicklook
+                {
+                    self.typeahead_input(s);
+                }
+            }
         }
     }
 }
