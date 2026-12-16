@@ -52,6 +52,24 @@ cargo run -p crabby-text-editor -- [FILE...]
   script stays UTF-16LE. Repaired bytes and unrepresentable
   characters are reported, never silent.
 
+- **Session + recovery** (`src/session.rs`): theme, font size,
+  outline visibility, open tabs (path, caret, scroll), recent
+  files and the unsaved text of dirty tabs are kept in a
+  per-user session file (atomic tmp+rename writes, refreshed
+  every 10s while running and on quit) and restored on launch —
+  a crash or accidental quit recovers unsaved buffers, clearly
+  labelled "not yet saved to disk" (recovery is not autosave;
+  the file on disk changes only when you save). Recovery copies
+  cap at 2 MiB per tab. Tabs restore only when no files are
+  named on the command line; settings/recent always restore.
+  `CRABBY_EDIT_SESSION=<path>` relocates the file,
+  `CRABBY_EDIT_SESSION=off` disables persistence. Undo history,
+  folds and find state are not restored.
+- **External changes**: files changed on disk by another program
+  are detected (mtime+size, checked every 2s); clean tabs reload
+  in place keeping caret/scroll, dirty tabs warn once per change
+  and keep your edits (Save overwrites).
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern:

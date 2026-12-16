@@ -15,6 +15,7 @@ pub mod persistence;
 pub mod profile_import;
 pub mod profiles;
 pub mod search;
+pub mod selection;
 pub mod session;
 pub mod shell_integration;
 pub mod tabs;
