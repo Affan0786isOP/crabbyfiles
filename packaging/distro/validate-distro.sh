@@ -209,15 +209,15 @@ echo "wizard=$CRABBY_WIZARD" >> "$HOME/first-boot-runs"
 EOS
 chmod 755 "$STAGE_TMP/stubbin/crabbyfiles"
 FB="$CFG/includes.chroot/usr/local/bin/crabby-first-boot"
-HOME="$STAGE_TMP/home" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
-HOME="$STAGE_TMP/home" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" sh "$FB"
 sleep 1
 RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
 [ "$RUNS" = "1" ] || err "first-boot ran $RUNS times, want exactly 1"
 grep -qx 'wizard=1' "$STAGE_TMP/home/first-boot-runs" \
   || err "first-boot did not launch the wizard (CRABBY_WIZARD=1)"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
-HOME="$STAGE_TMP/home" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_FIRST_BOOT=0 sh "$FB"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_FIRST_BOOT=0 sh "$FB"
 sleep 1
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "CRABBY_FIRST_BOOT=0 opt-out ignored"
 echo "first-boot: once per home, wizard flag set, opt-out honored"
