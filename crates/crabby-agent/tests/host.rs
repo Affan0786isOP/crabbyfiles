@@ -875,10 +875,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
     let empty_view = completed(&mut host, &empty, "bus.session", Json::obj(vec![]), 11_006);
     let mut empty_allowed = allowed_ids(&empty_view);
     empty_allowed.sort();
-    assert_eq!(
-        empty_allowed,
-        vec!["bus.session"]
-    );
+    assert_eq!(empty_allowed, vec!["bus.session"]);
 
     // MCP exposes the same surface as bus__session.
     let call = Json::parse(
