@@ -374,12 +374,11 @@ impl App {
                                 &mut progress,
                             ),
                         }
-                        .and_then(|staged| {
+                        .and_then(|_staged| {
                             install_staged(
                                 &home.join("stage"),
                                 &home.join("install"),
-                                &staged.app_id,
-                                &staged.version,
+                                &manifest_entry,
                             )
                             .map(|i| i.installed_path.display().to_string())
                         })
@@ -1425,6 +1424,7 @@ Usage:
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
                --pubkey <64 hex> --stage-dir <dir> [--base-dir <dir>] [--install-dir <dir>]
   crabby-store --install-staged <app-id> --version <v> --stage-dir <dir> --install-dir <dir>
+               --manifest-file <signed manifest> --pubkey <64 hex>
   crabby-store --write-test-manifest <path>          (test key only)
   crabby-store --generate-signing-key <seed-file>    (offline; refuses overwrite)
   crabby-store --pubkey-from-seed-file <seed-file>
@@ -1700,8 +1700,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     let installed = install_staged(
                         std::path::Path::new(stage_dir),
                         std::path::Path::new(install_dir),
-                        &staged.app_id,
-                        &staged.version,
+                        &entry,
                     )
                     .map_err(|e| e.to_string())?;
                     println!(
@@ -1734,8 +1733,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 let installed = install_staged(
                     std::path::Path::new(stage_dir),
                     std::path::Path::new(install_dir),
-                    &staged.app_id,
-                    &staged.version,
+                    &entry,
                 )
                 .map_err(|e| e.to_string())?;
                 println!(
@@ -1754,11 +1752,26 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
             let install_dir =
                 arg_value(args, "--install-dir").ok_or("--install-dir is required")?;
+            // The staged marker is unsigned: installing from it
+            // alone would trust whoever wrote the stage dir.
+            // Require the signed manifest and verify the stage
+            // against its entry.
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--manifest-file <signed manifest> is required (staged marker alone is not trusted)",
+            )?;
+            let pubkey_hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
+            let pubkey = parse_pubkey_hex(pubkey_hex).map_err(|e| e.to_string())?;
+            let manifest = load_signed_manifest_file(std::path::Path::new(manifest_path), &pubkey)
+                .map_err(|e| e.to_string())?;
+            let entry = manifest
+                .entry(app_id)
+                .filter(|e| e.version == version)
+                .ok_or("signed manifest has no entry for that app/version")?
+                .clone();
             let installed = install_staged(
                 std::path::Path::new(stage_dir),
                 std::path::Path::new(install_dir),
-                app_id,
-                &version,
+                &entry,
             )
             .map_err(|e| e.to_string())?;
             println!(

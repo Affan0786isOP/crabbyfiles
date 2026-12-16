@@ -26,10 +26,14 @@
 //!   granted roots, as before. Devmgr/diskmgr/eventviewer/
 //!   services/firewall/security/recovery already had live
 //!   system adapters; launcher reads the real suite registry.
+//! - **Backup** jobs load from `backup-jobs.txt` in the live
+//!   dir (or `CRABBY_BACKUP_JOBS`), the same jobs file the
+//!   backup daemon tick reads; absent = empty/session-only,
+//!   malformed = startup refusal.
 //! - **Session-only** (no store exists to load): calculator,
 //!   paint canvas, terminal, task manager (live processes),
 //!   text editor, image viewer, media library, pdf document,
-//!   archive, backup, store, shell/notifications/search/
+//!   archive, store, shell/notifications/search/
 //!   quicksettings/widgets/wm models. These start empty/sample
 //!   exactly as in the demo registry and are labelled as such
 //!   in the [`LiveReport`]; the host does not pretend otherwise.
@@ -61,6 +65,9 @@ use crate::json::Json;
 /// Store locations for the persisted live apps.
 #[derive(Clone, Debug)]
 pub struct LivePaths {
+    /// Backup jobs file (`backup-jobs.txt`); loaded when it
+    /// exists, otherwise backup starts empty/session-only.
+    pub backup_jobs: PathBuf,
     pub clock: PathBuf,
     pub clipboard: PathBuf,
     pub calendar: PathBuf,
@@ -73,6 +80,7 @@ impl LivePaths {
     /// Every store under one directory (explicit `--live-dir`).
     pub fn under(dir: &Path) -> LivePaths {
         LivePaths {
+            backup_jobs: dir.join("backup-jobs.txt"),
             clock: dir.join("clock-alarms.txt"),
             clipboard: dir.join("clipboard-history.txt"),
             calendar: dir.join("calendar.crabby"),
@@ -99,6 +107,8 @@ impl LivePaths {
                 .map(PathBuf::from)
         };
         Ok(LivePaths {
+            backup_jobs: env_path("CRABBY_BACKUP_JOBS")
+                .unwrap_or_else(|| base.join("backup-jobs.txt")),
             clock: env_path("CRABBY_CLOCK_STORE").unwrap_or_else(|| base.join("clock-alarms.txt")),
             clipboard: env_path("CRABBY_CLIPBOARD_STORE")
                 .unwrap_or_else(|| base.join("clipboard-history.txt")),
@@ -115,6 +125,7 @@ impl LivePaths {
     /// and for the granted-roots safety check.
     pub fn stores(&self) -> Vec<(&'static str, PathBuf)> {
         vec![
+            ("backup", self.backup_jobs.clone()),
             ("clock", self.clock.clone()),
             ("clipboard", self.clipboard.clone()),
             ("calendar", self.calendar.clone()),
@@ -352,8 +363,30 @@ pub fn register_live_suite(
         p1.allow_archive_content,
         p1.allow_overwrite,
     )));
+    // Backup jobs from the persistent jobs file when present
+    // (same format the daemon tick reads); a malformed file
+    // refuses startup rather than silently running with zero
+    // jobs. Absent file = empty, labelled session-only below.
+    let backup_jobs = if paths.backup_jobs.exists() {
+        let jobs =
+            crabby_backup::load_jobs_file(&paths.backup_jobs).map_err(|e| BusError::Failed {
+                reason: format!(
+                    "live backup jobs file {} exists but cannot be loaded ({e}); \
+                     refusing to start rather than pretend no jobs exist",
+                    paths.backup_jobs.display()
+                ),
+            })?;
+        report.loaded.push((
+            "backup".into(),
+            format!("{} job(s) from {}", jobs.len(), paths.backup_jobs.display()),
+        ));
+        Some(jobs)
+    } else {
+        None
+    };
+    let backup_loaded = backup_jobs.is_some();
     registry.register(Box::new(BackupApp::new(
-        Vec::new(),
+        backup_jobs.unwrap_or_default(),
         p1.allow_overwrite,
         p1.allow_backup_prune,
     )));
@@ -387,7 +420,6 @@ pub fn register_live_suite(
         "media",
         "pdf",
         "archive",
-        "backup",
         "store",
         "shell",
         "notifications",
@@ -396,6 +428,9 @@ pub fn register_live_suite(
         "widgets",
         "wm",
     ];
+    if !backup_loaded {
+        report.session_only.push("backup");
+    }
     Ok(report)
 }
 

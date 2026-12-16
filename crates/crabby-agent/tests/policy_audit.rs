@@ -571,12 +571,15 @@ fn facade_audit_reports_surface_gaps() {
     assert!(audit.duplicate_ids.is_empty(), "{:?}", audit.duplicate_ids);
     // Known coherent cases: the mutation is the sensitive act
     // (invitation prep returns attendees+ICS, screenshot
-    // request, system-log load); all are confirmation-gated
-    // and excluded from `readonly`.
+    // request, system-log load) or stores sensitive pending
+    // state (backup.plan_restore; its executing verb is
+    // confirmation-gated and plan-bound). All are excluded
+    // from `readonly`.
     assert_eq!(
         audit.sensitive_mutating,
         vec![
             "calendar.send_invitation",
+            "backup.plan_restore",
             "shell.request_screenshot",
             "eventviewer.load"
         ]
