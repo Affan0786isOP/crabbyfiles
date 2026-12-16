@@ -10,7 +10,9 @@
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
 //! a text tool (click, type, Ctrl+Enter rasterizes into the
-//! active layer; Enter is a new line, Esc cancels),
+//! active layer; Enter is a new line, Esc cancels) with a
+//! font picker over the system family catalog (search, live
+//! preview in the chosen face, synthetic bold),
 //! rectangular selection with copy/cut/paste/crop, spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
@@ -19,8 +21,9 @@
 //! Save Project writes a layered `.crabbypaint` file that
 //! reopens with layers/masks/blend intact.
 //! Honest limits, labelled in the window: committed text is
-//! pixels, not an editable text layer (single UI font,
-//! synthetic bold, no IME composition), adjustments are
+//! pixels, not an editable text layer (synthetic bold, no
+//! IME composition, colour-bitmap fonts omitted from the
+//! picker because they rasterize empty), adjustments are
 //! destructive (undoable), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
@@ -34,14 +37,16 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas};
 use crabby_paint::document::{DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
+use crabby_paint::font_picker::{FontCatalog, FontPicker};
 use crabby_paint::paint_ops::{
     gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
 };
 use crabby_paint::png::encode_png_rgba;
 use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
-    clamp_text_size, commit_entry, TextEntry, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+    clamp_text_size, commit_entry, commit_entry_with_font, TextEntry, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
 };
+use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -160,6 +165,12 @@ const SIZES: [(u32, u32); 5] = [
     (1024, 1024),
 ];
 const BACKGROUND: u32 = 0xffff_ffff;
+/// Family rows visible in the font picker list.
+const FONT_PICKER_ROWS: usize = 8;
+/// Rasterized glyphs keyed by (family index or `usize::MAX`
+/// for the chosen face, char, scaled size bucket), with the
+/// logical advance width.
+type GlyphCache = std::collections::HashMap<(usize, char, u32), (AlphaBitmap, f32)>;
 
 struct App {
     kind: ThemeKind,
@@ -220,6 +231,25 @@ struct App {
     text_bold: bool,
     text_entry: Option<TextEntry>,
     text_slider_rect: Option<Rect>,
+    /// Font picker: chosen family (`None` = suite UI font,
+    /// the pre-picker default) and its loaded face, cached so
+    /// preview/commit rasterize with exactly that face. The
+    /// choice persists for the session across entries and
+    /// tool switches; Paint has no on-disk settings yet.
+    text_family: Option<String>,
+    text_font: Option<Font>,
+    /// System family catalog, scanned lazily on first picker
+    /// open (probing thousands of faces takes seconds) and
+    /// cached for the session.
+    font_catalog: Option<FontCatalog>,
+    font_picker: FontPicker,
+    font_picker_open: bool,
+    /// Embedded fallback face, loaded once for preview rows.
+    embedded_font: Option<Font>,
+    /// Rasterized glyphs for picker rows/sample/entry
+    /// preview, keyed by (family index or `usize::MAX` for
+    /// the chosen face, char, scaled size bucket).
+    glyph_cache: GlyphCache,
 }
 
 impl App {
@@ -277,6 +307,13 @@ impl App {
             text_bold: false,
             text_entry: None,
             text_slider_rect: None,
+            text_family: None,
+            text_font: None,
+            font_catalog: None,
+            font_picker: FontPicker::default(),
+            font_picker_open: false,
+            embedded_font: None,
+            glyph_cache: std::collections::HashMap::new(),
         };
         if demo {
             app.doc = Document::from_canvas(demo_artwork(), "Background");
@@ -493,13 +530,9 @@ impl App {
         }
         self.focus_path = false;
         self.focus_hex = false;
-        self.text_entry = Some(TextEntry::new(
-            cx,
-            cy,
-            self.text_size,
-            self.text_bold,
-            self.color,
-        ));
+        let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
+        entry.family = self.text_family.clone().unwrap_or_default();
+        self.text_entry = Some(entry);
         self.status = "Text: type, Enter = new line, Ctrl+Enter commits, Esc cancels.".into();
     }
 
@@ -518,8 +551,14 @@ impl App {
         entry.size = self.text_size;
         entry.bold = self.text_bold;
         entry.color = self.color;
+        entry.family = self.text_family.clone().unwrap_or_default();
         self.history.push(&self.doc);
-        let touched = commit_entry(self.doc.active_canvas_mut(), &entry);
+        // Chosen family rasterizes with its own face; no
+        // choice keeps the exact pre-picker UI-font path.
+        let touched = match &self.text_font {
+            Some(font) => commit_entry_with_font(self.doc.active_canvas_mut(), &entry, font),
+            None => commit_entry(self.doc.active_canvas_mut(), &entry),
+        };
         if touched == 0 {
             // No font or fully off-canvas: revert the undo step
             // rather than leaving a no-op in history.
@@ -529,10 +568,16 @@ impl App {
             return false;
         }
         self.refresh();
-        self.status = format!(
-            "Text committed to {} (undoable). Click to add more.",
-            self.doc.active_layer().name
-        );
+        self.status = match &self.text_family {
+            Some(family) => format!(
+                "Text committed to {} in {family} (undoable). Click to add more.",
+                self.doc.active_layer().name
+            ),
+            None => format!(
+                "Text committed to {} (undoable). Click to add more.",
+                self.doc.active_layer().name
+            ),
+        };
         true
     }
 
@@ -553,7 +598,93 @@ impl App {
         self.status = format!("Text size: {:.0} px", self.text_size);
     }
 
+    /// Label for the font button: the chosen family, or the
+    /// pre-picker default.
+    fn text_family_label(&self) -> &str {
+        self.text_family.as_deref().unwrap_or("UI font")
+    }
+
+    /// Scan the system catalog once, on first picker open.
+    fn ensure_font_catalog(&mut self) {
+        if self.font_catalog.is_none() {
+            let catalog = FontCatalog::system();
+            self.font_picker.selected = self
+                .text_family
+                .as_deref()
+                .and_then(|name| catalog.find(name))
+                .unwrap_or_else(|| catalog.default_family());
+            self.font_catalog = Some(catalog);
+        }
+    }
+
+    fn open_font_picker(&mut self) {
+        self.ensure_font_catalog();
+        if let Some(catalog) = &self.font_catalog {
+            self.font_picker.query.clear();
+            self.font_picker.selected = self
+                .text_family
+                .as_deref()
+                .and_then(|name| catalog.find(name))
+                .unwrap_or_else(|| catalog.default_family());
+            let families = catalog.families();
+            self.font_picker.ensure_visible(families, FONT_PICKER_ROWS);
+            self.status = format!(
+                "Font: {} families. Type to search, arrows to browse, Enter to use.",
+                families.len()
+            );
+        }
+        self.font_picker_open = true;
+    }
+
+    /// Confirm (`true`) or cancel the picker. Confirm loads
+    /// the chosen face and caches it for preview/commit; a
+    /// face that fails to load falls back to the UI font and
+    /// the status line says so rather than mislabelling.
+    fn close_font_picker(&mut self, confirm: bool) {
+        self.font_picker_open = false;
+        if !confirm {
+            self.status = format!("Font unchanged: {}.", self.text_family_label());
+            return;
+        }
+        let Some(catalog) = &self.font_catalog else {
+            return;
+        };
+        let Some(family) = catalog.families().get(self.font_picker.selected) else {
+            return;
+        };
+        let requested = family.name.clone();
+        match catalog.resolve(Some(&requested)) {
+            Some(resolved) => {
+                self.text_family = Some(resolved.family.clone());
+                self.text_font = Some(resolved.font);
+                self.glyph_cache.retain(|(key, _, _), _| *key != usize::MAX);
+                self.status = if resolved.fell_back {
+                    format!(
+                        "{requested} could not be loaded; using {} instead.",
+                        resolved.family
+                    )
+                } else {
+                    format!(
+                        "Font: {}. Preview and commit use this face; bold is synthetic.",
+                        resolved.family
+                    )
+                };
+            }
+            None => {
+                self.status = "No font could be loaded; keeping the UI font.".into();
+            }
+        }
+    }
+
     fn pointer_down(&mut self, pt: Point) {
+        // The font picker is modal: clicks land on its
+        // controls or nowhere (never through to the canvas).
+        if self.font_picker_open {
+            if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+                self.activate(&id);
+            }
+            return;
+        }
         // Brush panel sliders sit over the canvas: they win.
         if self.dynamics_open {
             for (rect, index) in self.dyn_slider_rects.clone() {
@@ -912,7 +1043,49 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("font:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self
+                    .font_catalog
+                    .as_ref()
+                    .is_some_and(|c| i < c.families().len())
+                {
+                    self.font_picker.selected = i;
+                    if let Some(family) =
+                        self.font_catalog.as_ref().and_then(|c| c.families().get(i))
+                    {
+                        self.status =
+                            format!("Previewing {}. Enter or Use font to apply.", family.name);
+                    }
+                }
+            }
+            return;
+        }
         match id {
+            "font-open" => {
+                self.open_font_picker();
+            }
+            "font-use" => {
+                self.close_font_picker(true);
+            }
+            "font-cancel" => {
+                self.close_font_picker(false);
+            }
+            "font-scroll-up" | "font-scroll-down" => {
+                if let Some(catalog) = &self.font_catalog {
+                    let delta = if id.ends_with("up") {
+                        -(FONT_PICKER_ROWS as i32)
+                    } else {
+                        FONT_PICKER_ROWS as i32
+                    };
+                    let families = catalog.families();
+                    self.font_picker
+                        .scroll_by(families, delta, FONT_PICKER_ROWS);
+                }
+            }
+            "font-search" => {
+                self.status = "Type to search families; Backspace edits.".into();
+            }
             "text-bold" => {
                 self.text_bold = !self.text_bold;
                 self.status = if self.text_bold {
@@ -1866,10 +2039,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let cs = app.canvas_scale;
             let disp_size = (app.text_size * cs).max(6.0);
             let lines: Vec<&str> = entry.text.split('\n').collect();
-            let text_w = lines
-                .iter()
-                .map(|l| text.width(l, disp_size))
-                .fold(0.0f32, f32::max);
+            // Live preview measures/draws in the chosen face
+            // when one is picked — the same glyphs commit
+            // will rasterize, not a UI-font stand-in.
+            let measure = |l: &str| match &app.text_font {
+                Some(font) => font.measure(l, disp_size),
+                None => text.width(l, disp_size),
+            };
+            let text_w = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
             let line_h = app.text_size * 1.25 * cs;
             let box_w = (text_w + 16.0).max(150.0 * cs).max(90.0);
             let box_h = line_h * lines.len() as f32 + 12.0;
@@ -1902,14 +2079,33 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let ink = Color::from_argb_u32(app.color);
             for (i, line) in lines.iter().enumerate() {
                 let baseline = by + 6.0 + disp_size * 0.92 + i as f32 * line_h;
-                if app.text_bold {
-                    text.draw_bold(&mut p, line, bx + 8.0, baseline, disp_size, ink);
-                } else {
-                    text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink);
+                match &app.text_font {
+                    Some(font) => {
+                        // Clone-free split borrow: cache and
+                        // chosen face are disjoint fields.
+                        let (cache, font) = (&mut app.glyph_cache, font);
+                        draw_face_text(
+                            &mut p,
+                            cache,
+                            usize::MAX,
+                            font,
+                            line,
+                            bx + 8.0,
+                            baseline,
+                            disp_size,
+                            ink,
+                            app.text_bold,
+                            f32::MAX,
+                        );
+                    }
+                    None if app.text_bold => {
+                        text.draw_bold(&mut p, line, bx + 8.0, baseline, disp_size, ink)
+                    }
+                    None => text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink),
                 }
             }
             // Caret at the end of the last line.
-            let last_w = text.width(lines.last().copied().unwrap_or(""), disp_size);
+            let last_w = measure(lines.last().copied().unwrap_or(""));
             let caret_x = bx + 8.0 + last_w + 2.0;
             let caret_top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
             p.line(
@@ -1992,6 +2188,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             cursor
         );
         draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, glass);
+        draw_font_picker(app, text, &mut p, w, h, &pal);
         chrome::draw_statusbar(
             text,
             &mut p,
@@ -2414,6 +2611,31 @@ fn draw_text_controls(
         false,
     );
     cy += 22.0;
+    // Font family button: opens the picker dialog. Shows the
+    // chosen family (or the UI-font default) with a chevron,
+    // Windows combo-box style.
+    let font_r = Rect::new(x + 14.0, cy, w - 28.0, 34.0);
+    chrome::field_surface(p, font_r, pal, app.font_picker_open);
+    text.draw(p, "Aa", font_r.x() + 10.0, font_r.y() + 23.0, 15.0, CRAB);
+    let label = text.fit(app.text_family_label(), 12.5, font_r.width() - 58.0);
+    text.draw(
+        p,
+        &label,
+        font_r.x() + 34.0,
+        font_r.y() + 22.0,
+        12.5,
+        pal.ink,
+    );
+    let chev = Point::new(font_r.right() - 14.0, font_r.y() + 13.0);
+    p.line(chev, Point::new(chev.x + 5.0, chev.y + 6.0), 1.8, pal.muted);
+    p.line(
+        Point::new(chev.x + 5.0, chev.y + 6.0),
+        Point::new(chev.x + 10.0, chev.y),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(font_r, "font-open");
+    cy += 42.0;
     // Size slider, same visual language as Brush dynamics.
     let track = Rect::new(x + 14.0, cy + 6.0, w - 28.0, 6.0);
     let frac = ((app.text_size - TEXT_SIZE_MIN) / (TEXT_SIZE_MAX - TEXT_SIZE_MIN)).clamp(0.0, 1.0);
@@ -2473,16 +2695,464 @@ fn draw_text_controls(
         }
         cy += 38.0;
     }
-    for line in [
-        "Click canvas, type.",
-        "Enter: new line.",
-        "Ctrl+Enter commits,",
-        "Esc cancels. Colour:",
-        "primary, right panel.",
-    ] {
+    for line in ["Click canvas, type.", "Ctrl+Enter commits,", "Esc cancels."] {
         text.draw(p, line, x + 14.0, cy + 12.0, 11.0, pal.faint);
         cy += 15.0;
     }
+}
+
+/// Draw `s` in a specific face (picker rows, sample pane,
+/// live entry preview): glyphs rasterized from that face via
+/// the text engine, cached per family/char/size. Truncates
+/// with "..." to `max_w`. Returns (drawn width, any ink
+/// rasterized). This is
+/// the honest preview — the same rasterizer commit uses.
+#[allow(clippy::too_many_arguments)]
+fn draw_face_text(
+    p: &mut Painter,
+    cache: &mut GlyphCache,
+    key: usize,
+    font: &Font,
+    s: &str,
+    x: f32,
+    baseline: f32,
+    size: f32,
+    color: Color,
+    bold: bool,
+    max_w: f32,
+) -> (f32, bool) {
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    let mut shown = s.to_string();
+    if font.measure(&shown, size) > max_w {
+        while !shown.is_empty() && font.measure(&format!("{shown}..."), size) > max_w {
+            shown.pop();
+        }
+        shown.push_str("...");
+    }
+    let scale = p.scale();
+    let ds = size * scale;
+    let bucket = (ds * 16.0).round() as u32;
+    let mut pen = x;
+    let mut has_ink = false;
+    for ch in shown.chars() {
+        if ch == '\n' {
+            continue;
+        }
+        let entry = cache.entry((key, ch, bucket)).or_insert_with(|| {
+            let gid = font.glyph_id(ch);
+            (font.rasterize(gid, ds), font.advance_px(gid, size))
+        });
+        let (bmp, adv) = (&entry.0, entry.1);
+        has_ink |= bmp.data.iter().any(|&a| a > 0);
+        p.glyph_at(
+            bmp,
+            pen + bmp.left as f32 / scale,
+            baseline - bmp.top as f32 / scale,
+            color,
+        );
+        if bold {
+            let dx = (size * 0.035).round().max(1.0);
+            p.glyph_at(
+                bmp,
+                pen + dx + bmp.left as f32 / scale,
+                baseline - bmp.top as f32 / scale,
+                color,
+            );
+        }
+        pen += adv;
+    }
+    (pen - x, has_ink)
+}
+
+/// Font picker dialog: modal card over the window — search
+/// field, family list (each Latin-covering family named in
+/// its own face), true-raster sample pane, Use/Cancel.
+/// Selection previews live; only Use font applies it.
+fn draw_font_picker(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    if !app.font_picker_open {
+        return;
+    }
+    let Some(catalog) = &app.font_catalog else {
+        return;
+    };
+    let families = catalog.families().to_vec();
+    let omitted = catalog.omitted_color_families;
+    let face_total = catalog.face_total;
+    let visible = app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+    let scroll = app.font_picker.scroll;
+    let selected = app.font_picker.selected;
+    let query = app.font_picker.query.clone();
+    let confirmed = app.text_family.clone();
+    let hover = app.hover;
+    let entry_sample = app
+        .text_entry
+        .as_ref()
+        .map(|e| e.text.split('\n').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Modal backdrop + opaque dialog panel (Glass rule:
+    // dialogs carry reading material, never translucent).
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(138));
+    let d = chrome::dialog_rect(w, h, 580.0, 624.0);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        26.0,
+        Color::BLACK.with_alpha(90),
+    );
+    let top = if pal.card_top.a < 255 {
+        pal.paper.lerp(Color::WHITE, 0.07)
+    } else {
+        pal.card_top
+    };
+    p.rounded_rect_gradient(d, 16.0, top, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border_strong);
+
+    let pad = 22.0;
+    let ix = d.x() + pad;
+    let iw = d.width() - pad * 2.0;
+    chrome::crab_mark(p, Point::new(ix + 13.0, d.y() + 30.0), 13.0, CRAB);
+    text.draw(p, "Font", ix + 36.0, d.y() + 38.0, 19.0, pal.ink);
+    text.draw(
+        p,
+        &format!(
+            "Text tool typeface · {} families from {} faces",
+            families.len(),
+            face_total
+        ),
+        ix + 36.0,
+        d.y() + 57.0,
+        11.5,
+        pal.muted,
+    );
+    // Close (cancel) button.
+    let close_r = Rect::new(d.right() - pad - 32.0, d.y() + 16.0, 32.0, 32.0);
+    if close_r.contains(hover) {
+        p.rounded_rect(close_r, 8.0, pal.card_sel);
+    }
+    let c = close_r.center();
+    p.line(
+        Point::new(c.x - 5.0, c.y - 5.0),
+        Point::new(c.x + 5.0, c.y + 5.0),
+        1.8,
+        pal.muted,
+    );
+    p.line(
+        Point::new(c.x + 5.0, c.y - 5.0),
+        Point::new(c.x - 5.0, c.y + 5.0),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(close_r, "font-cancel");
+
+    // Search field.
+    let search_r = Rect::new(ix, d.y() + 70.0, iw, 38.0);
+    chrome::search_bar(
+        text,
+        p,
+        search_r,
+        &query,
+        "Search families",
+        true,
+        pal,
+        38.0,
+    );
+    let mag = Point::new(search_r.x() + 18.0, search_r.center().y - 1.0);
+    p.circle_border(mag, 6.0, 1.8, pal.muted);
+    p.line(
+        Point::new(mag.x + 4.5, mag.y + 4.5),
+        Point::new(mag.x + 9.0, mag.y + 9.0),
+        1.8,
+        pal.muted,
+    );
+    app.hits.push(search_r, "font-search");
+
+    // Family list.
+    let list_y = d.y() + 122.0;
+    let row_h = 40.0;
+    let list_h = FONT_PICKER_ROWS as f32 * row_h + 12.0;
+    let list_r = Rect::new(ix, list_y, iw, list_h);
+    p.rounded_rect(list_r, 12.0, pal.field);
+    p.border(list_r, 12.0, 1.0, pal.border);
+    if app.embedded_font.is_none() {
+        app.embedded_font = crabby_text::embedded_fallback_font();
+    }
+    let rows_w = iw - 12.0 - 34.0;
+    if visible.is_empty() {
+        text.draw_center(
+            p,
+            &format!("No families match \"{}\"", query.trim()),
+            list_r.center().x,
+            list_r.center().y,
+            13.0,
+            pal.muted,
+            false,
+        );
+    }
+    for (slot, &fi) in visible
+        .iter()
+        .skip(scroll)
+        .take(FONT_PICKER_ROWS)
+        .enumerate()
+    {
+        let family = &families[fi];
+        let r = Rect::new(
+            ix + 6.0,
+            list_y + 6.0 + slot as f32 * row_h,
+            rows_w,
+            row_h - 2.0,
+        );
+        let is_selected = fi == selected;
+        if is_selected {
+            p.rounded_rect(r, 9.0, pal.card_sel);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 7.0, 4.0, r.height() - 14.0),
+                2.0,
+                CRAB,
+            );
+        } else if r.contains(hover) {
+            p.rounded_rect(r, 9.0, pal.hover);
+        }
+        // Dot marks the family currently in effect.
+        if confirmed.as_deref() == Some(family.name.as_str()) {
+            p.circle(Point::new(r.x() + 14.0, r.center().y), 4.0, CRAB);
+        }
+        let meta = if family.embedded {
+            "embedded".to_string()
+        } else if !family.covers_latin {
+            "no Latin".to_string()
+        } else if family.face_count > 1 {
+            format!("{} faces", family.face_count)
+        } else {
+            "1 face".to_string()
+        };
+        let meta_w = text.width(&meta, 11.0);
+        text.draw_right(
+            p,
+            &meta,
+            r.right() - 12.0,
+            r.center().y + 4.0,
+            11.0,
+            pal.faint,
+            false,
+        );
+        let name_x = r.x() + 26.0;
+        let name_max = r.width() - 26.0 - meta_w - 24.0;
+        let baseline = r.center().y + 6.0;
+        if family.covers_latin {
+            // Name in its own face — the Windows picker
+            // behaviour, and a real rasterization proof.
+            let (catalog, cache, embedded) = (
+                &mut app.font_catalog,
+                &mut app.glyph_cache,
+                &app.embedded_font,
+            );
+            let font = if family.embedded {
+                embedded.as_ref()
+            } else {
+                catalog.as_mut().and_then(|c| c.preview_face(fi))
+            };
+            match font {
+                Some(font) => {
+                    let (_, has_ink) = draw_face_text(
+                        p,
+                        cache,
+                        fi,
+                        font,
+                        &family.name,
+                        name_x,
+                        baseline,
+                        17.0,
+                        pal.ink,
+                        false,
+                        name_max,
+                    );
+                    if !has_ink {
+                        // Symbol/math faces can map the name
+                        // to blank glyphs; label it readably.
+                        let shown = text.fit(&family.name, 14.5, name_max);
+                        text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+                    }
+                }
+                None => {
+                    let shown = text.fit(&family.name, 14.5, name_max);
+                    text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+                }
+            }
+        } else {
+            // No Latin glyphs: the name itself is Latin, so
+            // the UI font labels it (flagged "no Latin").
+            let shown = text.fit(&family.name, 14.5, name_max);
+            text.draw(p, &shown, name_x, baseline, 14.5, pal.ink);
+        }
+        app.hits.push(r, format!("font:{fi}"));
+    }
+    // Scroll buttons + scrollbar in the list's right rail.
+    let rail_x = ix + iw - 36.0;
+    for (id, ry, up) in [
+        ("font-scroll-up", list_y + 6.0, true),
+        ("font-scroll-down", list_y + list_h - 30.0, false),
+    ] {
+        let r = Rect::new(rail_x, ry, 24.0, 24.0);
+        if r.contains(hover) {
+            p.rounded_rect(r, 7.0, pal.card_sel);
+        }
+        let c = r.center();
+        let (a, b, cc) = if up {
+            (
+                Point::new(c.x - 5.0, c.y + 3.0),
+                Point::new(c.x, c.y - 3.0),
+                Point::new(c.x + 5.0, c.y + 3.0),
+            )
+        } else {
+            (
+                Point::new(c.x - 5.0, c.y - 3.0),
+                Point::new(c.x, c.y + 3.0),
+                Point::new(c.x + 5.0, c.y - 3.0),
+            )
+        };
+        p.line(a, b, 1.8, pal.muted);
+        p.line(b, cc, 1.8, pal.muted);
+        app.hits.push(r, id);
+    }
+    let track = Rect::new(rail_x + 8.0, list_y + 36.0, 8.0, list_h - 72.0);
+    let frac = if visible.is_empty() {
+        1.0
+    } else {
+        FONT_PICKER_ROWS as f32 / visible.len() as f32
+    };
+    let pos = if visible.len() > FONT_PICKER_ROWS {
+        scroll as f32 / (visible.len() - FONT_PICKER_ROWS) as f32
+    } else {
+        0.0
+    };
+    chrome::draw_scrollbar(p, track, pal, frac, pos, true);
+
+    // Sample pane: true rasterization of the highlighted
+    // family (entry text when typing, else a fixed sample).
+    let sample_y = list_y + list_h + 14.0;
+    let sample_r = Rect::new(ix, sample_y, iw, 94.0);
+    p.rounded_rect(sample_r, 12.0, pal.field);
+    p.border(sample_r, 12.0, 1.0, pal.border);
+    text.draw(p, "PREVIEW", ix + 14.0, sample_y + 20.0, 10.0, pal.faint);
+    if let Some(family) = families.get(selected) {
+        text.draw_right(
+            p,
+            &text.fit(&family.name, 11.5, iw * 0.55),
+            ix + iw - 14.0,
+            sample_y + 20.0,
+            11.5,
+            pal.muted,
+            false,
+        );
+        let (catalog, cache, embedded) = (
+            &mut app.font_catalog,
+            &mut app.glyph_cache,
+            &app.embedded_font,
+        );
+        let font = if family.embedded {
+            embedded.as_ref()
+        } else {
+            catalog.as_mut().and_then(|c| c.preview_face(selected))
+        };
+        match font {
+            Some(font) => {
+                draw_face_text(
+                    p,
+                    cache,
+                    selected,
+                    font,
+                    "AaBbCcDdEe 0123456789",
+                    ix + 14.0,
+                    sample_y + 58.0,
+                    30.0,
+                    pal.ink,
+                    false,
+                    iw - 28.0,
+                );
+                if family.covers_latin {
+                    let line2 = entry_sample
+                        .as_deref()
+                        .unwrap_or("Crabby Paint, fresh paint!");
+                    draw_face_text(
+                        p,
+                        cache,
+                        selected,
+                        font,
+                        line2,
+                        ix + 14.0,
+                        sample_y + 86.0,
+                        19.0,
+                        pal.muted,
+                        false,
+                        iw - 28.0,
+                    );
+                }
+            }
+            None => {
+                text.draw(
+                    p,
+                    "This face could not be loaded.",
+                    ix + 14.0,
+                    sample_y + 58.0,
+                    14.5,
+                    pal.warn,
+                );
+            }
+        }
+        if !family.covers_latin {
+            text.draw(
+                p,
+                "No Latin glyphs in this face: boxes above are what Latin text would paint.",
+                ix + 14.0,
+                sample_y + 86.0,
+                11.5,
+                pal.warn,
+            );
+        }
+    }
+
+    // Footer: honest notes + Cancel / Use font.
+    let foot_y = sample_y + 94.0 + 14.0;
+    text.draw(
+        p,
+        "Preview and commit use this face; bold is synthetic.",
+        ix,
+        foot_y + 14.0,
+        11.0,
+        pal.faint,
+    );
+    let note2 = if omitted > 0 {
+        format!("{omitted} colour-bitmap families omitted: they rasterize empty.")
+    } else {
+        "Applies to new text; committed text stays pixels.".to_string()
+    };
+    text.draw(p, &note2, ix, foot_y + 30.0, 11.0, pal.faint);
+    let use_r = Rect::new(d.right() - pad - 124.0, foot_y, 124.0, 38.0);
+    let cancel_r = Rect::new(use_r.x() - 104.0, foot_y, 96.0, 38.0);
+    small_button(
+        text,
+        p,
+        cancel_r,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel_r.contains(hover),
+    );
+    app.hits.push(cancel_r, "font-cancel");
+    small_button(
+        text,
+        p,
+        use_r,
+        "Use font",
+        Btn::Accent,
+        pal,
+        use_r.contains(hover),
+    );
+    app.hits.push(use_r, "font-use");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2879,7 +3549,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text] [--render out.png]
+                    [--open PATH] [--view dynamics|text|font] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
@@ -2893,8 +3563,9 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
 text (T: click canvas, type, Enter = new line, Ctrl+Enter
-commits into the active layer, Esc cancels; size 12-96 px
-and synthetic bold in the tools panel, primary colour).
+commits into the active layer, Esc cancels; font picker,
+size 12-96 px and synthetic bold in the tools panel,
+primary colour).
 Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop.
 Brush panel (D): dynamics presets/sliders, fill tolerance,
@@ -2902,8 +3573,9 @@ gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
 Honest limits: committed text is pixels, not an editable
-text layer (single UI font, synthetic bold, no IME
-composition), adjustments are destructive (undoable),
+text layer (synthetic bold, no IME composition,
+colour-bitmap fonts omitted from the picker),
+adjustments are destructive (undoable),
 PNG/BMP export flattens layers, mouse pressure is 1.0.
 ";
 
@@ -2959,6 +3631,37 @@ fn main() {
         app.refresh();
         app.status =
             "Brush dynamics: Ink preset stroke (velocity thin + taper + stabilizer)".into();
+    }
+    if args.view == "font" {
+        // Font picker open over the demo, a serif family
+        // highlighted so the sample pane shows a face that is
+        // visibly not the UI font. Falls back to the default
+        // family when no serif is installed.
+        app.tool = Tool::Text;
+        app.text_size = 44.0;
+        app.color = 0xfff7_c948;
+        app.start_text_entry(628.0, 540.0);
+        if let Some(entry) = &mut app.text_entry {
+            entry.insert("fresh paint");
+        }
+        app.open_font_picker();
+        if let Some(catalog) = &app.font_catalog {
+            let families = catalog.families().to_vec();
+            for name in [
+                "DejaVu Serif",
+                "Liberation Serif",
+                "Noto Serif",
+                "Georgia",
+                "Times New Roman",
+            ] {
+                if app.font_picker.select_name(&families, name) {
+                    break;
+                }
+            }
+            app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+        }
+        app.status =
+            "Font picker: search, browse, preview in the chosen face, Enter to use.".into();
     }
     if args.view == "text" {
         // Text tool selected, controls visible, an entry in
@@ -3039,7 +3742,19 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if let Some(entry) = &mut app.text_entry {
+                if app.font_picker_open {
+                    // Typed text searches the family list.
+                    let mut query = app.font_picker.query.clone();
+                    for c in s.chars() {
+                        if !c.is_control() && query.chars().count() < 48 {
+                            query.push(c);
+                        }
+                    }
+                    if let Some(catalog) = &app.font_catalog {
+                        let families = catalog.families().to_vec();
+                        app.font_picker.set_query(&families, query);
+                    }
+                } else if let Some(entry) = &mut app.text_entry {
                     entry.insert(&s);
                 } else if app.focus_path {
                     for c in s.chars() {
@@ -3062,111 +3777,141 @@ fn main() {
                 modifiers,
             }) => {
                 let primary = modifiers.primary();
-                match key {
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
-                        app.activate("undo")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
-                        app.activate("redo")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
-                        app.activate("save-png")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
-                        app.activate("open")
-                    }
-                    PKey::Backspace if app.text_entry.is_some() => {
-                        if let Some(entry) = &mut app.text_entry {
-                            entry.backspace();
+                // Font picker keys win while the dialog is open.
+                if app.font_picker_open {
+                    match key {
+                        PKey::Escape => app.close_font_picker(false),
+                        PKey::Enter => app.close_font_picker(true),
+                        PKey::Backspace => {
+                            let mut query = app.font_picker.query.clone();
+                            query.pop();
+                            if let Some(catalog) = &app.font_catalog {
+                                let families = catalog.families().to_vec();
+                                app.font_picker.set_query(&families, query);
+                            }
                         }
-                    }
-                    PKey::Enter if app.text_entry.is_some() && primary => {
-                        app.commit_text_entry();
-                    }
-                    PKey::Enter if app.text_entry.is_some() => {
-                        if let Some(entry) = &mut app.text_entry {
-                            entry.newline();
+                        PKey::Up | PKey::Down | PKey::PageUp | PKey::PageDown => {
+                            let delta = match key {
+                                PKey::Up => -1,
+                                PKey::Down => 1,
+                                PKey::PageUp => -(FONT_PICKER_ROWS as i32),
+                                _ => FONT_PICKER_ROWS as i32,
+                            };
+                            if let Some(catalog) = &app.font_catalog {
+                                let families = catalog.families().to_vec();
+                                app.font_picker.move_selection(&families, delta);
+                                app.font_picker.ensure_visible(&families, FONT_PICKER_ROWS);
+                            }
                         }
+                        _ => {}
                     }
-                    PKey::Backspace if app.focus_path => {
-                        app.path.pop();
-                    }
-                    PKey::Backspace if app.focus_hex => {
-                        app.hex_text.pop();
-                    }
-                    PKey::Enter if app.focus_hex => {
-                        app.apply_hex();
-                        app.focus_hex = false;
-                    }
-                    PKey::Enter if app.focus_path => {
-                        app.focus_path = false;
-                        app.open_path();
-                    }
-                    PKey::Escape => {
-                        if !app.cancel_text_entry() {
-                            app.focus_path = false;
+                } else {
+                    match key {
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
+                            app.activate("undo")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
+                            app.activate("redo")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
+                            app.activate("save-png")
+                        }
+                        PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
+                            app.activate("open")
+                        }
+                        PKey::Backspace if app.text_entry.is_some() => {
+                            if let Some(entry) = &mut app.text_entry {
+                                entry.backspace();
+                            }
+                        }
+                        PKey::Enter if app.text_entry.is_some() && primary => {
+                            app.commit_text_entry();
+                        }
+                        PKey::Enter if app.text_entry.is_some() => {
+                            if let Some(entry) = &mut app.text_entry {
+                                entry.newline();
+                            }
+                        }
+                        PKey::Backspace if app.focus_path => {
+                            app.path.pop();
+                        }
+                        PKey::Backspace if app.focus_hex => {
+                            app.hex_text.pop();
+                        }
+                        PKey::Enter if app.focus_hex => {
+                            app.apply_hex();
                             app.focus_hex = false;
                         }
-                    }
-                    PKey::Char('[')
-                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
-                    {
-                        if app.tool == Tool::Text {
-                            app.text_size = clamp_text_size(app.text_size - 4.0);
-                            app.status = format!("Text size: {:.0} px", app.text_size);
-                        } else {
-                            app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                        PKey::Enter if app.focus_path => {
+                            app.focus_path = false;
+                            app.open_path();
                         }
-                    }
-                    PKey::Char(']')
-                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
-                    {
-                        if app.tool == Tool::Text {
-                            app.text_size = clamp_text_size(app.text_size + 4.0);
-                            app.status = format!("Text size: {:.0} px", app.text_size);
-                        } else {
-                            app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                        PKey::Escape => {
+                            if !app.cancel_text_entry() {
+                                app.focus_path = false;
+                                app.focus_hex = false;
+                            }
                         }
-                    }
-                    PKey::Char(c)
-                        if !app.focus_path
-                            && !app.focus_hex
-                            && app.text_entry.is_none()
-                            && !primary =>
-                    {
-                        let tool = match c.to_ascii_lowercase() {
-                            'p' => Some(Tool::Pencil),
-                            'b' => Some(Tool::Brush),
-                            'e' => Some(Tool::Eraser),
-                            'g' => Some(Tool::Fill),
-                            's' => Some(Tool::Select),
-                            'a' => Some(Tool::Spray),
-                            'l' => Some(Tool::Line),
-                            'r' => Some(Tool::Rect),
-                            'o' => Some(Tool::Ellipse),
-                            'i' => Some(Tool::Picker),
-                            't' => Some(Tool::Text),
-                            'm' => {
-                                app.activate("layer:mask-paint");
-                                None
-                            }
-                            'd' => {
-                                app.activate("dynamics");
-                                None
-                            }
-                            _ => None,
-                        };
-                        if let Some(tool) = tool {
-                            app.tool = tool;
-                            app.status = if tool == Tool::Text {
-                                "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
-                                    .into()
+                        PKey::Char('[')
+                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                        {
+                            if app.tool == Tool::Text {
+                                app.text_size = clamp_text_size(app.text_size - 4.0);
+                                app.status = format!("Text size: {:.0} px", app.text_size);
                             } else {
-                                format!("{} tool.", tool.label())
-                            };
+                                app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                            }
                         }
+                        PKey::Char(']')
+                            if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                        {
+                            if app.tool == Tool::Text {
+                                app.text_size = clamp_text_size(app.text_size + 4.0);
+                                app.status = format!("Text size: {:.0} px", app.text_size);
+                            } else {
+                                app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                            }
+                        }
+                        PKey::Char(c)
+                            if !app.focus_path
+                                && !app.focus_hex
+                                && app.text_entry.is_none()
+                                && !primary =>
+                        {
+                            let tool = match c.to_ascii_lowercase() {
+                                'p' => Some(Tool::Pencil),
+                                'b' => Some(Tool::Brush),
+                                'e' => Some(Tool::Eraser),
+                                'g' => Some(Tool::Fill),
+                                's' => Some(Tool::Select),
+                                'a' => Some(Tool::Spray),
+                                'l' => Some(Tool::Line),
+                                'r' => Some(Tool::Rect),
+                                'o' => Some(Tool::Ellipse),
+                                'i' => Some(Tool::Picker),
+                                't' => Some(Tool::Text),
+                                'm' => {
+                                    app.activate("layer:mask-paint");
+                                    None
+                                }
+                                'd' => {
+                                    app.activate("dynamics");
+                                    None
+                                }
+                                _ => None,
+                            };
+                            if let Some(tool) = tool {
+                                app.tool = tool;
+                                app.status = if tool == Tool::Text {
+                                    "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                                    .into()
+                                } else {
+                                    format!("{} tool.", tool.label())
+                                };
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 dirty = true;
             }
@@ -3325,6 +4070,66 @@ mod gui_wiring_tests {
         assert_eq!(app.text_size, TEXT_SIZE_MAX);
         app.activate("text-bold");
         assert!(app.text_bold);
+    }
+
+    #[test]
+    fn font_picker_select_confirm_cancel_and_commit() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        // Inject an embedded-only catalog so the test never
+        // scans the host's font directories.
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        assert_eq!(app.text_family_label(), "UI font");
+
+        // Open via the same hit id the font button pushes,
+        // select the only family, confirm with Use font.
+        app.activate("font-open");
+        assert!(app.font_picker_open);
+        assert!(app.status.contains("1 families"), "{}", app.status);
+        app.activate("font:0");
+        assert_eq!(app.font_picker.selected, 0);
+        app.activate("font-use");
+        assert!(!app.font_picker_open);
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_some(), "chosen face cached for commit");
+        assert!(app.status.contains(&embedded), "{}", app.status);
+
+        // The choice persists across entries/tool switches
+        // and commit rasterizes in the chosen face.
+        app.tool = Tool::Text;
+        app.pointer_down(Point::new(60.0, 60.0));
+        app.text_entry.as_mut().unwrap().insert("Crabby");
+        assert_eq!(
+            app.text_entry.as_ref().unwrap().family,
+            embedded,
+            "entry carries the chosen family"
+        );
+        app.text_size = 48.0;
+        app.color = 0xff10_243e;
+        assert!(app.commit_text_entry());
+        assert!(app.status.contains(&embedded), "{}", app.status);
+        let ink = app
+            .canvas
+            .pixels
+            .iter()
+            .filter(|px| **px == 0xff10_243e)
+            .count();
+        assert!(ink > 200, "committed ink in chosen face: {ink}");
+
+        // Cancel leaves the confirmed choice untouched, and
+        // the modal picker swallows canvas clicks.
+        app.activate("font-open");
+        assert!(app.font_picker_open);
+        app.pointer_down(Point::new(200.0, 200.0));
+        assert!(app.text_entry.is_none(), "modal click must not start entry");
+        app.activate("font-cancel");
+        assert!(!app.font_picker_open);
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.status.contains("unchanged"), "{}", app.status);
     }
 
     #[test]

@@ -31,13 +31,22 @@ Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
 and `.crabbypaint` projects (detected by magic) with layers,
 masks, opacity and blend modes intact. The path field in the
 toolbar is used by Open / Save PNG / Save BMP / Save Project.
+Text tool: click the canvas and type (Enter = new line,
+Ctrl+Enter commits into the active layer, Esc cancels);
+the font button opens a picker over the system family
+catalog (search, arrow keys, live preview rasterized in
+the chosen face, Use font to apply).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, `[`/`]` brush size,
 D brush dynamics panel, M mask paint cycle, P/B/A/E/G/S/L/R/O/I
 tool shortcuts.
 
 ## Honest limits
 
-- No text tool; adjustments apply destructively to the active
+- Committed text is pixels, not an editable text layer;
+  bold is synthetic, there is no IME composition, and
+  colour-bitmap families are omitted from the font picker
+  (they rasterize empty). The chosen family persists for
+  the session only. Adjustments apply destructively to the active
   layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
