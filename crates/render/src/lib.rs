@@ -15,6 +15,7 @@ pub mod jpeg;
 pub mod painter;
 pub mod pdf;
 pub mod scene;
+pub mod svg;
 pub mod webp;
 
 pub use framebuffer::Framebuffer;
@@ -22,3 +23,4 @@ pub use image::{decode_image, Image, ImageError};
 pub use painter::Painter;
 pub use pdf::{is_pdf, render_pdf_first_page, PdfDocument};
 pub use scene::{Scene, SceneStats};
+pub use svg::{decode_svg, is_svg};

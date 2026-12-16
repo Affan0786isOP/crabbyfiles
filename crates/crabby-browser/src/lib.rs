@@ -28,8 +28,9 @@
 //! session and theme atomically.
 //!
 //! Honest limits (labeled in the UI): JS is a subset, not a full
-//! engine (see `js` module docs); fonts are not fetched, SVG
-//! images are not decoded, no floats/positioning/transforms,
+//! engine (see `js` module docs); webfonts are parsed but not
+//! fetched yet (`webfonts`, WEBFONTS.md), SVG images decode in
+//! the render crate's subset, no floats/positioning/transforms,
 //! flex/grid are subsets, synchronous fetch.
 //! See README.md and `engine` module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
@@ -43,10 +44,12 @@ pub mod js;
 pub mod library;
 pub mod netstate;
 pub mod profile;
+pub mod regex;
 pub use crabby_suite_ui::png;
 pub mod session;
 pub mod tools;
 pub mod url;
+pub mod webfonts;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,

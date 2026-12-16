@@ -17,7 +17,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -502,6 +502,8 @@ struct LoadedPage {
 const DEMO_PAGE_HTML: &str = include_str!("../tests/fixtures/article.html");
 const DEMO_PAGE_URL: &str = "https://example.com/news/tide.html";
 const JS_DEMO_HTML: &str = include_str!("../tests/fixtures/js.html");
+const JS2_DEMO_HTML: &str = include_str!("../tests/fixtures/js2.html");
+const JS2_DEMO_URL: &str = "https://example.com/js2-demo.html";
 const LAYOUT_DEMO_HTML: &str = include_str!("../tests/fixtures/layout.html");
 const LAYOUT_DEMO_URL: &str = "https://example.com/layout.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -745,6 +747,11 @@ impl App {
     /// heading/list/status only exist after the script runs.
     fn load_js_demo_page(&mut self) {
         self.load_fixture_page(JS_DEMO_HTML, JS_DEMO_URL);
+    }
+
+    /// Classes/modules/regex/async + SVG fixture (--page js2).
+    fn load_js2_demo_page(&mut self) {
+        self.load_fixture_page(JS2_DEMO_HTML, JS2_DEMO_URL);
     }
 
     /// Flex/grid/images/widgets fixture for screenshot QA.
@@ -3116,11 +3123,11 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         "fallback, history, bookmarks with HTML import/export, downloads list,",
         "find-in-page, reader mode, privacy settings, three themes -- and a",
         "minimal pure-Rust HTML/CSS engine slice: file, data, http and https",
-        "pages render with clickable links, external CSS, gzip decoding and",
-        "a JavaScript subset interpreter; limits are labeled in-page.",
+        "pages render with clickable links, external CSS, gzip decoding,",
+        "images (incl. SVG) and a JS subset with classes/modules/regex/async;",
         "",
-        "Not yet: full JavaScript, images/fonts, flex/grid layout, form",
-        "submission, cookies or a page cache.",
+        "Not yet: a full JavaScript engine, webfont fetching, floats or",
+        "positioning, and heavy JS sites may render partially.",
     ];
     let mut ly = rect.y() + 232.0;
     for line in lines {
@@ -3500,7 +3507,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|about|menu|find|clear|reader]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -3559,6 +3566,7 @@ fn apply_page(app: &mut App, page: &str) {
         "about" => app.navigate_input(InternalPage::About.url()),
         "web" | "engine" => app.load_demo_page(),
         "js" => app.load_js_demo_page(),
+        "js2" => app.load_js2_demo_page(),
         "layout" => app.load_layout_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {

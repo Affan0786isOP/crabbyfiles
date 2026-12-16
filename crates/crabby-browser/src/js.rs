@@ -17,10 +17,20 @@
 //! against the parsed DOM; one script failing does not stop the
 //! next, matching browser behavior.
 //!
+//! Second slice: classes (constructor/methods/statics/fields/
+//! getters/setters, `extends` + `super`), ES modules
+//! (`type=module`, import/export, dynamic `import()`), a real
+//! regex engine ([`crate::regex`]: literals, `RegExp`,
+//! `test`/`exec`, string `match`/`replace`/`split`/`search`),
+//! and `async`/`await` over the synchronous promise/timer drain.
+//!
 //! Honest limits, labeled in the page banner via
 //! [`ScriptReport`]: this is not a spec-complete engine. No
-//! classes, modules (`type=module` is skipped), regex literals,
-//! generators, `async`/`await`, proxies, symbols, BigInt, or JIT.
+//! generators, proxies, symbols, BigInt, destructuring, private
+//! `#fields`, lookahead/named regex groups, live module bindings,
+//! import maps, or JIT. `await` pumps microtasks/timers until the
+//! promise settles; a promise that never settles in that drain is
+//! a labeled error, not a suspended continuation.
 //! `let`/`const` are function-scoped like `var` (no TDZ/block
 //! scope). Scripts run after the full document is parsed, not
 //! incrementally during parsing, so a head script can see body
@@ -75,6 +85,39 @@ pub enum Value {
     Window,
     Location,
     Promise(Rc<RefCell<PromiseState>>),
+    RegExp(Rc<RegExpValue>),
+    Class(Rc<ClassDef>),
+}
+
+pub struct RegExpValue {
+    pub regex: crate::regex::Regex,
+    pub last_index: RefCell<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberKind {
+    Method,
+    Get,
+    Set,
+}
+
+pub struct ClassMember {
+    pub name: String,
+    pub kind: MemberKind,
+    pub func: Rc<Func>,
+}
+
+pub struct ClassDef {
+    pub name: String,
+    pub ctor: Option<Rc<Func>>,
+    pub methods: Vec<ClassMember>,
+    pub statics: Vec<ClassMember>,
+    /// Instance fields in declaration order (name, initializer).
+    pub fields: Vec<(String, Option<Expr>)>,
+    /// Static fields, evaluated once at class definition.
+    pub static_fields: RefCell<Vec<(String, Value)>>,
+    pub super_class: Option<Value>,
+    pub env: EnvRef,
 }
 
 pub struct NativeFn {
@@ -89,6 +132,11 @@ pub struct Func {
     pub expr_body: Option<Rc<Expr>>,
     pub env: EnvRef,
     pub this_capture: Option<Value>,
+    pub is_async: bool,
+    /// Home class for methods/constructors (`super` resolution).
+    /// A shared cell because the class value only exists after
+    /// its methods are built.
+    pub home_class: Option<Rc<RefCell<Option<Value>>>>,
 }
 
 pub struct PromiseState {
@@ -125,11 +173,12 @@ impl Value {
             | Value::Document
             | Value::Window
             | Value::Location
+            | Value::RegExp(_)
             | Value::Promise(_) => "object",
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
             Value::Str(_) => "string",
-            Value::Func(_) | Value::Native(_) => "function",
+            Value::Func(_) | Value::Native(_) | Value::Class(_) => "function",
         }
     }
     pub fn truthy(&self) -> bool {
@@ -175,6 +224,14 @@ impl Value {
                 .collect::<Vec<_>>()
                 .join(","),
             Value::Object(_) | Value::Promise(_) => "[object Object]".into(),
+            Value::RegExp(re) => {
+                format!(
+                    "/{}/{}",
+                    re.regex.source,
+                    re.regex.flags.to_string_canonical()
+                )
+            }
+            Value::Class(class) => format!("class {} {{ [crabby code] }}", class.name),
             Value::Element(_) | Value::Detached(_) | Value::Style(_) | Value::ClassList(_) => {
                 "[object HTMLElement]".into()
             }
@@ -194,6 +251,8 @@ impl Value {
             (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
             (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
+            (Value::RegExp(a), Value::RegExp(b)) => Rc::ptr_eq(a, b),
+            (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
             (Value::Element(a), Value::Element(b)) => a == b,
             (Value::Detached(a), Value::Detached(b)) => a == b,
@@ -359,7 +418,37 @@ enum Tok {
     Str(String),
     Ident(String),
     Punct(String),
+    Regex(String, String),
     Eof,
+}
+
+/// Whether a `/` at this point starts a regex literal rather than
+/// division, from the previous token (the standard heuristic:
+/// regex is allowed where a value cannot precede it).
+fn regex_allowed(prev: Option<&Tok>) -> bool {
+    match prev {
+        None => true,
+        Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Regex(..)) => false,
+        Some(Tok::Ident(name)) => matches!(
+            name.as_str(),
+            "return"
+                | "typeof"
+                | "case"
+                | "in"
+                | "of"
+                | "instanceof"
+                | "new"
+                | "delete"
+                | "void"
+                | "throw"
+                | "else"
+                | "do"
+                | "await"
+                | "yield"
+        ),
+        Some(Tok::Punct(p)) => !matches!(p.as_str(), ")" | "]" | "++" | "--"),
+        Some(Tok::Eof) => true,
+    }
 }
 
 fn lex(source: &str) -> Result<Vec<Tok>, String> {
@@ -376,6 +465,61 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            continue;
+        }
+        if c == '/'
+            && chars.get(i + 1) != Some(&'/')
+            && chars.get(i + 1) != Some(&'*')
+            && chars.get(i + 1) != Some(&'=')
+            && regex_allowed(toks.last())
+        {
+            // Regex literal: /pattern/flags. Pattern may contain
+            // escapes and character classes (a `/` inside [...]
+            // does not terminate it).
+            i += 1;
+            let mut pattern = String::new();
+            let mut in_class = false;
+            loop {
+                let Some(&ch) = chars.get(i) else {
+                    return Err("unterminated regex literal".into());
+                };
+                if ch == '\n' {
+                    return Err("unterminated regex literal".into());
+                }
+                i += 1;
+                match ch {
+                    '\\' => {
+                        pattern.push(ch);
+                        if let Some(&escaped) = chars.get(i) {
+                            pattern.push(escaped);
+                            i += 1;
+                        }
+                    }
+                    '[' => {
+                        in_class = true;
+                        pattern.push(ch);
+                    }
+                    ']' => {
+                        in_class = false;
+                        pattern.push(ch);
+                    }
+                    '/' if !in_class => break,
+                    _ => pattern.push(ch),
+                }
+            }
+            if pattern.is_empty() {
+                return Err("empty regex literal (// is a comment)".into());
+            }
+            let mut flags = String::new();
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                flags.push(chars[i]);
+                i += 1;
+            }
+            // Validate now so a bad literal is a SyntaxError for
+            // the whole script, like a real engine.
+            crate::regex::Regex::compile(&pattern, &flags)
+                .map_err(|e| format!("invalid regex literal: {e}"))?;
+            toks.push(Tok::Regex(pattern, flags));
             continue;
         }
         if c == '/' && chars.get(i + 1) == Some(&'*') {
@@ -615,7 +759,19 @@ pub enum Expr {
         body: Rc<Vec<Stmt>>,
         expr_body: Option<Rc<Expr>>,
         arrow: bool,
+        is_async: bool,
     },
+    Regex(String, String),
+    Class(Box<ClassExpr>),
+    Await(Box<Expr>),
+    /// `super(args)` in a derived constructor.
+    SuperCall(Vec<Expr>),
+    /// `super.method` (member access on the home class's parent).
+    SuperMember(String),
+    /// Dynamic `import(specifier)`.
+    Import(Box<Expr>),
+    /// `import.meta` (object with `url`).
+    ImportMeta,
     Unary(String, Box<Expr>),
     Update {
         op: String,
@@ -637,6 +793,26 @@ pub enum Expr {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClassExpr {
+    pub name: String,
+    pub super_class: Option<Expr>,
+    pub ctor: Option<(Vec<String>, Rc<Vec<Stmt>>)>,
+    pub methods: Vec<ClassMemberExpr>,
+    pub statics: Vec<ClassMemberExpr>,
+    pub fields: Vec<(String, Option<Expr>)>,
+    pub static_fields: Vec<(String, Option<Expr>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassMemberExpr {
+    pub name: String,
+    pub kind: MemberKind,
+    pub params: Vec<String>,
+    pub body: Rc<Vec<Stmt>>,
+    pub is_async: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Empty,
     Expr(Expr),
@@ -645,6 +821,25 @@ pub enum Stmt {
         name: String,
         params: Vec<String>,
         body: Rc<Vec<Stmt>>,
+        is_async: bool,
+    },
+    ClassDecl {
+        name: String,
+        class: Box<ClassExpr>,
+    },
+    /// Module `import ... from 'spec'`; bindings are
+    /// (exported name or "default"/"*", local name).
+    Import {
+        specifier: String,
+        bindings: Vec<(String, String)>,
+    },
+    /// Module `export ...`; the inner statement (if any) runs
+    /// normally and (local, exported) pairs are recorded.
+    Export {
+        stmt: Option<Box<Stmt>>,
+        names: Vec<(String, String)>,
+        default_expr: Option<Expr>,
+        reexport: Option<String>,
     },
     Block(Vec<Stmt>),
     If {
@@ -731,6 +926,7 @@ const KEYWORDS: &[&str] = &[
     "static",
     "import",
     "export",
+    "super",
 ];
 
 impl Parser {
@@ -845,6 +1041,356 @@ impl Parser {
         Ok(decls)
     }
 
+    fn peek_at(&self, offset: usize) -> Option<&Tok> {
+        self.toks.get(self.pos + offset)
+    }
+    fn ident_at(&self, offset: usize, name: &str) -> bool {
+        matches!(self.peek_at(offset), Some(Tok::Ident(s)) if s == name)
+    }
+    fn punct_at(&self, offset: usize, punct: &str) -> bool {
+        matches!(self.peek_at(offset), Some(Tok::Punct(s)) if s == punct)
+    }
+
+    /// `class Name? (extends Expr)? { members }` -- the `class`
+    /// keyword is the current token.
+    fn parse_class_expr(&mut self) -> Result<ClassExpr, String> {
+        self.expect_ident()?; // class
+        let name = if matches!(self.peek(), Tok::Ident(n) if n != "extends") {
+            self.expect_ident()?
+        } else {
+            String::new()
+        };
+        let super_class = if self.eat_ident("extends") {
+            // Left-hand-side expression: parse_assign would eat a
+            // following `{` body as an object literal in cases
+            // like `extends mixin(Base) {}` only via call args,
+            // which parse_postfix handles.
+            Some(self.parse_unary()?)
+        } else {
+            None
+        };
+        self.expect_punct("{")?;
+        let mut class = ClassExpr {
+            name,
+            super_class,
+            ctor: None,
+            methods: Vec::new(),
+            statics: Vec::new(),
+            fields: Vec::new(),
+            static_fields: Vec::new(),
+        };
+        while !self.at_punct("}") {
+            if *self.peek() == Tok::Eof {
+                return Err("unterminated class body".into());
+            }
+            if self.eat_punct(";") {
+                continue;
+            }
+            let is_static =
+                self.at_ident("static") && !self.punct_at(1, "(") && !self.punct_at(1, "=");
+            if is_static {
+                self.next();
+                if self.at_punct("{") {
+                    return Err(
+                        "static initialization blocks are not in the Crabby JS subset".into(),
+                    );
+                }
+            }
+            let is_async =
+                self.at_ident("async") && !self.punct_at(1, "(") && !self.punct_at(1, "=");
+            if is_async {
+                self.next();
+            }
+            let mut kind = MemberKind::Method;
+            if (self.at_ident("get") || self.at_ident("set"))
+                && matches!(self.peek_at(1), Some(Tok::Ident(_)) | Some(Tok::Str(_)))
+                && self.punct_at(2, "(")
+            {
+                kind = if self.at_ident("get") {
+                    MemberKind::Get
+                } else {
+                    MemberKind::Set
+                };
+                self.next();
+            }
+            let member_name = match self.next() {
+                Tok::Ident(name) => name,
+                Tok::Str(name) => name,
+                Tok::Num(n) => format_js_number(n),
+                other => return Err(format!("bad class member name {other:?}")),
+            };
+            if self.at_punct("(") {
+                let params = self.parse_params()?;
+                let body = Rc::new(self.parse_block_stmts()?);
+                if member_name == "constructor" && !is_static {
+                    if class.ctor.is_some() {
+                        return Err("duplicate constructor in class".into());
+                    }
+                    class.ctor = Some((params, body));
+                } else {
+                    let member = ClassMemberExpr {
+                        name: member_name,
+                        kind,
+                        params,
+                        body,
+                        is_async,
+                    };
+                    if is_static {
+                        class.statics.push(member);
+                    } else {
+                        class.methods.push(member);
+                    }
+                }
+            } else {
+                // Field: `name (= initializer)? ;?`
+                if kind != MemberKind::Method || is_async {
+                    return Err("get/set/async class fields are not valid".into());
+                }
+                let init = if self.eat_punct("=") {
+                    Some(self.parse_assign()?)
+                } else {
+                    None
+                };
+                self.semi();
+                if is_static {
+                    class.static_fields.push((member_name, init));
+                } else {
+                    class.fields.push((member_name, init));
+                }
+            }
+        }
+        self.expect_punct("}")?;
+        Ok(class)
+    }
+
+    fn parse_import_stmt(&mut self) -> Result<Stmt, String> {
+        self.expect_ident()?; // import
+        if let Tok::Str(specifier) = self.peek().clone() {
+            self.next();
+            self.semi();
+            return Ok(Stmt::Import {
+                specifier,
+                bindings: Vec::new(),
+            });
+        }
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let parse_named =
+            |parser: &mut Parser, bindings: &mut Vec<(String, String)>| -> Result<(), String> {
+                parser.expect_punct("{")?;
+                while !parser.at_punct("}") {
+                    let imported = parser.expect_ident()?;
+                    let local = if parser.eat_ident("as") {
+                        parser.expect_ident()?
+                    } else {
+                        imported.clone()
+                    };
+                    bindings.push((imported, local));
+                    if !parser.eat_punct(",") {
+                        break;
+                    }
+                }
+                parser.expect_punct("}")?;
+                Ok(())
+            };
+        if self.at_punct("{") {
+            parse_named(self, &mut bindings)?;
+        } else if self.eat_punct("*") {
+            if !self.eat_ident("as") {
+                return Err("expected 'as' in namespace import".into());
+            }
+            let local = self.expect_ident()?;
+            bindings.push(("*".into(), local));
+        } else {
+            let local = self.expect_ident()?;
+            bindings.push(("default".into(), local));
+            if self.eat_punct(",") {
+                if self.at_punct("{") {
+                    parse_named(self, &mut bindings)?;
+                } else if self.eat_punct("*") {
+                    if !self.eat_ident("as") {
+                        return Err("expected 'as' in namespace import".into());
+                    }
+                    let local = self.expect_ident()?;
+                    bindings.push(("*".into(), local));
+                } else {
+                    return Err("bad import clause".into());
+                }
+            }
+        }
+        if !self.eat_ident("from") {
+            return Err("expected 'from' in import declaration".into());
+        }
+        let specifier = match self.next() {
+            Tok::Str(spec) => spec,
+            other => return Err(format!("expected module specifier string, found {other:?}")),
+        };
+        self.semi();
+        Ok(Stmt::Import {
+            specifier,
+            bindings,
+        })
+    }
+
+    fn parse_export_stmt(&mut self) -> Result<Stmt, String> {
+        self.expect_ident()?; // export
+        if self.eat_ident("default") {
+            if self.at_ident("class") {
+                let mut class = self.parse_class_expr()?;
+                if class.name.is_empty() {
+                    class.name = "__default".into();
+                }
+                let name = class.name.clone();
+                return Ok(Stmt::Export {
+                    stmt: Some(Box::new(Stmt::ClassDecl {
+                        name: name.clone(),
+                        class: Box::new(class),
+                    })),
+                    names: vec![(name, "default".into())],
+                    default_expr: None,
+                    reexport: None,
+                });
+            }
+            let is_async = self.at_ident("async") && self.ident_at(1, "function");
+            if is_async {
+                self.next();
+            }
+            if self.eat_ident("function") {
+                let name = if matches!(self.peek(), Tok::Ident(_)) {
+                    self.expect_ident()?
+                } else {
+                    "__default".into()
+                };
+                let params = self.parse_params()?;
+                let body = Rc::new(self.parse_block_stmts()?);
+                return Ok(Stmt::Export {
+                    stmt: Some(Box::new(Stmt::FuncDecl {
+                        name: name.clone(),
+                        params,
+                        body,
+                        is_async,
+                    })),
+                    names: vec![(name, "default".into())],
+                    default_expr: None,
+                    reexport: None,
+                });
+            }
+            let expr = self.parse_assign()?;
+            self.semi();
+            return Ok(Stmt::Export {
+                stmt: None,
+                names: Vec::new(),
+                default_expr: Some(expr),
+                reexport: None,
+            });
+        }
+        if self.eat_punct("*") {
+            // export * from 'spec' / export * as ns from 'spec'
+            let mut names = vec![("*".to_string(), "*".to_string())];
+            if self.eat_ident("as") {
+                let ns = self.expect_ident()?;
+                names = vec![("*".to_string(), ns)];
+            }
+            if !self.eat_ident("from") {
+                return Err("expected 'from' in export *".into());
+            }
+            let specifier = match self.next() {
+                Tok::Str(spec) => spec,
+                other => return Err(format!("expected module specifier, found {other:?}")),
+            };
+            self.semi();
+            return Ok(Stmt::Export {
+                stmt: None,
+                names,
+                default_expr: None,
+                reexport: Some(specifier),
+            });
+        }
+        if self.at_punct("{") {
+            self.next();
+            let mut names = Vec::new();
+            while !self.at_punct("}") {
+                let local = self.expect_ident()?;
+                let exported = if self.eat_ident("as") {
+                    self.expect_ident()?
+                } else {
+                    local.clone()
+                };
+                names.push((local, exported));
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("}")?;
+            let reexport = if self.eat_ident("from") {
+                match self.next() {
+                    Tok::Str(spec) => Some(spec),
+                    other => return Err(format!("expected module specifier, found {other:?}")),
+                }
+            } else {
+                None
+            };
+            self.semi();
+            return Ok(Stmt::Export {
+                stmt: None,
+                names,
+                default_expr: None,
+                reexport,
+            });
+        }
+        if self.at_ident("var") || self.at_ident("let") || self.at_ident("const") {
+            self.next();
+            let decls = self.parse_decl_list()?;
+            self.semi();
+            let names = decls
+                .iter()
+                .map(|(name, _)| (name.clone(), name.clone()))
+                .collect();
+            return Ok(Stmt::Export {
+                stmt: Some(Box::new(Stmt::Decl(decls))),
+                names,
+                default_expr: None,
+                reexport: None,
+            });
+        }
+        let is_async = self.at_ident("async") && self.ident_at(1, "function");
+        if is_async {
+            self.next();
+        }
+        if self.eat_ident("function") {
+            let name = self.expect_ident()?;
+            let params = self.parse_params()?;
+            let body = Rc::new(self.parse_block_stmts()?);
+            return Ok(Stmt::Export {
+                stmt: Some(Box::new(Stmt::FuncDecl {
+                    name: name.clone(),
+                    params,
+                    body,
+                    is_async,
+                })),
+                names: vec![(name.clone(), name)],
+                default_expr: None,
+                reexport: None,
+            });
+        }
+        if self.at_ident("class") {
+            let class = self.parse_class_expr()?;
+            if class.name.is_empty() {
+                return Err("exported class needs a name".into());
+            }
+            let name = class.name.clone();
+            return Ok(Stmt::Export {
+                stmt: Some(Box::new(Stmt::ClassDecl {
+                    name: name.clone(),
+                    class: Box::new(class),
+                })),
+                names: vec![(name.clone(), name)],
+                default_expr: None,
+                reexport: None,
+            });
+        }
+        Err("unsupported export form in the Crabby JS subset".into())
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
@@ -858,11 +1404,46 @@ impl Parser {
             self.semi();
             return Ok(Stmt::Decl(decls));
         }
+        if self.at_ident("async") && self.ident_at(1, "function") {
+            self.next();
+            self.next();
+            let name = self.expect_ident()?;
+            let params = self.parse_params()?;
+            let body = Rc::new(self.parse_block_stmts()?);
+            return Ok(Stmt::FuncDecl {
+                name,
+                params,
+                body,
+                is_async: true,
+            });
+        }
         if self.eat_ident("function") {
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
             let body = Rc::new(self.parse_block_stmts()?);
-            return Ok(Stmt::FuncDecl { name, params, body });
+            return Ok(Stmt::FuncDecl {
+                name,
+                params,
+                body,
+                is_async: false,
+            });
+        }
+        if self.at_ident("class") {
+            let class = self.parse_class_expr()?;
+            if class.name.is_empty() {
+                return Err("class declaration needs a name".into());
+            }
+            let name = class.name.clone();
+            return Ok(Stmt::ClassDecl {
+                name,
+                class: Box::new(class),
+            });
+        }
+        if self.at_ident("import") && !self.punct_at(1, "(") && !self.punct_at(1, ".") {
+            return self.parse_import_stmt();
+        }
+        if self.at_ident("export") {
+            return self.parse_export_stmt();
         }
         if self.eat_ident("if") {
             self.expect_punct("(")?;
@@ -1034,9 +1615,6 @@ impl Parser {
             self.semi();
             return Ok(Stmt::Continue);
         }
-        if self.at_ident("class") || self.at_ident("import") || self.at_ident("export") {
-            return Err("classes/modules are not in the Crabby JS subset".into());
-        }
         let expr = self.parse_expr()?;
         self.semi();
         Ok(Stmt::Expr(expr))
@@ -1053,6 +1631,28 @@ impl Parser {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
+        // Async arrow functions: async ident => ... /
+        // async (params) => ... (`async` alone stays an ident).
+        if self.at_ident("async") {
+            if let Some(Tok::Ident(name)) = self.peek_at(1).cloned() {
+                if !KEYWORDS.contains(&name.as_str()) && self.punct_at(2, "=>") {
+                    self.next();
+                    self.next();
+                    self.next();
+                    return self.parse_arrow_body(vec![name], true);
+                }
+            }
+            if self.punct_at(1, "(") {
+                let save = self.pos;
+                self.next();
+                if let Ok(params) = self.parse_params() {
+                    if self.eat_punct("=>") {
+                        return self.parse_arrow_body(params, true);
+                    }
+                }
+                self.pos = save;
+            }
+        }
         // Arrow functions: ident => ... or (params) => ...
         if let Tok::Ident(name) = self.peek().clone() {
             if !KEYWORDS.contains(&name.as_str())
@@ -1060,14 +1660,14 @@ impl Parser {
             {
                 self.next();
                 self.next();
-                return self.parse_arrow_body(vec![name]);
+                return self.parse_arrow_body(vec![name], false);
             }
         }
         if self.at_punct("(") {
             let save = self.pos;
             if let Ok(params) = self.parse_params() {
                 if self.eat_punct("=>") {
-                    return self.parse_arrow_body(params);
+                    return self.parse_arrow_body(params, false);
                 }
             }
             self.pos = save;
@@ -1087,7 +1687,7 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_arrow_body(&mut self, params: Vec<String>) -> Result<Expr, String> {
+    fn parse_arrow_body(&mut self, params: Vec<String>, is_async: bool) -> Result<Expr, String> {
         if self.at_punct("{") {
             let body = Rc::new(self.parse_block_stmts()?);
             Ok(Expr::Func {
@@ -1096,6 +1696,7 @@ impl Parser {
                 body,
                 expr_body: None,
                 arrow: true,
+                is_async,
             })
         } else {
             let expr = self.parse_assign()?;
@@ -1105,6 +1706,7 @@ impl Parser {
                 body: Rc::new(Vec::new()),
                 expr_body: Some(Rc::new(expr)),
                 arrow: true,
+                is_async,
             })
         }
     }
@@ -1182,6 +1784,11 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.at_ident("await") {
+            self.next();
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Await(Box::new(inner)));
+        }
         for op in ["!", "-", "+", "~"] {
             if self.at_punct(op) {
                 self.next();
@@ -1228,7 +1835,9 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            return Ok(Expr::New(Box::new(callee), args));
+            // `new Point(3, 4).dist()` -- member/call suffixes
+            // bind to the constructed object.
+            return self.apply_postfix(Expr::New(Box::new(callee), args));
         }
         self.parse_postfix()
     }
@@ -1253,7 +1862,11 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.apply_postfix(expr)
+    }
+
+    fn apply_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
         loop {
             if self.eat_punct(".") || self.eat_punct("?.") {
                 let name = self.expect_ident()?;
@@ -1283,9 +1896,32 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        if self.at_ident("class") {
+            return Ok(Expr::Class(Box::new(self.parse_class_expr()?)));
+        }
+        if self.at_ident("async") && self.ident_at(1, "function") {
+            self.next();
+            self.next();
+            let fname = if matches!(self.peek(), Tok::Ident(_)) {
+                self.expect_ident()?
+            } else {
+                String::new()
+            };
+            let params = self.parse_params()?;
+            let body = Rc::new(self.parse_block_stmts()?);
+            return Ok(Expr::Func {
+                name: fname,
+                params,
+                body,
+                expr_body: None,
+                arrow: false,
+                is_async: true,
+            });
+        }
         match self.next() {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Regex(pattern, flags) => Ok(Expr::Regex(pattern, flags)),
             Tok::Ident(name) => match name.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
@@ -1306,9 +1942,37 @@ impl Parser {
                         body,
                         expr_body: None,
                         arrow: false,
+                        is_async: false,
                     })
                 }
-                "class" | "async" => Err("classes/async are not in the Crabby JS subset".into()),
+                "super" => {
+                    if self.at_punct("(") {
+                        let args = self.parse_args()?;
+                        Ok(Expr::SuperCall(args))
+                    } else if self.eat_punct(".") {
+                        let member = self.expect_ident()?;
+                        Ok(Expr::SuperMember(member))
+                    } else {
+                        Err("expected super(...) or super.method".into())
+                    }
+                }
+                "import" => {
+                    if self.at_punct("(") {
+                        self.next();
+                        let specifier = self.parse_assign()?;
+                        self.expect_punct(")")?;
+                        Ok(Expr::Import(Box::new(specifier)))
+                    } else if self.eat_punct(".") {
+                        let meta = self.expect_ident()?;
+                        if meta == "meta" {
+                            Ok(Expr::ImportMeta)
+                        } else {
+                            Err(format!("import.{meta} is not in the Crabby JS subset"))
+                        }
+                    } else {
+                        Err("import declaration is only valid at module top level".into())
+                    }
+                }
                 _ => Ok(Expr::Ident(name)),
             },
             Tok::Punct(p) if p == "(" => {
@@ -1336,6 +2000,29 @@ impl Parser {
                 let mut pairs = Vec::new();
                 while !self.at_punct("}") {
                     self.eat_punct("...");
+                    // { async name() {} }, { get name() {} },
+                    // { set name(v) {} } -- getters/setters are
+                    // stored under __crabby_get_/set_ keys and
+                    // invoked by get_prop/set_prop.
+                    let mut prefix = "";
+                    let mut is_async = false;
+                    if self.at_ident("async")
+                        && matches!(self.peek_at(1), Some(Tok::Ident(_)) | Some(Tok::Str(_)))
+                        && self.punct_at(2, "(")
+                    {
+                        is_async = true;
+                        self.next();
+                    } else if (self.at_ident("get") || self.at_ident("set"))
+                        && matches!(self.peek_at(1), Some(Tok::Ident(_)) | Some(Tok::Str(_)))
+                        && self.punct_at(2, "(")
+                    {
+                        prefix = if self.at_ident("get") {
+                            "__crabby_get_"
+                        } else {
+                            "__crabby_set_"
+                        };
+                        self.next();
+                    }
                     let key = match self.next() {
                         Tok::Ident(name) => name,
                         Tok::Str(s) => s,
@@ -1347,13 +2034,14 @@ impl Parser {
                         let params = self.parse_params()?;
                         let body = Rc::new(self.parse_block_stmts()?);
                         pairs.push((
-                            key.clone(),
+                            format!("{prefix}{key}"),
                             Expr::Func {
                                 name: key,
                                 params,
                                 body,
                                 expr_body: None,
                                 arrow: false,
+                                is_async,
                             },
                         ));
                     } else if self.eat_punct(":") {
@@ -1403,6 +2091,12 @@ pub struct Interp<'d> {
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
     rng_state: u64,
+    /// Home class of the currently executing function, if any.
+    home_stack: Vec<Option<Value>>,
+    /// Module namespace cache by resolved URL (cycle-safe:
+    /// inserted before the module body runs).
+    modules: HashMap<String, Value>,
+    current_module_url: Option<String>,
 }
 
 impl<'d> Interp<'d> {
@@ -1421,6 +2115,9 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
+            home_stack: Vec::new(),
+            modules: HashMap::new(),
+            current_module_url: None,
         };
         interp.install_globals();
         interp
@@ -1497,6 +2194,59 @@ impl<'d> Interp<'d> {
         errors
     }
 
+    /// Drain microtasks then timers, one round. Returns whether
+    /// anything ran. Shared by load finishing and `await`.
+    fn drain_round(&mut self, errors: &mut Vec<String>) -> bool {
+        let mut progressed = false;
+        while !self.microtasks.is_empty() {
+            progressed = true;
+            let task = self.microtasks.remove(0);
+            self.run_microtask(task);
+        }
+        if !self.timers.is_empty() {
+            progressed = true;
+            let timers = std::mem::take(&mut self.timers);
+            for timer in timers {
+                if let Err(Flow::Throw(value)) = self.call_value(&timer, Value::Window, &[]) {
+                    errors.push(format!("timer: {}", describe_thrown(&value)));
+                }
+            }
+        }
+        progressed
+    }
+
+    /// `await` in the synchronous subset: settled promises and
+    /// plain values unwrap immediately; a pending promise pumps
+    /// the microtask/timer drain until it settles (this covers
+    /// `await fetch(...)`, already settled, and
+    /// `await new Promise(r => setTimeout(r))`). A promise that
+    /// still has not settled when the drain runs dry is a labeled
+    /// error -- the tree-walker has no suspended continuation to
+    /// resume later.
+    fn await_value(&mut self, value: Value) -> JsResult<Value> {
+        let Value::Promise(state) = value else {
+            return Ok(value);
+        };
+        for _ in 0..1000 {
+            if let Some(settled) = state.borrow().settled.clone() {
+                return settled.map_err(Flow::Throw);
+            }
+            self.tick()?;
+            let mut errors = Vec::new();
+            if !self.drain_round(&mut errors) {
+                break;
+            }
+        }
+        let settled = state.borrow().settled.clone();
+        match settled {
+            Some(settled) => settled.map_err(Flow::Throw),
+            None => Err(throw_error(
+                "TypeError",
+                "awaited promise did not settle in the Crabby JS subset drain".into(),
+            )),
+        }
+    }
+
     fn run_microtask(&mut self, task: Microtask) {
         let result = match (&task.callback, &task.arg) {
             (Some(cb), Ok(value)) | (Some(cb), Err(value)) => {
@@ -1538,7 +2288,12 @@ impl<'d> Interp<'d> {
                 }
                 Ok(())
             }
-            Stmt::FuncDecl { name, params, body } => {
+            Stmt::FuncDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } => {
                 let func = Value::Func(Rc::new(Func {
                     name: name.clone(),
                     params: params.clone(),
@@ -1546,10 +2301,25 @@ impl<'d> Interp<'d> {
                     expr_body: None,
                     env: env.clone(),
                     this_capture: None,
+                    is_async: *is_async,
+                    home_class: None,
                 }));
                 env.declare(name, func);
                 Ok(())
             }
+            Stmt::ClassDecl { name, class } => {
+                let value = self.eval_class(class, env)?;
+                env.declare(name, value);
+                Ok(())
+            }
+            Stmt::Import { .. } => Err(throw_error(
+                "SyntaxError",
+                "import declarations require a module script (type=module)".into(),
+            )),
+            Stmt::Export { .. } => Err(throw_error(
+                "SyntaxError",
+                "export declarations require a module script (type=module)".into(),
+            )),
             Stmt::Block(stmts) => self.exec_stmts(stmts, env),
             Stmt::If {
                 cond,
@@ -1764,6 +2534,7 @@ impl<'d> Interp<'d> {
                 body,
                 expr_body,
                 arrow,
+                is_async,
             } => Ok(Value::Func(Rc::new(Func {
                 name: name.clone(),
                 params: params.clone(),
@@ -1775,7 +2546,52 @@ impl<'d> Interp<'d> {
                 } else {
                     None
                 },
+                is_async: *is_async,
+                home_class: None,
             }))),
+            Expr::Regex(pattern, flags) => {
+                let regex = crate::regex::Regex::compile(pattern, flags)
+                    .map_err(|e| throw_error("SyntaxError", e))?;
+                Ok(Value::RegExp(Rc::new(RegExpValue {
+                    regex,
+                    last_index: RefCell::new(0.0),
+                })))
+            }
+            Expr::Class(class) => self.eval_class(class, env),
+            Expr::Await(inner) => {
+                let value = self.eval(inner, env)?;
+                self.await_value(value)
+            }
+            Expr::SuperCall(arg_exprs) => {
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for arg in arg_exprs {
+                    args.push(self.eval(arg, env)?);
+                }
+                self.super_construct(&args)
+            }
+            Expr::SuperMember(name) => self.super_member(name),
+            Expr::Import(specifier) => {
+                let specifier = self.eval(specifier, env)?.to_js_string();
+                let referrer = self
+                    .current_module_url
+                    .clone()
+                    .unwrap_or_else(|| self.doc.base_url.clone());
+                Ok(match self.load_module(&specifier, &referrer) {
+                    Ok(namespace) => resolved_promise(namespace),
+                    Err(error) => rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        ("message".into(), Value::Str(error)),
+                    ])),
+                })
+            }
+            Expr::ImportMeta => Ok(Value::obj(vec![(
+                "url".into(),
+                Value::Str(
+                    self.current_module_url
+                        .clone()
+                        .unwrap_or_else(|| self.doc.source_url.clone()),
+                ),
+            )])),
             Expr::Unary(op, inner) => self.eval_unary(op, inner, env),
             Expr::Update { op, prefix, target } => {
                 let current = self.eval(target, env)?.to_number();
@@ -1849,6 +2665,11 @@ impl<'d> Interp<'d> {
             }
             Expr::Call(callee, arg_exprs) => {
                 let (callee_value, this) = match &**callee {
+                    Expr::SuperMember(name) => {
+                        let method = self.super_member(name)?;
+                        let this = self.this_stack.last().cloned().unwrap_or(Value::Window);
+                        (method, this)
+                    }
                     Expr::Member(object, name) => {
                         let object = self.eval(object, env)?;
                         let method = self.get_prop(&object, name)?;
@@ -2023,15 +2844,27 @@ impl<'d> Interp<'d> {
                     env.declare(param, args.get(i).cloned().unwrap_or(Value::Undefined));
                 }
                 env.declare("arguments", Value::arr(args.to_vec()));
-                if !func.name.is_empty() {
+                if !func.name.is_empty() && func.home_class.is_none() {
+                    // Named function self-reference. Class
+                    // methods/constructors skip this: their name
+                    // must not shadow the class binding in the
+                    // class scope (F.count inside F's constructor).
                     env.declare(&func.name, Value::Func(func.clone()));
                 }
                 hoist(&func.body, &env);
                 let this = func.this_capture.clone().unwrap_or(this);
                 self.this_stack.push(this);
+                self.home_stack.push(
+                    func.home_class
+                        .as_ref()
+                        .and_then(|cell| cell.borrow().clone()),
+                );
                 self.depth += 1;
                 let result = if let Some(expr) = &func.expr_body {
-                    self.eval(expr, &env)
+                    match self.eval(expr, &env) {
+                        Ok(value) => Ok(value),
+                        Err(flow) => Err(flow),
+                    }
                 } else {
                     match self.exec_stmts(&func.body, &env) {
                         Ok(()) => Ok(Value::Undefined),
@@ -2041,8 +2874,24 @@ impl<'d> Interp<'d> {
                 };
                 self.depth -= 1;
                 self.this_stack.pop();
-                result
+                self.home_stack.pop();
+                if func.is_async {
+                    // Async functions always return a promise;
+                    // a throw becomes a rejection. The body ran
+                    // synchronously (await pumps the drain).
+                    Ok(match result {
+                        Ok(value) => resolved_promise(value),
+                        Err(Flow::Throw(thrown)) => rejected_promise(thrown),
+                        Err(flow) => return Err(flow),
+                    })
+                } else {
+                    result
+                }
             }
+            Value::Class(class) => Err(type_error(format!(
+                "Class constructor {} cannot be invoked without 'new'",
+                class.name
+            ))),
             Value::Native(native) => {
                 let call = native.call.clone();
                 call(self, this, args)
@@ -2067,10 +2916,13 @@ impl<'d> Interp<'d> {
     }
 
     fn construct(&mut self, callee: &Value, args: &[Value]) -> JsResult<Value> {
+        if let Value::Class(class) = callee {
+            return self.construct_class(&class.clone(), args);
+        }
         let Some(name) = ctor_name(callee) else {
             // `new SomeFunction()` in the subset: call it and use
             // its return value (or a fresh object).
-            let fresh = Value::obj(Vec::new());
+            let fresh = Value::obj(vec![("__crabby_ctor_fn".into(), callee.clone())]);
             let returned = self.call_value(callee, fresh.clone(), args)?;
             return Ok(match returned {
                 Value::Object(_) | Value::Array(_) => returned,
@@ -2134,20 +2986,28 @@ impl<'d> Interp<'d> {
                 date_object(millis)
             }
             "RegExp" => {
-                // Labeled subset stub: literal substring matching
-                // only (no regex engine yet); see module docs.
-                let pattern = arg0.to_js_string();
-                let test_pattern = pattern.clone();
-                Value::obj(vec![
-                    ("source".into(), Value::Str(pattern)),
-                    (
-                        "test".into(),
-                        Value::native("test", move |_interp, _this, args| {
-                            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-                            Ok(Value::Bool(text.contains(&test_pattern)))
-                        }),
+                // Real engine: see crate::regex.
+                let (pattern, flags) = match &arg0 {
+                    Value::RegExp(existing) => (
+                        existing.regex.source.clone(),
+                        args.get(1)
+                            .map(|v| v.to_js_string())
+                            .unwrap_or_else(|| existing.regex.flags.to_string_canonical()),
                     ),
-                ])
+                    _ => (
+                        match &arg0 {
+                            Value::Undefined => String::new(),
+                            other => other.to_js_string(),
+                        },
+                        args.get(1).map(|v| v.to_js_string()).unwrap_or_default(),
+                    ),
+                };
+                let regex = crate::regex::Regex::compile(&pattern, &flags)
+                    .map_err(|e| throw_error("SyntaxError", e))?;
+                Value::RegExp(Rc::new(RegExpValue {
+                    regex,
+                    last_index: RefCell::new(0.0),
+                }))
             }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 Value::obj(vec![
@@ -2171,7 +3031,29 @@ fn ctor_name(value: &Value) -> Option<String> {
 }
 
 fn instanceof(left: &Value, right: &Value) -> bool {
+    if let Value::Class(target) = right {
+        let mut current = instance_class(left);
+        while let Some(class) = current {
+            if Rc::ptr_eq(&class, target) {
+                return true;
+            }
+            current = match &class.super_class {
+                Some(Value::Class(super_class)) => Some(super_class.clone()),
+                _ => None,
+            };
+        }
+        return false;
+    }
+    if let Value::Object(pairs) = left {
+        let pairs = pairs.borrow();
+        if let Some((_, ctor_fn)) = pairs.iter().find(|(k, _)| k == "__crabby_ctor_fn") {
+            if ctor_fn.strict_eq(right) {
+                return true;
+            }
+        }
+    }
     match ctor_name(right).as_deref() {
+        Some("RegExp") => matches!(left, Value::RegExp(_)),
         Some("Array") => matches!(left, Value::Array(_)),
         Some("Object") => matches!(
             left,
@@ -2197,6 +3079,649 @@ fn index_key(value: &Value) -> String {
     }
 }
 
+// ---------------------------------------------------------- classes/modules/regex
+
+fn instance_class(value: &Value) -> Option<Rc<ClassDef>> {
+    if let Value::Object(pairs) = value {
+        let pairs = pairs.borrow();
+        if let Some((_, Value::Class(class))) = pairs.iter().find(|(k, _)| k == "__crabby_class") {
+            return Some(class.clone());
+        }
+    }
+    None
+}
+
+fn object_get_own(value: &Value, name: &str) -> Option<Value> {
+    if let Value::Object(pairs) = value {
+        return pairs
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone());
+    }
+    None
+}
+
+fn object_set_own(value: &Value, name: &str, new_value: Value) {
+    if let Value::Object(pairs) = value {
+        let mut pairs = pairs.borrow_mut();
+        if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == name) {
+            slot.1 = new_value;
+        } else {
+            pairs.push((name.to_string(), new_value));
+        }
+    }
+}
+
+/// Find a method/getter/setter walking the class chain. With
+/// `statics`, static members (inherited statics included);
+/// otherwise instance members.
+fn lookup_member(
+    class: &Rc<ClassDef>,
+    name: &str,
+    statics: bool,
+) -> Option<(MemberKind, Rc<Func>)> {
+    lookup_member_for(class, name, statics, false)
+}
+
+/// `for_set` selects the setter; otherwise the getter or method
+/// (a get/set pair shares one name).
+fn lookup_member_for(
+    class: &Rc<ClassDef>,
+    name: &str,
+    statics: bool,
+    for_set: bool,
+) -> Option<(MemberKind, Rc<Func>)> {
+    let members = if statics {
+        &class.statics
+    } else {
+        &class.methods
+    };
+    if let Some(member) = members.iter().find(|m| {
+        m.name == name
+            && if for_set {
+                m.kind == MemberKind::Set
+            } else {
+                m.kind != MemberKind::Set
+            }
+    }) {
+        return Some((member.kind, member.func.clone()));
+    }
+    match &class.super_class {
+        Some(Value::Class(super_class)) => lookup_member_for(super_class, name, statics, for_set),
+        _ => None,
+    }
+}
+
+fn flow_to_string(flow: Flow) -> String {
+    match flow {
+        Flow::Throw(value) => describe_thrown(&value),
+        Flow::Return(_) => "SyntaxError: return outside function".into(),
+        Flow::Break | Flow::Continue => "SyntaxError: break/continue outside loop".into(),
+    }
+}
+
+impl<'d> Interp<'d> {
+    fn eval_class(&mut self, class: &ClassExpr, env: &EnvRef) -> JsResult<Value> {
+        let super_class = match &class.super_class {
+            None => None,
+            Some(expr) => match self.eval(expr, env)? {
+                Value::Null => None,
+                value @ (Value::Class(_) | Value::Func(_) | Value::Native(_)) => Some(value),
+                value @ Value::Object(_) if ctor_name(&value).is_some() => Some(value),
+                other => {
+                    return Err(type_error(format!(
+                        "class extends value {} is not a constructor",
+                        other.to_js_string()
+                    )))
+                }
+            },
+        };
+        let class_env = Env::child(env);
+        let home_cell: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+        let make_func =
+            |name: &str, params: &[String], body: &Rc<Vec<Stmt>>, is_async: bool| -> Rc<Func> {
+                Rc::new(Func {
+                    name: name.to_string(),
+                    params: params.to_vec(),
+                    body: body.clone(),
+                    expr_body: None,
+                    env: class_env.clone(),
+                    this_capture: None,
+                    is_async,
+                    home_class: Some(home_cell.clone()),
+                })
+            };
+        let make_members = |members: &[ClassMemberExpr]| -> Vec<ClassMember> {
+            members
+                .iter()
+                .map(|member| ClassMember {
+                    name: member.name.clone(),
+                    kind: member.kind,
+                    func: make_func(&member.name, &member.params, &member.body, member.is_async),
+                })
+                .collect()
+        };
+        let def = ClassDef {
+            name: class.name.clone(),
+            ctor: class
+                .ctor
+                .as_ref()
+                .map(|(params, body)| make_func(&class.name, params, body, false)),
+            methods: make_members(&class.methods),
+            statics: make_members(&class.statics),
+            fields: class.fields.clone(),
+            static_fields: RefCell::new(Vec::new()),
+            super_class,
+            env: class_env.clone(),
+        };
+        let value = Value::Class(Rc::new(def));
+        *home_cell.borrow_mut() = Some(value.clone());
+        if !class.name.is_empty() {
+            class_env.declare(&class.name, value.clone());
+        }
+        // Static fields evaluate once, `this` = the class.
+        if let Value::Class(def) = &value {
+            let def = def.clone();
+            for (name, init) in &class.static_fields {
+                let field_value = match init {
+                    Some(expr) => {
+                        self.this_stack.push(value.clone());
+                        let result = self.eval(expr, &class_env);
+                        self.this_stack.pop();
+                        result?
+                    }
+                    None => Value::Undefined,
+                };
+                def.static_fields
+                    .borrow_mut()
+                    .push((name.clone(), field_value));
+            }
+        }
+        Ok(value)
+    }
+
+    fn construct_class(&mut self, class: &Rc<ClassDef>, args: &[Value]) -> JsResult<Value> {
+        let instance = Value::obj(vec![("__crabby_class".into(), Value::Class(class.clone()))]);
+        if let Some(returned) = self.init_instance(class, &instance, args)? {
+            return Ok(returned);
+        }
+        Ok(instance)
+    }
+
+    /// Initialize `instance` as `class`: fields + constructor,
+    /// recursing into the superclass. Returns an object the
+    /// constructor explicitly returned, if any.
+    fn init_instance(
+        &mut self,
+        class: &Rc<ClassDef>,
+        instance: &Value,
+        args: &[Value],
+    ) -> JsResult<Option<Value>> {
+        match (&class.ctor, &class.super_class) {
+            (Some(ctor), Some(_)) => {
+                // Derived constructor: it must call super(...),
+                // which initializes the parent and then this
+                // class's fields (see super_construct).
+                let returned =
+                    self.call_value(&Value::Func(ctor.clone()), instance.clone(), args)?;
+                if !self.fields_initialized(class, instance) {
+                    // Lenient subset choice: a derived constructor
+                    // that never calls super() still gets its
+                    // fields, instead of a TDZ ReferenceError.
+                    self.init_fields(class, instance)?;
+                }
+                Ok(match returned {
+                    Value::Object(_) | Value::Array(_) => Some(returned),
+                    _ => None,
+                })
+            }
+            (Some(ctor), None) => {
+                self.init_fields(class, instance)?;
+                let returned =
+                    self.call_value(&Value::Func(ctor.clone()), instance.clone(), args)?;
+                Ok(match returned {
+                    Value::Object(_) | Value::Array(_) => Some(returned),
+                    _ => None,
+                })
+            }
+            (None, Some(super_class)) => {
+                let super_class = super_class.clone();
+                self.init_super(&super_class, instance, args)?;
+                self.init_fields(class, instance)?;
+                Ok(None)
+            }
+            (None, None) => {
+                self.init_fields(class, instance)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn fields_marker(class: &Rc<ClassDef>) -> String {
+        format!("__crabby_fields_{:x}", Rc::as_ptr(class) as usize)
+    }
+
+    fn fields_initialized(&self, class: &Rc<ClassDef>, instance: &Value) -> bool {
+        object_get_own(instance, &Self::fields_marker(class)).is_some()
+    }
+
+    fn init_fields(&mut self, class: &Rc<ClassDef>, instance: &Value) -> JsResult<()> {
+        if self.fields_initialized(class, instance) {
+            return Ok(());
+        }
+        object_set_own(instance, &Self::fields_marker(class), Value::Bool(true));
+        for (name, init) in &class.fields {
+            let value = match init {
+                Some(expr) => {
+                    self.this_stack.push(instance.clone());
+                    let result = self.eval(expr, &class.env);
+                    self.this_stack.pop();
+                    result?
+                }
+                None => Value::Undefined,
+            };
+            object_set_own(instance, name, value);
+        }
+        Ok(())
+    }
+
+    fn init_super(
+        &mut self,
+        super_class: &Value,
+        instance: &Value,
+        args: &[Value],
+    ) -> JsResult<()> {
+        match super_class {
+            Value::Class(super_def) => {
+                self.init_instance(&super_def.clone(), instance, args)?;
+                Ok(())
+            }
+            Value::Object(_) if ctor_name(super_class).is_some() => {
+                // e.g. class MyError extends Error: build the
+                // builtin object and copy its properties over.
+                let built = self.construct(super_class, args)?;
+                if let Value::Object(pairs) = &built {
+                    for (name, value) in pairs.borrow().iter() {
+                        if !name.starts_with("__crabby") {
+                            object_set_own(instance, name, value.clone());
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Value::Func(_) | Value::Native(_) => {
+                self.call_value(super_class, instance.clone(), args)?;
+                Ok(())
+            }
+            other => Err(type_error(format!(
+                "super class {} is not a constructor",
+                other.to_js_string()
+            ))),
+        }
+    }
+
+    fn home_class(&self) -> JsResult<Rc<ClassDef>> {
+        match self.home_stack.last().cloned().flatten() {
+            Some(Value::Class(class)) => Ok(class),
+            _ => Err(throw_error(
+                "SyntaxError",
+                "super is only valid inside a class method or constructor".into(),
+            )),
+        }
+    }
+
+    fn super_construct(&mut self, args: &[Value]) -> JsResult<Value> {
+        let home = self.home_class()?;
+        let this = self.this_stack.last().cloned().unwrap_or(Value::Window);
+        let Some(super_class) = home.super_class.clone() else {
+            return Err(throw_error(
+                "SyntaxError",
+                format!("class {} has no superclass for super(...)", home.name),
+            ));
+        };
+        if self.fields_initialized(&home, &this) {
+            return Err(throw_error(
+                "ReferenceError",
+                "super constructor called more than once".into(),
+            ));
+        }
+        self.init_super(&super_class, &this, args)?;
+        self.init_fields(&home, &this)?;
+        Ok(this)
+    }
+
+    fn super_member(&mut self, name: &str) -> JsResult<Value> {
+        let home = self.home_class()?;
+        let this = self.this_stack.last().cloned().unwrap_or(Value::Window);
+        match &home.super_class {
+            Some(Value::Class(super_def)) => {
+                if let Some((kind, func)) = lookup_member(super_def, name, false) {
+                    return match kind {
+                        MemberKind::Get => self.call_value(&Value::Func(func), this, &[]),
+                        _ => Ok(Value::Func(func)),
+                    };
+                }
+                // Static context: super.staticMethod()
+                if matches!(this, Value::Class(_)) {
+                    return self.get_prop(&Value::Class(super_def.clone()), name);
+                }
+                Ok(Value::Undefined)
+            }
+            Some(other) => {
+                let other = other.clone();
+                self.get_prop(&other, name)
+            }
+            None => Err(throw_error(
+                "SyntaxError",
+                format!("class {} has no superclass for super.{name}", home.name),
+            )),
+        }
+    }
+
+    // ------------------------------------------------------ modules
+
+    /// Load (once) and return a module namespace object.
+    /// Specifiers must be relative/absolute URLs or data: URLs;
+    /// bare specifiers need import maps, which are not in the
+    /// subset yet -- that is a labeled error, never a guess.
+    pub fn load_module(&mut self, specifier: &str, referrer: &str) -> Result<Value, String> {
+        let url = resolve_module_url(specifier, referrer)?;
+        if let Some(namespace) = self.modules.get(&url) {
+            return Ok(namespace.clone());
+        }
+        // Insert before fetching/executing so import cycles see
+        // the (partially filled) namespace instead of recursing.
+        let namespace = Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
+        self.modules.insert(url.clone(), namespace.clone());
+        let result = (|| -> Result<(), String> {
+            let fetched = fetch_subresource_from(&url, &self.doc.source_url.clone())
+                .map_err(|e| format!("module {url}: {e}"))?;
+            if fetched.body.len() > MAX_SCRIPT_BYTES {
+                return Err(format!("module {url} exceeds the script size cap"));
+            }
+            self.run_module_source(&fetched.body, &url, &namespace)
+        })();
+        if let Err(error) = result {
+            self.modules.remove(&url);
+            return Err(error);
+        }
+        Ok(namespace)
+    }
+
+    /// Execute module source in its own scope, filling the
+    /// namespace object with its exports. Imports are resolved
+    /// and bound before the body runs (hoisted, like real
+    /// modules); bindings are value snapshots, not live bindings
+    /// (labeled subset limit).
+    pub fn run_module_source(
+        &mut self,
+        source: &str,
+        url: &str,
+        namespace: &Value,
+    ) -> Result<(), String> {
+        let stmts = parse_script(source).map_err(|e| format!("SyntaxError: {e}"))?;
+        let env = Env::child(&self.globals);
+        let previous = self.current_module_url.replace(url.to_string());
+        let result = self.run_module_stmts(&stmts, &env, url, namespace);
+        self.current_module_url = previous;
+        result
+    }
+
+    fn run_module_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvRef,
+        url: &str,
+        namespace: &Value,
+    ) -> Result<(), String> {
+        hoist(stmts, env);
+        for stmt in stmts {
+            if let Stmt::Import {
+                specifier,
+                bindings,
+            } = stmt
+            {
+                let dependency = self.load_module(specifier, url)?;
+                for (imported, local) in bindings {
+                    let value = if imported == "*" {
+                        dependency.clone()
+                    } else {
+                        self.get_prop(&dependency, imported)
+                            .map_err(flow_to_string)?
+                    };
+                    env.declare(local, value);
+                }
+            }
+        }
+        for stmt in stmts {
+            match stmt {
+                Stmt::Import { .. } => {}
+                Stmt::Export {
+                    stmt: inner,
+                    names,
+                    default_expr,
+                    reexport,
+                } => {
+                    if let Some(inner) = inner {
+                        self.exec_stmt(inner, env).map_err(flow_to_string)?;
+                    }
+                    if let Some(expr) = default_expr {
+                        let value = self.eval(expr, env).map_err(flow_to_string)?;
+                        object_set_own(namespace, "default", value);
+                    }
+                    if let Some(specifier) = reexport {
+                        let dependency = self.load_module(specifier, url)?;
+                        if names.len() == 1 && names[0].0 == "*" && names[0].1 == "*" {
+                            if let Value::Object(pairs) = &dependency {
+                                for (name, value) in pairs.borrow().iter() {
+                                    if !name.starts_with("__crabby") && name != "default" {
+                                        object_set_own(namespace, name, value.clone());
+                                    }
+                                }
+                            }
+                        } else {
+                            for (imported, exported) in names {
+                                let value = if imported == "*" {
+                                    dependency.clone()
+                                } else {
+                                    self.get_prop(&dependency, imported)
+                                        .map_err(flow_to_string)?
+                                };
+                                object_set_own(namespace, exported, value);
+                            }
+                        }
+                    } else {
+                        for (local, exported) in names {
+                            let value = env.lookup(local).ok_or_else(|| {
+                                format!(
+                                    "SyntaxError: export '{local}' is not defined in module {url}"
+                                )
+                            })?;
+                            object_set_own(namespace, exported, value);
+                        }
+                    }
+                }
+                other => {
+                    self.exec_stmt(other, env).map_err(flow_to_string)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_module_url(specifier: &str, referrer: &str) -> Result<String, String> {
+    let spec = specifier.trim();
+    let is_url_like = spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with('/')
+        || spec.starts_with("data:")
+        || spec.contains("://");
+    if !is_url_like {
+        return Err(format!(
+            "bare module specifier '{spec}' needs an import map (not in the Crabby JS subset)"
+        ));
+    }
+    resolve_url(referrer, spec)
+        .ok_or_else(|| format!("module specifier '{spec}' is not a loadable URL"))
+}
+
+// ---------------------------------------------------------- regex values
+
+fn char_slice(text: &str, start: usize, end: usize) -> String {
+    text.chars().skip(start).take(end - start).collect()
+}
+
+fn match_object(text: &str, found: &crate::regex::Match) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![(
+        "0".into(),
+        Value::Str(char_slice(text, found.start, found.end)),
+    )];
+    for (i, group) in found.groups.iter().enumerate() {
+        pairs.push((
+            (i + 1).to_string(),
+            match group {
+                Some((start, end)) => Value::Str(char_slice(text, *start, *end)),
+                None => Value::Undefined,
+            },
+        ));
+    }
+    pairs.push(("length".into(), Value::Num((found.groups.len() + 1) as f64)));
+    pairs.push(("index".into(), Value::Num(found.start as f64)));
+    pairs.push(("input".into(), Value::Str(text.to_string())));
+    pairs.push(("groups".into(), Value::Undefined));
+    Value::obj(pairs)
+}
+
+/// One exec step honoring global/sticky `lastIndex` semantics.
+fn regexp_exec(re: &RegExpValue, text: &str) -> JsResult<Option<crate::regex::Match>> {
+    let stateful = re.regex.flags.global || re.regex.flags.sticky;
+    let from = if stateful {
+        let last = *re.last_index.borrow();
+        if last.is_nan() || last < 0.0 {
+            0
+        } else {
+            last as usize
+        }
+    } else {
+        0
+    };
+    match re.regex.find_from(text, from) {
+        Ok(Some(found)) => {
+            if stateful {
+                *re.last_index.borrow_mut() = found.end as f64;
+            }
+            Ok(Some(found))
+        }
+        Ok(None) => {
+            if stateful {
+                *re.last_index.borrow_mut() = 0.0;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(throw_error("RangeError", error)),
+    }
+}
+
+/// All matches for global string operations (match/replace/
+/// split/matchAll). Non-global regexes match at most once here;
+/// callers decide. Empty matches advance by one char, like JS.
+fn regexp_all_matches(
+    re: &RegExpValue,
+    text: &str,
+    global: bool,
+) -> JsResult<Vec<crate::regex::Match>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    loop {
+        if from > chars.len() {
+            break;
+        }
+        match re.regex.find_in_chars(&chars, from) {
+            Ok(Some(found)) => {
+                from = if found.end == found.start {
+                    found.end + 1
+                } else {
+                    found.end
+                };
+                out.push(found);
+                if !global {
+                    break;
+                }
+                if out.len() > 100_000 {
+                    return Err(throw_error(
+                        "RangeError",
+                        "too many regex matches (Crabby JS subset cap)".into(),
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(error) => return Err(throw_error("RangeError", error)),
+        }
+    }
+    Ok(out)
+}
+
+/// Expand `$&`, `$$`, `` $` ``, `$'`, `$1`..`$99` in a
+/// replacement string (named groups are not in the subset).
+fn expand_replacement(template: &str, text: &str, found: &crate::regex::Match) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '$' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            '$' => {
+                out.push('$');
+                i += 2;
+            }
+            '&' => {
+                out.push_str(&char_slice(text, found.start, found.end));
+                i += 2;
+            }
+            '`' => {
+                out.push_str(&char_slice(text, 0, found.start));
+                i += 2;
+            }
+            '\'' => {
+                out.push_str(&char_slice(text, found.end, text.chars().count()));
+                i += 2;
+            }
+            digit @ '1'..='9' => {
+                let mut group = digit as usize - '0' as usize;
+                let mut consumed = 2;
+                if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
+                    let two = group * 10 + (chars[i + 2] as usize - '0' as usize);
+                    if two <= found.groups.len() {
+                        group = two;
+                        consumed = 3;
+                    }
+                }
+                if group >= 1 && group <= found.groups.len() {
+                    if let Some((start, end)) = found.groups[group - 1] {
+                        out.push_str(&char_slice(text, start, end));
+                    }
+                    i += consumed;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Hoist `var` names (as undefined) and function declarations in
 /// a statement list, recursing into blocks/loops/try but not into
 /// nested functions.
@@ -2210,7 +3735,12 @@ fn hoist(stmts: &[Stmt], env: &EnvRef) {
                     }
                 }
             }
-            Stmt::FuncDecl { name, params, body } => {
+            Stmt::FuncDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } => {
                 env.declare(
                     name,
                     Value::Func(Rc::new(Func {
@@ -2220,9 +3750,14 @@ fn hoist(stmts: &[Stmt], env: &EnvRef) {
                         expr_body: None,
                         env: env.clone(),
                         this_capture: None,
+                        is_async: *is_async,
+                        home_class: None,
                     })),
                 );
             }
+            Stmt::Export {
+                stmt: Some(inner), ..
+            } => hoist(std::slice::from_ref(inner), env),
             Stmt::Block(inner) => hoist(inner, env),
             Stmt::If {
                 then, otherwise, ..
@@ -2510,6 +4045,29 @@ impl<'d> Interp<'d> {
                 if let Some((_, value)) = pairs.borrow().iter().find(|(k, _)| k == name) {
                     return Ok(value.clone());
                 }
+                // Object-literal getter { get name() {} }.
+                let getter = pairs
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| k == &format!("__crabby_get_{name}"))
+                    .map(|(_, v)| v.clone());
+                if let Some(getter) = getter {
+                    return self.call_value(&getter, object.clone(), &[]);
+                }
+                // Class instance: methods/getters up the chain.
+                if let Some(class) = instance_class(object) {
+                    if name == "constructor" {
+                        return Ok(Value::Class(class));
+                    }
+                    if let Some((kind, func)) = lookup_member(&class, name, false) {
+                        return match kind {
+                            MemberKind::Get => {
+                                self.call_value(&Value::Func(func), object.clone(), &[])
+                            }
+                            _ => Ok(Value::Func(func)),
+                        };
+                    }
+                }
                 Ok(match name {
                     "hasOwnProperty" => {
                         let pairs = pairs.clone();
@@ -2588,9 +4146,50 @@ impl<'d> Interp<'d> {
                         Value::Native(f) => f.name.clone(),
                         _ => String::new(),
                     }),
+                    "length" => Value::Num(match object {
+                        Value::Func(f) => f.params.len() as f64,
+                        _ => 0.0,
+                    }),
                     _ => Value::Undefined,
                 })
             }
+            Value::Class(class) => {
+                let class = class.clone();
+                // Static fields (own, then inherited).
+                let mut current = Some(class.clone());
+                while let Some(def) = current {
+                    if let Some((_, value)) =
+                        def.static_fields.borrow().iter().find(|(k, _)| k == name)
+                    {
+                        return Ok(value.clone());
+                    }
+                    current = match &def.super_class {
+                        Some(Value::Class(super_class)) => Some(super_class.clone()),
+                        _ => None,
+                    };
+                }
+                if let Some((kind, func)) = lookup_member(&class, name, true) {
+                    return match kind {
+                        MemberKind::Get => self.call_value(&Value::Func(func), object.clone(), &[]),
+                        _ => Ok(Value::Func(func)),
+                    };
+                }
+                Ok(match name {
+                    "name" => Value::Str(class.name.clone()),
+                    "length" => Value::Num(
+                        class
+                            .ctor
+                            .as_ref()
+                            .map(|ctor| ctor.params.len() as f64)
+                            .unwrap_or(0.0),
+                    ),
+                    "prototype" => {
+                        Value::obj(vec![("constructor".into(), Value::Class(class.clone()))])
+                    }
+                    _ => Value::Undefined,
+                })
+            }
+            Value::RegExp(re) => Ok(regexp_prop(re.clone(), name)),
             Value::Element(_) | Value::Detached(_) => self.element_prop(object, name),
             Value::Style(path) => {
                 let el = element_at(&self.doc.root, path).cloned();
@@ -2621,6 +4220,50 @@ impl<'d> Interp<'d> {
     }
 
     pub fn set_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
+        // Setters run before plain assignment (object-literal
+        // { set name(v) {} } and class setters), unless an own
+        // data property already shadows them.
+        if let Value::Object(pairs) = object {
+            let has_own = pairs.borrow().iter().any(|(k, _)| k == name);
+            if !has_own {
+                let setter = pairs
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| k == &format!("__crabby_set_{name}"))
+                    .map(|(_, v)| v.clone());
+                if let Some(setter) = setter {
+                    self.call_value(&setter, object.clone(), &[value])?;
+                    return Ok(());
+                }
+                if let Some(class) = instance_class(object) {
+                    if let Some((MemberKind::Set, func)) =
+                        lookup_member_for(&class, name, false, true)
+                    {
+                        self.call_value(&Value::Func(func), object.clone(), &[value])?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Value::Class(class) = object {
+            if let Some((MemberKind::Set, func)) = lookup_member_for(class, name, true, true) {
+                self.call_value(&Value::Func(func), object.clone(), &[value])?;
+                return Ok(());
+            }
+            let mut fields = class.static_fields.borrow_mut();
+            if let Some(slot) = fields.iter_mut().find(|(k, _)| k == name) {
+                slot.1 = value;
+            } else {
+                fields.push((name.to_string(), value));
+            }
+            return Ok(());
+        }
+        if let Value::RegExp(re) = object {
+            if name == "lastIndex" {
+                *re.last_index.borrow_mut() = value.to_number();
+            }
+            return Ok(());
+        }
         match object {
             Value::Object(pairs) => {
                 let mut pairs = pairs.borrow_mut();
@@ -3129,6 +4772,39 @@ fn class_list_prop(path: Vec<usize>, name: &str) -> Value {
     })
 }
 
+fn regexp_prop(re: Rc<RegExpValue>, name: &str) -> Value {
+    match name {
+        "source" => Value::Str(re.regex.source.clone()),
+        "flags" => Value::Str(re.regex.flags.to_string_canonical()),
+        "global" => Value::Bool(re.regex.flags.global),
+        "ignoreCase" => Value::Bool(re.regex.flags.ignore_case),
+        "multiline" => Value::Bool(re.regex.flags.multiline),
+        "dotAll" => Value::Bool(re.regex.flags.dot_all),
+        "sticky" => Value::Bool(re.regex.flags.sticky),
+        "lastIndex" => Value::Num(*re.last_index.borrow()),
+        "test" => Value::native("test", move |_interp, _this, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            Ok(Value::Bool(regexp_exec(&re, &text)?.is_some()))
+        }),
+        "exec" => Value::native("exec", move |_interp, _this, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            Ok(match regexp_exec(&re, &text)? {
+                Some(found) => match_object(&text, &found),
+                None => Value::Null,
+            })
+        }),
+        "toString" => {
+            let text = format!(
+                "/{}/{}",
+                re.regex.source,
+                re.regex.flags.to_string_canonical()
+            );
+            Value::native("toString", move |_i, _t, _a| Ok(Value::Str(text.clone())))
+        }
+        _ => Value::Undefined,
+    }
+}
+
 fn promise_prop(state: Rc<RefCell<PromiseState>>, name: &str) -> Value {
     match name {
         "then" | "catch" | "finally" => {
@@ -3425,7 +5101,7 @@ fn string_prop(s: String, name: &str) -> Value {
             .unwrap_or(Value::Undefined);
     }
     let method = name.to_string();
-    Value::native(name, move |_interp, _t, args| {
+    Value::native(name, move |interp, _t, args| {
         let chars: Vec<char> = s.chars().collect();
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Undefined);
         let num = |i: usize, default: i64| -> i64 {
@@ -3509,6 +5185,45 @@ fn string_prop(s: String, name: &str) -> Value {
                 Value::Str(slice(from, from + count))
             }
             "split" => {
+                if let Value::RegExp(re) = arg(0) {
+                    let limit = match args.get(1) {
+                        Some(value) if !matches!(value, Value::Undefined) => {
+                            value.to_number().max(0.0) as usize
+                        }
+                        _ => usize::MAX,
+                    };
+                    if limit == 0 {
+                        return Ok(Value::arr(Vec::new()));
+                    }
+                    let matches = regexp_all_matches(&re, &s, true)?;
+                    let mut parts: Vec<Value> = Vec::new();
+                    let mut last = 0usize;
+                    for found in &matches {
+                        if found.start == found.end && found.start == last {
+                            // Empty match at the split point does
+                            // not produce a segment (JS behavior
+                            // for e.g. "abc".split(/(?:)/)).
+                            if found.start == 0 || found.start == chars.len() {
+                                continue;
+                            }
+                        }
+                        parts.push(Value::Str(char_slice(&s, last, found.start)));
+                        for group in &found.groups {
+                            parts.push(match group {
+                                Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
+                                None => Value::Undefined,
+                            });
+                        }
+                        last = found.end;
+                        if parts.len() >= limit {
+                            parts.truncate(limit);
+                            return Ok(Value::arr(parts));
+                        }
+                    }
+                    parts.push(Value::Str(char_slice(&s, last, chars.len())));
+                    parts.truncate(limit);
+                    return Ok(Value::arr(parts));
+                }
                 let sep = arg(0).to_js_string();
                 if sep.is_empty() {
                     Value::arr(s.chars().map(|c| Value::Str(c.to_string())).collect())
@@ -3520,8 +5235,147 @@ fn string_prop(s: String, name: &str) -> Value {
                     )
                 }
             }
-            "replace" => Value::Str(s.replacen(&arg(0).to_js_string(), &arg(1).to_js_string(), 1)),
-            "replaceAll" => Value::Str(s.replace(&arg(0).to_js_string(), &arg(1).to_js_string())),
+            "match" | "matchAll" | "search" => {
+                let re = match arg(0) {
+                    Value::RegExp(re) => re,
+                    Value::Undefined => Rc::new(RegExpValue {
+                        regex: crate::regex::Regex::compile("", "")
+                            .map_err(|e| throw_error("SyntaxError", e))?,
+                        last_index: RefCell::new(0.0),
+                    }),
+                    other => Rc::new(RegExpValue {
+                        regex: crate::regex::Regex::compile(&other.to_js_string(), "")
+                            .map_err(|e| throw_error("SyntaxError", e))?,
+                        last_index: RefCell::new(0.0),
+                    }),
+                };
+                match method.as_str() {
+                    "search" => Value::Num(
+                        re.regex
+                            .find_from(&s, 0)
+                            .map_err(|e| throw_error("RangeError", e))?
+                            .map(|found| found.start as f64)
+                            .unwrap_or(-1.0),
+                    ),
+                    "matchAll" => {
+                        if !re.regex.flags.global {
+                            return Err(type_error(
+                                "String.prototype.matchAll called with a non-global RegExp".into(),
+                            ));
+                        }
+                        let matches = regexp_all_matches(&re, &s, true)?;
+                        Value::arr(
+                            matches
+                                .iter()
+                                .map(|found| match_object(&s, found))
+                                .collect(),
+                        )
+                    }
+                    _ => {
+                        if re.regex.flags.global {
+                            let matches = regexp_all_matches(&re, &s, true)?;
+                            if matches.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::arr(
+                                    matches
+                                        .iter()
+                                        .map(|found| {
+                                            Value::Str(char_slice(&s, found.start, found.end))
+                                        })
+                                        .collect(),
+                                )
+                            }
+                        } else {
+                            match regexp_exec(&re, &s)? {
+                                Some(found) => match_object(&s, &found),
+                                None => Value::Null,
+                            }
+                        }
+                    }
+                }
+            }
+            "replace" | "replaceAll" => {
+                let replace_all = method == "replaceAll";
+                let replacement = arg(1);
+                let apply_replacement =
+                    |interp: &mut Interp, found: &crate::regex::Match| -> JsResult<String> {
+                        if matches!(replacement, Value::Func(_) | Value::Native(_)) {
+                            let mut call_args =
+                                vec![Value::Str(char_slice(&s, found.start, found.end))];
+                            for group in &found.groups {
+                                call_args.push(match group {
+                                    Some((start, end)) => Value::Str(char_slice(&s, *start, *end)),
+                                    None => Value::Undefined,
+                                });
+                            }
+                            call_args.push(Value::Num(found.start as f64));
+                            call_args.push(Value::Str(s.clone()));
+                            let returned =
+                                interp.call_value(&replacement, Value::Undefined, &call_args)?;
+                            Ok(returned.to_js_string())
+                        } else {
+                            Ok(expand_replacement(&replacement.to_js_string(), &s, found))
+                        }
+                    };
+                if let Value::RegExp(re) = arg(0) {
+                    if replace_all && !re.regex.flags.global {
+                        return Err(type_error(
+                            "String.prototype.replaceAll called with a non-global RegExp".into(),
+                        ));
+                    }
+                    let global = replace_all || re.regex.flags.global;
+                    let matches = regexp_all_matches(&re, &s, global)?;
+                    if matches.is_empty() {
+                        return Ok(Value::Str(s.clone()));
+                    }
+                    let mut out = String::new();
+                    let mut last = 0usize;
+                    for found in &matches {
+                        out.push_str(&char_slice(&s, last, found.start));
+                        out.push_str(&apply_replacement(interp, found)?);
+                        last = found.end;
+                    }
+                    out.push_str(&char_slice(&s, last, chars.len()));
+                    if out.len() > MAX_STRING {
+                        return Err(throw_error(
+                            "RangeError",
+                            "string exceeds the Crabby JS subset cap".into(),
+                        ));
+                    }
+                    return Ok(Value::Str(out));
+                }
+                let needle = arg(0).to_js_string();
+                // String search still expands $ patterns.
+                let mut out = String::new();
+                let mut rest = s.as_str();
+                let mut offset_chars = 0usize;
+                loop {
+                    let Some(byte_at) = rest.find(&needle) else {
+                        out.push_str(rest);
+                        break;
+                    };
+                    let start = offset_chars + rest[..byte_at].chars().count();
+                    let found = crate::regex::Match {
+                        start,
+                        end: start + needle.chars().count(),
+                        groups: Vec::new(),
+                    };
+                    out.push_str(&rest[..byte_at]);
+                    out.push_str(&apply_replacement(interp, &found)?);
+                    let advance = byte_at + needle.len().max(1);
+                    offset_chars = found.end + usize::from(needle.is_empty());
+                    rest = &rest[advance.min(rest.len())..];
+                    if !replace_all {
+                        out.push_str(rest);
+                        break;
+                    }
+                    if needle.is_empty() && rest.is_empty() {
+                        break;
+                    }
+                }
+                Value::Str(out)
+            }
             "toUpperCase" => Value::Str(s.to_uppercase()),
             "toLowerCase" => Value::Str(s.to_lowercase()),
             "trim" => Value::Str(s.trim().to_string()),
@@ -4378,7 +6232,7 @@ fn percent_encode(text: &str) -> String {
 pub struct ScriptReport {
     pub ran: usize,
     pub failed: usize,
-    /// Scripts skipped with a label (module, non-JS type, over caps).
+    /// Scripts skipped with a label (non-JS type, over caps).
     pub skipped: usize,
     pub console: Vec<String>,
     pub errors: Vec<String>,
@@ -4402,10 +6256,7 @@ impl ScriptReport {
             }
         }
         if self.skipped > 0 {
-            note.push_str(&format!(
-                ", {} skipped (module/non-JS/over cap)",
-                self.skipped
-            ));
+            note.push_str(&format!(", {} skipped (non-JS/over cap)", self.skipped));
         }
         if self.alerts > 0 {
             note.push_str(&format!("; {} alert(s) recorded, not shown", self.alerts));
@@ -4448,58 +6299,107 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
     }
     let style_count_before = doc.root.count_tag("style");
     let mut interp = Interp::new(doc);
-    for script in scripts {
-        if report.ran + report.failed >= MAX_SCRIPTS {
-            report.skipped += 1;
-            continue;
-        }
-        match script.type_attr.as_str() {
-            ""
-            | "text/javascript"
-            | "application/javascript"
-            | "text/ecmascript"
-            | "application/ecmascript" => {}
-            _ => {
+    // Classic scripts run in document order; module scripts are
+    // deferred until after them (matching browser semantics where
+    // modules execute after parsing, classics during it).
+    let mut module_index = 0usize;
+    for pass in 0..2 {
+        for script in &scripts {
+            let is_module = script.type_attr == "module";
+            if (pass == 0 && is_module) || (pass == 1 && !is_module) {
+                continue;
+            }
+            if report.ran + report.failed >= MAX_SCRIPTS {
                 report.skipped += 1;
                 continue;
             }
-        }
-        let code = match &script.src {
-            Some(src) => {
-                let Some(url) = resolve_url(&interp.doc.base_url.clone(), src) else {
-                    report.failed += 1;
-                    report
-                        .errors
-                        .push(format!("script src {src} is not a loadable URL"));
+            match script.type_attr.as_str() {
+                ""
+                | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "module" => {}
+                _ => {
+                    report.skipped += 1;
                     continue;
-                };
-                match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
-                    Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => fetched.body,
-                    Ok(_) => {
-                        report.skipped += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        report.failed += 1;
-                        report.errors.push(format!("script {url}: {e}"));
-                        continue;
-                    }
                 }
             }
-            None => script.code.clone(),
-        };
-        if code.len() > MAX_SCRIPT_BYTES {
-            report.skipped += 1;
-            continue;
-        }
-        if code.trim().is_empty() {
-            continue;
-        }
-        match interp.run_source(&code) {
-            Ok(()) => report.ran += 1,
-            Err(error) => {
-                report.failed += 1;
-                report.errors.push(error);
+            if is_module {
+                module_index += 1;
+                let result = match &script.src {
+                    Some(src) => {
+                        // A script src resolves against the
+                        // document base like any subresource
+                        // (unlike import specifiers, which need
+                        // ./ or a URL).
+                        let base = interp.doc.base_url.clone();
+                        match resolve_url(&base, src) {
+                            Some(url) => interp.load_module(&url, &base).map(|_| ()),
+                            None => Err(format!("module src {src} is not a loadable URL")),
+                        }
+                    }
+                    None => {
+                        if script.code.len() > MAX_SCRIPT_BYTES {
+                            report.skipped += 1;
+                            continue;
+                        }
+                        if script.code.trim().is_empty() {
+                            continue;
+                        }
+                        let url = format!("{}#inline-module-{module_index}", interp.doc.base_url);
+                        let namespace =
+                            Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
+                        interp.modules.insert(url.clone(), namespace.clone());
+                        interp.run_module_source(&script.code, &url, &namespace)
+                    }
+                };
+                match result {
+                    Ok(()) => report.ran += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        report.errors.push(error);
+                    }
+                }
+                continue;
+            }
+            let code = match &script.src {
+                Some(src) => {
+                    let Some(url) = resolve_url(&interp.doc.base_url.clone(), src) else {
+                        report.failed += 1;
+                        report
+                            .errors
+                            .push(format!("script src {src} is not a loadable URL"));
+                        continue;
+                    };
+                    match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
+                        Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => fetched.body,
+                        Ok(_) => {
+                            report.skipped += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report.errors.push(format!("script {url}: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                None => script.code.clone(),
+            };
+            if code.len() > MAX_SCRIPT_BYTES {
+                report.skipped += 1;
+                continue;
+            }
+            if code.trim().is_empty() {
+                continue;
+            }
+            match interp.run_source(&code) {
+                Ok(()) => report.ran += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    report.errors.push(error);
+                }
             }
         }
     }
@@ -4678,13 +6578,198 @@ mod tests {
     }
 
     #[test]
-    fn module_and_non_js_scripts_are_skipped_labeled() {
+    fn module_bare_specifier_fails_and_non_js_is_skipped() {
         let html = "<body><p>x</p>\
             <script type=\"module\">import x from 'y';</script>\
             <script type=\"application/json\">{\"a\":1}</script></body>";
         let (_doc, report) = run(html);
         assert_eq!(report.ran, 0);
-        assert_eq!(report.skipped, 2);
+        assert_eq!(report.failed, 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("bare module specifier"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn classes_extends_super_statics_fields_accessors() {
+        let (doc, report) = run(&page(
+            r#"
+            class Animal {
+              static kingdom = "Animalia";
+              legs = 4;
+              constructor(name) { this.name = name; }
+              speak() { return this.name + " makes a sound"; }
+              get label() { return "animal:" + this.name; }
+              static describe() { return "kingdom " + Animal.kingdom; }
+            }
+            class Dog extends Animal {
+              good = true;
+              constructor(name) { super(name); this.legs = 4; }
+              speak() { return super.speak() + " (woof)"; }
+              set nickname(value) { this._nick = value.toUpperCase(); }
+              get nickname() { return this._nick; }
+            }
+            const rex = new Dog("Rex");
+            rex.nickname = "rexie";
+            const out = [
+              rex.speak(), rex.label, rex.nickname, rex.legs, rex.good,
+              rex instanceof Dog, rex instanceof Animal,
+              Dog.describe(), Dog.kingdom, typeof Dog,
+              Object.keys(rex).join(",")
+            ].join(" | ");
+            document.getElementById("h").textContent = out;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "Rex makes a sound (woof) | animal:Rex | REXIE | 4 | true | true | true | kingdom Animalia | Animalia | function | legs,name,good,_nick"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn class_expression_and_error_subclass() {
+        let (doc, report) = run(&page(
+            r#"
+            const Point = class {
+              constructor(x, y) { this.x = x; this.y = y; }
+              dist() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+            };
+            class MyError extends Error {
+              constructor(message) { super(message); this.name = "MyError"; }
+            }
+            let caught = "";
+            try { throw new MyError("bad thing"); } catch (e) {
+              caught = e.name + ": " + e.message + " " + (e instanceof MyError);
+            }
+            document.getElementById("h").textContent =
+              new Point(3, 4).dist() + " " + caught;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("5 MyError: bad thing true"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn regex_literals_and_string_methods() {
+        let (doc, report) = run(&page(
+            r#"
+            const email = /([\w.]+)@([\w]+)\.com/;
+            const m = "mail bob@example.com now".match(email);
+            const parts = "a1b22c333".split(/\d+/);
+            const swapped = "2026-12-16".replace(/(\d+)-(\d+)-(\d+)/, "$3/$2/$1");
+            const shouted = "hello world".replace(/\w+/g, w => w.toUpperCase());
+            const nums = "x10 y20 z30".match(/\d+/g).join("+");
+            const re = /\d+/g;
+            const first = re.exec("a1 b22");
+            const second = re.exec("a1 b22");
+            const division = 20 / 4 / 5;
+            const out = [
+              m[1], m[2], m.index, parts.join(","), swapped, shouted, nums,
+              first[0], second[0], re.lastIndex, division,
+              /cat/i.test("Cat"), "abc123".search(/\d/), email.source,
+              new RegExp("^a+$").test("aaa"), "a,b;c".split(/[,;]/).join("|")
+            ].join(" ");
+            document.getElementById("h").textContent = out;
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "bob example 5 a,b,c, 16/12/2026 HELLO WORLD 10+20+30 1 22 6 1 true 3 ([\\w.]+)@([\\w]+)\\.com true a|b|c"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn async_await_functions_arrows_and_methods() {
+        let (doc, report) = run(&page(
+            r#"
+            async function loadValue() {
+              const value = await Promise.resolve(40);
+              return value + 2;
+            }
+            const double = async (n) => n * 2;
+            class Service {
+              async fetchName() {
+                await new Promise(resolve => setTimeout(resolve, 1));
+                return "crabby";
+              }
+            }
+            async function main() {
+              const a = await loadValue();
+              const b = await double(21);
+              const name = await new Service().fetchName();
+              let caught = "";
+              try {
+                await (async () => { throw new Error("nope"); })();
+              } catch (e) { caught = e.message; }
+              document.getElementById("h").textContent =
+                a + " " + b + " " + name + " " + caught;
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("42 42 crabby nope"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn modules_import_export_and_dynamic_import() {
+        // data: module with named + default exports, imported by
+        // an inline module; dynamic import() from a classic
+        // script; module scope does not leak into globals.
+        let html = r#"<body><h1 id="h">before</h1>
+          <script>
+            window.classicRan = true;
+            import("data:text/javascript,export const via = 'dynamic';")
+              .then(ns => { document.getElementById("h").textContent += " " + ns.via; });
+          </script>
+          <script type="module">
+            import greet, { answer, double as twice } from "data:text/javascript,export const answer = 42; export function double(n) { return n * 2; } export default function greet() { return 'hello'; }";
+            const secret = "module-only";
+            document.getElementById("h").textContent =
+              greet() + " " + answer + " " + twice(3) + " " +
+              (typeof secret) + " " + window.classicRan;
+          </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.ran, 2, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("hello 42 6 string true dynamic"), "{text}");
+    }
+
+    #[test]
+    fn module_top_level_await_and_namespace_import() {
+        let html = r#"<body><h1 id="h">before</h1>
+          <script type="module">
+            import * as math from "data:text/javascript,export const pi = 3; export const e = 2;";
+            const value = await Promise.resolve(math.pi + math.e);
+            document.getElementById("h").textContent = "sum " + value + " " + import.meta.url.includes("inline-module");
+          </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("sum 5 true"),
+            "{}",
+            doc.plain_text()
+        );
     }
 
     #[test]
@@ -4696,6 +6781,27 @@ mod tests {
             "{:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn js2_fixture_module_classes_regex_async_and_svg() {
+        let html = include_str!("../tests/fixtures/js2.html");
+        let (mut doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.ran, 1);
+        assert_eq!(doc.title, "Crabby JS2 Demo (module ran)");
+        let text = doc.plain_text();
+        assert!(
+            text.contains("Hello from classes, modules, regex and async"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Regex -- literal matched crab at crabbyfiles"),
+            "{text}"
+        );
+        assert!(text.contains("5 features constructed"), "{text}");
+        assert_eq!(doc.font_faces().len(), 1);
+        assert_eq!(doc.load_images(), (1, 0), "errors {:?}", doc.image_errors);
     }
 
     #[test]

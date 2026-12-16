@@ -98,7 +98,8 @@ impl std::error::Error for ImageError {}
 
 type Result<T> = std::result::Result<T, ImageError>;
 
-/// Decode by sniffing the format (PNG, JPEG, GIF, WebP, BMP, PPM/PGM).
+/// Decode by sniffing the format (PNG, JPEG, GIF, WebP, BMP,
+/// PPM/PGM, SVG subset -- see [`crate::svg`]).
 pub fn decode_image(data: &[u8]) -> Result<Image> {
     if data.starts_with(&[0xFF, 0xD8]) {
         crate::jpeg::decode_jpeg(data)
@@ -111,6 +112,8 @@ pub fn decode_image(data: &[u8]) -> Result<Image> {
     } else if crate::pdf::is_pdf(data) {
         // First page, bounded so previews stay cheap.
         crate::pdf::render_pdf_first_page(data, 1200, 1600)
+    } else if crate::svg::is_svg(data) {
+        crate::svg::decode_svg(data)
     } else if data.starts_with(b"BM") {
         decode_bmp(data)
     } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {

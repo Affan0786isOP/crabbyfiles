@@ -1,7 +1,9 @@
 # Crabby Browser JS architecture decision
 
-Status: first slice implemented on `gap/browser-js`
-(`src/js.rs`, `src/gzip.rs`, engine subresource fetch).
+Status: first slice on `gap/browser-js`; second slice
+(classes/modules/regex/async, SVG decode, webfonts design) on
+`next/browser-js2-svg-webfonts` (`src/js.rs`, `src/regex.rs`,
+`src/webfonts.rs`, `crates/render/src/svg.rs`).
 
 ## Decision
 
@@ -22,12 +24,40 @@ Rejected alternatives:
   gap. External CSS/JS fetching and gzip were done in the same
   slice because they unblock real pages regardless of JS depth.
 
-## What the slice does
+## What the slices do
 
 - Lexer, recursive-descent/Pratt parser, tree-walking evaluator.
 - ES5 core + practical ES6: `let`/`const`, arrow functions,
   template literals, `for-of`, spread in calls/arrays (passed
   through), method shorthand, `??`/`?.`.
+- **Classes**: declarations and expressions, constructor,
+  methods, static methods/fields, instance fields,
+  getters/setters, `extends` (including `extends Error`),
+  `super(...)` and `super.method()`, `instanceof` up the chain,
+  async methods. Instances are objects carrying a hidden class
+  marker; method lookup walks the class chain, own properties
+  shadow methods, setters run on assignment.
+- **Modules**: `type=module` inline and external, deferred
+  after classic scripts; `import` (default/named/namespace/
+  side-effect), `export` (declarations, lists, default,
+  re-export, `export *`), dynamic `import()` returning a
+  promise, `import.meta.url`, top-level `await`. Each module
+  runs in its own scope; namespaces are cached by resolved URL
+  and inserted before execution so cycles see the partial
+  namespace. Relative/absolute/data: specifiers only.
+- **Regex**: own backtracking engine (`src/regex.rs`): literals
+  (division-vs-regex by previous token), `RegExp` constructor,
+  classes, quantifiers (greedy/lazy/`{n,m}`), groups,
+  alternation, backreferences, `\d\w\s\b`, anchors, flags
+  `i m s g y` with `lastIndex` semantics, `test`/`exec`, and
+  string `match`/`matchAll`/`search`/`replace`/`replaceAll`/
+  `split` with `$`-expansion and function replacers. A step
+  budget bounds catastrophic backtracking (ReDoS guard).
+- **Async**: `async` functions/arrows/methods always return a
+  promise (throws become rejections); `await` unwraps settled
+  promises and pumps the microtask/timer drain until a pending
+  promise settles, which covers synchronous `fetch()` and
+  timer-backed promises in this engine.
 - Values with JS coercion rules (`==` vs `===`, string/number
   `+`, truthiness), closures, hoisting of `var`/functions,
   `try`/`catch`/`throw`, `switch`, labels are not supported.
@@ -44,26 +74,44 @@ Rejected alternatives:
   `createTextNode`, `appendChild`, `remove`, `document.title`,
   `document.write`, `addEventListener` with `DOMContentLoaded`
   and `load` fired, programmatic `click()` dispatch.
-- Scripts: inline and external `src=` in document order, shared
-  globals, per-script error isolation, caps (64 scripts,
-  512 KiB each, 5M steps, call depth 256, string/array caps).
-  The outcome is summarized in the in-page banner via
-  `ScriptReport` (ran/failed/skipped, first error).
+- Scripts: inline and external `src=` in document order
+  (modules deferred), shared globals for classics, per-script
+  error isolation, caps (64 scripts, 512 KiB each, 5M steps,
+  call depth 256, string/array caps). The outcome is summarized
+  in the in-page banner via `ScriptReport`
+  (ran/failed/skipped, first error).
 - Subresources: `fetch_subresource` for external CSS/JS and JS
   `fetch()` (text payloads only); external stylesheets rebuild
   the sheet list in document order; `gzip`/`deflate`
   content-encoding decoded by the own DEFLATE inflate in
   `src/gzip.rs` (CRC32/Adler-32 verified, output capped).
+- **SVG images**: `crates/render/src/svg.rs` rasterizes a static
+  SVG subset (shapes, paths incl. arcs, transforms, gradients,
+  `<use>`, fill-rule, opacity) with supersampling, hooked into
+  `render::decode_image` sniffing so `<img>` SVG and
+  `data:image/svg+xml` just work. No text/filters/masks/script/
+  external references; caps on bytes/elements/output size.
+- **Webfonts**: `@font-face` parsed into `src/webfonts.rs`
+  records, `font-family` stacks carried to paint, banner note
+  labels that fonts are not fetched yet. Design for the fetch
+  slice: `WEBFONTS.md`.
 
 ## Honest limits (labeled in UI/banner)
 
-- Not spec-complete: no classes, modules (`type=module` skipped
-  and counted), regex literals (`RegExp` is a labeled
-  substring-match stub), generators, `async`/`await`, proxies,
-  symbols, BigInt, destructuring, getters/setters, prototypes
-  beyond constructor-object markers, or JIT.
+- Not spec-complete: no generators, proxies, symbols, BigInt,
+  destructuring, private `#fields`, static blocks, lookahead/
+  lookbehind/named regex groups, unicode property escapes,
+  import maps (bare specifiers are a labeled error), live module
+  bindings (imports are value snapshots), or JIT.
+- `await` on a promise that never settles during the drain is a
+  labeled TypeError, not a suspended continuation; async bodies
+  otherwise run synchronously.
+- Regex indices are char indices (equal to JS UTF-16 indices
+  for BMP text; astral characters count once here).
 - `let`/`const` are function-scoped like `var` (no TDZ/block
-  scope); default parameters are parsed but not applied.
+  scope); default parameters are parsed but not applied. A
+  derived constructor that never calls `super()` still gets its
+  fields initialized (lenient, instead of a TDZ error).
 - Scripts run after the whole document is parsed, not during
   parsing; a head script can see body elements.
 - Element handles are child-index paths into the DOM tree; after
@@ -82,10 +130,8 @@ Rejected alternatives:
 
 1. Dispatch shell clicks/keys to page listeners; follow
    script-requested navigation with a redirect-loop guard.
-2. Form model + GET/POST submission (still the biggest non-JS
-   gap), then cookies/cache so sessions survive navigation.
-3. Images (own PNG/JPEG decode or audited pure-Rust crate) and
-   flex/grid layout slices.
-4. JS depth as real pages demand it: classes, destructuring,
-   regex engine, block scoping; re-evaluate Boa if the subset
-   ceiling becomes the bottleneck.
+2. Webfont fetch/decode/render per `WEBFONTS.md` (WOFF + TTF/OTF
+   first; Brotli decision for WOFF2).
+3. JS depth as real pages demand it: destructuring, block
+   scoping/TDZ, default/rest parameters applied, generators;
+   re-evaluate Boa if the subset ceiling becomes the bottleneck.

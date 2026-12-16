@@ -1,0 +1,86 @@
+<!doctype html>
+<html>
+<head>
+<title>Crabby JS Classes, Modules, Regex, Async Demo</title>
+<style>
+  @font-face {
+    font-family: "Crab Sans";
+    src: url(crab-sans.woff2) format("woff2"), url(crab-sans.woff) format("woff");
+    font-weight: 400 700;
+    font-display: swap;
+  }
+  body { background: #f3efe4; color: #223; font-family: "Crab Sans", Arial, sans-serif; }
+  .card { background: #ffffff; border: 1px solid #d8d2c4; padding: 20px 24px; max-width: 680px; margin: 14px auto; }
+  .card h1 { color: navy; font-size: 27px; margin: 4px 0 8px 0; }
+  .card h2 { color: #b34a12; font-size: 17px; margin: 14px 0 6px 0; }
+  #status { background: rgb(255, 243, 214); padding: 10px 12px; }
+  .ready { color: #14632e; font-weight: bold; }
+  .row { padding: 5px 0; border-bottom: 1px solid #eee5d2; }
+  .note { color: #5a6472; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <img width="120" height="72" alt="Crabby SVG mark decoded by the render crate"
+       src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 72'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f06423'/%3E%3Cstop offset='1' stop-color='%23b34a12'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='116' height='68' rx='14' fill='url(%23g)'/%3E%3Ccircle cx='42' cy='34' r='7' fill='white'/%3E%3Ccircle cx='78' cy='34' r='7' fill='white'/%3E%3Ccircle cx='42' cy='35' r='3' fill='%23223'/%3E%3Ccircle cx='78' cy='35' r='3' fill='%23223'/%3E%3Cpath d='M42 52 Q60 62 78 52' stroke='white' stroke-width='4' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <h1 id="headline">JavaScript has not run yet</h1>
+  <p id="status">Waiting for the module script below to run in the Crabby JS subset.</p>
+  <h2>What ran on this page</h2>
+  <div id="features"></div>
+  <p class="note" id="summary"></p>
+  <p class="note">The mark above is an SVG image decoded by Crabby's own rasterizer.
+  The Crab Sans @font-face rule is parsed and labeled in the banner notes;
+  webfonts are not fetched yet, so text uses the fallback stack (WEBFONTS.md).</p>
+</div>
+<script type="module">
+  import { greet } from "data:text/javascript,export function greet(name) { return 'Hello from ' + name; }";
+
+  class Feature {
+    static count = 0;
+    done = false;
+    constructor(label, detail) {
+      this.label = label;
+      this.detail = detail;
+      Feature.count += 1;
+    }
+    finish() { this.done = true; return this; }
+    get text() { return this.label + " -- " + this.detail; }
+  }
+  class CheckedFeature extends Feature {
+    finish() { super.finish(); return this.text; }
+  }
+
+  const email = /([\w.]+)@([\w]+)\.com/;
+  const match = "crab@crabbyfiles.com".match(email);
+  const date = "2026-12-16".replace(/(\d+)-(\d+)-(\d+)/, "$3/$2/$1");
+
+  async function build() {
+    const asyncValue = await Promise.resolve(42);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    return [
+      new CheckedFeature("Classes", "extends, super, statics, fields, getters").finish(),
+      new CheckedFeature("Modules", "type=module with a data: import, top-level await").finish(),
+      new CheckedFeature("Regex", "literal matched " + match[1] + " at " + match[2] + ", date " + date).finish(),
+      new CheckedFeature("Async", "async/await resolved " + asyncValue).finish(),
+      new CheckedFeature("SVG", "gradient, circles and a stroked path rasterized").finish()
+    ];
+  }
+
+  const rows = await build();
+  document.getElementById("headline").textContent = greet("classes, modules, regex and async");
+  const list = document.getElementById("features");
+  rows.forEach(function (row) {
+    const div = document.createElement("div");
+    div.className = "row";
+    div.textContent = row;
+    list.appendChild(div);
+  });
+  const status = document.getElementById("status");
+  status.textContent = "Module ran: heading, rows and summary were all set by JavaScript.";
+  status.classList.add("ready");
+  document.getElementById("summary").textContent =
+    Feature.count + " features constructed with no webview and no C engine.";
+  document.title = "Crabby JS2 Demo (module ran)";
+</script>
+</body>
+</html>
