@@ -301,8 +301,8 @@ fn suite_actions_and_registry_listing() {
     // + shell 12 + settings 7 + devmgr 4 + diskmgr 4 + eventviewer 6
     // + services 4 + firewall 6 + security 5 + recovery 5
     // + notifications 13 + search 4 + quicksettings 8 + launcher 5
-    // + widgets 8 + wm 11 + auth 5 + login 6 + lock 7 + bus 3
-    assert_eq!(list.len(), 309);
+    // + widgets 8 + wm 11 + auth 5 + login 6 + lock 7 + bus 4
+    assert_eq!(list.len(), 310);
     // Auth/login/lock: only status/actions/policy are available;
     // every control verb is listed unavailable and ungranted.
     for a in list.iter() {

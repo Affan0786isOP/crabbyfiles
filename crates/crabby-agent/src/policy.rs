@@ -340,7 +340,7 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
 }
 
 fn is_meta_read(action_id: &str) -> bool {
-    matches!(action_id, "bus.actions" | "bus.audit")
+    matches!(action_id, "bus.actions" | "bus.audit" | "bus.session")
 }
 
 /// Pure simulation over a descriptor snapshot. `desc` is `None`
@@ -529,7 +529,7 @@ pub fn simulate_descriptor(
         checks.push(PolicyCheck::new(
             "meta_read",
             CheckStatus::Info,
-            "bus.actions/bus.audit are readable by any live session (grant \
+            "bus.actions/bus.audit/bus.session are readable by any live session (grant \
              state and audit trail only); no grant needed",
         ));
         facade_unknown(&mut checks);

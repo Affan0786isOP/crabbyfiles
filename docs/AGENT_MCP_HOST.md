@@ -113,8 +113,18 @@ consulting the approver. Ungated reads and mutations execute
 immediately under session grants. `bus.undo` is gated like the
 original action: planning resolves the original descriptor,
 so the session must hold that grant, and undo needs its own
-approved token. `bus.actions` / `bus.audit` are always
-available to a live session (grant state and audit trail only).
+approved token. `bus.actions` / `bus.audit` / `bus.session`
+are always available to a live session. `bus.actions` and
+`bus.session` are answered by the host gate with
+session-effective grant state (registry ∩ session), never the
+registry's wider grants: `bus.session` returns the session's
+actor, its own grant patterns, allowed-action list and counts
+(total/available/allowed/readonly/mutating/confirmation-gated/
+sensitive), per-app totals, the confirmation TTL, and this
+session's pending/approved/denied confirmation counts. It
+echoes no other session, no token, and no registry grant
+patterns, and unknown/revoked sessions are refused. It is a
+read: it cannot widen grants, approve, or execute anything.
 
 ## Operator postures
 

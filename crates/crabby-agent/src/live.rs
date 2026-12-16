@@ -284,12 +284,23 @@ pub fn register_live_suite(
         MailApp::new(mail, p1.allow_mail_body, p1.allow_mail_queue).with_store(paths.mail.clone()),
     ));
 
-    let calendar = load_or_fresh(
+    let mut calendar = load_or_fresh(
         &paths.calendar,
         "calendar",
         crabby_calendar::CalendarStore::new,
         |p| crabby_calendar::load_store(p).map_err(|e| e.to_string()),
     )?;
+    // A fresh live store has no calendars and the facade has
+    // no create-calendar verb, so `calendar.create_event`
+    // could never succeed live (the demo store is seeded with
+    // calendars, which hid this). Seed one default calendar
+    // in memory; it is persisted with the first mutation,
+    // like every other fresh live store.
+    if calendar.calendars.is_empty() {
+        calendar.add_calendar(crabby_calendar::Calendar::new(
+            "personal", "Personal", "#F06423",
+        ));
+    }
     report.loaded.push((
         "calendar".into(),
         format!(
@@ -711,6 +722,84 @@ mod tests {
             )
             .unwrap();
         assert!(!listed.to_string_compact().contains("Wake"), "{listed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_calendar_browser_clipboard_read_back_real_stores_not_demo() {
+        // Three more facades verified against live stores:
+        // state written by one live host is read back by a
+        // fresh live host from disk, while the demo registry
+        // (no --live) has none of it.
+        let dir = temp_dir("p1-live");
+        let opts = live_options(&dir);
+        let mut registry = opts.build_registry().unwrap();
+        registry.set_prompt(Box::new(|_| true));
+        let calendars = call(&mut registry, "calendar.list_calendars", Json::obj(vec![]));
+        let calendar_id = calendars
+            .get("calendars")
+            .and_then(Json::as_arr)
+            .and_then(|items| items.first())
+            .and_then(|c| c.get("id"))
+            .and_then(Json::as_str)
+            .expect("live calendar store has a default calendar")
+            .to_string();
+        call(
+            &mut registry,
+            "calendar.create_event",
+            Json::obj(vec![
+                ("calendar_id", Json::s(calendar_id)),
+                ("title", Json::s("Live dentist")),
+                ("start_unix", Json::Num(1_700_100_000.0)),
+                ("end_unix", Json::Num(1_700_103_600.0)),
+            ]),
+        );
+        call(
+            &mut registry,
+            "browser.add_bookmark",
+            Json::obj(vec![
+                ("title", Json::s("Live bookmark")),
+                ("url", Json::s("https://example.invalid/live")),
+            ]),
+        );
+        call(
+            &mut registry,
+            "clipboard.add",
+            Json::obj(vec![("text", Json::s("live clipboard entry"))]),
+        );
+        drop(registry);
+
+        // Fresh live host: reads come from the persisted
+        // stores, not from demo/sample state.
+        let mut registry2 = opts.build_registry().unwrap();
+        registry2.set_prompt(Box::new(|_| true));
+        let events = call(
+            &mut registry2,
+            "calendar.search_events",
+            Json::obj(vec![("query", Json::s("dentist"))]),
+        );
+        assert!(
+            events.to_string_compact().contains("Live dentist"),
+            "{events:?}"
+        );
+        let bookmarks = call(&mut registry2, "browser.list_bookmarks", Json::obj(vec![]));
+        assert!(
+            bookmarks.to_string_compact().contains("Live bookmark"),
+            "{bookmarks:?}"
+        );
+        let entries = call(&mut registry2, "clipboard.list", Json::obj(vec![]));
+        assert!(
+            entries.to_string_compact().contains("live clipboard entry"),
+            "{entries:?}"
+        );
+
+        // The demo registry has none of the live state.
+        let mut demo = demo_registry();
+        let bookmarks = call(&mut demo, "browser.list_bookmarks", Json::obj(vec![]));
+        assert!(
+            !bookmarks.to_string_compact().contains("Live bookmark"),
+            "{bookmarks:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

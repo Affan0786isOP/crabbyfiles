@@ -572,7 +572,8 @@ impl Registry {
             }
         }
         for desc in bus_descriptors() {
-            // bus.actions/bus.audit are read-only meta; bus.undo
+            // bus.actions/bus.audit/bus.session are read-only
+            // meta; bus.undo
             // is gated per original action at call time.
             let allowed = !desc.mutates || self.grants.iter().any(|g| g == "*" || g == "bus.*");
             let reason = if desc.mutates {
@@ -800,7 +801,7 @@ impl Registry {
 
     fn plan_inner(&mut self, action_id: &str, args: &Json) -> Result<PlannedAction, BusError> {
         match action_id {
-            "bus.actions" | "bus.audit" => {
+            "bus.actions" | "bus.audit" | "bus.session" => {
                 let desc = bus_descriptors()
                     .into_iter()
                     .find(|d| d.id == action_id)
@@ -872,7 +873,8 @@ impl Registry {
     }
 
     /// Execute (or dry-run) one semantic action by qualified id.
-    /// Also serves the `bus.actions` / `bus.audit` / `bus.undo`
+    /// Also serves the `bus.actions` / `bus.audit` /
+    /// `bus.session` / `bus.undo`
     /// meta actions so every transport gets them for free.
     ///
     /// In-process host API: `actor` and `opts.confirmed` are
@@ -962,6 +964,34 @@ impl Registry {
                     now_unix,
                 );
                 return Ok(Json::obj(vec![("actions", Json::Arr(actions))]));
+            }
+            "bus.session" => {
+                // In-process scope: this registry's grants.
+                // Behind the host gate, `Host::request`
+                // intercepts this action and reports the
+                // session-effective view instead, so an agent
+                // never sees registry grants it cannot use.
+                let include_actions = args
+                    .get("include_actions")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                let result = introspection_json(
+                    "registry",
+                    actor,
+                    &self.grants,
+                    &self.descriptors(),
+                    include_actions,
+                    Vec::new(),
+                );
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    "session introspection (registry scope)".into(),
+                    None,
+                    now_unix,
+                );
+                return Ok(result);
             }
             "bus.audit" => {
                 let limit = args
@@ -1335,6 +1365,120 @@ impl Registry {
     }
 }
 
+/// Render capability introspection from an already-annotated
+/// descriptor list. The caller decides the scope: the registry
+/// passes its own grants, the host gate passes the
+/// session-effective (registry ∩ session) annotation, so the
+/// two can never be confused. Only the caller's own grant
+/// patterns are echoed; no other session, token, or host
+/// configuration is included. `extra` carries host-only fields
+/// (session id, confirmation TTL, pending counts).
+pub(crate) fn introspection_json(
+    scope: &str,
+    actor: &str,
+    grants: &[String],
+    descriptors: &[(ActionDescriptor, bool, String)],
+    include_actions: bool,
+    extra: Vec<(&str, Json)>,
+) -> Json {
+    let count = |pred: &dyn Fn(&ActionDescriptor, bool) -> bool| {
+        descriptors
+            .iter()
+            .filter(|(desc, allowed, _)| pred(desc, *allowed))
+            .count()
+    };
+    let mut apps: std::collections::BTreeMap<&str, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for (desc, allowed, _) in descriptors {
+        let entry = apps.entry(desc.app.as_str()).or_default();
+        entry.0 += 1;
+        if *allowed {
+            entry.1 += 1;
+        }
+    }
+    let allowed_actions: Vec<Json> = if include_actions {
+        descriptors
+            .iter()
+            .filter(|(_, allowed, _)| *allowed)
+            .map(|(desc, _, _)| Json::s(&desc.id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let num = |n: usize| Json::Num(n as f64);
+    let mut pairs: Vec<(&str, Json)> = vec![
+        ("scope", Json::s(scope)),
+        ("actor", Json::s(actor)),
+        (
+            "grants",
+            Json::Arr(grants.iter().map(|g| Json::s(g.as_str())).collect()),
+        ),
+        (
+            "counts",
+            Json::obj(vec![
+                ("total", num(descriptors.len())),
+                ("available", num(count(&|d, _| d.available))),
+                ("unavailable", num(count(&|d, _| !d.available))),
+                ("allowed", num(count(&|_, a| a))),
+                ("denied", num(count(&|_, a| !a))),
+                (
+                    "allowed_readonly",
+                    num(count(&|d, a| a && !d.mutates)),
+                ),
+                (
+                    "allowed_mutating",
+                    num(count(&|d, a| a && d.mutates)),
+                ),
+                (
+                    "allowed_requires_confirmation",
+                    num(count(&|d, a| a && d.requires_confirmation)),
+                ),
+                (
+                    "allowed_sensitive",
+                    num(count(&|d, a| a && d.sensitive)),
+                ),
+                (
+                    "allowed_host_confirmation_only",
+                    num(count(&|d, a| a && d.host_confirmation_only)),
+                ),
+            ]),
+        ),
+        (
+            "apps",
+            Json::Arr(
+                apps.into_iter()
+                    .map(|(app, (total, allowed))| {
+                        Json::obj(vec![
+                            ("app", Json::s(app)),
+                            ("total", num(total)),
+                            ("allowed", num(allowed)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("include_actions", Json::Bool(include_actions)),
+        ("allowed_actions", Json::Arr(allowed_actions)),
+        (
+            "notes",
+            Json::Arr(vec![
+                Json::s("deny by default: an action not in allowed_actions is refused"),
+                Json::s(
+                    "confirmation-gated mutations execute only after host approval,                      by re-calling with the single-use confirmation token before it expires",
+                ),
+                Json::s(
+                    "unavailable verbs (including lock/login/credential verbs) are                      never grantable, not even by *",
+                ),
+                Json::s(
+                    "bus.undo is annotated conservatively; execution needs the                      original action's grant",
+                ),
+            ]),
+        ),
+    ];
+    pairs.extend(extra);
+    Json::obj(pairs)
+}
+
 fn bus_descriptors() -> Vec<ActionDescriptor> {
     let empty = Json::obj(vec![
         ("type", Json::s("object")),
@@ -1370,6 +1514,27 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
                     Json::obj(vec![(
                         "limit",
                         Json::obj(vec![("type", Json::s("integer"))]),
+                    )]),
+                ),
+            ]),
+        },
+        ActionDescriptor {
+            id: "bus.session".into(),
+            app: "bus".into(),
+            name: "session".into(),
+            description: "Introspect this session's effective capabilities: actor, grant patterns, allowed actions and counts (deny by default; read-only)".into(),
+            mutates: false,
+            requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![
+                ("type", Json::s("object")),
+                (
+                    "properties",
+                    Json::obj(vec![(
+                        "include_actions",
+                        Json::obj(vec![("type", Json::s("boolean"))]),
                     )]),
                 ),
             ]),

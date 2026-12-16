@@ -61,7 +61,7 @@ fn registry_lists_all_four_apps_with_honest_availability() {
     // text_editor 19 + image_viewer 17 + P1 apps 94 +
     // shell/settings/system/shell-adjacent 102 +
     // auth/login/lock status 18.
-    assert_eq!(list.len(), 309);
+    assert_eq!(list.len(), 310);
     let find = |id: &str| {
         list.iter()
             .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
@@ -419,7 +419,7 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // 1:1 with registry descriptors.
     assert_eq!(tools.len(), host.registry().descriptors().len());
-    assert_eq!(tools.len(), 309);
+    assert_eq!(tools.len(), 310);
     let find = |name: &str| {
         tools
             .iter()

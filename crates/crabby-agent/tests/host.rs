@@ -379,7 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    assert_eq!(descriptors.len(), 309);
+    assert_eq!(descriptors.len(), 310);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -718,5 +718,188 @@ fn approver_prompt_shows_exact_arguments_escaped() {
     assert!(!summaries[0].description.is_empty());
     // ...but Debug (which lands in logs) redacts the values.
     assert!(!format!("{:?}", summaries[0]).contains("Gym"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn completed(host: &mut Host, session: &SessionId, action: &str, args: Json, now: i64) -> Json {
+    match host.request(session, action, &args, false, now).unwrap() {
+        RequestOutcome::Completed(result) => result,
+        other => panic!("{action} should complete, got {other:?}"),
+    }
+}
+
+fn allowed_ids(introspection: &Json) -> Vec<String> {
+    introspection
+        .get("allowed_actions")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn session_introspection_is_session_effective_and_leaks_nothing() {
+    let base = temp_workspace("introspection");
+    // Registry grants everything; sessions are narrower. The
+    // introspection (and bus.actions) must report what the
+    // session can actually call, not the registry's grants.
+    let (mut host, _wide) = host_with(&base, &["*"]);
+    let readonly = host
+        .open_session("reader", vec!["readonly".to_string()])
+        .unwrap();
+
+    // Forged authority keys in the arguments are stripped and
+    // cannot widen the reported (or actual) capabilities.
+    let view = completed(
+        &mut host,
+        &readonly,
+        "bus.session",
+        Json::parse(r#"{"actor":"admin","permissions":["*"],"grants":["*"]}"#).unwrap(),
+        11_000,
+    );
+    assert_eq!(
+        view.get("scope").and_then(Json::as_str),
+        Some("host_session")
+    );
+    assert_eq!(view.get("actor").and_then(Json::as_str), Some("reader"));
+    assert_eq!(
+        view.get("grants").unwrap().as_arr().unwrap(),
+        &[Json::s("readonly")]
+    );
+    assert_eq!(
+        view.get("confirmation_ttl_secs").and_then(Json::as_u64),
+        Some(120)
+    );
+    let counts = view.get("counts").unwrap();
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(310));
+    assert_eq!(
+        counts.get("allowed_mutating").and_then(Json::as_u64),
+        Some(0)
+    );
+    let allowed = allowed_ids(&view);
+    assert!(allowed.iter().any(|id| id == "clock.list_alarms"));
+    assert!(allowed.iter().any(|id| id == "bus.session"));
+    assert!(!allowed.iter().any(|id| id == "clock.add_alarm"));
+    // Sensitive reads stay out of readonly.
+    assert!(!allowed.iter().any(|id| id == "mail.read_message"));
+    // No lock/login/credential verb is ever allowed.
+    assert!(!allowed.iter().any(|id| {
+        (id.starts_with("lock.") || id.starts_with("login.") || id.starts_with("auth."))
+            && !matches!(id.rsplit('.').next(), Some("status" | "actions" | "policy"))
+    }));
+
+    // bus.actions through the host is session-effective too
+    // (regression: it used to delegate to the registry and
+    // report registry grants as allowed).
+    let actions = completed(
+        &mut host,
+        &readonly,
+        "bus.actions",
+        Json::obj(vec![]),
+        11_001,
+    );
+    let list = actions.get("actions").unwrap().as_arr().unwrap();
+    let allowed_of = |id: &str| {
+        list.iter()
+            .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
+            .and_then(|a| a.get("allowed").and_then(Json::as_bool))
+    };
+    assert_eq!(allowed_of("clock.add_alarm"), Some(false));
+    assert_eq!(allowed_of("clock.list_alarms"), Some(true));
+    assert_eq!(allowed_of("bus.session"), Some(true));
+
+    // include_actions:false keeps counts, drops the list.
+    let compact = completed(
+        &mut host,
+        &readonly,
+        "bus.session",
+        Json::obj(vec![("include_actions", Json::Bool(false))]),
+        11_002,
+    );
+    assert!(allowed_ids(&compact).is_empty());
+    assert_eq!(
+        compact
+            .get("counts")
+            .unwrap()
+            .get("total")
+            .and_then(Json::as_u64),
+        Some(310)
+    );
+
+    // Pending counts are per-session and carry no token.
+    let clock = host
+        .open_session("clock-agent", vec!["clock.*".to_string()])
+        .unwrap();
+    let pending = request_alarm(&mut host, &clock, "Pending", 11_003);
+    let clock_view = completed(&mut host, &clock, "bus.session", Json::obj(vec![]), 11_004);
+    assert_eq!(
+        clock_view
+            .get("pending_confirmations")
+            .unwrap()
+            .get("pending")
+            .and_then(Json::as_u64),
+        Some(1)
+    );
+    assert!(
+        !clock_view
+            .to_string_compact()
+            .contains(pending.token.as_str()),
+        "introspection must not echo confirmation tokens"
+    );
+    let reader_view = completed(
+        &mut host,
+        &readonly,
+        "bus.session",
+        Json::obj(vec![]),
+        11_005,
+    );
+    assert_eq!(
+        reader_view
+            .get("pending_confirmations")
+            .unwrap()
+            .get("pending")
+            .and_then(Json::as_u64),
+        Some(0),
+        "another session's pending confirmations must not leak"
+    );
+
+    // Empty-grant session: deny by default, meta reads only.
+    let empty = host.open_session("nobody", Vec::new()).unwrap();
+    let empty_view = completed(&mut host, &empty, "bus.session", Json::obj(vec![]), 11_006);
+    let mut empty_allowed = allowed_ids(&empty_view);
+    empty_allowed.sort();
+    assert_eq!(
+        empty_allowed,
+        vec!["bus.actions", "bus.audit", "bus.session"]
+    );
+
+    // MCP exposes the same surface as bus__session.
+    let call = Json::parse(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus__session","arguments":{}}}"#,
+    )
+    .unwrap();
+    let reply = mcp::handle_message(&mut host, &readonly, &call, 11_007).unwrap();
+    let structured = reply
+        .get("result")
+        .unwrap()
+        .get("structuredContent")
+        .unwrap();
+    assert_eq!(
+        structured.get("actor").and_then(Json::as_str),
+        Some("reader")
+    );
+
+    // Revoked sessions cannot introspect.
+    host.revoke_session(&readonly);
+    let err = host
+        .request(&readonly, "bus.session", &Json::obj(vec![]), false, 11_008)
+        .unwrap_err();
+    assert_eq!(err.code(), "session_revoked");
+    let err = host
+        .session_introspection(&readonly, true, 11_009)
+        .unwrap_err();
+    assert_eq!(err.code(), "session_revoked");
     let _ = std::fs::remove_dir_all(&base);
 }

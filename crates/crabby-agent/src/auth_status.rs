@@ -935,8 +935,8 @@ mod tests {
     fn catalog_shape_and_counts() {
         let registry = registry("*");
         let descriptors = registry.descriptors();
-        // auth 5 + login 6 + lock 7 + bus 3.
-        assert_eq!(descriptors.len(), 21);
+        // auth 5 + login 6 + lock 7 + bus 4.
+        assert_eq!(descriptors.len(), 22);
         for (desc, allowed, _) in &descriptors {
             if desc.app == "bus" {
                 continue;
