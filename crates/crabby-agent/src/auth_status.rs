@@ -47,8 +47,7 @@
 //!   (`password`, `pin`, …), path/scope keys, anything — is
 //!   `invalid_input`, and the value is never echoed or audited.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::bus::{
     schema, ActionDescriptor, BusError, CallOutcome, Registry, SemanticApp, UndoToken,
@@ -230,12 +229,18 @@ pub struct UnavailableAuthStatusProvider;
 impl AuthStatusProvider for UnavailableAuthStatusProvider {}
 
 /// Shared provider handle: one host provider backs all three
-/// surface adapters. The registry is single-threaded by
-/// design, so `Rc<RefCell<..>>` matches its model.
-pub type SharedAuthStatusProvider = Rc<RefCell<dyn AuthStatusProvider>>;
+/// surface adapters. `Arc<Mutex<..>>` because registry apps
+/// are `Send` (the host may move them between threads).
+pub type SharedAuthStatusProvider = Arc<Mutex<dyn AuthStatusProvider + Send>>;
 
 pub fn unavailable_provider() -> SharedAuthStatusProvider {
-    Rc::new(RefCell::new(UnavailableAuthStatusProvider))
+    Arc::new(Mutex::new(UnavailableAuthStatusProvider))
+}
+
+fn lock_provider(
+    provider: &SharedAuthStatusProvider,
+) -> MutexGuard<'_, dyn AuthStatusProvider + Send> {
+    provider.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Register `auth`, `login`, and `lock` adapters over one
@@ -244,10 +249,10 @@ pub fn unavailable_provider() -> SharedAuthStatusProvider {
 /// explicit (non-`readonly`) grant because it is sensitive.
 pub fn register_auth_status(registry: &mut Registry, provider: SharedAuthStatusProvider) {
     registry.register(Box::new(AuthApp {
-        provider: Rc::clone(&provider),
+        provider: Arc::clone(&provider),
     }));
     registry.register(Box::new(LoginApp {
-        provider: Rc::clone(&provider),
+        provider: Arc::clone(&provider),
     }));
     registry.register(Box::new(LockApp { provider }));
 }
@@ -685,7 +690,7 @@ fn policy_json(provider: &SharedAuthStatusProvider, now_unix: i64) -> Json {
     // only, never the backend label or any account data. A
     // provider error (or an invalid snapshot) reports
     // unwired rather than relaying provider detail.
-    let wired = provider.borrow_mut().auth_status(now_unix).ok();
+    let wired = lock_provider(provider).auth_status(now_unix).ok();
     let (backend_state, lockout_policy) = match &wired {
         Some(status)
             if check_label(&status.backend_label).is_ok()
@@ -732,22 +737,19 @@ fn call_surface(
     guard_no_args(args)?;
     let result = match (surface, action) {
         (Surface::Auth, "status") => {
-            let status = provider
-                .borrow_mut()
+            let status = lock_provider(provider)
                 .auth_status(now_unix)
                 .map_err(|_| status_unavailable(surface))?;
             auth_status_json(&status)?
         }
         (Surface::Login, "status") => {
-            let status = provider
-                .borrow_mut()
+            let status = lock_provider(provider)
                 .login_status(now_unix)
                 .map_err(|_| status_unavailable(surface))?;
             login_status_json(&status)?
         }
         (Surface::Lock, "status") => {
-            let status = provider
-                .borrow_mut()
+            let status = lock_provider(provider)
                 .lock_status(now_unix)
                 .map_err(|_| status_unavailable(surface))?;
             lock_status_json(&status)?
@@ -912,7 +914,7 @@ mod tests {
 
     fn registry(grant: &str) -> Registry {
         let mut registry = Registry::new();
-        register_auth_status(&mut registry, Rc::new(RefCell::new(FakeProvider)));
+        register_auth_status(&mut registry, Arc::new(Mutex::new(FakeProvider)));
         if !grant.is_empty() {
             registry.grant(grant);
         }
@@ -1137,7 +1139,7 @@ mod tests {
             }
         }
         let mut registry = Registry::new();
-        register_auth_status(&mut registry, Rc::new(RefCell::new(Hostile)));
+        register_auth_status(&mut registry, Arc::new(Mutex::new(Hostile)));
         registry.grant("*");
         for action in ["auth.status", "login.status", "lock.status"] {
             let err = call(&mut registry, action).unwrap_err();

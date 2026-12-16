@@ -341,8 +341,7 @@ impl App {
                     ThemeKind::Light => ThemeKind::Dark,
                     ThemeKind::Dark => ThemeKind::Glass,
                     ThemeKind::Glass => ThemeKind::Light,
-                })
-                };
+                });
                 self.dark = self.theme.kind != ui::ThemeKind::Light;
                 self.status = match self.theme.kind {
                     ui::ThemeKind::Light => "Light theme",
