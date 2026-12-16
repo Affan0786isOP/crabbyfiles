@@ -7,6 +7,50 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite depth-first integration, 2026-12-16)
+- **Nine core-app finish branches integrated into main**: Explorer
+  type-ahead + Browser select/color/file pickers; Mail + Calendar
+  finish (live CalDAV, persistent store, reminder banner); Notes +
+  Media quality; PDF forms/search + Archive preview; Backup real
+  jobs + Store persisted library; Office find/unsaved-changes;
+  Terminal selection + Editor crash recovery; Image Viewer library
+  curation + Paint dynamics/layered projects; Task Manager
+  performance/resource views + Calculator/Clock/Clipboard finish.
+- **Evidence**: `cargo fmt --check` clean; `cargo test --workspace`
+  2,987 passed, 0 failed, 5 ignored on the integration VM (not
+  real-Windows/Mac proof). Screenshots 823 to 904 (81 new
+  Light/Dark/Glass shots), index regenerated against disk, sha256
+  audit finds no exact duplicates and no blank frames among new shots.
+
+### Added / Fixed (Image Viewer + Paint release finish, 2026-12-16)
+- **Image Viewer library GUI**: Albums surface gained the
+  search/filter/sort control bar (text, favorites, minimum
+  stars, tag, five sorts; Results opens a sorted grid) and the
+  Info panel a Library curation card (favorite, star rating,
+  tag entry, add-to-album, New Album). Curation persists in a
+  versioned `.crabby-library` sidecar (tolerant of stale paths);
+  demo curation is in-memory and labelled. Grid/filmstrip show
+  favorite/rating overlays.
+- **Image Viewer PNG export**: the editor now exports PNG by
+  default via the shared `crabby-suite-ui` encoder (PPM/BMP
+  still selectable); the old "no PNG encoder" claim is gone.
+  JPEG encode remains unclaimed.
+- **Paint layered projects**: new `.crabbypaint` v1 format
+  (layers, masks, opacity, blend, active layer; caps + bounds
+  checks + checksum, corrupt files rejected) with Save Project
+  in the toolbar and magic-detected Open. PNG/BMP export still
+  flattens, labelled in the window.
+- **Paint Brush dynamics panel** (toolbar / `D`): presets
+  (Plain/Ink/Marker/Calligraphy) plus opacity, velocity
+  thinning, taper in/out, stabilizer and spacing sliders wired
+  into the live Brush/Pencil stroke path (`paint_ops`), with
+  fill tolerance and gradient angle controls. Mouse pressure
+  is 1.0 — no stylus pressure is claimed.
+- **Screenshots**: canonical Viewer/Paint Light/Dark/Glass
+  recaptured (Viewer canonical was pre-navy-chrome), plus
+  `viewer-library-*`, `viewer-exif-*` (curation card),
+  `viewer-edit-filter-*` (PNG export) and `paint-dynamics-*`.
+
 ### Added / Fixed (Backup + Store finish, 2026-12-16)
 - **Crabby Backup real jobs in the GUI**: with a jobs file present
   (`--jobs`, `$CRABBY_BACKUP_JOBS`, or
