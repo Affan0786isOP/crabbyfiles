@@ -40,7 +40,7 @@ pub use resource::{
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    ProcessSummary, SystemSummary,
+    PriorityChange, ProcessSummary, SystemSummary,
 };
 
 use std::collections::HashMap;
@@ -689,6 +689,65 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
             })
         }
         Err(e) => Err(format!("Could not run kill for pid {pid}: {e}")),
+    }
+}
+
+/// Current nice value of `pid` from `/proc/<pid>/stat` field 19
+/// (Linux). `None` elsewhere or when unreadable — reported as
+/// unknown, never guessed.
+pub fn process_nice(pid: u32) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // comm (field 2) may contain spaces/parens; fields after
+        // the last ')' start at field 3 (state), so nice (field
+        // 19) is index 16 of the remainder.
+        let rest = stat.rsplit_once(')')?.1;
+        rest.split_whitespace().nth(16)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Set one process's nice value via `renice` (same external-tool
+/// pattern as [`kill_process`]'s `kill`). The OS enforces
+/// ownership and privilege: lowering the nice value (raising
+/// priority) of another user's process, or below the caller's
+/// own limit, fails honestly. Windows has no equivalent in
+/// this app and refuses.
+pub fn set_priority(pid: u32, nice: i32) -> Result<String, String> {
+    kill_guard(pid, std::process::id())?;
+    if !(-20..=19).contains(&nice) {
+        return Err(format!("nice value {nice} out of range -20..=19"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = nice;
+        Err("set_priority is not available on Windows in this app (no priority machinery)".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("renice")
+            .arg("-n")
+            .arg(nice.to_string())
+            .arg("-p")
+            .arg(pid.to_string())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(format!("Set pid {pid} nice to {nice}")),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                Err(if err.is_empty() {
+                    format!("Setting priority of pid {pid} failed (permission?)")
+                } else {
+                    format!("Setting priority of pid {pid} failed: {err}")
+                })
+            }
+            Err(e) => Err(format!("Could not run renice for pid {pid}: {e}")),
+        }
     }
 }
 

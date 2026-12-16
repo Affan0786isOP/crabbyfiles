@@ -33,7 +33,7 @@ pub mod views;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EventSummary,
+    EventSummary, Invitation,
 };
 pub use caldav::{
     calendar_list_request, calendar_multiget_request, calendar_query_request, classify_status,
@@ -45,7 +45,7 @@ pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
-pub use ics::{parse_ics, write_ics, IcsError, IcsImport};
+pub use ics::{parse_ics, write_ics, write_invitation_ics, IcsError, IcsImport};
 pub use model::{
     Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
     ReminderAction, ReminderDue, WeekdayRule,

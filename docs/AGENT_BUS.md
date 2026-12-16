@@ -38,7 +38,7 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
   17, P1 apps 98, shell/settings/system-tools/shell-adjacent
-  99, auth 5, login 6, lock 7, bus 4 — 276 available, 35
+  99, auth 5, login 6, lock 7, bus 4 — 280 available, 31
   unavailable including the never-grantable credential/unlock/
   sign-in verbs; verified by `facade-audit`, see below).
   MCP `tools/list` and `bus.actions` show only actions granted
@@ -196,14 +196,30 @@ reads (history, mail/note bodies, calendar details, PDF text,
 archive contents, and searches over them) are flagged
 `sensitive`, excluded from `readonly`, and audit-redacted. That includes
 `browser.start_download`, `browser.set_privacy_settings`,
-`mail.delete_permanently`, `mail.sync_account`,
-`calendar.send_invitation`, and `notes.purge_note` — there is
+`mail.delete_permanently`, `mail.sync_account`, and
+`notes.purge_note` — there is
 no permanent-delete verb anywhere in the registry (trash
 only). `calendar.import_ics` is wired as an additive, bounded
 in-band import (existing ids skipped, never overwritten,
 always confirms, undo deletes exactly the imported events);
 `notes.export_notes` is a bounded in-band sensitive read
 (bodies included, notes-body opt-in, writes no files).
+`calendar.send_invitation` prepares the iTIP `METHOD:REQUEST`
+invitation ICS for an event's attendees and returns it
+in-band with `sent: false` (details opt-in, always confirms,
+sensitive): there is no mail transport or organizer identity
+in the facade, so nothing is ever actually sent by it.
+`task_manager.set_priority` sets one process's nice value by
+exact pid+name (kill capability, host-confirmation-only, undo
+restores the previous nice where readable — lowering it back
+may need privilege). `image_viewer.edit_image` applies a
+non-destructive edit via the `.crabbyedit` sidecar only
+(write-root confined, host-confirmation-only, undo restores
+the previous sidecar and refuses if it changed since), and
+`image_viewer.copy_to_clipboard` copies the image path text
+into the shared clipboard history (host-confirmation-only,
+undo deletes the entry; unavailable when the host wires no
+shared clipboard).
 `mail.send_message` dispatches to the facade, which always
 refuses: no SMTP transport/credentials are wired to it, and
 `mail.queue_draft` only queues to the Outbox. `store.install`
