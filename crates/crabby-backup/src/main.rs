@@ -158,6 +158,7 @@ struct App {
     hover: Point,
     status: String,
     dialog: bool,
+    health_dialog: bool,
     policy: ConflictPolicy,
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
@@ -173,6 +174,7 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status: "Demo jobs shown. Run demo backup writes only to your temp folder.".into(),
             dialog: false,
+            health_dialog: false,
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
@@ -259,6 +261,70 @@ impl App {
         }
     }
 
+    fn demo_job() -> BackupJob {
+        let root = Self::demo_root();
+        BackupJob::new(
+            "Documents",
+            vec![root.join("documents")],
+            root.join("backups"),
+        )
+    }
+
+    /// Health dialog lines: chain integrity, snapshot compare,
+    /// GFS retention plan and due assessment (engine modules).
+    fn health_lines(&self) -> Vec<String> {
+        let job = Self::demo_job();
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return vec![
+                "No demo snapshots yet.".into(),
+                "Run demo backup (twice for a compare), then reopen Health.".into(),
+                "Nothing outside the temp folder is read.".into(),
+            ];
+        }
+        let mut lines = vec![format!(
+            "{} demo snapshot(s) in {}",
+            snapshots.len(),
+            job.snapshots_dir().display()
+        )];
+        let chain = integrity::verify_chain(&job);
+        lines.push(format!("Chain: {}", chain.summary()));
+        for issue in chain.issues.iter().take(3) {
+            lines.push(format!("Issue {}: {}", issue.snapshot_id, issue.detail));
+        }
+        for warning in chain.warnings.iter().take(2) {
+            lines.push(format!(
+                "Warning {}: {}",
+                warning.snapshot_id, warning.detail
+            ));
+        }
+        if snapshots.len() >= 2 {
+            let a = &snapshots[snapshots.len() - 2];
+            let b = &snapshots[snapshots.len() - 1];
+            match compare_snapshots(&a.dir, &b.dir) {
+                Ok(diff) => lines.push(format!("Compare: {}", diff.summary())),
+                Err(e) => lines.push(format!("Compare failed: {e}")),
+            }
+        } else {
+            lines.push("Compare needs two snapshots; run demo backup again.".into());
+        }
+        let stamps: Vec<(String, u64)> = snapshots
+            .iter()
+            .map(|s| (s.id.clone(), s.manifest.created_unix))
+            .collect();
+        let decisions = plan_gfs_retention(&stamps, &GfsPolicy::default(), now_unix());
+        let keep = decisions.iter().filter(|d| d.keep).count();
+        lines.push(format!(
+            "Retention (GFS default): keep {keep}, prune {} (plan only, nothing deleted)",
+            decisions.len() - keep
+        ));
+        let last = snapshots.last().map(|s| s.manifest.created_unix);
+        let due = assess_job(&job, last, now_unix(), 3600);
+        lines.push(format!("Schedule: {:?}", due.state));
+        lines.push("Encrypted exports (.crabenc) are inspected, never decrypted here.".into());
+        lines
+    }
+
     fn execute_demo_restore(&mut self) {
         let Some(dir) = self.demo_snapshot.clone() else {
             self.status = "Run demo backup first.".into();
@@ -293,6 +359,7 @@ struct Layout {
     verify_btn: Rect,
     restore_btn: Rect,
     backup_btn: Rect,
+    health_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
     let margin = 24.0;
@@ -315,7 +382,8 @@ fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
         history: Rect::new(340.0, 452.0, w - 340.0 - margin, 244.0),
         backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
         verify_btn: Rect::new(552.0, 404.0, 190.0, 36.0),
-        restore_btn: Rect::new(754.0, 404.0, 210.0, 36.0),
+        restore_btn: Rect::new(754.0, 404.0, 196.0, 36.0),
+        health_btn: Rect::new(962.0, 404.0, 194.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -441,16 +509,14 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     button(app, text, &mut p, l.backup_btn, "Back up now (demo)", false);
     button(app, text, &mut p, l.verify_btn, "Verify snapshot", false);
     button(app, text, &mut p, l.restore_btn, "Restore plan...", false);
-    if let Some(summary) = &app.demo_summary {
-        text.draw_right(
-            &mut p,
-            &text.fit(&format!("Demo snapshot: {summary}"), 12.5, w - 976.0),
-            w - 24.0,
-            427.0,
-            12.5,
-            pal.muted,
-        );
-    }
+    button(
+        app,
+        text,
+        &mut p,
+        l.health_btn,
+        "Health / compare...",
+        false,
+    );
 
     draw_history(app, text, &mut p, &l);
 
@@ -474,6 +540,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     if app.dialog {
         draw_dialog(app, text, &mut p, w, h);
+    }
+    if app.health_dialog {
+        draw_health_dialog(app, text, &mut p, w, h);
     }
 }
 
@@ -849,9 +918,78 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let lines = app.health_lines();
+    let dw = (w - 160.0).min(680.0);
+    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        "Backup health",
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        "Esc to close",
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in &lines {
+        if ly > d.bottom() - 64.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.fit(line, 13.0, dw - 48.0),
+            d.x() + 24.0,
+            ly,
+            13.0,
+            pal.text,
+        );
+        ly += 25.0;
+    }
+    button(
+        app,
+        text,
+        p,
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+        "Close",
+        false,
+    );
+}
+
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    if app.health_dialog {
+        let lines = app.health_lines();
+        let dw = (w - 160.0).min(680.0);
+        let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
+            || !d.contains(pt)
+        {
+            app.health_dialog = false;
+        }
+        return;
+    }
     if app.dialog {
         let d = dialog_rect(w, h);
         let policies = [
@@ -899,6 +1037,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if l.restore_btn.contains(pt) {
         app.dialog = true;
+        return;
+    }
+    if l.health_btn.contains(pt) {
+        app.health_dialog = true;
+        app.status = "Health: chain, compare and retention plan. Esc closes.".into();
         return;
     }
     for (i, row) in l.job_rows.iter().enumerate() {
@@ -961,6 +1104,11 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_BACKUP_RENDER").ok())
     {
+        // Screenshot QA: two real demo snapshots (temp folder)
+        // so Health shows a real compare/chain/retention plan.
+        app.run_demo_backup();
+        app.run_demo_backup();
+        app.health_dialog = true;
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
@@ -1002,11 +1150,16 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 Key::Escape => {
-                    if app.dialog {
+                    if app.health_dialog {
+                        app.health_dialog = false;
+                    } else if app.dialog {
                         app.dialog = false;
                     } else {
                         break;
                     }
+                }
+                Key::Char(c) if c.eq_ignore_ascii_case(&'h') => {
+                    app.health_dialog = !app.health_dialog;
                 }
                 Key::Down => {
                     app.selected = (app.selected + 1).min(app.jobs.len() - 1);
@@ -1025,5 +1178,23 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn health_lines_are_honest_without_snapshots_or_real_with_them() {
+        let app = App::new(ThemeKind::Light);
+        let lines = app.health_lines();
+        assert!(!lines.is_empty());
+        // Either the honest empty state or real chain/compare
+        // lines from demo snapshots in the temp folder.
+        assert!(
+            lines[0].contains("No demo snapshots") || lines[0].contains("demo snapshot"),
+            "{lines:?}"
+        );
     }
 }

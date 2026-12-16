@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crabby_archive::analysis::preflight_create;
 use crabby_archive::{
     analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
     CreateSpec, DropQueue, Overwrite, QueueState, SortKey,
@@ -139,6 +140,7 @@ struct App {
     queue: DropQueue,
     spec: CreateSpec,
     status: String,
+    inspect: bool,
 }
 
 impl App {
@@ -154,6 +156,7 @@ impl App {
             queue: DropQueue::new(),
             spec: CreateSpec::default(),
             status: "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.".into(),
+            inspect: false,
         }
     }
     fn open(&mut self, path: PathBuf) {
@@ -275,6 +278,81 @@ impl App {
             self.queue.ready_count()
         );
     }
+    /// Inspect dialog lines: structural probe + listing health
+    /// + create-queue preflight, all engine-computed.
+    fn inspect_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Archive: {}", self.doc.display_name),
+            format!(
+                "Format: {} · {}",
+                format_label(self.doc.format),
+                format_size(self.doc.archive_size)
+            ),
+            format!("Entries: {}", self.doc.entries.len()),
+        ];
+        let probe = &self.doc.probe;
+        if let Some(z) = &probe.zip {
+            lines.push(format!(
+                "ZIP: {} entries in central directory{}",
+                z.entries_total,
+                if z.zip64 { " · ZIP64" } else { "" }
+            ));
+            if z.multi_disk {
+                lines.push("Multi-disk archive: other volumes are required.".into());
+            }
+            if let Some(n) = z.encrypted_entries {
+                lines.push(format!("Encrypted entries: {n} (decryption not supported)"));
+            }
+        }
+        if let Some(t) = &probe.tar {
+            lines.push(format!(
+                "TAR {}: {} headers, {} bad checksums{}",
+                t.variant.label(),
+                t.headers_scanned,
+                t.bad_checksums,
+                if t.truncated { " · truncated" } else { "" }
+            ));
+        }
+        if let Some(g) = &probe.gzip {
+            lines.push(format!(
+                "Gzip header: {}",
+                g.original_name
+                    .clone()
+                    .unwrap_or_else(|| "no original name".into())
+            ));
+        }
+        if let Some(split) = &probe.split {
+            lines.push(format!(
+                "Split volume: {} ({})",
+                split.base_name, split.scheme
+            ));
+        }
+        if probe.needs_other_volumes() {
+            lines.push("This file alone cannot be extracted.".into());
+        }
+        for w in &probe.warnings {
+            lines.push(format!("Warning: {w}"));
+        }
+        let health = analyze_listing(&self.doc.entries);
+        lines.push(format!("Listing health: {}", health.summary()));
+        for (name, size) in health.largest.iter().take(3) {
+            lines.push(format!("Largest: {name} ({})", format_size(*size)));
+        }
+        match self.queue.expand() {
+            Ok((items, warnings)) => {
+                let pf = preflight_create(&items);
+                lines.push(format!("Create queue preflight: {}", pf.summary()));
+                for w in warnings.iter().take(3) {
+                    lines.push(format!("Queue warning: {w}"));
+                }
+            }
+            Err(e) => lines.push(format!("Create queue preflight unavailable: {e}")),
+        }
+        if self.is_sample {
+            lines.push("Sample archive: probe values are illustrative.".into());
+        }
+        lines
+    }
     fn cycle_theme(&mut self) {
         self.theme = match self.theme.kind {
             ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
@@ -297,6 +375,7 @@ enum Btn {
     ExtractAll,
     ExtractSelected,
     Test,
+    Inspect,
     Format,
     Level,
     Create,
@@ -330,7 +409,8 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
         0.0,
         &mut out,
     );
-    push(Btn::Test, "Test".into(), 64.0, false, 14.0, &mut out);
+    push(Btn::Test, "Test".into(), 64.0, false, 0.0, &mut out);
+    push(Btn::Inspect, "Inspect".into(), 84.0, false, 14.0, &mut out);
     push(
         Btn::Format,
         format!("Format: {}", app.spec.format.label()),
@@ -342,7 +422,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     push(
         Btn::Level,
         format!("Level: {}", app.spec.level.label()),
-        196.0,
+        168.0,
         false,
         0.0,
         &mut out,
@@ -763,6 +843,55 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, CRAB);
     }
 
+    if app.inspect {
+        // Opaque dialog over a dim backdrop (Glass included).
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+        let dw = (w - 160.0).min(640.0);
+        let lines = app.inspect_lines();
+        let dh = (92.0 + lines.len() as f32 * 24.0).min(h - 120.0);
+        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        text.draw(
+            &mut p,
+            "Inspect archive",
+            d.x() + 24.0,
+            d.y() + 38.0,
+            19.0,
+            pal.ink,
+        );
+        text.draw_right(
+            &mut p,
+            "Esc to close",
+            d.right() - 24.0,
+            d.y() + 38.0,
+            12.0,
+            pal.muted,
+        );
+        let mut ly = d.y() + 72.0;
+        for line in &lines {
+            if ly > d.bottom() - 20.0 {
+                break;
+            }
+            text.draw(
+                &mut p,
+                &text.fit(line, 13.0, dw - 48.0),
+                d.x() + 24.0,
+                ly,
+                13.0,
+                pal.ink,
+            );
+            ly += 24.0;
+        }
+    }
+
     // Status bar: navy chrome matching the title band.
     let pal = suite::palette(t.kind);
     p.rounded_rect_gradient(
@@ -779,7 +908,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     text.draw_right(
         &mut p,
-        "E extract  ·  T test  ·  drop archive to open, files to queue",
+        "E extract  ·  T test  ·  I inspect  ·  drop archive to open, files to queue",
         w - 14.0,
         h - 10.0,
         12.0,
@@ -795,6 +924,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 Btn::ExtractAll => app.extract(false),
                 Btn::ExtractSelected => app.extract(true),
                 Btn::Test => app.test(),
+                Btn::Inspect => {
+                    app.inspect = true;
+                    app.status =
+                        "Inspect: probe, listing health and create preflight. Esc closes.".into();
+                }
                 Btn::Format => {
                     app.spec.format = app.spec.format.next();
                     app.status = format!("New archives will be {}.", app.spec.format.label());
@@ -888,6 +1022,7 @@ fn main() {
         let _ = std::fs::write(&b, "file,bytes\nbeach.jpg,204800\n");
         app.queue.add_paths(&[a, b]);
         app.test();
+        app.inspect = true;
         app.status = format!(
             "{}  ·  Sample archive; drop a real archive to open it.",
             app.status
@@ -969,16 +1104,22 @@ fn main() {
             }
             Some(Event::Key {
                 key, pressed: true, ..
-            }) => {
-                if let Key::Char(c) = key {
+            }) => match key {
+                Key::Escape if app.inspect => {
+                    app.inspect = false;
+                    dirty = true;
+                }
+                Key::Char(c) => {
                     match c.to_ascii_lowercase() {
-                        'e' => app.extract(false),
-                        't' => app.test(),
+                        'e' if !app.inspect => app.extract(false),
+                        't' if !app.inspect => app.test(),
+                        'i' => app.inspect = !app.inspect,
                         _ => {}
                     }
                     dirty = true;
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         if dirty {
@@ -989,5 +1130,28 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_lines_cover_probe_health_and_preflight() {
+        let app = App::new(suite::theme_for(ThemeKind::Light));
+        let lines = app.inspect_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Listing health")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Create queue preflight")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Sample archive")),
+            "{lines:?}"
+        );
     }
 }

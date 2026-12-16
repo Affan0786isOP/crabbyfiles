@@ -18,11 +18,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_calculator::analysis::{breakdown_between, loan, parse_dataset, summarize, Date};
+use crabby_calculator::analysis::{
+    breakdown_between, geometric_mean, histogram, linear_regression, loan, outliers, parse_dataset,
+    percentile_rank, summarize, z_score, Date,
+};
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
 use crabby_calculator::engine::{evaluate_with_x, AngleMode};
-use crabby_calculator::graph::analysis_summary;
+use crabby_calculator::graph::{analysis_summary, derivative, integrate};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -104,7 +107,7 @@ impl App {
             prog_entry: String::new(),
             graph_expr: "sin(x) + x/4".into(),
             graph_range: 10.0,
-            stats_text: "2, 4, 4, 4, 5, 5, 7, 9".into(),
+            stats_text: "2, 4, 4, 4, 5, 5, 7, 9, 42".into(),
             focus_stats: false,
             date_a: Date::new(2026, 12, 15).unwrap(),
             date_b: Date::new(2027, 12, 25).unwrap(),
@@ -1508,6 +1511,26 @@ fn draw_graph_tab(
         let summary = analysis_summary(&app.graph_expr, -range, range);
         let shown = text.fit(&summary, 13.0, plot.width() - 28.0);
         text.draw(p, &shown, plot.x() + 14.0, plot.y() + 24.0, 13.0, pal.muted);
+        // Derivative at 0 + definite integral over the visible
+        // range (numeric, engine graph module); honest n/a when
+        // the expression is not finite there.
+        let deriv = derivative(&app.graph_expr, 0.0)
+            .map(|v| format_number((v * 1e6).round() / 1e6))
+            .unwrap_or_else(|| "n/a".into());
+        let integral = integrate(&app.graph_expr, -range, range)
+            .map(|v| format_number((v * 1e6).round() / 1e6))
+            .unwrap_or_else(|| "n/a".into());
+        text.draw(
+            p,
+            &format!(
+                "f'(0) = {deriv}  ·  integral over [{}, {}] = {integral}",
+                -range, range
+            ),
+            plot.x() + 14.0,
+            plot.y() + 46.0,
+            13.0,
+            pal.muted,
+        );
     }
 }
 
@@ -1691,10 +1714,12 @@ fn draw_date_stats_tab(
         px += bw + 8.0;
     }
     let mut sy = y + 178.0;
-    match parse_dataset(&app.stats_text)
-        .and_then(|v| summarize(&v).ok_or_else(|| "no usable numbers".to_string()))
-    {
-        Ok(s) => {
+    match parse_dataset(&app.stats_text).and_then(|v| {
+        summarize(&v)
+            .map(|s| (v, s))
+            .ok_or_else(|| "no usable numbers".to_string())
+    }) {
+        Ok((values, s)) => {
             let modes = if s.modes.is_empty() {
                 "none".to_string()
             } else {
@@ -1704,7 +1729,7 @@ fn draw_date_stats_tab(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let rows: [(&str, String); 11] = [
+            let rows: Vec<(&str, String)> = vec![
                 ("Count", format!("{}", s.count)),
                 ("Sum", format_number(s.sum)),
                 ("Mean", format_number(s.mean)),
@@ -1727,16 +1752,90 @@ fn draw_date_stats_tab(
                     format!("{} / {}", format_number(s.q1), format_number(s.q3)),
                 ),
                 ("IQR", format_number(s.iqr)),
+                (
+                    "Geometric mean",
+                    geometric_mean(&values)
+                        .map(format_number)
+                        .unwrap_or_else(|| "n/a (needs positives)".into()),
+                ),
+                ("Outliers (1.5 IQR)", {
+                    let o = outliers(&values);
+                    if o.is_empty() {
+                        "none".into()
+                    } else {
+                        o.iter()
+                            .map(|v| format_number(*v))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                }),
+                ("Trend vs index (regression)", {
+                    let xs: Vec<f64> = (0..values.len()).map(|i| i as f64).collect();
+                    match linear_regression(&xs, &values) {
+                        Some(r) => format!(
+                            "y = {}x {} {} (r = {})",
+                            format_number((r.slope * 1000.0).round() / 1000.0),
+                            if r.intercept < 0.0 { "-" } else { "+" },
+                            format_number((r.intercept.abs() * 1000.0).round() / 1000.0),
+                            format_number((r.r * 1000.0).round() / 1000.0)
+                        ),
+                        None => "n/a".into(),
+                    }
+                }),
+                (
+                    "Max percentile / z",
+                    format!(
+                        "{} / {}",
+                        percentile_rank(&values, s.max)
+                            .map(|v| format!("{v:.0}%"))
+                            .unwrap_or_else(|| "n/a".into()),
+                        z_score(&values, s.max)
+                            .map(|v| format_number((v * 100.0).round() / 100.0))
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
             ];
             for (label, value) in rows {
                 text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
                 text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
-                sy += 30.0;
+                sy += 25.0;
                 p.line(
-                    Point::new(rx + 18.0, sy - 8.0),
-                    Point::new(rx + col_w - 18.0, sy - 8.0),
+                    Point::new(rx + 18.0, sy - 6.0),
+                    Point::new(rx + col_w - 18.0, sy - 6.0),
                     1.0,
                     pal.border.with_alpha(110),
+                );
+            }
+            // Freedman-Diaconis histogram (engine bins).
+            let bins = histogram(&values);
+            if !bins.is_empty() && sy + 64.0 < y + h {
+                text.draw(p, "Histogram", rx + 18.0, sy + 14.0, 12.5, pal.muted);
+                let max_count = bins.iter().map(|b| b.count).max().unwrap_or(1) as f32;
+                let bw = (col_w - 36.0) / bins.len() as f32;
+                for (i, bin) in bins.iter().enumerate() {
+                    let bh = 34.0 * bin.count as f32 / max_count;
+                    p.rounded_rect(
+                        Rect::new(
+                            rx + 18.0 + i as f32 * bw + 1.0,
+                            sy + 56.0 - bh,
+                            (bw - 2.0).max(2.0),
+                            bh.max(2.0),
+                        ),
+                        3.0,
+                        CRAB.with_alpha(200),
+                    );
+                }
+                text.draw(
+                    p,
+                    &format!(
+                        "{} to {}",
+                        format_number(bins.first().unwrap().lo),
+                        format_number(bins.last().unwrap().hi)
+                    ),
+                    rx + 18.0,
+                    sy + 72.0,
+                    11.5,
+                    pal.faint,
                 );
             }
         }
@@ -2087,5 +2186,20 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn stats_dataset_has_outlier_for_analysis_rows() {
+        let app = App::new(ThemeKind::Light, true);
+        let values = parse_dataset(&app.stats_text).unwrap();
+        assert_eq!(outliers(&values), vec![42.0]);
+        assert!(geometric_mean(&values).is_some());
+        assert!(histogram(&values).len() > 1);
+        assert!(derivative("x^2", 0.0).unwrap().abs() < 0.001);
     }
 }
