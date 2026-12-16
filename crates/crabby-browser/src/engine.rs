@@ -2872,6 +2872,20 @@ impl Offset {
     }
 }
 
+/// One axis of `overflow`. `Hidden` covers the scrollable
+/// values `hidden|auto|scroll`: they clip descendants to the
+/// padding box and establish a block formatting context. This
+/// slice paints the clip only -- no scrollbars and no scroll
+/// offsets are invented for `auto`/`scroll`. `Clip`
+/// (`overflow: clip`) clips without establishing a BFC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overflow {
+    #[default]
+    Visible,
+    Clip,
+    Hidden,
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub color: CssColor,
@@ -2938,9 +2952,17 @@ pub struct ComputedStyle {
     /// top, right, bottom, left.
     pub offsets: [Option<Offset>; 4],
     pub z_index: Option<i32>,
-    /// `overflow: hidden|auto|scroll` -- establishes a block
-    /// formatting context (contains floats, narrows beside
-    /// them). Clipping itself is not implemented yet.
+    /// Per-axis `overflow` (see [`Overflow`]). Descendants
+    /// paint clipped to this box's padding box on each
+    /// non-visible axis; a visible axis paired with a
+    /// scrollable one computes to `auto` per CSS, so it
+    /// clips too, while `clip` + `visible` clips one axis.
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    /// Either axis is scrollable (`hidden|auto|scroll`):
+    /// establishes a block formatting context (contains
+    /// floats, narrows beside them). Kept in sync with
+    /// `overflow_x`/`overflow_y` by the declaration parser.
     pub overflow_bfc: bool,
     pub line_height: f32,
     pub border_width: f32,
@@ -3002,6 +3024,8 @@ impl Default for ComputedStyle {
             clear: Clear::None,
             offsets: [None; 4],
             z_index: None,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             overflow_bfc: false,
             line_height: 1.35,
             border_width: 0.0,
@@ -3689,14 +3713,32 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 };
             }
             "overflow" | "overflow-x" | "overflow-y" => {
-                if v.split_whitespace().any(|p| {
-                    matches!(
-                        p.to_ascii_lowercase().as_str(),
-                        "hidden" | "auto" | "scroll" | "clip"
-                    )
-                }) {
-                    style.overflow_bfc = true;
+                // Later declarations override earlier ones, so
+                // `overflow:hidden` followed by
+                // `overflow:visible` really un-clips (and the
+                // shorthand takes one value, or two for x/y).
+                let parse_axis = |p: &str| match p.to_ascii_lowercase().as_str() {
+                    "visible" => Some(Overflow::Visible),
+                    "clip" => Some(Overflow::Clip),
+                    "hidden" | "auto" | "scroll" => Some(Overflow::Hidden),
+                    _ => None,
+                };
+                let parts: Vec<Overflow> = v.split_whitespace().filter_map(parse_axis).collect();
+                match (name.as_str(), parts.as_slice()) {
+                    ("overflow", [x]) => {
+                        style.overflow_x = *x;
+                        style.overflow_y = *x;
+                    }
+                    ("overflow", [x, y, ..]) => {
+                        style.overflow_x = *x;
+                        style.overflow_y = *y;
+                    }
+                    ("overflow-x", [x, ..]) => style.overflow_x = *x,
+                    ("overflow-y", [y, ..]) => style.overflow_y = *y,
+                    _ => {}
                 }
+                style.overflow_bfc =
+                    style.overflow_x == Overflow::Hidden || style.overflow_y == Overflow::Hidden;
             }
             _ => {}
         }
@@ -4091,6 +4133,44 @@ impl FormState {
     }
 }
 
+/// Paint-time clip rectangle in zoomed document coordinates
+/// (the same space as the `Paint` item carrying it): the
+/// intersection of every ancestor overflow box's padding box.
+/// Carried per item rather than as ClipPush/ClipPop display
+/// items because layout stable-sorts paint by stacking key,
+/// which would reorder push/pop away from the items they
+/// bracket. The shell rasterizes each item under this clip,
+/// so backgrounds, borders, text glyphs, images, and form
+/// controls all crop (never squash) at the padding edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl ClipRect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    /// Intersection; an empty result keeps zero width/height
+    /// at the clamped origin so nothing paints.
+    pub fn intersect(&self, other: ClipRect) -> ClipRect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        ClipRect {
+            x,
+            y,
+            w: (self.right().min(other.right()) - x).max(0.0),
+            h: (self.bottom().min(other.bottom()) - y).max(0.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
     Fill {
@@ -4105,6 +4185,8 @@ pub enum Paint {
         /// CSS painting order (see WEBFONTS.md sibling notes in
         /// engine docs); 0 = ordinary in-flow fill.
         z: i32,
+        /// Ancestor overflow clip, if any (see [`ClipRect`]).
+        clip: Option<ClipRect>,
     },
     Text {
         x: f32,
@@ -4126,6 +4208,8 @@ pub enum Paint {
         webfont: Option<usize>,
         link: Option<String>,
         z: i32,
+        /// Ancestor overflow clip, if any (see [`ClipRect`]).
+        clip: Option<ClipRect>,
     },
     /// Decoded image (or alt placeholder when `image` is None).
     Image {
@@ -4136,6 +4220,8 @@ pub enum Paint {
         alt: String,
         image: Option<Arc<render::Image>>,
         z: i32,
+        /// Ancestor overflow clip, if any (see [`ClipRect`]).
+        clip: Option<ClipRect>,
     },
     /// Form widget. The shell draws chrome + label/value and
     /// registers the matching [`ControlHit`] for interaction.
@@ -4151,10 +4237,28 @@ pub enum Paint {
         disabled: bool,
         focused: bool,
         z: i32,
+        /// Ancestor overflow clip, if any (see [`ClipRect`]).
+        clip: Option<ClipRect>,
     },
 }
 
 impl Paint {
+    pub fn clip(&self) -> Option<ClipRect> {
+        match self {
+            Paint::Fill { clip, .. }
+            | Paint::Text { clip, .. }
+            | Paint::Image { clip, .. }
+            | Paint::Control { clip, .. } => *clip,
+        }
+    }
+    fn clip_mut(&mut self) -> &mut Option<ClipRect> {
+        match self {
+            Paint::Fill { clip, .. }
+            | Paint::Text { clip, .. }
+            | Paint::Image { clip, .. }
+            | Paint::Control { clip, .. } => clip,
+        }
+    }
     pub fn z(&self) -> i32 {
         match self {
             Paint::Fill { z, .. }
@@ -4640,11 +4744,19 @@ pub fn layout_document_viewport(
     let paint_bottom = ctx
         .items
         .iter()
-        .map(|item| match item {
-            Paint::Fill { y, h, .. } | Paint::Image { y, h, .. } | Paint::Control { y, h, .. } => {
-                (y + h) / zoom
-            }
-            Paint::Text { y, size, .. } => (y + size * 0.35) / zoom,
+        .map(|item| {
+            let bottom = match item {
+                Paint::Fill { y, h, .. }
+                | Paint::Image { y, h, .. }
+                | Paint::Control { y, h, .. } => y + h,
+                Paint::Text { y, size, .. } => y + size * 0.35,
+            };
+            // Overflow-clipped paint is not scrollable overflow.
+            let bottom = match item.clip() {
+                Some(clip) => bottom.min(clip.bottom()),
+                None => bottom,
+            };
+            bottom / zoom
         })
         .fold(0.0f32, f32::max);
     let height = height.max(paint_bottom);
@@ -5090,6 +5202,15 @@ impl Ctx<'_> {
                 None,
             );
         }
+        // Descendant paint starts here; if this box clips
+        // (overflow != visible) everything emitted from here
+        // to the end of layout -- in-flow, floated, and abspos
+        // descendants whose containing block is this box or
+        // below it -- is clipped to the padding box below.
+        // Abspos boxes deferred to an ancestor containing
+        // block and fixed boxes are emitted outside this
+        // slice, so they escape the clip, as in CSS.
+        let clip_start = self.marks();
         // Positioned boxes are containing blocks for abspos
         // descendants (padding box). The frame collects them
         // until this box's height is final.
@@ -5203,6 +5324,7 @@ impl Ctx<'_> {
             // outside it.
             self.floats.truncate(floats_before);
         }
+        self.apply_overflow_clip(clip_start, &style, box_x, box_y, box_w, box_h);
         if let Some(bg) = style.background {
             self.items.insert(
                 insert_at,
@@ -5213,6 +5335,7 @@ impl Ctx<'_> {
                     h: box_h * self.zoom,
                     color: bg,
                     z: self.z_key(0),
+                    clip: None,
                 },
             );
         }
@@ -5478,12 +5601,16 @@ impl Ctx<'_> {
         let (dx, dy) = (dx * self.zoom, dy * self.zoom);
         for item in &mut self.items[start.0..end.0] {
             match item {
-                Paint::Fill { x, y, .. }
-                | Paint::Text { x, y, .. }
-                | Paint::Image { x, y, .. }
-                | Paint::Control { x, y, .. } => {
+                Paint::Fill { x, y, clip, .. }
+                | Paint::Text { x, y, clip, .. }
+                | Paint::Image { x, y, clip, .. }
+                | Paint::Control { x, y, clip, .. } => {
                     *x += dx;
                     *y += dy;
+                    if let Some(clip) = clip {
+                        clip.x += dx;
+                        clip.y += dy;
+                    }
                 }
             }
         }
@@ -5520,6 +5647,12 @@ impl Ctx<'_> {
         let ih_z = ih * self.zoom;
         let target_z = target * self.zoom;
         for item in &mut self.items[start.0..end.0] {
+            if let Some(clip) = item.clip_mut() {
+                let rel_y = clip.y - top;
+                if (rel_y + clip.h - ih_z).abs() < 2.0 && clip.h > ih_z * 0.5 {
+                    clip.h = target_z - rel_y;
+                }
+            }
             if let Paint::Fill { y, h, .. } = item {
                 let rel_y = *y - top;
                 if (rel_y + *h - ih_z).abs() < 2.0 && *h > ih_z * 0.5 {
@@ -5535,6 +5668,91 @@ impl Ctx<'_> {
 
     fn marks(&self) -> (usize, usize, usize) {
         (self.items.len(), self.links.len(), self.controls.len())
+    }
+
+    /// Clip descendant paint emitted since `start` to this
+    /// box's padding box (border box minus border widths;
+    /// CSS clips overflow at the padding edge, so children
+    /// never paint over the border). Nested overflow boxes
+    /// intersect: the inner box applies its clip first, then
+    /// each ancestor intersects its own. Link/control hit
+    /// boxes shrink to the same rect so clipped-away parts
+    /// are not clickable. A visible axis paired with a
+    /// scrollable axis computes to `auto` (clips); `clip`
+    /// paired with `visible` clips only its own axis, modeled
+    /// with a large finite span on the other axis.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_overflow_clip(
+        &mut self,
+        start: (usize, usize, usize),
+        style: &ComputedStyle,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) {
+        let clip_x = style.overflow_x != Overflow::Visible || style.overflow_y == Overflow::Hidden;
+        let clip_y = style.overflow_y != Overflow::Visible || style.overflow_x == Overflow::Hidden;
+        if !clip_x && !clip_y {
+            return;
+        }
+        const SPAN: f32 = 1_000_000.0;
+        let bw = style.border_width;
+        let rect = ClipRect {
+            x: if clip_x {
+                (box_x + bw) * self.zoom
+            } else {
+                -SPAN
+            },
+            y: if clip_y {
+                (box_y + bw) * self.zoom
+            } else {
+                -SPAN
+            },
+            w: if clip_x {
+                (box_w - bw * 2.0).max(0.0) * self.zoom
+            } else {
+                SPAN * 2.0
+            },
+            h: if clip_y {
+                (box_h - bw * 2.0).max(0.0) * self.zoom
+            } else {
+                SPAN * 2.0
+            },
+        };
+        for item in &mut self.items[start.0..] {
+            let clip = item.clip_mut();
+            *clip = Some(match *clip {
+                Some(existing) => existing.intersect(rect),
+                None => rect,
+            });
+        }
+        for link in &mut self.links[start.1..] {
+            let hit = ClipRect {
+                x: link.x,
+                y: link.y,
+                w: link.w,
+                h: link.h,
+            }
+            .intersect(rect);
+            link.x = hit.x;
+            link.y = hit.y;
+            link.w = hit.w;
+            link.h = hit.h;
+        }
+        for control in &mut self.controls[start.2..] {
+            let hit = ClipRect {
+                x: control.x,
+                y: control.y,
+                w: control.w,
+                h: control.h,
+            }
+            .intersect(rect);
+            control.x = hit.x;
+            control.y = hit.y;
+            control.w = hit.w;
+            control.h = hit.h;
+        }
     }
 
     /// Estimated shrink-to-fit width for a flex/grid item.
@@ -7105,6 +7323,7 @@ impl Ctx<'_> {
                     alt: alt.clone(),
                     image: image.clone(),
                     z: self.z_key(1),
+                    clip: None,
                 });
             }
             AtomicKind::Control {
@@ -7124,6 +7343,7 @@ impl Ctx<'_> {
                     disabled: hit.disabled,
                     focused: *focused,
                     z: self.z_key(1),
+                    clip: None,
                 });
                 let mut hit = hit.clone();
                 hit.z = self.z_key(1);
@@ -7409,6 +7629,7 @@ impl Ctx<'_> {
             h: h * self.zoom,
             color,
             z: self.z_key(0),
+            clip: None,
         });
     }
 
@@ -7438,6 +7659,7 @@ impl Ctx<'_> {
             webfont,
             link,
             z: self.z_key(2),
+            clip: None,
         });
     }
 }
@@ -9798,10 +10020,33 @@ mod tests {
                     h,
                     color: c,
                     z,
+                    ..
                 } if *c == color => Some((*x, *y, *w, *h, *z)),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    fn fill_clip(layout: &Layout, color: CssColor) -> Option<ClipRect> {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Fill { color: c, clip, .. } if *c == color => Some(*clip),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    fn text_clip(layout: &Layout, word: &str) -> Option<ClipRect> {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Text { text, clip, .. } if text == word => Some(*clip),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text paint {word:?}"))
     }
 
     #[test]
@@ -9956,6 +10201,163 @@ mod tests {
         let (_doc, layout) = laid_out(html, "https://example.com/");
         let (_, below_y, _, _) = text_paint(&layout, "BelowBfc");
         assert!(below_y >= 80.0, "below BFC baseline {below_y}");
+    }
+
+    #[test]
+    fn overflow_hidden_clips_child_to_padding_box() {
+        // Child is far larger than the overflow:hidden parent;
+        // its paint carries a clip at the parent's padding box
+        // (inside the 5px border, including the 10px padding),
+        // while the parent's own background is unclipped.
+        let html = "<html><head><style>body{margin:0}\
+            .clip{width:200px;height:100px;padding:10px;border:5px solid #000;\
+            overflow:hidden;background:yellow}\
+            .kid{width:400px;height:300px;background:red;\
+            position:relative;left:60px}</style></head><body>\
+            <div class=\"clip\"><div class=\"kid\"></div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (kx, ky, kw, kh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        // In-flow width clamps to the 200px content box; the
+        // relative shift pushes the right edge past the clip.
+        assert_eq!((kx, ky, kw, kh), (75.0, 15.0, 200.0, 300.0));
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 5.0,
+                y: 5.0,
+                w: 220.0,
+                h: 120.0
+            }),
+            "kid clipped to the padding box, not the border or content box"
+        );
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 255, 0)), None);
+        // Clipped overflow does not extend the page height:
+        // 100 content + 20 padding + 10 border.
+        assert_eq!(layout.height, 130.0);
+    }
+
+    #[test]
+    fn overflow_visible_paints_unclipped() {
+        let html = "<html><head><style>body{margin:0}\
+            .open{width:200px;height:100px;overflow:visible}\
+            .kid{width:400px;height:300px;background:red}</style></head><body>\
+            <div class=\"open\"><div class=\"kid\"></div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 0, 0)), None);
+        // Visible overflow still extends the scrollable height.
+        assert_eq!(layout.height, 300.0);
+    }
+
+    #[test]
+    fn nested_overflow_clips_intersect() {
+        // Inner clip box (150,100,200x150) sticks out of the
+        // outer (0,0,300x200); the grandchild's clip is the
+        // intersection, and the inner box's own background is
+        // clipped by the outer box only.
+        let html = "<html><head><style>body{margin:0}\
+            .outer{width:300px;height:200px;overflow:hidden}\
+            .inner{width:200px;height:150px;margin:100px 0 0 150px;\
+            overflow:hidden;background:blue}\
+            .kid{width:400px;height:400px;background:red}</style></head><body>\
+            <div class=\"outer\"><div class=\"inner\"><div class=\"kid\"></div>\
+            </div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(255, 0, 0)),
+            Some(ClipRect {
+                x: 150.0,
+                y: 100.0,
+                w: 150.0,
+                h: 100.0
+            })
+        );
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(0, 0, 255)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 0.0,
+                w: 300.0,
+                h: 200.0
+            })
+        );
+    }
+
+    #[test]
+    fn overflow_hidden_clips_text_and_link_hits() {
+        // Text below the box and text shifted past its right
+        // edge both carry the clip; the shifted link's hit box
+        // shrinks to nothing so it is not clickable where it
+        // does not paint.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .clip{width:200px;height:30px;overflow:hidden}\
+            .shift{position:relative;left:250px}</style></head><body>\
+            <div class=\"clip\"><p>Inside</p>\
+            <p class=\"shift\"><a href=\"/x\">ShiftedOut</a></p>\
+            <p>BelowOut</p></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let clip = Some(ClipRect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 30.0,
+        });
+        assert_eq!(text_clip(&layout, "Inside"), clip);
+        assert_eq!(text_clip(&layout, "ShiftedOut"), clip);
+        assert_eq!(text_clip(&layout, "BelowOut"), clip);
+        let (sx, sy, _, _) = text_paint(&layout, "ShiftedOut");
+        assert!(sx >= 250.0 && sy > 30.0, "shifted run at {sx},{sy}");
+        assert_eq!(layout.link_at(sx + 2.0, sy - 2.0), None);
+    }
+
+    #[test]
+    fn overflow_override_scrollable_and_clip_axis() {
+        // A later `visible` overrides an earlier `hidden`;
+        // `auto` clips like `hidden` (no scrollbars invented);
+        // `overflow-x: clip` alone clips only horizontally and
+        // does not establish a BFC.
+        let html = "<html><head><style>body{margin:0}\
+            .reopen{width:200px;height:100px;overflow:hidden;overflow:visible}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .xonly{width:200px;height:100px;overflow-x:clip}\
+            .kid{width:400px;height:300px}\
+            .red{background:red} .green{background:green} .blue{background:blue}\
+            </style></head><body>\
+            <div class=\"reopen\"><div class=\"kid red\"></div></div>\
+            <div class=\"scroller\"><div class=\"kid green\"></div></div>\
+            <div class=\"xonly\"><div class=\"kid blue\"></div></div>\
+            </body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(fill_clip(&layout, CssColor::rgb(255, 0, 0)), None);
+        // Scroller sits below the 100px reopen box.
+        assert_eq!(
+            fill_clip(&layout, CssColor::rgb(0, 128, 0)),
+            Some(ClipRect {
+                x: 0.0,
+                y: 100.0,
+                w: 200.0,
+                h: 100.0
+            })
+        );
+        let xclip = fill_clip(&layout, CssColor::rgb(0, 0, 255)).expect("x clip");
+        assert_eq!((xclip.x, xclip.w), (0.0, 200.0));
+        assert!(xclip.y < -10_000.0 && xclip.h > 10_000.0, "{xclip:?}");
+
+        // overflow:clip contains no floats (no BFC), unlike
+        // the overflow:hidden case in the float test above.
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .f{float:left;width:100px;height:80px;background:red}\
+            .clipbox{overflow:clip}</style></head><body>\
+            <div class=\"clipbox\"><div class=\"f\"></div><p>Inside</p></div>\
+            <div>BelowClip</div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (_, below_y, _, _) = text_paint(&layout, "BelowClip");
+        assert!(
+            below_y < 80.0,
+            "clip is not a BFC, below baseline {below_y}"
+        );
+        // But the float still paints clipped to the clip box.
+        let fclip = fill_clip(&layout, CssColor::rgb(255, 0, 0)).expect("float clip");
+        assert!(fclip.h < 80.0, "{fclip:?}");
     }
 
     #[test]

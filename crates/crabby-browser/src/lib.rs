@@ -83,10 +83,10 @@ pub use engine::{
     fetch_subresource, fetch_subresource_from, image_url_for, is_blocked_link, layout_document,
     layout_document_viewport, layout_document_with_state, open_net_state, parse_css, parse_html,
     parse_media_query_list, parse_tracks, pick_srcset, resolve_url, set_block_third_party_cookies,
-    set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, Combinator, ControlHit,
+    set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, ClipRect, Combinator, ControlHit,
     ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FloatSide,
     FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
-    MediaQueryList, Offset, Paint, Position, PseudoClass, SelectOptionHit, Selector,
+    MediaQueryList, Offset, Overflow, Paint, Position, PseudoClass, SelectOptionHit, Selector,
     SimpleSelector, StyleRule, StyleSheet, TrackSize, MAX_IMAGE_BYTES,
 };
 pub use forms::{
