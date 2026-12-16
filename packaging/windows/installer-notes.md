@@ -43,11 +43,20 @@ release asset must have a matching line in the release
   `%LocalAppData%\Programs`), with an override dialog for all-users installs.
   No admin prompt for the common case.
 - **Component selection** (`[Types]`/`[Components]`): *Full* (default)
-  = core + everyday suite apps (`apps\*`) + system tools (`tools\*`);
-  *Compact* = CrabbyFiles core only; *Custom* = tick individual apps.
-  Core is `Flags: fixed` and always installs. The Crabby Shell layer
-  (`shell` component) is in no type and unchecked by default: installing
+  = core + 14 everyday suite apps (`apps\*`) + 12 system tools
+  (`tools\*`, including the headless `crabby-agent` CLI and
+  `crabby-agent-mcp` MCP server: `nodisplay` rows, so no Start
+  Menu shortcuts); *Compact* = CrabbyFiles core only; *Custom* = tick
+  individual apps. Core is `Flags: fixed` and always installs. The
+  Crabby Shell layer is the single `shell` component, in no type and
+  unchecked by default: it bundles `crabby-shell.exe` plus its eight
+  surfaces (`crabby-launcher`, `-notifications`, `-quicksettings`,
+  `-search`, `-widgets`, `-wm`, `-lock`, `-login`; `nodisplay` in the
+  catalog, so no Start Menu shortcuts for them — the lock/login
+  exes are previews, not a secure session lock/greeter). Installing
   it registers no autostart and never replaces the Windows shell.
+  Unlike Linux/macOS (`--apps=<id>` per surface), Windows selection
+  of the shell layer is all-or-nothing by design.
   `AppId`, install dir and Start Menu group stay `CrabbyFiles` so
   existing installs upgrade in place; each selected app gets its own
   Start Menu entry in that group. Per-app icons are not embedded in
@@ -111,17 +120,43 @@ the installer and portable zip both ship a copy.
 from the icon PNGs) is set as `SetupIconFile`; embedding the icon
 in the exe's own resources is still TODO.
 
-## Before shipping a public build
+## Before shipping a public build (exact remaining blockers)
 
-- [ ] Code-sign every suite exe, `crabby_shell.dll`, and the installer
-      (blocked on Roshan's signing spend decision; still unsigned).
+Static/functional coverage that exists today, all on Linux:
+`packaging/check-suite-catalog.py` (catalog <-> crates <-> this
+script, incl. component/file/icon/sweep per row, Types/flags,
+build list, version strings) and `packaging/test-packaging.py`
+(temp-prefix Linux install/uninstall, macOS bundles, checker
+negative tests), both in CI (`.github/workflows/packaging.yml`).
+None of that compiles or runs the Windows installer. Still open,
+in dependency order:
+
+- [ ] **ISCC compile**: `crabbyfiles.iss` has never been compiled
+      with Inno Setup's ISCC (not available in the Linux VM; no
+      Windows CI job does it yet). First compile needs every
+      catalog exe + `crabby_shell.dll` in `target\release\`
+      (build list in the `.iss` header) on Windows or a
+      windows-gnu cross build, then `ISCC.exe
+      packaging\windows\crabbyfiles.iss`. Until that passes, treat
+      the script as statically checked only.
+- [ ] **Real Windows smoke**: install/upgrade/uninstall on clean
+      Windows 10 and 11, including Full/Compact/Custom, the
+      opt-in `shell` component (all 9 exes, only Crabby Shell in
+      the Start Menu), deselect-on-upgrade cleanup, per-user vs
+      all-users scope, and the silent `/TYPE` + `/COMPONENTS` +
+      `/TASKS` switches below. No silent install/uninstall has
+      been verified on Windows yet.
+- [ ] **Publish `setup.exe`**: no `crabbyfiles-<version>-setup.exe`
+      release asset (or its `SHA256SUMS.txt` line) exists yet;
+      that asset + hash are what unblock the winget manifest
+      (`winget/README.md`). Do not fabricate either.
+- [ ] **Code signing**: sign every suite exe, `crabby_shell.dll`,
+      and the installer. Blocked on Roshan's spend decision
+      (Azure Trusted Signing ~$9.99/mo not approved; SignPath
+      declined for now, grow-first/reapply). Still unsigned;
+      SmartScreen will warn. See `docs/SIGNING.md`.
 - [ ] Embed `crabbyfiles.ico` in the exe resources, and per-app icons
       in the suite exes.
-- [ ] Test install/upgrade/uninstall on a clean Windows 10 and 11 VM,
-      including Full/Compact/Custom, deselect-on-upgrade cleanup, and
-      the silent `/TYPE` + `/COMPONENTS` switches below (the `.iss` has
-      not been compiled with ISCC in the Linux VM; first compile
-      happens on Windows/CI).
 - [ ] Consider MSIX / Microsoft Store packaging as an alternative channel.
 
 ## Silent install / uninstall (winget-ready)
@@ -144,7 +179,8 @@ optional tasks are `/TASKS="desktopicon,folderassoc"` (both
 unchecked by default, including in silent installs; the shell
 component likewise never installs unless named in `/COMPONENTS`).
 Component names are the catalog ids from `packaging/suite-apps.tsv`
-under `apps\` / `tools\`. The
+under `apps\` / `tools\`; the shell layer is the single `shell`
+component (shell + its 8 surfaces, no per-surface components). The
 post-install launch is `skipifsilent`, so silent installs never
 open the app. These are the switches winget/Scoop/Chocolatey
 manifests should use; the winget manifest plan and its blockers

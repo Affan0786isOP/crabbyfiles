@@ -2,7 +2,7 @@
 
 Status: workspace crate `crates/crabby-wm`, integrated into
 the shell, launcher catalog and distro packaging
-(`packaging/distro/suite-apps.tsv`). Pure Rust on the shared
+(`packaging/suite-apps.tsv`). Pure Rust on the shared
 Crabby UI engine; no new external dependencies (direct
 libX11 FFI like the platform crate); no emojis;
 Light/Dark/Glass with opaque dialogs and content surfaces.

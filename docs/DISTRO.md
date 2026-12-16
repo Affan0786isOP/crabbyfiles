@@ -174,7 +174,8 @@ confirmation dialog are opaque in Light, Dark and Glass. Screenshots:
 ## Suite integration (2026-12-15)
 
 The ISO profile now ships the full suite, not just CrabbyFiles +
-Shell: `packaging/distro/suite-apps.tsv` (26 apps) drives the cargo
+Shell: `packaging/suite-apps.tsv` (36 binaries; the single catalog
+every installer reads, no distro-local manifest) drives the cargo
 build, binary install, and generated `.desktop` launcher registration
 in `build-iso.sh`; `validate-distro.sh` fails if a `crabby-*` binary
 crate is missing from the manifest. Session is a registered `Crabby`

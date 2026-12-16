@@ -1,0 +1,33 @@
+# Packaging drift + functional install tests. Fast (stub
+# binaries, no cargo build): the catalog checker, the distro
+# profile validator, and temp-prefix Linux install/uninstall +
+# macOS bundle tests. Windows ISCC compile / silent install is
+# NOT covered here yet; see packaging/windows/installer-notes.md
+# ("Before shipping a public build") for that blocker.
+name: Packaging
+on:
+  push:
+    paths:
+      - "packaging/**"
+      - "crates/*/Cargo.toml"
+      - ".github/workflows/packaging.yml"
+      - ".github/workflows/distro-iso.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "crates/*/Cargo.toml"
+      - ".github/workflows/packaging.yml"
+      - ".github/workflows/distro-iso.yml"
+  workflow_dispatch:
+jobs:
+  packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Suite catalog agrees across installers
+        run: python3 packaging/check-suite-catalog.py
+      - name: Distro profile validates against the catalog
+        run: sh packaging/distro/validate-distro.sh
+      - name: Functional install/uninstall tests (temp prefix)
+        run: python3 packaging/test-packaging.py

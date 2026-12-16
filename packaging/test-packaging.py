@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Functional packaging tests: temp-prefix install/uninstall.
+
+Runs the real installer scripts against stub binaries (the
+scripts only copy files; compiling 36 release binaries to test
+copying would prove nothing extra) and asserts what lands
+where:
+
+- check-suite-catalog.py passes, and fails on a mutated fixture
+  (catalog row removed, stale exe added to the .iss) so the
+  drift guard itself is tested, not just trusted;
+- packaging/distro/validate-distro.sh passes;
+- Linux install.sh --suite=all into a temp CRABBY_PREFIX:
+  every catalog binary + .desktop, shell surfaces and the
+  headless agent tools NoDisplay,
+  MimeType/ExecArgs/GenericName from the catalog, manifest,
+  icons, context menus; selective uninstall removes only the
+  selection; full uninstall removes everything it installed
+  and leaves user files/settings alone; a missing binary
+  fails preflight and installs nothing;
+- macOS make-app.sh --suite=all: one .app per catalog row with
+  matching Info.plist binary/display/bundle id and exec bit;
+  a missing binary fails preflight and writes no bundles.
+
+What this cannot prove (no ISCC/Windows/macOS here): Inno
+compile, silent install/uninstall on Windows, Gatekeeper.
+Those blockers are listed in packaging/windows/installer-notes.md.
+
+Stdlib only. Exit 1 on the first failed assertion batch.
+"""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FAILURES = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILURES.append(msg)
+
+
+def run(cmd, env=None, cwd=ROOT):
+    return subprocess.run(cmd, cwd=cwd, env=env, text=True,
+                          capture_output=True)
+
+
+def catalog():
+    rows = []
+    for line in (ROOT / "packaging/suite-apps.tsv").read_text().splitlines():
+        if line and not line.startswith("#") and not line.startswith("id\t"):
+            rows.append(line.split("\t"))
+    return rows
+
+
+def stub_binaries(directory, rows):
+    directory.mkdir(parents=True, exist_ok=True)
+    for row in rows:
+        stub = directory / row[1]
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+
+
+def test_checker(rows, tmp):
+    proc = run([sys.executable, "packaging/check-suite-catalog.py"])
+    check(proc.returncode == 0 and "36 rows" in proc.stdout,
+          f"catalog checker passes ({proc.stdout.strip()})")
+    proc = run(["sh", "packaging/distro/validate-distro.sh"])
+    check(proc.returncode == 0, "validate-distro.sh passes")
+
+    # Negative fixture: only what the checker reads.
+    fixture = tmp / "fixture"
+    shutil.copytree(ROOT / "packaging", fixture / "packaging")
+    for manifest in ROOT.glob("crates/*/Cargo.toml"):
+        dest = fixture / "crates" / manifest.parent.name
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy(manifest, dest / "Cargo.toml")
+        if (manifest.parent / "src/main.rs").is_file():
+            (dest / "src").mkdir(exist_ok=True)
+            (dest / "src/main.rs").write_text("fn main() {}\n")
+        for extra in manifest.parent.glob("src/bin/*.rs"):
+            (dest / "src/bin").mkdir(parents=True, exist_ok=True)
+            shutil.copy(extra, dest / "src/bin" / extra.name)
+
+    def checker_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/check-suite-catalog.py"),
+                    "--root", str(fixture)])
+
+    check(checker_on_fixture().returncode == 0,
+          "checker passes on unmutated fixture")
+    tsv = fixture / "packaging/suite-apps.tsv"
+    original = tsv.read_text()
+    tsv.write_text("\n".join(
+        line for line in original.splitlines()
+        if not line.startswith("widgets\t")) + "\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "crabby-widgets" in proc.stdout,
+          "checker fails when a catalog row is removed (drift guard)")
+    tsv.write_text(original)
+    iss = fixture / "packaging/windows/crabbyfiles.iss"
+    iss.write_text(iss.read_text() +
+                   '\nSource: "x\\crabby-nonexistent.exe"\n')
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "crabby-nonexistent" in proc.stdout,
+          "checker fails on a stale exe in crabbyfiles.iss")
+
+
+def test_linux(rows, tmp):
+    bins = tmp / "linux-bin"
+    stub_binaries(bins, rows)
+    prefix = tmp / "prefix"
+    env = dict(os.environ, CRABBY_PREFIX=str(prefix))
+    install = ["bash", "packaging/linux/install.sh"]
+
+    proc = run(install + ["--list-apps"], env=env)
+    listed = [l for l in proc.stdout.splitlines()[1:] if l.strip()]
+    check(proc.returncode == 0 and len(listed) == len(rows),
+          f"--list-apps lists {len(rows)} catalog rows")
+
+    proc = run(install + ["--suite=all", "--context-menus",
+                          f"--bin-dir={bins}", str(bins / "crabbyfiles")],
+               env=env)
+    check(proc.returncode == 0, f"--suite=all installs ({proc.stderr})")
+    for app_id, binary, display, group, _cats, _comment, nodisplay, \
+            generic, mime, _kw, execargs, _pkg, _terminal in rows:
+        exe = prefix / "bin" / binary
+        desktop = prefix / "share/applications" / f"{binary}.desktop"
+        check(exe.is_file() and os.access(exe, os.X_OK),
+              f"linux: {binary} installed executable")
+        check(desktop.is_file(), f"linux: {binary}.desktop installed")
+        if not desktop.is_file() or binary == "crabbyfiles":
+            continue
+        text = desktop.read_text()
+        if binary == "crabby-shell":
+            check("NoDisplay" not in text,
+                  "linux: crabby-shell entry is visible on user install")
+            continue
+        check(f"Name={display}" in text and
+              f"GenericName={generic}" in text,
+              f"linux: {binary} desktop name/generic from catalog")
+        check(("NoDisplay=true" in text) == (nodisplay == "true"),
+              f"linux: {binary} NoDisplay={nodisplay}")
+        if mime:
+            check(f"MimeType={mime}" in text,
+                  f"linux: {binary} MimeType from catalog")
+        if execargs:
+            check(f"Exec={prefix}/bin/{binary} {execargs}" in text,
+                  f"linux: {binary} Exec carries {execargs}")
+    manifest = prefix / "share/crabbyfiles/installed-apps.txt"
+    check(manifest.is_file() and
+          set(manifest.read_text().split()) == {r[0] for r in rows},
+          "linux: manifest records every installed id")
+    check((prefix / "share/icons/hicolor/scalable/apps/"
+           "crabbyfiles.svg").is_file(), "linux: icon installed")
+    check((prefix / "share/nautilus/scripts/"
+           "Open in CrabbyFiles").is_file(),
+          "linux: context menu installed")
+
+    # Selective uninstall touches only the selection.
+    proc = run(install + ["--uninstall", "--apps=terminal,widgets"],
+               env=env)
+    check(proc.returncode == 0 and
+          not (prefix / "bin/crabby-terminal").exists() and
+          not (prefix / "bin/crabby-widgets").exists() and
+          (prefix / "bin/crabbyfiles").exists() and
+          (prefix / "bin/crabby-shell").exists(),
+          "linux: selective uninstall removes only the selection")
+
+    # Full uninstall removes the rest, leaves user files alone.
+    keep = prefix / "share/crabbyfiles/user-settings.txt"
+    keep.write_text("mine\n")
+    proc = run(install + ["--uninstall"], env=env)
+    leftovers = [r[1] for r in rows
+                 if (prefix / "bin" / r[1]).exists() or
+                 (prefix / "share/applications" /
+                  f"{r[1]}.desktop").exists()]
+    check(proc.returncode == 0 and not leftovers,
+          f"linux: full uninstall removes all binaries/desktops {leftovers}")
+    check(keep.is_file(), "linux: uninstall leaves user settings alone")
+    check(not (prefix / "share/nautilus/scripts/"
+               "Open in CrabbyFiles").exists(),
+          "linux: full uninstall removes context menus")
+
+    # Missing binary: preflight fails, nothing installed.
+    empty = tmp / "empty-bin"
+    empty.mkdir()
+    prefix2 = tmp / "prefix2"
+    env2 = dict(os.environ, CRABBY_PREFIX=str(prefix2))
+    proc = run(install + ["--apps=terminal", f"--bin-dir={empty}",
+                          str(bins / "crabbyfiles")], env=env2)
+    check(proc.returncode != 0 and not (prefix2 / "bin").exists(),
+          "linux: missing binary fails preflight, installs nothing")
+    proc = run(install + ["--apps=no-such-app"], env=env2)
+    check(proc.returncode != 0, "linux: unknown app id rejected")
+
+
+def test_macos(rows, tmp):
+    bins = tmp / "mac-bin"
+    stub_binaries(bins, rows)
+    out = tmp / "apps"
+    proc = run(["sh", "packaging/macos/make-app.sh", "--suite=all",
+                f"--bin-dir={bins}", f"--out={out}",
+                str(bins / "crabbyfiles")])
+    check(proc.returncode == 0, f"macos: --suite=all builds ({proc.stderr})")
+    for app_id, binary, display, *_rest in rows:
+        bundle = out / f"{display}.app"
+        exe = bundle / "Contents/MacOS" / binary
+        plist = bundle / "Contents/Info.plist"
+        check(exe.is_file() and os.access(exe, os.X_OK),
+              f"macos: {display}.app binary installed executable")
+        if plist.is_file() and binary != "crabbyfiles":
+            text = plist.read_text()
+            check(binary in text and display in text,
+                  f"macos: {display} Info.plist names binary/display")
+
+    # Missing binary: preflight fails, no bundles written.
+    (bins / "crabby-login").unlink()
+    out2 = tmp / "apps2"
+    proc = run(["sh", "packaging/macos/make-app.sh", "--suite=shell",
+                f"--bin-dir={bins}", f"--out={out2}",
+                str(bins / "crabbyfiles")])
+    check(proc.returncode != 0 and not list(out2.glob("*.app")),
+          "macos: missing shell binary fails preflight, no bundles")
+
+
+def main():
+    rows = catalog()
+    check(len(rows) == 36, f"catalog has 36 rows (got {len(rows)})")
+    with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
+        tmp = pathlib.Path(td)
+        test_checker(rows, tmp)
+        test_linux(rows, tmp)
+        test_macos(rows, tmp)
+    if FAILURES:
+        print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
+        return 1
+    print("\ntest-packaging: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

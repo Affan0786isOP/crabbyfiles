@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-widgets -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell -p crabby-lock -p crabby-login
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-agent -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -11,6 +11,9 @@
 ; the installer build, and "CrabbyFiles only" saves disk space,
 ; not download size. For a portable zip instead, see
 ; package-zip.ps1 / package-zip.sh (core only).
+; (-p crabby-agent builds both crabby-agent.exe and the
+; headless crabby-agent-mcp.exe; the agent tools are
+; tools components with no Start Menu shortcuts.)
 ; App catalog: packaging/suite-apps.tsv (checked against this
 ; file by packaging/check-suite-catalog.py). See
 ; installer-notes.md before shipping.
@@ -23,7 +26,9 @@
 ;   setup.exe /VERYSILENT ... /COMPONENTS="core,apps,apps\terminal,tools,tools\task-manager"
 ;       exactly those components (include parent groups; core is
 ;       fixed and installs regardless). Add "shell" for the
-;       opt-in Crabby Shell layer.
+;       opt-in Crabby Shell layer (crabby-shell plus its launcher/
+;       notifications/quicksettings/search/widgets/wm/lock/login
+;       surfaces, which get no Start Menu shortcuts).
 ;   /TASKS="desktopicon,folderassoc"  optional tasks (off by default)
 ;   /CURRENTUSER | /ALLUSERS, /DIR="C:\path"  scope / location
 ; Uninstall: unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -97,7 +102,6 @@ Name: "apps\paint"; Description: "Crabby Paint: Lightweight raster drawing"; Typ
 Name: "apps\pdf"; Description: "Crabby PDF: PDF reader and editor-lite"; Types: full
 Name: "apps\terminal"; Description: "Crabby Terminal: Tabbed terminal"; Types: full
 Name: "apps\text-editor"; Description: "Crabby Text Editor: Tabbed text editor with syntax highlighting and find/replace"; Types: full
-Name: "apps\widgets"; Description: "Crabby Widgets: Widget board: clock, calendar, weather, system, notes and media"; Types: full
 Name: "tools"; Description: "System tools"; Types: full
 Name: "tools\backup"; Description: "Crabby Backup: Local snapshot backup with verify and restore"; Types: full
 Name: "tools\devmgr"; Description: "Crabby Device Manager: Hardware and device manager"; Types: full
@@ -109,10 +113,12 @@ Name: "tools\security"; Description: "Crabby Security Center: Protection-status 
 Name: "tools\services"; Description: "Crabby Services: Service manager"; Types: full
 Name: "tools\store"; Description: "Crabby Store: Crabby suite app catalog and updater"; Types: full
 Name: "tools\task-manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
+Name: "tools\agent"; Description: "Crabby Agent: Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)"; Types: full
+Name: "tools\agent-mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
 ; The shell layer is opt-in only: in no Type, unchecked by
 ; default, never a shell replacement, and installing it does
 ; not register autostart or change the Windows shell.
-Name: "shell"; Description: "Crabby Shell: Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Flags: unchecked
+Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus launcher, notifications, quick settings, search, widgets, window management, lock and login previews (opt-in, not a shell replacement)"; Flags: unchecked
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -143,7 +149,6 @@ Source: "{#RepoRoot}\target\release\crabby-paint.exe"; DestDir: "{app}"; Flags: 
 Source: "{#RepoRoot}\target\release\crabby-pdf.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\pdf
 Source: "{#RepoRoot}\target\release\crabby-terminal.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\terminal
 Source: "{#RepoRoot}\target\release\crabby-text-editor.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\text-editor
-Source: "{#RepoRoot}\target\release\crabby-widgets.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\widgets
 Source: "{#RepoRoot}\target\release\crabby-backup.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\backup
 Source: "{#RepoRoot}\target\release\crabby-devmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\devmgr
 Source: "{#RepoRoot}\target\release\crabby-diskmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\diskmgr
@@ -154,7 +159,17 @@ Source: "{#RepoRoot}\target\release\crabby-security.exe"; DestDir: "{app}"; Flag
 Source: "{#RepoRoot}\target\release\crabby-services.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\services
 Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\store
 Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task-manager
+Source: "{#RepoRoot}\target\release\crabby-agent.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent
+Source: "{#RepoRoot}\target\release\crabby-agent-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent-mcp
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+; Shell surfaces: no [Icons] entries (nodisplay in the catalog);
+; they are launched by the shell layer, not from the Start Menu.
+Source: "{#RepoRoot}\target\release\crabby-launcher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-notifications.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-quicksettings.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-search.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-widgets.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-wm.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 Source: "{#RepoRoot}\target\release\crabby-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 Source: "{#RepoRoot}\target\release\crabby-login.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 
@@ -176,7 +191,6 @@ Name: "{group}\Crabby Paint"; Filename: "{app}\crabby-paint.exe"; WorkingDir: "{
 Name: "{group}\Crabby PDF"; Filename: "{app}\crabby-pdf.exe"; WorkingDir: "{app}"; Comment: "PDF reader and editor-lite"; Components: apps\pdf
 Name: "{group}\Crabby Terminal"; Filename: "{app}\crabby-terminal.exe"; WorkingDir: "{app}"; Comment: "Tabbed terminal"; Components: apps\terminal
 Name: "{group}\Crabby Text Editor"; Filename: "{app}\crabby-text-editor.exe"; WorkingDir: "{app}"; Comment: "Tabbed text editor with syntax highlighting and find/replace"; Components: apps\text-editor
-Name: "{group}\Crabby Widgets"; Filename: "{app}\crabby-widgets.exe"; WorkingDir: "{app}"; Comment: "Widget board: clock, calendar, weather, system, notes and media"; Components: apps\widgets
 Name: "{group}\Crabby Backup"; Filename: "{app}\crabby-backup.exe"; WorkingDir: "{app}"; Comment: "Local snapshot backup with verify and restore"; Components: tools\backup
 Name: "{group}\Crabby Device Manager"; Filename: "{app}\crabby-devmgr.exe"; WorkingDir: "{app}"; Comment: "Hardware and device manager"; Components: tools\devmgr
 Name: "{group}\Crabby Disk Management"; Filename: "{app}\crabby-diskmgr.exe"; WorkingDir: "{app}"; Comment: "Disks, partitions and volumes tool"; Components: tools\diskmgr
@@ -188,8 +202,6 @@ Name: "{group}\Crabby Services"; Filename: "{app}\crabby-services.exe"; WorkingD
 Name: "{group}\Crabby Store"; Filename: "{app}\crabby-store.exe"; WorkingDir: "{app}"; Comment: "Crabby suite app catalog and updater"; Components: tools\store
 Name: "{group}\Crabby Task Manager"; Filename: "{app}\crabby-task-manager.exe"; WorkingDir: "{app}"; Comment: "CPU, memory and process manager"; Components: tools\task-manager
 Name: "{group}\Crabby Shell"; Filename: "{app}\crabby-shell.exe"; WorkingDir: "{app}"; Comment: "Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Components: shell
-Name: "{group}\Crabby Lock (Preview)"; Filename: "{app}\crabby-lock.exe"; WorkingDir: "{app}"; Comment: "Lock-screen preview and lockout model (not a secure session lock)"; Components: shell
-Name: "{group}\Crabby Login (Preview)"; Filename: "{app}\crabby-login.exe"; WorkingDir: "{app}"; Comment: "Greeter/login-screen preview and auth model (preview only: does not log you in)"; Components: shell
 
 [Registry]
 ; Optional, per-user only: "Open with CrabbyFiles" on folders.
@@ -254,7 +266,6 @@ begin
     RemoveIfDeselected('apps\pdf', 'crabby-pdf.exe', 'Crabby PDF');
     RemoveIfDeselected('apps\terminal', 'crabby-terminal.exe', 'Crabby Terminal');
     RemoveIfDeselected('apps\text-editor', 'crabby-text-editor.exe', 'Crabby Text Editor');
-    RemoveIfDeselected('apps\widgets', 'crabby-widgets.exe', 'Crabby Widgets');
     RemoveIfDeselected('tools\backup', 'crabby-backup.exe', 'Crabby Backup');
     RemoveIfDeselected('tools\devmgr', 'crabby-devmgr.exe', 'Crabby Device Manager');
     RemoveIfDeselected('tools\diskmgr', 'crabby-diskmgr.exe', 'Crabby Disk Management');
@@ -265,7 +276,15 @@ begin
     RemoveIfDeselected('tools\services', 'crabby-services.exe', 'Crabby Services');
     RemoveIfDeselected('tools\store', 'crabby-store.exe', 'Crabby Store');
     RemoveIfDeselected('tools\task-manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
+    RemoveIfDeselected('tools\agent', 'crabby-agent.exe', 'Crabby Agent');
+    RemoveIfDeselected('tools\agent-mcp', 'crabby-agent-mcp.exe', 'Crabby Agent MCP');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');
+    RemoveIfDeselected('shell', 'crabby-launcher.exe', 'Crabby Launcher');
+    RemoveIfDeselected('shell', 'crabby-notifications.exe', 'Crabby Notifications');
+    RemoveIfDeselected('shell', 'crabby-quicksettings.exe', 'Crabby Quick Settings');
+    RemoveIfDeselected('shell', 'crabby-search.exe', 'Crabby Search');
+    RemoveIfDeselected('shell', 'crabby-widgets.exe', 'Crabby Widgets');
+    RemoveIfDeselected('shell', 'crabby-wm.exe', 'Crabby Window Management');
     RemoveIfDeselected('shell', 'crabby-lock.exe', 'Crabby Lock (Preview)');
     RemoveIfDeselected('shell', 'crabby-login.exe', 'Crabby Login (Preview)');
   end;

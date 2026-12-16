@@ -7,12 +7,15 @@ yet (Calamares is step 2), no update channel.**
 
 ## What is in the image
 
-- **Full suite** (`suite-apps.tsv` is the single source of truth, 26
-  apps): CrabbyFiles, Crabby Shell, Terminal, Text Editor, Image
-  Viewer, Task Manager, Archive, Backup, Browser, Calculator,
-  Calendar, Clipboard, Clock, Device Manager, Disk Management, Event
-  Viewer, Firewall, Mail, Media, Notes, Paint, PDF, Recovery,
-  Security Center, Services, Store. `build-iso.sh` builds every
+- **Full suite** (`packaging/suite-apps.tsv` is the single source
+  of truth for every installer, 36 binaries): CrabbyFiles core,
+  the 14 everyday apps, the 12 system tools (including the
+  headless `crabby-agent`/`crabby-agent-mcp` CLI/MCP rows,
+  `NoDisplay`/`Terminal=true`), and the 9-row shell
+  layer (Crabby Shell plus launcher, notifications, quick
+  settings, search, widgets, window management, lock and login
+  surfaces, all `NoDisplay`). There is no distro-local manifest
+  anymore. `build-iso.sh` builds every
   package, installs binaries to `/usr/local/bin`, and generates a
   `.desktop` entry per app in `/usr/share/applications`, so the Crabby
   Shell launcher (which discovers `.desktop` files) and any other
@@ -59,7 +62,8 @@ Debian trixie container.
 ## Honest gaps
 
 - No installer, no persistence setup, no Crabby update channel inside
-  the image, login/lock screen still planned (live autologin only).
+  the image. The login/lock binaries ship in the image but are
+  previews, not the session greeter/lock (live autologin only).
 - Per-app icons do not exist yet: every desktop entry uses the shared
   CrabbyFiles icon.
 - Crabby Browser is a browser shell (own web engine is long-term) and

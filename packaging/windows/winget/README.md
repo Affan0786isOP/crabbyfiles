@@ -92,12 +92,14 @@ of this in with invented values before then:
   GitHub release asset and its `SHA256SUMS.txt` line. There is
   still no published `setup.exe`, so there is still no URL or
   hash to write down; any draft carrying one is fabricated.
-- Default silent behavior is now the **Full** type (core + suite
-  apps + tools, shell excluded). Decide before submitting
+- Default silent behavior is now the **Full** type (core + 14
+  suite apps + 10 tools = 24 extra exes; the 9-exe shell layer
+  stays opt-in via `/COMPONENTS=...,shell` and is never in a
+  silent default). Decide before submitting
   whether the winget package should keep that default or pin
   core-only via `InstallerSwitches.Custom: /TYPE=compact`, and
   say which in the locale description either way — winget users
-  must not silently receive 24 extra apps they did not expect,
+  must not silently receive those 24 extra apps unexpectedly,
   nor silently miss suite apps the description promised.
   (Documenting the `/COMPONENTS="core,apps,apps\terminal,..."`
   form for `winget install --custom` is the middle path.)
