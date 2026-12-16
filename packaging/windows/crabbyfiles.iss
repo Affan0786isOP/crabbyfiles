@@ -115,10 +115,11 @@ Name: "tools\store"; Description: "Crabby Store: Crabby suite app catalog and up
 Name: "tools\task_manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
 Name: "tools\agent"; Description: "Crabby Agent: Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)"; Types: full
 Name: "tools\agent_mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
-; The shell layer is opt-in only: in no Type, unchecked by
-; default, never a shell replacement, and installing it does
+; The shell layer is opt-in only: in no Type (so unchecked by
+; default; "unchecked" is a [Tasks] flag, not a [Components]
+; flag), never a shell replacement, and installing it does
 ; not register autostart or change the Windows shell.
-Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus launcher, notifications, quick settings, search, widgets, window management, lock and login previews (opt-in, not a shell replacement)"; Flags: unchecked
+Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus launcher, notifications, quick settings, search, widgets, window management, lock and login previews (opt-in, not a shell replacement)"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
