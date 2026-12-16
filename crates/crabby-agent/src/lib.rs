@@ -22,12 +22,14 @@
 pub mod apps;
 pub mod apps_p1;
 pub mod auth_status;
+pub mod audit_export;
 pub mod bus;
 pub mod host;
 pub mod ipc;
 pub mod json;
 pub mod live;
 pub mod mcp;
+pub mod policy;
 pub mod shell_apps;
 pub mod ttev;
 
@@ -37,6 +39,10 @@ pub use auth_status::{
     AuthCredentialKind, AuthStatus, AuthStatusProvider, LockApp, LockNetworkKind, LockStatus,
     LockoutPolicySnapshot, LoginApp, LoginSessionKind, LoginStatus, SharedAuthStatusProvider,
     UnavailableAuthStatusProvider,
+};
+pub use audit_export::{
+    export_audit_file, export_entries, load_audit_file, redact_text, summarize, timeline,
+    AuditFilter, AuditSummary, ExportFormat, ExportOptions, TimelineBucket,
 };
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
@@ -48,6 +54,10 @@ pub use host::{
     APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
 };
 pub use json::Json;
+pub use policy::{
+    facade_audit_of, simulate_descriptor, ApproverAssumption, CheckStatus, FacadeAudit,
+    PolicyCheck, PolicyDecision, SessionAssumption, Simulation, SimulationContext, TokenAssumption,
+};
 
 use std::path::PathBuf;
 

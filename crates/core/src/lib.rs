@@ -122,8 +122,14 @@ pub use ops::{
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};
-pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
-pub use search::{make_snippet, parse_query, Query, SearchIndex, Snippet, MAX_CONTENT_BYTES};
+pub use rename::{
+    analyze_batch_rename, batch_rename, plan_batch_rename, validate_new_name, RenameCase,
+    RenamePlan, RenamePreview, RenameSpec, RenameStatus, RenameSummary,
+};
+pub use search::{
+    make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
+    SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
+};
 pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
@@ -158,7 +164,8 @@ pub use library::{
     compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
     unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, ItemMeta,
     LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session,
-    SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode,
+    SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode, SESSION_CLOSED_CAP,
+    SESSION_HISTORY_CAP,
 };
 
 pub use sftp::{

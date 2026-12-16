@@ -17,7 +17,7 @@
 //!   CRABBY_MEDIA_RENDER=/path/out.ppm   headless render, then exit
 //!   CRABBY_MEDIA_RENDER_DELAY_MS=n      let playback advance first
 //!   CRABBY_MEDIA_THEME=light|dark|glass
-//!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent
+//!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,9 +25,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_media::demo::demo_library;
+use crabby_media::analysis::{downmix, loudness, spectrogram, synthetic_pcm, waveform_buckets, Loudness, Spectrogram, WaveBucket};
+use crabby_media::smart::{presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats};
 use crabby_media::{
-    format_duration, AudioOutput, Library, MediaKind, PlaybackState, Player, Playlist, Query,
-    RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
+    format_duration, open_decoder, AudioOutput, Library, MediaKind, PlaybackState, Player,
+    Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -145,6 +147,7 @@ enum View {
     Artists,
     Playlists,
     Recent,
+    Smart,
 }
 
 impl View {
@@ -157,6 +160,7 @@ impl View {
             View::Artists => "Artists",
             View::Playlists => "Playlists",
             View::Recent => "Recently played",
+            View::Smart => "Smart playlists",
         }
     }
 }
@@ -170,6 +174,13 @@ struct App {
     view: View,
     query: String,
     selected: Option<u64>,
+    smart: Vec<SmartPlaylist>,
+    smart_selected: usize,
+    demo_stats: StatsMap,
+    spec: Option<Spectrogram>,
+    spec_wave: Vec<WaveBucket>,
+    spec_loud: Option<Loudness>,
+    spec_label: String,
     demo: bool,
     status: String,
     last_click: Option<(u64, Instant)>,
@@ -210,6 +221,13 @@ impl App {
                 Player::with_engine(now_secs() ^ 0xC0FF_EE15)
             },
             recent: RecentlyPlayed::default(),
+            smart: smart_presets(),
+            smart_selected: 0,
+            demo_stats: StatsMap::new(),
+            spec: None,
+            spec_wave: Vec::new(),
+            spec_loud: None,
+            spec_label: String::new(),
             theme,
             view,
             query: String::new(),
@@ -235,6 +253,26 @@ impl App {
         } else {
             app.library.tracks().iter().take(12).map(|t| t.id).collect()
         };
+        if app.demo {
+            // Labeled demo listening stats so smart presets show
+            // real evaluated results over the demo catalog.
+            let now = now_secs();
+            for (i, t) in app.library.tracks().iter().enumerate() {
+                app.demo_stats.insert(
+                    t.id,
+                    TrackStats {
+                        rating: [5u8, 4, 5, 3, 5, 4, 3, 4, 2, 3, 0, 0][i % 12],
+                        play_count: [42u32, 31, 18, 12, 27, 9, 15, 11, 6, 8, 0, 0][i % 12],
+                        last_played_secs: if i % 4 == 0 {
+                            now.saturating_sub(200 * 86_400)
+                        } else {
+                            now.saturating_sub((i as u64 + 1) * 86_400)
+                        },
+                        added_seq: t.id,
+                    },
+                );
+            }
+        }
         if !queue.is_empty() {
             app.player
                 .play_queue(&app.library, queue, 0, &mut app.recent, now_secs());
@@ -244,11 +282,81 @@ impl App {
             }
             app.selected = app.player.current_id();
         }
+        app.refresh_analysis();
         app
+    }
+
+    fn stats(&self) -> StatsMap {
+        if self.demo {
+            self.demo_stats.clone()
+        } else {
+            stats_from_recent(&self.library, &self.recent)
+        }
+    }
+
+    fn smart_ids(&self) -> Vec<u64> {
+        match self.smart.get(self.smart_selected) {
+            Some(playlist) => playlist.evaluate(&self.library, &self.stats(), now_secs()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Spectrogram/waveform for the analysis strip: decoded PCM of
+    /// the current track when a real decodable file is playing,
+    /// otherwise a clearly labeled synthetic demo signal.
+    fn refresh_analysis(&mut self) {
+        let mut pcm: Vec<f32> = Vec::new();
+        let mut rate = 44_100u32;
+        let mut label = "Demo signal (synthetic)".to_string();
+        if !self.demo {
+            if let Some(track) = self.player.current(&self.library).cloned() {
+                if let Ok(mut decoder) = open_decoder(&track.path) {
+                    if decoder.decodable() {
+                        let format = decoder.format();
+                        rate = format.sample_rate;
+                        let max_frames = (rate as usize * 24).min(1_200_000);
+                        let mut interleaved = Vec::new();
+                        let mut chunk = Vec::new();
+                        while interleaved.len() < max_frames * format.channels.max(1) as usize {
+                            match decoder.read_frames(&mut chunk, 16_384) {
+                                Ok(0) => break,
+                                Ok(_) => interleaved.extend_from_slice(&chunk),
+                                Err(_) => break,
+                            }
+                        }
+                        if !interleaved.is_empty() {
+                            pcm = downmix(&interleaved, format.channels.max(1) as usize);
+                            label = format!("Decoded PCM · {}", track.title);
+                        }
+                    }
+                }
+            }
+            if pcm.is_empty() {
+                label = "No decodable PCM for current track".to_string();
+            }
+        }
+        if pcm.is_empty() && self.demo {
+            pcm = synthetic_pcm(12.0, rate);
+        }
+        if pcm.is_empty() {
+            self.spec = None;
+            self.spec_wave = Vec::new();
+            self.spec_loud = None;
+        } else {
+            self.spec = Some(spectrogram(&pcm, rate, 2048, 0, 56, 220));
+            self.spec_wave = waveform_buckets(&pcm, 220);
+            self.spec_loud = Some(loudness(&pcm));
+        }
+        self.spec_label = label;
     }
 
     fn visible(&self) -> Vec<Track> {
         let base: Vec<Track> = match self.view {
+            View::Smart => self
+                .smart_ids()
+                .iter()
+                .filter_map(|id| self.library.get(*id).cloned())
+                .collect(),
             View::Playlists => self
                 .playlists
                 .first()
@@ -283,7 +391,7 @@ impl App {
                 self.library.search(&query).into_iter().cloned().collect()
             }
         };
-        if self.query.is_empty() || !matches!(self.view, View::Playlists | View::Recent) {
+        if self.query.is_empty() || !matches!(self.view, View::Playlists | View::Recent | View::Smart) {
             return base;
         }
         let q = Query::text(self.query.clone());
@@ -296,6 +404,7 @@ impl App {
             self.player
                 .play_queue(&self.library, ids, idx, &mut self.recent, now_secs());
             self.selected = Some(id);
+            self.refresh_analysis();
             self.status = format!(
                 "Playing: {}",
                 self.library.get(id).map(|t| t.title.as_str()).unwrap_or("")
@@ -706,7 +815,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             sr.x() + 34.0,
             sr.y() + 21.0,
             13.0,
-            Color::WHITE.with_alpha(150),
+            Color::WHITE.with_alpha(95),
         );
     } else {
         text.draw_fit(
@@ -773,7 +882,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         Color::WHITE.with_alpha(140),
     );
     let lib = &app.library;
-    let nav: [(View, &str, usize); 7] = [
+    let nav: [(View, &str, usize); 8] = [
         (View::Library, "Library", lib.len()),
         (View::Songs, "Songs", lib.count_kind(MediaKind::Audio)),
         (View::Videos, "Videos", lib.count_kind(MediaKind::Video)),
@@ -781,6 +890,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         (View::Artists, "Artists", lib.artists().len()),
         (View::Playlists, "Playlists", app.playlists.len()),
         (View::Recent, "Recently played", app.recent.ids().len()),
+        (View::Smart, "Smart playlists", app.smart.len()),
     ];
     for (i, (view, label, count)) in nav.iter().enumerate() {
         let r = nav_rect(i);
@@ -802,6 +912,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
             View::Artists => icon_person(p, cx, cy, 11.0, fg),
             View::Playlists => icon_list(p, cx, cy, 11.0, fg),
             View::Recent => icon_clock(p, cx, cy, 11.0, fg),
+            View::Smart => icon_shuffle(p, cx, cy, 11.0, fg),
         }
         text.draw(p, label, r.x() + 42.0, r.y() + 22.0, 13.5, fg);
         text.draw_right(
@@ -878,6 +989,10 @@ fn draw_main(
 ) {
     let x = main.x() + 24.0;
     text.draw(p, app.view.title(), x, main.y() + 42.0, 26.0, ink);
+    if app.view == View::Smart {
+        draw_smart(app, text, p, main, ink, muted, line_c, dark);
+        return;
+    }
     let visible = app.visible();
     let subtitle = if app.view == View::Playlists {
         match app.playlists.first() {
@@ -1036,6 +1151,218 @@ fn draw_main(
             top + 56.0,
             13.0,
             muted,
+        );
+    }
+}
+
+fn smart_card_rect(main: Rect, i: usize) -> Rect {
+    let cols = 3usize;
+    let gap = 12.0;
+    let cw = (main.width() - 48.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+    Rect::new(
+        main.x() + 24.0 + (i % cols) as f32 * (cw + gap),
+        main.y() + 78.0 + (i / cols) as f32 * 86.0,
+        cw,
+        76.0,
+    )
+}
+
+fn spec_color(intensity: f32) -> Color {
+    // Navy -> teal -> crab orange -> pale yellow heat ramp.
+    let stops = [
+        (0.0f32, (0x0d, 0x1f, 0x36)),
+        (0.35, (0x0f, 0x6e, 0x8c)),
+        (0.65, (0xf0, 0x64, 0x23)),
+        (1.0, (0xff, 0xe8, 0xa3)),
+    ];
+    let t = intensity.clamp(0.0, 1.0);
+    for pair in stops.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t <= t1 {
+            let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * f).round() as u8;
+            return Color::rgb(mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2));
+        }
+    }
+    Color::rgb(0xff, 0xe8, 0xa3)
+}
+
+fn draw_smart(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    main: Rect,
+    ink: Color,
+    muted: Color,
+    line_c: Color,
+    dark: bool,
+) {
+    let x = main.x() + 24.0;
+    let stats = app.stats();
+    let now = now_secs();
+    text.draw_fit(
+        p,
+        "Rule-based playlists that update themselves as your library and listening change.",
+        x,
+        main.y() + 66.0,
+        13.0,
+        main.width() - 48.0,
+        muted,
+    );
+    // Preset cards with live match counts and rule summaries.
+    for (i, playlist) in app.smart.iter().enumerate() {
+        let r = smart_card_rect(main, i);
+        let selected = i == app.smart_selected;
+        p.rounded_rect(
+            r,
+            12.0,
+            if selected {
+                CRAB.with_alpha(if dark { 46 } else { 30 })
+            } else if dark {
+                Color::WHITE.with_alpha(14)
+            } else {
+                NAVY.with_alpha(10)
+            },
+        );
+        p.border(r, 12.0, if selected { 2.0 } else { 1.0 }, if selected { CRAB } else { line_c });
+        let count = playlist.evaluate(&app.library, &stats, now).len();
+        text.draw_fit(p, &playlist.name, r.x() + 14.0, r.y() + 26.0, 15.0, r.width() - 70.0, ink);
+        text.draw_right(p, &count.to_string(), r.right() - 14.0, r.y() + 26.0, 16.0, CRAB);
+        // Rule summary, wrapped by hand into two fitted lines.
+        let desc = playlist.describe();
+        let (line1, line2) = match desc.char_indices().nth(36) {
+            Some((idx, _)) if desc.len() > 40 => {
+                let split = desc[..idx].rfind(' ').unwrap_or(idx);
+                (desc[..split].to_string(), desc[split + 1..].to_string())
+            }
+            _ => (desc, String::new()),
+        };
+        text.draw_fit(p, &line1, r.x() + 14.0, r.y() + 48.0, 11.5, r.width() - 28.0, muted);
+        if !line2.is_empty() {
+            text.draw_fit(p, &line2, r.x() + 14.0, r.y() + 64.0, 11.5, r.width() - 28.0, muted);
+        }
+    }
+
+    // Selected playlist tracks (compact rows).
+    let list_top = main.y() + 78.0 + 2.0 * 86.0 + 14.0;
+    let selected_name = app
+        .smart
+        .get(app.smart_selected)
+        .map(|pl| pl.name.clone())
+        .unwrap_or_default();
+    text.draw(p, &selected_name, x, list_top, 16.0, ink);
+    let visible = app.visible();
+    text.draw_right(
+        p,
+        &format!("{} tracks", visible.len()),
+        main.right() - 24.0,
+        list_top,
+        12.5,
+        muted,
+    );
+    let spec_h = 118.0;
+    let rows_area_bottom = main.bottom() - spec_h - 16.0;
+    let max_rows = (((rows_area_bottom - (list_top + 12.0)) / 34.0).floor() as usize).max(1);
+    let current = app.player.current_id();
+    for (i, track) in visible.iter().take(max_rows).enumerate() {
+        let ry = list_top + 12.0 + i as f32 * 34.0;
+        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, 30.0);
+        suite::list_row(
+            p,
+            row,
+            &suite::palette(app.theme.kind),
+            app.selected == Some(track.id),
+            current == Some(track.id),
+        );
+        icon_note(p, x + 10.0, ry + 15.0, 9.0, muted);
+        text.draw_fit(p, &track.title, x + 30.0, ry + 20.0, 13.5, main.width() * 0.36, ink);
+        text.draw_fit(
+            p,
+            track.display_artist(),
+            main.x() + main.width() * 0.46,
+            ry + 20.0,
+            12.5,
+            main.width() * 0.24,
+            muted,
+        );
+        let st = stats.get(&track.id).copied().unwrap_or_default();
+        let meta = if st.play_count > 0 {
+            format!("{} plays", st.play_count)
+        } else {
+            "never played".to_string()
+        };
+        text.draw_right(p, &meta, main.right() - 92.0, ry + 20.0, 12.0, muted);
+        text.draw_right(p, &track.duration_label(), main.right() - 24.0, ry + 20.0, 12.5, muted);
+    }
+    if visible.is_empty() {
+        text.draw(p, "No tracks match these rules yet.", x, list_top + 36.0, 13.0, muted);
+    }
+
+    // Analysis strip: spectrogram + waveform + loudness.
+    let strip = Rect::new(x, main.bottom() - spec_h, main.width() - 48.0, spec_h - 12.0);
+    p.rounded_rect(strip, 12.0, Color::rgb(0x0d, 0x1f, 0x36));
+    let title = format!("Spectrogram · {}", app.spec_label);
+    text.draw_fit(p, &title, strip.x() + 14.0, strip.y() + 22.0, 12.5, strip.width() - 240.0, Color::WHITE);
+    if let Some(loud) = &app.spec_loud {
+        let info = format!(
+            "peak {:.1} dBFS · RMS {:.1} dBFS · crest {:.1} dB",
+            loud.peak_db, loud.rms_db, loud.crest_db
+        );
+        text.draw_right(p, &info, strip.right() - 14.0, strip.y() + 22.0, 11.5, Color::WHITE.with_alpha(200));
+    }
+    let plot = Rect::new(strip.x() + 14.0, strip.y() + 32.0, strip.width() - 28.0, strip.height() - 46.0);
+    if let Some(spec) = &app.spec {
+        if !spec.frames.is_empty() {
+            let cell_w = plot.width() / spec.frames.len() as f32;
+            let cell_h = plot.height() / spec.bands as f32;
+            for (fi, frame) in spec.frames.iter().enumerate() {
+                for band in 0..spec.bands {
+                    let intensity = spec.intensity(fi, band).powf(0.55);
+                    if intensity < 0.04 {
+                        continue;
+                    }
+                    let _ = frame;
+                    let cx = plot.x() + fi as f32 * cell_w;
+                    // Low frequencies at the bottom.
+                    let cy = plot.bottom() - (band as f32 + 1.0) * cell_h;
+                    p.fill_rect(
+                        Rect::new(cx, cy, cell_w.max(1.0), cell_h.max(1.0)),
+                        spec_color(intensity),
+                    );
+                }
+            }
+        }
+        // Waveform overlay (white min/max columns).
+        if !app.spec_wave.is_empty() {
+            let mid = plot.center().y;
+            let bw = plot.width() / app.spec_wave.len() as f32;
+            for (i, bucket) in app.spec_wave.iter().enumerate() {
+                let top = mid - bucket.max.clamp(0.0, 1.0) * plot.height() * 0.42;
+                let bottom = mid - bucket.min.clamp(-1.0, 0.0) * plot.height() * 0.42;
+                p.fill_rect(
+                    Rect::new(plot.x() + i as f32 * bw, top, (bw * 0.7).max(1.0), (bottom - top).max(1.0)),
+                    Color::WHITE.with_alpha(95),
+                );
+            }
+        }
+        text.draw(p, "30 Hz", plot.x(), plot.bottom() + 12.0, 10.0, Color::WHITE.with_alpha(160));
+        text.draw_right(
+            p,
+            &format!("{:.0} kHz", spec.max_hz / 1000.0),
+            plot.right(),
+            plot.bottom() + 12.0,
+            10.0,
+            Color::WHITE.with_alpha(160),
+        );
+    } else {
+        text.draw(
+            p,
+            "Play a decodable track (WAV/FLAC/Vorbis) to analyze its PCM.",
+            plot.x(),
+            plot.center().y,
+            12.5,
+            Color::WHITE.with_alpha(190),
         );
     }
 }
@@ -1428,6 +1755,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         View::Artists,
         View::Playlists,
         View::Recent,
+        View::Smart,
     ];
     for (i, view) in views.iter().enumerate() {
         if nav_rect(i).contains(pt) {
@@ -1486,6 +1814,35 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if vol.contains(pt) {
         app.player
             .set_volume(((x - vol.x()) / vol.width()).clamp(0.0, 1.0));
+        return;
+    }
+    // Smart playlist cards + rows.
+    if app.view == View::Smart {
+        let main = main_rect(w, h);
+        for i in 0..app.smart.len() {
+            if smart_card_rect(main, i).contains(pt) {
+                app.smart_selected = i;
+                app.selected = app.smart_ids().first().copied();
+                return;
+            }
+        }
+        let list_top = main.y() + 78.0 + 2.0 * 86.0 + 14.0;
+        if main.contains(pt) && y >= list_top + 12.0 {
+            let idx = ((y - (list_top + 12.0)) / 34.0) as usize;
+            let visible = app.visible();
+            if let Some(track) = visible.get(idx) {
+                let id = track.id;
+                let double = matches!(
+                    app.last_click,
+                    Some((last_id, at)) if last_id == id && at.elapsed() < Duration::from_millis(450)
+                );
+                app.selected = Some(id);
+                app.last_click = Some((id, Instant::now()));
+                if double {
+                    app.play_track(id);
+                }
+            }
+        }
         return;
     }
     // Rows: click selects, second click on same row plays.
@@ -1661,6 +2018,7 @@ fn main() {
         Ok("artists") => View::Artists,
         Ok("playlists") => View::Playlists,
         Ok("recent") => View::Recent,
+        Ok("smart") => View::Smart,
         _ => View::Library,
     };
     let kind = match std::env::var("CRABBY_MEDIA_THEME").as_deref() {

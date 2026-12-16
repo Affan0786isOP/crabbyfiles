@@ -7,7 +7,21 @@
 //! crabby-agent serve-ipc --dir DIR [host options] [--prompt]
 //! crabby-agent ipc --dir DIR call <action> '<json-args>' [--dry-run]
 //! crabby-agent ipc --dir DIR call <action> '<json-args>' --confirmation-token TOKEN
+//! crabby-agent simulate <action> ['<json-args>'] [host options]
+//!              [--session-grant PATTERN]... [--approver pending|approve|deny]
+//!              [--token none|pending|approved|denied|expired|consumed|
+//!                       wrong-session|plan-mismatch|unknown]
+//! crabby-agent facade-audit [host options]
+//! crabby-agent audit-export --audit-file FILE [--format json|csv]
+//!              [--out FILE] [--query TEXT] [--actor NAME] [--app APP]
+//!              [--outcome completed|denied|dry_run|failed|approved]
+//!              [--since UNIX] [--until UNIX] [--no-redact]
 //! ```
+//! `simulate` is a pure policy prediction (allow/deny/confirm
+//! with reasons): no execution, no audit entry, no token.
+//! `audit-export` verifies the persistent log's hash chain
+//! before exporting, and redacts secrets/home paths unless
+//! `--no-redact` is given explicitly.
 //! `demo` runs a self-contained tour (grants, denial, dry-run,
 //! confirmed mutation, undo, audit) in a temp workspace.
 //! `call` is in-process host code (the operator), so its
@@ -19,10 +33,13 @@
 //! the approved plan once by presenting its confirmation
 //! token — the client cannot self-approve.
 
+use crabby_agent::audit_export;
+use crabby_agent::bus::AuditOutcome;
 use crabby_agent::bus::CallOptions;
 use crabby_agent::{
-    approval_prompt_text, now_unix, usage, ApprovalDecision, HostOptions, Json, Registry,
-    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+    approval_prompt_text, export_audit_file, now_unix, usage,
+    ApprovalDecision, ApproverAssumption, AuditFilter, ExportFormat, ExportOptions, HostOptions,
+    Json, Registry, SimulationContext, TokenAssumption, APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
 };
 
 fn main() {
@@ -72,12 +89,21 @@ fn run(args: &[String]) -> i32 {
                 print_result(registry.call(actor, action, &parsed, opts, now_unix()))
             })
         }
+        Some("simulate") => simulate_cmd(&args[1..]),
+        Some("facade-audit") => with_registry(&args[1..], |registry, _| {
+            println!(
+                "{}",
+                audit_export::pretty_json(&registry.facade_audit().to_json())
+            );
+            0
+        }),
+        Some("audit-export") => audit_export_cmd(&args[1..]),
         Some("serve-ipc") => serve_ipc(&args[1..]),
         Some("ipc") => ipc_client(&args[1..]),
         _ => {
             eprintln!(
                 "crabby-agent — Crabby semantic bus CLI\n\
-                 commands: demo | actions | call | serve-ipc | ipc\n{}",
+                 commands: demo | actions | call | simulate | facade-audit | audit-export | serve-ipc | ipc\n{}",
                 usage()
             );
             2
@@ -284,6 +310,191 @@ fn ipc_client(args: &[String]) -> i32 {
 fn ipc_client(_args: &[String]) -> i32 {
     eprintln!("{}", crabby_agent::ipc::unsupported());
     1
+}
+
+fn take_all_flags(args: &mut Vec<String>, flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(value) = take_flag(args, flag) {
+        out.push(value);
+    }
+    out
+}
+
+/// Pure policy simulation: builds the registry (descriptor
+/// snapshot only), predicts allow/deny/confirm, prints JSON.
+/// Nothing executes, nothing is audited, no token is issued.
+fn simulate_cmd(args: &[String]) -> i32 {
+    let Some(action) = args.first() else {
+        eprintln!("usage: crabby-agent simulate <action> ['<json-args>'] [host options] [--session-grant PATTERN]...");
+        return 2;
+    };
+    let action = action.clone();
+    let mut rest: Vec<String> = args[1..].to_vec();
+    // Optional JSON args as the first non-flag argument.
+    let mut json_args = Json::obj(vec![]);
+    if let Some(first) = rest.first() {
+        if first.starts_with('{') {
+            match Json::parse(first) {
+                Ok(v) => json_args = v,
+                Err(e) => {
+                    eprintln!("bad json args: {e}");
+                    return 2;
+                }
+            }
+            rest.remove(0);
+        }
+    }
+    let session_grants = take_all_flags(&mut rest, "--session-grant");
+    let approver = take_flag(&mut rest, "--approver");
+    let token = take_flag(&mut rest, "--token");
+    let undo_original = take_flag(&mut rest, "--undo-original");
+    let client_confirmed = rest.iter().any(|a| a == "--client-confirmed");
+    rest.retain(|a| a != "--client-confirmed");
+    let approver = match approver.as_deref().map(ApproverAssumption::parse) {
+        None => ApproverAssumption::Pending,
+        Some(Some(a)) => a,
+        Some(None) => {
+            eprintln!("--approver must be pending|approve|deny");
+            return 2;
+        }
+    };
+    let token = match token.as_deref().map(TokenAssumption::parse) {
+        None => TokenAssumption::None,
+        Some(Some(t)) => t,
+        Some(None) => {
+            eprintln!("--token must be none|pending|approved|denied|expired|consumed|wrong-session|plan-mismatch|unknown");
+            return 2;
+        }
+    };
+    with_registry(&rest, |registry, _| {
+        // Default session grants mirror the host launch grants
+        // (the MCP/IPC shape); --session-grant overrides.
+        let session_grants = if session_grants.is_empty() {
+            registry.grants().to_vec()
+        } else {
+            session_grants.clone()
+        };
+        let ctx = SimulationContext {
+            session_grants: Some(session_grants),
+            approver,
+            token,
+            client_confirmed,
+            undo_original: undo_original.clone(),
+            ..Default::default()
+        };
+        let sim = registry.simulate(&action, &json_args, &ctx);
+        println!("{}", audit_export::pretty_json(&sim.to_json()));
+        match sim.decision {
+            crabby_agent::PolicyDecision::Deny => 1,
+            _ => 0,
+        }
+    })
+}
+
+/// Export a persistent audit log after verifying its hash
+/// chain. Redaction is on unless `--no-redact`.
+fn audit_export_cmd(args: &[String]) -> i32 {
+    let mut args: Vec<String> = args.to_vec();
+    let Some(audit_file) = take_flag(&mut args, "--audit-file") else {
+        eprintln!("usage: crabby-agent audit-export --audit-file FILE [--format json|csv] [--out FILE] [--query TEXT] [--actor NAME] [--app APP] [--outcome LABEL] [--since UNIX] [--until UNIX] [--no-redact]");
+        return 2;
+    };
+    let format = match take_flag(&mut args, "--format")
+        .as_deref()
+        .map(ExportFormat::parse)
+    {
+        None => ExportFormat::Json,
+        Some(Some(f)) => f,
+        Some(None) => {
+            eprintln!("--format must be json|csv");
+            return 2;
+        }
+    };
+    let out_path = take_flag(&mut args, "--out");
+    let mut filter = AuditFilter {
+        query: take_flag(&mut args, "--query").unwrap_or_default(),
+        actor: take_flag(&mut args, "--actor"),
+        app: take_flag(&mut args, "--app"),
+        action: take_flag(&mut args, "--action"),
+        ..Default::default()
+    };
+    if let Some(label) = take_flag(&mut args, "--outcome") {
+        filter.outcomes = vec![match label.as_str() {
+            "completed" => AuditOutcome::Completed,
+            "denied" => AuditOutcome::Denied,
+            "dry_run" => AuditOutcome::DryRun,
+            "failed" => AuditOutcome::Failed,
+            "approved" => AuditOutcome::Approved,
+            _ => {
+                eprintln!("--outcome must be completed|denied|dry_run|failed|approved");
+                return 2;
+            }
+        }];
+    }
+    for (flag, slot) in [
+        ("--since", &mut filter.since_unix),
+        ("--until", &mut filter.until_unix),
+    ] {
+        if let Some(value) = take_flag(&mut args, flag) {
+            match value.parse::<i64>() {
+                Ok(v) => *slot = Some(v),
+                Err(_) => {
+                    eprintln!("{flag} requires a unix timestamp");
+                    return 2;
+                }
+            }
+        }
+    }
+    let no_redact = args.iter().any(|a| a == "--no-redact");
+    args.retain(|a| a != "--no-redact");
+    if !args.is_empty() {
+        eprintln!("unknown audit-export options: {}", args.join(" "));
+        return 2;
+    }
+    if no_redact {
+        eprintln!(
+            "crabby-agent audit-export: WARNING --no-redact: secrets and home \
+             paths in audit detail will be exported verbatim"
+        );
+    }
+    let options = ExportOptions {
+        redact_secrets: !no_redact,
+        redact_home_paths: !no_redact,
+        ..Default::default()
+    };
+    match export_audit_file(
+        std::path::Path::new(&audit_file),
+        &filter,
+        format,
+        &options,
+        now_unix(),
+    ) {
+        Ok(text) => match out_path {
+            Some(path) => match std::fs::write(&path, &text) {
+                Ok(()) => {
+                    eprintln!(
+                        "wrote {} ({} bytes, redacted={})",
+                        path,
+                        text.len(),
+                        !no_redact
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("write {path}: {e}");
+                    1
+                }
+            },
+            None => {
+                print!("{text}");
+                0
+            }
+        },
+        Err(e) => {
+            eprintln!("audit-export: {e}");
+            1
+        }
+    }
 }
 
 /// Self-contained tour in a temp workspace.

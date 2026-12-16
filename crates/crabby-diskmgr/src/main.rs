@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
@@ -202,6 +202,9 @@ struct App {
     hover: Point,
     status: String,
     dialog: Option<Dialog>,
+    io: IoTracker,
+    last_io: Instant,
+    vol_sort: VolumeSort,
 }
 
 impl App {
@@ -220,6 +223,8 @@ impl App {
         } else {
             mgr.snapshot.note.clone()
         };
+        let mut io = IoTracker::new();
+        io.update(&sample_disk_io(), 1.0);
         Self {
             theme,
             mgr,
@@ -228,6 +233,9 @@ impl App {
             hover: Point::new(-100.0, -100.0),
             status,
             dialog: None,
+            io,
+            last_io: Instant::now(),
+            vol_sort: VolumeSort::UsedPct,
         }
     }
 
@@ -263,8 +271,15 @@ impl App {
         self.dialog = None;
     }
 
+    fn sample_io(&mut self) {
+        let dt = self.last_io.elapsed().as_secs_f32().max(0.05);
+        self.io.update(&sample_disk_io(), dt);
+        self.last_io = Instant::now();
+    }
+
     fn refresh(&mut self) {
         self.mgr.refresh();
+        self.sample_io();
         if self
             .selected_disk
             .as_ref()
@@ -752,14 +767,15 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text_muted,
     );
 
-    // Drive health card: real kernel signals from sysfs, labelled
-    // as such. No SMART verdict is claimed (health logs need
-    // privileged ioctls this tool does not perform).
+    // Disk I/O + drive-health card: live I/O rates/history plus
+    // real kernel health signals from sysfs, labelled as such.
+    // No SMART verdict is claimed (health logs need privileged
+    // ioctls this tool does not perform).
     let r = l.cards[3];
     panel(app, p, r, t.radius_lg);
     text.draw(
         p,
-        "DRIVE HEALTH",
+        "DISK I/O  ·  DRIVE HEALTH",
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
@@ -771,28 +787,32 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .iter()
         .filter(|d| matches!(d.health, Health::Signals(_)))
         .count();
-    let (headline, sub) = if let Some(d) = attention {
-        (
-            "Attention".to_string(),
-            format!("{}: {}", d.name, d.health.label()),
-        )
-    } else if with_signals > 0 {
-        (
-            "Signals only".to_string(),
-            format!("Kernel signals: {with_signals} disks, no SMART verdict"),
-        )
-    } else {
-        (
-            "Unknown".to_string(),
-            "No kernel health signals readable; SMART not read".to_string(),
-        )
-    };
-    text.draw(p, &headline, r.x() + 16.0, r.y() + 62.0, 30.0, t.text);
     text.draw(
         p,
-        &text.fit(&sub, 12.0, r.width() - 32.0),
+        &format!(
+            "{} / {}",
+            human_rate(app.io.total_read_bps()),
+            human_rate(app.io.total_write_bps())
+        ),
         r.x() + 16.0,
-        r.y() + 86.0,
+        r.y() + 58.0,
+        21.0,
+        t.text,
+    );
+    let health_line = if let Some(d) = attention {
+        format!("read / write · health attention: {} ({})", d.name, d.health.label())
+    } else if with_signals > 0 {
+        format!(
+            "read / write · kernel signals on {with_signals} disks, no SMART verdict"
+        )
+    } else {
+        "read / write · health unknown; SMART/NVMe logs not read".to_string()
+    };
+    text.draw(
+        p,
+        &text.fit(&health_line, 12.0, r.width() - 32.0),
+        r.x() + 16.0,
+        r.y() + 80.0,
         12.0,
         t.text_muted,
     );
@@ -808,6 +828,29 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             Color::rgb(0xf5, 0x9e, 0x0b),
             Color::WHITE,
         );
+    }
+    // Dual sparkline (read orange, write blue), peak-scaled.
+    let g = Rect::new(r.x() + 16.0, r.bottom() - 20.0, r.width() - 32.0, 14.0);
+    for (hist, color) in [
+        (app.io.read_history.scaled_pct(), BRAND),
+        (
+            app.io.write_history.scaled_pct(),
+            Color::rgb(0x2f, 0x81, 0xf7),
+        ),
+    ] {
+        if hist.len() < 2 {
+            continue;
+        }
+        let n = hist.len();
+        let pt = |i: usize| {
+            Point::new(
+                g.x() + g.width() * i as f32 / (n - 1).max(1) as f32,
+                g.bottom() - hist[i].clamp(0.0, 100.0) / 100.0 * g.height(),
+            )
+        };
+        for i in 1..n {
+            p.line(pt(i - 1), pt(i), 1.8, color);
+        }
     }
 }
 
@@ -1281,19 +1324,29 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.0,
         t.text_muted,
     );
+    let cap = capacity_summary(&app.mgr.snapshot);
+    text.draw_right(
+        p,
+        &format!(
+            "{} used of {} ({:.0}%) · sort: {} (click to change)",
+            human_bytes(cap.used_bytes),
+            human_bytes(cap.total_bytes),
+            cap.used_pct(),
+            app.vol_sort.label()
+        ),
+        area.right(),
+        area.y() + 20.0,
+        12.0,
+        t.text_faint,
+    );
     // Root first, then largest first: the volumes a user is
     // looking for, not every small tmpfs.
     let mut vols: Vec<&Volume> = app.mgr.snapshot.volumes.iter().collect();
-    vols.sort_by(|a, b| {
-        (b.mount_point == "/")
-            .cmp(&(a.mount_point == "/"))
-            .then_with(|| {
-                b.usage
-                    .map(|u| u.total_bytes)
-                    .unwrap_or(0)
-                    .cmp(&a.usage.map(|u| u.total_bytes).unwrap_or(0))
-            })
-    });
+    sort_volumes(
+        &mut vols,
+        app.vol_sort,
+        app.vol_sort != VolumeSort::MountPoint,
+    );
     // One row per source device: bind mounts of the same volume
     // (common in containers) collapse to their first mount point.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1304,7 +1357,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let label = format!("{}  ({}, {})", v.mount_point, v.source, v.filesystem);
         text.draw(
             p,
-            &text.fit(&label, 13.0, area.width() * 0.58),
+            &text.fit(&label, 13.0, area.width() * 0.55),
             area.x(),
             y,
             13.0,
@@ -1314,9 +1367,9 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             usage_bar(
                 p,
                 Rect::new(
-                    area.x() + area.width() * 0.62,
+                    area.x() + area.width() * 0.57,
                     y - 9.0,
-                    area.width() * 0.14,
+                    area.width() * 0.11,
                     9.0,
                 ),
                 u,
@@ -1722,6 +1775,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.request_action(ActionKind::DeletePartition);
         return;
     }
+    if l.volumes.contains(pt) && y < l.volumes.y() + 28.0 {
+        app.vol_sort = app.vol_sort.next();
+        app.status = format!("Volumes sorted by {}", app.vol_sort.label());
+        return;
+    }
     // Disk list rows.
     if l.disk_list.contains(pt) && y > l.disk_list.y() + 36.0 {
         let idx = ((y - l.disk_list.y() - 38.0) / disk_row_h())
@@ -1874,6 +1932,36 @@ fn print_once(snap: &DiskSnapshot) {
                 .unwrap_or_else(|| "usage unavailable".into()),
         );
     }
+    let cap = capacity_summary(snap);
+    println!(
+        "\nCapacity (deduped by source): {} used of {} ({:.0}%), {} available across {} volumes{}",
+        human_bytes(cap.used_bytes),
+        human_bytes(cap.total_bytes),
+        cap.used_pct(),
+        human_bytes(cap.available_bytes),
+        cap.volumes,
+        if cap.warning + cap.critical > 0 {
+            format!(" · {} warning, {} critical", cap.warning, cap.critical)
+        } else {
+            String::new()
+        }
+    );
+    let mix: Vec<String> = filesystem_mix(snap)
+        .iter()
+        .map(|(fs, n, b)| format!("{fs} x{n} ({})", human_bytes(*b)))
+        .collect();
+    if !mix.is_empty() {
+        println!("Filesystems: {}", mix.join(", "));
+    }
+    let mut io = IoTracker::new();
+    io.update(&sample_disk_io(), 1.0);
+    std::thread::sleep(Duration::from_millis(300));
+    io.update(&sample_disk_io(), 0.3);
+    println!(
+        "Disk I/O: read {} write {} (whole disks; /proc/diskstats)",
+        human_rate(io.total_read_bps()),
+        human_rate(io.total_write_bps())
+    );
     println!(
         "\nSafety: format/create/delete/resize are disabled and never execute; \
          mount/unmount go through udisksctl and refuse system mounts."
@@ -1927,6 +2015,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
                 }
             }
         }
+    }
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(70));
+        app.sample_io();
     }
     let (w, h) = (1180u32, 760u32);
     let mut fb = Framebuffer::new(w, h);
@@ -2062,6 +2154,10 @@ fn main() {
                 _ => dirty = false,
             },
             _ => {}
+        }
+        if app.last_io.elapsed() >= Duration::from_secs(1) && app.dialog.is_none() {
+            app.sample_io();
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();

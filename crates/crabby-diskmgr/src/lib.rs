@@ -25,6 +25,14 @@
 
 use std::collections::HashMap;
 
+pub mod analytics;
+
+pub use analytics::{
+    capacity_summary, filesystem_mix, filter_volumes, human_rate, parse_diskstats, parse_mountinfo,
+    sample_disk_io, sample_mountinfo, sort_volumes, CapacitySummary, DiskIo, DiskIoRate, IoTracker,
+    MountInfo, RingBuffer, VolumeSort,
+};
+
 mod winmac;
 pub use winmac::{
     parse_diskutil_info, parse_diskutil_list, parse_diskutil_size, snapshot_from_diskutil,

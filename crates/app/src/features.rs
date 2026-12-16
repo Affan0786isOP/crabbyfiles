@@ -8,7 +8,7 @@ use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
 use crabby_core::preview::preview_document_file;
-use crabby_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
+use crabby_core::rename::{batch_rename, RenameSpec};
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
@@ -30,7 +30,38 @@ pub(crate) struct Palette {
 }
 pub(crate) struct BatchDlg {
     pub field: TextField,
+    pub find: TextField,
+    pub replace: TextField,
+    /// 0 = pattern, 1 = find, 2 = replace.
+    pub focus_idx: usize,
+    pub case: crabby_core::RenameCase,
+    pub start: u64,
+    pub step: u64,
+    /// First visible preview row.
+    pub scroll: usize,
+    pub error: Option<String>,
     pub paths: Vec<PathBuf>,
+}
+
+impl BatchDlg {
+    pub(crate) fn spec(&self) -> RenameSpec {
+        RenameSpec {
+            pattern: self.field.text().to_string(),
+            find: self.find.text().to_string(),
+            replace: self.replace.text().to_string(),
+            case_sensitive: false,
+            start: self.start,
+            step: self.step.max(1),
+            case: self.case,
+        }
+    }
+    pub(crate) fn focused_field(&mut self) -> &mut TextField {
+        match self.focus_idx {
+            1 => &mut self.find,
+            2 => &mut self.replace,
+            _ => &mut self.field,
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) struct GlobalHit {
@@ -576,69 +607,109 @@ impl App {
 
 impl App {
     // ---- breadcrumbs -----------------------------------------------------
+    /// Ancestor chain + fitted labels + overflow layout for the
+    /// address bar. Long segment names truncate instead of pushing
+    /// the current folder off-screen.
+    fn breadcrumb_chain_layout(
+        &self,
+        text: &TextRenderer,
+        w: f32,
+    ) -> (
+        Vec<PathBuf>,
+        Vec<String>,
+        crate::explorer_depth::BreadcrumbLayout,
+        Rect,
+    ) {
+        let rect = address_rect(w);
+        let cur = self.tab_ref().current.clone();
+        let mut chain: Vec<PathBuf> = cur.ancestors().map(|p| p.to_path_buf()).collect();
+        chain.reverse();
+        if chain.is_empty() {
+            chain.push(cur);
+        }
+        let labels: Vec<String> = chain
+            .iter()
+            .map(|p| {
+                let raw = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                text.fit(&raw, 13.5, 190.0)
+            })
+            .collect();
+        let widths: Vec<f32> = labels
+            .iter()
+            .map(|lab| text.width(lab, 13.5) + 18.0)
+            .collect();
+        let layout = crate::explorer_depth::breadcrumb_layout(&widths, 12.0, rect.width() - 20.0);
+        (chain, labels, layout, rect)
+    }
+
+    /// Parent folders hidden behind the breadcrumb ellipsis.
+    pub(crate) fn breadcrumb_elided(&self, text: &TextRenderer, w: f32) -> Vec<PathBuf> {
+        let (chain, _, layout, _) = self.breadcrumb_chain_layout(text, w);
+        layout
+            .elided
+            .iter()
+            .filter_map(|&i| chain.get(i).cloned())
+            .collect()
+    }
+
     pub(crate) fn breadcrumb_rects(
         &self,
         text: &TextRenderer,
         w: f32,
     ) -> Vec<(Rect, PathBuf, String)> {
-        let rect = address_rect(w);
-        let cur = self.tab_ref().current.clone();
-        let mut chain: Vec<PathBuf> = cur.ancestors().map(|p| p.to_path_buf()).collect();
-        chain.reverse();
-        let label = |p: &PathBuf| -> String {
-            p.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.display().to_string())
-        };
-        // Drop middle segments until it fits.
-        let avail = rect.width() - 24.0;
-        let measure = |segs: &[PathBuf]| -> f32 {
-            segs.iter()
-                .map(|p| text.width(&label(p), 13.5) + 26.0)
-                .sum()
-        };
-        let mut segs = chain.clone();
-        let mut elided = false;
-        while segs.len() > 2 && measure(&segs) > avail {
-            segs.remove(1);
-            elided = true;
+        let (chain, labels, layout, rect) = self.breadcrumb_chain_layout(text, w);
+        // Display sequence: visible segments with one ellipsis item
+        // where the elided run sits.
+        #[derive(Clone)]
+        enum Item {
+            Seg(usize),
+            Ellipsis,
         }
+        let mut items: Vec<Item> = Vec::new();
+        for (pos, &idx) in layout.visible.iter().enumerate() {
+            if !layout.elided.is_empty() {
+                let ellipsis_here = if layout.visible.first() == Some(&0) {
+                    pos == 1
+                } else {
+                    pos == 0
+                };
+                if ellipsis_here {
+                    items.push(Item::Ellipsis);
+                }
+            }
+            items.push(Item::Seg(idx));
+        }
+        let item_width = |item: &Item| match item {
+            Item::Ellipsis => 36.0,
+            Item::Seg(i) => text.width(&labels[*i], 13.5) + 18.0,
+        };
         let mut out = Vec::new();
         if i18n::is_rtl() {
-            // Root at the right, descending leftwards.
             let mut x = rect.right() - 10.0;
-            for (i, seg) in segs.iter().enumerate() {
-                if elided && i == 1 {
-                    x -= 22.0;
-                    out.push((
-                        Rect::new(x, rect.top() + 5.0, 22.0, 26.0),
-                        seg.clone(),
-                        "…".into(),
-                    ));
-                    x -= 8.0;
-                }
-                let lab = label(seg);
-                let sw = text.width(&lab, 13.5) + 16.0;
+            for item in &items {
+                let sw = item_width(item);
                 x -= sw;
-                out.push((Rect::new(x, rect.top() + 5.0, sw, 26.0), seg.clone(), lab));
-                x -= 10.0;
+                let r = Rect::new(x, rect.top() + 5.0, sw, 26.0);
+                match item {
+                    Item::Ellipsis => out.push((r, chain[layout.elided[0]].clone(), "…".into())),
+                    Item::Seg(i) => out.push((r, chain[*i].clone(), labels[*i].clone())),
+                }
+                x -= 12.0;
             }
             return out;
         }
         let mut x = rect.left() + 10.0;
-        for (i, seg) in segs.iter().enumerate() {
-            if elided && i == 1 {
-                out.push((
-                    Rect::new(x, rect.top() + 5.0, 22.0, 26.0),
-                    seg.clone(),
-                    "…".into(),
-                ));
-                x += 30.0;
+        for item in &items {
+            let sw = item_width(item);
+            let r = Rect::new(x, rect.top() + 5.0, sw, 26.0);
+            match item {
+                Item::Ellipsis => out.push((r, chain[layout.elided[0]].clone(), "…".into())),
+                Item::Seg(i) => out.push((r, chain[*i].clone(), labels[*i].clone())),
             }
-            let lab = label(seg);
-            let sw = text.width(&lab, 13.5) + 16.0;
-            out.push((Rect::new(x, rect.top() + 5.0, sw, 26.0), seg.clone(), lab));
-            x += sw + 10.0;
+            x += sw + 12.0;
         }
         out
     }
@@ -651,31 +722,65 @@ impl App {
         let n = segs.len();
         for (i, (r, _, lab)) in segs.iter().enumerate() {
             let last = i + 1 == n;
-            if !last {
-                self.draw_hover(
+            if lab == "…" {
+                // Ellipsis pill: opens the parent-folder dropdown.
+                let open = self.crumb_overflow.is_some();
+                p.rounded_rect(*r, 7.0, if open { t.surface_selected } else { t.control });
+                p.border(*r, 7.0, 1.0, t.border);
+                self.draw_hover(p, *r, 7.0, "crumb:ellipsis".into(), r.contains(self.hover));
+                let tw = text.width("…", 14.0);
+                text.draw(
                     p,
-                    *r,
-                    6.0,
-                    format!("crumb:{}", r.left() as i32),
-                    r.contains(self.hover),
+                    "…",
+                    r.center().x - tw / 2.0 - 3.0,
+                    r.center().y + 4.0,
+                    14.0,
+                    t.text,
+                );
+                // Chevron-down: this is a menu, not a folder.
+                let cx = r.right() - 9.0;
+                let cy = r.center().y;
+                p.line(
+                    Point::new(cx - 3.5, cy - 2.0),
+                    Point::new(cx, cy + 2.0),
+                    1.6,
+                    t.text_muted,
+                );
+                p.line(
+                    Point::new(cx, cy + 2.0),
+                    Point::new(cx + 3.5, cy - 2.0),
+                    1.6,
+                    t.text_muted,
+                );
+            } else {
+                if last {
+                    p.rounded_rect(*r, 7.0, t.surface_selected);
+                } else {
+                    self.draw_hover(
+                        p,
+                        *r,
+                        7.0,
+                        format!("crumb:{}", r.left() as i32),
+                        r.contains(self.hover),
+                    );
+                }
+                text.draw(
+                    p,
+                    lab,
+                    r.left() + 9.0,
+                    r.center().y + 5.0,
+                    13.5,
+                    if last { t.text } else { t.accent },
                 );
             }
-            text.draw(
-                p,
-                lab,
-                r.left() + 8.0,
-                r.center().y + 5.0,
-                13.5,
-                if last { t.text } else { t.accent },
-            );
             if !last {
                 text.draw(
                     p,
                     if i18n::is_rtl() { "‹" } else { "›" },
                     if i18n::is_rtl() {
-                        r.left() - 9.0
+                        r.left() - 10.0
                     } else {
-                        r.right() + 1.0
+                        r.right() + 2.0
                     },
                     r.center().y + 5.0,
                     13.5,
@@ -794,7 +899,7 @@ impl App {
         let right = self.content_right(w);
         let left = self.content_left(w);
         let top = content_top();
-        let mid = left + (right - left) / 2.0;
+        let mid = left + (right - left) * self.dual_split.clamp(0.25, 0.75);
         (
             Rect::new(
                 left,
@@ -819,23 +924,70 @@ impl App {
         active: bool,
     ) {
         let t = &self.theme;
+        // Opaque header: in Glass the translucent surface let the
+        // sort-header text behind it show through.
         p.fill_rect(
             Rect::new(rect.left(), rect.top() - HEADER_H, rect.width(), HEADER_H),
-            t.surface,
+            t.dialog_surface(),
         );
+        crate::icons::entry(
+            p,
+            Rect::new(rect.left() + 12.0, rect.top() - HEADER_H + 7.0, 24.0, 24.0),
+            crabby_core::Kind::Folder,
+            true,
+            t,
+        );
+        let folder_name = state
+            .current
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| state.current.display().to_string());
+        let name = text.fit(&folder_name, 13.5, 180.0);
+        text.draw(
+            p,
+            &name,
+            rect.left() + 44.0,
+            rect.top() - 14.0,
+            13.5,
+            if active { t.accent } else { t.text },
+        );
+        let name_w = text.width(&name, 13.5);
         text.draw(
             p,
             &text.fit(
                 &state.current.display().to_string(),
-                12.5,
-                rect.width() - 70.0,
+                11.5,
+                (rect.width() - 210.0 - name_w).max(0.0),
             ),
-            rect.left() + 14.0,
+            rect.left() + 54.0 + name_w,
             rect.top() - 14.0,
-            12.5,
-            if active { t.accent } else { t.text_muted },
+            11.5,
+            t.text_muted,
+        );
+        // Item count + Active pill on the header's trailing edge.
+        let count = format!("{} items", state.visible.len());
+        let cw = text.width(&count, 11.5);
+        text.draw(
+            p,
+            &count,
+            rect.right() - 86.0 - cw,
+            rect.top() - 14.0,
+            11.5,
+            t.text_muted,
         );
         if active {
+            let pill = Rect::new(rect.right() - 74.0, rect.top() - HEADER_H + 8.0, 62.0, 22.0);
+            p.rounded_rect(pill, 11.0, t.accent);
+            let label = "Active";
+            let lw = text.width(label, 11.5);
+            text.draw(
+                p,
+                label,
+                pill.center().x - lw / 2.0,
+                pill.center().y + 4.0,
+                11.5,
+                t.accent_text,
+            );
             p.fill_rect(
                 Rect::new(rect.left(), rect.top() - 3.0, rect.width(), 3.0),
                 t.accent,
@@ -924,6 +1076,7 @@ impl App {
         );
     }
     pub(crate) fn draw_dual(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let t = &self.theme;
         let (a, b) = self.pane_rects(w, h);
         let primary = {
             let id = self.tabs.active_id().expect("tab");
@@ -932,6 +1085,33 @@ impl App {
         self.draw_pane(p, text, a, primary, self.active_pane == 0);
         if let Some(state) = &self.pane_b {
             self.draw_pane(p, text, b, state, self.active_pane == 1);
+        }
+        // Draggable splitter grip (dragging is wired in main's
+        // mouse handlers; ratio persists in the session).
+        let grip = Rect::new(
+            a.right() - 5.0,
+            a.top() - HEADER_H,
+            10.0,
+            a.height() + HEADER_H,
+        );
+        if self.dual_dragging || grip.contains(self.hover) {
+            p.rounded_rect(
+                Rect::new(a.right() - 2.0, grip.top(), 4.0, grip.height()),
+                2.0,
+                t.accent,
+            );
+        }
+        let cy = grip.center().y;
+        for dy in [-14.0, 0.0, 14.0] {
+            p.circle(
+                Point::new(a.right(), cy + dy),
+                2.2,
+                if self.dual_dragging {
+                    t.accent
+                } else {
+                    t.text_muted
+                },
+            );
         }
     }
     /// Returns true if the click was handled as a dual-pane content click.
@@ -989,6 +1169,14 @@ impl App {
         true
     }
     pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        if let Some(batch) = &mut self.batch {
+            if delta_y > 0.0 {
+                batch.scroll = (batch.scroll + 1).min(batch.paths.len().saturating_sub(1));
+            } else if delta_y < 0.0 {
+                batch.scroll = batch.scroll.saturating_sub(1);
+            }
+            return;
+        }
         // A tall context menu scrolls under the wheel instead of
         // the listing behind it.
         if let Some(menu) = &mut self.menu {
@@ -1309,22 +1497,159 @@ impl App {
         let mut field = TextField::new(ui::WidgetId(11), &i18n::t("batch.pattern_ph"));
         field.set_text("{name} ({n}).{ext}");
         field.select_all();
-        self.batch = Some(BatchDlg { field, paths });
+        self.batch = Some(BatchDlg {
+            field,
+            find: TextField::new(ui::WidgetId(12), "Find in name"),
+            replace: TextField::new(ui::WidgetId(13), "Replace with"),
+            focus_idx: 0,
+            case: crabby_core::RenameCase::Keep,
+            start: 1,
+            step: 1,
+            scroll: 0,
+            error: None,
+            paths,
+        });
         self.focus = Focus::None;
     }
+
+    fn batch_rect(w: f32, h: f32, count: usize) -> Rect {
+        let bw = 780.0f32.min(w - 40.0);
+        // Shrink to the preview: no dead space under short batches.
+        let rows = count.clamp(3, 8) as f32;
+        let bh = (362.0 + rows * 36.0).min(h - 40.0);
+        Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+    }
+    fn batch_visible_rows(r: Rect) -> usize {
+        (((r.height() - 334.0) / 36.0).floor() as usize).clamp(3, 8)
+    }
+    /// (pattern, find, replace) field rects.
+    fn batch_field_rects(r: Rect) -> (Rect, Rect, Rect) {
+        let half = (r.width() - 60.0) / 2.0;
+        (
+            Rect::new(r.left() + 24.0, r.top() + 70.0, r.width() - 48.0, 38.0),
+            Rect::new(r.left() + 24.0, r.top() + 154.0, half, 36.0),
+            Rect::new(r.left() + 36.0 + half, r.top() + 154.0, half, 36.0),
+        )
+    }
+    /// Case chips + start/step steppers: (rect, action id).
+    /// Fixed offsets so labels, value boxes, and hit rects agree:
+    /// Case chips end at +342, Start stepper +404..+516, Step
+    /// stepper +578..+690 (dialog is 780 wide at full size).
+    fn batch_chip_rects(r: Rect) -> Vec<(Rect, &'static str)> {
+        let y = r.top() + 202.0;
+        let mut out = Vec::new();
+        let mut x = r.left() + 64.0;
+        for (id, w) in [
+            ("case-keep", 64.0),
+            ("case-lower", 64.0),
+            ("case-upper", 72.0),
+            ("case-title", 60.0),
+        ] {
+            out.push((Rect::new(x, y, w, 30.0), id));
+            x += w + 6.0;
+        }
+        for (minus_x, minus_id, plus_id) in [(404.0, "start-", "start+"), (578.0, "step-", "step+")]
+        {
+            out.push((Rect::new(r.left() + minus_x, y, 30.0, 30.0), minus_id));
+            out.push((Rect::new(r.left() + minus_x + 82.0, y, 30.0, 30.0), plus_id));
+        }
+        out
+    }
+    fn batch_button_rects(r: Rect) -> (Rect, Rect) {
+        (
+            Rect::new(r.right() - 296.0, r.bottom() - 58.0, 120.0, 40.0),
+            Rect::new(r.right() - 164.0, r.bottom() - 58.0, 140.0, 40.0),
+        )
+    }
+
+    pub(crate) fn apply_batch(&mut self) {
+        let Some(batch) = &self.batch else { return };
+        let spec = batch.spec();
+        let (_, summary) = crabby_core::analyze_batch_rename(&batch.paths, &spec);
+        if !summary.can_apply() {
+            if let Some(batch) = &mut self.batch {
+                batch.error = Some(
+                    if summary.ready == 0 && summary.conflicts == 0 && summary.invalid == 0 {
+                        "Nothing to rename: every name is unchanged".into()
+                    } else {
+                        "Fix conflicts and invalid names before renaming".into()
+                    },
+                );
+            }
+            return;
+        }
+        let batch = self.batch.take().unwrap();
+        match batch_rename(&batch.paths, &spec) {
+            Ok(new_paths) => {
+                self.reload();
+                self.tab().selected = new_paths.into_iter().collect();
+                self.tab().status = i18n::t("batch.done");
+            }
+            Err(e) => {
+                self.reload();
+                self.tab().status = i18n::tf("batch.failed", &[("error", &format!("{e:?}"))]);
+            }
+        }
+    }
+
+    pub(crate) fn batch_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.batch.is_none() {
+            return false;
+        }
+        let r = Self::batch_rect(
+            w,
+            h,
+            self.batch.as_ref().map(|b| b.paths.len()).unwrap_or(0),
+        );
+        let pt = Point::new(x, y);
+        if !r.contains(pt) {
+            self.batch = None;
+            return true;
+        }
+        let (pattern, find, replace) = Self::batch_field_rects(r);
+        for (i, rect) in [pattern, find, replace].iter().enumerate() {
+            if rect.contains(pt) {
+                if let Some(batch) = &mut self.batch {
+                    batch.focus_idx = i;
+                }
+                return true;
+            }
+        }
+        for (rect, id) in Self::batch_chip_rects(r) {
+            if rect.contains(pt) {
+                if let Some(batch) = &mut self.batch {
+                    batch.error = None;
+                    match id {
+                        "case-keep" => batch.case = crabby_core::RenameCase::Keep,
+                        "case-lower" => batch.case = crabby_core::RenameCase::Lower,
+                        "case-upper" => batch.case = crabby_core::RenameCase::Upper,
+                        "case-title" => batch.case = crabby_core::RenameCase::Title,
+                        "start-" => batch.start = batch.start.saturating_sub(1),
+                        "start+" => batch.start = (batch.start + 1).min(999_999),
+                        "step-" => batch.step = batch.step.saturating_sub(1).max(1),
+                        "step+" => batch.step = (batch.step + 1).min(999),
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+        }
+        let (cancel, apply) = Self::batch_button_rects(r);
+        if cancel.contains(pt) {
+            self.batch = None;
+        } else if apply.contains(pt) {
+            self.apply_batch();
+        }
+        true
+    }
+
     fn draw_batch(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let Some(batch) = &self.batch else { return };
         let t = &self.theme;
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
-        let spec = RenameSpec {
-            pattern: batch.field.text().to_string(),
-            ..Default::default()
-        };
-        let plans = plan_batch_rename(&batch.paths, &spec);
-        let bw = 640.0f32.min(w - 40.0);
-        let rows = plans.len().min(10);
-        let bh = 168.0 + rows as f32 * 26.0;
-        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let spec = batch.spec();
+        let (previews, summary) = crabby_core::analyze_batch_rename(&batch.paths, &spec);
+        let r = Self::batch_rect(w, h, batch.paths.len());
         p.shadow(
             r,
             14.0,
@@ -1332,69 +1657,320 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.dialog_surface());
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect(r, 16.0, t.dialog_surface());
+        p.border(r, 16.0, 1.0, t.border);
+        // Header: glyph, title, accent rule.
+        crate::icons::glyph(
+            p,
+            Rect::new(r.left() + 24.0, r.top() + 18.0, 22.0, 22.0),
+            crate::icons::Glyph::List,
+            t.accent,
+        );
         text.draw(
             p,
             &i18n::tf(
                 "batch.title",
                 &[("count", &i18n::fmt_int(batch.paths.len() as i64))],
             ),
-            r.left() + 24.0,
-            r.top() + 40.0,
-            17.0,
+            r.left() + 56.0,
+            r.top() + 36.0,
+            18.0,
             t.text,
         );
-        self.draw_field(
-            p,
-            text,
-            Rect::new(r.left() + 24.0, r.top() + 56.0, bw - 48.0, 38.0),
-            &batch.field,
-            true,
+        p.rounded_rect(
+            Rect::new(r.left() + 24.0, r.top() + 50.0, 44.0, 4.0),
+            2.0,
+            t.accent,
         );
+        let (pattern_r, find_r, replace_r) = Self::batch_field_rects(r);
+        text.draw(
+            p,
+            "Pattern",
+            r.left() + 24.0,
+            r.top() + 66.0,
+            11.5,
+            t.text_muted,
+        );
+        self.draw_field(p, text, pattern_r, &batch.field, batch.focus_idx == 0);
         text.draw(
             p,
             &i18n::t("batch.placeholders"),
             r.left() + 24.0,
-            r.top() + 116.0,
+            r.top() + 128.0,
             12.0,
             t.text_muted,
         );
-        for (i, plan) in plans.iter().take(10).enumerate() {
-            let y = r.top() + 142.0 + i as f32 * 26.0;
-            let old = plan
+        text.draw(
+            p,
+            "Find",
+            find_r.left(),
+            r.top() + 150.0,
+            11.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Replace",
+            replace_r.left(),
+            r.top() + 150.0,
+            11.5,
+            t.text_muted,
+        );
+        self.draw_field(p, text, find_r, &batch.find, batch.focus_idx == 1);
+        self.draw_field(p, text, replace_r, &batch.replace, batch.focus_idx == 2);
+        // Case chips + sequence steppers.
+        text.draw(
+            p,
+            "Case",
+            r.left() + 24.0,
+            r.top() + 222.0,
+            11.5,
+            t.text_muted,
+        );
+        let case_labels = [
+            ("Keep", crabby_core::RenameCase::Keep),
+            ("lower", crabby_core::RenameCase::Lower),
+            ("UPPER", crabby_core::RenameCase::Upper),
+            ("Title", crabby_core::RenameCase::Title),
+        ];
+        let chips = Self::batch_chip_rects(r);
+        for (i, (label, case)) in case_labels.iter().enumerate() {
+            self.draw_chip(
+                p,
+                text,
+                chips[i].0,
+                label,
+                batch.case == *case,
+                format!("batch-case:{label}"),
+            );
+        }
+        // Start / step labels sit left of their steppers.
+        let start_minus = chips[4].0;
+        let step_minus = chips[6].0;
+        text.draw(
+            p,
+            "Start",
+            start_minus.left() - 46.0,
+            r.top() + 222.0,
+            11.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "Step",
+            step_minus.left() - 42.0,
+            r.top() + 222.0,
+            11.5,
+            t.text_muted,
+        );
+        for (rect, id) in &chips[4..] {
+            self.draw_chip(
+                p,
+                text,
+                *rect,
+                if id.ends_with('-') { "−" } else { "+" },
+                false,
+                format!("batch:{id}"),
+            );
+        }
+        for (minus, value) in [(start_minus, batch.start), (step_minus, batch.step)] {
+            let box_r = Rect::new(minus.right() + 4.0, minus.top(), 44.0, 30.0);
+            p.rounded_rect(box_r, 8.0, t.background);
+            p.border(box_r, 8.0, 1.0, t.border);
+            let label = value.to_string();
+            let lw = text.width(&label, 12.5);
+            text.draw(
+                p,
+                &label,
+                box_r.center().x - lw / 2.0,
+                box_r.center().y + 4.5,
+                12.5,
+                t.text,
+            );
+        }
+        // Summary bar.
+        let summary_y = r.top() + 244.0;
+        p.rounded_rect(
+            Rect::new(r.left() + 24.0, summary_y, r.width() - 48.0, 32.0),
+            9.0,
+            t.surface_hover,
+        );
+        let summary_text = format!(
+            "{} ready   ·   {} unchanged   ·   {} conflict{}   ·   {} invalid",
+            summary.ready,
+            summary.unchanged,
+            summary.conflicts,
+            if summary.conflicts == 1 { "" } else { "s" },
+            summary.invalid
+        );
+        text.draw(
+            p,
+            &summary_text,
+            r.left() + 40.0,
+            summary_y + 21.0,
+            12.5,
+            if summary.conflicts + summary.invalid > 0 {
+                t.danger
+            } else {
+                t.text
+            },
+        );
+        let visible = Self::batch_visible_rows(r);
+        let first = batch.scroll.min(previews.len().saturating_sub(visible));
+        if previews.len() > visible {
+            let range = format!(
+                "Showing {}–{} of {}",
+                first + 1,
+                (first + visible).min(previews.len()),
+                previews.len()
+            );
+            let rw = text.width(&range, 12.0);
+            text.draw(
+                p,
+                &range,
+                r.right() - 40.0 - rw,
+                summary_y + 21.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        // Preview rows: icon, old name, arrow, new name, status pill.
+        let list_top = r.top() + 286.0;
+        for (row, preview) in previews.iter().skip(first).take(visible).enumerate() {
+            let y = list_top + row as f32 * 36.0;
+            let row_r = Rect::new(r.left() + 16.0, y, r.width() - 32.0, 34.0);
+            if row % 2 == 0 {
+                p.rounded_rect(row_r, 8.0, t.surface_hover);
+            }
+            let is_dir = preview.plan.from.is_dir();
+            crate::icons::entry(
+                p,
+                Rect::new(row_r.left() + 10.0, y + 5.0, 24.0, 24.0),
+                if is_dir {
+                    crabby_core::Kind::Folder
+                } else {
+                    crabby_core::Kind::Document
+                },
+                is_dir,
+                t,
+            );
+            let old = preview
+                .plan
                 .from
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let line = format!("{old}  →  {}", plan.new_name);
+            let col_w = (r.width() - 250.0) / 2.0;
             text.draw(
                 p,
-                &text.fit(&line, 13.0, bw - 140.0),
-                r.left() + 24.0,
-                y,
+                &text.fit(&old, 13.0, col_w),
+                row_r.left() + 44.0,
+                y + 22.0,
                 13.0,
-                if plan.conflict { t.danger } else { t.text },
+                t.text_muted,
             );
-            if plan.conflict {
-                text.draw(
-                    p,
-                    &i18n::t("common.conflict"),
-                    r.right() - 84.0,
-                    y,
-                    12.0,
-                    t.danger,
-                );
-            }
+            let arrow_x = row_r.left() + 52.0 + col_w;
+            p.line(
+                Point::new(arrow_x, y + 17.0),
+                Point::new(arrow_x + 18.0, y + 17.0),
+                1.8,
+                t.accent,
+            );
+            p.line(
+                Point::new(arrow_x + 12.0, y + 11.0),
+                Point::new(arrow_x + 19.0, y + 17.0),
+                1.8,
+                t.accent,
+            );
+            p.line(
+                Point::new(arrow_x + 12.0, y + 23.0),
+                Point::new(arrow_x + 19.0, y + 17.0),
+                1.8,
+                t.accent,
+            );
+            let blocking = preview.status.is_blocking();
+            text.draw(
+                p,
+                &text.fit(&preview.plan.new_name, 13.0, col_w),
+                arrow_x + 28.0,
+                y + 22.0,
+                13.0,
+                if blocking { t.danger } else { t.text },
+            );
+            // Status pill (invalid rows carry the reason).
+            let pill_label = match preview.status {
+                crabby_core::RenameStatus::Invalid(why) => format!("Invalid: {why}"),
+                other => other.label().to_string(),
+            };
+            let pill_w = (text.width(&pill_label, 11.5) + 22.0).min(230.0);
+            let pill = Rect::new(row_r.right() - pill_w - 8.0, y + 6.0, pill_w, 22.0);
+            let (fill, fg) = match preview.status {
+                crabby_core::RenameStatus::Ready => (t.surface_selected, t.accent),
+                crabby_core::RenameStatus::Unchanged => (t.control, t.text_muted),
+                _ => (t.danger, t.danger_text),
+            };
+            p.rounded_rect(pill, 11.0, fill);
+            text.draw(
+                p,
+                &text.fit(&pill_label, 11.5, pill_w - 16.0),
+                pill.left() + 11.0,
+                pill.center().y + 4.0,
+                11.5,
+                fg,
+            );
         }
-        text.draw(
-            p,
-            &i18n::t("batch.hint"),
-            r.left() + 24.0,
-            r.bottom() - 18.0,
-            12.0,
-            t.text_muted,
-        );
+        // Scrollbar for long batches.
+        if previews.len() > visible {
+            let track = Rect::new(r.right() - 14.0, list_top, 4.0, visible as f32 * 36.0);
+            let thumb_h = (track.height() * visible as f32 / previews.len() as f32).max(28.0);
+            let max_first = previews.len() - visible;
+            let thumb_y =
+                track.top() + (track.height() - thumb_h) * (first as f32 / max_first as f32);
+            p.rounded_rect(track, 2.0, t.border);
+            p.rounded_rect(
+                Rect::new(track.left(), thumb_y, 4.0, thumb_h),
+                2.0,
+                t.text_muted,
+            );
+        }
+        // Footer: hint / error, Cancel, Rename.
+        if let Some(error) = &batch.error {
+            text.draw(
+                p,
+                &text.fit(error, 12.5, r.width() - 340.0),
+                r.left() + 24.0,
+                r.bottom() - 34.0,
+                12.5,
+                t.danger,
+            );
+        } else {
+            text.draw(
+                p,
+                "Tab: next field    Enter: rename    Esc: cancel",
+                r.left() + 24.0,
+                r.bottom() - 34.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        let (cancel, apply) = Self::batch_button_rects(r);
+        self.draw_segment(p, text, cancel, "Cancel", false);
+        if summary.can_apply() {
+            self.draw_segment(p, text, apply, &format!("Rename {}", summary.ready), true);
+        } else {
+            p.rounded_rect(apply, 8.0, t.control);
+            p.border(apply, 8.0, 1.0, t.border);
+            let label = format!("Rename {}", summary.ready);
+            let lw = text.width(&label, 13.0);
+            text.draw(
+                p,
+                &label,
+                apply.center().x - lw / 2.0,
+                apply.center().y + 4.5,
+                13.0,
+                t.text_faint,
+            );
+        }
     }
 
     // ---- duplicates / treemap -------------------------------------------
@@ -2801,7 +3377,7 @@ impl App {
         self.tab().status = i18n::tf("search.saved", &[("name", &name)]);
     }
 
-    fn run_global_query(&mut self) {
+    pub(crate) fn run_global_query(&mut self) {
         let Some(global) = &mut self.global else {
             return;
         };
@@ -2845,13 +3421,14 @@ impl App {
         }
     }
 
-    fn global_rect(w: f32, h: f32) -> Rect {
+    pub(crate) fn global_rect(w: f32, h: f32) -> Rect {
         let bw = 880.0f32.min(w - 48.0);
         let bh = 600.0f32.min(h - 64.0);
         Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
     }
     fn global_rows_top(r: Rect) -> f32 {
-        r.top() + 132.0
+        // Below the query field and the two-row filter bar.
+        r.top() + 186.0
     }
     fn global_bottom_margin(&self) -> f32 {
         // Extra room for the save-as-collection name field.
@@ -2944,13 +3521,12 @@ impl App {
             &global.field,
             true,
         );
-        text.draw(
-            p,
-            &i18n::t("search.operators"),
-            r.left() + 24.0,
-            r.top() + 118.0,
-            12.0,
-            t.text_muted,
+        // Structured filters as clickable chips; the query string
+        // stays the source of truth (see crabby_core::SearchFilters).
+        self.draw_filter_bar(p, text, r);
+        p.fill_rect(
+            Rect::new(r.left() + 20.0, r.top() + 178.0, r.width() - 40.0, 1.0),
+            t.border,
         );
         let top = Self::global_rows_top(r);
         if global.results.is_empty() {
@@ -3286,28 +3862,35 @@ impl App {
         if self.batch.is_some() {
             match key {
                 Key::Escape => self.batch = None,
-                Key::Enter => {
-                    let batch = self.batch.take().unwrap();
-                    let spec = RenameSpec {
-                        pattern: batch.field.text().to_string(),
-                        ..Default::default()
-                    };
-                    match batch_rename(&batch.paths, &spec) {
-                        Ok(new_paths) => {
-                            self.reload();
-                            self.tab().selected = new_paths.into_iter().collect();
-                            self.tab().status = i18n::t("batch.done");
-                        }
-                        Err(e) => {
-                            self.reload();
-                            self.tab().status =
-                                i18n::tf("batch.failed", &[("error", &format!("{e:?}"))]);
-                        }
+                Key::Enter => self.apply_batch(),
+                Key::Tab => {
+                    if let Some(batch) = &mut self.batch {
+                        batch.focus_idx = if mods.shift {
+                            (batch.focus_idx + 2) % 3
+                        } else {
+                            (batch.focus_idx + 1) % 3
+                        };
+                        batch.focused_field().select_all();
+                    }
+                }
+                Key::PageDown | Key::Down => {
+                    if let Some(batch) = &mut self.batch {
+                        let step = if key == Key::PageDown { 8 } else { 1 };
+                        batch.scroll =
+                            (batch.scroll + step).min(batch.paths.len().saturating_sub(1));
+                    }
+                }
+                Key::PageUp | Key::Up => {
+                    if let Some(batch) = &mut self.batch {
+                        let step = if key == Key::PageUp { 8 } else { 1 };
+                        batch.scroll = batch.scroll.saturating_sub(step);
                     }
                 }
                 _ => {
                     if let Some(batch) = &mut self.batch {
-                        Self::edit_field_key(&mut batch.field, key, mods);
+                        batch.error = None;
+                        let field = batch.focused_field();
+                        Self::edit_field_key(field, key, mods);
                     }
                 }
             }
@@ -3458,7 +4041,8 @@ impl App {
             return true;
         }
         if let Some(batch) = &mut self.batch {
-            batch.field.insert(s);
+            batch.error = None;
+            batch.focused_field().insert(s);
             return true;
         }
         if let Some(dlg) = &mut self.nearby {
@@ -3539,6 +4123,9 @@ impl App {
                 self.global = None;
                 return true;
             }
+            if self.filter_bar_click(x, y, w, h) {
+                return true;
+            }
             if let Some(row) = self.global_row_at(x, y, w, h) {
                 let entry = self
                     .global
@@ -3563,7 +4150,10 @@ impl App {
             self.quicklook = false;
             return true;
         }
-        if self.palette.is_some() || self.batch.is_some() {
+        if self.batch.is_some() {
+            return self.batch_click(x, y, w, h);
+        }
+        if self.palette.is_some() {
             return true; // modal; keyboard driven
         }
         if self.nearby.is_some() {

@@ -543,6 +543,41 @@ impl SharedHost {
             .collect()
     }
 
+    /// Snapshot of the in-memory audit ring for the GUI audit
+    /// viewer / export. Read-only; exporting never mutates
+    /// the log and redaction happens in `audit_export`.
+    pub fn audit_snapshot(&self) -> Vec<crate::bus::AuditEntry> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .audit_log()
+            .to_vec()
+    }
+
+    /// Descriptor snapshot for the GUI policy simulator.
+    pub fn descriptors_snapshot(&self) -> Vec<crate::bus::ActionDescriptor> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .descriptors()
+            .into_iter()
+            .map(|(desc, _, _)| desc)
+            .collect()
+    }
+
+    /// Registry grants snapshot (host launch grants) for the
+    /// policy simulator's what-if defaults.
+    pub fn registry_grants(&self) -> Vec<String> {
+        self.host
+            .lock()
+            .expect("host mutex poisoned")
+            .registry()
+            .grants()
+            .to_vec()
+    }
+
     pub fn action_count(&self) -> usize {
         self.host
             .lock()

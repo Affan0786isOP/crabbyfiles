@@ -9,6 +9,19 @@
 //! `taskkill` on Windows and `kill(1)` elsewhere.
 
 pub mod agent;
+pub mod resource;
+
+pub use resource::{
+    filter_disks, filter_net, group_by_name, human_rate, parse_diskstats, parse_net_dev,
+    parse_pressure,
+    // Aliased: this crate root already has `parse_proc_io` (Option
+    // pair, per-process) and `Pressure` (per-resource PSI summary)
+    // from the system-tools round; the resource module's versions
+    // (full counters / single PSI file) keep distinct names.
+    parse_proc_io as parse_proc_io_counters, sample_resources, sort_disk_rates, sort_net_rates,
+    DiskRate, DiskStat, NetDev, NetRate, Pressure as ResourcePressure, ProcIo, ResourceSnapshot,
+    ResourceTracker, RingBuffer,
+};
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
@@ -701,12 +714,45 @@ pub enum ThemeChoice {
     Glass,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabChoice {
+    #[default]
+    Processes,
+    Performance,
+    Resource,
+}
+impl TabChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Processes => "Processes",
+            Self::Performance => "Performance",
+            Self::Resource => "Resource Monitor",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "processes" | "process" => Some(Self::Processes),
+            "performance" | "perf" => Some(Self::Performance),
+            "resource" | "resources" | "monitor" => Some(Self::Resource),
+            _ => None,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Processes => Self::Performance,
+            Self::Performance => Self::Resource,
+            Self::Resource => Self::Processes,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    pub tab: TabChoice,
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
@@ -715,6 +761,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--tab" => {
+                let v = it
+                    .next()
+                    .ok_or("--tab needs processes|performance|resource")?;
+                a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
+            }
             "--theme" => {
                 let v = it.next().ok_or("--theme needs light|dark|glass")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -725,6 +777,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--theme=") => {
                 let v = &other["--theme=".len()..];
                 a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            other if other.starts_with("--tab=") => {
+                let v = &other["--tab=".len()..];
+                a.tab = TabChoice::parse(v).ok_or(format!("unknown tab {v:?}"))?;
             }
             other if other.starts_with("--render=") => {
                 a.render = Some(other["--render=".len()..].to_string());
@@ -747,13 +803,13 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
-Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_TM_RENDER works too)
-  --once           Print a one-shot process table to stdout and exit
+  --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
 In the window: type to search, click a column to sort, Up/Down to

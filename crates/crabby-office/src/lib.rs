@@ -1,0 +1,94 @@
+//! Crabby Office: Writer (rich text), Sheets (formulas) and
+//! Slides (presentations) in one suite crate on the Crabby UI
+//! engine (foundation/platform/render/text/ui/crabby-suite-ui
+//! path crates only; no new external dependencies, no C, no
+//! frameworks, no webview, no telemetry, no emojis).
+//!
+//! The three models are real, tested data structures, not
+//! screenshots with strings behind them:
+//! * [`writer`] — paragraphs of styled runs, paragraph styles,
+//!   alignment, bullet/numbered lists, tables, find/replace,
+//!   undo/redo, plain-text + Markdown-subset + own-format IO.
+//! * [`sheet`] — sparse cells, a formula lexer/parser/evaluator
+//!   (refs, ranges, operators, common functions), cycle
+//!   detection, number formats, CSV + own-format IO.
+//! * [`slides`] — slides of ordered shapes (text, geometry,
+//!   bar charts), layouts, speaker notes, z-order, own-format
+//!   IO and outline export.
+//!
+//! [`ui`] renders all three with ribbon chrome, ruler/grid/
+//! thumbnails and Light/Dark/Glass themes; `main.rs` is the
+//! interactive window plus a headless `--render` screenshot mode.
+//!
+//! Honest limits live in `GAPS.md` in this crate: there is no
+//! OOXML (.docx/.xlsx/.pptx) or ODF compatibility and none is
+//! claimed.
+
+pub mod sheet;
+pub mod slides;
+pub mod ui;
+pub mod writer;
+
+pub use sheet::{CellAddr, CellValue, Sheet};
+pub use slides::{Deck, Shape, ShapeKind, Slide};
+pub use writer::{Block, Document, Paragraph, Run};
+
+/// Escape a field for the line-oriented own formats
+/// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).
+pub(crate) fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Inverse of [`esc`]; unknown escapes keep the escaped char.
+pub(crate) fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Split on unescaped `|` (own-format field separator).
+pub(crate) fn split_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // Keep the escape pair for `unesc` to resolve.
+            cur.push(c);
+            if let Some(n) = chars.next() {
+                cur.push(n);
+            }
+        } else if c == '|' {
+            fields.push(unesc(&cur));
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(unesc(&cur));
+    fields
+}

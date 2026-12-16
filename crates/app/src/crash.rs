@@ -163,10 +163,14 @@ impl App {
             .tabs()
             .iter()
             .filter_map(|tab| {
-                self.states.get(&tab.id).map(|state| crabby_core::TabState {
-                    path: state.current.clone(),
-                    pinned: tab.pinned,
-                    title: Some(tab.title.clone()),
+                self.states.get(&tab.id).map(|state| {
+                    let mut saved = crabby_core::TabState::new(state.current.clone());
+                    saved.pinned = tab.pinned;
+                    saved.title = Some(tab.title.clone());
+                    saved.history = state.history.clone();
+                    saved.hist_idx = state.hist_idx;
+                    saved.normalize();
+                    saved
                 })
             })
             .collect();
@@ -202,6 +206,8 @@ impl App {
             active_pane: self.active_pane,
             theme: self.settings.theme_pref.id().to_string(),
             window_size: Some((width, height)),
+            closed_tabs: self.closed_tabs.clone(),
+            dual_split_permille: (self.dual_split * 1000.0).round() as u16,
         }
     }
 
@@ -235,7 +241,17 @@ impl App {
                     .unwrap_or_else(|| path.display().to_string());
                 let id = self.tabs.open(title);
                 self.tabs.set_pinned(id, tab.pinned);
-                self.states.insert(id, TabState::new(path));
+                let mut state = TabState::new(path);
+                // Restore back/forward history (dead folders fall
+                // back to home, consecutive duplicates collapse).
+                let mut history: Vec<PathBuf> = tab.history.iter().map(&usable).collect();
+                history.dedup();
+                if !history.is_empty() {
+                    state.hist_idx = tab.hist_idx.min(history.len() - 1);
+                    state.current = history[state.hist_idx].clone();
+                    state.history = history;
+                }
+                self.states.insert(id, state);
                 ids.push(id);
             }
             let active = session.active_tab.min(ids.len() - 1);
@@ -263,6 +279,8 @@ impl App {
                 self.tab().selected = HashSet::from([selected.clone()]);
             }
         }
+        self.closed_tabs = session.closed_tabs.clone();
+        self.dual_split = (session.dual_split_permille as f32 / 1000.0).clamp(0.25, 0.75);
         if session.panes.len() > 1 {
             if !self.dual {
                 self.toggle_dual();
@@ -277,8 +295,8 @@ impl App {
     }
 
     fn crash_prompt_rect(w: f32, h: f32) -> Rect {
-        let bw = 520.0f32.min(w - 32.0);
-        let bh = 250.0;
+        let bw = 560.0f32.min(w - 32.0);
+        let bh = 384.0;
         Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
     }
 
@@ -306,6 +324,12 @@ impl App {
             17.0,
             t.text,
         );
+        // Crab accent rule under the title.
+        p.rounded_rect(
+            Rect::new(r.left() + 24.0, r.top() + 56.0, 44.0, 4.0),
+            2.0,
+            t.accent,
+        );
         let tab_count = prompt.session.tabs.len();
         let mut lines = vec![
             crate::i18n::t("crash.unclean"),
@@ -314,6 +338,12 @@ impl App {
                 &[("count", &crate::i18n::fmt_int(tab_count as i64))],
             ),
         ];
+        if !prompt.session.closed_tabs.is_empty() {
+            lines.push(format!(
+                "{} closed tab(s) can be reopened with Ctrl+Shift+T",
+                prompt.session.closed_tabs.len()
+            ));
+        }
         if let Some(log) = &prompt.crash_log {
             lines.push(crate::i18n::tf(
                 "crash.log",
@@ -326,8 +356,62 @@ impl App {
                 p,
                 &text.fit(line, 13.0, r.width() - 48.0),
                 r.left() + 24.0,
-                r.top() + 76.0 + i as f32 * 24.0,
+                r.top() + 84.0 + i as f32 * 23.0,
                 13.0,
+                t.text_muted,
+            );
+        }
+        // The folders that will reopen, so Restore is never a leap
+        // of faith (first four, then a count).
+        let list_top = r.top() + 84.0 + lines.len() as f32 * 23.0 + 8.0;
+        for (i, tab) in prompt.session.tabs.iter().take(4).enumerate() {
+            let y = list_top + i as f32 * 30.0;
+            if y > r.bottom() - 84.0 {
+                break;
+            }
+            crate::icons::entry(
+                p,
+                Rect::new(r.left() + 24.0, y, 22.0, 22.0),
+                crabby_core::Kind::Folder,
+                true,
+                t,
+            );
+            let name = tab
+                .title
+                .clone()
+                .unwrap_or_else(|| tab.path.display().to_string());
+            text.draw(
+                p,
+                &text.fit(&name, 13.0, 190.0),
+                r.left() + 54.0,
+                y + 16.0,
+                13.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                &text.fit(&tab.path.display().to_string(), 12.0, r.width() - 316.0),
+                r.left() + 252.0,
+                y + 16.0,
+                12.0,
+                t.text_muted,
+            );
+            if tab.pinned {
+                crate::icons::glyph(
+                    p,
+                    Rect::new(r.right() - 44.0, y + 3.0, 16.0, 16.0),
+                    crate::icons::Glyph::Star,
+                    t.accent,
+                );
+            }
+        }
+        if tab_count > 4 {
+            text.draw(
+                p,
+                &format!("+ {} more tab(s)", tab_count - 4),
+                r.left() + 54.0,
+                list_top + 4.0 * 30.0 + 14.0,
+                12.0,
                 t.text_muted,
             );
         }

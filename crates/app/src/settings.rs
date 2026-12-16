@@ -9,6 +9,8 @@
 //! instead of the per-user config/data directories.
 
 use crate::*;
+#[path = "settings_depth.rs"]
+pub(crate) mod depth;
 use foundation::{Config, ConfigValue};
 use std::sync::OnceLock;
 
@@ -424,6 +426,28 @@ pub(crate) struct AppSettings {
     pub smb_require_encryption: bool,
     /// Migration wizard has been completed or skipped.
     pub wizard_done: bool,
+    // Depth pages (Display/Power/Privacy/Accessibility/Recovery).
+    // Crabby preferences; OS backends are read-only probes except a
+    // user-writable backlight node (see settings_depth).
+    pub brightness_pct: i64,
+    pub night_light: bool,
+    pub hdr_pref: bool,
+    pub adaptive_brightness: bool,
+    pub power_mode: String,
+    pub battery_saver_pct: i64,
+    pub battery_saver_on: bool,
+    pub screen_off_min: i64,
+    pub sleep_min: i64,
+    pub diagnostics: bool,
+    pub activity_history: bool,
+    pub perm_camera: String,
+    pub perm_microphone: String,
+    pub perm_location: String,
+    pub high_contrast: bool,
+    pub focus_highlight: bool,
+    pub captions: bool,
+    pub large_pointer: bool,
+    pub auto_backup: bool,
     /// No settings file existed at load (true first run). Not persisted.
     pub first_run: bool,
 }
@@ -462,6 +486,25 @@ impl Default for AppSettings {
             smb_require_signing: false,
             smb_require_encryption: false,
             wizard_done: false,
+            brightness_pct: 80,
+            night_light: false,
+            hdr_pref: false,
+            adaptive_brightness: false,
+            power_mode: "balanced".into(),
+            battery_saver_pct: 20,
+            battery_saver_on: true,
+            screen_off_min: 15,
+            sleep_min: 30,
+            diagnostics: false,
+            activity_history: true,
+            perm_camera: "ask".into(),
+            perm_microphone: "ask".into(),
+            perm_location: "ask".into(),
+            high_contrast: false,
+            focus_highlight: true,
+            captions: false,
+            large_pointer: false,
+            auto_backup: true,
             first_run: false,
         }
     }
@@ -589,6 +632,51 @@ impl AppSettings {
                 .get_bool("network.smb_require_encryption")
                 .unwrap_or(false),
             wizard_done: cfg.get_bool("migration.wizard_done").unwrap_or(false),
+            brightness_pct: cfg
+                .get_int("display.brightness_pct")
+                .unwrap_or(d.brightness_pct)
+                .clamp(5, 100),
+            night_light: cfg.get_bool("display.night_light").unwrap_or(false),
+            hdr_pref: cfg.get_bool("display.hdr").unwrap_or(false),
+            adaptive_brightness: cfg.get_bool("display.adaptive_brightness").unwrap_or(false),
+            power_mode: cfg
+                .get_string("power.mode")
+                .filter(|v| ["saver", "balanced", "performance"].contains(v))
+                .unwrap_or("balanced")
+                .to_string(),
+            battery_saver_pct: cfg
+                .get_int("power.battery_saver_pct")
+                .unwrap_or(d.battery_saver_pct)
+                .clamp(5, 95),
+            battery_saver_on: cfg.get_bool("power.battery_saver").unwrap_or(true),
+            screen_off_min: cfg
+                .get_int("power.screen_off_min")
+                .unwrap_or(d.screen_off_min),
+            sleep_min: cfg.get_int("power.sleep_min").unwrap_or(d.sleep_min),
+            diagnostics: cfg.get_bool("privacy.diagnostics").unwrap_or(false),
+            activity_history: cfg.get_bool("privacy.activity_history").unwrap_or(true),
+            perm_camera: cfg
+                .get_string("privacy.perm_camera")
+                .filter(|v| ["ask", "allow", "deny"].contains(v))
+                .unwrap_or("ask")
+                .to_string(),
+            perm_microphone: cfg
+                .get_string("privacy.perm_microphone")
+                .filter(|v| ["ask", "allow", "deny"].contains(v))
+                .unwrap_or("ask")
+                .to_string(),
+            perm_location: cfg
+                .get_string("privacy.perm_location")
+                .filter(|v| ["ask", "allow", "deny"].contains(v))
+                .unwrap_or("ask")
+                .to_string(),
+            high_contrast: cfg.get_bool("accessibility.high_contrast").unwrap_or(false),
+            focus_highlight: cfg
+                .get_bool("accessibility.focus_highlight")
+                .unwrap_or(true),
+            captions: cfg.get_bool("accessibility.captions").unwrap_or(false),
+            large_pointer: cfg.get_bool("accessibility.large_pointer").unwrap_or(false),
+            auto_backup: cfg.get_bool("recovery.auto_backup").unwrap_or(true),
             first_run: false,
         }
     }
@@ -688,6 +776,52 @@ impl AppSettings {
             ConfigValue::Bool(self.smb_require_encryption),
         );
         cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
+        cfg.set(
+            "display.brightness_pct",
+            ConfigValue::Integer(self.brightness_pct),
+        );
+        cfg.set("display.night_light", ConfigValue::Bool(self.night_light));
+        cfg.set("display.hdr", ConfigValue::Bool(self.hdr_pref));
+        cfg.set(
+            "display.adaptive_brightness",
+            ConfigValue::Bool(self.adaptive_brightness),
+        );
+        cfg.set("power.mode", s(&self.power_mode));
+        cfg.set(
+            "power.battery_saver_pct",
+            ConfigValue::Integer(self.battery_saver_pct),
+        );
+        cfg.set(
+            "power.battery_saver",
+            ConfigValue::Bool(self.battery_saver_on),
+        );
+        cfg.set(
+            "power.screen_off_min",
+            ConfigValue::Integer(self.screen_off_min),
+        );
+        cfg.set("power.sleep_min", ConfigValue::Integer(self.sleep_min));
+        cfg.set("privacy.diagnostics", ConfigValue::Bool(self.diagnostics));
+        cfg.set(
+            "privacy.activity_history",
+            ConfigValue::Bool(self.activity_history),
+        );
+        cfg.set("privacy.perm_camera", s(&self.perm_camera));
+        cfg.set("privacy.perm_microphone", s(&self.perm_microphone));
+        cfg.set("privacy.perm_location", s(&self.perm_location));
+        cfg.set(
+            "accessibility.high_contrast",
+            ConfigValue::Bool(self.high_contrast),
+        );
+        cfg.set(
+            "accessibility.focus_highlight",
+            ConfigValue::Bool(self.focus_highlight),
+        );
+        cfg.set("accessibility.captions", ConfigValue::Bool(self.captions));
+        cfg.set(
+            "accessibility.large_pointer",
+            ConfigValue::Bool(self.large_pointer),
+        );
+        cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
     }
 
     pub(crate) fn smb_options(&self) -> crabby_core::SmbOptions {
@@ -781,16 +915,27 @@ pub(crate) fn split_paths(text: &str) -> Vec<String> {
 
 // ---- Settings window ------------------------------------------------------
 
-pub(crate) const SECTIONS: [&str; 6] = [
+pub(crate) const SECTIONS: [&str; 11] = [
     "Appearance",
     "Behavior",
     "Nearby",
     "Index",
     "System",
     "About",
+    "Display",
+    "Power",
+    "Privacy",
+    "Accessibility",
+    "Recovery",
 ];
 
 pub(crate) fn section_label(i: usize) -> String {
+    // Depth pages use plain English labels until i18n keys land
+    // (i18n tables are owned outside this module); existing pages
+    // keep their localized labels.
+    if i >= 6 {
+        return SECTIONS[i.min(SECTIONS.len() - 1)].to_string();
+    }
     i18n::t(
         [
             "settings.appearance",
@@ -822,6 +967,9 @@ pub(crate) struct SettingsDlg {
     pub index_roots: TextField,
     pub index_exclusions: TextField,
     pub update_url: TextField,
+    pub depth: depth::DepthSnapshot,
+    pub depth_status: String,
+    pub reset_armed: bool,
 }
 
 impl SettingsDlg {
@@ -860,6 +1008,9 @@ impl SettingsDlg {
                 i18n::t("settings.manifest_url_ph"),
                 &settings.update_manifest_url,
             ),
+            depth: depth::probe(),
+            depth_status: String::new(),
+            reset_armed: false,
         }
     }
     fn field_mut(&mut self, which: SettingsField) -> &mut TextField {
@@ -903,6 +1054,10 @@ enum Act {
     GpuMode(crate::gpu_present::GpuMode),
     ToggleSmbSigning,
     ToggleSmbEncryption,
+    DepthToggle(u8),
+    DepthSeg(u8, u8),
+    DepthSlider(u8),
+    DepthAction(u8),
     Close,
 }
 
@@ -955,7 +1110,9 @@ fn control_w(cw: f32) -> f32 {
     (cw - CARD_PAD - LABEL_W - CARD_PAD - CARD_PAD).max(96.0)
 }
 fn row_h(section: usize, i: usize) -> f32 {
-    if section == 0 && i == 1 {
+    if section >= 6 && i == 0 {
+        96.0 // depth hero card
+    } else if section == 0 && i == 1 {
         ACCENT_CARD_H
     } else {
         CARD_H
@@ -1190,6 +1347,38 @@ fn layout(
             acts.push((Act::ToggleSmbSigning, toggle_rect(section, 4, &r)));
             acts.push((Act::ToggleSmbEncryption, toggle_rect(section, 5, &r)));
         }
+        6..=10 => {
+            // Depth pages: hero (row 0) + six control rows.
+            // Kind per row: 0 toggle, 1 segment x3, 2 segment x4,
+            // 3 slider, 4 action button. Id = section*10 + row.
+            const KINDS: [[u8; 6]; 5] = [
+                [3, 3, 0, 0, 4, 0], // Display
+                [1, 3, 2, 2, 0, 4], // Power
+                [0, 0, 1, 1, 1, 4], // Privacy
+                [3, 0, 0, 0, 0, 0], // Accessibility
+                [0, 4, 4, 4, 4, 4], // Recovery
+            ];
+            for (j, kind) in KINDS[section - 6].iter().enumerate() {
+                let row = j + 1;
+                let id = (section * 10 + row) as u8;
+                match kind {
+                    0 => acts.push((Act::DepthToggle(id), toggle_rect(section, row, &r))),
+                    1 | 2 => {
+                        let n = if *kind == 1 { 3 } else { 4 };
+                        let items: Vec<Act> = (0..n).map(|k| Act::DepthSeg(id, k)).collect();
+                        seg(&mut acts, row, &items);
+                    }
+                    3 => acts.push((
+                        Act::DepthSlider(id),
+                        Rect::new(kx, control_y(section, row, &r), kw, CONTROL_H),
+                    )),
+                    _ => acts.push((
+                        Act::DepthAction(id),
+                        Rect::new(kx, control_y(section, row, &r), 220.0f32.min(kw), CONTROL_H),
+                    )),
+                }
+            }
+        }
         _ => {
             // About: update controls above the info card.
             acts.push((Act::ToggleUpdateCheck, toggle_rect(section, 0, &r)));
@@ -1400,6 +1589,13 @@ impl App {
                 self.tab().status = i18n::t("settings.reindexing");
                 return;
             }
+            Act::DepthToggle(id) => self.depth_toggle(id),
+            Act::DepthSeg(id, k) => self.depth_segment(id, k),
+            Act::DepthSlider(_) => {} // value from click position
+            Act::DepthAction(id) => {
+                self.depth_action(id);
+                return; // depth_action saves / sets status itself
+            }
             Act::Close => {
                 self.close_settings();
                 return;
@@ -1430,6 +1626,15 @@ impl App {
             if rect.contains(pt) {
                 // Slider rows: position along the track (mirrored
                 // in RTL) is the value, snapped to the 5% grid.
+                if let Act::DepthSlider(id) = act {
+                    let mut frac = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    if i18n::is_rtl() {
+                        frac = 1.0 - frac;
+                    }
+                    self.depth_slider(id, frac);
+                    self.save_settings();
+                    return true;
+                }
                 if matches!(act, Act::UiScaleSlider | Act::TextScaleSlider) {
                     let mut frac = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                     if i18n::is_rtl() {
@@ -1936,7 +2141,7 @@ impl App {
         );
         let s = &self.settings;
         // Setting cards behind the rows of this section.
-        let row_count = [9usize, 5, 3, 3, 6, 3][dlg.section.min(5)];
+        let row_count = [9usize, 5, 3, 3, 6, 3, 7, 7, 7, 7, 7][dlg.section.min(10)];
         for i in 0..row_count {
             self.draw_card(p, card_rect(dlg.section, i, &r, rtl));
         }
@@ -2541,6 +2746,7 @@ impl App {
                     }
                 }
             }
+            6..=10 => self.draw_depth_section(p, text, &r, &acts, rtl),
             _ => {
                 // Update controls (rows 0-2), then status + info card.
                 let card = |i: usize| card_rect(5, i, &r, rtl);
@@ -2632,6 +2838,598 @@ impl App {
                 );
                 self.draw_card_lines(p, text, info, &lines, 30.0, 22.0);
             }
+        }
+    }
+
+    // ---- depth pages (Display/Power/Privacy/Accessibility/Recovery) --
+    fn depth_status(&mut self, msg: String) {
+        if let Some(dlg) = &mut self.settings_dlg {
+            dlg.depth_status = msg;
+        }
+    }
+    fn depth_toggle(&mut self, id: u8) {
+        let s = &mut self.settings;
+        match id {
+            63 => s.night_light = !s.night_light,
+            64 => s.hdr_pref = !s.hdr_pref,
+            66 => s.adaptive_brightness = !s.adaptive_brightness,
+            75 => s.battery_saver_on = !s.battery_saver_on,
+            81 => s.diagnostics = !s.diagnostics,
+            82 => s.activity_history = !s.activity_history,
+            92 => s.high_contrast = !s.high_contrast,
+            93 => s.focus_highlight = !s.focus_highlight,
+            94 => s.reduce_motion = !s.reduce_motion,
+            95 => s.captions = !s.captions,
+            96 => s.large_pointer = !s.large_pointer,
+            101 => s.auto_backup = !s.auto_backup,
+            _ => {}
+        }
+        if id == 94 {
+            self.apply_reduce_motion();
+        }
+    }
+    fn depth_segment(&mut self, id: u8, k: u8) {
+        let s = &mut self.settings;
+        let perm = ["ask", "allow", "deny"][k.min(2) as usize];
+        match id {
+            71 => s.power_mode = ["saver", "balanced", "performance"][k.min(2) as usize].into(),
+            73 => s.screen_off_min = [5, 15, 30, 0][k.min(3) as usize],
+            74 => s.sleep_min = [15, 30, 60, 0][k.min(3) as usize],
+            83 => s.perm_camera = perm.into(),
+            84 => s.perm_microphone = perm.into(),
+            85 => s.perm_location = perm.into(),
+            _ => {}
+        }
+    }
+    fn depth_slider(&mut self, id: u8, frac: f32) {
+        let pct = (frac * 100.0).round() as i64;
+        match id {
+            61 => {
+                self.settings.brightness_pct = pct.clamp(5, 100);
+                let msg = match depth::apply_brightness(&depth::sysfs_root(), pct) {
+                    Ok(m) | Err(m) => m,
+                };
+                self.depth_status(msg);
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.depth = depth::probe();
+                }
+            }
+            62 => {
+                // UI scale 75-200% (same model as Appearance).
+                let v = 75 + (frac * 125.0 / 5.0).round() as i64 * 5;
+                self.settings.ui_scale_pct = v.clamp(75, 200);
+                self.apply_appearance();
+            }
+            72 => self.settings.battery_saver_pct = pct.clamp(5, 95),
+            91 => {
+                let v = 80 + (frac * 145.0 / 5.0).round() as i64 * 5;
+                self.settings.text_scale_pct = v.clamp(80, 225);
+                self.apply_appearance();
+            }
+            _ => {}
+        }
+    }
+    fn depth_action(&mut self, id: u8) {
+        match id {
+            65 | 76 => {
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.depth = depth::probe();
+                }
+                self.depth_status("Refreshed from the OS just now.".into());
+            }
+            86 => self.depth_status(format!(
+                "Permissions live in {} — nothing leaves this device.",
+                settings_path().display()
+            )),
+            102 => {
+                // Recovery snapshot: copy of settings + manifest,
+                // only under the Crabby config dir.
+                self.sync_settings_fields();
+                self.save_settings();
+                let dir = config_dir().join("recovery");
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let dest = dir.join(format!("snapshot-{secs}.toml"));
+                let msg = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::copy(settings_path(), &dest))
+                    .map(|_| format!("Snapshot saved: {}", dest.display()))
+                    .unwrap_or_else(|e| format!("Snapshot failed: {e}"));
+                self.depth_status(msg);
+            }
+            103 => {
+                self.sync_settings_fields();
+                self.save_settings();
+                let dest = config_dir().join("settings-export.toml");
+                let msg = std::fs::copy(settings_path(), &dest)
+                    .map(|_| format!("Exported to {}", dest.display()))
+                    .unwrap_or_else(|e| format!("Export failed: {e}"));
+                self.depth_status(msg);
+            }
+            104 => {
+                self.sync_settings_fields();
+                self.save_settings();
+                self.check_for_updates(true);
+            }
+            105 => {
+                let n = depth::count_files(&crash_dir());
+                self.depth_status(format!(
+                    "{n} crash report(s) in {} — kept locally, never uploaded.",
+                    crash_dir().display()
+                ));
+            }
+            106 => {
+                let armed = self
+                    .settings_dlg
+                    .as_ref()
+                    .map(|d| d.reset_armed)
+                    .unwrap_or(false);
+                if !armed {
+                    if let Some(dlg) = &mut self.settings_dlg {
+                        dlg.reset_armed = true;
+                    }
+                    self.depth_status(
+                        "Click again to reset Display/Power/Privacy/Accessibility/Recovery preferences."
+                            .into(),
+                    );
+                    return;
+                }
+                let d = AppSettings::default();
+                let s = &mut self.settings;
+                s.brightness_pct = d.brightness_pct;
+                s.night_light = d.night_light;
+                s.hdr_pref = d.hdr_pref;
+                s.adaptive_brightness = d.adaptive_brightness;
+                s.power_mode = d.power_mode;
+                s.battery_saver_pct = d.battery_saver_pct;
+                s.battery_saver_on = d.battery_saver_on;
+                s.screen_off_min = d.screen_off_min;
+                s.sleep_min = d.sleep_min;
+                s.diagnostics = d.diagnostics;
+                s.activity_history = d.activity_history;
+                s.perm_camera = d.perm_camera;
+                s.perm_microphone = d.perm_microphone;
+                s.perm_location = d.perm_location;
+                s.high_contrast = d.high_contrast;
+                s.focus_highlight = d.focus_highlight;
+                s.captions = d.captions;
+                s.large_pointer = d.large_pointer;
+                s.auto_backup = d.auto_backup;
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.reset_armed = false;
+                }
+                self.save_settings();
+                self.depth_status("Depth-page preferences reset to defaults.".into());
+                return;
+            }
+            _ => {}
+        }
+        self.save_settings();
+    }
+
+    fn depth_toggle_value(&self, id: u8) -> bool {
+        let s = &self.settings;
+        match id {
+            63 => s.night_light,
+            64 => s.hdr_pref,
+            66 => s.adaptive_brightness,
+            75 => s.battery_saver_on,
+            81 => s.diagnostics,
+            82 => s.activity_history,
+            92 => s.high_contrast,
+            93 => s.focus_highlight,
+            94 => s.reduce_motion,
+            95 => s.captions,
+            96 => s.large_pointer,
+            101 => s.auto_backup,
+            _ => false,
+        }
+    }
+    fn depth_seg_labels(&self, id: u8) -> (Vec<&'static str>, usize) {
+        let s = &self.settings;
+        let perm_idx = |v: &str| {
+            ["ask", "allow", "deny"]
+                .iter()
+                .position(|x| *x == v)
+                .unwrap_or(0)
+        };
+        match id {
+            71 => (
+                vec!["Saver", "Balanced", "Performance"],
+                ["saver", "balanced", "performance"]
+                    .iter()
+                    .position(|x| *x == s.power_mode)
+                    .unwrap_or(1),
+            ),
+            73 => (
+                vec!["5 min", "15 min", "30 min", "Never"],
+                [5, 15, 30, 0]
+                    .iter()
+                    .position(|x| *x == s.screen_off_min)
+                    .unwrap_or(1),
+            ),
+            74 => (
+                vec!["15 min", "30 min", "1 hour", "Never"],
+                [15, 30, 60, 0]
+                    .iter()
+                    .position(|x| *x == s.sleep_min)
+                    .unwrap_or(1),
+            ),
+            83 => (vec!["Ask", "Allow", "Deny"], perm_idx(&s.perm_camera)),
+            84 => (vec!["Ask", "Allow", "Deny"], perm_idx(&s.perm_microphone)),
+            85 => (vec!["Ask", "Allow", "Deny"], perm_idx(&s.perm_location)),
+            _ => (vec![], 0),
+        }
+    }
+    fn depth_slider_value(&self, id: u8) -> (f32, i64) {
+        let s = &self.settings;
+        match id {
+            61 => (s.brightness_pct as f32 / 100.0, s.brightness_pct),
+            62 => ((s.ui_scale_pct - 75) as f32 / 125.0, s.ui_scale_pct),
+            72 => (s.battery_saver_pct as f32 / 100.0, s.battery_saver_pct),
+            91 => ((s.text_scale_pct - 80) as f32 / 145.0, s.text_scale_pct),
+            _ => (0.0, 0),
+        }
+    }
+
+    /// Hero + rows for sections 6..=10. All values come from the
+    /// probe snapshot taken when Settings opened (Refresh re-probes);
+    /// missing hardware is stated, never invented.
+    fn draw_depth_section(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: &Rect,
+        acts: &[(Act, Rect)],
+        rtl: bool,
+    ) {
+        let Some(dlg) = &self.settings_dlg else {
+            return;
+        };
+        let t = &self.theme;
+        let s = &self.settings;
+        let d = &dlg.depth;
+        let section = dlg.section;
+        let (cx, cw) = content_geom(r, rtl);
+        let card = |i: usize| card_rect(section, i, r, rtl);
+        // Hero card with accent spine + status pill.
+        let hero = card(0);
+        p.rounded_rect(
+            Rect::new(
+                if rtl { hero.right() - 6.0 } else { hero.left() },
+                hero.top() + 12.0,
+                6.0,
+                hero.height() - 24.0,
+            ),
+            3.0,
+            t.accent,
+        );
+        let bat = d.power.batteries.first();
+        let conn = d.display.connectors.iter().find(|c| c.connected);
+        let (title, sub1, sub2, pill): (String, String, String, String) = match section {
+            6 => (
+                conn.map(|c| {
+                    format!(
+                        "{} · {}",
+                        c.name
+                            .split_once('-')
+                            .map(|(_, rest)| rest)
+                            .unwrap_or(&c.name),
+                        c.preferred_mode().unwrap_or("mode unknown")
+                    )
+                })
+                .unwrap_or_else(|| "No connected display reported".into()),
+                format!(
+                    "{} connector(s) · max {} · session {} {}",
+                    d.display.connectors.len(),
+                    conn.and_then(|c| c.max_refresh_mode()).unwrap_or("—"),
+                    d.display.session_type,
+                    if d.display.desktop.is_empty() {
+                        String::new()
+                    } else {
+                        format!("· {}", d.display.desktop)
+                    }
+                ),
+                d.display
+                    .backlights
+                    .first()
+                    .map(|b| {
+                        format!(
+                            "Backlight {} at {}%{}",
+                            b.name,
+                            b.pct(),
+                            if b.writable {
+                                " (writable)"
+                            } else {
+                                " (read-only for your user)"
+                            }
+                        )
+                    })
+                    .unwrap_or_else(|| "No backlight device (desktop / VM)".into()),
+                format!("{}% scale", s.ui_scale_pct),
+            ),
+            7 => (
+                bat.map(|b| {
+                    format!(
+                        "{}% · {}",
+                        b.capacity_pct
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        b.status
+                    )
+                })
+                .unwrap_or_else(|| "No battery detected".into()),
+                bat.map(|b| {
+                    let mut parts = vec![];
+                    if let Some(m) = b.minutes_remaining() {
+                        parts.push(format!(
+                            "{} {}",
+                            depth::fmt_minutes(m),
+                            if b.status == "Charging" {
+                                "to full"
+                            } else {
+                                "remaining"
+                            }
+                        ));
+                    }
+                    if let Some(h) = b.health_pct() {
+                        parts.push(format!("health {h}% of design"));
+                    }
+                    if let Some(c) = b.cycle_count {
+                        parts.push(format!("{c} cycles"));
+                    }
+                    if parts.is_empty() {
+                        "Battery present; no estimate reported".into()
+                    } else {
+                        parts.join(" · ")
+                    }
+                })
+                .unwrap_or_else(|| "Desktop / VM power — preferences still apply to Crabby".into()),
+                match d.power.ac_online {
+                    Some(true) => format!("Plugged in ({})", d.power.ac_name),
+                    Some(false) => "On battery".into(),
+                    None => "AC state not reported".into(),
+                },
+                s.power_mode.clone(),
+            ),
+            8 => (
+                "No telemetry. Ever.".into(),
+                "CrabbyFiles sends nothing home; diagnostics stay off unless you turn them on."
+                    .into(),
+                format!(
+                    "Camera {} · Microphone {} · Location {}",
+                    s.perm_camera, s.perm_microphone, s.perm_location
+                ),
+                "Local only".into(),
+            ),
+            9 => (
+                format!("Text at {}%", s.text_scale_pct),
+                format!(
+                    "Reduce motion {} · High contrast {} · Captions {}",
+                    if s.reduce_motion { "on" } else { "off" },
+                    if s.high_contrast { "on" } else { "off" },
+                    if s.captions { "on" } else { "off" }
+                ),
+                "Preferences apply across Crabby apps; OS-wide settings stay in your OS.".into(),
+                if s.focus_highlight {
+                    "Focus ring on"
+                } else {
+                    "Focus ring off"
+                }
+                .into(),
+            ),
+            _ => (
+                if d.system.os_name.is_empty() {
+                    "This device".into()
+                } else {
+                    d.system.os_name.clone()
+                },
+                format!(
+                    "{} · {} CPU · {} RAM ({} free)",
+                    if d.system.kernel.is_empty() {
+                        "kernel unknown".into()
+                    } else {
+                        format!("kernel {}", d.system.kernel)
+                    },
+                    if d.system.cpu_model.is_empty() {
+                        d.system.cpu_count.to_string()
+                    } else {
+                        format!("{}x {}", d.system.cpu_count, d.system.cpu_model)
+                    },
+                    depth::fmt_gb(d.system.mem_total_kb),
+                    depth::fmt_gb(d.system.mem_available_kb)
+                ),
+                format!(
+                    "Uptime {} · load {} · {} mounts · {} snapshots · {} crash report(s)",
+                    depth::fmt_uptime(d.system.uptime_secs),
+                    if d.system.load1.is_empty() {
+                        "—"
+                    } else {
+                        &d.system.load1
+                    },
+                    d.system.mounts,
+                    depth::count_files(&config_dir().join("recovery")),
+                    depth::count_files(&crash_dir())
+                ),
+                if s.auto_backup {
+                    "Auto-backup on"
+                } else {
+                    "Auto-backup off"
+                }
+                .into(),
+            ),
+        };
+        let hx = if rtl {
+            cx + CARD_PAD
+        } else {
+            cx + CARD_PAD + 14.0
+        };
+        let title_fit = text.fit(&title, 19.0, cw - 190.0);
+        text.draw(
+            p,
+            &title_fit,
+            if rtl {
+                cx + cw - CARD_PAD - 14.0 - text.width(&title_fit, 19.0)
+            } else {
+                hx
+            },
+            hero.top() + 34.0,
+            19.0,
+            t.text,
+        );
+        for (i, line) in [&sub1, &sub2].iter().enumerate() {
+            let line = text.fit(line, 12.0, cw - 190.0);
+            text.draw(
+                p,
+                &line,
+                if rtl {
+                    cx + cw - CARD_PAD - 14.0 - text.width(&line, 12.0)
+                } else {
+                    hx
+                },
+                hero.top() + 58.0 + i as f32 * 20.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        // Status pill (trailing side).
+        let pill_w = text.width(&pill, 12.0) + 28.0;
+        let pill_rect = Rect::new(
+            if rtl {
+                cx + CARD_PAD
+            } else {
+                cx + cw - CARD_PAD - pill_w
+            },
+            hero.center().y - 15.0,
+            pill_w,
+            30.0,
+        );
+        p.rounded_rect(pill_rect, 15.0, t.accent);
+        text.draw(
+            p,
+            &pill,
+            pill_rect.center().x - text.width(&pill, 12.0) / 2.0,
+            pill_rect.center().y + 4.5,
+            12.0,
+            t.accent_text,
+        );
+        // Row labels.
+        let rows: [(&str, &str); 6] = match section {
+            6 => [
+                ("Brightness", "If backlight is writable"),
+                ("Display scale", "75–200%, all Crabby apps"),
+                ("Night light", "Warm tint preference"),
+                ("HDR", "OS support required"),
+                ("Displays", "Re-read display devices"),
+                ("Adaptive brightness", "Ambient sensor if present"),
+            ],
+            7 => [
+                ("Power mode", "Background work budget"),
+                ("Battery saver at", "Engage saver below this"),
+                ("Turn screen off", "Crabby shell preference"),
+                ("Sleep", "Crabby shell preference"),
+                ("Battery saver", "Reduce background indexing"),
+                ("Battery", "Re-read power supplies"),
+            ],
+            8 => [
+                ("Diagnostics", "Off: nothing collected"),
+                ("Activity history", "Recent files, local only"),
+                ("Camera", "Apps must ask first"),
+                ("Microphone", "Apps must ask first"),
+                ("Location", "Apps must ask first"),
+                ("Permissions store", "Where these choices live"),
+            ],
+            9 => [
+                ("Text size", "80–225%, text only"),
+                ("High contrast", "Stronger borders, focus"),
+                ("Focus highlight", "Keyboard focus ring"),
+                ("Reduce motion", "Instant states, no fades"),
+                ("Captions", "Captions in media apps"),
+                ("Large pointer", "Bigger cursor in apps"),
+            ],
+            _ => [
+                ("Auto-backup settings", "Snapshot before update"),
+                ("Recovery snapshot", "Copy settings locally"),
+                ("Export settings", "settings-export.toml"),
+                ("Check for updates", "Manual only, not silent"),
+                ("Crash reports", "Local count + location"),
+                ("Reset these pages", "Reset to defaults"),
+            ],
+        };
+        for (j, (label, note)) in rows.iter().enumerate() {
+            self.draw_row_label(p, text, card(j + 1), label, note);
+        }
+        // Controls.
+        for (act, rect) in acts {
+            match act {
+                Act::DepthToggle(id) => self.draw_toggle(p, *rect, self.depth_toggle_value(*id)),
+                Act::DepthSeg(id, k) => {
+                    let (labels, sel) = self.depth_seg_labels(*id);
+                    if let Some(label) = labels.get(*k as usize) {
+                        self.draw_segment(p, text, *rect, label, sel == *k as usize);
+                    }
+                }
+                Act::DepthSlider(id) => {
+                    let (frac, pct) = self.depth_slider_value(*id);
+                    self.draw_slider(p, text, *rect, frac, pct);
+                }
+                Act::DepthAction(id) => {
+                    let label = match id {
+                        65 | 76 => "Refresh",
+                        86 => "Show path",
+                        102 => "Create snapshot",
+                        103 => "Export",
+                        104 => "Check now",
+                        105 => "Show reports",
+                        106 => {
+                            if dlg.reset_armed {
+                                "Click again to reset"
+                            } else {
+                                "Reset…"
+                            }
+                        }
+                        _ => "Open",
+                    };
+                    self.draw_segment(p, text, *rect, label, *id == 106 && dlg.reset_armed);
+                }
+                _ => {}
+            }
+        }
+        // Footer: backend honesty + last action status.
+        let footer_y = row_top(section, 7, r) + 6.0;
+        let backend = if d.fixture {
+            format!("{} · fixture data (CRABBY_SYSFS_ROOT)", d.platform_label)
+        } else {
+            d.platform_label.to_string()
+        };
+        let backend = text.fit(&backend, 11.5, cw);
+        text.draw(
+            p,
+            &backend,
+            if rtl {
+                cx + cw - text.width(&backend, 11.5)
+            } else {
+                cx
+            },
+            footer_y,
+            11.5,
+            t.text_muted,
+        );
+        if !dlg.depth_status.is_empty() {
+            let st = text.fit(&dlg.depth_status, 11.5, cw);
+            text.draw(
+                p,
+                &st,
+                if rtl {
+                    cx + cw - text.width(&st, 11.5)
+                } else {
+                    cx
+                },
+                footer_y + 20.0,
+                11.5,
+                t.accent,
+            );
         }
     }
 
