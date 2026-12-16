@@ -1,0 +1,616 @@
+//! Failure learning: classify why a compat launch failed, remember
+//! outcomes per (program, runtime), and recommend the next attempt
+//! with the evidence attached.
+//!
+//! Local and bounded by design: at most [`MAX_RECORDS`] records,
+//! stderr is reduced to a normalized signature (paths, hex
+//! addresses, and numbers stripped) before storage, and nothing is
+//! sent anywhere. Recommendations are explainable counts, not a
+//! model: "Proton 9.0 failed 3x with MissingDll; Wine Staging has
+//! 2 successes" is the whole reasoning, shown to the user.
+
+use crate::detection::{RuntimeInstall, RuntimeKind};
+
+pub const MAX_RECORDS: usize = 512;
+/// Same-kind failures on one runtime before it is avoided.
+pub const AVOID_AFTER: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    MissingDll,
+    GraphicsInit,
+    AntiCheatOrKernelDriver,
+    PrefixCorrupt,
+    RuntimeMissing,
+    Timeout,
+    Crash,
+    Unknown,
+}
+
+impl FailureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MissingDll => "missing DLL / library",
+            Self::GraphicsInit => "graphics initialization",
+            Self::AntiCheatOrKernelDriver => "anti-cheat / kernel driver",
+            Self::PrefixCorrupt => "corrupt Wine prefix",
+            Self::RuntimeMissing => "runtime not installed",
+            Self::Timeout => "timeout / hang",
+            Self::Crash => "crash",
+            Self::Unknown => "unknown failure",
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingDll => "missing-dll",
+            Self::GraphicsInit => "graphics",
+            Self::AntiCheatOrKernelDriver => "anticheat",
+            Self::PrefixCorrupt => "prefix",
+            Self::RuntimeMissing => "runtime-missing",
+            Self::Timeout => "timeout",
+            Self::Crash => "crash",
+            Self::Unknown => "unknown",
+        }
+    }
+    fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "missing-dll" => Self::MissingDll,
+            "graphics" => Self::GraphicsInit,
+            "anticheat" => Self::AntiCheatOrKernelDriver,
+            "prefix" => Self::PrefixCorrupt,
+            "runtime-missing" => Self::RuntimeMissing,
+            "timeout" => Self::Timeout,
+            "crash" => Self::Crash,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// Classify a failed launch from its exit code and stderr tail.
+/// Signature checks run most-specific first; a clean exit is not a
+/// failure and classifies as `Unknown` only if the caller insists
+/// on recording it as one.
+pub fn classify_failure(exit_code: Option<i32>, stderr_tail: &str) -> FailureKind {
+    let s = stderr_tail.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| s.contains(n));
+    if has(&[
+        "easyanticheat",
+        "battleye",
+        "vanguard",
+        "kernel driver",
+        "driver failed to load",
+        "anti-cheat",
+        "anticheat",
+    ]) {
+        return FailureKind::AntiCheatOrKernelDriver;
+    }
+    if has(&[
+        "prefix is not owned",
+        "wineprefix",
+        "invalid prefix",
+        "registry file",
+        "corrupt",
+    ]) && has(&["prefix", "registry", "wineprefix"])
+    {
+        return FailureKind::PrefixCorrupt;
+    }
+    if has(&[
+        "cannot find",
+        "failed to load",
+        "module not found",
+        "dll not found",
+        "error loading",
+        "no such file or directory",
+    ]) && has(&[".dll", "library", "module", "shared object"])
+    {
+        return FailureKind::MissingDll;
+    }
+    if has(&[
+        "vulkan",
+        "d3d11",
+        "dxvk",
+        "failed to create device",
+        "no suitable gpu",
+        "opengl",
+    ]) && has(&["fail", "error", "not supported", "could not"])
+    {
+        return FailureKind::GraphicsInit;
+    }
+    if has(&["command not found", "no such file"]) && has(&["proton", "wine"]) {
+        return FailureKind::RuntimeMissing;
+    }
+    if exit_code == Some(124) || has(&["timed out", "timeout expired"]) {
+        return FailureKind::Timeout;
+    }
+    if matches!(exit_code, Some(c) if c < 0 || c >= 128)
+        || has(&[
+            "segmentation fault",
+            "unhandled exception",
+            "access violation",
+        ])
+    {
+        return FailureKind::Crash;
+    }
+    FailureKind::Unknown
+}
+
+/// Reduce stderr to a stable signature: first meaningful line,
+/// lowercased, with paths, hex, and digit runs collapsed so the
+/// same failure groups together across runs and machines.
+pub fn normalize_signature(stderr_tail: &str) -> String {
+    let line = stderr_tail
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() >= 8)
+        .unwrap_or("");
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' || ch == '\\' {
+            // Collapse a path run to a single placeholder.
+            while matches!(chars.peek(), Some(c) if !c.is_whitespace()) {
+                chars.next();
+            }
+            out.push_str("<path>");
+        } else if ch.is_ascii_digit() {
+            while matches!(chars.peek(), Some(c) if c.is_ascii_alphanumeric()) {
+                chars.next();
+            }
+            out.push('#');
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureRecord {
+    /// Program key: lowercase file name, e.g. `game.exe`.
+    pub program: String,
+    pub runtime_id: String,
+    pub kind: FailureKind,
+    pub signature: String,
+    /// Unix seconds when recorded (caller-supplied; testable).
+    pub at_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub text: String,
+    /// True when the suggestion is "use the seamless VM instead" —
+    /// the honest answer for kernel anti-cheat, which Wine/Proton
+    /// cannot satisfy by design.
+    pub vm_fallback: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recommendation {
+    /// Runtime id to try next, if any installed runtime qualifies.
+    pub runtime_id: Option<String>,
+    pub reasons: Vec<String>,
+    pub suggestions: Vec<Suggestion>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FailureStore {
+    records: Vec<FailureRecord>,
+    /// (program, runtime_id) success counts.
+    successes: Vec<(String, String, u32)>,
+}
+
+pub fn program_key(program: &std::path::Path) -> String {
+    program
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+impl FailureStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_failure(
+        &mut self,
+        program: &std::path::Path,
+        runtime_id: &str,
+        exit_code: Option<i32>,
+        stderr_tail: &str,
+        at_unix: i64,
+    ) -> FailureKind {
+        let kind = classify_failure(exit_code, stderr_tail);
+        self.records.push(FailureRecord {
+            program: program_key(program),
+            runtime_id: runtime_id.to_string(),
+            kind,
+            signature: normalize_signature(stderr_tail),
+            at_unix,
+        });
+        if self.records.len() > MAX_RECORDS {
+            let excess = self.records.len() - MAX_RECORDS;
+            self.records.drain(..excess);
+        }
+        kind
+    }
+
+    pub fn record_success(&mut self, program: &std::path::Path, runtime_id: &str) {
+        let key = program_key(program);
+        if let Some(entry) = self
+            .successes
+            .iter_mut()
+            .find(|(p, r, _)| *p == key && r == runtime_id)
+        {
+            entry.2 = entry.2.saturating_add(1);
+        } else {
+            self.successes.push((key, runtime_id.to_string(), 1));
+        }
+    }
+
+    pub fn failures_for(&self, program: &std::path::Path, runtime_id: &str) -> u32 {
+        let key = program_key(program);
+        self.records
+            .iter()
+            .filter(|r| r.program == key && r.runtime_id == runtime_id)
+            .count() as u32
+    }
+
+    pub fn successes_for(&self, program: &std::path::Path, runtime_id: &str) -> u32 {
+        let key = program_key(program);
+        self.successes
+            .iter()
+            .find(|(p, r, _)| *p == key && r == runtime_id)
+            .map(|e| e.2)
+            .unwrap_or(0)
+    }
+
+    fn dominant_kind(&self, program: &std::path::Path, runtime_id: &str) -> Option<FailureKind> {
+        let key = program_key(program);
+        let mut counts: Vec<(FailureKind, u32)> = Vec::new();
+        for r in self
+            .records
+            .iter()
+            .filter(|r| r.program == key && r.runtime_id == runtime_id)
+        {
+            if let Some(e) = counts.iter_mut().find(|(k, _)| *k == r.kind) {
+                e.1 += 1;
+            } else {
+                counts.push((r.kind, 1));
+            }
+        }
+        counts.into_iter().max_by_key(|e| e.1).map(|e| e.0)
+    }
+
+    /// Score = 3*successes - 2*failures. A runtime with
+    /// [`AVOID_AFTER`] same-kind failures and no success is avoided
+    /// outright while any alternative exists.
+    pub fn score(&self, program: &std::path::Path, runtime_id: &str) -> i64 {
+        3 * i64::from(self.successes_for(program, runtime_id))
+            - 2 * i64::from(self.failures_for(program, runtime_id))
+    }
+
+    fn avoided(&self, program: &std::path::Path, runtime_id: &str) -> bool {
+        if self.successes_for(program, runtime_id) > 0 {
+            return false;
+        }
+        let key = program_key(program);
+        let mut counts: Vec<(FailureKind, u32)> = Vec::new();
+        for r in self
+            .records
+            .iter()
+            .filter(|r| r.program == key && r.runtime_id == runtime_id)
+        {
+            if let Some(e) = counts.iter_mut().find(|(k, _)| *k == r.kind) {
+                e.1 += 1;
+            } else {
+                counts.push((r.kind, 1));
+            }
+        }
+        counts.iter().any(|e| e.1 >= AVOID_AFTER)
+    }
+
+    pub fn recommend(
+        &self,
+        program: &std::path::Path,
+        installs: &[RuntimeInstall],
+    ) -> Recommendation {
+        let mut reasons = Vec::new();
+        let mut suggestions = Vec::new();
+        if installs.is_empty() {
+            reasons.push("no Proton/Wine runtime is installed".into());
+            suggestions.push(Suggestion {
+                text: "Install Steam (for Proton) or Wine, then re-run detection.".into(),
+                vm_fallback: false,
+            });
+            return Recommendation {
+                runtime_id: None,
+                reasons,
+                suggestions,
+            };
+        }
+        // Anti-cheat anywhere in this program's history: Wine/Proton
+        // cannot load a Windows kernel driver, so say so plainly.
+        let key = program_key(program);
+        if self
+            .records
+            .iter()
+            .any(|r| r.program == key && r.kind == FailureKind::AntiCheatOrKernelDriver)
+        {
+            suggestions.push(Suggestion {
+                text: "This program needs a Windows kernel driver (anti-cheat). \
+                       Proton/Wine cannot provide one; use the seamless VM or native Windows."
+                    .into(),
+                vm_fallback: true,
+            });
+        }
+        let mut ranked: Vec<&RuntimeInstall> = installs.iter().collect();
+        ranked.sort_by(|a, b| {
+            self.avoided(program, &a.id)
+                .cmp(&self.avoided(program, &b.id))
+                .then_with(|| self.score(program, &b.id).cmp(&self.score(program, &a.id)))
+        });
+        let best = ranked[0];
+        for install in installs {
+            let f = self.failures_for(program, &install.id);
+            let s = self.successes_for(program, &install.id);
+            if f > 0 || s > 0 {
+                let kind = self
+                    .dominant_kind(program, &install.id)
+                    .map(|k| format!(", mostly {}", k.label()))
+                    .unwrap_or_default();
+                reasons.push(format!(
+                    "{}: {s} success(es), {f} failure(s){kind}{}",
+                    install.name,
+                    if self.avoided(program, &install.id) {
+                        " — avoided"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push(format!(
+                "no recorded history; defaulting to newest detected runtime ({})",
+                best.name
+            ));
+        }
+        // Kind-specific next steps for the best runtime's history.
+        if let Some(kind) = self.dominant_kind(program, &best.id) {
+            let text = match kind {
+                FailureKind::MissingDll => Some(
+                    "Install the missing runtime libraries into the prefix \
+                     (e.g. vcrun / dotnet via winetricks or Protontricks), then retry.",
+                ),
+                FailureKind::GraphicsInit => Some(
+                    "Try toggling DXVK/VKD3D, or PROTON_USE_WINED3D=1 on Proton, \
+                     and check the Vulkan driver is installed.",
+                ),
+                FailureKind::PrefixCorrupt => {
+                    Some("Back up saves, delete the prefix, and let the runtime recreate it.")
+                }
+                FailureKind::Timeout => Some(
+                    "First launch can compile shaders for minutes; retry once \
+                     before changing runtimes.",
+                ),
+                _ => None,
+            };
+            if let Some(text) = text {
+                suggestions.push(Suggestion {
+                    text: text.into(),
+                    vm_fallback: false,
+                });
+            }
+        }
+        if best.kind == RuntimeKind::Wine && installs.iter().any(|i| i.kind.is_proton()) {
+            reasons.push("a Proton install exists but scored lower for this program".into());
+        }
+        Recommendation {
+            runtime_id: Some(best.id.clone()),
+            reasons,
+            suggestions,
+        }
+    }
+
+    // -------------------------------------------------- persistence
+    // One record per line, tab-separated, signature last (it may
+    // contain spaces but never tabs/newlines after normalization).
+    // `S\tprogram\truntime\tcount` for successes.
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# crabby-compat failure learning v1\n");
+        for r in &self.records {
+            out.push_str(&format!(
+                "F\t{}\t{}\t{}\t{}\t{}\n",
+                r.program,
+                r.runtime_id,
+                r.kind.as_str(),
+                r.at_unix,
+                r.signature.replace(['\t', '\n'], " ")
+            ));
+        }
+        for (p, r, n) in &self.successes {
+            out.push_str(&format!("S\t{p}\t{r}\t{n}\n"));
+        }
+        out
+    }
+
+    /// Parse, skipping (and counting) corrupt lines instead of
+    /// failing the whole store over one bad line.
+    pub fn parse(text: &str) -> (Self, usize) {
+        let mut store = Self::new();
+        let mut skipped = 0usize;
+        for line in text.lines() {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["F", program, runtime, kind, at, signature] => {
+                    match (FailureKind::from_str(kind), at.parse::<i64>()) {
+                        (Some(kind), Ok(at_unix)) => store.records.push(FailureRecord {
+                            program: program.to_string(),
+                            runtime_id: runtime.to_string(),
+                            kind,
+                            signature: signature.to_string(),
+                            at_unix,
+                        }),
+                        _ => skipped += 1,
+                    }
+                }
+                ["S", program, runtime, count] => match count.parse::<u32>() {
+                    Ok(n) => store
+                        .successes
+                        .push((program.to_string(), runtime.to_string(), n)),
+                    Err(_) => skipped += 1,
+                },
+                _ => skipped += 1,
+            }
+        }
+        if store.records.len() > MAX_RECORDS {
+            let excess = store.records.len() - MAX_RECORDS;
+            store.records.drain(..excess);
+        }
+        (store, skipped)
+    }
+
+    pub fn records(&self) -> &[FailureRecord] {
+        &self.records
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::{RuntimeInstall, RuntimeSource};
+    use std::path::{Path, PathBuf};
+
+    fn install(id: &str, name: &str, kind: RuntimeKind) -> RuntimeInstall {
+        RuntimeInstall {
+            id: id.into(),
+            kind,
+            name: name.into(),
+            version: String::new(),
+            executable: PathBuf::from("/x"),
+            source: RuntimeSource::Steam,
+            steam_root: None,
+        }
+    }
+
+    #[test]
+    fn classification_covers_the_common_failures() {
+        assert_eq!(
+            classify_failure(
+                Some(1),
+                "err:module:import_dll Library VCRUNTIME140.dll not found"
+            ),
+            FailureKind::MissingDll
+        );
+        assert_eq!(
+            classify_failure(Some(1), "DXVK: Failed to create device, Vulkan error"),
+            FailureKind::GraphicsInit
+        );
+        assert_eq!(
+            classify_failure(Some(1), "EasyAntiCheat driver failed to load"),
+            FailureKind::AntiCheatOrKernelDriver
+        );
+        assert_eq!(
+            classify_failure(
+                Some(1),
+                "wine: invalid prefix /home/u/.wine, registry corrupt"
+            ),
+            FailureKind::PrefixCorrupt
+        );
+        assert_eq!(classify_failure(Some(124), ""), FailureKind::Timeout);
+        assert_eq!(
+            classify_failure(Some(139), "Segmentation fault"),
+            FailureKind::Crash
+        );
+        assert_eq!(
+            classify_failure(Some(1), "something odd"),
+            FailureKind::Unknown
+        );
+    }
+
+    #[test]
+    fn signatures_group_the_same_failure() {
+        let a = normalize_signature("err at /home/alice/.wine/drive_c/game.exe code 0x7f3a failed");
+        let b = normalize_signature("err at /home/bob/prefix/game.exe code 0x1234 failed");
+        assert_eq!(a, b);
+        assert!(!a.contains("alice"));
+    }
+
+    #[test]
+    fn learning_avoids_repeated_failure_and_explains() {
+        let prog = Path::new("/games/Game.exe");
+        let proton = install("proton:Proton 9.0", "Proton 9.0", RuntimeKind::Proton);
+        let wine = install("wine:wine", "wine", RuntimeKind::Wine);
+        let installs = vec![proton, wine];
+        let mut store = FailureStore::new();
+        // No history: newest/first detected wins.
+        assert_eq!(
+            store.recommend(prog, &installs).runtime_id.as_deref(),
+            Some("proton:Proton 9.0")
+        );
+        for i in 0..2 {
+            store.record_failure(
+                prog,
+                "proton:Proton 9.0",
+                Some(1),
+                "Library XINPUT1_3.dll not found",
+                100 + i,
+            );
+        }
+        store.record_success(prog, "wine:wine");
+        let rec = store.recommend(prog, &installs);
+        assert_eq!(rec.runtime_id.as_deref(), Some("wine:wine"));
+        assert!(rec.reasons.iter().any(|r| r.contains("avoided")), "{rec:?}");
+        assert!(rec.reasons.iter().any(|r| r.contains("missing DLL")));
+    }
+
+    #[test]
+    fn anticheat_recommends_vm_fallback() {
+        let prog = Path::new("shooter.exe");
+        let installs = vec![install("proton:P", "Proton 9.0", RuntimeKind::Proton)];
+        let mut store = FailureStore::new();
+        store.record_failure(
+            prog,
+            "proton:P",
+            Some(1),
+            "BattlEye kernel driver blocked",
+            1,
+        );
+        let rec = store.recommend(prog, &installs);
+        assert!(rec.suggestions.iter().any(|s| s.vm_fallback), "{rec:?}");
+    }
+
+    #[test]
+    fn persistence_roundtrips_and_skips_corrupt_lines() {
+        let prog = Path::new("Game.exe");
+        let mut store = FailureStore::new();
+        store.record_failure(prog, "proton:P", Some(1), "Library A.dll not found", 42);
+        store.record_success(prog, "wine:wine");
+        store.record_success(prog, "wine:wine");
+        let text = format!("{}garbage line\nF\tbroken\n", store.to_text());
+        let (back, skipped) = FailureStore::parse(&text);
+        assert_eq!(skipped, 2);
+        assert_eq!(back.records(), store.records());
+        assert_eq!(back.successes_for(prog, "wine:wine"), 2);
+        assert_eq!(back.failures_for(prog, "proton:P"), 1);
+    }
+
+    #[test]
+    fn store_is_bounded() {
+        let prog = Path::new("g.exe");
+        let mut store = FailureStore::new();
+        for i in 0..(MAX_RECORDS + 10) {
+            store.record_failure(prog, "wine:wine", Some(1), "odd", i as i64);
+        }
+        assert_eq!(store.records().len(), MAX_RECORDS);
+    }
+}

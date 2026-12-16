@@ -46,6 +46,7 @@ members = [
     "crates/crabby-wm",
     "crates/crabby-login",
     "crates/crabby-widgets",
+    "crates/crabby-compat",
 ]
 # crates/tls-rustls is the quarantined rustls prototype (ADR 0002
 # step 2, docs/RUSTLS_PROTOTYPE.md). It is excluded from this
