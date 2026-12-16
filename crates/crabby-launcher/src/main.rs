@@ -399,37 +399,97 @@ fn draw_app_icon(text: &Text, p: &mut Painter, app: &AppEntry, center: Point, si
     crabby_suite_ui::icons::draw_app_tile_icon(text, p, app.icon, initial, tint, center, size);
 }
 
-/// Pin toggle button (top-right of a tile/row): filled crab pin
-/// when pinned, quiet outline pin otherwise. Hit id `pin:<id>`
-/// is pushed after the tile hit so it wins the click.
-fn draw_pin_button(app: &mut App, p: &mut Painter, entry: &AppEntry, r: Rect, pal: &Pal) {
-    let pinned = app.registry.is_pinned(&entry.id);
-    let hover = r.contains(app.hover);
-    if pinned || hover {
-        p.circle(
-            Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
-            r.width() / 2.0,
-            if pinned { CRAB } else { pal.card_sel },
-        );
-        p.border(
-            r,
-            r.width() / 2.0,
-            1.0,
-            if pinned { CRAB } else { pal.border },
-        );
-    }
-    crabby_suite_ui::icons::draw_glyph(
-        p,
-        IconGlyph::Pin,
-        Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
-        r.width() * 0.30,
-        if pinned {
-            foundation::Color::WHITE
-        } else {
-            pal.muted
-        },
+/// A proper pushpin, drawn from primitives (cap, trapezoid
+/// body, collar, needle) so it reads as a pin at badge size
+/// instead of the funnel-like outline glyph. `s` is the
+/// half-height of the glyph.
+fn draw_pin_glyph(p: &mut Painter, c: Point, s: f32, color: Color) {
+    // Cap bar.
+    p.rounded_rect(
+        Rect::new(c.x - 0.58 * s, c.y - 1.02 * s, 1.16 * s, 0.42 * s),
+        0.18 * s,
+        color,
     );
-    app.hits.push(r, format!("pin:{}", entry.id));
+    // Tapered body.
+    p.polygon(
+        &[
+            Point::new(c.x - 0.78 * s, c.y - 0.52 * s),
+            Point::new(c.x + 0.78 * s, c.y - 0.52 * s),
+            Point::new(c.x + 0.34 * s, c.y + 0.30 * s),
+            Point::new(c.x - 0.34 * s, c.y + 0.30 * s),
+        ],
+        color,
+    );
+    // Collar where the needle leaves the body.
+    p.rounded_rect(
+        Rect::new(c.x - 0.36 * s, c.y + 0.30 * s, 0.72 * s, 0.24 * s),
+        0.10 * s,
+        color,
+    );
+    // Needle.
+    p.line(
+        Point::new(c.x, c.y + 0.54 * s),
+        Point::new(c.x, c.y + 1.08 * s),
+        (0.24 * s).max(1.5),
+        color,
+    );
+}
+
+/// Width of the pinned pill ("pin glyph + Pinned") at the
+/// current text scale; rows reserve this much room so the pill
+/// never overlaps the name/description.
+fn pinned_pill_w(text: &Text) -> f32 {
+    text.width("Pinned", 11.0) + 36.0
+}
+
+/// Pin toggle anchored to the top-right inside `anchor` (a tile
+/// or row rect): a crab-orange "Pinned" pill when pinned (a
+/// round orange badge on narrow tiles, where a pill would cover
+/// the icon), a quiet outline pin button otherwise. Hit id
+/// `pin:<id>` is pushed after the tile/row hit so it wins.
+fn draw_pin_button(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    entry: &AppEntry,
+    anchor: Rect,
+    pal: &Pal,
+    labelled: bool,
+) {
+    let pinned = app.registry.is_pinned(&entry.id);
+    let right = anchor.x() + anchor.width() - 7.0;
+    let top = anchor.y() + 7.0;
+    let r = if pinned && labelled {
+        // Roomy tile/row: labelled pill, unmistakable at a glance.
+        let w = pinned_pill_w(text);
+        let r = Rect::new(right - w, top, w, 23.0);
+        p.shadow(r, 11.5, Point::new(0.0, 1.5), 4.0, CRAB.with_alpha(70));
+        p.rounded_rect(r, 11.5, CRAB);
+        p.border(r, 11.5, 1.0, Color::WHITE.with_alpha(90));
+        draw_pin_glyph(p, Point::new(r.x() + 14.0, r.y() + 11.5), 6.5, Color::WHITE);
+        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, Color::WHITE);
+        r
+    } else if pinned {
+        // Narrow tile: filled orange badge with a white pin.
+        let r = Rect::new(right - 27.0, top, 27.0, 27.0);
+        let c = Point::new(r.x() + 13.5, r.y() + 13.5);
+        p.shadow(r, 13.5, Point::new(0.0, 1.5), 4.0, CRAB.with_alpha(70));
+        p.circle(c, 13.5, CRAB);
+        p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(90));
+        draw_pin_glyph(p, c, 7.5, Color::WHITE);
+        r
+    } else {
+        // Unpinned: quiet circular button, fills on hover.
+        let r = Rect::new(right - 25.0, top, 25.0, 25.0);
+        let c = Point::new(r.x() + 12.5, r.y() + 12.5);
+        let hover = r.inflate(3.0).contains(app.hover);
+        p.circle(c, 12.5, if hover { pal.card_sel } else { pal.key });
+        p.circle_border(c, 12.5, 1.0, pal.border);
+        draw_pin_glyph(p, c, 7.6, if hover { pal.ink } else { pal.muted });
+        r
+    };
+    // Slightly generous hit target; still inside the tile/row.
+    app.hits.push(r.inflate(3.0), format!("pin:{}", entry.id));
 }
 
 /// Running indicator: green dot with a paper ring so it reads
@@ -460,9 +520,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut app.hits,
     );
     draw_toolbar(app, text, &mut p, w, &pal);
-    let chips_y = chrome::title_h() + 64.0;
-    draw_section_chips(app, text, &mut p, w, chips_y, &pal);
-    let cy = chips_y + 44.0;
+    // Section navigation: the Linux style already navigates from
+    // its category sidebar, so a chip row there would only
+    // duplicate it and steal a row from the app grid. Windows
+    // and Crabby styles have no sidebar, so they keep the pill
+    // row as their section nav (same `section:*` hits the
+    // sidebar pushes; Tab cycling is unchanged in every style).
+    let nav_y = chrome::title_h() + 64.0;
+    let cy = if app.style == StartStyle::Linux {
+        nav_y
+    } else {
+        draw_section_nav(app, text, &mut p, w, nav_y, &pal);
+        nav_y + 46.0
+    };
     let content_h = h - chrome::status_h() - TASKBAR_H - DETAIL_H - cy - 18.0;
     if app.menu_open {
         let searching = !app.query.trim().is_empty();
@@ -620,13 +690,35 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         );
         app.hits.push(r, format!("style:{}", style.slug()));
     }
+    let mut after_field = field.x() + field.width() + 14.0;
     if app.demo {
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(field.x() + field.width() + 14.0, y + 8.0, cw, 24.0);
+        let r = Rect::new(after_field, y + 8.0, cw, 24.0);
         p.rounded_rect(r, 12.0, CRAB.with_alpha(36));
         p.border(r, 12.0, 1.0, CRAB.with_alpha(140));
         text.draw_center(p, label, r.x() + cw / 2.0, y + 24.0, 11.0, CRAB, true);
+        after_field += cw + 16.0;
+    }
+    // Registry count, right-aligned ahead of the style switcher
+    // (it used to share the section chip row and squeeze it).
+    // Falls back to the short form rather than truncating.
+    let count_right = sx - 14.0 - text.width(label, 13.0) - 20.0;
+    let count_full = format!(
+        "{} apps \u{b7} {}",
+        app.registry.apps.len(),
+        app.discovered_note
+    );
+    let count_short = format!("{} apps", app.registry.apps.len());
+    let count = if after_field + text.width(&count_full, 12.0) <= count_right {
+        Some(count_full)
+    } else if after_field + text.width(&count_short, 12.0) <= count_right {
+        Some(count_short)
+    } else {
+        None
+    };
+    if let Some(count) = count {
+        text.draw_right(p, &count, count_right, y + 25.0, 12.0, pal.faint, false);
     }
 }
 
@@ -643,41 +735,51 @@ fn sections(app: &App) -> Vec<Section> {
     out
 }
 
-fn draw_section_chips(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f32, pal: &Pal) {
-    // Reserve room for the right-aligned app count so chips never
-    // slide underneath it (categories beyond the fold stay in the
-    // sidebar, which lists them all).
-    let count = format!(
-        "{} apps \u{b7} {}",
-        app.registry.apps.len(),
-        app.discovered_note
-    );
-    let chips_right = w - 16.0 - text.width(&count, 12.0) - 18.0;
+/// Section nav pills for the styles without a sidebar
+/// (Windows/Crabby). Drawn directly rather than through the
+/// shared button so labels are never fitted/truncated inside
+/// density button padding: each pill is exactly its full label
+/// plus 18px padding a side. The app count lives in the
+/// toolbar, so the row has the full width; at narrow widths or
+/// large text scales the last categories fold away and stay
+/// reachable by Tab cycling (and search).
+fn draw_section_nav(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f32, pal: &Pal) {
     let mut cx = 16.0;
     for section in sections(app) {
         let label = section.label();
-        // Generous padding: the shared button fits its label
-        // inside density padding, so size chips to text + 44.
-        let bw = text.width(&label, 12.5) + 44.0;
-        if cx + bw > chips_right {
+        let bw = text.width(&label, 13.0) + 36.0;
+        if cx + bw > w - 16.0 {
             break;
         }
-        let r = Rect::new(cx, y, bw, 32.0);
+        let r = Rect::new(cx, y, bw, 34.0);
         let active = section == app.section && app.query.trim().is_empty();
-        chrome::button(
-            text,
+        if active {
+            p.shadow(r, 17.0, Point::new(0.0, 2.0), 5.0, CRAB.with_alpha(64));
+            p.rounded_rect(r, 17.0, CRAB);
+        } else {
+            p.rounded_rect(
+                r,
+                17.0,
+                if r.contains(app.hover) {
+                    pal.card_sel
+                } else {
+                    pal.key
+                },
+            );
+            p.border(r, 17.0, 1.0, pal.border);
+        }
+        text.draw_center(
             p,
-            r,
             &label,
-            if active { Btn::Selected } else { Btn::Normal },
-            pal,
-            r.contains(app.hover),
-            12.5,
+            r.x() + bw / 2.0,
+            y + 21.5,
+            13.0,
+            if active { Color::WHITE } else { pal.ink },
+            active,
         );
         app.hits.push(r, section.id());
-        cx += bw + 7.0;
+        cx += bw + 8.0;
     }
-    text.draw_right(p, &count, w - 16.0, y + 21.0, 12.0, pal.faint, false);
 }
 
 /// One app tile in a grid. Registers the hit and visible order.
@@ -712,19 +814,26 @@ fn draw_tile(
         if selected { 1.8 } else { 1.0 },
         if selected { CRAB } else { pal.border },
     );
+    // Icon sits a little low so the pin pill/badge in the
+    // top-right corner never covers it.
+    let icon_cy = r.y() + r.height() * 0.44;
     draw_app_icon(
         text,
         p,
         entry,
-        Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0 - 14.0),
-        40.0,
+        Point::new(r.x() + r.width() / 2.0, icon_cy),
+        if r.height() >= 100.0 { 42.0 } else { 38.0 },
     );
     let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
+    let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
+    if !entry.launchable {
+        name_y = name_y.min(r.y() + r.height() - 24.0);
+    }
     text.draw_center(
         p,
         &name,
         r.x() + r.width() / 2.0,
-        r.y() + r.height() / 2.0 + 24.0,
+        name_y,
         12.5,
         pal.ink,
         selected,
@@ -737,7 +846,7 @@ fn draw_tile(
             p,
             "not launchable",
             r.x() + r.width() / 2.0,
-            r.y() + r.height() - 6.0,
+            r.y() + r.height() - 7.0,
             10.0,
             pal.warn,
             false,
@@ -745,8 +854,10 @@ fn draw_tile(
     }
     app.hits.push(r, format!("app:{}", entry.id));
     app.visible.push(entry.id.clone());
-    let pin_r = Rect::new(r.x() + r.width() - 28.0, r.y() + 4.0, 24.0, 24.0);
-    draw_pin_button(app, p, entry, pin_r, pal);
+    // Labelled pill only where the tile is big enough that it
+    // cannot cover the icon; smaller tiles get the round badge.
+    let labelled = r.width() >= 155.0 && r.height() >= 100.0;
+    draw_pin_button(app, text, p, entry, r, pal, labelled);
 }
 
 /// Grid of tiles; returns how many were shown (rest are counted
@@ -765,10 +876,14 @@ fn draw_grid(
     pal: &Pal,
     glass: bool,
 ) -> usize {
-    let gap = 10.0;
+    let gap = 12.0;
     let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let rows = ((h + gap) / 94.0).floor().max(1.0) as usize;
-    let tile_h = ((h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(72.0, 108.0);
+    // Large grids get taller, roomier tiles (fewer, bigger
+    // targets like a real Start surface); small fixed-height
+    // grids (pinned/frequent bands) keep their two rows.
+    let target_h = if h > 300.0 { 104.0 } else { 94.0 };
+    let rows = ((h + gap) / target_h).floor().max(1.0) as usize;
+    let tile_h = ((h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(72.0, 112.0);
     let mut shown = 0;
     for (i, entry) in entries.iter().enumerate() {
         let col = i % cols;
@@ -808,9 +923,17 @@ fn draw_row(
         Point::new(r.x() + 24.0, r.y() + r.height() / 2.0),
         32.0,
     );
+    // Reserve room for the pin pill/button so text never slides
+    // underneath it.
+    let pin_reserve = if app.registry.is_pinned(&entry.id) {
+        pinned_pill_w(text) + 20.0
+    } else {
+        44.0
+    };
+    let text_w = (r.width() - 48.0 - pin_reserve).max(40.0);
     text.draw_bold(
         p,
-        &text.fit(&entry.name, 13.5, r.width() - 92.0),
+        &text.fit(&entry.name, 13.5, text_w),
         r.x() + 48.0,
         r.y()
             + if show_desc {
@@ -824,7 +947,7 @@ fn draw_row(
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, 11.5, r.width() - 92.0),
+            &text.fit(&entry.description, 11.5, text_w),
             r.x() + 48.0,
             r.y() + 38.0,
             11.5,
@@ -840,13 +963,14 @@ fn draw_row(
     }
     app.hits.push(r, format!("app:{}", entry.id));
     app.visible.push(entry.id.clone());
-    let pin_r = Rect::new(
-        r.x() + r.width() - 32.0,
-        r.y() + r.height() / 2.0 - 12.0,
-        24.0,
-        24.0,
+    // Anchor so the pill/button sits vertically centred in the row.
+    let anchor = Rect::new(
+        r.x(),
+        r.y() + (r.height() - 24.0) / 2.0 - 7.0,
+        r.width(),
+        r.height(),
     );
-    draw_pin_button(app, p, entry, pin_r, pal);
+    draw_pin_button(app, text, p, entry, anchor, pal, true);
 }
 
 fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y: f32, pal: &Pal) {
@@ -907,7 +1031,9 @@ fn draw_filtered(
         text.draw(p, msg, gx + 8.0, y + 60.0, 13.5, pal.muted);
         return;
     }
-    let cols = if gw > 900.0 { 7 } else { 5 };
+    // Column count from a target tile width so long names
+    // ("Lock Screen (Preview)") fit instead of truncating.
+    let cols = ((gw / 172.0).floor() as usize).clamp(4, 7);
     let shown = draw_grid(
         app,
         text,
@@ -1008,6 +1134,7 @@ fn draw_windows_home(
             pal.muted,
         );
     }
+    let mut rows_bottom = rec_y + 12.0;
     for (i, entry) in recent.iter().enumerate() {
         let r = Rect::new(
             x + 12.0,
@@ -1019,6 +1146,42 @@ fn draw_windows_home(
             break;
         }
         draw_row(app, text, p, entry, r, pal, true);
+        rows_bottom = r.y() + 48.0;
+    }
+    // Fill the rest of the panel with discovered (non-suite)
+    // apps instead of leaving it blank when few apps qualify
+    // as Recommended. Labelled for what they are.
+    let discovered: Vec<AppEntry> = app
+        .registry
+        .all_sorted()
+        .into_iter()
+        .filter(|a| a.source != AppSource::Suite)
+        .cloned()
+        .collect();
+    let disc_y = rows_bottom + 14.0;
+    if !discovered.is_empty() && disc_y + 60.0 <= y + h - 6.0 {
+        chrome::heading(text, p, "Discovered apps", x + 18.0, disc_y, pal);
+        text.draw_right(
+            p,
+            &app.discovered_note.clone(),
+            x + left_w - 18.0,
+            disc_y,
+            12.0,
+            pal.faint,
+            false,
+        );
+        for (i, entry) in discovered.iter().enumerate() {
+            let r = Rect::new(
+                x + 12.0,
+                disc_y + 12.0 + i as f32 * 48.0,
+                left_w - 24.0,
+                46.0,
+            );
+            if r.y() + 46.0 > y + h - 2.0 {
+                break;
+            }
+            draw_row(app, text, p, entry, r, pal, true);
+        }
     }
 
     // All apps alphabetical list.
@@ -1039,13 +1202,15 @@ fn draw_windows_home(
         );
         draw_row(app, text, p, entry, r, pal, false);
     }
+    // Note sits directly under the list, not pinned to the
+    // panel bottom with a blank gap between.
     more_note(
         text,
         p,
         max_rows.min(all.len()),
         all.len(),
         rx + 18.0,
-        y + h - 14.0,
+        (y + 42.0 + max_rows.min(all.len()) as f32 * row_h + 18.0).min(y + h - 14.0),
         pal,
     );
 }
@@ -1095,29 +1260,29 @@ fn draw_linux_sidebar(
             text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
             cy += 22.0;
         }
-        let r = Rect::new(x + 8.0, cy, w - 16.0, 32.0);
-        if r.y() + 32.0 > y + h - 6.0 {
+        let r = Rect::new(x + 8.0, cy, w - 16.0, 34.0);
+        if r.y() + 34.0 > y + h - 6.0 {
             break;
         }
         let active = *section == app.section && app.query.trim().is_empty();
         if active {
-            p.rounded_rect(r, 8.0, CRAB);
+            p.rounded_rect(r, 9.0, CRAB);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(24));
+            p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(24));
         }
         text.draw_bold(
             p,
             &section.label(),
-            r.x() + 12.0,
-            cy + 21.0,
-            13.0,
+            r.x() + 14.0,
+            cy + 22.0,
+            13.5,
             if active { Color::WHITE } else { ink },
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.x() + r.width() - 12.0,
-            cy + 21.0,
+            r.x() + r.width() - 14.0,
+            cy + 22.0,
             12.0,
             if active {
                 Color::WHITE.with_alpha(210)
@@ -1127,7 +1292,7 @@ fn draw_linux_sidebar(
             false,
         );
         app.hits.push(r, section.id());
-        cy += 36.0;
+        cy += 38.0;
     }
 }
 
@@ -1146,12 +1311,12 @@ fn draw_linux_home(
     draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
     let gx = x + 232.0;
     let gw = w - 232.0;
-    chrome::heading(text, p, "All apps", gx, y + 18.0, pal);
+    chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
         p,
-        "Click the pin to pin/unpin - green dot = running",
+        "Orange Pinned pill = pinned to Start \u{b7} green dot = running",
         x + w,
-        y + 18.0,
+        y + 20.0,
         12.0,
         pal.faint,
         false,
@@ -1163,9 +1328,9 @@ fn draw_linux_home(
         p,
         &all,
         gx,
-        y + 32.0,
+        y + 36.0,
         gw,
-        h - 58.0,
+        h - 62.0,
         6,
         pal,
         glass,
@@ -1344,7 +1509,27 @@ fn draw_detail(
         return;
     };
     draw_app_icon(text, p, &entry, Point::new(48.0, y + DETAIL_H / 2.0), 44.0);
+    // Buttons are sized from their labels with roomy padding so
+    // they never truncate, whatever the density sliders say.
+    // The button just says "Launch": demo honesty lives in the
+    // DEMO DATA pill, the status bar, and the dry-run note on
+    // the command line below.
+    let pinned = app.registry.is_pinned(&entry.id);
+    let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
+    let launch_w = text.width("Launch", 13.5) + 68.0;
+    let pin_w = text.width(pin_label, 13.0) + 60.0;
+    let launch_r = Rect::new(w - 32.0 - launch_w, y + 13.0, launch_w, 40.0);
+    let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
+    let cmd = if entry.argv.is_empty() {
+        "no launch target".to_string()
+    } else if app.demo {
+        format!("{} \u{b7} dry run", entry.command_line())
+    } else {
+        entry.command_line()
+    };
+    let cmd_w = text.width(&cmd, 12.0).min(260.0);
     let tx = 84.0;
+    let text_w = (pin_r.x() - 20.0 - cmd_w - 20.0 - tx).max(120.0);
     let title = format!(
         "{}  ·  {}  ·  {}",
         entry.name,
@@ -1353,7 +1538,7 @@ fn draw_detail(
     );
     text.draw_bold(
         p,
-        &text.fit(&title, 15.0, w - 560.0),
+        &text.fit(&title, 15.0, text_w),
         tx,
         y + 27.0,
         15.0,
@@ -1362,49 +1547,45 @@ fn draw_detail(
     let detail = if entry.note.is_empty() {
         entry.description.clone()
     } else {
-        format!("{} {}", entry.description, entry.note)
+        format!(
+            "{}. {}",
+            entry.description.trim_end_matches('.'),
+            entry.note
+        )
     };
     text.draw(
         p,
-        &text.fit(&detail, 12.5, w - 560.0),
+        &text.fit(&detail, 12.5, text_w),
         tx,
         y + 47.0,
         12.5,
         pal.muted,
     );
-    let cmd = if entry.argv.is_empty() {
-        "no launch target".to_string()
-    } else {
-        entry.command_line()
-    };
     text.draw_right(
         p,
-        &text.fit(&cmd, 12.0, 240.0),
-        w - 16.0 - 278.0,
+        &text.fit(&cmd, 12.0, cmd_w),
+        pin_r.x() - 20.0,
         y + 40.0,
         12.0,
         pal.faint,
         false,
     );
-    let pinned = app.registry.is_pinned(&entry.id);
-    let pin_r = Rect::new(w - 16.0 - 266.0, y + 14.0, 124.0, 38.0);
     chrome::button(
         text,
         p,
         pin_r,
-        if pinned { "Unpin" } else { "Pin to Start" },
+        pin_label,
         Btn::Normal,
         pal,
         pin_r.contains(app.hover),
         13.0,
     );
     app.hits.push(pin_r, "pin-toggle");
-    let launch_r = Rect::new(w - 16.0 - 134.0, y + 14.0, 134.0, 38.0);
     chrome::button(
         text,
         p,
         launch_r,
-        if app.demo { "Launch (demo)" } else { "Launch" },
+        "Launch",
         if entry.launchable {
             Btn::Accent
         } else {
