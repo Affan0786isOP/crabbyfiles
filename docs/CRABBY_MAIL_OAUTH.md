@@ -1,19 +1,28 @@
 # Crabby Mail OAuth2 design
 
-Status: **building blocks implemented, provider sign-in not yet
-offered.** `crates/crabby-mail/src/oauth.rs` implements provider
-presets (Google, Microsoft, Yahoo), PKCE S256, authorization-URL
-construction, loopback-callback parsing with state validation,
-token-exchange/refresh bodies, token-response parsing, expiry
-decisions, and the SASL XOAUTH2 initial response.
+Status: **flow implemented end to end; waiting on registered
+client IDs.** `crates/crabby-mail/src/oauth.rs` implements
+provider presets (Google, Microsoft, Yahoo), PKCE S256,
+authorization-URL construction, the one-shot loopback redirect
+listener, the HTTPS token exchange / refresh / revocation over
+the foundation TLS client, expiry decisions, and the SASL
+XOAUTH2 initial response. `wiring::complete_oauth_sign_in` ties
+listener + system-browser launch + exchange together;
+`SessionVault` holds the access token in memory, refreshes it
+proactively before each sync cycle, and persists the refresh
+token only in the OS keychain (`src/keychain.rs`).
 `protocol::ImapClient::authenticate_xoauth2` and
-`protocol::SmtpClient::authenticate_xoauth2` are implemented and
+`protocol::SmtpClient::authenticate_xoauth2` are wired into
+sync, send, APPEND, draft upload, and the IDLE watcher, and are
 mock-tested (including the error-challenge round trip and token
 scrubbing from errors).
 
-The account dialog deliberately does **not** show an OAuth button
-yet: a button that cannot complete would be a fake capability.
-Password / app-password auth remains the offered path.
+The account dialog shows the provider sign-in button with an
+honest label: it completes only when a client id is configured
+via `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>` (e.g. a client the
+user registered themselves); without one, clicking explains
+exactly what is missing instead of faking a flow. Crabby ships
+no embedded client id or secret.
 
 ## Flow (RFC 8252 installed-app + PKCE)
 
@@ -44,7 +53,7 @@ Password / app-password auth remains the offered path.
    `invalid_grant` refresh failure marks the account
    "sign-in expired - reconnect" instead of retrying forever.
 
-## Blockers before this can ship in the UI
+## Remaining blockers
 
 - **Registered OAuth client IDs.** Crabby must register an
   installed-app client with Google, Microsoft, and Yahoo. No
@@ -52,18 +61,18 @@ Password / app-password auth remains the offered path.
   requires app verification for the restricted
   `https://mail.google.com/` scope before non-test users can
   consent. This is an account/registration task for the project
-  owner, not code.
-- **OS keychain storage.** Refresh tokens are long-lived
-  credentials and must go to the OS keychain (Windows Credential
-  Manager / macOS Keychain / Secret Service), never to
-  `mailbox.json`, logs, or the session vault file. There is no
-  keychain backend in the suite yet; until it exists, refresh
-  tokens must not be persisted at all.
-- **GUI wiring.** Loopback listener lifecycle, system-browser
-  launch, provider picker, and reconnect UX in the Account
-  dialog.
-- **Revocation.** Disconnecting an account should revoke the
-  refresh token at the provider and delete the keychain entry.
+  owner, not code. Until it lands, a user-supplied client id
+  via `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>` enables the flow.
+- **Real-desktop verification.** The keychain backends (Secret
+  Service / Credential Manager / macOS Keychain), the system
+  browser launch, and a live provider sign-in still need
+  verification on real desktops/accounts; tests are mock-only
+  (loopback sockets, fake tokens, no real account contacted).
+- **Disconnect UX.** Revocation (`oauth::revoke_token`, Google
+  endpoint; Microsoft/Yahoo expose none) and keychain-entry
+  deletion (`SessionVault::forget_in_keychain`) are implemented
+  in the library; an Account-dialog Disconnect button is not
+  wired yet.
 
 ## Security notes
 
