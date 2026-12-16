@@ -1309,21 +1309,42 @@ impl SemanticApp for PaintApp {
     }
 }
 
+/// Host-supplied options for registering the full suite: the
+/// ONE options struct every facade family reads from (files
+/// policy/roots, TTEV capabilities, P1 opt-ins), so adding a
+/// facade family extends this struct instead of growing
+/// `register_suite` parameters. Everything sensitive defaults
+/// off in the nested options; bus grants are applied separately
+/// by the host and remain deny-by-default.
+pub struct SuiteHostOptions {
+    /// Actor name recorded by the files facade audit.
+    pub actor: String,
+    /// Core file policy (granted roots, trash/content grants).
+    pub policy: AgentPolicy,
+    pub trash_dir: PathBuf,
+    /// Confines `paint.export`; `None` refuses exports.
+    pub export_root: Option<PathBuf>,
+    /// Terminal/task-manager/editor/viewer capabilities.
+    pub ttev: crate::ttev::SuiteCapabilities,
+    /// Browser/mail/calendar/notes/media/pdf/archive/backup/
+    /// store opt-ins.
+    pub p1: crate::apps_p1::P1Options,
+    pub now_unix: i64,
+}
+
 /// Convenience: register every suite app with demo/empty state
-/// plus files bound to `policy` and the high-risk
-/// terminal/task-manager/editor/viewer adapters gated by
-/// `caps` (all capabilities default off). Hosts that own real app state
-/// should register adapters directly instead.
+/// plus files bound to `options.policy`, gated by the nested
+/// facade options (all capabilities default off). Hosts that
+/// own real app state should register adapters directly instead.
 pub fn register_suite(
     registry: &mut crate::bus::Registry,
-    actor: &str,
-    policy: AgentPolicy,
-    trash_dir: PathBuf,
-    export_root: Option<PathBuf>,
-    caps: &crate::ttev::SuiteCapabilities,
-    now_unix: i64,
+    options: SuiteHostOptions,
 ) -> Result<(), BusError> {
-    registry.register(Box::new(FilesApp::new(actor, policy, trash_dir)?));
+    registry.register(Box::new(FilesApp::new(
+        &options.actor,
+        options.policy,
+        options.trash_dir,
+    )?));
     registry.register(Box::new(CalculatorApp::new(
         crabby_calculator::Calculator::new(),
     )));
@@ -1334,10 +1355,11 @@ pub fn register_suite(
     )));
     registry.register(Box::new(PaintApp::new(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
-        export_root,
+        options.export_root,
     )));
-    crate::ttev::register_ttev(registry, caps);
-    let _ = now_unix;
+    crate::ttev::register_ttev(registry, &options.ttev);
+    crate::apps_p1::register_p1(registry, &options.p1);
+    let _ = options.now_unix;
     Ok(())
 }
 

@@ -57,9 +57,9 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Previous 35 + terminal 12 + task_manager 12 +
-    // text_editor 19 + image_viewer 17.
-    assert_eq!(list.len(), 95);
+    // Base 35 (incl. bus) + terminal 12 + task_manager 12 +
+    // text_editor 19 + image_viewer 17 + P1 apps 94.
+    assert_eq!(list.len(), 189);
     let find = |id: &str| {
         list.iter()
             .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
@@ -417,7 +417,7 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // 1:1 with registry descriptors.
     assert_eq!(tools.len(), host.registry().descriptors().len());
-    assert_eq!(tools.len(), 95);
+    assert_eq!(tools.len(), 189);
     let find = |name: &str| {
         tools
             .iter()

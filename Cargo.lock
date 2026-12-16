@@ -111,12 +111,21 @@ dependencies = [
 name = "crabby-agent"
 version = "0.1.3"
 dependencies = [
+ "crabby-archive",
+ "crabby-backup",
+ "crabby-browser",
  "crabby-calculator",
+ "crabby-calendar",
  "crabby-clipboard",
  "crabby-clock",
  "crabby-core",
  "crabby-image-viewer",
+ "crabby-mail",
+ "crabby-media",
+ "crabby-notes",
  "crabby-paint",
+ "crabby-pdf",
+ "crabby-store",
  "crabby-task-manager",
  "crabby-terminal",
  "crabby-text-editor",

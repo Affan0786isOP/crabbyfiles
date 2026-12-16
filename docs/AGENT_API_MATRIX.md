@@ -2,6 +2,10 @@
 
 Snapshot: branch `feat/agent-types` on main `15dc75b` (supersedes the
 2026-12-15 `49ff30b` snapshot: 34 crates, 12 facades, no bus/MCP).
+P1 wiring update: browser/mail/calendar/notes/media/pdf/
+archive/backup/store registered on the bus (94 actions) on
+top of the terminal/task-manager/editor/viewer wiring (95
+with bus meta); registry total 189 before shell/settings.
 Method: crate inventory + per-crate grep for agent facades,
 permissions, audit, undo, MCP, shared-types use, and `#[test]` counts
 (1,709 by grep across the tree; CI is the authority).

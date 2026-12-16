@@ -2,7 +2,9 @@
 //!
 //! One registry unifying every suite app's semantic actions
 //! (files, calculator, clock, clipboard, paint, terminal,
-//! task manager, text editor, image viewer) behind
+//! task manager, text editor, image viewer, plus the P1 apps
+//! browser, mail, calendar, notes, media, pdf, archive,
+//! backup, store via [`apps_p1`]) behind
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
@@ -16,6 +18,7 @@
 //! `docs/AGENT_MCP_HOST.md` for the host security model.
 
 pub mod apps;
+pub mod apps_p1;
 pub mod bus;
 pub mod host;
 pub mod ipc;
@@ -31,6 +34,7 @@ pub use host::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken, Host, HostError,
     PendingPlan, PendingSummary, RequestOutcome, SessionId,
 };
+pub use apps::SuiteHostOptions;
 pub use json::Json;
 
 use std::path::PathBuf;
@@ -79,12 +83,16 @@ pub struct HostOptions {
     pub trash_dir: Option<PathBuf>,
     pub export_root: Option<PathBuf>,
     pub actor: String,
+    /// Sensitive P1 facade surfaces (history, bodies, text,
+    /// overwrite, prune, scan, store key). Default: all off.
+    pub p1: apps_p1::P1Options,
 }
 
 impl HostOptions {
     pub fn parse(args: &[String]) -> Result<HostOptions, String> {
         let mut opts = HostOptions {
             actor: "agent".into(),
+            p1: apps_p1::P1Options::new(),
             ..Default::default()
         };
         let mut i = 0;
@@ -127,6 +135,22 @@ impl HostOptions {
                 "--trash-dir" => opts.trash_dir = Some(value(&opts)?.into()),
                 "--export-root" => opts.export_root = Some(value(&opts)?.into()),
                 "--actor" => opts.actor = value(&opts)?,
+                "--allow-history" => opts.p1.allow_history = true,
+                "--allow-mail-body" => opts.p1.allow_mail_body = true,
+                "--allow-mail-queue" => opts.p1.allow_mail_queue = true,
+                "--allow-calendar-details" => opts.p1.allow_calendar_details = true,
+                "--allow-notes-body" => opts.p1.allow_notes_body = true,
+                "--allow-pdf-text" => opts.p1.allow_pdf_text = true,
+                "--allow-archive-content" => opts.p1.allow_archive_content = true,
+                "--allow-overwrite" => opts.p1.allow_overwrite = true,
+                "--allow-backup-prune" => opts.p1.allow_backup_prune = true,
+                "--allow-media-scan" => opts.p1.allow_media_scan = true,
+                "--archive-root" => opts.p1.archive_root = Some(value(&opts)?.into()),
+                "--store-channel" => opts.p1.store_channel = value(&opts)?,
+                "--store-key-hex" => {
+                    let hex = value(&opts)?;
+                    opts.p1.store_pinned_key = Some(parse_key_hex(&hex)?);
+                }
                 other => return Err(format!("unknown option {other:?}\n{}", usage())),
             }
             i += 1;
@@ -170,14 +194,24 @@ impl HostOptions {
             read_roots,
             write_roots: self.read_write_roots.clone(),
         };
+        let mut p1 = self.p1.clone();
+        if p1.store_channel.is_empty() {
+            p1.store_channel = "stable".into();
+        }
+        if p1.archive_root.is_none() {
+            p1.archive_root = export_root.clone();
+        }
         apps::register_suite(
             &mut registry,
-            &self.actor,
-            policy,
-            trash_dir,
-            export_root,
-            &caps,
-            now_unix(),
+            apps::SuiteHostOptions {
+                actor: self.actor.clone(),
+                policy,
+                trash_dir,
+                export_root,
+                ttev: caps,
+                p1,
+                now_unix: now_unix(),
+            },
         )?;
         for grant in &self.grants {
             registry.grant(grant.clone());
@@ -237,7 +271,20 @@ pub fn usage() -> &'static str {
      \x20 --no-audit-file      MCP host: do not default to the per-user audit log\n\
      \x20 --trash-dir DIR      agent trash directory\n\
      \x20 --export-root DIR    confine paint.export here (default: first --root-rw)\n\
-     \x20 --actor NAME         actor name recorded in audit"
+     \x20 --actor NAME         actor name recorded in audit\n\
+     \x20 --allow-history      enable browser history reads (audited)\n\
+     \x20 --allow-mail-body    enable mail body reads (audited)\n\
+     \x20 --allow-mail-queue   enable queueing drafts to Outbox (never sends)\n\
+     \x20 --allow-calendar-details  enable event details/export (audited)\n\
+     \x20 --allow-notes-body   enable note body reads (audited)\n\
+     \x20 --allow-pdf-text     enable PDF text reads (audited)\n\
+     \x20 --allow-archive-content  enable archive entry reads (audited)\n\
+     \x20 --allow-overwrite    enable archive/backup overwrite verbs\n\
+     \x20 --allow-backup-prune enable backup retention pruning\n\
+     \x20 --allow-media-scan   enable media filesystem scan\n\
+     \x20 --archive-root DIR   confine archive extract/create (default: export root)\n\
+     \x20 --store-key-hex HEX  pin store Ed25519 signing key (64 hex chars; none = no installs)\n\
+     \x20 --store-channel NAME expected store manifest channel (default stable)"
 }
 
 /// Default per-user audit log location for hosts that persist by
@@ -273,4 +320,23 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn parse_key_hex(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err("--store-key-hex needs exactly 64 hex characters".into());
+    }
+    let mut key = [0u8; 32];
+    for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
+        let nib = |b: u8| -> Result<u8, String> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err("--store-key-hex must be hex".to_string()),
+            }
+        };
+        key[i] = (nib(pair[0])? << 4) | nib(pair[1])?;
+    }
+    Ok(key)
 }
