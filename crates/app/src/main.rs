@@ -120,6 +120,7 @@ use ui::{
 mod a11y;
 mod archive_ui;
 mod crash;
+mod explorer_depth;
 mod features;
 mod folder_tools;
 mod gpu_present;
@@ -142,6 +143,7 @@ mod update_ui;
 mod views;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
 use migration::WizardDlg;
@@ -714,6 +716,13 @@ struct App {
     dual: bool,
     pane_b: Option<TabState>,
     active_pane: usize,
+    /// Dual-pane splitter ratio (0.25..=0.75), persisted in session.
+    dual_split: f32,
+    dual_dragging: bool,
+    /// Recently closed tabs for Ctrl+Shift+T, persisted in session.
+    closed_tabs: Vec<crabby_core::TabState>,
+    /// Breadcrumb ellipsis dropdown, when open.
+    crumb_overflow: Option<CrumbOverflow>,
     palette: Option<Palette>,
     batch: Option<BatchDlg>,
     nearby: Option<NearbyDlg>,
@@ -829,6 +838,10 @@ impl App {
             dual: false,
             pane_b: None,
             active_pane: 0,
+            dual_split: 0.5,
+            dual_dragging: false,
+            closed_tabs: Vec::new(),
+            crumb_overflow: None,
             palette: None,
             batch: None,
             nearby: None,
@@ -1230,7 +1243,7 @@ impl App {
         // folder into a HashSet on each search keystroke.
     }
 
-    fn navigate(&mut self, path: PathBuf) {
+    pub(crate) fn navigate(&mut self, path: PathBuf) {
         self.network.session = None;
         self.archive.session = None;
         self.tag_filter = None;
@@ -1796,6 +1809,7 @@ enum TabShortcut {
     NewTab,
     CloseTab,
     FocusAddress,
+    ReopenTab,
 }
 
 fn tab_shortcut(key: Key, mods: Modifiers) -> Option<TabShortcut> {
@@ -1804,6 +1818,7 @@ fn tab_shortcut(key: Key, mods: Modifiers) -> Option<TabShortcut> {
     }
     match key {
         Key::Char(c) => match c.to_ascii_lowercase() {
+            't' if mods.shift => Some(TabShortcut::ReopenTab),
             't' => Some(TabShortcut::NewTab),
             'w' => Some(TabShortcut::CloseTab),
             'l' => Some(TabShortcut::FocusAddress),
@@ -2501,6 +2516,7 @@ impl App {
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
+        self.draw_crumb_overflow(&mut p, text, w);
         self.draw_candidates(&mut p, text, w, h);
         // Context menu on top
         if let Some(menu) = &self.menu {
@@ -3121,6 +3137,9 @@ impl App {
                 }
             }
         }
+        if button == MouseButton::Left && self.crumb_overflow_click(x, y, w) {
+            return;
+        }
         if button == MouseButton::Left && self.overlay_click(x, y, w, h, window) {
             return;
         }
@@ -3205,9 +3224,15 @@ impl App {
                 }
                 if address_rect(w).contains(p) {
                     if self.focus != Focus::Address {
-                        for (r, path, _) in self.breadcrumb_rects(text, w) {
+                        for (r, path, label) in self.breadcrumb_rects(text, w) {
                             if r.contains(p) {
-                                self.navigate(path);
+                                if label == "…" {
+                                    let items = self.breadcrumb_elided(text, w);
+                                    self.crumb_overflow = Some(CrumbOverflow { items, anchor: r });
+                                } else {
+                                    self.crumb_overflow = None;
+                                    self.navigate(path);
+                                }
                                 return;
                             }
                         }
@@ -3309,6 +3334,13 @@ impl App {
             self.network_click(x, y, w, h);
             return;
         }
+        if button == MouseButton::Left && self.dual {
+            let (a, _) = self.pane_rects(w, h);
+            if (x - a.right()).abs() <= 5.0 && y >= content_top() - HEADER_H {
+                self.dual_dragging = true;
+                return;
+            }
+        }
         if self.column_click(x, y, button, mods, w, h, text) {
             return;
         }
@@ -3390,6 +3422,22 @@ impl App {
     fn close_tab(&mut self, id: u64) {
         if self.tabs.tabs().len() <= 1 {
             return;
+        }
+        // Remember the tab (folder, history, pin, title) so
+        // Ctrl+Shift+T and the next session can reopen it.
+        if let Some(state) = self.states.get(&id) {
+            let tab = self.tabs.tabs().iter().find(|t| t.id == id);
+            let mut closed = crabby_core::TabState::new(state.current.clone());
+            closed.history = state.history.clone();
+            closed.hist_idx = state.hist_idx;
+            closed.pinned = tab.map(|t| t.pinned).unwrap_or(false);
+            closed.title = tab.map(|t| t.title.clone());
+            closed.normalize();
+            self.closed_tabs.push(closed);
+            if self.closed_tabs.len() > crabby_core::SESSION_CLOSED_CAP {
+                let drop = self.closed_tabs.len() - crabby_core::SESSION_CLOSED_CAP;
+                self.closed_tabs.drain(..drop);
+            }
         }
         self.tabs.close(id);
         self.states.remove(&id);
@@ -3561,6 +3609,7 @@ impl App {
                     self.sync_address();
                     self.address.select_all();
                 }
+                TabShortcut::ReopenTab => self.reopen_closed_tab(),
             }
             return false;
         }
@@ -3961,6 +4010,15 @@ fn main() {
                 std::env::set_var(crabby, value);
             }
         }
+    }
+    // Headless screenshot render: one seeded frame to a PPM, then
+    // exit before single-instance/session/window work.
+    if let Ok(out) = std::env::var("CRABBY_RENDER") {
+        let scene =
+            std::env::var("CRABBY_RENDER_SCENE").unwrap_or_else(|_| "search-filters".into());
+        let theme = std::env::var("CRABBY_THEME").unwrap_or_else(|_| "light".into());
+        let ok = explorer_depth::render_scene(Path::new(&out), &scene, &theme);
+        std::process::exit(if ok { 0 } else { 1 });
     }
     // Locale first so CLI text and the staged-update status are
     // localized too (settings load is a plain read).
@@ -4379,6 +4437,11 @@ fn main() {
                 }
                 Some(Event::MouseMove { x, y, .. }) => {
                     app.hover = Point::new(x as f32, y as f32);
+                    if app.dual_dragging {
+                        let left = app.content_left(width as f32);
+                        let right = app.content_right(width as f32);
+                        app.dual_split = explorer_depth::dual_split_from_x(x as f32, left, right);
+                    }
                     dirty = true; // hover states repaint (damage-present keeps it cheap)
                     app.drag_move(x as f32, y as f32, width as f32, height as f32);
                     if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
@@ -4391,6 +4454,7 @@ fn main() {
                     }
                 }
                 Some(Event::MouseUp { x, y, .. }) => {
+                    app.dual_dragging = false;
                     app.drag_up(x as f32, y as f32, width as f32, height as f32);
                     dirty = true;
                 }
@@ -4978,6 +5042,16 @@ mod perf_tests {
         assert_eq!(
             tab_shortcut(Key::Char('w'), ctrl),
             Some(TabShortcut::CloseTab)
+        );
+        // Ctrl+Shift+T reopens the last closed tab.
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            tab_shortcut(Key::Char('T'), ctrl_shift),
+            Some(TabShortcut::ReopenTab)
         );
         assert_eq!(
             tab_shortcut(Key::Char('l'), ctrl),

@@ -218,14 +218,44 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| col.dir.display().to_string());
+            crate::icons::entry(
+                p,
+                Rect::new(rect.left() + 10.0, rect.top() + 5.0, 20.0, 20.0),
+                crabby_core::Kind::Folder,
+                true,
+                t,
+            );
             text.draw(
                 p,
-                &text.fit(&title, 12.5, rect.width() - 24.0),
-                rect.left() + 12.0,
+                &text.fit(&title, 12.5, rect.width() - 110.0),
+                rect.left() + 36.0,
                 rect.top() + 20.0,
                 12.5,
                 if is_current { t.accent } else { t.text_muted },
             );
+            // Item-count pill on the header's trailing edge.
+            let count = col.entries.len().to_string();
+            let pill_w = text.width(&count, 11.0) + 18.0;
+            let pill = Rect::new(rect.right() - pill_w - 10.0, rect.top() + 5.0, pill_w, 20.0);
+            p.rounded_rect(pill, 10.0, if is_current { t.accent } else { t.control });
+            text.draw(
+                p,
+                &count,
+                pill.center().x - text.width(&count, 11.0) / 2.0,
+                pill.center().y + 4.0,
+                11.0,
+                if is_current {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
+            );
+            if is_current {
+                p.fill_rect(
+                    Rect::new(rect.left(), rect.top(), rect.width(), 3.0),
+                    t.accent,
+                );
+            }
             p.fill_rect(
                 Rect::new(rect.right() - 1.0, rect.top(), 1.0, rect.height()),
                 t.border,
@@ -326,6 +356,47 @@ impl App {
                     Rect::new(rect.right() - 7.0, thumb_y, 4.0, thumb_h),
                     2.0,
                     t.text_muted.with_alpha(120),
+                );
+            }
+        }
+        // Empty deepest column reads as a state, not a blank pane.
+        if let Some((_, rect)) = cols.last() {
+            if self.columns.last().is_some_and(|c| c.entries.is_empty()) {
+                let label = "This folder is empty";
+                let lw = text.width(label, 13.0);
+                crate::icons::entry(
+                    p,
+                    Rect::new(rect.center().x - 24.0, rect.top() + 84.0, 48.0, 48.0),
+                    crabby_core::Kind::Folder,
+                    true,
+                    t,
+                );
+                text.draw(
+                    p,
+                    label,
+                    rect.center().x - lw / 2.0,
+                    rect.top() + 156.0,
+                    13.0,
+                    t.text_muted,
+                );
+            }
+        }
+        // Ancestor columns scrolled off the left: say so, with a
+        // count, instead of silently starting mid-path.
+        if let Some((first_idx, rect)) = cols.first() {
+            if *first_idx > 0 {
+                let label = format!("‹ {} more", first_idx);
+                let pill_w = text.width(&label, 11.5) + 24.0;
+                let pill = Rect::new(rect.left() + 10.0, rect.bottom() - 38.0, pill_w, 26.0);
+                p.rounded_rect(pill, 13.0, t.dialog_surface());
+                p.border(pill, 13.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &label,
+                    pill.center().x - text.width(&label, 11.5) / 2.0,
+                    pill.center().y + 4.0,
+                    11.5,
+                    t.text,
                 );
             }
         }

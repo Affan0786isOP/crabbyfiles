@@ -26,6 +26,8 @@ pub struct RenameSpec {
     pub start: u64,
     /// Sequence increment.
     pub step: u64,
+    /// Case transform for the stem.
+    pub case: RenameCase,
 }
 
 impl Default for RenameSpec {
@@ -37,6 +39,7 @@ impl Default for RenameSpec {
             case_sensitive: true,
             start: 1,
             step: 1,
+            case: RenameCase::Keep,
         }
     }
 }
@@ -191,6 +194,17 @@ pub fn new_name_for(path: &Path, spec: &RenameSpec, n: u64) -> String {
             name = replace_plain(&name, &spec.find, &spec.replace, spec.case_sensitive);
         }
     }
+    if spec.case != RenameCase::Keep {
+        // Transform the stem; keep the (possibly pattern-written)
+        // extension after the last dot verbatim. A leading dot is a
+        // hidden-file marker, not an extension separator.
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => {
+                name = format!("{}.{}", spec.case.apply(&name[..dot]), &name[dot + 1..]);
+            }
+            _ => name = spec.case.apply(&name),
+        }
+    }
     name
 }
 
@@ -235,6 +249,16 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
 /// swaps and case-only renames work.
 pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBuf>> {
     let plans = plan_batch_rename(paths, spec);
+    if let Some(bad) = plans
+        .iter()
+        .find(|p| validate_new_name(&p.new_name).is_err())
+    {
+        return Err(OpError::InvalidInput(format!(
+            "{}: {}",
+            bad.new_name,
+            validate_new_name(&bad.new_name).unwrap_err()
+        )));
+    }
     if let Some(bad) = plans.iter().find(|p| p.conflict) {
         return Err(OpError::Conflict(
             bad.from
@@ -281,6 +305,213 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
         }
     }
     Ok(results)
+}
+
+/// Case transform applied to the stem (extension is preserved
+/// verbatim unless the pattern itself rewrites it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenameCase {
+    #[default]
+    Keep,
+    Lower,
+    Upper,
+    /// Capitalize each word (`my report-final` -> `My Report-Final`).
+    Title,
+}
+
+impl RenameCase {
+    pub fn next(self) -> RenameCase {
+        match self {
+            RenameCase::Keep => RenameCase::Lower,
+            RenameCase::Lower => RenameCase::Upper,
+            RenameCase::Upper => RenameCase::Title,
+            RenameCase::Title => RenameCase::Keep,
+        }
+    }
+    fn apply(self, stem: &str) -> String {
+        match self {
+            RenameCase::Keep => stem.to_string(),
+            RenameCase::Lower => stem.to_lowercase(),
+            RenameCase::Upper => stem.to_uppercase(),
+            RenameCase::Title => {
+                let mut out = String::with_capacity(stem.len());
+                let mut word_start = true;
+                for c in stem.chars() {
+                    if c.is_alphanumeric() {
+                        if word_start {
+                            out.extend(c.to_uppercase());
+                        } else {
+                            out.extend(c.to_lowercase());
+                        }
+                        word_start = false;
+                    } else {
+                        out.push(c);
+                        word_start = true;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Why a planned name cannot be used, or that it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameStatus {
+    Ready,
+    /// New name equals the current name; nothing to do.
+    Unchanged,
+    /// Another file already has the target name.
+    ConflictExisting,
+    /// Two entries in this batch target the same name
+    /// (compared case-insensitively, Windows/Explorer semantics).
+    ConflictInBatch,
+    /// The name itself is not a legal file name.
+    Invalid(&'static str),
+}
+
+impl RenameStatus {
+    pub fn is_blocking(self) -> bool {
+        matches!(
+            self,
+            RenameStatus::ConflictExisting
+                | RenameStatus::ConflictInBatch
+                | RenameStatus::Invalid(_)
+        )
+    }
+    /// Short label for the preview pill.
+    pub fn label(self) -> &'static str {
+        match self {
+            RenameStatus::Ready => "Ready",
+            RenameStatus::Unchanged => "Unchanged",
+            RenameStatus::ConflictExisting => "Name taken",
+            RenameStatus::ConflictInBatch => "Duplicate",
+            RenameStatus::Invalid(_) => "Invalid",
+        }
+    }
+}
+
+/// One preview row: the plan plus its analyzed status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamePreview {
+    pub plan: RenamePlan,
+    pub status: RenameStatus,
+}
+
+/// Tallies over a preview, for the dialog summary bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenameSummary {
+    pub ready: usize,
+    pub unchanged: usize,
+    pub conflicts: usize,
+    pub invalid: usize,
+}
+
+impl RenameSummary {
+    pub fn total(&self) -> usize {
+        self.ready + self.unchanged + self.conflicts + self.invalid
+    }
+    /// True when Enter may apply the batch.
+    pub fn can_apply(&self) -> bool {
+        self.ready > 0 && self.conflicts == 0 && self.invalid == 0
+    }
+}
+
+/// Validate a single file name (not a path). Rules are the union of
+/// POSIX and Windows/Explorer rules so a batch planned here is
+/// legal on every platform CrabbyFiles runs on.
+pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("name is empty");
+    }
+    if name == "." || name == ".." {
+        return Err("name is . or ..");
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("contains a path separator");
+    }
+    if name
+        .chars()
+        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err("contains a character Windows forbids");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("ends with a dot or space");
+    }
+    if name.len() > 255 {
+        return Err("longer than 255 bytes");
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+    {
+        return Err("reserved Windows device name");
+    }
+    Ok(())
+}
+
+/// Plan + analyze a batch for preview: per-row status and summary.
+/// Pure planning; touches the filesystem only to check whether a
+/// target name already exists (same check as [`plan_batch_rename`]).
+pub fn analyze_batch_rename(
+    paths: &[PathBuf],
+    spec: &RenameSpec,
+) -> (Vec<RenamePreview>, RenameSummary) {
+    let plans = plan_batch_rename(paths, spec);
+    // Case-insensitive target keys per parent folder.
+    let key = |plan: &RenamePlan| {
+        let parent = plan
+            .from
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("{parent}\u{1}{}", plan.new_name.to_lowercase())
+    };
+    let mut summary = RenameSummary::default();
+    let previews: Vec<RenamePreview> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, plan)| {
+            let old_name = plan
+                .from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let status = if let Err(why) = validate_new_name(&plan.new_name) {
+                RenameStatus::Invalid(why)
+            } else if plan.new_name == old_name {
+                RenameStatus::Unchanged
+            } else if plans
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != i && key(other) == key(plan))
+            {
+                RenameStatus::ConflictInBatch
+            } else if plan.conflict {
+                RenameStatus::ConflictExisting
+            } else {
+                RenameStatus::Ready
+            };
+            match status {
+                RenameStatus::Ready => summary.ready += 1,
+                RenameStatus::Unchanged => summary.unchanged += 1,
+                RenameStatus::ConflictExisting | RenameStatus::ConflictInBatch => {
+                    summary.conflicts += 1
+                }
+                RenameStatus::Invalid(_) => summary.invalid += 1,
+            }
+            RenamePreview {
+                plan: plan.clone(),
+                status,
+            }
+        })
+        .collect();
+    (previews, summary)
 }
 
 #[cfg(test)]
@@ -380,5 +611,98 @@ mod tests {
         assert!(batch_rename(std::slice::from_ref(&a), &spec).is_err());
         assert_eq!(fs::read(&a).unwrap(), b"1");
         assert_eq!(fs::read(&b).unwrap(), b"2");
+    }
+
+    #[test]
+    fn case_transforms_apply_to_stem_only() {
+        let dir = TempDir::new("renamecase");
+        let a = dir.write("my REPORT-final.PDF", b"x");
+        for (case, want) in [
+            (RenameCase::Lower, "my report-final.PDF"),
+            (RenameCase::Upper, "MY REPORT-FINAL.PDF"),
+            (RenameCase::Title, "My Report-Final.PDF"),
+            (RenameCase::Keep, "my REPORT-final.PDF"),
+        ] {
+            let spec = RenameSpec {
+                case,
+                ..Default::default()
+            };
+            assert_eq!(new_name_for(&a, &spec, 1), want);
+        }
+        assert_eq!(RenameCase::Title.next(), RenameCase::Keep);
+    }
+
+    #[test]
+    fn validate_new_name_windows_and_posix_rules() {
+        for ok in [
+            "report.pdf",
+            ".hidden",
+            "a b-c_d.txt",
+            "COM10.txt",
+            "console.txt",
+        ] {
+            assert!(validate_new_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "", ".", "..", "a/b.txt", "a\\b.txt", "a:b.txt", "a?.txt", "name.", "name ", "CON",
+            "con.txt", "COM1", "lpt9.log",
+        ] {
+            assert!(validate_new_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_new_name(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn analyze_preview_statuses_and_summary() {
+        let dir = TempDir::new("renameanalyze");
+        let a = dir.write("a.txt", b"1");
+        let b = dir.write("B.txt", b"2");
+        let _taken = dir.write("taken.txt", b"3");
+        // a -> taken (existing), B -> b (case-only, ready: target is
+        // itself under case-insensitive compare but name differs).
+        let spec = RenameSpec {
+            pattern: "{name}.{ext}".into(),
+            find: "a".into(),
+            replace: "taken".into(),
+            case: RenameCase::Lower,
+            ..Default::default()
+        };
+        let (previews, summary) = analyze_batch_rename(&[a.clone(), b.clone()], &spec);
+        assert_eq!(previews[0].status, RenameStatus::ConflictExisting);
+        assert_eq!(previews[1].status, RenameStatus::Ready);
+        assert_eq!(summary.conflicts, 1);
+        assert!(!summary.can_apply());
+        // In-batch duplicate differing only by case.
+        let spec = RenameSpec {
+            pattern: "Same-{n}.txt".into(),
+            start: 1,
+            step: 0,
+            ..Default::default()
+        };
+        // step 0 is clamped to 1 by planning; force duplicate via find/replace instead:
+        let spec = RenameSpec {
+            pattern: "same.txt".into(),
+            ..spec
+        };
+        let (previews, summary) = analyze_batch_rename(&[a.clone(), b.clone()], &spec);
+        assert!(previews
+            .iter()
+            .all(|p| p.status == RenameStatus::ConflictInBatch));
+        assert_eq!(summary.conflicts, 2);
+        // Invalid + unchanged.
+        let spec = RenameSpec {
+            pattern: "bad/name.txt".into(),
+            ..Default::default()
+        };
+        let (previews, summary) = analyze_batch_rename(std::slice::from_ref(&a), &spec);
+        assert!(matches!(previews[0].status, RenameStatus::Invalid(_)));
+        assert_eq!(summary.invalid, 1);
+        assert!(batch_rename(std::slice::from_ref(&a), &spec).is_err());
+        assert!(a.exists());
+        let (previews, summary) =
+            analyze_batch_rename(std::slice::from_ref(&a), &RenameSpec::default());
+        assert_eq!(previews[0].status, RenameStatus::Unchanged);
+        assert_eq!(summary.unchanged, 1);
+        assert!(!summary.can_apply());
     }
 }
