@@ -43,10 +43,16 @@ self-contained executable, no telemetry, no ads, no account.
 ## Status — read this before downloading
 
 Pre-release **0.2.0** (packaging prep; latest published release
-is 0.1.3 — see `docs/releases/v0.2.0-draft-notes.md`). **620 tests green**, ~120k lines of Rust
-across 8 workspace crates plus 10 direct audited pure-Rust crypto
-crates (56 with transitive deps, all pinned and CI-allowlisted),
-developed spec-first
+is 0.1.3 — see `docs/releases/v0.2.0-draft-notes.md`).
+**2,193 tests green**, ~471k lines of Rust across
+**49 workspace crates** — the explorer and its engine, the Crabby
+suite apps, the shell layer, and the agent API (the quarantined
+`crates/tls-rustls` prototype is excluded from the workspace) —
+plus 10 direct audited pure-Rust crypto crates (56 external crates
+with transitive deps, all pinned and CI-allowlisted), and
+**425 screenshots** in [`screenshots/`](screenshots/README.md)
+organized by OS function. Counts measured on `main` 2026-12-16 and
+will drift as the suite grows; developed spec-first
 (`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
 
 | Platform | State |
@@ -106,19 +112,45 @@ Full catalogue: `docs/spec/FEATURES.md`.
 
 ## Vision
 
-CrabbyFiles is phase one. Rust compiles to native machine code with
-no runtime, so the same stack — own UI engine, renderer, text,
-platform layer — can grow into a **Crabby suite** (task manager,
-terminal, editor, viewer), then a **shell layer** (launcher, dock,
-notifications) that is identical on Windows, Linux, and Mac, then
-**distro packaging and a spin**, and in the long term a polished
-pure-Rust desktop that can sit on a Rust kernel (Redox) or a
-Rust-heavy Linux. We are not the first pure-Rust OS — Redox has built
-that since 2015, and Rust is now a permanent part of the Linux
-kernel — and we won't claim otherwise. The lane we are earning is
-the desktop ecosystem real users choose, built on reputation:
-shipping, honest disclosure, and collaboration with the Rust GUI
-community (`docs/ECOSYSTEM.md`).
+CrabbyFiles is phase one, and the later phases are no longer only
+a plan. Rust compiles to native machine code with no runtime, so
+the same stack — own UI engine, renderer, text, platform layer —
+now also carries, in this repository:
+
+- a **Crabby suite** of standalone apps on the same engine
+  (terminal, task manager, text editor, image viewer, PDF, mail,
+  browser, media, calendar, notes, archive, backup, store, and
+  system tools such as device/disk/event/service managers,
+  firewall, and security center);
+- a **shell layer** (taskbar/dock, launcher and customizable
+  Start, notifications, quick settings, search overlay, widgets,
+  window management, lock/login previews) plus Settings/Control
+  Panel surfaces, aimed at being identical on Windows, Linux,
+  and Mac;
+- an **agent-native semantic API** — a deny-by-default action
+  registry (291 actions at last count) with host-owned sessions,
+  single-use confirmation tokens, audit, and undo
+  (`docs/AGENT_API.md`, `docs/AGENT_API_MATRIX.md`);
+- **distro packaging and a spin prototype** (Debian live ISO,
+  dry-run installer prototype; `docs/DISTRO.md`) and
+  compatibility planning for Proton/Wine and seamless VMs
+  (`crates/crabby-compat`, dry-run plans today);
+- in the long term, a polished pure-Rust desktop that can sit on
+  a Rust kernel (Redox) or a Rust-heavy Linux; kernel work here
+  is quarantined research, not a shipped OS.
+
+The full vision is itemized as a planning checklist of
+**296 components / 53,280 sub-tasks** — that is the denominator
+we measure scope against, not a completion claim. Honestly:
+much of the suite/shell surface is VM- and screenshot-verified
+rather than proven as a daily driver on real hardware, and the
+explorer remains the flagship. We are not the first pure-Rust
+OS — Redox has built that since 2015, and Rust is now a
+permanent part of the Linux kernel — and we won't claim
+otherwise. The lane we are earning is the desktop ecosystem
+real users choose, built on reputation: shipping, honest
+disclosure, and collaboration with the Rust GUI community
+(`docs/ECOSYSTEM.md`).
 
 Dependency policy follows that goal: **pure Rust only, own engine,
 audited pure-Rust crates for security-critical code, no C, no UI
@@ -184,7 +216,9 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/ECOSYSTEM.md` — Rust GUI collaborators and principles
 - `docs/spec/BLUEPRINT.md` — full product blueprint
 - `docs/spec/FEATURES.md` — researched feature catalogue
-- `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status
+- `docs/ARCHITECTURE.md` — crate map (49 workspace crates), dependency policy, honest status
+- `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
+- `screenshots/README.md` — 425 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
