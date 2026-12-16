@@ -94,6 +94,12 @@ pub struct RarEntry {
 }
 
 impl RarEntry {
+    /// Stored data CRC-32 from the header, when present (listing
+    /// depth: shown in archive managers, verified on read).
+    pub fn crc32(&self) -> Option<u32> {
+        self.data_crc32
+    }
+
     /// True when [`read_rar_entry`] can return this entry's bytes.
     pub fn is_stored(&self) -> bool {
         self.method == 0 && !self.encrypted && !self.split && self.link_target.is_none()

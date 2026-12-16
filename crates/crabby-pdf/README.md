@@ -65,7 +65,8 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
   and text inside Form XObjects (`Do`) is not extracted yet.
   Search hits jump to the page; on-page match rectangles need
   glyph positions the render crate does not expose yet.
-- Annotations live in the sidecar; the PDF itself is not rewritten
+- Annotations live in the sidecar while editing; Bake writes a
+  new annotated copy, the original PDF is never rewritten in place
   yet (model is shaped for baking real `/Annots` later).
 - Print is a validated setup model; OS spooler output (GDI/CUPS/
   macOS) is a later platform slice.
@@ -94,3 +95,15 @@ written — the only write is the host-configured annotation
 sidecar, saved atomically. Library facade only, not a network
 endpoint/MCP server, until a suite agent bus with caller
 authentication exists.
+
+## Annotation editing + bake-in
+
+Highlights/notes support move, recolor, quote edit, duplicate and
+snapshot undo/redo (`EditHistory`). **Bake** (toolbar / Ctrl+B)
+writes annotations into `<name>.annotated.pdf` as real
+`/Highlight` + `/Text` /Annots via a PDF incremental update
+(original bytes preserved as a prefix, never overwritten).
+Existing /Annots from other tools import back into the editable
+model; `BakeMode::ReplaceExisting` makes that a true edit
+round-trip. Encrypted PDFs and object-stream page dicts are
+refused loudly. See `src/bake.rs`.

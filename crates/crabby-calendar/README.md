@@ -55,7 +55,12 @@ missing file starts a fresh store with one Personal calendar).
 
 - Demo and `--ics` sessions are in-memory only (use `--store` to
   persist, `--export-ics` to export); importing ICS *into* a store
-  is not wired yet. No CalDAV/Google sync, no invitations
+  is not wired yet. CalDAV: the protocol layer (`src/caldav.rs`:
+  discovery, calendar-query/sync-collection/multiget REPORTs,
+  conditional PUT/DELETE, multistatus parsing, sync planner with
+  conflict detection) is implemented and unit-tested; the HTTPS
+  transport + credential vault wiring is the host's next step, so
+  no live server sync is claimed yet. No Google sync, no invitations
   sending, no OS notifications for reminders (they are computed and
   listed in the sidebar), no tz database, no event editing beyond
   create/delete-series, week start fixed to Monday in the GUI

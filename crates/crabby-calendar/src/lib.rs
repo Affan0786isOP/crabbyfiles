@@ -1,6 +1,7 @@
 //! Crabby Calendar core: event model, recurrence expansion,
 //! month/week/day/agenda view models, reminders, multiple coloured
-//! calendars, search, ICS import/export, local persistence
+//! calendars, search, ICS import/export, CalDAV protocol +
+//! sync planner (`caldav`, transport supplied by host), local persistence
 //! (`persist`: atomic, lossless store file), and a semantic agent
 //! facade (`agent`: permissions, confirmation, audit).
 //!
@@ -14,6 +15,7 @@
 //! lands (see [`datetime::TimeZone`]).
 
 pub mod agent;
+pub mod caldav;
 pub mod datetime;
 pub mod demo;
 pub mod ics;
@@ -25,6 +27,11 @@ pub mod views;
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     EventSummary,
+};
+pub use caldav::{
+    calendar_list_request, calendar_multiget_request, calendar_query_request, classify_status,
+    parse_multistatus, plan_sync, CalDavRequest, LocalState, MultiStatus, RemoteResource,
+    ResponseClass, ServerUrl, SyncAction,
 };
 pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use ics::{parse_ics, write_ics, IcsError, IcsImport};
