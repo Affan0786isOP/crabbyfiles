@@ -71,7 +71,8 @@ impl App {
         let mut status: String;
         if demo {
             seed_demo(&mut center, DEMO_NOW_UNIX);
-            status = "Demo data: seeded notifications. Linux D-Bus wired opt-in - see Platform.".into();
+            status =
+                "Demo data: seeded notifications. Linux D-Bus wired opt-in - see Platform.".into();
         } else if let Some(path) = &store_path {
             match crabby_notifications::load(path) {
                 Ok(loaded) => {
