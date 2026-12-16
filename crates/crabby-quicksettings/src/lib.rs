@@ -21,6 +21,7 @@
 
 pub mod agent;
 pub mod model;
+pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod tray;
@@ -30,6 +31,9 @@ pub use model::{
     add_months, civil_from_unix, days_in_month, month_grid, weekday, Battery, CalCell, Change,
     Civil, MutationPlan, PowerProfile, QuickState, Slider, Toggle, MONTHS, WEEKDAYS,
     WEEKDAYS_SHORT,
+};
+pub use persist::{
+    deserialize as deserialize_state, load_state, save_state, serialize as serialize_state,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};

@@ -10,6 +10,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::ranking::{
+    acronym, frecency_boost, frecency_score, fuzzy_subsequence_score, within_one_edit,
+};
+
 /// Where an app entry came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppSource {
@@ -683,6 +687,58 @@ impl Registry {
         rows.into_iter().take(limit).map(|(a, _)| a).collect()
     }
 
+    /// Suggested apps for the Home / Recommended section: frecency
+    /// order (frequency x recency, 14-day half-life) rather than raw
+    /// count, so last year's daily driver fades and this week's
+    /// picks surface. Pinned apps are excluded (they already have
+    /// their own section); never-launched apps are not suggested.
+    pub fn suggested(&self, limit: usize, now_unix: i64) -> Vec<&AppEntry> {
+        let mut rows: Vec<(f64, &AppEntry)> = self
+            .usage
+            .iter()
+            .filter(|(id, u)| u.launches > 0 && !self.is_pinned(id))
+            .filter_map(|(id, u)| self.get(id).map(|a| (frecency_score(u, now_unix), a)))
+            .filter(|(score, _)| *score > 0.0)
+            .collect();
+        rows.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+        });
+        rows.into_iter().take(limit).map(|(_, a)| a).collect()
+    }
+
+    /// Move a pinned app by `delta` slots (negative = earlier),
+    /// clamped to the pin list. Returns true when the order changed.
+    /// This is the model behind drag-to-reorder / keyboard reorder
+    /// in the pinned grid; the new order persists via LauncherPrefs.
+    pub fn move_pin(&mut self, id: &str, delta: i32) -> bool {
+        let Some(pos) = self.pinned.iter().position(|p| p == id) else {
+            return false;
+        };
+        let target = (pos as i32 + delta).clamp(0, self.pinned.len() as i32 - 1) as usize;
+        if target == pos {
+            return false;
+        }
+        let item = self.pinned.remove(pos);
+        self.pinned.insert(target, item);
+        true
+    }
+
+    /// Drop usage history older than `max_age_secs` (and zero-launch
+    /// rows), returning how many rows were pruned. Keeps the prefs
+    /// file and the Suggested section from accumulating apps the
+    /// user stopped opening long ago. Pinned apps keep their usage.
+    pub fn prune_usage(&mut self, now_unix: i64, max_age_secs: i64) -> usize {
+        let before = self.usage.len();
+        let pinned = self.pinned.clone();
+        self.usage.retain(|id, u| {
+            pinned.iter().any(|p| p == id)
+                || (u.launches > 0 && now_unix - u.last_launched_unix <= max_age_secs)
+        });
+        before - self.usage.len()
+    }
+
     /// All apps in one category, alphabetical.
     pub fn by_category(&self, category: Category) -> Vec<&AppEntry> {
         let mut rows: Vec<&AppEntry> = self
@@ -724,6 +780,22 @@ impl Registry {
     /// Empty query returns everything in the category (or all),
     /// alphabetical.
     pub fn search(&self, query: &str, category: Option<Category>) -> Vec<&AppEntry> {
+        self.search_at(query, category, crate::now_unix())
+    }
+
+    /// [`Registry::search`] with an explicit clock, so ranking
+    /// (frecency boost) is deterministic in tests and demo renders.
+    /// Text tiers, best first: exact name, name prefix, word prefix,
+    /// acronym, name substring, keyword prefix, keyword/program
+    /// substring, description/category, then the fuzzy fallback
+    /// (subsequence or one-edit typo) which can never outrank a
+    /// real text match for the same token.
+    pub fn search_at(
+        &self,
+        query: &str,
+        category: Option<Category>,
+        now_unix: i64,
+    ) -> Vec<&AppEntry> {
         let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
         let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
         for app in &self.apps {
@@ -756,8 +828,17 @@ impl Registry {
                     35
                 } else if keys.contains(tok.as_str()) || prog.contains(tok.as_str()) {
                     25
+                } else if acronym(&app.name).starts_with(tok.as_str()) && tok.len() >= 2 {
+                    55
                 } else if desc.contains(tok.as_str()) || cat.contains(tok.as_str()) {
                     15
+                } else if let Some(f) = fuzzy_subsequence_score(tok, &name) {
+                    // Fuzzy fallback tier: capped below every real
+                    // text tier above (min 15) so sloppy matches
+                    // fill an otherwise-empty grid, never hijack it.
+                    (f / 4).clamp(2, 12)
+                } else if name.split_whitespace().any(|w| within_one_edit(tok, w)) {
+                    10
                 } else {
                     matched_all = false;
                     break;
@@ -770,7 +851,9 @@ impl Registry {
                     score += 5;
                 }
                 if let Some(u) = self.usage.get(&app.id) {
-                    score += (u.launches.min(10)) as i32;
+                    // Frecency, not raw count: recent use floats an
+                    // app over near-ties; ancient heavy use fades.
+                    score += frecency_boost(u, now_unix);
                 }
                 scored.push((score, app));
             }
@@ -1003,5 +1086,74 @@ mod tests {
         }
         assert_eq!(IconGlyph::from_name("lock"), IconGlyph::Lock);
         assert_eq!(IconGlyph::from_name("login"), IconGlyph::Login);
+    }
+    #[test]
+    fn fuzzy_acronym_and_typo_search_fallbacks() {
+        let reg = Registry::with_suite();
+        let now = 1_800_000_000;
+        // Acronym: "tm" -> Task Manager, "dm" -> Disk Management.
+        assert_eq!(reg.search_at("tm", None, now)[0].id, "suite:task-manager");
+        // "dm" is genuinely ambiguous (Device/Disk Management):
+        // both acronym hits lead, alphabetical tie-break.
+        let dm = reg.search_at("dm", None, now);
+        assert_eq!(dm[0].id, "suite:device-manager");
+        assert_eq!(dm[1].id, "suite:disk-management");
+        // Fuzzy subsequence fills an otherwise-empty grid.
+        let hits = reg.search_at("tskmgr", None, now);
+        assert_eq!(hits[0].id, "suite:task-manager");
+        // One-edit typo still finds Clock, but a real prefix match
+        // for another query is never displaced by fuzzy noise.
+        assert_eq!(reg.search_at("clok", None, now)[0].id, "suite:clock");
+        assert_eq!(reg.search_at("cal", None, now)[0].id, "suite:calendar");
+        // Genuine nonsense still returns nothing.
+        assert!(reg.search_at("zzzzqq", None, now).is_empty());
+    }
+
+    #[test]
+    fn suggested_uses_frecency_and_excludes_pinned() {
+        let mut reg = Registry::with_suite();
+        let now = 1_800_000_000;
+        let day = 86_400;
+        // Ancient heavy use vs recent light use.
+        for _ in 0..50 {
+            reg.record_launch("suite:paint", now - 200 * day);
+        }
+        reg.record_launch("suite:clock", now - day);
+        reg.record_launch("suite:clock", now - day);
+        // Pinned + heavily used: excluded from Suggested.
+        for _ in 0..20 {
+            reg.record_launch("suite:files", now);
+        }
+        let sug: Vec<&str> = reg
+            .suggested(10, now)
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(sug.first(), Some(&"suite:clock"), "{sug:?}");
+        assert!(!sug.contains(&"suite:files"), "pinned excluded: {sug:?}");
+        assert!(reg.suggested(0, now).is_empty());
+    }
+
+    #[test]
+    fn move_pin_and_prune_usage() {
+        let mut reg = Registry::with_suite();
+        let first = reg.pinned[0].clone();
+        assert!(reg.move_pin(&first, 2));
+        assert_eq!(reg.pinned[2], first);
+        assert!(!reg.move_pin(&first, 0));
+        assert!(!reg.move_pin("suite:nope", 1));
+        // Clamp at the end.
+        assert!(reg.move_pin(&first, 999));
+        assert_eq!(reg.pinned.last().unwrap(), &first);
+
+        let now = 1_800_000_000;
+        reg.record_launch("suite:paint", now - 400 * 86_400);
+        reg.record_launch("suite:notes", now - 86_400);
+        let pinned_id = reg.pinned[0].clone();
+        reg.record_launch(&pinned_id, now - 400 * 86_400);
+        let pruned = reg.prune_usage(now, 180 * 86_400);
+        assert_eq!(pruned, 1, "only the stale unpinned row goes");
+        assert!(reg.usage.contains_key("suite:notes"));
+        assert!(reg.usage.contains_key(&pinned_id), "pinned usage kept");
     }
 }
