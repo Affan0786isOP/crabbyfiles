@@ -93,8 +93,8 @@ pub use entry::{
     Place, SortKey,
 };
 pub use index::{
-    CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, SearchHit, UpdateStats,
-    DEFAULT_MAX_CONTENT_DOCS, DEFAULT_MAX_CONTENT_EXCERPT_BYTES, DEFAULT_MAX_ENTRIES,
+    CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
+    UpdateStats, DEFAULT_MAX_CONTENT_DOCS, DEFAULT_MAX_CONTENT_EXCERPT_BYTES, DEFAULT_MAX_ENTRIES,
     INDEX_MEMORY_BUDGET_BYTES,
 };
 pub use loader::{spawn_loader, LoadEvent, LoadRequest, LoadResult, Loader, LOAD_BATCH_SIZE};

@@ -6,7 +6,10 @@
 //! - `ext:pdf` / `ext:pdf;docx` extension filter
 //! - `size:>1mb`, `size:10kb..50mb`, `size:<=500` size filter
 //! - `dm:today`, `dm:yesterday`, `dm:>2026-01-01`, `dm:2026-01-01..2026-02-01`
-//! - `folder:` / `file:` kind filter, `empty:` empty files/folders marker
+//!   (`modified:` is an alias; `modified:week`, `modified:month` and
+//!   `modified:7d` / `modified:>30d` are relative windows)
+//! - `path:downloads` full-path substring, `name:report` name substring
+//! - `folder:` / `file:` / `kind:file|folder` kind filter, `empty:` marker
 //! - `!draft` exclude term, `a|b` OR within one term
 //! - `\downloads` (contains a path separator) matches against full path
 //! - `content:word`, `content:"exact phrase"` full-text content match
@@ -134,6 +137,9 @@ enum Term {
     /// (one token = plain word search). Evaluated by the content
     /// index, not by name matching.
     Content(Vec<String>),
+    /// A recognised operator with an invalid value: matches
+    /// nothing rather than silently widening the query.
+    Never,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -217,7 +223,35 @@ fn parse_date_filter(s: &str) -> Option<DateFilter> {
     match s {
         "today" => return Some(DateFilter::On(today)),
         "yesterday" => return Some(DateFilter::On(yesterday)),
+        // Relative windows: modified within the last N days,
+        // today included.
+        "week" => {
+            return Some(DateFilter::Range(
+                format_date_utc(now_unix() - 6 * 86_400),
+                today,
+            ))
+        }
+        "month" => {
+            return Some(DateFilter::Range(
+                format_date_utc(now_unix() - 29 * 86_400),
+                today,
+            ))
+        }
         _ => {}
+    }
+    // `7d` = within 7 days, `>30d` = older than 30 days,
+    // `<7d` = within 7 days (same as bare `7d`).
+    if let Some(days) = s
+        .strip_suffix('d')
+        .and_then(|v| v.trim_start_matches(['>', '<']).parse::<i64>().ok())
+        .filter(|d| (0..=36_500).contains(d))
+    {
+        let cutoff = format_date_utc(now_unix() - days * 86_400);
+        return Some(if s.starts_with('>') {
+            DateFilter::Before(cutoff)
+        } else {
+            DateFilter::Range(cutoff, today)
+        });
     }
     if let Some((lo, hi)) = s.split_once("..") {
         if is_date(lo) && is_date(hi) {
@@ -285,10 +319,38 @@ fn parse_term(raw: &str) -> Option<Term> {
             return Some(Term::Size(filter));
         }
     }
-    if let Some(dm) = lower.strip_prefix("dm:") {
+    if let Some(dm) = lower
+        .strip_prefix("dm:")
+        .or_else(|| lower.strip_prefix("modified:"))
+    {
         if let Some(filter) = parse_date_filter(dm) {
             return Some(Term::Modified(filter));
         }
+    }
+    if let Some(path) = lower.strip_prefix("path:") {
+        let path = path.trim_matches('"').replace('\\', "/");
+        if !path.is_empty() {
+            return Some(Term::PathSubstring(path));
+        }
+        return None;
+    }
+    if let Some(name) = lower.strip_prefix("name:") {
+        let name = name.trim_matches('"');
+        if name.is_empty() {
+            return None;
+        }
+        return Some(if name.contains('*') || name.contains('?') {
+            Term::Wildcard(name.to_string())
+        } else {
+            Term::Substring(name.to_string())
+        });
+    }
+    if let Some(kind) = lower.strip_prefix("kind:") {
+        return match kind {
+            "file" | "files" => Some(Term::FilesOnly),
+            "folder" | "folders" | "dir" | "directory" => Some(Term::FoldersOnly),
+            _ => Some(Term::Never),
+        };
     }
     match lower.as_str() {
         "folder:" | "folders:" => return Some(Term::FoldersOnly),
@@ -420,6 +482,7 @@ impl Term {
             // contents by the caller (inverted index or on-demand
             // read), never against the name.
             Term::Content(_) => true,
+            Term::Never => false,
         }
     }
 }
@@ -439,6 +502,28 @@ impl Query {
 
     /// The `content:` phrases in this query (token sequences, AND
     /// semantics). Empty when the query has no content terms.
+    /// Plain name terms (substring/wildcard, incl. `name:`), for
+    /// relevance ranking. Operator/content terms are filters and
+    /// are not returned.
+    pub(crate) fn name_terms(&self) -> Vec<&str> {
+        self.terms
+            .iter()
+            .filter_map(|t| match t {
+                Term::Substring(s) | Term::Wildcard(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// True when any term is an operator filter (`ext:`, `size:`,
+    /// `modified:`/`dm:`, `path:`, `kind:`, `content:`, ...)
+    /// rather than a plain name term.
+    pub fn has_operators(&self) -> bool {
+        self.terms
+            .iter()
+            .any(|t| !matches!(t, Term::Substring(_) | Term::Wildcard(_)))
+    }
+
     pub fn content_phrases(&self) -> Vec<&[String]> {
         self.terms
             .iter()
@@ -939,5 +1024,28 @@ mod tests {
         assert_eq!(parse_size_value("1.5mb"), Some(1_572_864));
         assert_eq!(parse_size_value("2gb"), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(parse_size_value("bogus"), None);
+    }
+    #[test]
+    fn operator_aliases_path_name_kind_modified() {
+        let (_dir, index) = sample_index();
+        assert_eq!(
+            names(index.search("path:downloads kind:file")),
+            ["report-2026.pdf", "report-draft.pdf"]
+        );
+        assert_eq!(names(index.search("name:cat")), ["cat.jpg"]);
+        assert_eq!(names(index.search("name:*.png")), ["dog.png"]);
+        assert!(names(index.search("kind:folder")).contains(&"empty-folder".to_string()));
+        assert!(index.search("kind:bogus").is_empty());
+        // Relative modified windows: files were just created.
+        assert!(!index.search("modified:today kind:file").is_empty());
+        assert!(!index.search("modified:week kind:file").is_empty());
+        assert!(!index.search("modified:7d kind:file").is_empty());
+        assert!(!index.search("modified:<7d kind:file").is_empty());
+        assert!(index.search("modified:>7d kind:file").is_empty());
+        assert!(index.search("dm:>3650d").is_empty());
+        let q = parse_query("report ext:pdf modified:week");
+        assert!(q.has_operators());
+        assert_eq!(q.name_terms(), ["report"]);
+        assert!(!parse_query("report").has_operators());
     }
 }

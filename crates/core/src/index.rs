@@ -742,6 +742,68 @@ pub struct SearchHit<'a> {
     pub snippet: Option<Snippet>,
 }
 
+/// A relevance-ranked search result with its score breakdown,
+/// so callers can explain ordering instead of treating it as
+/// magic. Scores are comparable only within one query.
+#[derive(Debug, Clone)]
+pub struct RankedHit<'a> {
+    pub entry: &'a IndexedEntry,
+    pub snippet: Option<Snippet>,
+    /// Total relevance score (higher is better).
+    pub score: i64,
+    /// Name-match component (exact/prefix/boundary/substring).
+    pub name_score: i64,
+    /// Content-occurrence component (0 without `content:`).
+    pub content_score: i64,
+    /// Recency component from mtime (decays over ~2 weeks).
+    pub recency_score: i64,
+    /// Raw content phrase occurrences (0 without `content:`).
+    pub content_occurrences: usize,
+}
+
+/// Name relevance for one plain term against a lowercased name.
+/// Exact (with or without extension) > prefix > word-boundary
+/// substring > substring > wildcard; shorter names win ties.
+fn name_term_score(term: &str, name_lower: &str) -> i64 {
+    if term.contains('*') || term.contains('?') {
+        return 150;
+    }
+    let stem = name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name_lower);
+    let base = if name_lower == term || stem == term {
+        500
+    } else if name_lower.starts_with(term) {
+        350
+    } else if let Some(pos) = name_lower.find(term) {
+        let boundary = name_lower[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_alphanumeric());
+        if boundary {
+            250
+        } else {
+            180
+        }
+    } else {
+        0
+    };
+    if base == 0 {
+        0
+    } else {
+        base - (name_lower.len().saturating_sub(term.len()).min(60)) as i64
+    }
+}
+
+fn recency_score(modified_unix: i64, now_unix: i64) -> i64 {
+    if modified_unix <= 0 {
+        return 0;
+    }
+    let age_days = ((now_unix - modified_unix).max(0) as f64) / 86_400.0;
+    (120.0 / (1.0 + age_days / 14.0)) as i64
+}
+
 /// A persistent, queryable index over one or more roots.
 /// Entries are kept sorted by path.
 #[derive(Debug, Clone, Default)]
@@ -1053,6 +1115,104 @@ impl FileIndex {
             })
             .collect();
         (hits, total)
+    }
+
+    /// Relevance-ranked search: name match quality, content
+    /// occurrences and mtime recency combined, with the score
+    /// breakdown per hit. Operator terms (`ext:`, `size:`,
+    /// `modified:`, `path:`, `kind:`, `content:`) filter as in
+    /// [`FileIndex::search`]; plain terms must substring/wildcard
+    /// match the name (fuzzy subsequence is the overlay's job).
+    /// Pure-operator queries rank by recency. Ties break by
+    /// natural name order, then path, so ordering is stable.
+    pub fn search_ranked_limit(
+        &self,
+        query_text: &str,
+        limit: usize,
+        now_unix: i64,
+    ) -> (Vec<RankedHit<'_>>, usize) {
+        let query = parse_query(query_text);
+        let phrases = query.content_phrases();
+        let name_terms = query.name_terms();
+        let content_scores: Option<HashMap<u32, usize>> = if phrases.is_empty() {
+            None
+        } else {
+            Some(self.content_match_scores(&phrases))
+        };
+        let mut scored: Vec<(u32, &IndexedEntry, i64, i64, i64, usize)> = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let name = e.name();
+            let extension = e.extension();
+            if !query.matches_fields(&MatchFields {
+                name: &name,
+                path: &e.path,
+                is_dir: e.is_dir(),
+                size: e.size,
+                modified_unix: e.modified_unix,
+                extension: &extension,
+            }) {
+                continue;
+            }
+            let occurrences = match &content_scores {
+                None => 0,
+                Some(scores) => match scores.get(&(i as u32)) {
+                    Some(&n) => n,
+                    None => continue,
+                },
+            };
+            let name_lower = name.to_ascii_lowercase();
+            let name_score: i64 = if name_terms.is_empty() {
+                100 // pure-operator query: recency decides
+            } else {
+                name_terms
+                    .iter()
+                    .map(|t| name_term_score(t, &name_lower))
+                    .sum()
+            };
+            let content_score = ((occurrences as i64) * 30).min(240);
+            let recency = recency_score(e.modified_unix, now_unix);
+            let mut total = name_score + content_score + recency;
+            if e.is_hidden() {
+                total -= 40;
+            }
+            if e.is_dir() {
+                total += 5;
+            }
+            scored.push((i as u32, e, total, name_score, recency, occurrences));
+        }
+        let total_matches = scored.len();
+        let by_rank = |a: &(u32, &IndexedEntry, i64, i64, i64, usize),
+                       b: &(u32, &IndexedEntry, i64, i64, i64, usize)| {
+            b.2.cmp(&a.2)
+                .then_with(|| natural_cmp(&a.1.name(), &b.1.name()))
+                .then_with(|| a.1.path.cmp(&b.1.path))
+        };
+        if limit > 0 && limit < scored.len() {
+            scored.select_nth_unstable_by(limit, by_rank);
+            scored.truncate(limit);
+        }
+        scored.sort_by(by_rank);
+        scored.truncate(limit);
+        let hits = scored
+            .into_iter()
+            .enumerate()
+            .map(
+                |(i, (entry_idx, entry, score, name_score, recency, occurrences))| RankedHit {
+                    entry,
+                    snippet: if phrases.is_empty() {
+                        None
+                    } else {
+                        self.snippet_for(entry_idx, &entry.path, &phrases, i < 60)
+                    },
+                    score,
+                    name_score,
+                    content_score: ((occurrences as i64) * 30).min(240),
+                    recency_score: recency,
+                    content_occurrences: occurrences,
+                },
+            )
+            .collect();
+        (hits, total_matches)
     }
 
     /// Entries matching every phrase, with total occurrence count.
@@ -2167,6 +2327,52 @@ mod tests {
         let (limited, total) = index.search_limit("ext:pdf;jpg;png;txt", 2);
         assert_eq!(limited.len(), 2);
         assert_eq!(total, 5);
+    }
+
+    #[test]
+    fn ranked_search_name_content_recency() {
+        let dir = TempDir::new("index-ranked");
+        dir.write("report.pdf", b"x");
+        dir.write("report-2026.pdf", b"x");
+        dir.write("quarterly-report.pdf", b"x");
+        dir.write("myreport.pdf", b"x");
+        dir.write("many.txt", b"fox fox fox fox");
+        dir.write("one.txt", b"a fox here");
+        let (index, _) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let now = crate::entry::now_unix();
+        let (hits, total) = index.search_ranked_limit("report", 10, now);
+        assert_eq!(total, 4);
+        let order: Vec<String> = hits.iter().map(|h| h.entry.name().into_owned()).collect();
+        // Exact stem > prefix > word-boundary > bare substring.
+        assert_eq!(
+            order,
+            [
+                "report.pdf",
+                "report-2026.pdf",
+                "quarterly-report.pdf",
+                "myreport.pdf"
+            ]
+        );
+        assert!(hits[0].name_score > hits[1].name_score);
+        assert!(hits.iter().all(|h| h.recency_score > 0));
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+        // Limit keeps the best, total still counts all.
+        let (top, total) = index.search_ranked_limit("report", 2, now);
+        assert_eq!((top.len(), total), (2, 4));
+        assert_eq!(&*top[0].entry.name(), "report.pdf");
+        // Content occurrences rank, snippet present.
+        let (hits, _) = index.search_ranked_limit("content:fox", 10, now);
+        assert_eq!(&*hits[0].entry.name(), "many.txt");
+        assert_eq!(hits[0].content_occurrences, 4);
+        assert!(hits[0].content_score > hits[1].content_score);
+        assert!(hits[0].snippet.is_some());
+        // Pure-operator query still returns ranked, explained hits.
+        let (hits, total) = index.search_ranked_limit("ext:pdf modified:week kind:file", 10, now);
+        assert_eq!(total, 4);
+        assert!(hits.iter().all(|h| h.name_score == 100));
+        // Old "now" far in future: recency decays toward zero.
+        let (hits, _) = index.search_ranked_limit("report", 1, now + 365 * 86_400);
+        assert!(hits[0].recency_score < 10);
     }
 
     #[test]
