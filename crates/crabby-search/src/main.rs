@@ -24,7 +24,8 @@ use std::time::Duration;
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
-    demo_history, demo_providers, encode_png_argb, live_providers, AgentApi, AgentPermissions,
+    demo_history, demo_providers, encode_png_argb, live_providers, live_providers_indexed,
+    AgentApi, AgentPermissions,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -66,6 +67,7 @@ impl App {
         kind: ThemeKind,
         demo: bool,
         scan_root: Option<PathBuf>,
+        index_cache: Option<Option<PathBuf>>,
         store_path: Option<PathBuf>,
         query: String,
         select: usize,
@@ -77,6 +79,16 @@ impl App {
         };
         let providers = if demo {
             demo_providers(now)
+        } else if let Some(cache) = index_cache {
+            match live_providers_indexed(scan_root.clone(), cache) {
+                Ok(providers) => providers,
+                Err(e) => {
+                    eprintln!(
+                        "crabby-search: file index failed ({e}); falling back to bounded scan"
+                    );
+                    live_providers(now, scan_root)
+                }
+            }
         } else {
             live_providers(now, scan_root)
         };
@@ -98,7 +110,7 @@ impl App {
         let status = if demo {
             "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
         } else {
-            "Files are a live bounded scan. Apps/settings/actions are catalogs until shell integration lands.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Apps/settings/actions are catalogs until shell integration lands.".into()
         };
         Self {
             kind,
@@ -956,6 +968,8 @@ struct Args {
     select: usize,
     store: Option<PathBuf>,
     scan_root: Option<PathBuf>,
+    index: bool,
+    index_cache: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -968,6 +982,8 @@ fn parse_args() -> Result<Args, String> {
         select: 0,
         store: None,
         scan_root: None,
+        index: false,
+        index_cache: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1001,6 +1017,10 @@ fn parse_args() -> Result<Args, String> {
             }
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--scan-root" => a.scan_root = Some(PathBuf::from(value(&mut it, "--scan-root")?)),
+            "--index" => a.index = true,
+            "--index-cache" => {
+                a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1013,6 +1033,7 @@ Crabby Search — Spotlight-like unified search overlay
 Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--query TEXT] [--select N]
                      [--store PATH] [--scan-root PATH]
+                     [--index | --index-cache PATH]
                      [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -1023,6 +1044,11 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
   --select <n>     Start with result n selected (screenshots)
   --store <path>   Persist recents/frequents history here
   --scan-root <p>  Live-scan this folder instead of home folders
+  --index          Use the CrabbyFiles file index (operator +
+                   content search: ext: size: modified: path:
+                   kind: content:) instead of the bounded scan
+  --index-cache <p> Like --index, persisted at <p> and
+                   incrementally updated on later runs
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_SEARCH_RENDER works too)
   --help           This text
@@ -1034,8 +1060,10 @@ quick-runs, Ctrl+Z undoes, Esc clears then closes.
 
 Honest limits: apps/settings/system actions are catalogs
 until Crabby Shell integration lands (Enter explains, never
-pretends); files are a bounded live scan of home folders;
-clipboard is demo-only until wired to Crabby Clipboard.
+pretends); files are a bounded live scan of home folders by
+default, or the persistent index with --index/--index-cache
+(synchronous at startup, capped, no watcher yet); clipboard
+is demo-only until wired to Crabby Clipboard.
 ";
 
 fn main() {
@@ -1070,10 +1098,20 @@ fn main() {
         args.query.clone()
     };
     let store = if demo { None } else { args.store.clone() };
+    let index_cache = if demo {
+        None
+    } else if let Some(cache) = args.index_cache.clone() {
+        Some(Some(cache))
+    } else if args.index {
+        Some(None)
+    } else {
+        None
+    };
     let mut app = App::new(
         kind,
         demo,
         args.scan_root.clone(),
+        index_cache,
         store,
         query,
         args.select,

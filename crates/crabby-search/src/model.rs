@@ -179,6 +179,12 @@ pub struct SearchItem {
     /// Clipboard items can be sensitive; agent reads mask them
     /// without the clipboard permission.
     pub sensitive: bool,
+    /// Provider-computed relevance for queries the generic
+    /// fuzzy scorer cannot judge (file operators like
+    /// `ext:pdf modified:week`, `content:fox`). When set, the
+    /// engine trusts it instead of requiring every query token
+    /// to fuzzy-match the title/keywords/subtitle.
+    pub rank_hint: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -534,7 +540,22 @@ impl Engine {
             }
         } else {
             for item in items {
-                if let Some((mut score, matched)) = score_item(&parsed.text, &item) {
+                let judged = match item.rank_hint {
+                    Some(hint) => {
+                        // Highlight plain title words when they
+                        // happen to match; operator tokens won't.
+                        let matched = parsed
+                            .text
+                            .split_whitespace()
+                            .filter(|t| !t.contains(':'))
+                            .filter_map(|t| fuzzy_score(t, &item.title))
+                            .flat_map(|(_, idx)| idx)
+                            .collect::<Vec<_>>();
+                        Some((item.category.weight() + hint, matched))
+                    }
+                    None => score_item(&parsed.text, &item),
+                };
+                if let Some((mut score, matched)) = judged {
                     score += self.history.boost(&item.id, now);
                     let (uses, last) = self
                         .history
