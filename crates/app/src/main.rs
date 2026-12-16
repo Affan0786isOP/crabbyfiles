@@ -4121,6 +4121,14 @@ fn describe_undo(action: &ops::UndoAction) -> String {
             "ops.undo_delete",
             &[("path", &original.display().to_string())],
         ),
+        ops::UndoAction::Chmod { path, from, to } => i18n::tf(
+            "ops.undo_chmod",
+            &[
+                ("path", &path.display().to_string()),
+                ("from", &format!("{from:04o}")),
+                ("to", &format!("{to:04o}")),
+            ],
+        ),
     }
 }
 

@@ -7,9 +7,13 @@
 //!   Hidden / Read-only attribute checkboxes.
 //! - Permissions: Unix owner/group names (parsed from /etc/passwd and
 //!   /etc/group), rwx checkboxes for owner/group/others plus
-//!   setuid/setgid/sticky, octal + symbolic mode, effective-access
-//!   summary via `access(2)`. On Windows: file-attribute checkboxes
-//!   applied with `SetFileAttributesW` (ACL editing is not built yet).
+//!   setuid/setgid/sticky, an editable octal mode field kept in sync
+//!   with the checkboxes, symbolic mode, effective-access summary via
+//!   `access(2)`. Apply goes through the core permissions API
+//!   (validated, read back, undoable); bits the kernel drops are
+//!   reported, never silently claimed. On Windows: file-attribute
+//!   checkboxes applied with `SetFileAttributesW` (ACL editing is
+//!   not built yet). Other platforms say so honestly.
 //! - Hashes: SHA-256 (core) and MD5 (streaming implementation below)
 //!   computed on a background thread with progress + cancel, copy
 //!   buttons, and a verify field that checks a pasted digest.
@@ -155,59 +159,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // Small pure helpers (unit-tested)
 // ---------------------------------------------------------------------------
-
-/// `rwxr-xr-x` style symbolic mode, with s/S/t/T for special bits.
-#[cfg(any(unix, test))]
-pub(crate) fn symbolic_mode(mode: u32, is_dir: bool) -> String {
-    let mut out = String::with_capacity(10);
-    out.push(if is_dir { 'd' } else { '-' });
-    let bits = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    for (i, (bit, ch)) in bits.iter().enumerate() {
-        let on = mode & bit != 0;
-        let ch = match i {
-            2 if mode & 0o4000 != 0 => {
-                if on {
-                    's'
-                } else {
-                    'S'
-                }
-            }
-            5 if mode & 0o2000 != 0 => {
-                if on {
-                    's'
-                } else {
-                    'S'
-                }
-            }
-            8 if mode & 0o1000 != 0 => {
-                if on {
-                    't'
-                } else {
-                    'T'
-                }
-            }
-            _ => {
-                if on {
-                    *ch
-                } else {
-                    '-'
-                }
-            }
-        };
-        out.push(ch);
-    }
-    out
-}
 
 /// Parse an /etc/passwd- or /etc/group-style file into id -> name.
 /// Lines are `name:passwd:id:...`; malformed lines are skipped.
@@ -429,8 +380,13 @@ pub(crate) struct PropertiesDlg {
     pub stats: Option<Stats>,
     pub stats_rx: Option<Receiver<Stats>>,
     /// Pending Unix mode (permissions + read-only checkbox share it).
+    /// `None` on non-Unix platforms, and on Unix when the mode could
+    /// not be read; the checkboxes are disabled then, not fake-live.
     pub mode: Option<u32>,
     pub orig_mode: Option<u32>,
+    /// Editable octal rendering of `mode`, synced both ways.
+    pub mode_field: TextField,
+    pub mode_field_focused: bool,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub owner_name: Option<String>,
@@ -482,6 +438,45 @@ impl PropertiesDlg {
         {
             let name = self.name_field.text().trim();
             name.starts_with('.') && name.len() > 1
+        }
+    }
+    /// Whether permission editing is actually available for this
+    /// item (a mode was read on a Unix platform).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn mode_editable(&self) -> bool {
+        cfg!(unix) && self.mode.is_some()
+    }
+    /// Rewrite the octal field from the pending mode.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn sync_mode_field(&mut self) {
+        let text = self.mode.map(|m| format!("{m:04o}")).unwrap_or_default();
+        if self.mode_field.text() != text {
+            self.mode_field.set_text(text);
+        }
+    }
+    /// Toggle one permission bit (checkbox / read-only) and keep
+    /// the octal field in sync. No-op when no mode was read.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn toggle_mode_bit(&mut self, bit: u32) {
+        if let Some(mode) = &mut self.mode {
+            *mode ^= bit & crabby_core::MODE_MASK;
+            self.sync_mode_field();
+        }
+    }
+    /// The octal field holds text that is not a valid mode. The
+    /// pending mode keeps its last valid value; Apply is blocked
+    /// until the field is fixed so a half-typed mode is never
+    /// silently applied as something else.
+    pub fn octal_error(&self) -> bool {
+        self.mode.is_some() && crabby_core::parse_octal_mode(self.mode_field.text()).is_err()
+    }
+    /// Fold the octal field text into the pending mode after an
+    /// edit. Invalid intermediate text leaves the mode untouched.
+    pub fn apply_mode_field_text(&mut self) {
+        if self.mode.is_some() {
+            if let Ok(mode) = crabby_core::parse_octal_mode(self.mode_field.text()) {
+                self.mode = Some(mode);
+            }
         }
     }
     pub fn read_only(&self) -> bool {
@@ -609,15 +604,28 @@ impl App {
         };
 
         #[cfg(unix)]
-        let (mode, uid, gid) = {
+        let (uid, gid) = {
             use std::os::unix::fs::MetadataExt;
             match perm_meta {
-                Some(m) => (Some(m.mode() & 0o7777), Some(m.uid()), Some(m.gid())),
-                None => (None, None, None),
+                Some(m) => (Some(m.uid()), Some(m.gid())),
+                None => (None, None),
             }
         };
         #[cfg(not(unix))]
-        let (mode, uid, gid): (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+        let (uid, gid): (Option<u32>, Option<u32>) = (None, None);
+        // Mode via the core API (follows symlinks, like chmod).
+        // Single items only: a multi-selection has no one mode, and
+        // an unreadable mode stays `None` so the tab can disable
+        // editing instead of showing a fake 0000.
+        let mode = if single {
+            crabby_core::unix_mode(&path).ok().flatten()
+        } else {
+            None
+        };
+        let mut mode_field = TextField::new(ui::WidgetId(42), "0755");
+        if let Some(m) = mode {
+            mode_field.set_text(format!("{m:04o}"));
+        }
 
         #[cfg(windows)]
         let win_attrs = {
@@ -687,6 +695,8 @@ impl App {
             stats_rx,
             mode,
             orig_mode: mode,
+            mode_field,
+            mode_field_focused: false,
             uid,
             gid,
             owner_name,
@@ -801,6 +811,10 @@ impl App {
         let Some(dlg) = &mut self.properties else {
             return;
         };
+        if dlg.octal_error() {
+            dlg.status = i18n::t("prop.octal_invalid");
+            return;
+        }
         if !dlg.dirty() {
             return;
         }
@@ -835,51 +849,80 @@ impl App {
                 }
             }
         }
-        let Some(dlg) = &mut self.properties else {
-            return;
-        };
-        #[cfg(unix)]
-        if dlg.mode_dirty() {
-            if let Some(mode) = dlg.mode {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(mode);
-                match std::fs::set_permissions(&dlg.path, perms) {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut chmod_undo: Option<ops::UndoAction> = None;
+        {
+            let Some(dlg) = &mut self.properties else {
+                return;
+            };
+            #[cfg(unix)]
+            if dlg.mode_dirty() {
+                if let (Some(requested), Some(previous)) = (dlg.mode, dlg.orig_mode) {
+                    match crabby_core::set_unix_mode(&dlg.path, requested) {
+                        Ok(actual) => {
+                            // The kernel may drop bits it will not
+                            // grant (e.g. setgid for a foreign
+                            // group). Report the mode that actually
+                            // stuck; never claim the requested one.
+                            dlg.mode = Some(actual);
+                            dlg.orig_mode = Some(actual);
+                            dlg.sync_mode_field();
+                            let (r, w, x) = effective_access(&dlg.path);
+                            dlg.can_read = r;
+                            dlg.can_write = w;
+                            dlg.can_execute = x;
+                            if actual != previous {
+                                chmod_undo = Some(ops::UndoAction::Chmod {
+                                    path: dlg.path.clone(),
+                                    from: previous,
+                                    to: actual,
+                                });
+                            }
+                            notes.push(if actual == requested {
+                                i18n::tf(
+                                    "prop.permissions_set",
+                                    &[("mode", &format!("{actual:04o}"))],
+                                )
+                            } else {
+                                i18n::tf(
+                                    "prop.permissions_partial",
+                                    &[
+                                        ("actual", &format!("{actual:04o}")),
+                                        ("requested", &format!("{requested:04o}")),
+                                    ],
+                                )
+                            });
+                        }
+                        Err(e) => {
+                            dlg.status =
+                                i18n::tf("prop.chmod_failed", &[("error", &e.to_string())]);
+                            return;
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if dlg.attrs_dirty() {
+                match set_windows_attrs(&dlg.path, dlg.win_attrs) {
                     Ok(()) => {
-                        dlg.orig_mode = dlg.mode;
-                        let (r, w, x) = effective_access(&dlg.path);
-                        dlg.can_read = r;
-                        dlg.can_write = w;
-                        dlg.can_execute = x;
-                        notes.push(i18n::tf(
-                            "prop.permissions_set",
-                            &[("mode", &format!("{mode:04o}"))],
-                        ));
+                        dlg.orig_win_attrs = dlg.win_attrs;
+                        notes.push(i18n::t("prop.attrs_updated"));
                     }
                     Err(e) => {
-                        dlg.status = i18n::tf("prop.chmod_failed", &[("error", &e.to_string())]);
+                        dlg.status = i18n::tf("prop.attrs_failed", &[("error", &e.to_string())]);
                         return;
                     }
                 }
             }
         }
-        #[cfg(windows)]
-        if dlg.attrs_dirty() {
-            match set_windows_attrs(&dlg.path, dlg.win_attrs) {
-                Ok(()) => {
-                    dlg.orig_win_attrs = dlg.win_attrs;
-                    notes.push(i18n::t("prop.attrs_updated"));
-                }
-                Err(e) => {
-                    dlg.status = i18n::tf("prop.attrs_failed", &[("error", &e.to_string())]);
-                    return;
-                }
-            }
+        if let Some(action) = chmod_undo {
+            self.undo_stack.push(action);
         }
         if let Some(dlg) = &mut self.properties {
             dlg.status = if notes.is_empty() {
                 i18n::t("prop.no_changes")
             } else {
-                notes.join(" · ")
+                notes.join(" \u{00b7} ")
             };
         }
         self.reload();
@@ -977,6 +1020,10 @@ fn prop_special_rect(r: Rect, i: usize) -> Rect {
         140.0,
         28.0,
     )
+}
+#[cfg(unix)]
+fn prop_octal_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 170.0, prop_content_top(r) + 290.0, 110.0, 36.0)
 }
 #[cfg(windows)]
 fn prop_win_attr_rect(r: Rect, i: usize) -> Rect {
@@ -1449,16 +1496,21 @@ impl App {
             dlg.hidden(),
             enabled,
         );
+        // Read-only is a mode bit on Unix: with no readable mode
+        // there is nothing to toggle, so show it disabled.
+        let read_only_enabled = enabled && (cfg!(windows) || dlg.mode.is_some());
         self.prop_checkbox(
             p,
             text,
             prop_attr_rect(dlg, r, 1),
             &i18n::t("prop.read_only"),
             dlg.read_only(),
-            enabled,
+            read_only_enabled,
         );
         let note = if !dlg.single() {
             i18n::t("prop.attr_note_multi")
+        } else if cfg!(unix) && dlg.mode.is_none() {
+            i18n::t("prop.mode_unavailable")
         } else if cfg!(windows) {
             i18n::t("prop.attr_note_win")
         } else {
@@ -1529,6 +1581,20 @@ impl App {
             };
             self.prop_kv(p, text, r, top + 60.0, &i18n::t("prop.you_can"), &access_v);
 
+            if dlg.mode.is_none() {
+                // No readable mode (missing target, dangling link,
+                // denied parent): say so instead of rendering a
+                // fake 0000 grid that cannot be applied.
+                text.draw(
+                    p,
+                    &text.fit(&i18n::t("prop.mode_unavailable"), 13.5, r.width() - 48.0),
+                    r.left() + 24.0,
+                    top + 124.0,
+                    13.5,
+                    t.text_muted,
+                );
+                return;
+            }
             let mode = dlg.mode.unwrap_or(0);
             for (col, label) in [
                 i18n::t("prop.read"),
@@ -1575,7 +1641,7 @@ impl App {
                         prop_perm_rect(r, row, col),
                         "",
                         mode & bit != 0,
-                        true,
+                        dlg.mode_editable(),
                     );
                 }
             }
@@ -1593,20 +1659,41 @@ impl App {
                     prop_special_rect(r, i),
                     label,
                     mode & bit != 0,
-                    true,
+                    dlg.mode_editable(),
                 );
             }
-            let mut mode_line = i18n::tf(
-                "prop.mode_line",
-                &[
-                    ("mode", &format!("{mode:04o}")),
-                    ("symbolic", &symbolic_mode(mode, dlg.is_dir)),
-                ],
+            text.draw(
+                p,
+                &i18n::t("prop.octal_mode"),
+                r.left() + 24.0,
+                top + 313.0,
+                13.5,
+                t.text,
             );
+            self.draw_field(
+                p,
+                text,
+                prop_octal_rect(r),
+                &dlg.mode_field,
+                dlg.mode_field_focused,
+            );
+            let mut mode_line = crabby_core::symbolic_mode(mode, dlg.is_dir);
             if dlg.mode_dirty() {
                 mode_line.push_str(&i18n::t("prop.mode_pending"));
             }
-            text.draw(p, &mode_line, r.left() + 24.0, top + 312.0, 13.5, t.text);
+            let (mode_line, mode_color) = if dlg.octal_error() {
+                (i18n::t("prop.octal_invalid"), t.danger)
+            } else {
+                (mode_line, t.text)
+            };
+            text.draw(
+                p,
+                &text.fit(&mode_line, 13.5, r.right() - (r.left() + 296.0) - 24.0),
+                r.left() + 296.0,
+                top + 313.0,
+                13.5,
+                mode_color,
+            );
             let mut note = String::new();
             if dlg.is_symlink {
                 note.push_str(&i18n::t("prop.link_perms_note"));
@@ -1911,6 +1998,7 @@ impl App {
             if prop_tab_rect(r, i).contains(pt) {
                 if let Some(dlg) = &mut self.properties {
                     dlg.tab = i;
+                    dlg.mode_field_focused = false;
                 }
                 return true;
             }
@@ -1952,9 +2040,7 @@ impl App {
                     }
                     #[cfg(not(windows))]
                     {
-                        if let Some(mode) = &mut dlg.mode {
-                            *mode ^= 0o200;
-                        }
+                        dlg.toggle_mode_bit(0o200);
                     }
                 }
             }
@@ -1962,19 +2048,19 @@ impl App {
                 if dlg.single() {
                     #[cfg(unix)]
                     {
-                        for row in 0..3 {
-                            for col in 0..3 {
-                                if prop_perm_rect(r, row, col).contains(pt) {
-                                    if let Some(mode) = &mut dlg.mode {
-                                        *mode ^= 0o400 >> (row * 3 + col);
+                        dlg.mode_field_focused =
+                            dlg.mode.is_some() && prop_octal_rect(r).contains(pt);
+                        if !dlg.mode_field_focused {
+                            for row in 0..3 {
+                                for col in 0..3 {
+                                    if prop_perm_rect(r, row, col).contains(pt) {
+                                        dlg.toggle_mode_bit(0o400 >> (row * 3 + col));
                                     }
                                 }
                             }
-                        }
-                        for (i, bit) in [0o4000u32, 0o2000, 0o1000].iter().enumerate() {
-                            if prop_special_rect(r, i).contains(pt) {
-                                if let Some(mode) = &mut dlg.mode {
-                                    *mode ^= bit;
+                            for (i, bit) in [0o4000u32, 0o2000, 0o1000].iter().enumerate() {
+                                if prop_special_rect(r, i).contains(pt) {
+                                    dlg.toggle_mode_bit(*bit);
                                 }
                             }
                         }
@@ -2022,7 +2108,16 @@ impl App {
         match key {
             Key::Escape => self.close_properties(),
             Key::Enter => {
-                if self.properties.as_ref().map(|d| d.dirty()).unwrap_or(false) {
+                if self
+                    .properties
+                    .as_ref()
+                    .map(|d| d.octal_error())
+                    .unwrap_or(false)
+                {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.status = i18n::t("prop.octal_invalid");
+                    }
+                } else if self.properties.as_ref().map(|d| d.dirty()).unwrap_or(false) {
                     self.apply_properties();
                 } else {
                     self.close_properties();
@@ -2049,6 +2144,10 @@ impl App {
                 if let Some(dlg) = &mut self.properties {
                     match dlg.tab {
                         0 if dlg.single() => Self::edit_field_key(&mut dlg.name_field, key, mods),
+                        1 if dlg.mode_field_focused => {
+                            Self::edit_field_key(&mut dlg.mode_field, key, mods);
+                            dlg.apply_mode_field_text();
+                        }
                         2 => Self::edit_field_key(&mut dlg.verify_field, key, mods),
                         3 => match key {
                             Key::Down => dlg.details_scroll += 30.0,
@@ -2069,6 +2168,10 @@ impl App {
         };
         match dlg.tab {
             0 if dlg.single() => dlg.name_field.insert(s),
+            1 if dlg.mode_field_focused => {
+                dlg.mode_field.insert(s);
+                dlg.apply_mode_field_text();
+            }
             2 => dlg.verify_field.insert(s),
             _ => {}
         }
@@ -2130,16 +2233,102 @@ mod tests {
         assert_eq!(md5_hex(&data), hex(&crabby_core::smb::md5(&data)));
     }
 
+    fn dlg_with_mode(mode: Option<u32>) -> PropertiesDlg {
+        let mut mode_field = TextField::new(ui::WidgetId(42), "0755");
+        if let Some(m) = mode {
+            mode_field.set_text(format!("{m:04o}"));
+        }
+        PropertiesDlg {
+            paths: vec![PathBuf::from("/tmp/item")],
+            path: PathBuf::from("/tmp/item"),
+            tab: 1,
+            name_field: TextField::new(ui::WidgetId(40), "Name"),
+            orig_name: "item".into(),
+            is_dir: false,
+            is_symlink: false,
+            link_target: None,
+            kind_label: "File".into(),
+            extension: String::new(),
+            created: None,
+            modified: None,
+            accessed: None,
+            stats: None,
+            stats_rx: None,
+            mode,
+            orig_mode: mode,
+            mode_field,
+            mode_field_focused: true,
+            uid: None,
+            gid: None,
+            owner_name: None,
+            group_name: None,
+            can_read: true,
+            can_write: true,
+            can_execute: false,
+            win_attrs: 0,
+            orig_win_attrs: 0,
+            hash_state: HashState::Idle,
+            hash_done_bytes: 0,
+            sha256: String::new(),
+            md5: String::new(),
+            hash_error: String::new(),
+            hash_rx: None,
+            hash_cancel: None,
+            verify_field: TextField::new(ui::WidgetId(41), ""),
+            details_kind: String::new(),
+            details: Vec::new(),
+            details_scroll: 0.0,
+            status: String::new(),
+        }
+    }
+
     #[test]
-    fn symbolic_modes() {
-        assert_eq!(symbolic_mode(0o755, false), "-rwxr-xr-x");
-        assert_eq!(symbolic_mode(0o644, false), "-rw-r--r--");
-        assert_eq!(symbolic_mode(0o700, true), "drwx------");
-        assert_eq!(symbolic_mode(0o4755, false), "-rwsr-xr-x");
-        assert_eq!(symbolic_mode(0o2755, true), "drwxr-sr-x");
-        assert_eq!(symbolic_mode(0o1777, true), "drwxrwxrwt");
-        assert_eq!(symbolic_mode(0o4644, false), "-rwSr--r--");
-        assert_eq!(symbolic_mode(0, false), "----------");
+    fn mode_checkboxes_and_octal_field_stay_in_sync() {
+        let mut dlg = dlg_with_mode(Some(0o644));
+        assert!(!dlg.mode_dirty());
+        assert!(!dlg.octal_error());
+        dlg.toggle_mode_bit(0o100); // owner execute
+        assert_eq!(dlg.mode, Some(0o744));
+        assert_eq!(dlg.mode_field.text(), "0744");
+        assert!(dlg.mode_dirty());
+        dlg.toggle_mode_bit(0o4000); // setuid
+        assert_eq!(dlg.mode_field.text(), "4744");
+        // Typing a valid octal mode moves the checkboxes' state.
+        dlg.mode_field.set_text("640");
+        dlg.apply_mode_field_text();
+        assert_eq!(dlg.mode, Some(0o640));
+        assert!(!dlg.octal_error());
+        assert!(!dlg.read_only());
+        dlg.mode_field.set_text("0444");
+        dlg.apply_mode_field_text();
+        assert!(dlg.read_only());
+    }
+
+    #[test]
+    fn invalid_octal_text_blocks_without_changing_mode() {
+        let mut dlg = dlg_with_mode(Some(0o644));
+        for bad in ["", "7", "888", "0o755", "12345"] {
+            dlg.mode_field.set_text(bad);
+            dlg.apply_mode_field_text();
+            assert_eq!(dlg.mode, Some(0o644), "{bad:?} must not move the mode");
+            assert!(dlg.octal_error(), "{bad:?} must flag an error");
+        }
+        // Fixing the field clears the error and applies the value.
+        dlg.mode_field.set_text("600");
+        dlg.apply_mode_field_text();
+        assert!(!dlg.octal_error());
+        assert_eq!(dlg.mode, Some(0o600));
+    }
+
+    #[test]
+    fn unreadable_mode_is_not_editable() {
+        let mut dlg = dlg_with_mode(None);
+        assert!(!dlg.mode_editable());
+        dlg.toggle_mode_bit(0o200);
+        assert_eq!(dlg.mode, None);
+        assert!(!dlg.mode_dirty());
+        assert!(!dlg.octal_error());
+        assert!(!dlg.read_only());
     }
 
     #[test]

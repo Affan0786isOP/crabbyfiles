@@ -446,6 +446,13 @@ pub enum UndoAction {
         original: PathBuf,
         trashed: PathBuf,
     },
+    /// A Unix mode change on `path` from `from` to `to` (the modes
+    /// actually read back, so undo restores the real prior state).
+    Chmod {
+        path: PathBuf,
+        from: u32,
+        to: u32,
+    },
 }
 
 impl UndoAction {
@@ -465,6 +472,10 @@ impl UndoAction {
             UndoAction::Trash { original, .. } => {
                 format!("Delete {}", original.display())
             }
+            UndoAction::Chmod { path, from, to } => format!(
+                "Permissions {}: {from:04o} \u{2192} {to:04o}",
+                path.display()
+            ),
         }
     }
 
@@ -478,6 +489,10 @@ impl UndoAction {
                 // Remove the copy (to trash, so a mistaken undo is
                 // itself recoverable).
                 move_to_trash(to)?;
+            }
+            UndoAction::Chmod { path, from, .. } => {
+                crate::permissions::set_unix_mode(path, *from)
+                    .map_err(|e| OpError::InvalidInput(e.to_string()))?;
             }
             UndoAction::Trash { original, trashed } => {
                 if let Some(parent) = original.parent() {
@@ -503,6 +518,10 @@ impl UndoAction {
             }
             UndoAction::Copy { from, to } => {
                 copy_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Chmod { path, to, .. } => {
+                crate::permissions::set_unix_mode(path, *to)
+                    .map_err(|e| OpError::InvalidInput(e.to_string()))?;
             }
             UndoAction::Trash { original, trashed } => {
                 move_path(
@@ -787,5 +806,27 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(fs::read(&first).unwrap(), b"1");
         assert_eq!(fs::read(&second).unwrap(), b"2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_undo_redo_restores_modes() {
+        use crate::permissions::{set_unix_mode, unix_mode};
+        let dir = TempDir::new("chmod-undo");
+        let file = dir.write("a.txt", b"x");
+        set_unix_mode(&file, 0o644).unwrap();
+        let mut stack = UndoStack::new();
+        let actual = set_unix_mode(&file, 0o600).unwrap();
+        stack.push(UndoAction::Chmod {
+            path: file.clone(),
+            from: 0o644,
+            to: actual,
+        });
+        assert!(stack.peek_undo().unwrap().describe().contains("0644"));
+        stack.undo().unwrap();
+        assert_eq!(unix_mode(&file).unwrap(), Some(0o644));
+        stack.redo().unwrap();
+        assert_eq!(unix_mode(&file).unwrap(), Some(0o600));
+        set_unix_mode(&file, 0o644).unwrap();
     }
 }

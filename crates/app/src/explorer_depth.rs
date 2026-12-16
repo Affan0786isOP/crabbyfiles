@@ -1000,6 +1000,20 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        "properties-permissions" => {
+            // Properties dialog on the Permissions tab for the
+            // first file: rwx grid, special bits, octal field.
+            if let Some(entry) = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).cloned())
+                .find(|e| !e.is_dir)
+            {
+                app.tab().selected = HashSet::from([entry.path]);
+                app.show_properties();
+                if let Some(dlg) = &mut app.properties {
+                    dlg.tab = 1;
+                }
+            }
+        }
         "a11y-focus" => {
             // Keyboard focus on the search field via its Alt+E
             // access key, first row selected: the focus ring,

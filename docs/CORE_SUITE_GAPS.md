@@ -61,6 +61,19 @@ nothing here claims real-Windows/Mac proof.
   binary exists on the build VM, so third-party-reader interop
   is not yet proven. No timestamps are written (the create
   model carries none).
+- Explorer: Unix permissions editing completed end to end. The
+  Properties rwx/setuid/setgid/sticky checkboxes already existed;
+  they now sit on a core permissions API (validated 0000-7777,
+  read-back after chmod, kernel-dropped bits reported instead of
+  claimed), an editable octal field synced with the checkboxes
+  (invalid octal blocks Apply), undo/redo for mode changes, and a
+  disabled, explained state when the mode cannot be read instead
+  of a fake 0000 grid. Windows keeps attribute checkboxes with an
+  honest no-ACL note; other platforms say permissions editing is
+  unsupported. Multi-select still shows permissions for single
+  items only. Light/Dark/Glass screenshots in
+  screenshots/file-explorer/properties/ (headless render scene
+  `properties-permissions`; Linux VM only).
 - Agent: fixed a pre-existing compile break on main
   (`restore_queue` gained a `&Library` parameter in the media
   merge; the agent undo call site was not updated), which was
@@ -82,8 +95,8 @@ nothing here claims real-Windows/Mac proof.
 4. Browser: overflow on inline boxes, root overflow
    propagation, border-radius clip shaping, zlib preset
    dictionaries.
-5. Explorer: drag-out and permissions editing on unsupported
-   platforms.
+5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
+   editing and multi-select permissions editing.
 6. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
