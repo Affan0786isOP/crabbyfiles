@@ -34,9 +34,15 @@ nothing here claims real-Windows/Mac proof.
 - Media: Matroska/WebM EBML probe demux (container, tracks,
   chapters, duration) and embedded text subtitle cue extraction
   from Clusters. Enclosed-codec decoding still unclaimed.
-- Paint: text tool rasterizing into the active layer, with a
-  system font-family picker (true preview/commit). Committed
-  text is pixels, not an editable text layer; no IME composition.
+- Paint: text tool with a system font-family picker (true
+  preview/commit), then editable text layers: retained text
+  objects per layer (content/position/family/size/bold/
+  colour + model-rendered glyph raster), click-select,
+  drag-move, double-click re-edit (old glyphs hidden while
+  editing), Delete, undo/redo, merge-down/apply-mask bake
+  to pixels, export flattening, `.crabbypaint` v2
+  persistence (v1 still readable). No IME composition;
+  brush/adjustments do not affect text objects.
 - Archive: traditional ZipCrypto decryption (stored/deflate)
   with password APIs in the app; strong / 7z / RAR encryption
   still detection-only (see remaining #2).
@@ -108,11 +114,12 @@ nothing here claims real-Windows/Mac proof.
 6. Task Manager: Windows suspend/resume and set-priority
    machinery, network/disk I/O counters on unsupported
    platforms.
-7. Paint: IME composition, editable text layers.
+7. Paint: IME composition.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 16, Paint 15 after
-   this round; gallery 928 PNGs, index recounted.)
+   coverage as those apps deepen. (Archive 16, Paint 18,
+   Explorer properties 7 after this round; gallery 934 PNGs,
+   index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
