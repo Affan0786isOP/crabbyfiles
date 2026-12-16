@@ -9,6 +9,8 @@
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
+//! a text tool (click, type, Ctrl+Enter rasterizes into the
+//! active layer; Enter is a new line, Esc cancels),
 //! rectangular selection with copy/cut/paste/crop, spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
@@ -16,8 +18,10 @@
 //! tolerance and gradient angle into the live stroke path.
 //! Save Project writes a layered `.crabbypaint` file that
 //! reopens with layers/masks/blend intact.
-//! Honest limits, labelled in the window: no text tool,
-//! adjustments are destructive (undoable), PNG/BMP
+//! Honest limits, labelled in the window: committed text is
+//! pixels, not an editable text layer (single UI font,
+//! synthetic bold, no IME composition), adjustments are
+//! destructive (undoable), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
 
@@ -35,6 +39,9 @@ use crabby_paint::paint_ops::{
 };
 use crabby_paint::png::encode_png_rgba;
 use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+use crabby_paint::text_tool::{
+    clamp_text_size, commit_entry, TextEntry, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -56,6 +63,7 @@ enum Tool {
     Star,
     Select,
     Picker,
+    Text,
 }
 
 impl Tool {
@@ -75,6 +83,7 @@ impl Tool {
             Tool::Star => "Star",
             Tool::Select => "Select",
             Tool::Picker => "Picker",
+            Tool::Text => "Text",
         }
     }
     fn is_shape(self) -> bool {
@@ -92,7 +101,7 @@ impl Tool {
     }
 }
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 15] = [
     Tool::Pencil,
     Tool::Brush,
     Tool::Spray,
@@ -107,6 +116,7 @@ const TOOLS: [Tool; 14] = [
     Tool::Star,
     Tool::Select,
     Tool::Picker,
+    Tool::Text,
 ];
 
 const PALETTE: [u32; 30] = [
@@ -203,6 +213,13 @@ struct App {
     stroke_stabilizer: Stabilizer,
     stroke_last_time: Option<Instant>,
     stroke_raw_last: Option<(f32, f32)>,
+    /// Text tool: size (canvas px), synthetic-bold toggle, the
+    /// in-progress entry (not yet rasterized), and the size
+    /// slider's track rect from the last frame.
+    text_size: f32,
+    text_bold: bool,
+    text_entry: Option<TextEntry>,
+    text_slider_rect: Option<Rect>,
 }
 
 impl App {
@@ -256,6 +273,10 @@ impl App {
             stroke_stabilizer: Stabilizer::new(0.0),
             stroke_last_time: None,
             stroke_raw_last: None,
+            text_size: 40.0,
+            text_bold: false,
+            text_entry: None,
+            text_slider_rect: None,
         };
         if demo {
             app.doc = Document::from_canvas(demo_artwork(), "Background");
@@ -279,9 +300,17 @@ impl App {
             for (mx, my) in [(806.0, 262.0), (830.0, 248.0), (852.0, 262.0)] {
                 app.doc.layers[1].paint_mask_stamp(mx, my, 34.0, 0, 0.85);
             }
+            // Committed sample text, rasterized into Highlights
+            // by the same commit path the Text tool uses.
+            let mut title = TextEntry::new(34.0, 24.0, 54.0, true, 0xff10_243e);
+            title.insert("Crabby Paint");
+            commit_entry(app.doc.active_canvas_mut(), &title);
+            let mut subtitle = TextEntry::new(37.0, 92.0, 25.0, false, 0xff1d_4e89);
+            subtitle.insert("typed with the Text tool, committed to Highlights");
+            commit_entry(app.doc.active_canvas_mut(), &subtitle);
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.status =
-                "Demo: two layers, Highlights carries a layer mask (Mask panel, M cycles paint-hide/reveal)."
+                "Demo: title text committed to Highlights (Text tool, T); the layer also carries a mask."
                     .into();
         }
         app.refresh();
@@ -455,6 +484,75 @@ impl App {
         self.stroke_raw_last = None;
     }
 
+    /// Start (or restart) an in-canvas text entry at a canvas
+    /// point. Any previous entry is committed first, like
+    /// clicking away in classic Paint.
+    fn start_text_entry(&mut self, cx: f32, cy: f32) {
+        if self.text_entry.is_some() {
+            self.commit_text_entry();
+        }
+        self.focus_path = false;
+        self.focus_hex = false;
+        self.text_entry = Some(TextEntry::new(
+            cx,
+            cy,
+            self.text_size,
+            self.text_bold,
+            self.color,
+        ));
+        self.status = "Text: type, Enter = new line, Ctrl+Enter commits, Esc cancels.".into();
+    }
+
+    /// Rasterize the in-progress entry into the active layer as
+    /// one undo step. Size/bold/colour are read live from the
+    /// controls, so adjusting them mid-entry applies. A blank
+    /// entry commits nothing and adds no undo step.
+    fn commit_text_entry(&mut self) -> bool {
+        let Some(mut entry) = self.text_entry.take() else {
+            return false;
+        };
+        if entry.is_blank() {
+            self.status = "Empty text discarded; nothing committed.".into();
+            return false;
+        }
+        entry.size = self.text_size;
+        entry.bold = self.text_bold;
+        entry.color = self.color;
+        self.history.push(&self.doc);
+        let touched = commit_entry(self.doc.active_canvas_mut(), &entry);
+        if touched == 0 {
+            // No font or fully off-canvas: revert the undo step
+            // rather than leaving a no-op in history.
+            self.history.undo(&mut self.doc);
+            self.refresh();
+            self.status = "Text could not be rendered; nothing committed.".into();
+            return false;
+        }
+        self.refresh();
+        self.status = format!(
+            "Text committed to {} (undoable). Click to add more.",
+            self.doc.active_layer().name
+        );
+        true
+    }
+
+    /// Discard the in-progress entry. It was never rasterized,
+    /// so the canvas is untouched.
+    fn cancel_text_entry(&mut self) -> bool {
+        if self.text_entry.take().is_some() {
+            self.status = "Text entry cancelled; canvas unchanged.".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_text_size_frac(&mut self, frac: f32) {
+        self.text_size =
+            clamp_text_size(TEXT_SIZE_MIN + frac.clamp(0.0, 1.0) * (TEXT_SIZE_MAX - TEXT_SIZE_MIN));
+        self.status = format!("Text size: {:.0} px", self.text_size);
+    }
+
     fn pointer_down(&mut self, pt: Point) {
         // Brush panel sliders sit over the canvas: they win.
         if self.dynamics_open {
@@ -467,10 +565,24 @@ impl App {
                 }
             }
         }
+        // Text size slider sits in the tools panel: it wins
+        // over the canvas hit test below.
+        if self.tool == Tool::Text {
+            if let Some(rect) = self.text_slider_rect {
+                let hit = Rect::new(rect.x() - 6.0, rect.y() - 10.0, rect.width() + 12.0, 26.0);
+                if hit.contains(pt) {
+                    self.set_text_size_frac((pt.x - rect.x()) / rect.width());
+                    return;
+                }
+            }
+        }
         if let Some((cx, cy)) = self.to_canvas(pt) {
             self.focus_path = false;
             self.focus_hex = false;
             match self.tool {
+                Tool::Text => {
+                    self.start_text_entry(cx, cy);
+                }
                 Tool::Picker => {
                     if let Some(px) = self.canvas.get(cx as i32, cy as i32) {
                         self.set_color(px | 0xff00_0000);
@@ -725,6 +837,11 @@ impl App {
             if let Ok(i) = n.parse::<usize>() {
                 if let Some(tool) = TOOLS.get(i) {
                     let was_gradient = self.tool == Tool::Gradient;
+                    if *tool != Tool::Text && self.text_entry.is_some() {
+                        // Switching tools commits typed text
+                        // (blank entries are discarded).
+                        self.commit_text_entry();
+                    }
                     self.tool = *tool;
                     let _ = was_gradient;
                     self.status = match tool {
@@ -751,6 +868,10 @@ impl App {
                         }
                         Tool::Spray => "Spray: airbrush speckle; drag to build it up.".into(),
                         Tool::Picker => "Picker: click the canvas to sample a colour.".into(),
+                        Tool::Text => {
+                            "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                                .into()
+                        }
                         _ => format!("{} tool.", tool.label()),
                     };
                 }
@@ -792,6 +913,28 @@ impl App {
             return;
         }
         match id {
+            "text-bold" => {
+                self.text_bold = !self.text_bold;
+                self.status = if self.text_bold {
+                    "Text bold on (synthetic bold, as in suite chrome).".into()
+                } else {
+                    "Text bold off.".into()
+                };
+            }
+            "text-size-down" => {
+                self.text_size = clamp_text_size(self.text_size - 4.0);
+                self.status = format!("Text size: {:.0} px", self.text_size);
+            }
+            "text-size-up" => {
+                self.text_size = clamp_text_size(self.text_size + 4.0);
+                self.status = format!("Text size: {:.0} px", self.text_size);
+            }
+            "text-commit" => {
+                self.commit_text_entry();
+            }
+            "text-cancel" => {
+                self.cancel_text_entry();
+            }
             "gradient-kind" => {
                 self.gradient_radial = !self.gradient_radial;
                 self.status = if self.gradient_radial {
@@ -829,6 +972,7 @@ impl App {
                 }
             }
             "new" => {
+                self.cancel_text_entry();
                 self.size_index = (self.size_index + 1) % SIZES.len();
                 let (w, h) = SIZES[self.size_index];
                 self.history.push(&self.doc);
@@ -839,6 +983,7 @@ impl App {
                 self.status = format!("New blank canvas {w} x {h} (undo restores the old one).");
             }
             "clear" => {
+                self.cancel_text_entry();
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
                 self.doc.active_canvas_mut().clear(fill);
@@ -1428,6 +1573,34 @@ fn tool_icon(p: &mut Painter, tool: Tool, c: Point, color: Color) {
                 );
             }
         }
+        Tool::Text => {
+            // Serif-style capital A drawn from strokes, over a
+            // baseline rule: reads as "text" at toolbar size.
+            p.line(
+                Point::new(x, y - 8.0),
+                Point::new(x - 6.0, y + 4.0),
+                3.0,
+                color,
+            );
+            p.line(
+                Point::new(x, y - 8.0),
+                Point::new(x + 6.0, y + 4.0),
+                3.0,
+                color,
+            );
+            p.line(
+                Point::new(x - 3.6, y + 0.0),
+                Point::new(x + 3.6, y + 0.0),
+                2.6,
+                color,
+            );
+            p.line(
+                Point::new(x - 8.0, y + 7.5),
+                Point::new(x + 8.0, y + 7.5),
+                2.0,
+                color,
+            );
+        }
         Tool::Picker => {
             p.line(
                 Point::new(x + 6.0, y - 8.0),
@@ -1682,6 +1855,77 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     0.0,
                     1.0,
                     Color::WHITE,
+                );
+            }
+        }
+        // In-progress text entry: dashed box, live preview in
+        // the foreground colour, caret after the last line.
+        // Preview size tracks canvas zoom; commit rasterizes at
+        // exact canvas pixels.
+        if let Some(entry) = &app.text_entry {
+            let cs = app.canvas_scale;
+            let disp_size = (app.text_size * cs).max(6.0);
+            let lines: Vec<&str> = entry.text.split('\n').collect();
+            let text_w = lines
+                .iter()
+                .map(|l| text.width(l, disp_size))
+                .fold(0.0f32, f32::max);
+            let line_h = app.text_size * 1.25 * cs;
+            let box_w = (text_w + 16.0).max(150.0 * cs).max(90.0);
+            let box_h = line_h * lines.len() as f32 + 12.0;
+            let bx = app.canvas_dest.x() + entry.x * cs - 8.0;
+            let by = app.canvas_dest.y() + entry.y * cs - 6.0;
+            let r = Rect::new(bx, by, box_w, box_h);
+            p.fill_rect(r, Color::WHITE.with_alpha(52));
+            // Dashed CRAB border (same language as selection).
+            let dash_edge = |p: &mut Painter, a: Point, b: Point| {
+                let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                let steps = (len / 7.0).ceil().max(1.0) as i32;
+                for i in 0..steps {
+                    if i % 2 == 0 {
+                        let t0 = i as f32 / steps as f32;
+                        let t1 = ((i + 1) as f32 / steps as f32).min(1.0);
+                        p.line(
+                            Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
+                            Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
+                            1.8,
+                            CRAB,
+                        );
+                    }
+                }
+            };
+            let (x0, y0, x1, y1) = (r.x(), r.y(), r.x() + r.width(), r.y() + r.height());
+            dash_edge(&mut p, Point::new(x0, y0), Point::new(x1, y0));
+            dash_edge(&mut p, Point::new(x1, y0), Point::new(x1, y1));
+            dash_edge(&mut p, Point::new(x1, y1), Point::new(x0, y1));
+            dash_edge(&mut p, Point::new(x0, y1), Point::new(x0, y0));
+            let ink = Color::from_argb_u32(app.color);
+            for (i, line) in lines.iter().enumerate() {
+                let baseline = by + 6.0 + disp_size * 0.92 + i as f32 * line_h;
+                if app.text_bold {
+                    text.draw_bold(&mut p, line, bx + 8.0, baseline, disp_size, ink);
+                } else {
+                    text.draw(&mut p, line, bx + 8.0, baseline, disp_size, ink);
+                }
+            }
+            // Caret at the end of the last line.
+            let last_w = text.width(lines.last().copied().unwrap_or(""), disp_size);
+            let caret_x = bx + 8.0 + last_w + 2.0;
+            let caret_top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
+            p.line(
+                Point::new(caret_x, caret_top + 2.0),
+                Point::new(caret_x, caret_top + line_h - 2.0),
+                2.0,
+                CRAB,
+            );
+            if entry.is_blank() {
+                text.draw(
+                    &mut p,
+                    "Type here",
+                    bx + 14.0,
+                    by + 6.0 + disp_size.min(16.0) * 0.92,
+                    disp_size.min(16.0),
+                    pal.muted,
                 );
             }
         }
@@ -2013,55 +2257,66 @@ fn draw_tools(
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
     chrome::heading(text, p, "Tools", x + 14.0, y + 26.0, pal);
-    // Two-column tool grid, icon over label, generous cells.
-    let mut cy = y + 38.0;
+    // Two-column tool grid, icon over label. Cells are a touch
+    // tighter than the original 14-tool grid so all 15 tools
+    // plus the contextual controls below fit the panel.
+    let mut cy = y + 36.0;
     let cell_w = (w - 28.0 - 8.0) / 2.0;
     for (i, tool) in TOOLS.iter().enumerate() {
         let col = i % 2;
         let row = i / 2;
         let r = Rect::new(
             x + 14.0 + col as f32 * (cell_w + 8.0),
-            cy + row as f32 * 49.0,
+            cy + row as f32 * 44.0,
             cell_w,
-            44.0,
+            40.0,
         );
         let active = *tool == app.tool;
         chrome::list_row(p, r, pal, r.contains(app.hover), active);
         tool_icon(
             p,
             *tool,
-            Point::new(r.x() + cell_w / 2.0, r.y() + 16.0),
+            Point::new(r.x() + cell_w / 2.0, r.y() + 14.0),
             if active { CRAB } else { pal.muted },
         );
         text.draw_center(
             p,
             tool.label(),
             r.x() + cell_w / 2.0,
-            r.y() + 37.0,
+            r.y() + 34.0,
             11.0,
             if active { pal.ink } else { pal.muted },
             active,
         );
         app.hits.push(r, format!("tool:{i}"));
     }
-    cy += 7.0 * 49.0 + 4.0;
-    for (label, id, on) in [
+    cy += 8.0 * 44.0 + 4.0;
+    // Fill/soft toggles side by side (small_button: chrome
+    // button padding would truncate these half-width labels).
+    for (i, (label, id, on)) in [
         ("Fill shapes", "fill-toggle", app.fill_shapes),
         ("Soft brush", "soft-toggle", app.soft_brush),
-    ] {
-        let r = Rect::new(x + 14.0, cy, w - 28.0, 30.0);
-        chrome::button(
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Rect::new(x + 14.0 + i as f32 * (cell_w + 8.0), cy, cell_w, 30.0);
+        small_button(
             text,
             p,
             r,
             label,
-            if on { Btn::Selected } else { Btn::Normal },
+            if *on { Btn::Selected } else { Btn::Normal },
             pal,
             r.contains(app.hover),
-            12.5,
         );
-        app.hits.push(r, id);
-        cy += 37.0;
+        app.hits.push(r, *id);
+    }
+    cy += 37.0;
+    app.text_slider_rect = None;
+    if app.tool == Tool::Text {
+        draw_text_controls(app, text, p, x, cy, w, pal);
+        return;
     }
     // Brush size presets.
     text.draw(p, "Brush size", x + 14.0, cy + 14.0, 12.0, pal.muted);
@@ -2131,6 +2386,102 @@ fn draw_tools(
                 app.hits.push(r, *id);
             }
         }
+    }
+}
+
+/// Contextual Text-tool controls in the tools panel: size
+/// slider (12-96 px, click-to-set like the Brush panel),
+/// synthetic-bold toggle, steppers, and commit/cancel while
+/// an entry is open. Colour is the primary colour (right
+/// panel), read live at commit.
+fn draw_text_controls(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    mut cy: f32,
+    w: f32,
+    pal: &Pal,
+) {
+    chrome::heading(text, p, "Text", x + 14.0, cy + 14.0, pal);
+    text.draw_right(
+        p,
+        &format!("{:.0} px", app.text_size),
+        x + w - 14.0,
+        cy + 14.0,
+        12.0,
+        pal.muted,
+        false,
+    );
+    cy += 22.0;
+    // Size slider, same visual language as Brush dynamics.
+    let track = Rect::new(x + 14.0, cy + 6.0, w - 28.0, 6.0);
+    let frac = ((app.text_size - TEXT_SIZE_MIN) / (TEXT_SIZE_MAX - TEXT_SIZE_MIN)).clamp(0.0, 1.0);
+    p.rounded_rect(track, 3.0, pal.border.with_alpha(150));
+    if frac > 0.01 {
+        p.rounded_rect(
+            Rect::new(track.x(), track.y(), track.width() * frac, track.height()),
+            3.0,
+            CRAB,
+        );
+    }
+    let knob_x = (track.x() + track.width() * frac).clamp(track.x() + 8.0, track.right() - 8.0);
+    p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
+    p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
+    app.text_slider_rect = Some(track);
+    text.draw(p, "12", x + 14.0, cy + 28.0, 10.0, pal.faint);
+    text.draw_right(p, "96", x + w - 14.0, cy + 28.0, 10.0, pal.faint, false);
+    cy += 36.0;
+    // Bold toggle + size steppers.
+    let bold_r = Rect::new(x + 14.0, cy, 56.0, 30.0);
+    small_button(
+        text,
+        p,
+        bold_r,
+        "Bold",
+        if app.text_bold {
+            Btn::Selected
+        } else {
+            Btn::Normal
+        },
+        pal,
+        bold_r.contains(app.hover),
+    );
+    app.hits.push(bold_r, "text-bold");
+    for (i, (label, id)) in [("-", "text-size-down"), ("+", "text-size-up")]
+        .iter()
+        .enumerate()
+    {
+        let r = Rect::new(x + 78.0 + i as f32 * 38.0, cy, 32.0, 30.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, *id);
+    }
+    cy += 38.0;
+    // Commit / cancel while typing; honest hint otherwise.
+    if app.text_entry.is_some() {
+        let half = (w - 28.0 - 8.0) / 2.0;
+        for (i, (label, id, style)) in [
+            ("Commit", "text-commit", Btn::Accent),
+            ("Cancel", "text-cancel", Btn::Normal),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = Rect::new(x + 14.0 + i as f32 * (half + 8.0), cy, half, 30.0);
+            small_button(text, p, r, label, *style, pal, r.contains(app.hover));
+            app.hits.push(r, *id);
+        }
+        cy += 38.0;
+    }
+    for line in [
+        "Click canvas, type.",
+        "Enter: new line.",
+        "Ctrl+Enter commits,",
+        "Esc cancels. Colour:",
+        "primary, right panel.",
+    ] {
+        text.draw(p, line, x + 14.0, cy + 12.0, 11.0, pal.faint);
+        cy += 15.0;
     }
 }
 
@@ -2528,7 +2879,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics] [--render out.png]
+                    [--open PATH] [--view dynamics|text] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
@@ -2540,16 +2891,20 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
   --help           This text
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
-rectangle, rounded, ellipse, triangle, star, select, picker.
+rectangle, rounded, ellipse, triangle, star, select, picker,
+text (T: click canvas, type, Enter = new line, Ctrl+Enter
+commits into the active layer, Esc cancels; size 12-96 px
+and synthetic bold in the tools panel, primary colour).
 Layers with opacity/blend/merge and paintable masks (M cycles
 paint-hide/reveal/off); selection copy/cut/paste/crop.
 Brush panel (D): dynamics presets/sliders, fill tolerance,
 gradient angle. Save Project writes layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
-Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush size.
-Honest limits: no text tool, adjustments are
-destructive (undoable), PNG/BMP export flattens layers,
-mouse pressure is 1.0.
+Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush/text size.
+Honest limits: committed text is pixels, not an editable
+text layer (single UI font, synthetic bold, no IME
+composition), adjustments are destructive (undoable),
+PNG/BMP export flattens layers, mouse pressure is 1.0.
 ";
 
 fn main() {
@@ -2604,6 +2959,21 @@ fn main() {
         app.refresh();
         app.status =
             "Brush dynamics: Ink preset stroke (velocity thin + taper + stabilizer)".into();
+    }
+    if args.view == "text" {
+        // Text tool selected, controls visible, an entry in
+        // progress over the grass; the title in the sky is the
+        // already-committed sample text from the demo seed.
+        app.tool = Tool::Text;
+        app.text_size = 44.0;
+        app.text_bold = true;
+        app.color = 0xfff7_c948;
+        app.start_text_entry(628.0, 540.0);
+        if let Some(entry) = &mut app.text_entry {
+            entry.insert("fresh paint");
+        }
+        app.status =
+            "Text tool: typing in progress (Ctrl+Enter commits to Highlights, Esc cancels).".into();
     }
     if let Some(open) = &args.open {
         app.path = open.clone();
@@ -2669,7 +3039,9 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.focus_path {
+                if let Some(entry) = &mut app.text_entry {
+                    entry.insert(&s);
+                } else if app.focus_path {
                     for c in s.chars() {
                         if !c.is_control() && app.path.len() < 240 {
                             app.path.push(c);
@@ -2703,6 +3075,19 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
                         app.activate("open")
                     }
+                    PKey::Backspace if app.text_entry.is_some() => {
+                        if let Some(entry) = &mut app.text_entry {
+                            entry.backspace();
+                        }
+                    }
+                    PKey::Enter if app.text_entry.is_some() && primary => {
+                        app.commit_text_entry();
+                    }
+                    PKey::Enter if app.text_entry.is_some() => {
+                        if let Some(entry) = &mut app.text_entry {
+                            entry.newline();
+                        }
+                    }
                     PKey::Backspace if app.focus_path => {
                         app.path.pop();
                     }
@@ -2718,16 +3103,37 @@ fn main() {
                         app.open_path();
                     }
                     PKey::Escape => {
-                        app.focus_path = false;
-                        app.focus_hex = false;
+                        if !app.cancel_text_entry() {
+                            app.focus_path = false;
+                            app.focus_hex = false;
+                        }
                     }
-                    PKey::Char('[') if !app.focus_path && !app.focus_hex => {
-                        app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                    PKey::Char('[')
+                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                    {
+                        if app.tool == Tool::Text {
+                            app.text_size = clamp_text_size(app.text_size - 4.0);
+                            app.status = format!("Text size: {:.0} px", app.text_size);
+                        } else {
+                            app.brush_radius = (app.brush_radius / 1.4).max(1.0);
+                        }
                     }
-                    PKey::Char(']') if !app.focus_path && !app.focus_hex => {
-                        app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                    PKey::Char(']')
+                        if !app.focus_path && !app.focus_hex && app.text_entry.is_none() =>
+                    {
+                        if app.tool == Tool::Text {
+                            app.text_size = clamp_text_size(app.text_size + 4.0);
+                            app.status = format!("Text size: {:.0} px", app.text_size);
+                        } else {
+                            app.brush_radius = (app.brush_radius * 1.4).min(48.0);
+                        }
                     }
-                    PKey::Char(c) if !app.focus_path && !app.focus_hex && !primary => {
+                    PKey::Char(c)
+                        if !app.focus_path
+                            && !app.focus_hex
+                            && app.text_entry.is_none()
+                            && !primary =>
+                    {
                         let tool = match c.to_ascii_lowercase() {
                             'p' => Some(Tool::Pencil),
                             'b' => Some(Tool::Brush),
@@ -2739,6 +3145,7 @@ fn main() {
                             'r' => Some(Tool::Rect),
                             'o' => Some(Tool::Ellipse),
                             'i' => Some(Tool::Picker),
+                            't' => Some(Tool::Text),
                             'm' => {
                                 app.activate("layer:mask-paint");
                                 None
@@ -2751,7 +3158,12 @@ fn main() {
                         };
                         if let Some(tool) = tool {
                             app.tool = tool;
-                            app.status = format!("{} tool.", tool.label());
+                            app.status = if tool == Tool::Text {
+                                "Text: click the canvas and type. Enter = new line, Ctrl+Enter commits, Esc cancels."
+                                    .into()
+                            } else {
+                                format!("{} tool.", tool.label())
+                            };
                         }
                     }
                     _ => {}
@@ -2848,6 +3260,86 @@ mod gui_wiring_tests {
         let mid = app.canvas.get(300, 320).unwrap();
         assert_ne!(mid & 0xffffff, 0xffffff, "stroke painted: {mid:08x}");
         assert!(app.stroke_snapshot.is_none());
+    }
+
+    #[test]
+    fn text_tool_commit_undo_cancel_and_empty() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        // Select Text via the same hit id the grid pushes.
+        let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
+        app.activate(&format!("tool:{text_idx}"));
+        assert_eq!(app.tool, Tool::Text);
+        assert!(app.status.contains("Ctrl+Enter"), "{}", app.status);
+        // Click places an entry; typing + Enter + more typing.
+        app.pointer_down(Point::new(60.0, 60.0));
+        assert!(app.text_entry.is_some());
+        app.text_entry.as_mut().unwrap().insert("Crabby");
+        app.text_entry.as_mut().unwrap().newline();
+        app.text_entry.as_mut().unwrap().insert("Paint");
+        // Preview is not rasterized yet.
+        assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
+        app.text_size = 48.0;
+        app.color = 0xff10_243e;
+        assert!(app.commit_text_entry());
+        assert!(app.text_entry.is_none());
+        let ink = app
+            .canvas
+            .pixels
+            .iter()
+            .filter(|px| **px == 0xff10_243e)
+            .count();
+        assert!(ink > 200, "committed ink pixels: {ink}");
+        // One undo step removes the whole entry; redo restores.
+        app.activate("undo");
+        assert!(app.canvas.pixels.iter().all(|px| *px == BACKGROUND));
+        app.activate("redo");
+        assert!(app.canvas.pixels.iter().any(|px| *px == 0xff10_243e));
+
+        // Esc-cancel leaves the canvas byte-identical.
+        let before = app.canvas.pixels.clone();
+        app.pointer_down(Point::new(300.0, 300.0));
+        app.text_entry.as_mut().unwrap().insert("discard me");
+        assert!(app.cancel_text_entry());
+        assert_eq!(app.canvas.pixels, before);
+
+        // Empty commit: no pixels, no undo step.
+        let depth = app.history.undo_depth();
+        app.pointer_down(Point::new(300.0, 300.0));
+        assert!(!app.commit_text_entry());
+        assert_eq!(app.history.undo_depth(), depth);
+        assert_eq!(app.canvas.pixels, before);
+
+        // Switching tools commits typed text.
+        app.pointer_down(Point::new(60.0, 400.0));
+        app.text_entry.as_mut().unwrap().insert("kept");
+        app.activate("tool:1"); // Brush
+        assert!(app.text_entry.is_none());
+        assert_ne!(app.canvas.pixels, before);
+
+        // Slider fraction maps onto 12..=96 and clamps.
+        app.set_text_size_frac(0.0);
+        assert_eq!(app.text_size, TEXT_SIZE_MIN);
+        app.set_text_size_frac(1.0);
+        assert_eq!(app.text_size, TEXT_SIZE_MAX);
+        app.activate("text-bold");
+        assert!(app.text_bold);
+    }
+
+    #[test]
+    fn demo_seed_contains_committed_title_text() {
+        let app = App::new(ThemeKind::Dark, true);
+        // Title ink (dark navy) present in the sky region.
+        let mut ink = 0;
+        for y in 20..90 {
+            for x in 30..420 {
+                if app.canvas.get(x, y) == Some(0xff10_243e) {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 300, "demo title ink pixels: {ink}");
     }
 
     #[test]

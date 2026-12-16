@@ -10,18 +10,22 @@
 //!
 //! Layer masks, 12 blend modes, brush dynamics (pressure/velocity/
 //! taper/stabilizer) and gradient fills live in `document`/`paint_ops`;
-//! the layered `.crabbypaint` project format lives in `project`
+//! the text tool (`text_tool`) rasterizes typed text into the
+//! active layer with the suite text engine; the layered
+//! `.crabbypaint` project format lives in `project`
 //! (PNG/BMP export still flattens, honestly labelled in the GUI).
-//! Honest limits: no text tool, adjustments are
-//! destructive (undoable), PNG export uses the shared suite-ui
-//! encoder (filtered, compressed), and the agent API is a
-//! library facade, not a network endpoint.
+//! Honest limits: committed text is pixels, not an editable
+//! text layer, adjustments are destructive (undoable), PNG
+//! export uses the shared suite-ui encoder (filtered,
+//! compressed), and the agent API is a library facade, not a
+//! network endpoint.
 
 pub mod agent;
 pub mod canvas;
 pub mod document;
 pub mod paint_ops;
 pub mod project;
+pub mod text_tool;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
@@ -36,6 +40,10 @@ pub use paint_ops::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+pub use text_tool::{
+    clamp_text_size, commit_entry, measure_entry, rasterize_entry, TextEntry, TEXT_MAX_CHARS,
+    TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+};
 
 /// Wall-clock Unix seconds for audit entries.
 pub fn now_unix() -> i64 {
