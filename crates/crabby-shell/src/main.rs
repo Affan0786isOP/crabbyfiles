@@ -4599,7 +4599,7 @@ mod layout_tests {
     fn settings_layout_never_overlaps() {
         let body = Rect::new(24.0, 64.0, 812.0, 532.0);
         for n in 4..=8 {
-            let lay = SettingsLayout::new(body, n);
+            let lay = SettingsLayout::new(body, n, 0);
             assert_eq!(lay.sidebar.len(), 16);
             for w in lay.sidebar.windows(2) {
                 assert!(w[0].bottom() <= w[1].y(), "sidebar rows overlap");
