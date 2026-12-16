@@ -833,32 +833,39 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let theme = app.theme;
+    // Navy OS chrome band in every theme (suite identity), accent
+    // hairline under it; toolbar click rects unchanged.
+    let pal = suite::palette(theme.kind);
     let bar = Rect::new(0.0, 0.0, w, top_h());
-    if theme.is_glass() {
-        p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
+    let (top, bottom) = if theme.is_glass() {
+        (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
     } else {
-        p.fill_rect(bar, theme.surface);
-    }
-    p.line(
-        Point::new(0.0, top_h()),
-        Point::new(w, top_h()),
-        1.0,
-        theme.border,
+        (pal.chrome_top, pal.chrome_bottom)
+    };
+    p.rounded_rect_gradient(bar, 0.0, top, bottom);
+    p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
+    p.fill_rect(
+        Rect::new(0.0, top_h() - 1.0, w, 1.0),
+        suite::CRAB.with_alpha(210),
     );
-    // Crab mark.
-    p.circle(Point::new(28.0, top_h() / 2.0), 13.0, ACCENT);
-    p.circle(Point::new(23.0, top_h() / 2.0 - 4.0), 3.0, Color::WHITE);
-    p.circle(Point::new(33.0, top_h() / 2.0 - 4.0), 3.0, Color::WHITE);
-    p.circle(Point::new(23.0, top_h() / 2.0 - 4.0), 1.4, Color::BLACK);
-    p.circle(Point::new(33.0, top_h() / 2.0 - 4.0), 1.4, Color::BLACK);
+    // Gradient crab app tile (drawn mark, never a letter/emoji).
+    let tile = Rect::new(12.0, top_h() / 2.0 - 16.0, 32.0, 32.0);
+    p.rounded_rect_gradient(tile, 9.0, pal.accent_top, pal.accent);
+    p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
+    suite::crab_mark(
+        &mut *p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        9.0,
+        Color::WHITE,
+    );
     let buttons = toolbar(app, w);
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 56.0;
+    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 60.0;
     let title = app
         .current()
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "Crabby Image Viewer".into());
     let title = text.fit(&title, 16.0, title_max.max(40.0));
-    text.draw(p, &title, 50.0, top_h() / 2.0 + 6.0, 16.0, theme.text);
+    text.draw(p, &title, 54.0, top_h() / 2.0 + 6.0, 16.0, pal.on_chrome);
     for (r, action, label) in buttons {
         let active = match action {
             Action::Gallery => app.grid,
@@ -1078,21 +1085,17 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     }
     let theme = app.theme;
     let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
-    if theme.is_glass() {
-        p.glass_panel(
-            strip,
-            0.0,
-            Color::rgb(0x12, 0x22, 0x38).with_alpha(200),
-            6.0,
-        );
+    // Navy filmstrip tray matching the toolbar/status chrome.
+    let pal = suite::palette(theme.kind);
+    let (top, bottom) = if theme.is_glass() {
+        (Color::rgb(0x16, 0x30, 0x4f), Color::rgb(0x0b, 0x1c, 0x30))
     } else {
-        p.fill_rect(strip, theme.surface);
-    }
-    p.line(
-        Point::new(0.0, strip.y()),
-        Point::new(w, strip.y()),
-        1.0,
-        theme.border,
+        (pal.chrome_top, pal.chrome_bottom)
+    };
+    p.rounded_rect_gradient(strip, 0.0, top, bottom);
+    p.fill_rect(
+        Rect::new(0.0, strip.y(), w, 1.0),
+        Color::WHITE.with_alpha(40),
     );
     // Collect thumbs first (mutable cache), then paint.
     let mut thumbs: Vec<(usize, Rect, Option<Image>)> = Vec::new();
@@ -1687,18 +1690,16 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
 fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
+    // Navy status band matching the toolbar (suite chrome pair).
+    let pal = suite::palette(theme.kind);
     let bar = Rect::new(0.0, h - status_h(), w, status_h());
-    if theme.is_glass() {
-        p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
+    let (top, bottom) = if theme.is_glass() {
+        (Color::rgb(0x1b, 0x3a, 0x5f), Color::rgb(0x0b, 0x1c, 0x30))
     } else {
-        p.fill_rect(bar, theme.surface);
-    }
-    p.line(
-        Point::new(0.0, bar.y()),
-        Point::new(w, bar.y()),
-        1.0,
-        theme.border,
-    );
+        (pal.chrome_top, pal.chrome_bottom)
+    };
+    p.rounded_rect_gradient(bar, 0.0, top, bottom);
+    p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), suite::CRAB.with_alpha(160));
     let left = if app.items.is_empty() {
         "No image open".to_string()
     } else {
@@ -1716,7 +1717,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         )
     };
     let left = text.fit(&left, 12.5, w * 0.42);
-    text.draw(p, &left, 14.0, bar.center().y + 4.5, 12.5, theme.text_muted);
+    text.draw(p, &left, 14.0, bar.center().y + 4.5, 12.5, pal.on_chrome);
     let hint = if !app.status.is_empty() {
         app.status.clone()
     } else if app.edit_open {
@@ -1736,7 +1737,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         w / 2.0 - text.width(&hint, 12.5) / 2.0,
         bar.center().y + 4.5,
         12.5,
-        theme.text_faint,
+        pal.on_chrome_muted,
     );
     let right = if app.image.is_none() {
         String::new()
@@ -1758,7 +1759,7 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         w - text.width(&right, 12.5) - 14.0,
         bar.center().y + 4.5,
         12.5,
-        theme.text_muted,
+        pal.on_chrome,
     );
 }
 

@@ -36,7 +36,6 @@ use ui::{Theme, ThemeKind};
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
-const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 const WEEK_START: Weekday = Weekday::Mon;
 const DAY_START_HOUR: i64 = 6;
 const DAY_END_HOUR: i64 = 22;
@@ -490,54 +489,6 @@ fn segmented(
     }
 }
 
-/// The crab mark: drawn shapes only (body, claws, eyes, legs).
-fn crab_mark(p: &mut Painter, cx: f32, cy: f32, scale: f32, body: Color, eye_bg: Color) {
-    let s = scale;
-    // Legs.
-    for side in [-1.0f32, 1.0] {
-        for i in 0..3 {
-            let y = cy + (2.0 + i as f32 * 4.5) * s;
-            p.line(
-                Point::new(cx + side * 12.0 * s, y - 3.0 * s),
-                Point::new(cx + side * 20.0 * s, y + 3.0 * s),
-                2.4 * s,
-                body,
-            );
-        }
-        // Claw: big circle with a notch cut by an eye_bg circle.
-        let claw = Point::new(cx + side * 17.0 * s, cy - 11.0 * s);
-        p.circle(claw, 7.5 * s, body);
-        p.circle(
-            Point::new(claw.x + side * 4.5 * s, claw.y - 3.5 * s),
-            4.2 * s,
-            eye_bg,
-        );
-        // Arm.
-        p.line(
-            Point::new(cx + side * 10.0 * s, cy - 4.0 * s),
-            Point::new(claw.x - side * 3.0 * s, claw.y + 4.0 * s),
-            3.0 * s,
-            body,
-        );
-    }
-    // Body (wide ellipse from overlapping circles).
-    p.circle(Point::new(cx - 7.0 * s, cy), 10.5 * s, body);
-    p.circle(Point::new(cx + 7.0 * s, cy), 10.5 * s, body);
-    p.circle(Point::new(cx, cy - 1.0 * s), 11.5 * s, body);
-    // Eye stalks + eyes.
-    for side in [-1.0f32, 1.0] {
-        let eye = Point::new(cx + side * 5.5 * s, cy - 13.0 * s);
-        p.line(
-            Point::new(cx + side * 4.0 * s, cy - 8.0 * s),
-            eye,
-            2.2 * s,
-            body,
-        );
-        p.circle(eye, 3.6 * s, Color::WHITE);
-        p.circle(eye, 1.7 * s, NAVY);
-    }
-}
-
 fn chevron(p: &mut Painter, cx: f32, cy: f32, dir: f32, color: Color) {
     p.line(
         Point::new(cx - dir * 3.0, cy - 6.0),
@@ -599,52 +550,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, NAVY_2, NAVY);
-        p.circle(Point::new(w * 0.9, h * 0.08), 180.0, BRAND.with_alpha(34));
-        p.circle(
-            Point::new(w * 0.05, h * 0.95),
-            150.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(26),
-        );
-    } else if t.kind == ThemeKind::Light {
-        p.clear(PAPER);
-    } else {
-        p.clear(t.background);
-    }
-    let header_bg = if t.is_glass() {
-        NAVY_2
-    } else if t.kind == ThemeKind::Light {
-        PAPER
-    } else {
-        t.background
-    };
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header: crab mark + title + demo badge + subtitle.
-    crab_mark(&mut p, 46.0, 38.0, 1.0, BRAND, header_bg);
-    text.draw(&mut p, "Crabby Calendar", 80.0, 36.0, 22.0, t.text);
-    let title_w = text.width("Crabby Calendar", 22.0);
-    if app.demo {
-        let badge = Rect::new(
-            80.0 + title_w + 12.0,
-            18.0,
-            text.width(DEMO_BADGE, 11.5) + 18.0,
-            22.0,
-        );
-        p.rounded_rect(
-            badge,
-            11.0,
-            BRAND.with_alpha(if t.is_glass() { 220 } else { 255 }),
-        );
-        text.draw_center(
-            &mut p,
-            DEMO_BADGE,
-            badge.center().x,
-            badge.center().y + 4.0,
-            11.5,
-            Color::WHITE,
-        );
-    }
     let sub = format!(
         "{}  ·  {} calendars  ·  {} events{}",
         app.period_title(),
@@ -656,14 +563,38 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             "  ·  CalDAV-ready"
         }
     );
-    text.draw(
+    // Navy OS header band (shared suite chrome); the search field
+    // sits on the band, so title fitting stops at its left edge.
+    suite::draw_os_header_ex(
         &mut p,
-        &text.fit(&sub, 13.0, l.search.x() - 92.0),
-        81.0,
-        58.0,
-        13.0,
-        t.text_muted,
+        w,
+        "Crabby Calendar",
+        &sub,
+        t.kind,
+        &suite::palette(t.kind),
+        l.theme_btns,
+        l.search.x() - 12.0,
+        None,
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
     );
+    if app.demo {
+        let badge = Rect::new(
+            76.0 + text.width("Crabby Calendar", 20.0) + 12.0,
+            16.0,
+            text.width(DEMO_BADGE, 11.5) + 18.0,
+            22.0,
+        );
+        p.rounded_rect(badge, 11.0, BRAND);
+        text.draw_center(
+            &mut p,
+            DEMO_BADGE,
+            badge.center().x,
+            badge.center().y + 4.0,
+            11.5,
+            Color::WHITE,
+        );
+    }
 
     // Search box.
     let s = l.search;
@@ -699,21 +630,6 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             t.text,
         );
     }
-
-    // Theme segmented control.
-    let theme_idx = match t.kind {
-        ThemeKind::Light => 0,
-        ThemeKind::Dark => 1,
-        ThemeKind::Glass => 2,
-    };
-    segmented(
-        app,
-        text,
-        &mut p,
-        &l.theme_btns,
-        &["Light", "Dark", "Glass"],
-        theme_idx,
-    );
 
     // Toolbar: Today / prev / next / period / views / New event.
     button(app, text, &mut p, l.today_btn, "Today", false);

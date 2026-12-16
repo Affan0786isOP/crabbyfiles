@@ -30,7 +30,6 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -400,16 +399,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            NAVY,
-            Color::rgb(0x1d, 0x3a, 0x5f),
-        );
-    } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
     // Title bar: navy chrome in every theme (suite identity).
     let pal = suite::palette(t.kind);
@@ -428,7 +418,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         &pal,
         suite::BtnState::default(),
     );
-    text.draw(&mut p, "C", 24.0, 33.0, 18.0, Color::WHITE);
+    suite::crab_mark(&mut p, Point::new(30.0, 27.0), 9.0, Color::WHITE);
     text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, Color::WHITE);
     let sub = format!(
         "{}  ·  {}  ·  {} files  ·  {}{}",
@@ -773,18 +763,27 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, CRAB);
     }
 
-    // Status bar.
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), t.surface);
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), t.border);
+    // Status bar: navy chrome matching the title band.
+    let pal = suite::palette(t.kind);
+    p.rounded_rect_gradient(
+        Rect::new(0.0, h - status_h(), w, status_h()),
+        0.0,
+        pal.chrome_top,
+        pal.chrome_bottom,
+    );
+    p.fill_rect(
+        Rect::new(0.0, h - status_h(), w, 1.0),
+        pal.accent.with_alpha(160),
+    );
     let status = text.fit(&app.status, 12.0, w - 470.0);
-    text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, t.text_muted);
+    text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     text.draw_right(
         &mut p,
         "E extract  ·  T test  ·  drop archive to open, files to queue",
         w - 14.0,
         h - 10.0,
         12.0,
-        t.text_faint,
+        pal.on_chrome_muted,
     );
 }
 

@@ -1136,6 +1136,41 @@ pub fn draw_os_header(
     draw_text: &dyn Fn(&mut Painter, &str, f32, f32, f32, Color),
     text_width: &dyn Fn(&str, f32) -> f32,
 ) {
+    draw_os_header_ex(
+        p,
+        w,
+        title,
+        subtitle,
+        kind,
+        pal,
+        theme_btns,
+        theme_btns[0].x(),
+        Some(("Refresh", refresh, refresh_hover, false)),
+        draw_text,
+        text_width,
+    );
+}
+
+/// [`draw_os_header`] with a caller-chosen header action (label,
+/// rect, hover, accent-filled vs ghost) or none, and an explicit
+/// x limit for title/subtitle fitting (apps with a search field
+/// between the subtitle and the theme switcher pass its left edge).
+/// Round 6 brought Backup, Device Manager, Security, Recovery and
+/// Calendar onto this band; their click rects are unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_os_header_ex(
+    p: &mut Painter,
+    w: f32,
+    title: &str,
+    subtitle: &str,
+    kind: ThemeKind,
+    pal: &Pal,
+    theme_btns: [Rect; 3],
+    title_limit_x: f32,
+    action: Option<(&str, Rect, bool, bool)>,
+    draw_text: &dyn Fn(&mut Painter, &str, f32, f32, f32, Color),
+    text_width: &dyn Fn(&str, f32) -> f32,
+) {
     const BAND_H: f32 = 68.0;
     let (top, bottom) = if kind == ThemeKind::Glass {
         (hex(0x1b3a5f), hex(0x0b1c30))
@@ -1184,7 +1219,7 @@ pub fn draw_os_header(
         }
         format!("{out}…")
     };
-    let max_w = (theme_btns[0].x() - 88.0).max(80.0);
+    let max_w = (title_limit_x - 88.0).max(80.0);
     draw_text(p, &fit(title, 20.0, max_w), 76.0, 34.0, 20.0, pal.on_chrome);
     draw_text(
         p,
@@ -1239,22 +1274,47 @@ pub fn draw_os_header(
             },
         );
     }
-    // Ghost Refresh on navy, generous padding kept from layout.
-    p.rounded_rect(
-        refresh,
-        10.0,
-        Color::WHITE.with_alpha(if refresh_hover { 44 } else { 26 }),
-    );
-    p.border(refresh, 10.0, 1.0, Color::WHITE.with_alpha(90));
-    let tw = text_width("Refresh", 13.0);
-    draw_text(
-        p,
-        "Refresh",
-        refresh.center().x - tw / 2.0,
-        refresh.center().y + 4.5,
-        13.0,
-        Color::WHITE,
-    );
+    // Header action on navy: ghost by default, accent gradient for
+    // the app's primary action (e.g. Backup's Run demo backup).
+    if let Some((label, rect, hover, accent)) = action {
+        if accent {
+            p.shadow(
+                rect,
+                10.0,
+                Point::new(0.0, 2.0),
+                5.0,
+                Color::BLACK.with_alpha(70),
+            );
+            p.rounded_rect_gradient(
+                rect,
+                10.0,
+                if hover {
+                    pal.accent_top.lerp(Color::WHITE, 0.12)
+                } else {
+                    pal.accent_top
+                },
+                pal.accent,
+            );
+            p.border(rect, 10.0, 1.0, Color::WHITE.with_alpha(90));
+        } else {
+            p.rounded_rect(
+                rect,
+                10.0,
+                Color::WHITE.with_alpha(if hover { 44 } else { 26 }),
+            );
+            p.border(rect, 10.0, 1.0, Color::WHITE.with_alpha(90));
+        }
+        let label = fit(label, 13.0, rect.width() - 24.0);
+        let tw = text_width(&label, 13.0);
+        draw_text(
+            p,
+            &label,
+            rect.center().x - tw / 2.0,
+            rect.center().y + 4.5,
+            13.0,
+            Color::WHITE,
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
