@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**312 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**317 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -25,7 +25,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/search](#file-explorersearch) — 3 shots. File search, content search and command palette
 - [file-explorer/tags-collections](#file-explorertags-collections) — 6 shots. Tags, collections, shelf and pinned items
 - [file-explorer/updates-recovery](#file-explorerupdates-recovery) — 3 shots. Update prompts and crash recovery
-- [file-explorer/views-themes](#file-explorerviews-themes) — 12 shots. File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and menus
+- [file-explorer/views-themes](#file-explorerviews-themes) — 16 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qa-contact-sheets) — 3 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 39 shots. Settings / Control Center categories and confirmations
@@ -373,7 +373,7 @@ Update prompts and crash recovery
 
 ## file-explorer/views-themes
 
-File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and menus
+File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 
 ### app2.png
 <img src="file-explorer/views-themes/app2.png" width="720" alt="app2.png">
@@ -395,6 +395,21 @@ File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and 
 
 ### gallery.png
 <img src="file-explorer/views-themes/gallery.png" width="720" alt="gallery.png">
+
+### grid-thumbnails-dark.png
+<img src="file-explorer/views-themes/grid-thumbnails-dark.png" width="720" alt="grid-thumbnails-dark.png">
+
+### grid-thumbnails-glass.png
+<img src="file-explorer/views-themes/grid-thumbnails-glass.png" width="720" alt="grid-thumbnails-glass.png">
+
+### grid-thumbnails-light.png
+<img src="file-explorer/views-themes/grid-thumbnails-light.png" width="720" alt="grid-thumbnails-light.png">
+
+### preview-handler-csv-light.png
+<img src="file-explorer/views-themes/preview-handler-csv-light.png" width="720" alt="preview-handler-csv-light.png">
+
+### preview-handler-docx-light.png
+<img src="file-explorer/views-themes/preview-handler-docx-light.png" width="720" alt="preview-handler-docx-light.png">
 
 ### glass.png
 <img src="file-explorer/views-themes/glass.png" width="720" alt="glass.png">

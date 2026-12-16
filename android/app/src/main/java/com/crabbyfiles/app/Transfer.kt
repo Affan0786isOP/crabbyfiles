@@ -55,7 +55,7 @@ object Transfer {
         host: String,
         port: Int,
         local: LocalIdentity,
-        pin: String,
+        secret: String,
         files: List<OutgoingFile>,
         onProgress: (sentBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ) {
@@ -67,7 +67,7 @@ object Transfer {
         socket.connect(InetSocketAddress(host, port), 10_000)
         socket.soTimeout = 120_000
         socket.use {
-            val channel = initiatorHandshake(socket, local, pin)
+            val channel = initiatorHandshake(socket, local, secret)
             channel.sendFrame(Protocol.FRAME_HEADER, header.encode())
             val (kind, _) = channel.recvFrame()
             if (kind == Protocol.FRAME_REJECT) throw NearbyRejected()
@@ -111,14 +111,14 @@ object Transfer {
         listener: ServerSocket,
         destDir: File,
         local: LocalIdentity,
-        expectedPin: String,
+        secrets: List<String>,
         confirm: (sender: DeviceIdentity, files: List<FileMeta>) -> Boolean,
         onProgress: (receivedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): List<File> {
         val socket = listener.accept()
         socket.soTimeout = 120_000
         socket.use {
-            val channel = responderHandshake(socket, local, expectedPin)
+            val channel = responderHandshake(socket, local, secrets)
             val (kind, payload) = channel.recvFrame()
             require(kind == Protocol.FRAME_HEADER) { "expected header" }
             val header = TransferHeader.decode(payload)

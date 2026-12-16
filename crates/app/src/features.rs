@@ -7,9 +7,8 @@ use crabby_core::duplicates::find_duplicates_in;
 use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
-use crabby_core::preview::{metadata_for, preview_text_file};
+use crabby_core::preview::preview_document_file;
 use crabby_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
-use crabby_core::Kind;
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
@@ -305,29 +304,23 @@ impl App {
                     }
                 }
             }
-            if image.is_none() && matches!(entry.kind, Kind::Text | Kind::Code) {
-                if let Some(tp) = preview_text_file(&entry.path, 40) {
-                    lines = tp.lines.iter().map(|l| l.replace('\t', "    ")).collect();
-                    if tp.truncated {
+            // Preview-handler dispatch (core): archive/Office/table/
+            // structured/markdown/text/binary lines plus image/audio/
+            // video/PDF metadata fields, magic-first and size-capped.
+            // The decoded image above still wins the visual slot.
+            if let Some(doc) = preview_document_file(&entry.path, 40) {
+                fields.push((i18n::t("preview.format"), doc.handler.label().into()));
+                if image.is_none() {
+                    lines = doc.lines;
+                    if doc.truncated {
                         lines.push("…".into());
                     }
                 }
-            }
-            if entry.extension == "zip" {
-                if let Ok(entries) = std::fs::read(&entry.path)
-                    .map_err(|_| ())
-                    .and_then(|b| crabby_core::list_zip(&b).map_err(|_| ()))
-                {
-                    lines = entries
-                        .iter()
-                        .take(28)
-                        .map(|e| format!("{}  ({})", e.name, format_size(e.uncompressed_size)))
-                        .collect();
+                for (label, value) in doc.fields {
+                    if !fields.iter().any(|(l, _)| *l == label) {
+                        fields.push((label, value));
+                    }
                 }
-            }
-            if let Some(meta) = metadata_for(&entry.path) {
-                fields.push((i18n::t("preview.format"), meta.kind.into()));
-                fields.extend(meta.fields);
             }
         }
         fields.push((

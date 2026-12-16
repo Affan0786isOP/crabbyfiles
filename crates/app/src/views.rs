@@ -50,6 +50,20 @@ pub(crate) fn is_image_ext(ext: &str) -> bool {
     )
 }
 
+/// Thumbnail area inside a grid cell: wide enough to read as a
+/// picture (not an icon), short enough that name + marks still fit
+/// at compact density. Pure so the layout is unit-testable.
+pub(crate) fn grid_thumb_rect(cell: Rect, cell_h: f32) -> Rect {
+    let thumb_h = (cell_h - 44.0).clamp(44.0, 68.0);
+    let thumb_w = (cell.width() - 16.0).clamp(48.0, 92.0);
+    Rect::new(
+        cell.center().x - thumb_w / 2.0,
+        cell.top() + 6.0,
+        thumb_w,
+        thumb_h,
+    )
+}
+
 /// First filmstrip index so `sel` is roughly centered and the strip
 /// never scrolls past either end.
 pub(crate) fn strip_first(sel: usize, count: usize, avail_w: f32) -> usize {
@@ -1123,6 +1137,18 @@ mod tests {
         assert_eq!(strip_first(50, 100, 1000.0), 45);
         assert_eq!(strip_first(99, 100, 1000.0), 90);
         assert_eq!(strip_first(3, 100, 200.0), 3);
+    }
+
+    #[test]
+    fn grid_thumb_rect_fits_every_density() {
+        for cell_h in [92.0, 108.0, 124.0] {
+            let cell = Rect::new(10.0, 20.0, 108.0, cell_h - 10.0);
+            let thumb = grid_thumb_rect(cell, cell_h);
+            assert!(thumb.left() >= cell.left() && thumb.right() <= cell.right());
+            // Name baseline (thumb bottom + 16) and marks (+28) fit.
+            assert!(thumb.bottom() + 28.0 <= cell.bottom() + 6.0, "{cell_h}");
+            assert!(thumb.height() >= 44.0 && thumb.width() >= 88.0);
+        }
     }
 
     #[test]

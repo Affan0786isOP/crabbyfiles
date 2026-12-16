@@ -179,7 +179,7 @@ class MainActivity : Activity() {
         when {
             device == null -> status("Pick a device first")
             pickedFiles.isEmpty() -> status("Pick files first")
-            pin.length != 6 -> status("Enter the receiver's 6-digit PIN")
+            pin.length != 6 && !pin.startsWith("ct1_") -> status("Enter the receiver's 6-digit PIN")
             else -> executor.execute {
                 try {
                     val files = Transfer.prepareOutgoing(contentResolver, pickedFiles)
@@ -208,6 +208,7 @@ class MainActivity : Activity() {
             return
         }
         val pin = Protocol.generatePin()
+        val token = Protocol.generatePairingToken()
         receiving.set(true)
         receiveButton.text = "Receive: on · PIN $pin (tap to stop)"
         executor.execute {
@@ -219,7 +220,7 @@ class MainActivity : Activity() {
                 while (receiving.get()) {
                     val destDir = File(getExternalFilesDir(null), "received")
                     val written = Transfer.receiveOnce(
-                        listener, destDir, identity, pin,
+                        listener, destDir, identity, listOf(pin, token),
                         confirm = { sender, files -> confirmIncoming(sender, files) },
                     ) { received, total -> status("Received $received / $total bytes") }
                     status("Received ${written.size} file(s) into ${destDir.path}")
@@ -272,9 +273,9 @@ class MainActivity : Activity() {
                 }
             }
             Intent.ACTION_VIEW -> {
-                // crabby-share://pair?v=2&name=..&fp=..&pin=..&addr=host:port
+                // crabby-share://pair?v=3&name=..&fp=..&tok=ct1_..&addr=host:port (legacy pin= still parses)
                 val uri = intent.data ?: return
-                uri.getQueryParameter("pin")?.let { pinInput.setText(it) }
+                (uri.getQueryParameter("tok") ?: uri.getQueryParameter("pin"))?.let { pinInput.setText(it) }
                 val name = uri.getQueryParameter("name")
                 val addr = uri.getQueryParameter("addr")
                 status("Pairing link for $name at $addr — TODO preselect device")

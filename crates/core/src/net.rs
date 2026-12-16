@@ -1,6 +1,8 @@
 //! Network file access, std only: a minimal HTTP/1.1 client (redirects,
 //! chunked transfer decoding, Basic auth), a WebDAV client built on it
-//! (PROPFIND/GET/PUT/DELETE/MKCOL), and an FTP client (passive mode).
+//! (PROPFIND/GET/PUT/DELETE/MKCOL plus OPTIONS/HEAD/range/conditional
+//! PUT/MOVE/COPY/PROPPATCH/LOCK/UNLOCK and bounded recursive listing),
+//! and an FTP client (passive mode).
 //!
 //! `https://` URLs run over our own TLS 1.3 client
 //! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
@@ -524,6 +526,10 @@ pub struct DavEntry {
     pub content_type: Option<String>,
     pub last_modified: Option<String>,
     pub etag: Option<String>,
+    pub creation_date: Option<String>,
+    /// HTTP status from the response/propstat (200 when props are
+    /// present; e.g. 404 for a per-resource error inside a 207).
+    pub status: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -534,8 +540,69 @@ pub struct DavClient {
 
 const PROPFIND_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
 <D:propfind xmlns:D=\"DAV:\"><D:prop><D:displayname/><D:resourcetype/>\
-<D:getcontentlength/><D:getcontenttype/><D:getlastmodified/><D:getetag/>\
+<D:getcontentlength/><D:getcontenttype/><D:getlastmodified/><D:getetag/><D:creationdate/>\
 </D:prop></D:propfind>";
+
+/// Server capabilities from `OPTIONS` (RFC 4918 §10.1): the `DAV`
+/// compliance classes and the `Allow` method list, verbatim.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DavCapabilities {
+    pub dav_classes: Vec<String>,
+    pub allow: Vec<String>,
+}
+
+impl DavCapabilities {
+    pub fn supports(&self, method: &str) -> bool {
+        self.allow.iter().any(|m| m.eq_ignore_ascii_case(method))
+    }
+    /// Class 2 = locking support.
+    pub fn supports_locking(&self) -> bool {
+        self.dav_classes.iter().any(|c| c == "2")
+    }
+}
+
+/// `HEAD` result: metadata without a body transfer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DavHead {
+    pub content_length: Option<u64>,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub accept_ranges: bool,
+}
+
+/// A `GET` with `Range`: `partial` is false when the server ignored
+/// the range and returned the whole resource (200 instead of 206) —
+/// callers doing resumable reads must check it, not assume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DavRange {
+    pub data: Vec<u8>,
+    pub partial: bool,
+    pub content_range: Option<String>,
+}
+
+/// An exclusive write lock granted by `LOCK` (RFC 4918 §9.10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DavLock {
+    /// Opaque lock token URI (`opaquelocktoken:...`).
+    pub token: String,
+    pub timeout: Option<String>,
+}
+
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 impl DavClient {
     pub fn new(base_url: &str) -> Result<DavClient> {
@@ -627,6 +694,301 @@ impl DavClient {
             .request("MKCOL", &self.url_string(path), &[], None)?;
         expect_success(&response)
     }
+
+    /// Absolute URL for `path` with no userinfo: `Destination` headers
+    /// must never carry the password to the server (or its logs).
+    fn destination_string(&self, path: &str) -> String {
+        let url = self.url_for(path);
+        format!("{}://{}{}", url.scheme, url.host_header(), url.path)
+    }
+
+    /// `OPTIONS`: DAV compliance classes + allowed methods.
+    pub fn options(&self, path: &str) -> Result<DavCapabilities> {
+        let response = self
+            .http
+            .request("OPTIONS", &self.url_string(path), &[], None)?;
+        expect_success(&response)?;
+        let split = |value: Option<&str>| -> Vec<String> {
+            value
+                .unwrap_or("")
+                .split(',')
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect()
+        };
+        Ok(DavCapabilities {
+            dav_classes: split(response.header("DAV")),
+            allow: split(response.header("Allow")),
+        })
+    }
+
+    /// `HEAD`: metadata only.
+    pub fn head(&self, path: &str) -> Result<DavHead> {
+        let response = self
+            .http
+            .request("HEAD", &self.url_string(path), &[], None)?;
+        expect_success(&response)?;
+        Ok(DavHead {
+            content_length: response
+                .header("Content-Length")
+                .and_then(|v| v.trim().parse().ok()),
+            content_type: response.header("Content-Type").map(str::to_string),
+            etag: response.header("ETag").map(str::to_string),
+            last_modified: response.header("Last-Modified").map(str::to_string),
+            accept_ranges: response
+                .header("Accept-Ranges")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("bytes")),
+        })
+    }
+
+    /// `PROPFIND` depth 0 for one resource.
+    pub fn stat(&self, path: &str) -> Result<DavEntry> {
+        self.propfind(path, 0)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NetError::Invalid("empty PROPFIND response".into()))
+    }
+
+    /// `GET` a byte range (`end` inclusive; `None` = to EOF).
+    pub fn get_range(&self, path: &str, start: u64, end: Option<u64>) -> Result<DavRange> {
+        if let Some(end) = end {
+            if end < start {
+                return invalid("range end before start");
+            }
+        }
+        let range = match end {
+            Some(end) => format!("bytes={start}-{end}"),
+            None => format!("bytes={start}-"),
+        };
+        let headers = vec![("Range".to_string(), range)];
+        let response = self
+            .http
+            .request("GET", &self.url_string(path), &headers, None)?;
+        if response.status != 206 && response.status != 200 {
+            return Err(NetError::Http {
+                status: response.status,
+                reason: response.reason,
+            });
+        }
+        Ok(DavRange {
+            partial: response.status == 206,
+            content_range: response.header("Content-Range").map(str::to_string),
+            data: response.body,
+        })
+    }
+
+    /// Conditional `PUT`: `If-Match: etag` when `etag` is given
+    /// (lost-update protection), `If-None-Match: *` when
+    /// `create_only` (fail if the resource exists). A precondition
+    /// failure surfaces as `Http { status: 412, .. }`.
+    pub fn put_conditional(
+        &self,
+        path: &str,
+        data: &[u8],
+        etag: Option<&str>,
+        create_only: bool,
+    ) -> Result<()> {
+        let mut headers = Vec::new();
+        if let Some(etag) = etag {
+            headers.push(("If-Match".to_string(), etag.to_string()));
+        }
+        if create_only {
+            headers.push(("If-None-Match".to_string(), "*".to_string()));
+        }
+        let response = self
+            .http
+            .request("PUT", &self.url_string(path), &headers, Some(data))?;
+        expect_success(&response)
+    }
+
+    fn move_copy(
+        &self,
+        method: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        depth: Option<&str>,
+    ) -> Result<()> {
+        let mut headers = vec![
+            ("Destination".to_string(), self.destination_string(to)),
+            (
+                "Overwrite".to_string(),
+                if overwrite { "T" } else { "F" }.to_string(),
+            ),
+        ];
+        if let Some(depth) = depth {
+            headers.push(("Depth".to_string(), depth.to_string()));
+        }
+        let response = self
+            .http
+            .request(method, &self.url_string(from), &headers, None)?;
+        // 207 here means some members failed (partial MOVE/COPY of a
+        // collection): surface it instead of claiming success.
+        if response.status == 207 {
+            let failed: Vec<String> = parse_multistatus(&response.text())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.status >= 400)
+                .map(|e| format!("{} ({})", e.href, e.status))
+                .collect();
+            if !failed.is_empty() {
+                return Err(NetError::Invalid(format!(
+                    "{method} partially failed: {}",
+                    failed.join(", ")
+                )));
+            }
+            return Ok(());
+        }
+        expect_success(&response)
+    }
+
+    /// `MOVE` (rename) within the server. `overwrite=false` sends
+    /// `Overwrite: F`, so an existing destination fails with 412.
+    pub fn move_to(&self, from: &str, to: &str, overwrite: bool) -> Result<()> {
+        self.move_copy("MOVE", from, to, overwrite, None)
+    }
+
+    /// `COPY` within the server; collections copy recursively
+    /// (`Depth: infinity`, the RFC default made explicit).
+    pub fn copy_to(&self, from: &str, to: &str, overwrite: bool) -> Result<()> {
+        self.move_copy("COPY", from, to, overwrite, Some("infinity"))
+    }
+
+    /// `PROPPATCH` the `displayname` property.
+    pub fn set_display_name(&self, path: &str, name: &str) -> Result<()> {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop>\
+             <D:displayname>{}</D:displayname>\
+             </D:prop></D:set></D:propertyupdate>",
+            xml_escape(name)
+        );
+        let headers = vec![(
+            "Content-Type".to_string(),
+            "application/xml; charset=utf-8".to_string(),
+        )];
+        let response = self.http.request(
+            "PROPPATCH",
+            &self.url_string(path),
+            &headers,
+            Some(body.as_bytes()),
+        )?;
+        if response.status == 207 {
+            let failed = parse_multistatus(&response.text())
+                .unwrap_or_default()
+                .into_iter()
+                .any(|e| e.status >= 400);
+            if failed {
+                return Err(NetError::Invalid("PROPPATCH rejected by server".into()));
+            }
+            return Ok(());
+        }
+        expect_success(&response)
+    }
+
+    /// `LOCK` an exclusive write lock. Servers without class-2 DAV
+    /// answer 405/501, surfaced as `Http`.
+    pub fn lock(&self, path: &str, owner: &str, timeout_secs: u32) -> Result<DavLock> {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>\
+             <D:locktype><D:write/></D:locktype>\
+             <D:owner>{}</D:owner></D:lockinfo>",
+            xml_escape(owner)
+        );
+        let headers = vec![
+            (
+                "Content-Type".to_string(),
+                "application/xml; charset=utf-8".to_string(),
+            ),
+            ("Timeout".to_string(), format!("Second-{timeout_secs}")),
+            ("Depth".to_string(), "0".to_string()),
+        ];
+        let response = self.http.request(
+            "LOCK",
+            &self.url_string(path),
+            &headers,
+            Some(body.as_bytes()),
+        )?;
+        expect_success(&response)?;
+        let xml = response.text();
+        // <D:locktoken><D:href>opaquelocktoken:...</D:href></D:locktoken>
+        let token = split_elements(&xml, "locktoken")
+            .into_iter()
+            .next()
+            .and_then(|inner| element_text(&inner, "href"))
+            .or_else(|| {
+                response
+                    .header("Lock-Token")
+                    .map(|v| v.trim_matches(['<', '>']).to_string())
+            })
+            .ok_or_else(|| NetError::Invalid("LOCK response has no lock token".into()))?;
+        Ok(DavLock {
+            token,
+            timeout: element_text(&xml, "timeout"),
+        })
+    }
+
+    /// `UNLOCK` a lock taken with [`DavClient::lock`].
+    pub fn unlock(&self, path: &str, token: &str) -> Result<()> {
+        let headers = vec![("Lock-Token".to_string(), format!("<{token}>"))];
+        let response = self
+            .http
+            .request("UNLOCK", &self.url_string(path), &headers, None)?;
+        expect_success(&response)
+    }
+
+    /// Bounded recursive listing: breadth-first `PROPFIND` depth 1
+    /// (many servers reject `Depth: infinity`), revisiting no
+    /// collection twice, stopping at `max_depth`/`max_entries`.
+    /// Returned hrefs are server paths, suitable for `get`/`stat`
+    /// only when they are under the base path; display names and
+    /// collection flags are always usable.
+    pub fn list_recursive(
+        &self,
+        path: &str,
+        max_depth: usize,
+        max_entries: usize,
+    ) -> Result<Vec<DavEntry>> {
+        let mut out: Vec<DavEntry> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut queue: Vec<(String, usize)> = vec![(path.to_string(), 0)];
+        while let Some((dir, depth)) = queue.first().cloned() {
+            queue.remove(0);
+            let entries = self.propfind(&dir, 1)?;
+            for entry in entries {
+                // Skip the collection itself (first/self entry).
+                let href_norm = entry.href.trim_end_matches('/').to_string();
+                if entry.is_collection && seen.contains(&href_norm) {
+                    continue;
+                }
+                if entry.is_collection {
+                    seen.push(href_norm);
+                    if depth < max_depth {
+                        // Child path relative to the base for the next
+                        // PROPFIND: strip the base path prefix.
+                        let base_path = self.base.path.trim_end_matches('/');
+                        let rel = entry
+                            .href
+                            .strip_prefix(base_path)
+                            .unwrap_or(&entry.href)
+                            .trim_matches('/')
+                            .to_string();
+                        if rel != dir.trim_matches('/') {
+                            queue.push((rel, depth + 1));
+                        }
+                    }
+                }
+                if !(entry.is_collection && depth == 0 && out.is_empty()) {
+                    out.push(entry);
+                    if out.len() >= max_entries {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn expect_success(response: &HttpResponse) -> Result<()> {
@@ -650,8 +1012,36 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>> {
         if href.is_empty() {
             continue;
         }
+        // Props live in propstat blocks, each with its own status:
+        // a 404 propstat (unknown props) must not shadow the 200 one,
+        // and a bare <status> marks a per-resource error (partial
+        // MOVE/COPY/DELETE inside a 207).
+        let propstats = split_elements(&response_xml, "propstat");
+        let mut status = 200u16;
+        let mut props_xml = response_xml.clone();
+        if propstats.is_empty() {
+            if let Some(st) = element_text(&response_xml, "status") {
+                status = parse_http_status(&st).unwrap_or(status);
+            }
+        } else {
+            let mut chosen: Option<String> = None;
+            for block in &propstats {
+                let block_status = element_text(block, "status")
+                    .and_then(|st| parse_http_status(&st))
+                    .unwrap_or(200);
+                if (200..300).contains(&block_status) {
+                    chosen = Some(block.clone());
+                    status = block_status;
+                    break;
+                }
+                status = block_status;
+            }
+            if let Some(block) = chosen {
+                props_xml = block;
+            }
+        }
         let decoded_href = percent_decode(&href);
-        let display_name = element_text(&response_xml, "displayname")
+        let display_name = element_text(&props_xml, "displayname")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 decoded_href
@@ -661,27 +1051,34 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>> {
                     .unwrap_or("")
                     .to_string()
             });
-        let is_collection = split_elements(&response_xml, "collection")
+        let is_collection = split_elements(&props_xml, "collection")
             .into_iter()
             .next()
             .is_some()
-            || response_xml.contains(":collection")
+            || props_xml.contains(":collection")
             || href.ends_with('/');
         entries.push(DavEntry {
             href: decoded_href,
             display_name,
             is_collection,
-            content_length: element_text(&response_xml, "getcontentlength")
+            content_length: element_text(&props_xml, "getcontentlength")
                 .and_then(|s| s.trim().parse().ok()),
-            content_type: element_text(&response_xml, "getcontenttype"),
-            last_modified: element_text(&response_xml, "getlastmodified"),
-            etag: element_text(&response_xml, "getetag"),
+            content_type: element_text(&props_xml, "getcontenttype"),
+            last_modified: element_text(&props_xml, "getlastmodified"),
+            etag: element_text(&props_xml, "getetag"),
+            creation_date: element_text(&props_xml, "creationdate"),
+            status,
         });
     }
     if entries.is_empty() && !xml.contains("multistatus") {
         return invalid("not a DAV multistatus document");
     }
     Ok(entries)
+}
+
+/// `HTTP/1.1 404 Not Found` -> 404.
+fn parse_http_status(text: &str) -> Option<u16> {
+    text.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Inner XML of every `<...:name>...</...:name>` element (non-nested use).
@@ -1528,5 +1925,146 @@ mod tests {
         assert!(commands.iter().any(|c| c == "USER roshan"));
         assert!(commands.iter().any(|c| c == "PASV"));
         assert!(commands.iter().any(|c| c == "STOR upload.bin"));
+    }
+    #[test]
+    fn multistatus_propstat_statuses() {
+        // 404 propstat for unknown props must not shadow the 200 one;
+        // a bare status marks a per-resource error inside the 207.
+        let xml = r#"<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/a.txt</D:href>
+    <D:propstat><D:prop><D:displayname>a.txt</D:displayname>
+      <D:getcontentlength>5</D:getcontentlength></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+    <D:propstat><D:prop><D:creationdate/></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+  </D:response>
+  <D:response><D:href>/dav/gone.txt</D:href>
+    <D:status>HTTP/1.1 423 Locked</D:status></D:response>
+</D:multistatus>"#;
+        let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(entries[0].status, 200);
+        assert_eq!(entries[0].content_length, Some(5));
+        assert_eq!(entries[1].status, 423);
+    }
+
+    #[test]
+    fn webdav_depth_against_mock() {
+        let lock_xml = r#"<?xml version="1.0"?>
+<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>
+<D:timeout>Second-600</D:timeout>
+<D:locktoken><D:href>opaquelocktoken:abc-123</D:href></D:locktoken>
+</D:activelock></D:lockdiscovery></D:prop>"#;
+        let (base, captured) = mock_http(move |request| {
+            if request.starts_with("OPTIONS ") {
+                b"HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nAllow: OPTIONS, PROPFIND, GET, PUT, MOVE, COPY, LOCK, UNLOCK\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else if request.starts_with("HEAD ") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Type: text/plain\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\n\r\n".to_vec()
+            } else if request.starts_with("GET ") && request.contains("Range: bytes=2-5") {
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\ncdef".to_vec()
+            } else if request.starts_with("LOCK ") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                    lock_xml.len(),
+                    lock_xml
+                )
+                .into_bytes()
+            } else if request.starts_with("MOVE ")
+                || request.starts_with("COPY ")
+                || request.starts_with("UNLOCK ")
+                || request.starts_with("PUT ")
+            {
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else if request.starts_with("PROPPATCH ") {
+                let body = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/a.txt</D:href><D:propstat><D:prop><D:displayname/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+        // Credentials in the base URL must not leak into Destination.
+        let authed = base.replacen("http://", "http://alice:secret@", 1);
+        let dav = DavClient::new(&format!("{authed}/dav")).unwrap();
+
+        let caps = dav.options("").unwrap();
+        assert!(caps.supports("MOVE"));
+        assert!(caps.supports_locking());
+
+        let head = dav.head("a.txt").unwrap();
+        assert_eq!(head.content_length, Some(42));
+        assert_eq!(head.etag.as_deref(), Some("\"v1\""));
+        assert!(head.accept_ranges);
+
+        let range = dav.get_range("a.txt", 2, Some(5)).unwrap();
+        assert!(range.partial);
+        assert_eq!(range.data, b"cdef");
+        assert!(dav.get_range("a.txt", 5, Some(2)).is_err());
+
+        dav.put_conditional("a.txt", b"new", Some("\"v1\""), false)
+            .unwrap();
+        dav.move_to("a.txt", "b final.txt", false).unwrap();
+        dav.copy_to("b final.txt", "c.txt", true).unwrap();
+        dav.set_display_name("c.txt", "See & <C>").unwrap();
+        let lock = dav.lock("c.txt", "crabby", 600).unwrap();
+        assert_eq!(lock.token, "opaquelocktoken:abc-123");
+        dav.unlock("c.txt", &lock.token).unwrap();
+
+        let requests = captured.lock().unwrap();
+        let joined = requests.join("\n---\n");
+        assert!(joined.contains("If-Match: \"v1\""), "{joined}");
+        assert!(joined.contains("MOVE /dav/a.txt "), "{joined}");
+        assert!(
+            joined.contains("Destination: http://127.0.0.1:"),
+            "{joined}"
+        );
+        assert!(joined.contains("/dav/b%20final.txt"), "{joined}");
+        assert!(!joined.contains("Destination: http://alice"), "{joined}");
+        assert!(joined.contains("Overwrite: F"), "{joined}");
+        assert!(joined.contains("Depth: infinity"), "{joined}");
+        assert!(joined.contains("See &amp; &lt;C&gt;"), "{joined}");
+        assert!(
+            joined.contains("Lock-Token: <opaquelocktoken:abc-123>"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn webdav_list_recursive_bounded() {
+        let (base, _captured) = mock_http(|request| {
+            let body = if request.contains("PROPFIND /dav/sub/")
+                || request.contains("PROPFIND /dav/sub ")
+            {
+                r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+                <D:response><D:href>/dav/sub/</D:href><D:propstat><D:prop><D:displayname>sub</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                <D:response><D:href>/dav/sub/deep.txt</D:href><D:propstat><D:prop><D:displayname>deep.txt</D:displayname><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>"#
+            } else {
+                r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+                <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:displayname>dav</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                <D:response><D:href>/dav/top.txt</D:href><D:propstat><D:prop><D:displayname>top.txt</D:displayname><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                <D:response><D:href>/dav/sub/</D:href><D:propstat><D:prop><D:displayname>sub</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>"#
+            };
+            format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        let all = dav.list_recursive("", 4, 100).unwrap();
+        let names: Vec<&str> = all.iter().map(|e| e.display_name.as_str()).collect();
+        assert_eq!(names, vec!["top.txt", "sub", "deep.txt"]);
+        // Depth cap: no descent.
+        let shallow = dav.list_recursive("", 0, 100).unwrap();
+        assert_eq!(shallow.len(), 2);
+        // Entry cap.
+        assert_eq!(dav.list_recursive("", 4, 1).unwrap().len(), 1);
     }
 }
