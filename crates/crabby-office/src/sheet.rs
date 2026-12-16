@@ -1,0 +1,1728 @@
+//! Crabby Sheets model: sparse cells plus a real formula
+//! lexer/parser/evaluator (refs, ranges, operators, common
+//! functions, cycle detection), number formats, CSV and
+//! own-format (`CRABSHEET 1`) IO. No .xlsx claim (see GAPS.md).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::{esc, split_fields};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CellAddr {
+    pub col: u32,
+    pub row: u32,
+}
+
+impl CellAddr {
+    pub fn new(col: u32, row: u32) -> Self {
+        Self { col, row }
+    }
+    /// Parse `B12` / `$B$12` (case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().replace('$', "");
+        let split = s.find(|c: char| c.is_ascii_digit())?;
+        let (letters, digits) = s.split_at(split);
+        if letters.is_empty()
+            || digits.is_empty()
+            || !letters.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        let mut col: u32 = 0;
+        for c in letters.chars() {
+            col = col
+                .checked_mul(26)?
+                .checked_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+        }
+        let row: u32 = digits.parse().ok()?;
+        if row == 0 {
+            return None;
+        }
+        Some(Self {
+            col: col - 1,
+            row: row - 1,
+        })
+    }
+    pub fn col_letters(col: u32) -> String {
+        let mut n = col + 1;
+        let mut out = Vec::new();
+        while n > 0 {
+            let rem = (n - 1) % 26;
+            out.push((b'A' + rem as u8) as char);
+            n = (n - 1) / 26;
+        }
+        out.iter().rev().collect()
+    }
+    pub fn name(self) -> String {
+        format!("{}{}", Self::col_letters(self.col), self.row + 1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellValue {
+    Empty,
+    Number(f64),
+    Text(String),
+    Bool(bool),
+    /// Spreadsheet error code such as `#DIV/0!`.
+    Error(String),
+}
+
+impl CellValue {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Number(n) => format_number(*n),
+            Self::Text(s) => s.clone(),
+            Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Self::Error(e) => e.clone(),
+        }
+    }
+    pub fn as_number(&self) -> Result<f64, String> {
+        match self {
+            Self::Empty => Ok(0.0),
+            Self::Number(n) => Ok(*n),
+            Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            Self::Text(s) => s.trim().parse::<f64>().map_err(|_| "#VALUE!".to_string()),
+            Self::Error(e) => Err(e.clone()),
+        }
+    }
+    pub fn truthy(&self) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(*b),
+            Self::Number(n) => Ok(*n != 0.0),
+            Self::Empty => Ok(false),
+            Self::Text(s) if s.eq_ignore_ascii_case("true") => Ok(true),
+            Self::Text(s) if s.eq_ignore_ascii_case("false") => Ok(false),
+            Self::Text(_) => Err("#VALUE!".into()),
+            Self::Error(e) => Err(e.clone()),
+        }
+    }
+}
+
+/// Trim float noise: integers bare, else up to 10 significant
+/// decimals without trailing zeros.
+pub fn format_number(n: f64) -> String {
+    if !n.is_finite() {
+        return "#NUM!".into();
+    }
+    if n == n.trunc() && n.abs() < 1e15 {
+        return format!("{}", n as i64);
+    }
+    let mut s = format!("{n:.10}");
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumFmt {
+    General,
+    Fixed2,
+    Percent,
+    Currency,
+    Thousands,
+}
+
+impl NumFmt {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Fixed2 => "0.00",
+            Self::Percent => "Percent",
+            Self::Currency => "Currency",
+            Self::Thousands => "#,##0",
+        }
+    }
+    pub fn format(self, v: &CellValue) -> String {
+        let CellValue::Number(n) = v else {
+            return v.display();
+        };
+        match self {
+            Self::General => format_number(*n),
+            Self::Fixed2 => format!("{n:.2}"),
+            Self::Percent => format!("{:.1}%", n * 100.0),
+            Self::Currency => {
+                if *n < 0.0 {
+                    format!("-${:.2}", -n)
+                } else {
+                    format!("${n:.2}")
+                }
+            }
+            Self::Thousands => {
+                let neg = *n < 0.0;
+                let whole = n.abs().trunc() as u64;
+                let digits = whole.to_string();
+                let mut out = String::new();
+                for (i, c) in digits.chars().enumerate() {
+                    if i > 0 && (digits.len() - i) % 3 == 0 {
+                        out.push(',');
+                    }
+                    out.push(c);
+                }
+                format!("{}{out}", if neg { "-" } else { "" })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellFormat {
+    pub bold: bool,
+    pub italic: bool,
+    /// 0xRRGGBB fill, `None` = theme surface.
+    pub fill: Option<u32>,
+    pub ink: Option<u32>,
+    pub align_right: bool,
+    pub num_fmt: NumFmt,
+}
+
+impl Default for CellFormat {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            fill: None,
+            ink: None,
+            align_right: false,
+            num_fmt: NumFmt::General,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    /// What the user typed: literal or `=formula`.
+    pub input: String,
+    pub format: CellFormat,
+}
+
+impl Cell {
+    pub fn is_formula(&self) -> bool {
+        self.input.starts_with('=')
+    }
+}
+
+// ---------------- formula AST + parser ----------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Expr {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Ref(CellAddr),
+    Range(CellAddr, CellAddr),
+    Neg(Box<Expr>),
+    Percent(Box<Expr>),
+    Bin(Box<Expr>, BinOp, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Num(f64),
+    Str(String),
+    Ident(String),
+    Op(&'static str),
+    LParen,
+    RParen,
+    Comma,
+    Colon,
+    Percent,
+}
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            c if c.is_whitespace() => i += 1,
+            '(' => {
+                toks.push(Tok::LParen);
+                i += 1;
+            }
+            ')' => {
+                toks.push(Tok::RParen);
+                i += 1;
+            }
+            ',' | ';' => {
+                toks.push(Tok::Comma);
+                i += 1;
+            }
+            ':' => {
+                toks.push(Tok::Colon);
+                i += 1;
+            }
+            '%' => {
+                toks.push(Tok::Percent);
+                i += 1;
+            }
+            '"' => {
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match chars.get(i) {
+                        None => return Err("#VALUE!".into()),
+                        Some('"') if chars.get(i + 1) == Some(&'"') => {
+                            s.push('"');
+                            i += 2;
+                        }
+                        Some('"') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(ch) => {
+                            s.push(*ch);
+                            i += 1;
+                        }
+                    }
+                }
+                toks.push(Tok::Str(s));
+            }
+            '<' | '>' | '=' => {
+                let two: String = chars[i..(i + 2).min(chars.len())].iter().collect();
+                let op: &'static str = match two.as_str() {
+                    "<=" => "<=",
+                    ">=" => ">=",
+                    "<>" => "<>",
+                    _ => match c {
+                        '<' => "<",
+                        '>' => ">",
+                        _ => "=",
+                    },
+                };
+                i += op.len();
+                toks.push(Tok::Op(op));
+            }
+            '+' | '-' | '*' | '/' | '^' | '&' => {
+                let op: &'static str = match c {
+                    '+' => "+",
+                    '-' => "-",
+                    '*' => "*",
+                    '/' => "/",
+                    '^' => "^",
+                    _ => "&",
+                };
+                toks.push(Tok::Op(op));
+                i += 1;
+            }
+            c if c.is_ascii_digit()
+                || (c == '.' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit())) =>
+            {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                    i += 1;
+                }
+                if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                    let mut j = i + 1;
+                    if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j].is_ascii_digit() {
+                        i = j;
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+                let text: String = chars[start..i].iter().collect();
+                toks.push(Tok::Num(text.parse().map_err(|_| "#VALUE!".to_string())?));
+            }
+            c if c.is_ascii_alphabetic() || c == '$' || c == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || chars[i] == '$'
+                        || chars[i] == '_'
+                        || chars[i] == '.')
+                {
+                    i += 1;
+                }
+                toks.push(Tok::Ident(chars[start..i].iter().collect()));
+            }
+            _ => return Err("#NAME?".into()),
+        }
+    }
+    Ok(toks)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+    fn next(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn expect(&mut self, t: &Tok) -> Result<(), String> {
+        if self.next().as_ref() == Some(t) {
+            Ok(())
+        } else {
+            Err("#VALUE!".into())
+        }
+    }
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_cmp()
+    }
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_concat()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op("=")) => BinOp::Eq,
+                Some(Tok::Op("<>")) => BinOp::Ne,
+                Some(Tok::Op("<")) => BinOp::Lt,
+                Some(Tok::Op("<=")) => BinOp::Le,
+                Some(Tok::Op(">")) => BinOp::Gt,
+                Some(Tok::Op(">=")) => BinOp::Ge,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_concat()?;
+            lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+    fn parse_concat(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add()?;
+        while self.peek() == Some(&Tok::Op("&")) {
+            self.next();
+            let rhs = self.parse_add()?;
+            lhs = Expr::Bin(Box::new(lhs), BinOp::Concat, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op("+")) => BinOp::Add,
+                Some(Tok::Op("-")) => BinOp::Sub,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_mul()?;
+            lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_pow()?;
+        loop {
+            let op = match self.peek() {
+                Some(Tok::Op("*")) => BinOp::Mul,
+                Some(Tok::Op("/")) => BinOp::Div,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_pow()?;
+            lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+    fn parse_pow(&mut self) -> Result<Expr, String> {
+        let lhs = self.parse_unary()?;
+        if self.peek() == Some(&Tok::Op("^")) {
+            self.next();
+            let rhs = self.parse_pow()?;
+            return Ok(Expr::Bin(Box::new(lhs), BinOp::Pow, Box::new(rhs)));
+        }
+        Ok(lhs)
+    }
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Some(Tok::Op("-")) => {
+                self.next();
+                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
+            }
+            Some(Tok::Op("+")) => {
+                self.next();
+                self.parse_unary()
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_atom()?;
+        while self.peek() == Some(&Tok::Percent) {
+            self.next();
+            e = Expr::Percent(Box::new(e));
+        }
+        Ok(e)
+    }
+    fn parse_atom(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Some(Tok::Num(n)) => Ok(Expr::Num(n)),
+            Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::LParen) => {
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Some(Tok::Ident(name)) => {
+                if self.peek() == Some(&Tok::LParen) {
+                    self.next();
+                    let mut args = Vec::new();
+                    if self.peek() != Some(&Tok::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if self.peek() == Some(&Tok::Comma) {
+                                self.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    return Ok(Expr::Call(name.to_ascii_uppercase(), args));
+                }
+                if name.eq_ignore_ascii_case("true") {
+                    return Ok(Expr::Bool(true));
+                }
+                if name.eq_ignore_ascii_case("false") {
+                    return Ok(Expr::Bool(false));
+                }
+                let addr = CellAddr::parse(&name).ok_or_else(|| "#NAME?".to_string())?;
+                if self.peek() == Some(&Tok::Colon) {
+                    self.next();
+                    match self.next() {
+                        Some(Tok::Ident(end)) => {
+                            let end = CellAddr::parse(&end).ok_or_else(|| "#REF!".to_string())?;
+                            Ok(Expr::Range(addr, end))
+                        }
+                        _ => Err("#REF!".into()),
+                    }
+                } else {
+                    Ok(Expr::Ref(addr))
+                }
+            }
+            _ => Err("#VALUE!".into()),
+        }
+    }
+}
+
+fn parse_formula(src: &str) -> Result<Expr, String> {
+    let mut p = Parser {
+        toks: lex(src)?,
+        pos: 0,
+    };
+    let e = p.parse_expr()?;
+    if p.pos != p.toks.len() {
+        return Err("#VALUE!".into());
+    }
+    Ok(e)
+}
+
+/// Cell refs a formula depends on (ranges expanded, capped).
+fn dependencies(e: &Expr, out: &mut Vec<CellAddr>) {
+    match e {
+        Expr::Ref(a) => out.push(*a),
+        Expr::Range(a, b) => {
+            for row in a.row.min(b.row)..=a.row.max(b.row) {
+                for col in a.col.min(b.col)..=a.col.max(b.col) {
+                    out.push(CellAddr::new(col, row));
+                    if out.len() > 100_000 {
+                        return;
+                    }
+                }
+            }
+        }
+        Expr::Neg(x) | Expr::Percent(x) => dependencies(x, out),
+        Expr::Bin(a, _, b) => {
+            dependencies(a, out);
+            dependencies(b, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                dependencies(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------- sheet ----------------
+
+const UNDO_CAP: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub name: String,
+    pub cells: BTreeMap<CellAddr, Cell>,
+    pub col_widths: BTreeMap<u32, f32>,
+    pub selected: CellAddr,
+    pub dirty: bool,
+    cache: HashMap<CellAddr, CellValue>,
+    undo: Vec<BTreeMap<CellAddr, Cell>>,
+    redo: Vec<BTreeMap<CellAddr, Cell>>,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self::new("Sheet1")
+    }
+}
+
+impl Sheet {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cells: BTreeMap::new(),
+            col_widths: BTreeMap::new(),
+            selected: CellAddr::new(0, 0),
+            dirty: false,
+            cache: HashMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        self.undo.push(self.cells.clone());
+        if self.undo.len() > UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn undo(&mut self) -> bool {
+        match self.undo.pop() {
+            Some(prev) => {
+                self.redo.push(std::mem::replace(&mut self.cells, prev));
+                self.recalc();
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn redo(&mut self) -> bool {
+        match self.redo.pop() {
+            Some(next) => {
+                self.undo.push(std::mem::replace(&mut self.cells, next));
+                self.recalc();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set a cell from user input (literal or `=formula`).
+    /// Empty input clears the cell. Recalculates dependents.
+    pub fn set(&mut self, addr: CellAddr, input: impl Into<String>) {
+        let input = input.into();
+        self.checkpoint();
+        if input.trim().is_empty() {
+            self.cells.remove(&addr);
+        } else {
+            let format = self.cells.get(&addr).map(|c| c.format).unwrap_or_default();
+            self.cells.insert(addr, Cell { input, format });
+        }
+        self.recalc();
+    }
+    pub fn set_format(&mut self, addr: CellAddr, format: CellFormat) {
+        self.checkpoint();
+        self.cells
+            .entry(addr)
+            .or_insert_with(|| Cell {
+                input: String::new(),
+                format: CellFormat::default(),
+            })
+            .format = format;
+    }
+    pub fn input(&self, addr: CellAddr) -> &str {
+        self.cells
+            .get(&addr)
+            .map(|c| c.input.as_str())
+            .unwrap_or("")
+    }
+    pub fn format(&self, addr: CellAddr) -> CellFormat {
+        self.cells.get(&addr).map(|c| c.format).unwrap_or_default()
+    }
+    pub fn value(&self, addr: CellAddr) -> CellValue {
+        self.cache.get(&addr).cloned().unwrap_or(CellValue::Empty)
+    }
+    pub fn display(&self, addr: CellAddr) -> String {
+        self.format(addr).num_fmt.format(&self.value(addr))
+    }
+    pub fn is_formula(&self, addr: CellAddr) -> bool {
+        self.cells.get(&addr).is_some_and(|c| c.is_formula())
+    }
+    /// (max_col, max_row) over non-empty cells, if any.
+    pub fn used_range(&self) -> Option<(u32, u32)> {
+        self.cells.keys().fold(None, |acc: Option<(u32, u32)>, a| {
+            Some(match acc {
+                None => (a.col, a.row),
+                Some((c, r)) => (c.max(a.col), r.max(a.row)),
+            })
+        })
+    }
+    pub fn col_width(&self, col: u32) -> f32 {
+        self.col_widths.get(&col).copied().unwrap_or(104.0)
+    }
+    /// Sum / count / average of numeric cells in a rectangle
+    /// (status-bar selection stats).
+    pub fn range_stats(&self, a: CellAddr, b: CellAddr) -> (f64, usize, Option<f64>) {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for row in a.row.min(b.row)..=a.row.max(b.row) {
+            for col in a.col.min(b.col)..=a.col.max(b.col) {
+                if let CellValue::Number(n) = self.value(CellAddr::new(col, row)) {
+                    sum += n;
+                    count += 1;
+                }
+            }
+        }
+        (
+            sum,
+            count,
+            if count > 0 {
+                Some(sum / count as f64)
+            } else {
+                None
+            },
+        )
+    }
+
+    /// Insert a blank row at `at`, shifting cells down and
+    /// rewriting formula row refs at/after `at`.
+    pub fn insert_row(&mut self, at: u32) {
+        self.checkpoint();
+        let old = std::mem::take(&mut self.cells);
+        for (addr, mut cell) in old {
+            if cell.is_formula() {
+                cell.input = shift_formula_refs(&cell.input, 0, at, 1);
+            }
+            let addr = if addr.row >= at {
+                CellAddr::new(addr.col, addr.row + 1)
+            } else {
+                addr
+            };
+            self.cells.insert(addr, cell);
+        }
+        self.recalc();
+    }
+    /// Sort rows `[first..=last]` by the numeric/text value in
+    /// `by_col` (stable). Formulas move with their row as text.
+    pub fn sort_rows(&mut self, first: u32, last: u32, by_col: u32, ascending: bool) {
+        if last <= first {
+            return;
+        }
+        self.checkpoint();
+        let max_col = self.used_range().map(|(c, _)| c).unwrap_or(by_col);
+        let mut rows: Vec<Vec<Option<Cell>>> = (first..=last)
+            .map(|r| {
+                (0..=max_col)
+                    .map(|c| self.cells.get(&CellAddr::new(c, r)).cloned())
+                    .collect()
+            })
+            .collect();
+        let key = |row: &Vec<Option<Cell>>| -> (u8, f64, String) {
+            match row.get(by_col as usize).and_then(|c| c.as_ref()) {
+                None => (2, 0.0, String::new()),
+                Some(cell) => match cell.input.trim().parse::<f64>() {
+                    Ok(n) => (0, n, String::new()),
+                    Err(_) => (1, 0.0, cell.input.to_lowercase()),
+                },
+            }
+        };
+        rows.sort_by(|a, b| {
+            let ord = key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+        for r in first..=last {
+            for c in 0..=max_col {
+                self.cells.remove(&CellAddr::new(c, r));
+            }
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            for (c, cell) in row.into_iter().enumerate() {
+                if let Some(cell) = cell {
+                    self.cells
+                        .insert(CellAddr::new(c as u32, first + i as u32), cell);
+                }
+            }
+        }
+        self.recalc();
+    }
+
+    /// Recompute every cell value. Formula cells evaluate
+    /// recursively with memoisation; cycles yield `#CYCLE!`.
+    pub fn recalc(&mut self) {
+        self.cache.clear();
+        let addrs: Vec<CellAddr> = self.cells.keys().copied().collect();
+        for addr in addrs {
+            let mut visiting = HashSet::new();
+            let v = self.eval_cell(addr, &mut visiting);
+            self.cache.insert(addr, v);
+        }
+    }
+
+    fn eval_cell(&self, addr: CellAddr, visiting: &mut HashSet<CellAddr>) -> CellValue {
+        let Some(cell) = self.cells.get(&addr) else {
+            return CellValue::Empty;
+        };
+        if !cell.is_formula() {
+            return literal_value(&cell.input);
+        }
+        if !visiting.insert(addr) {
+            return CellValue::Error("#CYCLE!".into());
+        }
+        let result = match parse_formula(&cell.input[1..]) {
+            Ok(expr) => match self.eval(&expr, visiting) {
+                Ok(v) => v,
+                Err(e) => CellValue::Error(e),
+            },
+            Err(e) => CellValue::Error(e),
+        };
+        visiting.remove(&addr);
+        result
+    }
+
+    fn eval(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<CellValue, String> {
+        match e {
+            Expr::Num(n) => Ok(CellValue::Number(*n)),
+            Expr::Str(s) => Ok(CellValue::Text(s.clone())),
+            Expr::Bool(b) => Ok(CellValue::Bool(*b)),
+            Expr::Ref(a) => Ok(self.eval_cell(*a, visiting)),
+            Expr::Range(..) => Err("#VALUE!".into()),
+            Expr::Neg(x) => Ok(CellValue::Number(-self.eval(x, visiting)?.as_number()?)),
+            Expr::Percent(x) => Ok(CellValue::Number(
+                self.eval(x, visiting)?.as_number()? / 100.0,
+            )),
+            Expr::Bin(a, op, b) => self.eval_bin(a, *op, b, visiting),
+            Expr::Call(name, args) => self.eval_call(name, args, visiting),
+        }
+    }
+
+    fn eval_bin(
+        &self,
+        a: &Expr,
+        op: BinOp,
+        b: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<CellValue, String> {
+        if op == BinOp::Concat {
+            let l = self.eval(a, visiting)?;
+            let r = self.eval(b, visiting)?;
+            if let CellValue::Error(e) = &l {
+                return Err(e.clone());
+            }
+            if let CellValue::Error(e) = &r {
+                return Err(e.clone());
+            }
+            return Ok(CellValue::Text(format!("{}{}", l.display(), r.display())));
+        }
+        let l = self.eval(a, visiting)?;
+        let r = self.eval(b, visiting)?;
+        match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let ord = compare(&l, &r)?;
+                let v = match op {
+                    BinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    BinOp::Ne => ord != std::cmp::Ordering::Equal,
+                    BinOp::Lt => ord == std::cmp::Ordering::Less,
+                    BinOp::Le => ord != std::cmp::Ordering::Greater,
+                    BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    _ => ord != std::cmp::Ordering::Less,
+                };
+                Ok(CellValue::Bool(v))
+            }
+            _ => {
+                let (x, y) = (l.as_number()?, r.as_number()?);
+                let v = match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => {
+                        if y == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        x / y
+                    }
+                    BinOp::Pow => x.powf(y),
+                    _ => unreachable!(),
+                };
+                if !v.is_finite() {
+                    return Err("#NUM!".into());
+                }
+                Ok(CellValue::Number(v))
+            }
+        }
+    }
+
+    /// Flatten an argument into values (ranges expand row-major).
+    fn arg_values(
+        &self,
+        e: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<Vec<CellValue>, String> {
+        match e {
+            Expr::Range(a, b) => {
+                let mut out = Vec::new();
+                for row in a.row.min(b.row)..=a.row.max(b.row) {
+                    for col in a.col.min(b.col)..=a.col.max(b.col) {
+                        out.push(self.eval_cell(CellAddr::new(col, row), visiting));
+                        if out.len() > 100_000 {
+                            return Err("#VALUE!".into());
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            _ => Ok(vec![self.eval(e, visiting)?]),
+        }
+    }
+
+    fn eval_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<CellValue, String> {
+        // Lazy / special forms first.
+        match name {
+            "IF" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                let cond = self.eval(&args[0], visiting)?.truthy()?;
+                if cond {
+                    return self.eval(&args[1], visiting);
+                }
+                return match args.get(2) {
+                    Some(e) => self.eval(e, visiting),
+                    None => Ok(CellValue::Bool(false)),
+                };
+            }
+            "IFERROR" => {
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                return match self.eval(&args[0], visiting) {
+                    Ok(CellValue::Error(_)) | Err(_) => self.eval(&args[1], visiting),
+                    other => other,
+                };
+            }
+            "INDEX" => {
+                // INDEX(range, n) 1-based over the flattened range.
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let values = self.arg_values(&args[0], visiting)?;
+                let n = self.eval(&args[1], visiting)?.as_number()? as i64;
+                if n < 1 || n as usize > values.len() {
+                    return Err("#REF!".into());
+                }
+                return Ok(values[n as usize - 1].clone());
+            }
+            _ => {}
+        }
+        let mut values: Vec<CellValue> = Vec::new();
+        for a in args {
+            values.extend(self.arg_values(a, visiting)?);
+        }
+        let nums = |values: &[CellValue]| -> Result<Vec<f64>, String> {
+            let mut out = Vec::new();
+            for v in values {
+                match v {
+                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Error(e) => return Err(e.clone()),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        };
+        let one_num = |values: &[CellValue]| -> Result<f64, String> {
+            values.first().ok_or("#VALUE!".to_string())?.as_number()
+        };
+        let text_of = |v: &CellValue| -> Result<String, String> {
+            match v {
+                CellValue::Error(e) => Err(e.clone()),
+                other => Ok(other.display()),
+            }
+        };
+        match name {
+            "SUM" => Ok(CellValue::Number(nums(&values)?.iter().sum())),
+            "AVERAGE" | "AVG" => {
+                let ns = nums(&values)?;
+                if ns.is_empty() {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number(ns.iter().sum::<f64>() / ns.len() as f64))
+                }
+            }
+            "MIN" => nums(&values)?
+                .into_iter()
+                .reduce(f64::min)
+                .map(CellValue::Number)
+                .ok_or("#VALUE!".into()),
+            "MAX" => nums(&values)?
+                .into_iter()
+                .reduce(f64::max)
+                .map(CellValue::Number)
+                .ok_or("#VALUE!".into()),
+            "COUNT" => Ok(CellValue::Number(nums(&values)?.len() as f64)),
+            "COUNTA" => Ok(CellValue::Number(
+                values.iter().filter(|v| **v != CellValue::Empty).count() as f64,
+            )),
+            "PRODUCT" => Ok(CellValue::Number(nums(&values)?.iter().product())),
+            "ABS" => Ok(CellValue::Number(one_num(&values)?.abs())),
+            "SQRT" => {
+                let n = one_num(&values)?;
+                if n < 0.0 {
+                    Err("#NUM!".into())
+                } else {
+                    Ok(CellValue::Number(n.sqrt()))
+                }
+            }
+            "ROUND" => {
+                let n = one_num(&values)?;
+                let places = values
+                    .get(1)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(0.0) as i32;
+                let f = 10f64.powi(places);
+                Ok(CellValue::Number((n * f).round() / f))
+            }
+            "POWER" => {
+                let base = one_num(&values)?;
+                let exp = values.get(1).ok_or("#VALUE!".to_string())?.as_number()?;
+                Ok(CellValue::Number(base.powf(exp)))
+            }
+            "MOD" => {
+                let a = one_num(&values)?;
+                let b = values.get(1).ok_or("#VALUE!".to_string())?.as_number()?;
+                if b == 0.0 {
+                    Err("#DIV/0!".into())
+                } else {
+                    Ok(CellValue::Number(a % b))
+                }
+            }
+            "AND" => {
+                let mut all = true;
+                for v in &values {
+                    all &= v.truthy()?;
+                }
+                Ok(CellValue::Bool(all))
+            }
+            "OR" => {
+                let mut any = false;
+                for v in &values {
+                    any |= v.truthy()?;
+                }
+                Ok(CellValue::Bool(any))
+            }
+            "NOT" => Ok(CellValue::Bool(
+                !values.first().ok_or("#VALUE!".to_string())?.truthy()?,
+            )),
+            "LEN" => Ok(CellValue::Number(
+                text_of(values.first().ok_or("#VALUE!".to_string())?)?
+                    .chars()
+                    .count() as f64,
+            )),
+            "UPPER" => Ok(CellValue::Text(
+                text_of(values.first().ok_or("#VALUE!".to_string())?)?.to_uppercase(),
+            )),
+            "LOWER" => Ok(CellValue::Text(
+                text_of(values.first().ok_or("#VALUE!".to_string())?)?.to_lowercase(),
+            )),
+            "TRIM" => Ok(CellValue::Text(
+                text_of(values.first().ok_or("#VALUE!".to_string())?)?
+                    .trim()
+                    .to_string(),
+            )),
+            "CONCAT" => {
+                let mut s = String::new();
+                for v in &values {
+                    s.push_str(&text_of(v)?);
+                }
+                Ok(CellValue::Text(s))
+            }
+            "LEFT" | "RIGHT" => {
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let n = values
+                    .get(1)
+                    .map(|v| v.as_number())
+                    .transpose()?
+                    .unwrap_or(1.0)
+                    .max(0.0) as usize;
+                let chars: Vec<char> = s.chars().collect();
+                let picked: String = if name == "LEFT" {
+                    chars.iter().take(n).collect()
+                } else {
+                    chars.iter().skip(chars.len().saturating_sub(n)).collect()
+                };
+                Ok(CellValue::Text(picked))
+            }
+            "MID" => {
+                let s = text_of(values.first().ok_or("#VALUE!".to_string())?)?;
+                let start = values
+                    .get(1)
+                    .ok_or("#VALUE!".to_string())?
+                    .as_number()?
+                    .max(1.0) as usize;
+                let n = values
+                    .get(2)
+                    .ok_or("#VALUE!".to_string())?
+                    .as_number()?
+                    .max(0.0) as usize;
+                Ok(CellValue::Text(s.chars().skip(start - 1).take(n).collect()))
+            }
+            "PI" => Ok(CellValue::Number(std::f64::consts::PI)),
+            _ => Err("#NAME?".into()),
+        }
+    }
+
+    /// Formula dependency names for a cell (formula-bar / audit).
+    pub fn precedents(&self, addr: CellAddr) -> Vec<String> {
+        let Some(cell) = self.cells.get(&addr) else {
+            return Vec::new();
+        };
+        if !cell.is_formula() {
+            return Vec::new();
+        }
+        match parse_formula(&cell.input[1..]) {
+            Ok(expr) => {
+                let mut out = Vec::new();
+                dependencies(&expr, &mut out);
+                out.sort();
+                out.dedup();
+                out.iter().map(|a| a.name()).collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    // ---------- IO ----------
+    pub fn to_csv(&self) -> String {
+        let Some((max_col, max_row)) = self.used_range() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for row in 0..=max_row {
+            let mut fields = Vec::new();
+            for col in 0..=max_col {
+                let v = self.display(CellAddr::new(col, row));
+                fields.push(csv_field(&v));
+            }
+            out.push_str(&fields.join(","));
+            out.push('\n');
+        }
+        out
+    }
+    pub fn from_csv(name: impl Into<String>, csv: &str) -> Self {
+        let mut sheet = Self::new(name);
+        for (r, row) in parse_csv(csv).into_iter().enumerate() {
+            for (c, field) in row.into_iter().enumerate() {
+                if !field.is_empty() {
+                    sheet.cells.insert(
+                        CellAddr::new(c as u32, r as u32),
+                        Cell {
+                            input: field,
+                            format: CellFormat::default(),
+                        },
+                    );
+                }
+            }
+        }
+        sheet.recalc();
+        sheet.dirty = false;
+        sheet
+    }
+    pub fn to_own_format(&self) -> String {
+        let mut out = format!("CRABSHEET 1\nname|{}\n", esc(&self.name));
+        for (addr, cell) in &self.cells {
+            let f = cell.format;
+            out.push_str(&format!(
+                "cell|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                addr.col,
+                addr.row,
+                f.bold as u8,
+                f.italic as u8,
+                f.fill.map(|c| format!("{c:06x}")).unwrap_or_default(),
+                f.ink.map(|c| format!("{c:06x}")).unwrap_or_default(),
+                f.align_right as u8,
+                f.num_fmt.name(),
+            ));
+            out.push_str(&format!("input|{}\n", esc(&cell.input)));
+        }
+        for (col, w) in &self.col_widths {
+            out.push_str(&format!("colw|{col}|{w:.0}\n"));
+        }
+        out
+    }
+    pub fn from_own_format(s: &str) -> Result<Self, String> {
+        let mut lines = s.lines();
+        if lines.next() != Some("CRABSHEET 1") {
+            return Err("not a CRABSHEET 1 sheet".into());
+        }
+        let mut sheet = Self::new("Sheet1");
+        let mut pending: Option<CellAddr> = None;
+        for line in lines {
+            let f = split_fields(line);
+            match f.first().map(|s| s.as_str()) {
+                Some("name") => sheet.name = f.get(1).cloned().unwrap_or_default(),
+                Some("cell") => {
+                    let col: u32 = f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let row: u32 = f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let addr = CellAddr::new(col, row);
+                    let format = CellFormat {
+                        bold: f.get(3).map(|v| v == "1").unwrap_or(false),
+                        italic: f.get(4).map(|v| v == "1").unwrap_or(false),
+                        fill: f.get(5).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                        ink: f.get(6).and_then(|v| u32::from_str_radix(v, 16).ok()),
+                        align_right: f.get(7).map(|v| v == "1").unwrap_or(false),
+                        num_fmt: match f.get(8).map(|v| v.as_str()) {
+                            Some("0.00") => NumFmt::Fixed2,
+                            Some("Percent") => NumFmt::Percent,
+                            Some("Currency") => NumFmt::Currency,
+                            Some("#,##0") => NumFmt::Thousands,
+                            _ => NumFmt::General,
+                        },
+                    };
+                    sheet.cells.insert(
+                        addr,
+                        Cell {
+                            input: String::new(),
+                            format,
+                        },
+                    );
+                    pending = Some(addr);
+                }
+                Some("input") => {
+                    if let Some(addr) = pending.take() {
+                        if let Some(cell) = sheet.cells.get_mut(&addr) {
+                            cell.input = f.get(1).cloned().unwrap_or_default();
+                        }
+                    }
+                }
+                Some("colw") => {
+                    if let (Some(c), Some(w)) = (
+                        f.get(1).and_then(|v| v.parse::<u32>().ok()),
+                        f.get(2).and_then(|v| v.parse::<f32>().ok()),
+                    ) {
+                        sheet.col_widths.insert(c, w);
+                    }
+                }
+                _ => {}
+            }
+        }
+        sheet.recalc();
+        sheet.dirty = false;
+        Ok(sheet)
+    }
+
+    /// Seeded demo budget (labelled DEMO DATA in the UI).
+    pub fn demo() -> Self {
+        let mut s = Self::new("Harbor Budget");
+        let header = CellFormat {
+            bold: true,
+            fill: Some(0x122a47),
+            ink: Some(0xffffff),
+            ..Default::default()
+        };
+        let money = CellFormat {
+            num_fmt: NumFmt::Currency,
+            align_right: true,
+            ..Default::default()
+        };
+        let put = |s: &mut Self, addr: &str, input: &str, fmt: CellFormat| {
+            let a = CellAddr::parse(addr).unwrap();
+            s.cells.insert(
+                a,
+                Cell {
+                    input: input.into(),
+                    format: fmt,
+                },
+            );
+        };
+        for (addr, label) in [
+            ("A1", "Item"),
+            ("B1", "Qty"),
+            ("C1", "Unit price"),
+            ("D1", "Line total"),
+            ("E1", "Share"),
+        ] {
+            put(&mut s, addr, label, header);
+        }
+        let rows: [(&str, f64, f64); 6] = [
+            ("Design polish", 12.0, 95.0),
+            ("Formula engine", 20.0, 110.0),
+            ("Slide renderer", 16.0, 105.0),
+            ("Screenshot QA", 8.0, 80.0),
+            ("Docs and gaps", 6.0, 70.0),
+            ("Release checks", 4.0, 90.0),
+        ];
+        for (i, (item, qty, price)) in rows.iter().enumerate() {
+            let r = i + 2;
+            put(&mut s, &format!("A{r}"), item, CellFormat::default());
+            put(
+                &mut s,
+                &format!("B{r}"),
+                &format_number(*qty),
+                CellFormat {
+                    align_right: true,
+                    ..Default::default()
+                },
+            );
+            put(&mut s, &format!("C{r}"), &format_number(*price), money);
+            put(&mut s, &format!("D{r}"), &format!("=B{r}*C{r}"), money);
+            put(
+                &mut s,
+                &format!("E{r}"),
+                &format!("=IF($D$8=0,0,D{r}/$D$8)"),
+                CellFormat {
+                    num_fmt: NumFmt::Percent,
+                    align_right: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let total_fmt = CellFormat {
+            bold: true,
+            num_fmt: NumFmt::Currency,
+            align_right: true,
+            fill: Some(0xffe3d1),
+            ..Default::default()
+        };
+        put(
+            &mut s,
+            "A8",
+            "Total",
+            CellFormat {
+                bold: true,
+                fill: Some(0xffe3d1),
+                ..Default::default()
+            },
+        );
+        put(
+            &mut s,
+            "B8",
+            "=SUM(B2:B7)",
+            CellFormat {
+                bold: true,
+                align_right: true,
+                fill: Some(0xffe3d1),
+                ..Default::default()
+            },
+        );
+        put(&mut s, "C8", "=AVERAGE(C2:C7)", total_fmt);
+        put(&mut s, "D8", "=SUM(D2:D7)", total_fmt);
+        put(
+            &mut s,
+            "E8",
+            "=SUM(E2:E7)",
+            CellFormat {
+                bold: true,
+                num_fmt: NumFmt::Percent,
+                align_right: true,
+                fill: Some(0xffe3d1),
+                ..Default::default()
+            },
+        );
+        put(
+            &mut s,
+            "A10",
+            "Check",
+            CellFormat {
+                bold: true,
+                ..Default::default()
+            },
+        );
+        put(
+            &mut s,
+            "B10",
+            "=IF(D8>5000,\"Over $5k\",\"Within budget\")",
+            CellFormat::default(),
+        );
+        put(
+            &mut s,
+            "A11",
+            "Largest line",
+            CellFormat {
+                bold: true,
+                ..Default::default()
+            },
+        );
+        put(&mut s, "B11", "=MAX(D2:D7)", money);
+        put(
+            &mut s,
+            "A12",
+            "Lines",
+            CellFormat {
+                bold: true,
+                ..Default::default()
+            },
+        );
+        put(
+            &mut s,
+            "B12",
+            "=COUNT(D2:D7)",
+            CellFormat {
+                align_right: true,
+                ..Default::default()
+            },
+        );
+        s.col_widths.insert(0, 190.0);
+        s.col_widths.insert(1, 84.0);
+        s.col_widths.insert(2, 118.0);
+        s.col_widths.insert(3, 128.0);
+        s.col_widths.insert(4, 92.0);
+        s.selected = CellAddr::parse("D8").unwrap();
+        s.recalc();
+        s.dirty = false;
+        s
+    }
+}
+
+fn literal_value(input: &str) -> CellValue {
+    let t = input.trim();
+    if t.is_empty() {
+        return CellValue::Empty;
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return CellValue::Bool(true);
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return CellValue::Bool(false);
+    }
+    // Numbers, with optional leading $ or trailing %.
+    let cleaned = t.strip_prefix('$').unwrap_or(t).replace(',', "");
+    if let Some(pct) = cleaned.strip_suffix('%') {
+        if let Ok(n) = pct.parse::<f64>() {
+            return CellValue::Number(n / 100.0);
+        }
+    }
+    if let Ok(n) = cleaned.parse::<f64>() {
+        return CellValue::Number(n);
+    }
+    CellValue::Text(input.to_string())
+}
+
+fn compare(l: &CellValue, r: &CellValue) -> Result<std::cmp::Ordering, String> {
+    use std::cmp::Ordering;
+    match (l, r) {
+        (CellValue::Error(e), _) | (_, CellValue::Error(e)) => Err(e.clone()),
+        (CellValue::Number(a), CellValue::Number(b)) => {
+            Ok(a.partial_cmp(b).unwrap_or(Ordering::Equal))
+        }
+        (CellValue::Text(a), CellValue::Text(b)) => Ok(a.to_lowercase().cmp(&b.to_lowercase())),
+        (CellValue::Bool(a), CellValue::Bool(b)) => Ok(a.cmp(b)),
+        (CellValue::Empty, CellValue::Empty) => Ok(Ordering::Equal),
+        (CellValue::Empty, CellValue::Number(b)) => {
+            Ok(0f64.partial_cmp(b).unwrap_or(Ordering::Equal))
+        }
+        (CellValue::Number(a), CellValue::Empty) => {
+            Ok(a.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
+        }
+        _ => Ok(l.display().to_lowercase().cmp(&r.display().to_lowercase())),
+    }
+}
+
+/// Rewrite refs in a formula when rows at/after `at_row` shift by
+/// `d_row` (column shift reserved; `d_col`/`at_col` unused = 0).
+fn shift_formula_refs(formula: &str, _d_col: i64, at_row: u32, d_row: i64) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = formula.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphabetic() || chars[i] == '$' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '$') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            // A following '(' means a function name, not a ref.
+            if chars.get(i) == Some(&'(') {
+                out.push_str(&word);
+                continue;
+            }
+            match CellAddr::parse(&word) {
+                Some(addr) if addr.row >= at_row => {
+                    let new_row = (addr.row as i64 + d_row).max(0) as u32;
+                    out.push_str(&CellAddr::new(addr.col, new_row).name());
+                }
+                _ => out.push_str(&word),
+            }
+        } else if chars[i] == '"' {
+            // Copy string literal verbatim.
+            out.push(chars[i]);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn csv_field(v: &str) -> String {
+    if v.contains(',') || v.contains('"') || v.contains('\n') {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v.to_string()
+    }
+}
+
+fn parse_csv(csv: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = csv.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                '\r' => {}
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn val(s: &Sheet, addr: &str) -> CellValue {
+        s.value(CellAddr::parse(addr).unwrap())
+    }
+    fn num(s: &Sheet, addr: &str) -> f64 {
+        match val(s, addr) {
+            CellValue::Number(n) => n,
+            other => panic!("{addr} = {other:?}"),
+        }
+    }
+
+    #[test]
+    fn addr_parse_and_letters() {
+        assert_eq!(CellAddr::parse("A1"), Some(CellAddr::new(0, 0)));
+        assert_eq!(CellAddr::parse("$bc$27"), Some(CellAddr::new(54, 26)));
+        assert_eq!(CellAddr::new(54, 26).name(), "BC27");
+        assert_eq!(CellAddr::parse("A0"), None);
+        assert_eq!(CellAddr::parse("1A"), None);
+        assert_eq!(CellAddr::col_letters(25), "Z");
+        assert_eq!(CellAddr::col_letters(26), "AA");
+    }
+
+    #[test]
+    fn arithmetic_precedence_and_parens() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::new(0, 0), "=1+2*3");
+        s.set(CellAddr::new(0, 1), "=(1+2)*3");
+        s.set(CellAddr::new(0, 2), "=2^3^2");
+        s.set(CellAddr::new(0, 3), "=-4+10%");
+        assert_eq!(num(&s, "A1"), 7.0);
+        assert_eq!(num(&s, "A2"), 9.0);
+        assert_eq!(num(&s, "A3"), 512.0);
+        assert!((num(&s, "A4") - -3.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn refs_ranges_and_recalc() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "10");
+        s.set(CellAddr::parse("A2").unwrap(), "20");
+        s.set(CellAddr::parse("A3").unwrap(), "=SUM(A1:A2)");
+        s.set(CellAddr::parse("B1").unwrap(), "=A3*2");
+        assert_eq!(num(&s, "B1"), 60.0);
+        s.set(CellAddr::parse("A1").unwrap(), "5");
+        assert_eq!(num(&s, "A3"), 25.0);
+        assert_eq!(num(&s, "B1"), 50.0);
+        assert_eq!(
+            s.precedents(CellAddr::parse("A3").unwrap()),
+            vec!["A1", "A2"]
+        );
+    }
+
+    #[test]
+    fn functions_if_text_and_logic() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "=IF(3>2,\"yes\",\"no\")");
+        s.set(
+            CellAddr::parse("A2").unwrap(),
+            "=UPPER(\"crab\")&\"-\"&LEN(\"office\")",
+        );
+        s.set(CellAddr::parse("A3").unwrap(), "=ROUND(3.14159,2)");
+        s.set(CellAddr::parse("A4").unwrap(), "=AND(TRUE,1=1,NOT(FALSE))");
+        s.set(CellAddr::parse("A5").unwrap(), "=IFERROR(1/0,-1)");
+        s.set(CellAddr::parse("A6").unwrap(), "=AVERAGE(2,4,9)");
+        s.set(
+            CellAddr::parse("A7").unwrap(),
+            "=LEFT(\"harbor\",3)&RIGHT(\"harbor\",2)&MID(\"harbor\",2,2)",
+        );
+        assert_eq!(val(&s, "A1"), CellValue::Text("yes".into()));
+        assert_eq!(val(&s, "A2"), CellValue::Text("CRAB-6".into()));
+        assert!((num(&s, "A3") - 3.14).abs() < 1e-9);
+        assert_eq!(val(&s, "A4"), CellValue::Bool(true));
+        assert_eq!(num(&s, "A5"), -1.0);
+        assert_eq!(num(&s, "A6"), 5.0);
+        assert_eq!(val(&s, "A7"), CellValue::Text("harorar".into()));
+    }
+
+    #[test]
+    fn errors_and_cycle_detection() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "=1/0");
+        s.set(CellAddr::parse("A2").unwrap(), "=NOPE(1)");
+        s.set(CellAddr::parse("B1").unwrap(), "=B2+1");
+        s.set(CellAddr::parse("B2").unwrap(), "=B1+1");
+        s.set(CellAddr::parse("C1").unwrap(), "=A1+1");
+        assert_eq!(val(&s, "A1"), CellValue::Error("#DIV/0!".into()));
+        assert_eq!(val(&s, "A2"), CellValue::Error("#NAME?".into()));
+        assert_eq!(val(&s, "B1"), CellValue::Error("#CYCLE!".into()));
+        assert_eq!(val(&s, "C1"), CellValue::Error("#DIV/0!".into()));
+    }
+
+    #[test]
+    fn literal_parsing_and_formats() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "$1,234.5");
+        s.set(CellAddr::parse("A2").unwrap(), "25%");
+        s.set(CellAddr::parse("A3").unwrap(), "TRUE");
+        assert_eq!(num(&s, "A1"), 1234.5);
+        assert_eq!(num(&s, "A2"), 0.25);
+        assert_eq!(val(&s, "A3"), CellValue::Bool(true));
+        assert_eq!(
+            NumFmt::Currency.format(&CellValue::Number(-12.5)),
+            "-$12.50"
+        );
+        assert_eq!(NumFmt::Percent.format(&CellValue::Number(0.256)), "25.6%");
+        assert_eq!(
+            NumFmt::Thousands.format(&CellValue::Number(1234567.0)),
+            "1,234,567"
+        );
+    }
+
+    #[test]
+    fn csv_round_trip_with_quotes() {
+        let csv = "name,note,amount\n\"Crab, Inc\",\"said \"\"hi\"\"\",42\nplain,,3.5\n";
+        let s = Sheet::from_csv("t", csv);
+        assert_eq!(val(&s, "A2"), CellValue::Text("Crab, Inc".into()));
+        assert_eq!(num(&s, "C2"), 42.0);
+        let out = s.to_csv();
+        let back = Sheet::from_csv("t", &out);
+        assert_eq!(val(&back, "B2"), CellValue::Text("said \"hi\"".into()));
+    }
+
+    #[test]
+    fn own_format_preserves_formulas_and_formats() {
+        let s = Sheet::demo();
+        let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
+        assert_eq!(back.input(CellAddr::parse("D8").unwrap()), "=SUM(D2:D7)");
+        assert_eq!(num(&back, "D8"), num(&s, "D8"));
+        assert_eq!(
+            back.format(CellAddr::parse("D8").unwrap()).num_fmt,
+            NumFmt::Currency
+        );
+        assert!(Sheet::from_own_format("junk").is_err());
+    }
+
+    #[test]
+    fn demo_totals_are_consistent() {
+        let s = Sheet::demo();
+        // 12*95 + 20*110 + 16*105 + 8*80 + 6*70 + 4*90
+        assert_eq!(
+            num(&s, "D8"),
+            1140.0 + 2200.0 + 1680.0 + 640.0 + 420.0 + 360.0
+        );
+        assert!((num(&s, "E8") - 1.0).abs() < 1e-9);
+        assert_eq!(val(&s, "B10"), CellValue::Text("Over $5k".into()));
+        let (sum, count, avg) = s.range_stats(
+            CellAddr::parse("D2").unwrap(),
+            CellAddr::parse("D7").unwrap(),
+        );
+        assert_eq!((sum, count), (num(&s, "D8"), 6));
+        assert!(avg.is_some());
+    }
+
+    #[test]
+    fn insert_row_shifts_cells_and_refs() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "1");
+        s.set(CellAddr::parse("A2").unwrap(), "2");
+        s.set(CellAddr::parse("A3").unwrap(), "=SUM(A1:A2)");
+        s.insert_row(1);
+        assert_eq!(s.input(CellAddr::parse("A4").unwrap()), "=SUM(A1:A3)");
+        assert_eq!(num(&s, "A4"), 3.0);
+    }
+
+    #[test]
+    fn sort_rows_and_undo() {
+        let mut s = Sheet::from_csv("t", "b,2\na,3\nc,1\n");
+        s.sort_rows(0, 2, 1, true);
+        assert_eq!(val(&s, "A1"), CellValue::Text("c".into()));
+        assert_eq!(val(&s, "A3"), CellValue::Text("a".into()));
+        assert!(s.undo());
+        assert_eq!(val(&s, "A1"), CellValue::Text("b".into()));
+    }
+}

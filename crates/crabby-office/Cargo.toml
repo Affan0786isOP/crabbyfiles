@@ -1,0 +1,18 @@
+[package]
+name = "crabby-office"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Office: Writer, Sheets and Slides with real document, spreadsheet and presentation models on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-office"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }
+crabby-suite-ui = { path = "../crabby-suite-ui" }
