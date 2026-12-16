@@ -167,7 +167,11 @@ def main() -> int:
         # Shell layer = one unchecked top-level component bundling
         # crabby-shell plus its surfaces; apps/tools get one
         # component each under their group.
-        component = "shell" if group == "shell" else f"{group}\\{app_id}"
+        # Inno component names allow only alphanumerics,
+        # underscores and slashes: catalog ids use hyphens, so
+        # the .iss component name maps them to underscores.
+        component = "shell" if group == "shell" else \
+            f"{group}\\{app_id.replace('-', '_')}"
         if group != "shell" and not re.search(
                 rf'Name:\s*"{re.escape(component)}"', iss):
             err(f"crabbyfiles.iss: missing component {component}")
@@ -184,9 +188,14 @@ def main() -> int:
         if f"RemoveIfDeselected('{component}', '{binary}.exe'" not in iss:
             err(f"crabbyfiles.iss: missing deselect sweep for {binary}.exe")
         if group in ("apps", "tools") and not re.search(
-                rf'Name: "{group}\\{re.escape(app_id)}";[^\n]*Types: full\b',
+                rf'Name: "{re.escape(component)}";[^\n]*Types: full\b',
                 iss):
-            err(f"crabbyfiles.iss: {group}\\{app_id} must be Types: full")
+            err(f"crabbyfiles.iss: {component} must be Types: full")
+    components_section = iss.split("[Components]", 1)[1].split("[", 1)[0]
+    for name in re.findall(r'Name:\s*"([^"]+)"', components_section):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*", name):
+            err(f"crabbyfiles.iss: component name {name!r} is not "
+                "Inno-valid (alphanumerics/underscores/slashes only)")
     known = {f"{b}.exe" for b in binaries}
     for exe in sorted(set(re.findall(r"crabby-[a-z-]+\.exe", iss)) - known):
         err(f"crabbyfiles.iss: {exe} is not in suite-apps.tsv")

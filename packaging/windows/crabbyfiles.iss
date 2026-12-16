@@ -23,7 +23,7 @@
 ;       full suite apps + tools (shell layer NOT included)
 ;   setup.exe /VERYSILENT ... /TYPE=compact
 ;       CrabbyFiles core only
-;   setup.exe /VERYSILENT ... /COMPONENTS="core,apps,apps\terminal,tools,tools\task-manager"
+;   setup.exe /VERYSILENT ... /COMPONENTS="core,apps,apps\terminal,tools,tools\task_manager"
 ;       exactly those components (include parent groups; core is
 ;       fixed and installs regardless). Add "shell" for the
 ;       opt-in Crabby Shell layer (crabby-shell plus its launcher/
@@ -94,14 +94,14 @@ Name: "apps\calculator"; Description: "Crabby Calculator: Standard, scientific a
 Name: "apps\calendar"; Description: "Crabby Calendar: Calendar with recurrence, reminders and ICS import/export"; Types: full
 Name: "apps\clipboard"; Description: "Crabby Clipboard: Clipboard history with search, pins and sensitive-entry masking"; Types: full
 Name: "apps\clock"; Description: "Crabby Clock: World clock, stopwatch, timers and alarms"; Types: full
-Name: "apps\image-viewer"; Description: "Crabby Image Viewer: Photo viewer with zoom, gallery and EXIF"; Types: full
+Name: "apps\image_viewer"; Description: "Crabby Image Viewer: Photo viewer with zoom, gallery and EXIF"; Types: full
 Name: "apps\mail"; Description: "Crabby Mail: Local-first mail client (sync is still stubbed)"; Types: full
 Name: "apps\media"; Description: "Crabby Media: Music and video player and library"; Types: full
 Name: "apps\notes"; Description: "Crabby Notes: Notebooks, tags and markdown notes"; Types: full
 Name: "apps\paint"; Description: "Crabby Paint: Lightweight raster drawing"; Types: full
 Name: "apps\pdf"; Description: "Crabby PDF: PDF reader and editor-lite"; Types: full
 Name: "apps\terminal"; Description: "Crabby Terminal: Tabbed terminal"; Types: full
-Name: "apps\text-editor"; Description: "Crabby Text Editor: Tabbed text editor with syntax highlighting and find/replace"; Types: full
+Name: "apps\text_editor"; Description: "Crabby Text Editor: Tabbed text editor with syntax highlighting and find/replace"; Types: full
 Name: "tools"; Description: "System tools"; Types: full
 Name: "tools\backup"; Description: "Crabby Backup: Local snapshot backup with verify and restore"; Types: full
 Name: "tools\devmgr"; Description: "Crabby Device Manager: Hardware and device manager"; Types: full
@@ -112,9 +112,9 @@ Name: "tools\recovery"; Description: "Crabby Recovery: Restore points, backup st
 Name: "tools\security"; Description: "Crabby Security Center: Protection-status overview and privacy toggles (not an antivirus)"; Types: full
 Name: "tools\services"; Description: "Crabby Services: Service manager"; Types: full
 Name: "tools\store"; Description: "Crabby Store: Crabby suite app catalog and updater"; Types: full
-Name: "tools\task-manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
+Name: "tools\task_manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
 Name: "tools\agent"; Description: "Crabby Agent: Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)"; Types: full
-Name: "tools\agent-mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
+Name: "tools\agent_mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
 ; The shell layer is opt-in only: in no Type, unchecked by
 ; default, never a shell replacement, and installing it does
 ; not register autostart or change the Windows shell.
@@ -141,14 +141,14 @@ Source: "{#RepoRoot}\target\release\crabby-calculator.exe"; DestDir: "{app}"; Fl
 Source: "{#RepoRoot}\target\release\crabby-calendar.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\calendar
 Source: "{#RepoRoot}\target\release\crabby-clipboard.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\clipboard
 Source: "{#RepoRoot}\target\release\crabby-clock.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\clock
-Source: "{#RepoRoot}\target\release\crabby-image-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\image-viewer
+Source: "{#RepoRoot}\target\release\crabby-image-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\image_viewer
 Source: "{#RepoRoot}\target\release\crabby-mail.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\mail
 Source: "{#RepoRoot}\target\release\crabby-media.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\media
 Source: "{#RepoRoot}\target\release\crabby-notes.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\notes
 Source: "{#RepoRoot}\target\release\crabby-paint.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\paint
 Source: "{#RepoRoot}\target\release\crabby-pdf.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\pdf
 Source: "{#RepoRoot}\target\release\crabby-terminal.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\terminal
-Source: "{#RepoRoot}\target\release\crabby-text-editor.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\text-editor
+Source: "{#RepoRoot}\target\release\crabby-text-editor.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\text_editor
 Source: "{#RepoRoot}\target\release\crabby-backup.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\backup
 Source: "{#RepoRoot}\target\release\crabby-devmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\devmgr
 Source: "{#RepoRoot}\target\release\crabby-diskmgr.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\diskmgr
@@ -158,9 +158,9 @@ Source: "{#RepoRoot}\target\release\crabby-recovery.exe"; DestDir: "{app}"; Flag
 Source: "{#RepoRoot}\target\release\crabby-security.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\security
 Source: "{#RepoRoot}\target\release\crabby-services.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\services
 Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\store
-Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task-manager
+Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task_manager
 Source: "{#RepoRoot}\target\release\crabby-agent.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent
-Source: "{#RepoRoot}\target\release\crabby-agent-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent-mcp
+Source: "{#RepoRoot}\target\release\crabby-agent-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent_mcp
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 ; Shell surfaces: no [Icons] entries (nodisplay in the catalog);
 ; they are launched by the shell layer, not from the Start Menu.
@@ -183,14 +183,14 @@ Name: "{group}\Crabby Calculator"; Filename: "{app}\crabby-calculator.exe"; Work
 Name: "{group}\Crabby Calendar"; Filename: "{app}\crabby-calendar.exe"; WorkingDir: "{app}"; Comment: "Calendar with recurrence, reminders and ICS import/export"; Components: apps\calendar
 Name: "{group}\Crabby Clipboard"; Filename: "{app}\crabby-clipboard.exe"; WorkingDir: "{app}"; Comment: "Clipboard history with search, pins and sensitive-entry masking"; Components: apps\clipboard
 Name: "{group}\Crabby Clock"; Filename: "{app}\crabby-clock.exe"; WorkingDir: "{app}"; Comment: "World clock, stopwatch, timers and alarms"; Components: apps\clock
-Name: "{group}\Crabby Image Viewer"; Filename: "{app}\crabby-image-viewer.exe"; WorkingDir: "{app}"; Comment: "Photo viewer with zoom, gallery and EXIF"; Components: apps\image-viewer
+Name: "{group}\Crabby Image Viewer"; Filename: "{app}\crabby-image-viewer.exe"; WorkingDir: "{app}"; Comment: "Photo viewer with zoom, gallery and EXIF"; Components: apps\image_viewer
 Name: "{group}\Crabby Mail"; Filename: "{app}\crabby-mail.exe"; WorkingDir: "{app}"; Comment: "Local-first mail client (sync is still stubbed)"; Components: apps\mail
 Name: "{group}\Crabby Media"; Filename: "{app}\crabby-media.exe"; WorkingDir: "{app}"; Comment: "Music and video player and library"; Components: apps\media
 Name: "{group}\Crabby Notes"; Filename: "{app}\crabby-notes.exe"; WorkingDir: "{app}"; Comment: "Notebooks, tags and markdown notes"; Components: apps\notes
 Name: "{group}\Crabby Paint"; Filename: "{app}\crabby-paint.exe"; WorkingDir: "{app}"; Comment: "Lightweight raster drawing"; Components: apps\paint
 Name: "{group}\Crabby PDF"; Filename: "{app}\crabby-pdf.exe"; WorkingDir: "{app}"; Comment: "PDF reader and editor-lite"; Components: apps\pdf
 Name: "{group}\Crabby Terminal"; Filename: "{app}\crabby-terminal.exe"; WorkingDir: "{app}"; Comment: "Tabbed terminal"; Components: apps\terminal
-Name: "{group}\Crabby Text Editor"; Filename: "{app}\crabby-text-editor.exe"; WorkingDir: "{app}"; Comment: "Tabbed text editor with syntax highlighting and find/replace"; Components: apps\text-editor
+Name: "{group}\Crabby Text Editor"; Filename: "{app}\crabby-text-editor.exe"; WorkingDir: "{app}"; Comment: "Tabbed text editor with syntax highlighting and find/replace"; Components: apps\text_editor
 Name: "{group}\Crabby Backup"; Filename: "{app}\crabby-backup.exe"; WorkingDir: "{app}"; Comment: "Local snapshot backup with verify and restore"; Components: tools\backup
 Name: "{group}\Crabby Device Manager"; Filename: "{app}\crabby-devmgr.exe"; WorkingDir: "{app}"; Comment: "Hardware and device manager"; Components: tools\devmgr
 Name: "{group}\Crabby Disk Management"; Filename: "{app}\crabby-diskmgr.exe"; WorkingDir: "{app}"; Comment: "Disks, partitions and volumes tool"; Components: tools\diskmgr
@@ -200,7 +200,7 @@ Name: "{group}\Crabby Recovery"; Filename: "{app}\crabby-recovery.exe"; WorkingD
 Name: "{group}\Crabby Security Center"; Filename: "{app}\crabby-security.exe"; WorkingDir: "{app}"; Comment: "Protection-status overview and privacy toggles (not an antivirus)"; Components: tools\security
 Name: "{group}\Crabby Services"; Filename: "{app}\crabby-services.exe"; WorkingDir: "{app}"; Comment: "Service manager"; Components: tools\services
 Name: "{group}\Crabby Store"; Filename: "{app}\crabby-store.exe"; WorkingDir: "{app}"; Comment: "Crabby suite app catalog and updater"; Components: tools\store
-Name: "{group}\Crabby Task Manager"; Filename: "{app}\crabby-task-manager.exe"; WorkingDir: "{app}"; Comment: "CPU, memory and process manager"; Components: tools\task-manager
+Name: "{group}\Crabby Task Manager"; Filename: "{app}\crabby-task-manager.exe"; WorkingDir: "{app}"; Comment: "CPU, memory and process manager"; Components: tools\task_manager
 Name: "{group}\Crabby Shell"; Filename: "{app}\crabby-shell.exe"; WorkingDir: "{app}"; Comment: "Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Components: shell
 
 [Registry]
@@ -258,14 +258,14 @@ begin
     RemoveIfDeselected('apps\calendar', 'crabby-calendar.exe', 'Crabby Calendar');
     RemoveIfDeselected('apps\clipboard', 'crabby-clipboard.exe', 'Crabby Clipboard');
     RemoveIfDeselected('apps\clock', 'crabby-clock.exe', 'Crabby Clock');
-    RemoveIfDeselected('apps\image-viewer', 'crabby-image-viewer.exe', 'Crabby Image Viewer');
+    RemoveIfDeselected('apps\image_viewer', 'crabby-image-viewer.exe', 'Crabby Image Viewer');
     RemoveIfDeselected('apps\mail', 'crabby-mail.exe', 'Crabby Mail');
     RemoveIfDeselected('apps\media', 'crabby-media.exe', 'Crabby Media');
     RemoveIfDeselected('apps\notes', 'crabby-notes.exe', 'Crabby Notes');
     RemoveIfDeselected('apps\paint', 'crabby-paint.exe', 'Crabby Paint');
     RemoveIfDeselected('apps\pdf', 'crabby-pdf.exe', 'Crabby PDF');
     RemoveIfDeselected('apps\terminal', 'crabby-terminal.exe', 'Crabby Terminal');
-    RemoveIfDeselected('apps\text-editor', 'crabby-text-editor.exe', 'Crabby Text Editor');
+    RemoveIfDeselected('apps\text_editor', 'crabby-text-editor.exe', 'Crabby Text Editor');
     RemoveIfDeselected('tools\backup', 'crabby-backup.exe', 'Crabby Backup');
     RemoveIfDeselected('tools\devmgr', 'crabby-devmgr.exe', 'Crabby Device Manager');
     RemoveIfDeselected('tools\diskmgr', 'crabby-diskmgr.exe', 'Crabby Disk Management');
@@ -275,9 +275,9 @@ begin
     RemoveIfDeselected('tools\security', 'crabby-security.exe', 'Crabby Security Center');
     RemoveIfDeselected('tools\services', 'crabby-services.exe', 'Crabby Services');
     RemoveIfDeselected('tools\store', 'crabby-store.exe', 'Crabby Store');
-    RemoveIfDeselected('tools\task-manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
+    RemoveIfDeselected('tools\task_manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
     RemoveIfDeselected('tools\agent', 'crabby-agent.exe', 'Crabby Agent');
-    RemoveIfDeselected('tools\agent-mcp', 'crabby-agent-mcp.exe', 'Crabby Agent MCP');
+    RemoveIfDeselected('tools\agent_mcp', 'crabby-agent-mcp.exe', 'Crabby Agent MCP');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');
     RemoveIfDeselected('shell', 'crabby-launcher.exe', 'Crabby Launcher');
     RemoveIfDeselected('shell', 'crabby-notifications.exe', 'Crabby Notifications');
