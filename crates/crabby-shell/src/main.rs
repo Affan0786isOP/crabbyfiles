@@ -47,6 +47,9 @@
 //!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
 //!   CRABBY_SETTINGS_CONFIRM=<row-id>  (seed the confirmation dialog
 //!                     for screenshot QA, e.g. storage.empty_trash)
+//!   CRABBY_SETTINGS_QUERY=<text>  (seed Settings search)
+//!   CRABBY_SETTINGS_SCROLL=<n>    (seed Settings scroll offset)
+//!   CRABBY_SETTINGS_LINK=settings://<category>/<row-id> (deep-link)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
@@ -67,6 +70,7 @@ use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
     Snapshot,
 };
+use crabby_shell::settings_registry;
 use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
@@ -181,6 +185,10 @@ struct Shell {
     category: Category,
     snapshot: Snapshot,
     pending_confirm: Option<PendingConfirm>,
+    /// Settings search text (empty = category browsing).
+    settings_query: String,
+    /// First visible Settings row index (scroll offset).
+    settings_scroll: usize,
     status: String,
     last_refresh: Instant,
     hover: Point,
@@ -194,6 +202,8 @@ struct PendingConfirm {
     choice_value: Option<String>,
     confirmation: Confirmation,
     reset_category: Option<Category>,
+    /// Extension-module row awaiting confirmation (stored write).
+    ext_row: Option<settings::Row>,
 }
 
 /// Built-in shell tools shown under the Suite category cards.
@@ -258,14 +268,24 @@ impl Shell {
             cpu_pct: HashMap::new(),
             proc_selected: None,
             launched: Vec::new(),
+            settings_query: std::env::var("CRABBY_SETTINGS_QUERY").unwrap_or_default(),
+            settings_scroll: std::env::var("CRABBY_SETTINGS_SCROLL")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             status: String::new(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             hover: Point::new(-100.0, -100.0),
         };
         s.refresh_procs();
+        // Deep-link seed: settings://<category>/<row-id> (or a bare
+        // row id) opens that category scrolled to the row.
+        if let Ok(link) = std::env::var("CRABBY_SETTINGS_LINK") {
+            s.open_settings_link(&link);
+        }
         // Screenshot QA: seed the confirmation dialog for one row.
         if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
-            let rows = settings::rows(s.category, &s.settings, &s.snapshot);
+            let rows = settings_rows(&s);
             if let Some(row) = rows.iter().find(|r| r.id == id) {
                 let action = match &row.kind {
                     RowKind::Toggle { .. } => Action::Toggle,
@@ -273,15 +293,21 @@ impl Shell {
                     RowKind::Stepper { .. } => Action::Step(1),
                     RowKind::Button { .. } | RowKind::Info(_) => Action::Press,
                 };
-                if let Some(confirmation) =
-                    settings::confirmation_for(&row.id, action, &s.settings, &s.snapshot)
-                {
+                let confirmation =
+                    settings::confirmation_for(&row.id, action, &s.settings, &s.snapshot).or_else(
+                        || {
+                            settings_registry::is_ext_id(&row.id)
+                                .then(|| settings_registry::confirmation_for(row, action))
+                        },
+                    );
+                if let Some(confirmation) = confirmation {
                     s.pending_confirm = Some(PendingConfirm {
                         id: row.id.clone(),
                         action,
                         choice_value: None,
                         confirmation,
                         reset_category: None,
+                        ext_row: settings_registry::is_ext_id(&row.id).then(|| row.clone()),
                     });
                 }
             }
@@ -458,6 +484,53 @@ fn wallpaper_colors(s: &Settings) -> (Color, Color) {
 impl Shell {
     /// Entry point for a Settings interaction: consequential writes
     /// park in the confirmation dialog; everything else executes now.
+    /// Extension-module interaction: every write is
+    /// confirmation-gated and stored as an override.
+    fn ext_settings_action(
+        &mut self,
+        row: &settings::Row,
+        action: Action,
+        choice_value: Option<String>,
+    ) {
+        self.pending_confirm = Some(PendingConfirm {
+            id: row.id.clone(),
+            action,
+            choice_value,
+            confirmation: settings_registry::confirmation_for(row, action),
+            reset_category: None,
+            ext_row: Some(row.clone()),
+        });
+    }
+
+    /// Open a deep-link: switch category, clear search, scroll the
+    /// row into view. Returns false when the row is unknown.
+    fn open_settings_link(&mut self, link: &str) -> bool {
+        let Some((cat, id)) = settings_registry::parse_deep_link(link) else {
+            return false;
+        };
+        let cat = cat
+            .or_else(|| settings_registry::category_for_ext_id(&id))
+            .or_else(|| {
+                Category::ALL.iter().copied().find(|c| {
+                    settings::rows(*c, &self.settings, &self.snapshot)
+                        .iter()
+                        .any(|r| r.id == id)
+                })
+            });
+        let Some(cat) = cat else { return false };
+        self.category = cat;
+        self.settings_query.clear();
+        let rows = settings_rows(self);
+        match rows.iter().position(|r| r.id == id) {
+            Some(i) => {
+                self.settings_scroll = i;
+                self.status = settings_registry::deep_link(cat, &id);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
         if let Some(confirmation) =
             settings::confirmation_for(id, action, &self.settings, &self.snapshot)
@@ -468,6 +541,7 @@ impl Shell {
                 choice_value,
                 confirmation,
                 reset_category: None,
+                ext_row: None,
             });
             return;
         }
@@ -478,6 +552,17 @@ impl Shell {
         let Some(pending) = self.pending_confirm.take() else {
             return;
         };
+        if let Some(row) = pending.ext_row {
+            self.status = match settings_registry::apply_write(
+                &row,
+                pending.action,
+                pending.choice_value.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(e) => format!("Could not store setting: {e}"),
+            };
+            return;
+        }
         if let Some(cat) = pending.reset_category {
             let n = settings::reset_category(&mut self.settings, cat);
             self.theme = theme_for(&self.settings.theme);
@@ -2660,15 +2745,55 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
 }
 
 // ---------- Settings / Control Center ----------
+/// Rows shown in the panel: core category rows plus the registered
+/// extension-module pages for that category, or ranked search hits
+/// across every category when a query is present.
+fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
+    if shell.settings_query.trim().is_empty() {
+        let mut rows = settings::rows(shell.category, &shell.settings, &shell.snapshot);
+        rows.extend(settings_registry::category_rows(shell.category));
+        rows
+    } else {
+        settings_search_hits(shell)
+            .into_iter()
+            .map(|hit| {
+                let mut row = hit.row;
+                row.desc = format!("{} - {}", hit.category.label(), row.desc);
+                row
+            })
+            .collect()
+    }
+}
+
+fn settings_search_hits(shell: &Shell) -> Vec<settings_registry::SearchHit> {
+    let mut all: Vec<(Category, settings::Row)> = Vec::new();
+    for cat in Category::ALL {
+        for row in settings::rows(cat, &shell.settings, &shell.snapshot) {
+            all.push((cat, row));
+        }
+        for row in settings_registry::category_rows(cat) {
+            all.push((cat, row));
+        }
+    }
+    settings_registry::search(&shell.settings_query, &all)
+}
+
 struct SettingsLayout {
     sidebar: Vec<Rect>,
+    /// Rects for the visible window of rows only.
     rows: Vec<Rect>,
     detail_x: f32,
+    search: Rect,
+    /// Index of the first visible row (clamped scroll offset).
+    first: usize,
+    visible: usize,
+    total: usize,
 }
 impl SettingsLayout {
-    fn new(body: Rect, row_count: usize) -> Self {
-        // Sixteen categories share the body height; rows shrink on
-        // short windows instead of scrolling out of sight.
+    const ROW_H: f32 = 56.0;
+    const GAP: f32 = 8.0;
+    fn new(body: Rect, row_count: usize, scroll: usize) -> Self {
+        // Sixteen categories share the body height.
         let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0);
         let sidebar = (0..Category::ALL.len())
             .map(|i| {
@@ -2681,15 +2806,22 @@ impl SettingsLayout {
             })
             .collect();
         let detail_x = body.x() + 214.0;
-        let avail = (body.height() - 30.0).max(120.0);
-        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(36.0, 62.0);
-        let rows = (0..row_count)
+        // Reserve 14px on the right for the scrollbar.
+        let detail_w = body.right() - detail_x - 14.0;
+        let search = Rect::new(detail_x, body.y(), detail_w, 40.0);
+        let rows_y = body.y() + 52.0;
+        // Footer hint line keeps the bottom 26px.
+        let area_h = (body.bottom() - 26.0 - rows_y).max(Self::ROW_H);
+        let visible = (((area_h + Self::GAP) / (Self::ROW_H + Self::GAP)).floor() as usize).max(1);
+        let first = scroll.min(row_count.saturating_sub(visible));
+        let shown = visible.min(row_count.saturating_sub(first));
+        let rows = (0..shown)
             .map(|i| {
                 Rect::new(
                     detail_x,
-                    body.y() + i as f32 * (row_h + 8.0),
-                    body.right() - detail_x,
-                    row_h,
+                    rows_y + i as f32 * (Self::ROW_H + Self::GAP),
+                    detail_w,
+                    Self::ROW_H,
                 )
             })
             .collect();
@@ -2697,6 +2829,10 @@ impl SettingsLayout {
             sidebar,
             rows,
             detail_x,
+            search,
+            first,
+            visible,
+            total: row_count,
         }
     }
     fn toggle_rect(&self, row: Rect) -> Rect {
@@ -2742,8 +2878,52 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     let fg = shell.theme.text;
     let accent = accent_color(s);
     let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
-    let rows = settings::rows(shell.category, s, &shell.snapshot);
-    let lay = SettingsLayout::new(body, rows.len());
+    let rows = settings_rows(shell);
+    let lay = SettingsLayout::new(body, rows.len(), shell.settings_scroll);
+    // Search box (theme-aware card; typing filters every category).
+    p.rounded_rect(lay.search, 10.0, pal.card);
+    p.border(lay.search, 10.0, 1.0, pal.border);
+    let searching = !shell.settings_query.trim().is_empty();
+    let q = if searching {
+        shell.settings_query.as_str()
+    } else {
+        "Search settings..."
+    };
+    text.draw(
+        p,
+        &text.fit(q, 15.0, lay.search.width() - 150.0),
+        lay.search.x() + 16.0,
+        lay.search.center().y + 5.0,
+        15.0,
+        if searching { pal.text } else { pal.faint },
+    );
+    let count = if searching {
+        format!(
+            "{} result{}",
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("{} settings", rows.len())
+    };
+    text.draw(
+        p,
+        &count,
+        lay.search.right() - 16.0 - text.width(&count, 12.5),
+        lay.search.center().y + 4.5,
+        12.5,
+        pal.muted,
+    );
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "No settings match your search.",
+            lay.detail_x + 16.0,
+            lay.search.bottom() + 44.0,
+            15.0,
+            pal.muted,
+        );
+    }
     // Sidebar.
     for (i, cat) in Category::ALL.iter().enumerate() {
         let r = lay.sidebar[i];
@@ -2789,9 +2969,28 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             if on { Color::WHITE } else { pal.text },
         );
     }
-    // Detail rows.
-    for (i, row) in rows.iter().enumerate() {
+    // Detail rows (visible window; scroll for the rest).
+    for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
         let r = lay.rows[i];
+        if row.id.ends_with(".__header") {
+            text.draw(
+                p,
+                &text.fit(&row.label, 17.0, r.width() - 32.0),
+                r.x() + 4.0,
+                r.y() + 30.0,
+                17.0,
+                accent,
+            );
+            text.draw(
+                p,
+                &text.fit(&row.desc, 12.0, r.width() - 32.0),
+                r.x() + 4.0,
+                r.y() + 50.0,
+                12.0,
+                pal.muted,
+            );
+            continue;
+        }
         p.rounded_rect(r, 12.0, pal.card);
         p.border(
             r,
@@ -2893,7 +3092,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         .next()
                         .unwrap_or(&options[j])
                         .replace('_', " ");
-                    let font = if options.len() >= 5 { 11.5 } else { 12.5 };
+                    // Shrink long choice labels before truncating.
+                    let mut font = if options.len() >= 5 { 11.5 } else { 12.5 };
+                    while font > 10.0 && text.width(&display, font) > seg.width() - 8.0 {
+                        font -= 0.5;
+                    }
                     let label = text.fit(&display, font, seg.width() - 8.0);
                     text.draw(
                         p,
@@ -2963,73 +3166,91 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             }
         }
     }
-    // Device summary fills the panel and grounds every category.
-    if let Some(last) = lay.rows.last() {
-        let card = Rect::new(
-            lay.detail_x,
-            last.bottom() + 14.0,
-            body.right() - lay.detail_x,
-            (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
+    // Scrollbar when rows overflow the visible window.
+    if lay.total > lay.visible {
+        let track = Rect::new(
+            body.right() - 8.0,
+            lay.search.bottom() + 12.0,
+            5.0,
+            (body.bottom() - 26.0) - (lay.search.bottom() + 12.0),
         );
-        if card.height() >= 64.0 {
-            p.rounded_rect(card, 12.0, pal.card);
-            p.circle(
-                Point::new(card.x() + 36.0, card.y() + 36.0),
-                20.0,
-                accent.with_alpha(215),
+        p.rounded_rect(track, 2.5, pal.card_hover);
+        let thumb_h = (track.height() * lay.visible as f32 / lay.total as f32).max(28.0);
+        let max_first = lay.total - lay.visible;
+        let thumb_y =
+            track.y() + (track.height() - thumb_h) * (lay.first as f32 / max_first.max(1) as f32);
+        p.rounded_rect(Rect::new(track.x(), thumb_y, 5.0, thumb_h), 2.5, accent);
+    }
+    // Device summary fills the panel when every row fits.
+    if lay.total <= lay.visible {
+        if let Some(last) = lay.rows.last() {
+            let card = Rect::new(
+                lay.detail_x,
+                last.bottom() + 14.0,
+                body.right() - lay.detail_x,
+                (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
             );
-            let initial = shell
-                .snapshot
-                .hostname
-                .chars()
-                .next()
-                .unwrap_or('C')
-                .to_uppercase()
-                .to_string();
-            text.draw(
-                p,
-                &initial,
-                card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
-                card.y() + 42.0,
-                18.0,
-                fg,
-            );
-            text.draw(
-                p,
-                &shell.snapshot.hostname,
-                card.x() + 68.0,
-                card.y() + 32.0,
-                17.0,
-                pal.text,
-            );
-            let summary = format!(
-                "Crabby Shell · {} processors · {} memory available of {}",
-                shell.snapshot.cpu_count,
-                human_kb(shell.snapshot.mem_avail_kb),
-                human_kb(shell.snapshot.mem_total_kb)
-            );
-            text.draw(
-                p,
-                &text.fit(&summary, 13.0, card.width() - 84.0),
-                card.x() + 68.0,
-                card.y() + 54.0,
-                13.0,
-                pal.muted,
-            );
-            if card.height() >= 100.0 {
+            if card.height() >= 64.0 {
+                p.rounded_rect(card, 12.0, pal.card);
+                p.circle(
+                    Point::new(card.x() + 36.0, card.y() + 36.0),
+                    20.0,
+                    accent.with_alpha(215),
+                );
+                let initial = shell
+                    .snapshot
+                    .hostname
+                    .chars()
+                    .next()
+                    .unwrap_or('C')
+                    .to_uppercase()
+                    .to_string();
                 text.draw(
                     p,
-                    "Preferences: ~/.config/crabby/settings.toml (local only)",
-                    card.x() + 68.0,
-                    card.y() + 80.0,
-                    12.5,
-                    pal.faint,
+                    &initial,
+                    card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
+                    card.y() + 42.0,
+                    18.0,
+                    Color::WHITE,
                 );
+                text.draw(
+                    p,
+                    &shell.snapshot.hostname,
+                    card.x() + 68.0,
+                    card.y() + 32.0,
+                    17.0,
+                    pal.text,
+                );
+                let summary = format!(
+                    "Crabby Shell · {} processors · {} memory available of {}",
+                    shell.snapshot.cpu_count,
+                    human_kb(shell.snapshot.mem_avail_kb),
+                    human_kb(shell.snapshot.mem_total_kb)
+                );
+                text.draw(
+                    p,
+                    &text.fit(&summary, 13.0, card.width() - 84.0),
+                    card.x() + 68.0,
+                    card.y() + 54.0,
+                    13.0,
+                    pal.muted,
+                );
+                if card.height() >= 100.0 {
+                    text.draw(
+                        p,
+                        "Preferences: ~/.config/crabby/settings.toml (local only)",
+                        card.x() + 68.0,
+                        card.y() + 80.0,
+                        12.5,
+                        pal.faint,
+                    );
+                }
             }
         }
     }
     let hint = if shell.status.is_empty() {
-        "Up/Down switches category · R resets category · preferences save locally".to_string()
+        "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
+            .to_string()
     } else {
         shell.status.clone()
     };
@@ -3117,10 +3338,7 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
     let (cancel, confirm) = confirm_buttons(w, h);
-    let cancel_fill = match t.kind {
-        ThemeKind::Glass => Color::rgb(0x24, 0x44, 0x6b),
-        _ => t.control.with_alpha(255),
-    };
+    let cancel_fill = palette(t).card.with_alpha(255);
     p.rounded_rect(cancel, 10.0, cancel_fill);
     p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
     text.draw(
@@ -3388,37 +3606,59 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Control => {
-            let rows = settings::rows(shell.category, &shell.settings, &shell.snapshot);
-            let lay = SettingsLayout::new(body, rows.len());
+            let rows = settings_rows(shell);
+            let lay = SettingsLayout::new(body, rows.len(), shell.settings_scroll);
             for (i, cat) in Category::ALL.iter().enumerate() {
                 if lay.sidebar[i].contains(pt) {
                     shell.category = *cat;
+                    shell.settings_query.clear();
+                    shell.settings_scroll = 0;
                     shell.snapshot = settings::snapshot();
                     return;
                 }
             }
-            for (i, row) in rows.iter().enumerate() {
+            let searching = !shell.settings_query.trim().is_empty();
+            for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
                 let rr = lay.rows[i];
-                if !rr.contains(pt) {
+                if !rr.contains(pt) || row.id.ends_with(".__header") {
                     continue;
                 }
+                // A search hit deep-links to its category and row.
+                if searching {
+                    if let Some(hit) = settings_search_hits(shell)
+                        .iter()
+                        .find(|h| h.row.id == row.id)
+                    {
+                        let link = settings_registry::deep_link(hit.category, &row.id);
+                        shell.open_settings_link(&link);
+                    }
+                    return;
+                }
+                let ext = settings_registry::is_ext_id(&row.id);
+                let act = |shell: &mut Shell, action: Action, value: Option<String>| {
+                    if ext {
+                        shell.ext_settings_action(row, action, value);
+                    } else {
+                        shell.settings_action(&row.id, action, value);
+                    }
+                };
                 match &row.kind {
                     RowKind::Toggle { locked, .. } => {
                         if *locked {
-                            shell.status = "Telemetry is always off in Crabby".into();
+                            shell.status = "This setting is locked".into();
                         } else {
-                            shell.settings_action(&row.id, Action::Toggle, None);
+                            act(shell, Action::Toggle, None);
                         }
                     }
                     RowKind::Choice { options, .. } => {
                         for (j, seg) in lay.choice_segments(rr, options.len()).iter().enumerate() {
                             if seg.contains(pt) {
-                                let value = if settings::is_dynamic_choice(&row.id) {
+                                let value = if ext || settings::is_dynamic_choice(&row.id) {
                                     Some(options[j].clone())
                                 } else {
                                     None
                                 };
-                                shell.settings_action(&row.id, Action::Choice(j), value);
+                                act(shell, Action::Choice(j), value);
                                 break;
                             }
                         }
@@ -3426,17 +3666,21 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     RowKind::Stepper { .. } => {
                         let (minus, plus) = lay.stepper_buttons(rr);
                         if minus.contains(pt) {
-                            shell.settings_action(&row.id, Action::Step(-1), None);
+                            act(shell, Action::Step(-1), None);
                         } else if plus.contains(pt) {
-                            shell.settings_action(&row.id, Action::Step(1), None);
+                            act(shell, Action::Step(1), None);
                         }
                     }
                     RowKind::Button { .. } => {
                         if lay.button_rect(rr).contains(pt) {
-                            shell.settings_action(&row.id, Action::Press, None);
+                            act(shell, Action::Press, None);
                         }
                     }
-                    RowKind::Info(_) => {}
+                    RowKind::Info(_) => {
+                        if ext {
+                            shell.status = settings_registry::deep_link(shell.category, &row.id);
+                        }
+                    }
                 }
                 return;
             }
@@ -3680,6 +3924,40 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
+        Some("pages") => {
+            for page in settings_registry::PAGES {
+                println!(
+                    "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
+                    page.module,
+                    page.title,
+                    page.category.label(),
+                    settings_registry::module_rows(page).len(),
+                    page.category.label().to_ascii_lowercase().replace(' ', "-"),
+                    page.module
+                );
+            }
+            0
+        }
+        Some("search") => match args.get(1) {
+            Some(query) => {
+                let shell = Shell::new(View::Control);
+                let mut shell = shell;
+                shell.settings_query = query.to_string();
+                for hit in settings_search_hits(&shell) {
+                    println!(
+                        "{}\t{}\t{}",
+                        settings_registry::deep_link(hit.category, &hit.row.id),
+                        hit.row.label,
+                        hit.row.desc
+                    );
+                }
+                0
+            }
+            None => {
+                eprintln!("usage: crabby-shell settings search <query>");
+                2
+            }
+        },
         Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
             Ok(status) => match api.settings.save() {
                 Ok(()) => {
@@ -3698,7 +3976,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | pages | search <query> | --json"
             );
             2
         }
@@ -3964,6 +4242,10 @@ fn main() {
                 h = height;
             }
             Some(Event::MouseMove { x, y, .. }) => shell.hover = Point::new(x as f32, y as f32),
+            Some(Event::Wheel { delta_y, .. }) if shell.view == View::Control => {
+                let lines = delta_y.round() as i32;
+                shell.settings_scroll = (shell.settings_scroll as i32 + lines).max(0) as usize;
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -3980,6 +4262,9 @@ fn main() {
                     shell.query.push_str(&s);
                     shell.selected = 0;
                     shell.page = 0;
+                } else if shell.view == View::Control {
+                    shell.settings_query.push_str(&s);
+                    shell.settings_scroll = 0;
                 } else if shell.view == View::Calculator {
                     for ch in s.chars() {
                         shell.calc.press(&ch.to_string());
@@ -4029,16 +4314,34 @@ fn main() {
                     shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
                     shell.status = format!("Workspace {}", shell.workspaces.current + 1);
                 }
+                Key::Escape if shell.view == View::Control && !shell.settings_query.is_empty() => {
+                    shell.settings_query.clear();
+                    shell.settings_scroll = 0;
+                }
                 Key::Escape => shell.view = View::Desktop,
-                Key::Down if shell.view == View::Control => {
+                Key::PageDown if shell.view == View::Control => {
+                    shell.settings_scroll += 8;
+                }
+                Key::PageUp if shell.view == View::Control => {
+                    shell.settings_scroll = shell.settings_scroll.saturating_sub(8);
+                }
+                Key::Down if shell.view == View::Control && shell.settings_query.is_empty() => {
                     shell.category = shell.category.shifted(1);
+                    shell.settings_scroll = 0;
                     shell.snapshot = settings::snapshot();
                 }
-                Key::Up if shell.view == View::Control => {
+                Key::Up if shell.view == View::Control && shell.settings_query.is_empty() => {
                     shell.category = shell.category.shifted(-1);
+                    shell.settings_scroll = 0;
                     shell.snapshot = settings::snapshot();
                 }
-                Key::Char('r' | 'R') if shell.view == View::Control => {
+                Key::Backspace if shell.view == View::Control => {
+                    shell.settings_query.pop();
+                    shell.settings_scroll = 0;
+                }
+                Key::Char('r' | 'R')
+                    if shell.view == View::Control && shell.settings_query.is_empty() =>
+                {
                     let cat = shell.category;
                     shell.pending_confirm = Some(PendingConfirm {
                         id: format!("category:{}", cat.label()),
@@ -4054,6 +4357,7 @@ fn main() {
                             danger: false,
                         },
                         reset_category: Some(cat),
+                        ext_row: None,
                     });
                 }
                 Key::Backspace if shell.view == View::Launcher => {

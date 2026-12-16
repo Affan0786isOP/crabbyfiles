@@ -595,38 +595,74 @@ impl Settings {
 
     /// Missing/corrupt file -> defaults (never a startup failure).
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::file_path())
-            .ok()
-            .and_then(|t| Config::parse(&t).ok())
-            .map(|c| Self::from_config(&c))
-            .unwrap_or_default()
+        Self::from_config(&load_config_file())
     }
 
+    /// Merge-save: overlay only the keys this struct owns onto
+    /// whatever is already on disk. The file is shared — the
+    /// explorer writes `appearance.*`/`behavior.*` and the
+    /// extension settings modules write `ext.*` into the same
+    /// `CRABBY_SETTINGS_FILE` — so truncating it here (the old
+    /// behaviour) silently wiped their preferences on every shell
+    /// save. The write itself is atomic (temp file + rename), so a
+    /// crash mid-save cannot leave a half-written file either.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::file_path();
-        if let Some(dir) = path.parent() {
+        write_config_merged(&self.to_config())
+    }
+}
+
+/// The on-disk settings document, or an empty config when the file
+/// is missing/corrupt (never a startup failure).
+pub fn load_config_file() -> Config {
+    std::fs::read_to_string(Settings::file_path())
+        .ok()
+        .and_then(|t| Config::parse(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Overlay `owned` onto the on-disk document and write it back
+/// atomically, preserving every key the caller does not own.
+pub fn write_config_merged(owned: &Config) -> std::io::Result<()> {
+    let path = Settings::file_path();
+    let mut disk = load_config_file();
+    disk.merge(owned);
+    write_config_atomic(&path, &disk)
+}
+
+fn write_config_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
         }
-        // Privacy preferences: owner-only on unix (0600), matching
-        // the quarantine/audit handling elsewhere in the suite.
-        #[cfg(unix)]
-        {
-            // (tail via return: cfg'd block is a statement, not tail)
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            // mode() only applies on creation; tighten existing files.
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-            return f.write_all(self.to_config().serialize().as_bytes());
+    }
+    // Temp file beside the target so rename stays on one filesystem.
+    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    let bytes = cfg.serialize();
+    // Privacy preferences: owner-only on unix (0600), matching the
+    // quarantine/audit handling elsewhere in the suite.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        f.write_all(bytes.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, &bytes)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
         }
-        #[cfg(not(unix))]
-        std::fs::write(&path, self.to_config().serialize())
     }
 }
 
@@ -4102,6 +4138,43 @@ mod tests {
             trash_bytes: 2048,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn merge_save_preserves_other_writers_keys() {
+        // Regression: shell save used to truncate the shared
+        // CRABBY_SETTINGS_FILE, wiping explorer `appearance.*` and
+        // extension `ext.*` keys. Overlay must keep them.
+        let mut disk = Config::parse(
+            "[appearance]\ntheme = \"dark\"\n[ext.gaming.game]\nmode = \"on\"\n[personalization]\ntheme = \"glass\"\n",
+        )
+        .unwrap();
+        let mut s = Settings::default();
+        s.theme = "light".into();
+        disk.merge(&s.to_config());
+        assert_eq!(disk.get_string("appearance.theme"), Some("dark"));
+        assert_eq!(disk.get_string("ext.gaming.game.mode"), Some("on"));
+        assert_eq!(disk.get_string("personalization.theme"), Some("light"));
+        // Atomic write leaves exactly the target file, no temp litter.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-settings-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        write_config_atomic(&path, &disk).unwrap();
+        let back = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.get_string("appearance.theme"), Some("dark"));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names, ["settings.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
