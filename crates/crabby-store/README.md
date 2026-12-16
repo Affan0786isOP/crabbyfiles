@@ -1,11 +1,39 @@
-# Crabby Store / Updater (P1)
+# Crabby Store / Updater
 
 Catalog + install/update state machine + Ed25519-signed update
 manifest for the Crabby suite, on the Crabby UI engine. No
-remote store service, no purchases, no telemetry; the GUI
-download is a clearly labeled simulation and no production
-signing key is pinned yet (see `src/lib.rs` header for the
-honest scope).
+remote store service, no purchases, no telemetry, and no
+production signing key is pinned yet (see `src/lib.rs` header
+for the honest scope).
+
+## GUI wiring and persisted state
+
+- Real installs persist in `<store-home>/store-state.txt`
+  (`src/state.rs`, strict parse, atomic save): installed
+  versions, per-app version history with known-good marking
+  (rollback targets), update channel, and the anti-rollback
+  clock (newest accepted manifest epoch). A malformed state
+  file is surfaced and never silently reset or overwritten.
+- The preview seed shown on first run is labeled simulated and
+  is **never** persisted: simulated downloads, channel switches
+  in preview, and preview uninstalls write nothing.
+- "Check for updates" (GUI and `--check-updates` share
+  `remote::check_remote_updates_gated`) fetches the manifest,
+  verifies its Ed25519 signature against the pinned/configured
+  key, then gates on channel acceptance, freshness and
+  anti-rollback against both the on-disk cache and the
+  persisted clock before any offer is shown; the exact signed
+  bytes are cached for offline use. A replayed older manifest
+  is refused even after the cache is deleted.
+- Verified downloads stage + install real artifacts under the
+  store home and record the install; uninstall removes exactly
+  that version's artifact directory and persisted record.
+  Nothing executes an installer.
+- Rollback is planned only from real known-good history and
+  only when a signature-verified manifest lists that exact
+  version; the channel dialog shows the planner's refusal
+  (confirmation / data-risk acknowledgement not yet collected
+  in the GUI) instead of a fake rollback button.
 
 ## Agent API
 

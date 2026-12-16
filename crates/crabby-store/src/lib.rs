@@ -43,19 +43,22 @@ pub use plan::{build_install_plan, InstallPlan, PlanStep, PlanStepStatus};
 pub mod channels;
 pub mod delta;
 pub mod remote;
+pub mod state;
 pub use channels::{
     assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,
     ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
 };
+pub use state::{load_state, save_state, state_path, StoreState, STATE_FILE};
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
-    accept_fetched_manifest, check_remote_updates, discard_staged, download_and_stage,
-    download_delta_and_stage, fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest,
-    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
-    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
-    stage_artifact_bytes, CachedManifest, DownloadPlan, InstalledArtifact, RemoteConfig,
-    RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    accept_fetched_manifest, check_remote_updates, check_remote_updates_gated, discard_staged,
+    download_and_stage, download_delta_and_stage, fetch_bytes, fetch_remote_manifest,
+    fetch_remote_signed_manifest, gate_fetched_manifest, install_staged, load_cached_manifest,
+    parse_pubkey_hex, pending_staged, plan_download, remote_config_from_env, require_secure_url,
+    resolve_remote_config, save_cached_manifest, stage_artifact_bytes, uninstall_artifact,
+    CachedManifest, DownloadPlan, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
+    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version
@@ -419,7 +422,7 @@ pub fn builtin_catalog() -> Catalog {
     ];
     Catalog {
         apps,
-        source_label: "Local catalog manifest (preview) — no remote store service".to_string(),
+        source_label: "Local catalog manifest (preview) - no remote store service".to_string(),
     }
 }
 

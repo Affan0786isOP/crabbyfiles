@@ -63,6 +63,13 @@ pub enum ChainIssueKind {
     NoParent,
     /// Same SHA-256 recorded with two different sizes.
     HashSizeConflict,
+    /// Child's recorded parent-manifest digest does not match the
+    /// parent manifest now on disk: the parent was rewritten or
+    /// an older snapshot was spliced/rolled back into its place.
+    ParentDigestMismatch,
+    /// Parent exists but the child recorded no parent digest
+    /// (legacy manifest predating the digest chain).
+    ParentDigestMissing,
 }
 
 impl ChainIssueKind {
@@ -77,6 +84,8 @@ impl ChainIssueKind {
             ChainIssueKind::ParentNotOlder => "parent not older than child",
             ChainIssueKind::NoParent => "no parent recorded",
             ChainIssueKind::HashSizeConflict => "same hash, different sizes",
+            ChainIssueKind::ParentDigestMismatch => "parent manifest digest mismatch",
+            ChainIssueKind::ParentDigestMissing => "parent manifest digest not recorded",
         }
     }
 }
@@ -218,8 +227,8 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                             &snap.id,
                             ChainIssueKind::ParentNotPrevious,
                             format!(
-                                "parent {parent:?} is {} snapshot(s) back, not the previous one",
-                                i - pi
+                                "parent {parent:?} is {} snapshot(s) away, not the previous one",
+                                i.abs_diff(pi)
                             ),
                         );
                     }
@@ -233,6 +242,28 @@ pub fn analyze_chain(snapshots: &[SnapshotInfo], expected_job_id: Option<&str>) 
                                 snapshots[pi].manifest.created_unix, snap.manifest.created_unix
                             ),
                         );
+                    }
+                    match &snap.manifest.parent_manifest_sha256 {
+                        Some(recorded) => {
+                            let actual = snapshots[pi].manifest.digest();
+                            if *recorded != actual {
+                                issue(
+                                    &mut report,
+                                    &snap.id,
+                                    ChainIssueKind::ParentDigestMismatch,
+                                    format!(
+                                        "recorded parent digest {}.., parent manifest now hashes {}.. (rewritten or rolled back)",
+                                        &recorded[..12.min(recorded.len())],
+                                        &actual[..12]
+                                    ),
+                                );
+                            }
+                        }
+                        None => report.warnings.push(ChainIssue {
+                            snapshot_id: snap.id.clone(),
+                            kind: ChainIssueKind::ParentDigestMissing,
+                            detail: "legacy manifest: no parent digest recorded".into(),
+                        }),
                     }
                 }
             },
@@ -435,6 +466,7 @@ mod tests {
                 job_name: "Job".into(),
                 created_unix: created,
                 parent_id: parent.map(str::to_string),
+                parent_manifest_sha256: None,
                 sources: vec!["/src".into()],
                 files,
             },
@@ -452,7 +484,7 @@ mod tests {
 
     #[test]
     fn sound_chain_and_content_accounting() {
-        let snaps = vec![
+        let mut snaps = vec![
             snap("s1", 100, None, vec![entry("0/a", 10, "aa")]),
             snap(
                 "s2",
@@ -461,9 +493,10 @@ mod tests {
                 vec![entry("0/a", 10, "aa"), entry("0/b", 5, "bb")],
             ),
         ];
+        snaps[1].manifest.parent_manifest_sha256 = Some(snaps[0].manifest.digest());
         let r = analyze_chain(&snaps, Some("job"));
         assert!(r.is_sound(), "{:?}", r.issues);
-        assert!(r.warnings.is_empty());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(r.logical_bytes, 25);
         assert_eq!(r.unique_content_bytes, 15);
         assert_eq!(r.duplicated_bytes(), 10);
@@ -472,13 +505,14 @@ mod tests {
 
     #[test]
     fn pruned_parent_of_oldest_is_warning_not_issue() {
-        let snaps = vec![
+        let mut snaps = vec![
             snap("s2", 200, Some("s1-pruned"), vec![]),
             snap("s3", 300, Some("s2"), vec![]),
         ];
+        snaps[1].manifest.parent_manifest_sha256 = Some(snaps[0].manifest.digest());
         let r = analyze_chain(&snaps, Some("job"));
         assert!(r.is_sound(), "{:?}", r.issues);
-        assert_eq!(r.warnings.len(), 1);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
         assert_eq!(r.warnings[0].kind, ChainIssueKind::ParentMissing);
     }
 
@@ -590,5 +624,27 @@ mod tests {
         assert!(r.is_sound(), "{:?}", r.issues);
         assert_eq!(r.snapshots, 2);
         assert!(r.duplicated_bytes() > 0, "unchanged files counted twice");
+    }
+    #[test]
+    fn parent_digest_chain_catches_rewritten_parent_manifest() {
+        let (_tmp, job, first, _second) = two_snapshot_job();
+        // Sound chain first: child recorded the parent digest.
+        assert!(verify_chain(&job).is_sound());
+        // Rewrite the parent manifest (bless different bytes by
+        // editing a recorded size). The child's digest link breaks.
+        let manifest_path = job.snapshots_dir().join(&first).join(crate::MANIFEST_NAME);
+        let text = fs::read_to_string(&manifest_path).unwrap();
+        let tampered = text.replacen("\t5\t", "\t6\t", 1);
+        assert_ne!(text, tampered);
+        fs::write(&manifest_path, tampered).unwrap();
+        let r = verify_chain(&job);
+        assert!(!r.is_sound());
+        assert!(
+            r.issues
+                .iter()
+                .any(|i| i.kind == ChainIssueKind::ParentDigestMismatch),
+            "{:?}",
+            r.issues
+        );
     }
 }

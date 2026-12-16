@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Backup + Store finish, 2026-12-16)
+- **Crabby Backup real jobs in the GUI**: with a jobs file present
+  (`--jobs`, `$CRABBY_BACKUP_JOBS`, or
+  `~/.config/crabby/backup-jobs.txt`) the window shows persisted
+  jobs with real snapshot/history state and Back up / Verify /
+  Restore / Health act on the selected job; without one it stays
+  clearly labeled demo. `--add-job` creates a job, `--run-job`
+  backs one up now, jobs files serialize/save atomically, and a
+  malformed jobs file is surfaced instead of silently ignored.
+- **Backup tamper-evident chain**: each manifest records the
+  SHA-256 of its parent manifest; rewriting or splicing/rolling
+  back a parent snapshot breaks the child's link in
+  `verify_chain` (not a signature, and labeled as such). Fixed a
+  chain-analysis overflow panic on out-of-order parents.
+- **Crabby Store persisted state**: real installs, version
+  history with known-good rollback targets, channel and the
+  anti-rollback clock persist in `store-state.txt` (strict,
+  atomic; malformed files are never reset/overwritten). Preview
+  seed state is never persisted.
+- **Store gated update check**: GUI and `--check-updates` share
+  one path - Ed25519 signature, channel acceptance, freshness
+  and anti-rollback against cache + persisted clock - before
+  offers are shown; verified installs record history, uninstall
+  removes the real artifact, and rollback planning uses real
+  known-good history plus a verified manifest listing the exact
+  target (confirmation/data-risk refusal shown honestly).
+- **Screenshots**: +6 Light/Dark/Glass (Backup real jobs, Store
+  persisted library), canonical Backup health / Store channel
+  recaptured; 829 PNGs on disk, sha256 audit finds no duplicates.
+
 ### Added / Fixed (visual QA + v0.2 release prep, 2026-12-16)
 - **Shared-chrome truncation fixes** (`crabby-suite-ui`):
   `Text::fit` could overflow its box by one glyph and returned an

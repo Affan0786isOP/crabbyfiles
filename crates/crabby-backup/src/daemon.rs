@@ -296,6 +296,125 @@ pub fn load_jobs_file(path: &Path) -> Result<Vec<BackupJob>> {
     parse_jobs_file(&text)
 }
 
+/// Serialize jobs back to the jobs-file format. Strict inverse of
+/// [`parse_jobs_file`]: every job is validated, duplicate ids are
+/// refused, and any field containing a newline/control character
+/// (which the line format cannot represent) is an error rather
+/// than a silently corrupted config.
+pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
+    fn clean(what: &str, value: &str) -> Result<()> {
+        if value.chars().any(|c| c.is_control()) {
+            return crate::invalid(format!("{what} contains a control character"));
+        }
+        Ok(())
+    }
+    let mut out = String::from("# Crabby Backup jobs (see crates/crabby-backup/README.md)\n");
+    for (i, job) in jobs.iter().enumerate() {
+        job.validate()?;
+        if jobs[..i].iter().any(|j| j.id == job.id) {
+            return crate::invalid(format!("duplicate job id {:?}", job.id));
+        }
+        clean("job name", &job.name)?;
+        out.push_str(&format!("\njob {}\nname {}\n", job.id, job.name));
+        for src in &job.sources {
+            let src = src.display().to_string();
+            clean("source path", &src)?;
+            out.push_str(&format!("source {src}\n"));
+        }
+        let dest = job.destination.display().to_string();
+        clean("destination path", &dest)?;
+        out.push_str(&format!("destination {dest}\n"));
+        let schedule = match job.schedule {
+            Schedule::Manual => "manual".to_string(),
+            Schedule::Hourly => "hourly".to_string(),
+            Schedule::Daily { hour, minute } => format!("daily {hour:02}:{minute:02}"),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                format!("weekly {weekday} {hour:02}:{minute:02}")
+            }
+        };
+        out.push_str(&format!("schedule {schedule}\n"));
+        out.push_str(&format!("enabled {}\n", job.enabled));
+        match job.retention.keep_days {
+            Some(days) => out.push_str(&format!("retention {} {days}\n", job.retention.keep_last)),
+            None => out.push_str(&format!("retention {}\n", job.retention.keep_last)),
+        }
+        for pat in &job.excludes {
+            clean("exclude pattern", pat)?;
+            out.push_str(&format!("exclude {pat}\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// Atomically replace the jobs file (write a sibling temp file,
+/// fsync, rename). A crash mid-save leaves either the old or the
+/// new complete file, never a truncated one the daemon would
+/// refuse (or worse, half-read).
+pub fn save_jobs_file(path: &Path, jobs: &[BackupJob]) -> Result<()> {
+    let text = serialize_jobs_file(jobs)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Windows rename does not replace an existing file.
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp, path).map_err(|_| e.into())
+            } else {
+                let _ = fs::remove_file(&tmp);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Where the GUI/daemon look for the persisted job list:
+/// `$CRABBY_BACKUP_JOBS`, else `$XDG_CONFIG_HOME/crabby/backup-jobs.txt`,
+/// else `%APPDATA%\\Crabby\\backup-jobs.txt`, else
+/// `~/.config/crabby/backup-jobs.txt`. `None` when no home/config
+/// location is known (the GUI then stays in labeled demo mode).
+pub fn default_jobs_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("CRABBY_BACKUP_JOBS") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby").join("backup-jobs.txt"));
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("Crabby")
+                    .join("backup-jobs.txt"),
+            );
+        }
+    }
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("crabby")
+            .join("backup-jobs.txt")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +545,32 @@ enabled false
         ));
         let reports = run_due_jobs(&daily, now + 50 * 3600, CatchUpPolicy::RunOnceNow);
         assert!(matches!(reports[0].outcome, JobOutcome::Ran { .. }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn serialize_save_load_round_trip_and_refusals() {
+        let dir = temp_dir("save");
+        let jobs = parse_jobs_file(
+            "job docs\nname My Documents\nsource /home/user/My Documents\ndestination /mnt/backup drive\nschedule weekly 0 03:00\nenabled false\nretention 12\nexclude *.tmp\n",
+        )
+        .unwrap();
+        let text = serialize_jobs_file(&jobs).unwrap();
+        assert_eq!(parse_jobs_file(&text).unwrap(), jobs);
+        let path = dir.join("nested/jobs.txt");
+        save_jobs_file(&path, &jobs).unwrap();
+        assert_eq!(load_jobs_file(&path).unwrap(), jobs);
+        // Overwrite in place (atomic replace) with a changed job.
+        let mut changed = jobs.clone();
+        changed[0].enabled = true;
+        save_jobs_file(&path, &changed).unwrap();
+        assert!(load_jobs_file(&path).unwrap()[0].enabled);
+        // Newlines cannot be represented: refuse, never corrupt.
+        let mut bad = jobs.clone();
+        bad[0].name = "evil\njob injected".into();
+        assert!(serialize_jobs_file(&bad).is_err());
+        let mut dup = jobs.clone();
+        dup.push(jobs[0].clone());
+        assert!(serialize_jobs_file(&dup).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
