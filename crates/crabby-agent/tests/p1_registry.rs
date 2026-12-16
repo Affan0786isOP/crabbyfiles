@@ -230,8 +230,8 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // 91 catalog verbs + 3 extras.
-    assert_eq!(actual.len(), 94);
+    // 92 catalog verbs + 3 extras (incl. archive.probe).
+    assert_eq!(actual.len(), 95);
 }
 
 #[test]
@@ -552,20 +552,22 @@ fn confirmation_required_without_host_trust() {
 }
 
 #[test]
-fn mcp_tools_one_to_one_and_authority_args_stripped() {
+fn mcp_tools_granted_one_to_one_and_authority_args_stripped() {
     let opts = P1Options::new();
     let mut registry = registry_with_demo_state(&opts);
     registry.grant("*");
+    // tools/list shows granted (available) actions only.
     let descriptor_ids: Vec<String> = registry
         .descriptors()
         .iter()
+        .filter(|(_, allowed, _)| *allowed)
         .map(|(d, _, _)| d.id.clone())
         .collect();
     let mut host = Host::new(registry);
     let session = host
         .open_session("test-agent", vec!["*".to_string()])
         .unwrap();
-    // tools/list mirrors descriptors 1:1.
+    // tools/list mirrors granted descriptors 1:1.
     let list = mcp::handle_message(
         &mut host,
         &session,

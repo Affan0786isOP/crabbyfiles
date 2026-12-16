@@ -6,13 +6,16 @@ license = "MIT"
 description = "Crabby Media: music/video player and library for the Crabby suite, on the Crabby UI engine (pure Rust, no C/frameworks/webview)"
 
 # Scope: library scan + metadata + playlist/queue + playback state
-# machine + subtitle model + pure-Rust audio decoding (WAV/PCM, FLAC,
-# Ogg FLAC, Ogg Vorbis and MPEG Layers I/II/III decode; Ogg
-# Opus indexed only) with
-# ALSA-direct / player-pipe / decode-only output and windowed-sinc
-# resampling for devices that reject the track rate
-# (src/decoder.rs, src/flac.rs, src/mp3.rs, src/ogg.rs,
-# src/output.rs, src/resample.rs). Video has no codec yet and the demo catalog uses a
+# machine + subtitle model + pure-Rust audio decoding (WAV/PCM
+# incl. IMA/MS ADPCM, AIFF, FLAC, Ogg FLAC, Ogg Vorbis floor
+# 0/1 and MPEG Layers I/II/III decode; Ogg Opus indexed only)
+# with ALSA-direct / player-pipe / decode-only output and
+# windowed-sinc resampling for devices that reject the track
+# rate (src/decoder.rs, src/flac.rs, src/mp3.rs, src/ogg.rs,
+# src/output.rs, src/resample.rs). Video: AVI + MP4/MOV demux,
+# Motion JPEG / raw frame decoding, decodable audio tracks
+# through the same engine (src/video.rs, docs/MEDIA_VIDEO.md);
+# inter-frame codecs are indexed only. The demo catalog uses a
 # labeled stub; the UI always names the active output path.
 #
 # Dependencies are path-only into the existing Crabby crates, which are

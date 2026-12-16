@@ -16,11 +16,12 @@
 //!   reassembled into a native FLAC stream and handed to
 //!   [`crate::flac::FlacDecoder`], so `.ogg`/`.oga` files carrying
 //!   FLAC produce real PCM with sample-accurate seek.
-//! - **Ogg Vorbis actually decodes** (floor 1): setup parsing,
-//!   floor/residue synthesis and IMDCT overlap-add live in
-//!   [`crate::vorbis`]. A stream whose mapping uses floor 0, or
-//!   whose setup header does not parse, stays indexed-only with
-//!   the precise reason in `unsupported_reason`.
+//! - **Ogg Vorbis actually decodes** (floor 0 and floor 1):
+//!   setup parsing, floor/residue synthesis and IMDCT
+//!   overlap-add live in [`crate::vorbis`]. A stream whose
+//!   setup header does not parse (or whose floor-0 config is
+//!   degenerate) stays indexed-only with the precise reason in
+//!   `unsupported_reason`.
 //!
 //! What is not: Opus PCM synthesis (SILK/CELT) is not implemented
 //! yet — see `docs/OPUS_CELT_DESIGN.md` for the CELT plan,
@@ -59,7 +60,7 @@ impl OggCodec {
     }
     /// True when PCM synthesis exists for this codec today.
     /// Per-stream exceptions still apply (e.g. a Vorbis stream
-    /// using floor 0); `OggDecoder::decodable` is authoritative
+    /// with a degenerate setup); `OggDecoder::decodable` is authoritative
     /// for a concrete file.
     pub fn decodable(&self) -> bool {
         matches!(self, OggCodec::Flac | OggCodec::Vorbis)
@@ -616,8 +617,8 @@ impl OggInner {
 }
 
 /// Decoder for an Ogg file image. Ogg FLAC decodes via the
-/// native FLAC decoder and Ogg Vorbis (floor 1) via
-/// [`crate::vorbis`]; Opus and floor-0/invalid-setup Vorbis are
+/// native FLAC decoder and Ogg Vorbis (floor 0/1) via
+/// [`crate::vorbis`]; Opus and invalid-setup Vorbis are
 /// indexed only, with the reason kept in `unsupported`.
 pub struct OggDecoder {
     info: OggStreamInfo,
@@ -676,7 +677,7 @@ impl OggDecoder {
         } else if info.codec == OggCodec::Vorbis {
             let logical = &parsed.streams[audio_idx];
             // Header packets: identification, comment, setup.
-            // A setup that does not parse (or uses floor 0) keeps
+            // A setup that does not parse keeps
             // the stream indexed-only with the reason named,
             // rather than failing the whole open: tags/duration
             // are still exact.

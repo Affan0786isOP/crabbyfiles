@@ -1,8 +1,10 @@
 //! Print settings model (dialog state + validation + page
-//! expansion). Honest scope: P1 models and validates print
-//! setup and can render pages to images at print scale; it
-//! does not yet talk to an OS print spooler (Windows GDI /
-//! CUPS / macOS print are a later platform slice).
+//! expansion + full job planning: odd/even subsets, reverse
+//! order, collated copies, booklet imposition and N-up layout).
+//! Honest scope: this models and validates print setup and can
+//! render pages to images at print scale; it does not yet talk
+//! to an OS print spooler (Windows GDI / CUPS / macOS print are
+//! a later platform slice).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperSize {
@@ -86,6 +88,31 @@ pub struct PrintSettings {
     pub color: ColorMode,
     pub duplex: Duplex,
     pub include_annotations: bool,
+    pub subset: PageSubset,
+    pub reverse_order: bool,
+    /// Collate copies (1,2,3,1,2,3) vs grouped (1,1,2,2,3,3).
+    pub collate: bool,
+    pub layout: PrintLayout,
+}
+
+/// Which pages of the selected range actually print (1-based
+/// parity, as in Acrobat's odd/even choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSubset {
+    All,
+    OddOnly,
+    EvenOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintLayout {
+    /// One page per sheet side.
+    Single,
+    /// N pages per sheet side (2, 4, 6, 9, 16 in the dialog).
+    NUp(u32),
+    /// Saddle-stitch booklet: pages imposed so folded sheets
+    /// read in order; requires duplex.
+    Booklet,
 }
 
 impl Default for PrintSettings {
@@ -99,6 +126,10 @@ impl Default for PrintSettings {
             color: ColorMode::Color,
             duplex: Duplex::OneSided,
             include_annotations: true,
+            subset: PageSubset::All,
+            reverse_order: false,
+            collate: true,
+            layout: PrintLayout::Single,
         }
     }
 }
@@ -115,6 +146,23 @@ impl PrintSettings {
         if page_count == 0 {
             return Err("Document has no pages".into());
         }
+        let mut pages = self.selected_pages(page_count)?;
+        pages.retain(|p| match self.subset {
+            PageSubset::All => true,
+            // Parity is 1-based page number parity.
+            PageSubset::OddOnly => p % 2 == 0,
+            PageSubset::EvenOnly => p % 2 == 1,
+        });
+        if pages.is_empty() {
+            return Err("No pages match the odd/even subset".into());
+        }
+        if self.reverse_order {
+            pages.reverse();
+        }
+        Ok(pages)
+    }
+
+    fn selected_pages(&self, page_count: usize) -> Result<Vec<usize>, String> {
         match &self.range {
             PageRange::All => Ok((0..page_count).collect()),
             PageRange::Current(page) => {
@@ -161,17 +209,108 @@ impl PrintSettings {
         }
     }
 
+    /// Full job plan: every sheet side in the order it comes
+    /// off the printer, with the pages imposed on it. Copies,
+    /// collation, duplex pairing, booklet imposition and N-up
+    /// are all resolved here so the spooler slice only renders.
+    pub fn job_plan(&self, page_count: usize) -> Result<Vec<SheetSide>, String> {
+        let pages = self.pages_to_print(page_count)?;
+        let sides: Vec<Vec<Option<usize>>> = match self.layout {
+            PrintLayout::Single => pages.iter().map(|p| vec![Some(*p)]).collect(),
+            PrintLayout::NUp(n) => {
+                let n = n.clamp(1, 16) as usize;
+                pages
+                    .chunks(n)
+                    .map(|chunk| {
+                        let mut side: Vec<Option<usize>> = chunk.iter().map(|p| Some(*p)).collect();
+                        side.resize(n, None);
+                        side
+                    })
+                    .collect()
+            }
+            PrintLayout::Booklet => booklet_sides(&pages),
+        };
+        let sides_per_sheet = if self.duplex == Duplex::OneSided {
+            1
+        } else {
+            2
+        };
+        let mut plan: Vec<SheetSide> = Vec::new();
+        let copies = self.copies.max(1);
+        if self.collate || copies == 1 {
+            for copy in 0..copies {
+                for (i, side) in sides.iter().enumerate() {
+                    plan.push(SheetSide {
+                        copy,
+                        sheet: i / sides_per_sheet,
+                        back: sides_per_sheet == 2 && i % 2 == 1,
+                        pages: side.clone(),
+                    });
+                }
+            }
+        } else {
+            // Grouped: all copies of sheet 1, then sheet 2, ...
+            let sheets = sides.len().div_ceil(sides_per_sheet);
+            for sheet in 0..sheets {
+                for copy in 0..copies {
+                    for s in 0..sides_per_sheet {
+                        let idx = sheet * sides_per_sheet + s;
+                        if idx < sides.len() {
+                            plan.push(SheetSide {
+                                copy,
+                                sheet,
+                                back: s == 1,
+                                pages: sides[idx].clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Physical sheets the job consumes (all copies).
+    pub fn sheet_count(&self, page_count: usize) -> usize {
+        self.job_plan(page_count)
+            .map(|plan| {
+                plan.iter()
+                    .map(|s| (s.copy, s.sheet))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Validation problems for the dialog (empty = printable).
+    pub fn validate(&self, page_count: usize) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Err(e) = self.pages_to_print(page_count) {
+            problems.push(e);
+        }
+        if self.layout == PrintLayout::Booklet && self.duplex == Duplex::OneSided {
+            problems.push("Booklet layout needs duplex (two-sided) printing".into());
+        }
+        if let PrintLayout::NUp(n) = self.layout {
+            if !matches!(n, 2 | 4 | 6 | 9 | 16) {
+                problems.push(format!("{n}-up is not a supported layout"));
+            }
+        }
+        if let PrintScale::Custom(s) = self.scale {
+            if !(0.1..=4.0).contains(&s) {
+                problems.push("Custom scale must be between 10% and 400%".into());
+            }
+        }
+        problems
+    }
+
     /// One-line summary for the dialog footer / status bar.
     pub fn summary(&self, page_count: usize) -> String {
         let pages = self
             .pages_to_print(page_count)
             .map(|p| p.len())
             .unwrap_or(0);
-        let sheets = if self.duplex == Duplex::OneSided {
-            pages
-        } else {
-            pages.div_ceil(2)
-        } * self.copies as usize;
+        let sheets = self.sheet_count(page_count);
         format!(
             "{} page{} x {} cop{} on {} ({} sheet{})",
             pages,
@@ -188,6 +327,40 @@ impl PrintSettings {
 /// Parse "1-3, 5, 8-10" (1-based, inclusive) into zero-based
 /// indexes. Reversed ranges ("5-2") print in reverse, like
 /// Acrobat. Whitespace tolerant.
+/// One side of one physical sheet in a planned job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetSide {
+    /// Zero-based copy index.
+    pub copy: u32,
+    /// Zero-based sheet index within the copy.
+    pub sheet: usize,
+    /// True for the back of a duplex sheet.
+    pub back: bool,
+    /// Pages imposed on this side, in reading slots
+    /// (`None` = blank slot, e.g. booklet padding / N-up tail).
+    pub pages: Vec<Option<usize>>,
+}
+
+/// Saddle-stitch imposition: pad to a multiple of 4, then each
+/// sheet carries (last, first) on the front and (second,
+/// second-last) on the back, so folding the stack reads in
+/// order. Returns sides in print order, two pages per side.
+pub fn booklet_sides(pages: &[usize]) -> Vec<Vec<Option<usize>>> {
+    let padded_len = pages.len().div_ceil(4) * 4;
+    let mut padded: Vec<Option<usize>> = pages.iter().map(|p| Some(*p)).collect();
+    padded.resize(padded_len, None);
+    let mut sides = Vec::new();
+    let sheets = padded_len / 4;
+    for sheet in 0..sheets {
+        sides.push(vec![padded[padded_len - 1 - sheet * 2], padded[sheet * 2]]);
+        sides.push(vec![
+            padded[sheet * 2 + 1],
+            padded[padded_len - 2 - sheet * 2],
+        ]);
+    }
+    sides
+}
+
 pub fn parse_range(text: &str, page_count: usize) -> Result<Vec<usize>, String> {
     if text.trim().is_empty() {
         return Err("Enter pages like 1-3, 5".into());
@@ -284,5 +457,74 @@ mod tests {
         // Landscape page auto-rotates the paper.
         assert_eq!(s.paper_points_for(792.0, 612.0), (792.0, 612.0));
         assert_eq!(PaperSize::A4.points(), (595.0, 842.0));
+    }
+    #[test]
+    fn subset_reverse_and_collation() {
+        let mut s = PrintSettings::default();
+        s.subset = PageSubset::OddOnly;
+        assert_eq!(s.pages_to_print(6).unwrap(), vec![0, 2, 4]);
+        s.subset = PageSubset::EvenOnly;
+        assert_eq!(s.pages_to_print(6).unwrap(), vec![1, 3, 5]);
+        s.subset = PageSubset::All;
+        s.reverse_order = true;
+        assert_eq!(s.pages_to_print(3).unwrap(), vec![2, 1, 0]);
+        s.reverse_order = false;
+        s.duplex = Duplex::LongEdge;
+        s.set_copies(2);
+        let plan = s.job_plan(4).unwrap();
+        let seq: Vec<(u32, usize, bool, usize)> = plan
+            .iter()
+            .map(|side| (side.copy, side.sheet, side.back, side.pages[0].unwrap()))
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (0, 0, false, 0),
+                (0, 0, true, 1),
+                (0, 1, false, 2),
+                (0, 1, true, 3),
+                (1, 0, false, 0),
+                (1, 0, true, 1),
+                (1, 1, false, 2),
+                (1, 1, true, 3),
+            ]
+        );
+        assert_eq!(s.sheet_count(4), 4);
+        s.collate = false;
+        let plan = s.job_plan(2).unwrap();
+        let copies: Vec<u32> = plan.iter().map(|side| side.copy).collect();
+        assert_eq!(copies, vec![0, 0, 1, 1]);
+        assert_eq!(plan[2].pages[0], Some(0), "sheet 1 again for copy 2");
+    }
+
+    #[test]
+    fn booklet_imposition_and_nup() {
+        let sides = booklet_sides(&(0..8).collect::<Vec<_>>());
+        let one_based: Vec<Vec<Option<usize>>> = sides
+            .iter()
+            .map(|side| side.iter().map(|p| p.map(|p| p + 1)).collect())
+            .collect();
+        assert_eq!(
+            one_based,
+            vec![
+                vec![Some(8), Some(1)],
+                vec![Some(2), Some(7)],
+                vec![Some(6), Some(3)],
+                vec![Some(4), Some(5)],
+            ]
+        );
+        let sides = booklet_sides(&(0..6).collect::<Vec<_>>());
+        assert_eq!(sides[0], vec![None, Some(0)]);
+        assert_eq!(sides[1], vec![Some(1), None]);
+        let mut s = PrintSettings::default();
+        s.layout = PrintLayout::NUp(4);
+        let plan = s.job_plan(6).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1].pages, vec![Some(4), Some(5), None, None]);
+        s.layout = PrintLayout::Booklet;
+        assert!(!s.validate(8).is_empty());
+        s.duplex = Duplex::ShortEdge;
+        assert!(s.validate(8).is_empty());
+        assert_eq!(s.sheet_count(8), 2);
     }
 }

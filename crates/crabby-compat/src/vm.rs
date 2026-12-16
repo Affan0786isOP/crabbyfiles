@@ -187,8 +187,59 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     if spec.disk_path.as_os_str().is_empty() {
         v.errors.push("disk image path is empty".into());
     }
+    if spec.name.contains(['\n', '\r', ',']) {
+        v.errors
+            .push("VM name must not contain commas or newlines (argv safety)".into());
+    }
+    if spec.disk_path.to_string_lossy().contains([',', '\n', '\r']) {
+        v.errors
+            .push("disk image path must not contain commas or newlines (argv safety)".into());
+    }
     let mut tags: Vec<&str> = Vec::new();
     for folder in &spec.shared_folders {
+        // No host filesystem by default, and never a whole
+        // sensitive root: a compromised guest must not reach `/`,
+        // `/etc`, another user's home, or kernel filesystems just
+        // because a share was added carelessly.
+        let p = folder.host_path.as_path();
+        let shown = p.display().to_string();
+        if !p.is_absolute() {
+            v.errors.push(format!(
+                "shared folder {:?} path {shown:?} must be absolute",
+                folder.tag
+            ));
+        }
+        if shown.contains([',', '\n', '\r']) {
+            v.errors.push(format!(
+                "shared folder {:?} path must not contain commas or newlines (argv safety)",
+                folder.tag
+            ));
+        }
+        let normalized = shown.trim_end_matches('/');
+        let sensitive = matches!(
+            normalized,
+            "" | "/home"
+                | "/root"
+                | "/etc"
+                | "/usr"
+                | "/var"
+                | "/proc"
+                | "/sys"
+                | "/dev"
+                | "/boot"
+                | "/private"
+                | "/System"
+                | "/Library"
+        ) || normalized
+            .strip_prefix("/home/")
+            .is_some_and(|rest| !rest.contains('/'));
+        if sensitive {
+            v.errors.push(format!(
+                "shared folder {:?} path {shown:?} is a sensitive host root; \
+                 share a specific subdirectory instead",
+                folder.tag
+            ));
+        }
         if !valid_tag(&folder.tag) {
             v.errors.push(format!(
                 "shared-folder tag {:?} must be [a-z0-9_-], max 32 chars",
@@ -332,6 +383,23 @@ pub fn build_vm_plan(
                 .into(),
         );
     }
+    let clipboard = ClipboardPolicy::from_spec(spec);
+    steps.push(if clipboard.enabled {
+        format!(
+            "Shared clipboard via guest agent, both directions, capped at {} bytes by policy",
+            clipboard.max_bytes
+        )
+    } else {
+        "Shared clipboard disabled in spec; guest agent must not sync it".into()
+    });
+    steps.push(if spec.drag_and_drop {
+        "Drag-and-drop via guest agent; files land in the guest only on explicit drop".into()
+    } else {
+        "Drag-and-drop disabled in spec".into()
+    });
+    if spec.shared_folders.is_empty() {
+        steps.push("No shared folders: guest has no host filesystem access by default".into());
+    }
     if spec.guest == GuestOs::Windows {
         steps.push(
             "Windows guest needs a valid Windows license; Crabby does not \
@@ -346,6 +414,223 @@ pub fn build_vm_plan(
         warnings: validation.warnings,
         kvm,
     })
+}
+
+// ------------------------------------------- hypervisor capability model
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostOs {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl HostOs {
+    pub fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HypervisorKind {
+    Kvm,
+    HyperV,
+    VirtualizationFramework,
+    /// QEMU software emulation: always plannable, never fast.
+    Tcg,
+}
+
+impl HypervisorKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kvm => "KVM",
+            Self::HyperV => "Hyper-V",
+            Self::VirtualizationFramework => "Virtualization.framework",
+            Self::Tcg => "TCG (software emulation)",
+        }
+    }
+    pub fn host_os(self) -> Option<HostOs> {
+        match self {
+            Self::Kvm => Some(HostOs::Linux),
+            Self::HyperV => Some(HostOs::Windows),
+            Self::VirtualizationFramework => Some(HostOs::MacOs),
+            Self::Tcg => None,
+        }
+    }
+}
+
+/// Honest availability: `Unknown` is distinct from `Unavailable`.
+/// Only KVM is actually probed today (`/dev/kvm`); Hyper-V and
+/// Virtualization.framework report `Unknown` on their host OS
+/// until a real probe lands, and `Unavailable` elsewhere. Crabby
+/// never claims acceleration it has not verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HypervisorAvailability {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HypervisorCap {
+    pub kind: HypervisorKind,
+    pub availability: HypervisorAvailability,
+    /// Whether Crabby can emit a launch plan for it today. Only
+    /// QEMU/KVM and QEMU/TCG plans exist; Hyper-V/VZ are manual.
+    pub plan_supported: bool,
+}
+
+pub fn hypervisor_caps(host_os: HostOs, kvm_probed: bool) -> Vec<HypervisorCap> {
+    [
+        HypervisorKind::Kvm,
+        HypervisorKind::HyperV,
+        HypervisorKind::VirtualizationFramework,
+        HypervisorKind::Tcg,
+    ]
+    .into_iter()
+    .map(|kind| {
+        let availability = match kind {
+            HypervisorKind::Kvm => {
+                if host_os != HostOs::Linux {
+                    HypervisorAvailability::Unavailable
+                } else if kvm_probed {
+                    HypervisorAvailability::Available
+                } else {
+                    HypervisorAvailability::Unavailable
+                }
+            }
+            HypervisorKind::Tcg => HypervisorAvailability::Available,
+            other => {
+                if other.host_os() == Some(host_os) {
+                    HypervisorAvailability::Unknown
+                } else {
+                    HypervisorAvailability::Unavailable
+                }
+            }
+        };
+        HypervisorCap {
+            kind,
+            availability,
+            plan_supported: matches!(kind, HypervisorKind::Kvm | HypervisorKind::Tcg),
+        }
+    })
+    .collect()
+}
+
+/// Best accelerated hypervisor Crabby can honestly plan with.
+pub fn preferred_hypervisor(caps: &[HypervisorCap]) -> HypervisorKind {
+    caps.iter()
+        .find(|c| {
+            c.plan_supported
+                && c.availability == HypervisorAvailability::Available
+                && c.kind != HypervisorKind::Tcg
+        })
+        .map(|c| c.kind)
+        .unwrap_or(HypervisorKind::Tcg)
+}
+
+// ---------------------------------------------- integration & snapshots
+
+/// Clipboard/drag-and-drop policy reflected in the plan steps.
+/// Direction and size caps are policy for the guest-agent channel;
+/// enforcement lives in the agent, not claimed here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardPolicy {
+    pub enabled: bool,
+    pub host_to_guest: bool,
+    pub guest_to_host: bool,
+    pub max_bytes: usize,
+}
+
+impl ClipboardPolicy {
+    pub fn from_spec(spec: &SeamlessVmSpec) -> Self {
+        Self {
+            enabled: spec.shared_clipboard,
+            host_to_guest: spec.shared_clipboard,
+            guest_to_host: spec.shared_clipboard,
+            max_bytes: if spec.shared_clipboard {
+                1024 * 1024
+            } else {
+                0
+            },
+        }
+    }
+}
+
+/// Per-app seamless window lifecycle inside a running guest.
+/// A window is only `Mapped` after the guest agent reports it;
+/// closing the host window asks the guest to close, it does not
+/// kill the guest process from the host side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestWindowState {
+    LaunchRequested,
+    WaitingForAgent,
+    Mapped,
+    Focused,
+    CloseRequested,
+    Closed,
+    Failed,
+}
+
+impl GuestWindowState {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use GuestWindowState::*;
+        matches!(
+            (self, next),
+            (LaunchRequested, WaitingForAgent)
+                | (LaunchRequested, Failed)
+                | (WaitingForAgent, Mapped)
+                | (WaitingForAgent, Failed)
+                | (Mapped, Focused)
+                | (Focused, Mapped)
+                | (Mapped, CloseRequested)
+                | (Focused, CloseRequested)
+                | (CloseRequested, Closed)
+                | (CloseRequested, Failed)
+                | (Failed, Closed)
+        )
+    }
+    pub fn transition(self, next: Self) -> Result<Self, String> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(format!(
+                "illegal guest-window transition {self:?} -> {next:?}"
+            ))
+        }
+    }
+}
+
+/// Snapshot/rollback gating tied to VM state: rollback and
+/// offline snapshot plans require a stopped VM; a pre-launch
+/// snapshot is a plan step, never silently taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPolicy {
+    None,
+    PreLaunch,
+    ManualOnly,
+}
+
+pub fn snapshot_plan_allowed(policy: SnapshotPolicy, state: VmState) -> Result<(), String> {
+    match (policy, state) {
+        (SnapshotPolicy::None, _) => Err("snapshots disabled by policy".into()),
+        (_, VmState::Stopped) | (_, VmState::Failed) => Ok(()),
+        (SnapshotPolicy::PreLaunch, _) => {
+            Err("pre-launch snapshot must be planned before starting the VM".into())
+        }
+        (SnapshotPolicy::ManualOnly, _) => {
+            Err("manual snapshot/rollback requires the VM stopped".into())
+        }
+    }
 }
 
 // ------------------------------------------------- guest-agent states
@@ -483,6 +768,82 @@ mod tests {
         assert_eq!(s, SeamlessReady);
         // Agent disconnect drops back to windowed, not to stopped.
         assert_eq!(s.transition(RunningWindowed).unwrap(), RunningWindowed);
+    }
+
+    #[test]
+    fn sensitive_shared_roots_rejected_subdir_allowed() {
+        for bad in ["/", "/etc", "/home", "/home/u", "/root", "relative/dir"] {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.shared_folders.push(SharedFolder {
+                host_path: PathBuf::from(bad),
+                tag: "share".into(),
+                read_only: true,
+            });
+            assert!(!validate_vm_spec(&spec, &host()).is_ok(), "{bad}");
+        }
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/home/u/Documents"),
+            tag: "documents".into(),
+            read_only: true,
+        });
+        assert!(validate_vm_spec(&spec, &host()).is_ok());
+    }
+
+    #[test]
+    fn hypervisor_caps_honest_per_os() {
+        let linux = hypervisor_caps(HostOs::Linux, true);
+        assert_eq!(preferred_hypervisor(&linux), HypervisorKind::Kvm);
+        let win = hypervisor_caps(HostOs::Windows, false);
+        let hv = win
+            .iter()
+            .find(|c| c.kind == HypervisorKind::HyperV)
+            .unwrap();
+        assert_eq!(hv.availability, HypervisorAvailability::Unknown);
+        assert!(!hv.plan_supported);
+        assert_eq!(preferred_hypervisor(&win), HypervisorKind::Tcg);
+        let mac = hypervisor_caps(HostOs::MacOs, false);
+        assert_eq!(
+            mac.iter()
+                .find(|c| c.kind == HypervisorKind::Kvm)
+                .unwrap()
+                .availability,
+            HypervisorAvailability::Unavailable
+        );
+    }
+
+    #[test]
+    fn guest_window_and_snapshot_gating() {
+        use GuestWindowState::*;
+        assert!(LaunchRequested.transition(Mapped).is_err());
+        let s = LaunchRequested
+            .transition(WaitingForAgent)
+            .unwrap()
+            .transition(Mapped)
+            .unwrap()
+            .transition(Focused)
+            .unwrap()
+            .transition(CloseRequested)
+            .unwrap()
+            .transition(Closed)
+            .unwrap();
+        assert_eq!(s, Closed);
+        assert!(snapshot_plan_allowed(SnapshotPolicy::ManualOnly, VmState::Stopped).is_ok());
+        assert!(snapshot_plan_allowed(SnapshotPolicy::ManualOnly, VmState::SeamlessReady).is_err());
+        assert!(snapshot_plan_allowed(SnapshotPolicy::None, VmState::Stopped).is_err());
+    }
+
+    #[test]
+    fn clipboard_policy_reflected_in_plan() {
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.shared_clipboard = false;
+        spec.drag_and_drop = false;
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        assert!(plan.steps.iter().any(|s| s.contains("clipboard disabled")));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|s| s.contains("no host filesystem access")));
     }
 
     #[test]

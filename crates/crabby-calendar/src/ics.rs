@@ -10,10 +10,11 @@
 //! fatal; malformed known values produce an error naming the line.
 //!
 //! Timezones: a `TZID` naming a fixed offset (`UTC+05:30`) resolves
-//! to a fixed-offset zone; any other name is preserved as
-//! [`TzKind::NamedUnresolved`] — we have no tz database yet, so we
-//! do not invent DST conversions. Export writes the TZID back, so
-//! named zones round-trip even while unresolved.
+//! to a fixed-offset zone; a name in the embedded rule table
+//! ([`crate::tz`]) resolves with real DST rules; any other name is
+//! preserved as [`TzKind::NamedUnresolved`] — we do not invent DST
+//! conversions for zones we have no rules for. Export writes the
+//! TZID back, so named zones round-trip either way.
 //!
 //! [`TzKind::NamedUnresolved`]: crate::datetime::TzKind::NamedUnresolved
 
@@ -427,7 +428,7 @@ fn decode_time_prop(prop: &Prop, warnings: &mut Vec<String>) -> Result<DecodedTi
         let zone = TimeZone::named_unresolved(tzid);
         if zone.kind == TzKind::NamedUnresolved {
             warnings.push(format!(
-                "line {}: timezone {tzid:?} preserved but offset unresolved (no tz database yet); times shown as wall time",
+                "line {}: timezone {tzid:?} preserved but offset unresolved (not in embedded tz table); times shown as wall time",
                 prop.line
             ));
         }
@@ -714,7 +715,7 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
         match event.timezone.kind {
             TzKind::Utc => format!("{name}:{}", format_ics_datetime(wall, true)),
             TzKind::Floating => format!("{name}:{}", format_ics_datetime(wall, false)),
-            TzKind::FixedOffset | TzKind::NamedUnresolved => {
+            TzKind::FixedOffset | TzKind::NamedResolved | TzKind::NamedUnresolved => {
                 // Param values containing ':' (UTC+05:30) must be quoted.
                 let tzid = if event.timezone.id.contains([':', ';', ',']) {
                     format!("\"{}\"", event.timezone.id)
@@ -861,8 +862,9 @@ END:VCALENDAR\r\n";
         assert_eq!(standup.description, "Notes\nBring updates");
         assert_eq!(standup.location, "Room 4, Building B");
         assert_eq!(standup.timezone.id, "America/New_York");
-        assert_eq!(standup.timezone.kind, TzKind::NamedUnresolved);
-        assert!(imp.warnings.iter().any(|w| w.contains("unresolved")));
+        // America/New_York is in the embedded table: resolved, no warning.
+        assert_eq!(standup.timezone.kind, TzKind::NamedResolved);
+        assert!(!imp.warnings.iter().any(|w| w.contains("unresolved")));
         let rule = standup.recurrence.as_ref().unwrap();
         assert_eq!(rule.freq, Frequency::Weekly);
         assert_eq!(rule.by_weekday.len(), 3);

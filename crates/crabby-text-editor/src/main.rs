@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
-use crabby_text_editor::{highlight, Editor, Language, MinimapKind, TokenKind};
+use crabby_text_editor::snippets::{by_prefix, TabStopSession};
+use crabby_text_editor::{
+    compute_folds, highlight, Editor, FoldState, Language, MinimapKind, TokenKind,
+};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -164,6 +167,8 @@ struct App {
     outline_open: bool,
     outline_scroll: usize,
     minimap_drag: bool,
+    folds: FoldState,
+    snippet: Option<TabStopSession>,
     last_click: Option<(Instant, usize)>,
     hover: Point,
 }
@@ -192,6 +197,8 @@ impl App {
             outline_open: true,
             outline_scroll: 0,
             minimap_drag: false,
+            folds: FoldState::new(),
+            snippet: None,
             last_click: None,
             hover: Point::ZERO,
         }
@@ -229,11 +236,20 @@ impl App {
         let doc = self.editor.doc();
         match &doc.path {
             Some(path) => {
-                let (path, text) = (path.clone(), doc.text.clone());
-                match std::fs::write(&path, text) {
+                let (path, (bytes, lossy), enc_label) =
+                    (path.clone(), doc.to_bytes(), doc.encoding.label());
+                match std::fs::write(&path, bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
-                        self.status = format!("Saved {}", path.display());
+                        self.status = if lossy > 0 {
+                            format!(
+                                "Saved {} ({lossy} characters not representable in {}, written as ?)",
+                                path.display(),
+                                enc_label
+                            )
+                        } else {
+                            format!("Saved {}", path.display())
+                        };
                     }
                     Err(e) => self.status = format!("Save failed: {e}"),
                 }
@@ -257,12 +273,24 @@ impl App {
         let path = expand_home(&raw);
         match mode {
             Some(PathMode::Open) => match self.editor.open_path(path) {
-                Ok(_) => self.status = format!("Opened {}", self.editor.doc().title()),
+                Ok(_) => {
+                    let doc = self.editor.doc();
+                    self.status = if doc.decode_had_errors {
+                        format!(
+                            "Opened {} as {} (some bytes were repaired)",
+                            doc.title(),
+                            doc.encoding.label()
+                        )
+                    } else {
+                        format!("Opened {}", doc.title())
+                    };
+                    self.folds.unfold_all();
+                }
                 Err(e) => self.status = e,
             },
             Some(PathMode::SaveAs) => {
-                let text = self.editor.doc().text.clone();
-                match std::fs::write(&path, text) {
+                let (bytes, _lossy) = self.editor.doc().to_bytes();
+                match std::fs::write(&path, bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
                         self.status = format!("Saved {}", path.display());
@@ -775,7 +803,13 @@ fn draw(
     let digits = format!("{}", doc.line_count()).len().max(3);
     let gutter_w = digits as f32 * char_w + 26.0;
     let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
-    let first = doc.scroll_line.min(doc.line_count().saturating_sub(1));
+    let folds = compute_folds(doc);
+    let vis_lines = app.folds.visible_lines(&folds, doc.line_count());
+    let first_idx = vis_lines
+        .iter()
+        .position(|&l| l >= doc.scroll_line)
+        .unwrap_or_else(|| vis_lines.len().saturating_sub(1));
+    let first = vis_lines.get(first_idx).copied().unwrap_or(0);
     let (cur_line, cur_col) = doc.line_col(doc.cursor);
     let (sel_a, sel_b) = doc.selection();
     let matches = app.matches();
@@ -789,10 +823,9 @@ fn draw(
 
     p.push_clip(area);
     for row in 0..visible {
-        let line_idx = first + row;
-        if line_idx >= doc.line_count() {
+        let Some(&line_idx) = vis_lines.get(first_idx + row) else {
             break;
-        }
+        };
         let y = area.y() + 6.0 + row as f32 * lh;
         let baseline = y + lh * 0.72;
         if line_idx == cur_line {
@@ -821,6 +854,17 @@ fn draw(
             },
         );
 
+        // Fold chevron in the gutter for foldable lines.
+        if folds.iter().any(|f| f.start_line == line_idx) {
+            // ASCII chevrons: the UI font has no ▸/▾ glyphs
+            // (they rendered as tofu boxes in screenshot QA).
+            let chevron = if app.folds.is_collapsed(line_idx) {
+                ">"
+            } else {
+                "v"
+            };
+            ui_text.draw(&mut p, chevron, 4.0, baseline, 11.0, t.text_faint);
+        }
         let (ls, le) = doc.line_range(line_idx);
         let line = &doc.text[ls..le];
         let x0 = gutter_w + 14.0 - doc.scroll_col as f32 * char_w;
@@ -864,6 +908,25 @@ fn draw(
             );
         }
 
+        // Extra multi-cursor selections (primary drawn above).
+        if doc.multi.is_multi() {
+            for (i, sel) in doc.multi.selections().iter().enumerate() {
+                if i == doc.multi.primary_index() {
+                    continue;
+                }
+                let (sa, sb) = sel.range();
+                if sb > ls && sa < le {
+                    let a = doc.line_col(sa.max(ls)).1;
+                    let b = doc.line_col(sb.min(le)).1;
+                    let x = x0 + visual_col(line, a) as f32 * char_w;
+                    let sw = (visual_col(line, b) - visual_col(line, a)) as f32 * char_w;
+                    p.fill_rect(
+                        Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
+                        t.surface_selected.with_alpha(170),
+                    );
+                }
+            }
+        }
         // Syntax spans over plain text.
         let expanded = expand_tabs(line);
         // Map byte offset in line -> visual col, for span x positions.
@@ -904,6 +967,27 @@ fn draw(
         if line_idx == cur_line && blink_on && app.focus == Focus::Editor {
             let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
             p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
+        }
+        // Extra multi-cursor carets.
+        if blink_on && app.focus == Focus::Editor && doc.multi.is_multi() {
+            for (i, sel) in doc.multi.selections().iter().enumerate() {
+                if i == doc.multi.primary_index() {
+                    continue;
+                }
+                let (l, c) = doc.line_col(sel.head);
+                if l == line_idx {
+                    let cx = x0 + visual_col(line, c) as f32 * char_w;
+                    p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
+                }
+            }
+        }
+        // Folded-block placeholder chip.
+        if let Some(hidden) = app.folds.placeholder(&folds, line_idx) {
+            let label = format!("+{hidden} lines");
+            let lx = x0 + total_v as f32 * char_w + 10.0;
+            let lw = ui_text.width(&label, 11.5) + 14.0;
+            p.rounded_rect(Rect::new(lx, y + 2.0, lw, lh - 4.0), 5.0, t.control);
+            ui_text.draw(&mut p, &label, lx + 7.0, baseline, 11.5, t.text_muted);
         }
     }
     p.pop_clip();
@@ -1372,11 +1456,16 @@ fn draw(
     p.fill_rect(Rect::new(0.0, sy, w, 1.0), suite::palette(t.kind).accent);
     let sel_chars = doc.selected_text().chars().count();
     let left = format!(
-        "Ln {}, Col {}{}   ·   {}",
+        "Ln {}, Col {}{}{}   ·   {}",
         cur_line + 1,
         cur_col + 1,
         if sel_chars > 0 {
             format!("  ({sel_chars} selected)")
+        } else {
+            String::new()
+        },
+        if doc.multi.is_multi() {
+            format!("  ·  {} cursors", doc.multi.count())
         } else {
             String::new()
         },
@@ -1391,8 +1480,10 @@ fn draw(
         Color::rgb(0xc9, 0xd6, 0xe6),
     );
     let right = format!(
-        "{}   ·   UTF-8   ·   LF   ·   {} words   ·   {} symbols   ·   {}",
+        "{}   ·   {}   ·   {}   ·   {} words   ·   {} symbols   ·   {}",
         doc.language().name(),
+        doc.encoding.label(),
+        doc.line_ending.label(),
         doc.word_count(),
         doc.outline().len(),
         if doc.dirty { "● Unsaved" } else { "Saved" }
@@ -1418,12 +1509,25 @@ fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
     let lh = app.line_height();
     let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
     let char_w = mono.width("M", app.font_size).max(1.0);
+    // A jump into a folded block unfolds its ancestors.
+    {
+        let folds = compute_folds(app.editor.doc());
+        let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
+        app.folds.reveal(&folds, line);
+        app.folds.prune(&folds);
+    }
     let doc = app.editor.doc_mut();
     let (line, col) = doc.line_col(doc.cursor);
-    if line < doc.scroll_line {
-        doc.scroll_line = line;
-    } else if line >= doc.scroll_line + visible {
-        doc.scroll_line = line + 1 - visible;
+    {
+        let folds = compute_folds(doc);
+        let vis = app.folds.visible_lines(&folds, doc.line_count());
+        let cur_idx = vis.iter().position(|&l| l == line).unwrap_or(0);
+        let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
+        if cur_idx < first_idx {
+            doc.scroll_line = line;
+        } else if cur_idx >= first_idx + visible {
+            doc.scroll_line = vis[cur_idx + 1 - visible];
+        }
     }
     let line_text = doc.line_text(line).to_string();
     let vcol = visual_col(&line_text, col);
@@ -1449,7 +1553,13 @@ fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<u
     let digits = format!("{}", doc.line_count()).len().max(3);
     let gutter_w = digits as f32 * char_w + 26.0;
     let row = (((y - area.y() - 6.0) / lh).floor() as isize).max(0) as usize;
-    let line = (doc.scroll_line + row).min(doc.line_count() - 1);
+    let folds = compute_folds(doc);
+    let vis = app.folds.visible_lines(&folds, doc.line_count());
+    let first_idx = vis.iter().position(|&l| l >= doc.scroll_line).unwrap_or(0);
+    let line = vis
+        .get(first_idx + row)
+        .copied()
+        .unwrap_or_else(|| doc.line_count().saturating_sub(1));
     let vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize + doc.scroll_col;
     // Visual col -> char col (tabs).
     let text = doc.line_text(line);
@@ -1509,7 +1619,11 @@ Usage: crabby-text-editor [FILE...]
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
 Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
-Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
+Ctrl+=/- font size. Multi-cursor: Ctrl+Shift+D add occurrence,
+Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
+Esc collapse. Folding: Ctrl+Shift+[ / ] or gutter chevron.
+Snippets: type a prefix (fn, impl, for, test...) then Tab.
+Outline + minimap: click to jump/scroll."
         );
         return;
     }
@@ -1524,6 +1638,22 @@ Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
     };
     let demo = std::env::var("CRABBY_EDIT_DEMO").is_ok() || args.iter().any(|a| a == "--demo");
     let mut app = if demo { demo_app(kind) } else { App::new(kind) };
+    if demo && std::env::var_os("CRABBY_EDIT_DEPTH").is_some() {
+        // Screenshot QA for multi-cursor + folding: select every
+        // "CrabbyEditor" occurrence, fold the impl block.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        let off = app.editor.doc().text.find("CrabbyEditor").unwrap_or(0);
+        app.editor.doc_mut().move_to(off + 2, false);
+        app.editor.doc_mut().select_all_occurrences();
+        let folds = compute_folds(app.editor.doc());
+        if let Some(f) = folds.iter().find(|f| f.start_line == 10) {
+            app.folds.toggle(f.start_line);
+        }
+        app.status =
+            "Multi-cursor: every 'CrabbyEditor' selected · impl folded · Ctrl+Shift+D adds one"
+                .into();
+    }
     if demo && std::env::var_os("CRABBY_EDIT_GOTO").is_some() {
         app.find_open = false;
         app.run_action(Action::Goto);
@@ -1625,11 +1755,17 @@ Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
                         .clamp(0, max as isize);
                     app.outline_scroll = next as usize;
                 } else {
-                    let doc = app.editor.doc_mut();
-                    let max = doc.line_count().saturating_sub(1);
-                    let next = (doc.scroll_line as isize + (delta_y * 3.0).round() as isize)
-                        .clamp(0, max as isize);
-                    doc.scroll_line = next as usize;
+                    let folds = compute_folds(app.editor.doc());
+                    let vis = app
+                        .folds
+                        .visible_lines(&folds, app.editor.doc().line_count());
+                    let cur = vis
+                        .iter()
+                        .position(|&l| l >= app.editor.doc().scroll_line)
+                        .unwrap_or(0);
+                    let next = (cur as isize + (delta_y * 3.0).round() as isize)
+                        .clamp(0, vis.len().saturating_sub(1) as isize);
+                    app.editor.doc_mut().scroll_line = vis[next as usize];
                 }
                 dirty = true;
             }
@@ -1643,7 +1779,7 @@ Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
             }
             Some(Event::PasteText(s)) => {
                 match app.focus {
-                    Focus::Editor => app.editor.doc_mut().insert(&s.replace("\r\n", "\n")),
+                    Focus::Editor => app.editor.doc_mut().multi_insert(&s.replace("\r\n", "\n")),
                     Focus::Find => app.find_query.push_str(s.trim()),
                     Focus::Replace => app.replace_text.push_str(s.trim()),
                     Focus::Path => app.path_text.push_str(s.trim()),
@@ -1665,7 +1801,7 @@ Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
                 let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
                 if !clean.is_empty() {
                     match app.focus {
-                        Focus::Editor => app.editor.doc_mut().insert(&clean),
+                        Focus::Editor => app.editor.doc_mut().multi_insert(&clean),
                         Focus::Find => {
                             app.find_query.push_str(&clean);
                             app.do_find(true);
@@ -1820,21 +1956,89 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
             return;
         }
     }
+    // Gutter click on a foldable line toggles its fold.
+    {
+        let area = editor_rect(app, w, h);
+        let doc = app.editor.doc();
+        let char_w = mono.width("M", app.font_size).max(1.0);
+        let digits = format!("{}", doc.line_count()).len().max(3);
+        let gutter_w = digits as f32 * char_w + 26.0;
+        if area.contains(pt) && pt.x < gutter_w {
+            if let Some(off) = offset_at(app, mono, w, h, gutter_w + 20.0, pt.y) {
+                let (line, _) = doc.line_col(off);
+                let folds = compute_folds(doc);
+                if folds.iter().any(|f| f.start_line == line) {
+                    let collapsed = app.folds.toggle(line);
+                    app.status = if collapsed {
+                        format!("Folded block at line {}", line + 1)
+                    } else {
+                        format!("Unfolded block at line {}", line + 1)
+                    };
+                    return;
+                }
+            }
+        }
+    }
     if let Some(off) = offset_at(app, mono, w, h, pt.x, pt.y) {
         app.focus = Focus::Editor;
+        if modifiers.alt {
+            let n = app.editor.doc_mut().add_caret_at(off);
+            app.status = format!("{n} cursors (Esc to collapse)");
+            return;
+        }
         let now = Instant::now();
         let double = matches!(app.last_click, Some((t, o)) if now.duration_since(t) < Duration::from_millis(400) && o.abs_diff(off) <= 2);
         app.last_click = Some((now, off));
         if double {
             app.editor.doc_mut().select_word_at(off);
+            app.editor.doc_mut().reseed_multi();
         } else if modifiers.shift {
             app.editor.doc_mut().move_to(off, true);
             app.dragging = true;
         } else {
             app.editor.doc_mut().move_to(off, false);
+            app.editor.doc_mut().reseed_multi();
             app.dragging = true;
         }
     }
+}
+
+/// Returns true when the app should quit.
+/// Tab-triggered snippet expansion: the word before the caret
+/// must exactly match a built-in snippet prefix for the language.
+fn try_expand_snippet(app: &mut App) -> bool {
+    let doc = app.editor.doc();
+    if doc.has_selection() || doc.multi.is_multi() {
+        return false;
+    }
+    let before = &doc.text[..doc.cursor];
+    let word: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if word.is_empty() {
+        return false;
+    }
+    let Some(snippet) = by_prefix(doc.language(), &word) else {
+        return false;
+    };
+    let doc = app.editor.doc_mut();
+    doc.anchor = doc.cursor - word.len();
+    let session = doc.expand_snippet(&snippet);
+    app.status = format!(
+        "Snippet {} — Tab for next placeholder, Esc to stop",
+        snippet.name
+    );
+    app.snippet = if session.is_empty() {
+        None
+    } else {
+        Some(session)
+    };
+    true
 }
 
 /// Returns true when the app should quit.
@@ -1929,12 +2133,15 @@ fn handle_key(
             Key::Char('h') => app.run_action(Action::Replace),
             Key::Char('z') if m.shift => {
                 app.editor.doc_mut().redo();
+                app.editor.doc_mut().reseed_multi();
             }
             Key::Char('z') => {
                 app.editor.doc_mut().undo();
+                app.editor.doc_mut().reseed_multi();
             }
             Key::Char('y') => {
                 app.editor.doc_mut().redo();
+                app.editor.doc_mut().reseed_multi();
             }
             Key::Char('a') => app.editor.doc_mut().select_all(),
             Key::Char('c') => {
@@ -1954,7 +2161,56 @@ fn handle_key(
             }
             Key::Char('v') => window.request_clipboard_text(),
             Key::Char('/') => app.run_action(Action::Comment),
+            Key::Char('d') if m.shift => {
+                if app.editor.doc_mut().add_next_occurrence() {
+                    app.status = format!(
+                        "{} cursors (Esc to collapse)",
+                        app.editor.doc().multi.count()
+                    );
+                } else {
+                    app.status = "No more occurrences".into();
+                }
+            }
             Key::Char('d') => app.run_action(Action::Duplicate),
+            Key::Char('l') if m.shift => {
+                let n = app.editor.doc_mut().select_all_occurrences();
+                app.status = format!("{n} cursors (Esc to collapse)");
+            }
+            Key::Up if m.alt => {
+                if app.editor.doc_mut().add_cursor_vertical(-1) {
+                    app.status = format!(
+                        "{} cursors (Esc to collapse)",
+                        app.editor.doc().multi.count()
+                    );
+                }
+            }
+            Key::Down if m.alt => {
+                if app.editor.doc_mut().add_cursor_vertical(1) {
+                    app.status = format!(
+                        "{} cursors (Esc to collapse)",
+                        app.editor.doc().multi.count()
+                    );
+                }
+            }
+            Key::Char('[') if m.shift => {
+                let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
+                let folds = compute_folds(app.editor.doc());
+                match app.folds.toggle_at(&folds, line) {
+                    Some(true) => app.status = "Folded (Ctrl+Shift+] to unfold)".into(),
+                    Some(false) => app.status = "Unfolded".into(),
+                    None => app.status = "No foldable block here".into(),
+                }
+            }
+            Key::Char(']') if m.shift => {
+                let (line, _) = app.editor.doc().line_col(app.editor.doc().cursor);
+                let folds = compute_folds(app.editor.doc());
+                let opened = app.folds.reveal(&folds, line);
+                app.status = if opened > 0 {
+                    "Unfolded".into()
+                } else {
+                    "Nothing folded here".into()
+                };
+            }
             Key::Char('k') if m.shift => app.editor.doc_mut().delete_line(),
             Key::Char('=') | Key::Char('+') => app.run_action(Action::FontUp),
             Key::Char('-') => app.run_action(Action::FontDown),
@@ -1973,17 +2229,55 @@ fn handle_key(
     }
 
     match key {
-        Key::Enter => app.editor.doc_mut().insert_newline(),
-        Key::Backspace => app.editor.doc_mut().backspace(),
-        Key::Delete => app.editor.doc_mut().delete_forward(),
+        Key::Enter => {
+            if app.editor.doc().multi.is_multi() {
+                app.editor.doc_mut().multi_insert("\n");
+            } else {
+                app.editor.doc_mut().insert_newline();
+            }
+        }
+        Key::Backspace => app.editor.doc_mut().multi_backspace(),
+        Key::Delete => app.editor.doc_mut().multi_delete_forward(),
+        Key::Tab if !m.shift && app.snippet.is_some() => {
+            let mut session = app.snippet.take().unwrap();
+            if session.advance(app.editor.doc_mut()) {
+                app.snippet = Some(session);
+                app.status = "Snippet: Tab for next placeholder".into();
+            } else {
+                app.status = "Snippet done".into();
+            }
+        }
+        Key::Tab if !m.shift && try_expand_snippet(app) => {}
         Key::Tab => app.editor.doc_mut().indent(m.shift),
         Key::Escape => {
-            if app.find_open {
+            if app.editor.doc().multi.is_multi() {
+                app.editor.doc_mut().collapse_multi();
+                app.status = "Single cursor".into();
+            } else if app.snippet.is_some() {
+                app.snippet = None;
+                app.status = "Snippet cancelled".into();
+            } else if app.find_open {
                 app.run_action(Action::CloseFind);
             } else if app.editor.doc().has_selection() {
                 let c = app.editor.doc().cursor;
                 app.editor.doc_mut().move_to(c, false);
             }
+        }
+        Key::Left if app.editor.doc().multi.is_multi() => {
+            let mut mc = std::mem::replace(
+                &mut app.editor.doc_mut().multi,
+                crabby_text_editor::MultiCursor::single(0, 0),
+            );
+            mc.move_horizontal(app.editor.doc_mut(), -1, m.shift);
+            app.editor.doc_mut().multi = mc;
+        }
+        Key::Right if app.editor.doc().multi.is_multi() => {
+            let mut mc = std::mem::replace(
+                &mut app.editor.doc_mut().multi,
+                crabby_text_editor::MultiCursor::single(0, 0),
+            );
+            mc.move_horizontal(app.editor.doc_mut(), 1, m.shift);
+            app.editor.doc_mut().multi = mc;
         }
         Key::Left => app.editor.doc_mut().move_left(m.shift),
         Key::Right => app.editor.doc_mut().move_right(m.shift),

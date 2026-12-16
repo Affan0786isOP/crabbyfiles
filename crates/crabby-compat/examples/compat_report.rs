@@ -7,7 +7,7 @@
 
 use crabby_compat::detection::{detect_runtimes, BinaryKind, ProbeRoots};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest};
-use crabby_compat::learning::FailureStore;
+use crabby_compat::learning::{FailureStore, LearningConsent};
 use crabby_compat::vm::{build_vm_plan, HostCaps, SeamlessVmSpec, SharedFolder};
 use std::path::{Path, PathBuf};
 
@@ -48,10 +48,11 @@ fn main() {
         );
     }
 
-    // Failure learning: Proton 9.0 keeps missing a DLL for this
-    // game, GE-Proton runs it. Auto plan must follow the evidence.
+    // Failure learning (opted in for this fixture): Proton 9.0
+    // keeps missing a DLL for this game, GE-Proton runs it. Auto
+    // plan must follow the evidence.
     let program = PathBuf::from("/games/Starfall.exe");
-    let mut store = FailureStore::new();
+    let mut store = FailureStore::with_consent(LearningConsent::On);
     for i in 0..2 {
         store.record_failure(
             &program,

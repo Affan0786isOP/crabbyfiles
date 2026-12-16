@@ -31,14 +31,48 @@ external dependencies, no telemetry):
   + style gallery, Sheets formula bar + grid + chart/stats
   inspector, Slides thumbnail rail + canvas + notes + layout/
   shape inspector, in Light/Dark/Glass on `crabby-suite-ui`.
+- **OOXML/ODF import (read-only)**: `.docx`, `.xlsx`, `.pptx`
+  and `.odt`, `.ods`, `.odp` (plus macro-enabled/template
+  variants; macros are never run) import into the three models
+  via `src/import.rs`, reusing `crabby-core`'s ZIP reader
+  (path dependency in this crate's `Cargo.toml` only) and a
+  small namespace-agnostic XML parser (UTF-8/UTF-16, entity
+  declarations refused, no external relationships fetched).
+  Imported: paragraph styles, run formatting, lists (incl.
+  DOCX numbering definitions), tables, alignment; workbook
+  sheets (all of them, active tab honoured), shared/inline
+  strings, numbers/booleans/errors, formulas incl. XLSX
+  shared-formula translation and ODS `of:` conversion, cell
+  bold/italic/fill/ink/number formats, column widths, Excel
+  serial dates as ISO text; slide order, shape geometry/fills/
+  strokes/text, backgrounds, speaker notes. Unsupported parts
+  (images, charts, SmartArt, headers/footers, footnotes,
+  comments, transitions, embedded objects, defined names,
+  conditional formatting, ...) are listed in the import
+  report's warnings and the UI status line instead of being
+  faked; slide pictures become labelled placeholder shapes.
+  `crabby-office --open <file>` (or `CRABBY_OFFICE_OPEN`)
+  imports into the matching surface. Package caps (parts,
+  part/total expanded size, XML depth/nodes, blocks/cells/
+  slides/shapes) refuse hostile files with honest errors.
 
 What does **not** exist — no compatibility is claimed:
 
-- **No OOXML**: `.docx`, `.xlsx`, `.pptx` cannot be opened or
-  saved. **No ODF** (`.odt`/`.ods`/`.odp`) either. The own
-  formats above plus plain text / Markdown subset / CSV /
-  outline are the only file IO. Ctrl+S writes the own format
-  into the working directory; there is no file dialog yet.
+- **No OOXML/ODF writing**: import is read-only; `.docx` /
+  `.xlsx` / `.pptx` / `.odt` / `.ods` / `.odp` cannot be saved.
+  Ctrl+S writes the Crabby own format into the working
+  directory; there is no file dialog yet (opening is via
+  `--open`). Legacy OLE binaries (`.doc`/`.xls`/`.ppt`) and
+  password-encrypted documents are refused, not opened.
+  Import fidelity is partial by design (see the warning list
+  above): theme colours/fonts, exact layout/pagination,
+  per-run slide text styling (one style per shape), merged
+  cells (imported unmerged), grouped-shape transforms, and
+  functions outside the Sheets evaluator (newer/external
+  Excel functions and cross-sheet ODS formulas keep their
+  cached values) are approximated or reported. Sheets shows
+  the active worksheet; other imported sheets are retained
+  in memory but not displayed or saved (single-sheet surface).
 - Writer editing is append-oriented in the window: typing goes
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
@@ -46,11 +80,12 @@ What does **not** exist — no compatibility is claimed:
   no pagination engine (page 2 thumbnail is illustrative), no
   print/PDF export, no track changes or comments.
 - Sheets is a single sheet (the `+` tab button is drawn but
-  multi-sheet workbooks are not implemented), no charts as
+  multi-sheet workbooks import, but only the active
+  sheet is shown/saved), no charts as
   cell objects (the inspector chart is derived from D2:D7),
   no pivot tables, conditional formatting, data validation,
-  named ranges, array formulas, dates/times, or
-  VLOOKUP/XLOOKUP. Formula range expansion is capped.
+  named ranges, array formulas, a date/time cell type
+  (imported dates become ISO text), or VLOOKUP/XLOOKUP. Formula range expansion is capped.
 - Slides has no transitions/animations, no presenter view,
   no image shapes, no rotation (shapes are axis-aligned), no
   freeform paths, and text editing appends to the selected

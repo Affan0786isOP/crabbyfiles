@@ -1,0 +1,212 @@
+#!/bin/sh
+# QEMU two-boot persistence test for the Crabby Linux prototype
+# ISO (packaging/distro/PERSISTENCE.md, test plan item 2).
+#
+# Builds a blank ext4 image labelled `persistence` containing
+# only the fixture persistence.conf (home-only union), attaches
+# it as an IDE disk next to the ISO, and boots three times via
+# direct kernel boot (same determinism argument as
+# qemu-boot-test.sh: no boot-menu sendkey timing; the serial log
+# is the assertion channel):
+#
+#   1. write   persistence persistence-encryption=none
+#              + crabby.persistprobe=write
+#              guest writes a token marker and the first-boot
+#              done-marker into /home/crabby, powers off
+#              -> CRABBY_PERSIST_WRITE_OK
+#   2. check   same persistence params, probe=check
+#              marker + done-marker must have survived
+#              -> CRABBY_PERSIST_CHECK_OK
+#   3. absent  NO persistence params (image still attached),
+#              probe=absent: a labelled partition next to a
+#              plain boot must not be activated (opt-in only)
+#              -> CRABBY_PERSIST_ABSENT_OK
+#
+# The guest side is crabby-boot-smoke's probe mode, gated on
+# crabby.smoke=1 like the boot smoke; crabby.smoke=1 alone never
+# enables persistence (write/check fail in-guest without the
+# explicit `persistence` parameter, absent fails with it).
+#
+# Unencrypted only, deliberately: this proves the live-boot
+# home-only union mechanism. The LUKS variant (test plan item 3)
+# needs interactive passphrase entry on the guest console and is
+# NOT implemented here; --luks refuses instead of faking it.
+# Real-USB/unclean-shutdown proof (item 4) is also still owed.
+#
+# Usage:
+#   packaging/distro/qemu-persistence-test.sh <iso> [log-dir]
+#   packaging/distro/qemu-persistence-test.sh --dry-run [work-dir]
+#     Build + verify the persistence fixture image and print the
+#     three boot command lines, without an ISO or QEMU boot.
+#     The validator runs this; it proves image construction,
+#     not that a built ISO actually persists.
+#   packaging/distro/qemu-persistence-test.sh --make-image <path>
+#     Build only the labelled persistence image at <path>.
+# Env: QEMU_TIMEOUT_SECS (default 420, per boot),
+#      QEMU_MEMORY_MB (2048), PERSIST_IMAGE_MB (512),
+#      PERSIST_TOKEN ([A-Za-z0-9-], default generated),
+#      KEEP_WORK=1 keeps the temp dir (image + logs) on failure
+#      and success; log-dir, when given, always receives logs.
+set -eu
+DISTRO="$(cd "$(dirname "$0")" && pwd)"
+FIXTURE_CONF="$DISTRO/fixtures/persistence/persistence.conf"
+TIMEOUT="${QEMU_TIMEOUT_SECS:-420}"
+MEMORY="${QEMU_MEMORY_MB:-2048}"
+IMAGE_MB="${PERSIST_IMAGE_MB:-512}"
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+
+make_image() { # dest
+  dest="$1"
+  [ -f "$FIXTURE_CONF" ] || die "fixture conf missing: $FIXTURE_CONF"
+  command -v mke2fs >/dev/null \
+    || die "mke2fs not installed (apt install e2fsprogs)"
+  # The shipped conf must pass the read-only checker before it
+  # is baked into an image anyone boots.
+  python3 "$DISTRO/check-persistence.py" "$FIXTURE_CONF" >/dev/null \
+    || die "fixture persistence.conf rejected by check-persistence.py"
+  stage=$(mktemp -d)
+  cp "$FIXTURE_CONF" "$stage/persistence.conf"
+  # Sparse raw image; mke2fs -d populates it without mounting
+  # (no root, no loop device), -L sets the label live-boot
+  # scans for. Exactly one file lands in the filesystem root.
+  truncate -s "${IMAGE_MB}M" "$dest" 2>/dev/null \
+    || dd if=/dev/zero of="$dest" bs=1M count="$IMAGE_MB" 2>/dev/null
+  if ! mke2fs -q -t ext4 -L persistence -d "$stage" -F "$dest" 2>/dev/null; then
+    rm -rf "$stage"
+    die "mke2fs failed building persistence image $dest"
+  fi
+  rm -rf "$stage"
+  verify_image "$dest"
+}
+
+verify_image() { # image: label + conf read back, when tools exist
+  img="$1"
+  if command -v dumpe2fs >/dev/null; then
+    label=$(dumpe2fs -h "$img" 2>/dev/null \
+      | sed -n 's/^Filesystem volume name:[[:space:]]*//p')
+    [ "$label" = "persistence" ] \
+      || die "persistence image label is '$label', want 'persistence'"
+  fi
+  if command -v debugfs >/dev/null; then
+    conf=$(debugfs -R 'cat persistence.conf' "$img" 2>/dev/null)
+    [ "$conf" = "/home/crabby union" ] \
+      || die "persistence.conf in image is '$conf', want '/home/crabby union'"
+  fi
+  echo "persistence image OK: $img (${IMAGE_MB}MB ext4, label persistence, home-only conf)"
+}
+
+boot_cmdline() { # mode token [persistence-params]
+  printf 'boot=live components hostname=crabby username=crabby console=ttyS0,115200 crabby.smoke=1 crabby.persistprobe=%s crabby.persisttoken=%s%s' \
+    "$1" "$2" "${3:-}"
+}
+
+case "${1:-}" in
+  --luks)
+    echo "FAIL: LUKS persistence QEMU test is not implemented" >&2
+    echo "It needs interactive passphrase entry on the guest console" >&2
+    echo "(PERSISTENCE.md test plan item 3); refusing to fake it." >&2
+    exit 2
+    ;;
+  --make-image)
+    [ -n "${2:-}" ] || die "usage: qemu-persistence-test.sh --make-image <path>"
+    make_image "$2"
+    exit 0
+    ;;
+  --dry-run)
+    WORK="${2:-$(mktemp -d)}"
+    mkdir -p "$WORK"
+    make_image "$WORK/persistence.img"
+    TOKEN="${PERSIST_TOKEN:-dry-run-token}"
+    echo "dry-run: no ISO booted; the three boots would be:"
+    echo "  write:  $(boot_cmdline write "$TOKEN" ' persistence persistence-encryption=none')"
+    echo "  check:  $(boot_cmdline check "$TOKEN" ' persistence persistence-encryption=none')"
+    echo "  absent: $(boot_cmdline absent "$TOKEN")"
+    echo "qemu-persistence-test: DRY-RUN OK (image construction only)"
+    exit 0
+    ;;
+esac
+
+ISO="${1:?usage: qemu-persistence-test.sh <iso> [log-dir]}"
+LOG_DIR="${2:-}"
+[ -f "$ISO" ] || die "ISO not found: $ISO"
+command -v qemu-system-x86_64 >/dev/null \
+  || die "qemu-system-x86_64 not installed"
+command -v xorriso >/dev/null \
+  || die "xorriso not installed (needed to extract kernel/initrd)"
+
+TOKEN="${PERSIST_TOKEN:-persist-$(date +%s)-$$}"
+case "$TOKEN" in
+  ''|*[!A-Za-z0-9-]*) die "PERSIST_TOKEN must match [A-Za-z0-9-]+" ;;
+esac
+
+WORK=$(mktemp -d)
+if [ "${KEEP_WORK:-0}" = "1" ]; then
+  echo "work dir kept: $WORK"
+else
+  trap 'rm -rf "$WORK"' EXIT INT TERM
+fi
+[ -n "$LOG_DIR" ] && mkdir -p "$LOG_DIR"
+
+# Extract kernel/initrd exactly as qemu-boot-test.sh does.
+extract() { xorriso -osirrox on -indev "$ISO" -extract "$1" "$2" >/dev/null 2>&1; }
+KERNEL=""
+for cand in /live/vmlinuz /live/vmlinuz-*; do
+  # shellcheck disable=SC2086
+  if extract "$cand" "$WORK/vmlinuz" && [ -s "$WORK/vmlinuz" ]; then
+    KERNEL="$cand"; break
+  fi
+done
+INITRD=""
+for cand in /live/initrd.img /live/initrd.img-* /live/initrd.gz; do
+  if extract "$cand" "$WORK/initrd" && [ -s "$WORK/initrd" ]; then
+    INITRD="$cand"; break
+  fi
+done
+[ -n "$KERNEL" ] && [ -n "$INITRD" ] \
+  || die "could not extract kernel/initrd from ISO (kernel=$KERNEL initrd=$INITRD)"
+echo "kernel: $KERNEL  initrd: $INITRD  token: $TOKEN"
+
+make_image "$WORK/persistence.img"
+
+ACCEL="tcg"; CPU="qemu64"
+if [ -w /dev/kvm ]; then ACCEL="kvm:tcg"; CPU="host"; fi
+echo "accel: $ACCEL  memory: ${MEMORY}MB  timeout/boot: ${TIMEOUT}s"
+
+boot_once() { # mode expect-marker [persistence-params]
+  mode="$1"; expect="$2"; params="${3:-}"
+  log="$WORK/serial-$mode.log"
+  echo "--- boot: $mode (expect $expect) ---"
+  set +e
+  # IDE disk (index 1, beside the CD-ROM): the most conservative
+  # attachment, since the CD-ROM already proves the IDE path in
+  # the initrd; live-boot scans block devices for the
+  # `persistence` label. format=raw is explicit so QEMU does
+  # not probe (and restrict writes on) the image.
+  timeout --foreground "$TIMEOUT" qemu-system-x86_64 \
+    -machine "accel=$ACCEL" -cpu "$CPU" -smp 2 -m "$MEMORY" \
+    -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd" \
+    -append "$(boot_cmdline "$mode" "$TOKEN" "$params")" \
+    -cdrom "$ISO" -boot d \
+    -drive "file=$WORK/persistence.img,format=raw,if=ide,index=1,media=disk" \
+    -display none -serial "file:$log" -monitor none \
+    -no-reboot
+  rc=$?
+  set -e
+  [ -n "$LOG_DIR" ] && cp "$log" "$LOG_DIR/serial-$mode.log" 2>/dev/null || true
+  tail -n 30 "$log" 2>/dev/null || echo "(no serial log)"
+  if grep -q "CRABBY_PERSIST_FAIL" "$log" 2>/dev/null; then
+    grep "CRABBY_PERSIST_FAIL" "$log" >&2 || true
+    die "guest probe reported failure on $mode boot (see $log)"
+  fi
+  grep -q "$expect" "$log" 2>/dev/null \
+    || die "$mode boot: $expect not in serial log (qemu rc=$rc; see $log)"
+  echo "boot $mode: OK ($expect)"
+}
+
+PERSIST_PARAMS=" persistence persistence-encryption=none"
+boot_once write CRABBY_PERSIST_WRITE_OK "$PERSIST_PARAMS"
+boot_once check CRABBY_PERSIST_CHECK_OK "$PERSIST_PARAMS"
+boot_once absent CRABBY_PERSIST_ABSENT_OK ""
+
+echo "qemu-persistence-test: OK (write+check persisted, plain boot stayed non-persistent)"

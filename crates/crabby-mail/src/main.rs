@@ -3,10 +3,12 @@
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
 //! Local-first and honest about it: the Account dialog configures
-//! IMAP/SMTP servers (STARTTLS or implicit TLS only), Sync now
-//! runs multi-folder IMAP sync plus the SMTP Outbox drain on a
-//! background thread, and the password is held for the session
-//! only (or read once from CRABBY_MAIL_PASSWORD), never saved.
+//! IMAP/SMTP servers (STARTTLS or implicit TLS only) or OAuth
+//! provider sign-in (when a client id is configured), Sync now
+//! runs incremental multi-folder IMAP sync plus the SMTP Outbox
+//! drain, sent-mail APPEND and draft upload on a background
+//! thread, and credentials live in the session vault or — only
+//! on opt-in — the OS keychain, never in the JSON store.
 //! Until an account is configured the mailbox is labeled demo
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
@@ -208,7 +210,22 @@ struct SetupState {
     /// 0..=8: name, email, IMAP host/port/user, SMTP
     /// host/port/user, password.
     field: usize,
+    /// Opt-in: store the password in the OS keychain on save.
+    remember_keychain: bool,
 }
+
+/// Result of a background OAuth sign-in: provider, email,
+/// display name, tokens, client id.
+type OAuthResult = Result<
+    (
+        oauth::OAuthProvider,
+        String,
+        String,
+        oauth::TokenSet,
+        String,
+    ),
+    String,
+>;
 
 struct App {
     theme: Theme,
@@ -226,8 +243,12 @@ struct App {
     smart_open: bool,
     session: SyncSession,
     vault: SessionVault,
-    /// Background sync worker result: updated store + outcome.
-    sync_rx: Option<Receiver<(MailStore, CycleOutcome)>>,
+    /// Background sync worker result: updated store + outcome +
+    /// the vault (returned so refreshed OAuth tokens survive).
+    sync_rx: Option<Receiver<(MailStore, CycleOutcome, SessionVault)>>,
+    /// Background OAuth sign-in result.
+    oauth_rx: Option<Receiver<OAuthResult>>,
+    oauth_cancel: Option<Arc<AtomicBool>>,
     /// IDLE watcher notices: "watching" | "resync" |
     /// "unsupported" | "backoff".
     idle_rx: Option<Receiver<&'static str>>,
@@ -258,6 +279,26 @@ impl App {
             .folder_messages(&folder_id)
             .first()
             .map(|m| m.id.clone());
+        // Screenshots never read the environment credential or
+        // the OS keychain.
+        let mut vault = if persist {
+            SessionVault::from_env()
+        } else {
+            SessionVault::empty()
+        };
+        if persist && !vault.has_credential() {
+            if let Some(account) = store.account(&account_id).cloned() {
+                if account_is_configured(Some(&account)) {
+                    let client_id = match &account.auth_method {
+                        AuthMethod::OAuth(provider_id) => oauth::provider_by_id(provider_id)
+                            .and_then(|p| oauth::client_id_from_env(&p)),
+                        AuthMethod::Password => None,
+                    };
+                    let _ =
+                        vault.load_from_keychain(&SystemSecretStore::new(), &account, client_id);
+                }
+            }
+        }
         Self {
             theme,
             store,
@@ -273,13 +314,10 @@ impl App {
             setup: None,
             smart_open: false,
             session: SyncSession::default(),
-            // Screenshots never read the environment credential.
-            vault: if persist {
-                SessionVault::from_env()
-            } else {
-                SessionVault::empty()
-            },
+            vault,
             sync_rx: None,
+            oauth_rx: None,
+            oauth_cancel: None,
             idle_rx: None,
             idle_stop: None,
             idle_label: String::new(),
@@ -302,7 +340,11 @@ impl App {
         if let Some(err) = &self.session.last_error {
             form.notice = err.clone();
         }
-        self.setup = Some(SetupState { form, field: 1 });
+        self.setup = Some(SetupState {
+            form,
+            field: 1,
+            remember_keychain: self.vault.kind() == CredentialSourceKind::Keychain,
+        });
         self.search_focused = false;
     }
 
@@ -310,6 +352,7 @@ impl App {
         self.setup = Some(SetupState {
             form: AccountSetupForm::demo(),
             field: 8,
+            remember_keychain: false,
         });
         // Matches the masked demo password in the form; this is
         // an obvious fake and render mode never contacts a server.
@@ -324,6 +367,7 @@ impl App {
             return;
         };
         let existing = self.account_id.clone();
+        let remember_keychain = state.remember_keychain;
         match state.form.apply(
             &mut self.store,
             Some(&existing),
@@ -335,6 +379,21 @@ impl App {
                     // Straight into the session vault; the form
                     // copy was already cleared by apply().
                     self.vault.set_session(password);
+                }
+                let mut keychain_note = String::new();
+                if remember_keychain && self.persist && self.vault.has_credential() {
+                    let email = self.account().map(|a| a.email.clone()).unwrap_or_default();
+                    match self
+                        .vault
+                        .remember_in_keychain(&SystemSecretStore::new(), &email)
+                    {
+                        Ok(()) => {
+                            keychain_note = " - remembered in OS keychain".into();
+                        }
+                        Err(e) => {
+                            keychain_note = format!(" - keychain unavailable, session only ({e})");
+                        }
+                    }
                 }
                 self.setup = None;
                 self.folder_id = self
@@ -352,8 +411,9 @@ impl App {
                 self.refresh_session();
                 self.save();
                 self.status = format!(
-                    "Account saved - {} - not synced yet",
-                    self.vault.kind().label()
+                    "Account saved - {}{} - not synced yet",
+                    self.vault.kind().label(),
+                    keychain_note
                 );
                 if sync_after {
                     self.start_sync();
@@ -399,18 +459,18 @@ impl App {
             self.open_setup();
             return false;
         }
-        let Some(secret) = self.vault.secret() else {
-            self.status = "No password available for this session.".into();
-            self.open_setup();
-            return false;
-        };
         self.status = "Syncing (IMAP + Outbox)...".into();
         let mut store = self.store.clone();
+        // The vault travels to the worker (OAuth refresh happens
+        // there, off the UI thread) and comes back with the
+        // outcome. Input is paused while syncing, so the empty
+        // placeholder vault is never used.
+        let mut vault = std::mem::replace(&mut self.vault, SessionVault::empty());
         let (tx, rx) = channel();
         self.sync_rx = Some(rx);
         std::thread::spawn(move || {
-            let outcome = perform_live_cycle(&mut store, &account_id, &secret, now_unix());
-            let _ = tx.send((store, outcome));
+            let outcome = perform_live_cycle(&mut store, &account_id, &mut vault, now_unix());
+            let _ = tx.send((store, outcome, vault));
         });
         true
     }
@@ -423,9 +483,10 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok((store, outcome)) => {
+            Ok((store, outcome, vault)) => {
                 self.sync_rx = None;
                 self.store = store;
+                self.vault = vault;
                 if self.store.folder(&self.folder_id).is_none() {
                     self.folder_id = self
                         .store
@@ -467,9 +528,11 @@ impl App {
     }
 
     /// (Re)start the IDLE watcher on its own IMAP connection.
-    /// Push notices trigger a resync; a server without IDLE
-    /// falls back to labeled 5-minute polling. Render/demo mode
-    /// (persist=false) never opens a watcher.
+    /// One login, then persistent IDLE rounds (DONE + re-IDLE)
+    /// until new mail, failure (exponential-backoff reconnect),
+    /// or stop. A server without IDLE falls back to labeled
+    /// 5-minute polling. Render/demo mode (persist=false) never
+    /// opens a watcher.
     fn spawn_idle_watcher(&mut self) {
         if !self.persist {
             return;
@@ -480,7 +543,7 @@ impl App {
         let Some(config) = self.account().and_then(|a| a.imap.clone()) else {
             return;
         };
-        let Some(secret) = self.vault.secret() else {
+        let Some(auth) = self.vault.auth_credential() else {
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -492,27 +555,34 @@ impl App {
         std::thread::spawn(move || {
             let mut watch = IdleWatch::default();
             while !stop_thread.load(Ordering::Relaxed) {
-                let attempt = (|| -> Result<Vec<IdleEvent>, MailError> {
+                let attempt = (|| -> Result<IdleSessionOutcome, MailError> {
                     let mut client = ImapClient::connect(&config)?;
-                    client.login(&config.username, &secret)?;
-                    let events = idle_round(&mut client, "INBOX", Duration::from_secs(60));
+                    auth.authenticate_imap(&mut client, &config.username)?;
+                    let tx_round = tx.clone();
+                    let outcome = run_idle_session(
+                        &mut client,
+                        "INBOX",
+                        Duration::from_secs(60),
+                        None,
+                        &stop_thread,
+                        &mut move || {
+                            let _ = tx_round.send("watching");
+                        },
+                    );
                     let _ = client.logout();
-                    events
+                    Ok(outcome)
                 })();
                 match attempt {
-                    Ok(events) => {
-                        watch.failures = 0;
-                        if events.iter().any(|e| e.needs_resync()) {
-                            let _ = tx.send("resync");
-                            return;
-                        }
-                        let _ = tx.send("watching");
+                    Ok(IdleSessionOutcome::Resync(_)) => {
+                        let _ = tx.send("resync");
+                        return;
                     }
-                    Err(MailError::Unsupported(_)) => {
+                    Ok(IdleSessionOutcome::Unsupported) => {
                         let _ = tx.send("unsupported");
                         return;
                     }
-                    Err(_) => {
+                    Ok(IdleSessionOutcome::Stopped) => return,
+                    Ok(IdleSessionOutcome::Failed(_)) | Err(_) => {
                         let delay = match watch.on_failure("idle connection lost") {
                             IdleAction::Reconnect { delay_secs } => delay_secs,
                             _ => 30,
@@ -528,6 +598,136 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Start OAuth provider sign-in from the account dialog.
+    /// Only completes when a client id is configured for the
+    /// provider guessed from the email; otherwise the dialog
+    /// says exactly what is missing instead of faking a flow.
+    fn start_oauth_sign_in(&mut self) {
+        let Some(state) = &mut self.setup else {
+            return;
+        };
+        if !self.persist {
+            state.form.notice = "Screenshot demo values - no real account is contacted.".into();
+            return;
+        }
+        let email = state.form.email.trim().to_string();
+        let display_name = state.form.display_name.trim().to_string();
+        let Some(provider) = oauth::provider_for_email(&email) else {
+            state.form.errors = vec![
+                "OAuth sign-in is available for Gmail, Outlook/Microsoft 365 and Yahoo                  addresses; use a password/app password for other servers."
+                    .into(),
+            ];
+            return;
+        };
+        let Some(client_id) = oauth::client_id_from_env(&provider) else {
+            state.form.errors.clear();
+            state.form.notice = format!(
+                "{} sign-in needs a registered OAuth client id: set {} and reopen                  this dialog. Crabby has no embedded client id yet, so the button                  cannot complete without one.",
+                provider.name,
+                oauth::client_id_env_name(&provider)
+            );
+            return;
+        };
+        state.form.errors.clear();
+        state.form.notice = format!(
+            "Opening your browser for {} sign-in; waiting for the redirect...",
+            provider.name
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = cancel.clone();
+        let (tx, rx) = channel::<OAuthResult>();
+        self.oauth_rx = Some(rx);
+        self.oauth_cancel = Some(cancel);
+        std::thread::spawn(move || {
+            let result = complete_oauth_sign_in(
+                provider,
+                client_id.clone(),
+                Some(&email),
+                &|url| {
+                    platform::shell::open_url(url)
+                        .map_err(|e| format!("opening the system browser: {e}"))
+                },
+                &oauth::HttpsTokenEndpoint,
+                &cancel_thread,
+                now_unix(),
+            )
+            .map(|tokens| (provider, email, display_name, tokens, client_id));
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Collect a finished OAuth sign-in, if any.
+    fn poll_oauth(&mut self) -> bool {
+        let Some(rx) = &self.oauth_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok((provider, email, display_name, tokens, client_id))) => {
+                self.oauth_rx = None;
+                self.oauth_cancel = None;
+                let existing = self.account_id.clone();
+                match apply_oauth_account(
+                    &mut self.store,
+                    Some(&existing),
+                    &provider,
+                    &email,
+                    &display_name,
+                ) {
+                    Ok(account_id) => {
+                        self.account_id = account_id;
+                        self.vault.set_oauth(provider, client_id, tokens, false);
+                        let note;
+                        match self
+                            .vault
+                            .remember_in_keychain(&SystemSecretStore::new(), &email)
+                        {
+                            Ok(()) => note = " - refresh token in OS keychain".into(),
+                            Err(e) => {
+                                note = format!(
+                                    " - keychain unavailable, sign-in held for this session ({e})"
+                                )
+                            }
+                        }
+                        self.setup = None;
+                        self.folder_id = self
+                            .store
+                            .system_folder(&self.account_id, FolderKind::Inbox)
+                            .map(|f| f.id.clone())
+                            .unwrap_or_default();
+                        self.session.phase = SyncPhase::Ready;
+                        self.session.last_error = None;
+                        self.refresh_session();
+                        self.save();
+                        self.status = format!(
+                            "Signed in with {}{} - syncing to verify",
+                            provider.name, note
+                        );
+                        self.start_sync();
+                    }
+                    Err(e) => {
+                        self.status = format!("OAuth sign-in not saved: {e}");
+                    }
+                }
+                true
+            }
+            Ok(Err(e)) => {
+                self.oauth_rx = None;
+                self.oauth_cancel = None;
+                if let Some(state) = &mut self.setup {
+                    state.form.notice = e.clone();
+                }
+                self.status = e;
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.oauth_rx = None;
+                self.oauth_cancel = None;
+                true
+            }
+        }
     }
 
     /// Collect IDLE notices; returns true when the UI changed.
@@ -2384,7 +2584,7 @@ fn setup_card(w: f32, h: f32) -> Rect {
 /// Field rects in SetupState::field order, plus the two TLS
 /// cycle buttons (IMAP, SMTP) and footer buttons
 /// (Cancel, Save, Save + Sync).
-fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3]) {
+fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 2]) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
     let half = (w - 16.0) / 2.0;
@@ -2413,7 +2613,11 @@ fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3]) {
     );
     let save = Rect::new(sync.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
     let cancel = Rect::new(x, card.bottom() - 58.0, 104.0, 38.0);
-    (fields, tls, [cancel, save, sync])
+    // OAuth sign-in + remember-in-keychain row, between the
+    // password field and the notes.
+    let oauth_btn = Rect::new(x, row(486.0), 360.0, 38.0);
+    let remember_btn = Rect::new(x + 376.0, row(486.0), w - 376.0, 38.0);
+    (fields, tls, [cancel, save, sync], [oauth_btn, remember_btn])
 }
 
 fn tls_label(tls: TlsMode) -> &'static str {
@@ -2664,7 +2868,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         t.text_muted,
     );
 
-    let (fields, tls_btns, buttons) = setup_rects(card);
+    let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
     let labels = [
         "Display name",
         "Email address",
@@ -2674,7 +2878,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         "SMTP server",
         "Port",
         "SMTP username (blank = email)",
-        "Password / app password (session only, never saved)",
+        "Password / app password (never written to the mailbox file)",
     ];
     let placeholders = [
         "Your name",
@@ -2686,9 +2890,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         "587",
         "you@example.com",
         if app.vault.has_credential() {
-            "Leave blank to keep the current session password"
+            "Leave blank to keep the current credential"
         } else {
-            "Held in memory for this session only"
+            "Held in memory; OS keychain only if remembered below"
         },
     ];
     for i in 0..9 {
@@ -2762,8 +2966,45 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
 
+    // OAuth sign-in (only completable with a configured client
+    // id; the label says so when it is not) + keychain opt-in.
+    let provider = oauth::provider_for_email(&form.email);
+    let oauth_label = if app.oauth_rx.is_some() {
+        "Waiting for browser sign-in...".to_string()
+    } else {
+        match provider {
+            Some(p) if oauth::sign_in_available(&p) => {
+                format!("Sign in with {} (OAuth)", p.name)
+            }
+            Some(p) => format!("{} sign-in: client id needed", p.name),
+            None => "OAuth sign-in (Gmail / Outlook / Yahoo)".to_string(),
+        }
+    };
+    button(
+        text,
+        p,
+        auth_btns[0],
+        &oauth_label,
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        auth_btns[1],
+        if state.remember_keychain {
+            "Remember in OS keychain: On"
+        } else {
+            "Remember in OS keychain: Off"
+        },
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+
     // Errors first (red), then the honest-limits notice.
-    let mut note_y = fields[8].bottom() + 26.0;
+    let mut note_y = auth_btns[0].bottom() + 24.0;
     if !form.errors.is_empty() {
         for err in form.errors.iter().take(3) {
             text.draw(
@@ -2787,9 +3028,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         note_y += 19.0;
     }
-    let limits = "Password/app-password auth over TLS in this dialog (XOAUTH2 exists in the \
-                  protocol layer; OAuth sign-in not offered yet). IDLE push resync and \
-                  APPEND to server Sent are wired; sync also runs on demand.";
+    let limits = "Password/app-password or OAuth (XOAUTH2) auth over TLS. Credentials go to \
+                  the OS keychain only when remembered above, never to the mailbox file. \
+                  IDLE push, incremental sync, Sent APPEND and draft upload are wired.";
     for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
         text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
         note_y += 17.0;
@@ -2831,7 +3072,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
     if app.setup.is_some() {
         let card = setup_card(w, h);
-        let (fields, tls_btns, buttons) = setup_rects(card);
+        let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
         for (i, r) in fields.iter().enumerate() {
             if r.contains(pt) {
                 if let Some(state) = &mut app.setup {
@@ -2871,8 +3112,21 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if auth_btns[0].contains(pt) {
+            app.start_oauth_sign_in();
+            return;
+        }
+        if auth_btns[1].contains(pt) {
+            if let Some(state) = &mut app.setup {
+                state.remember_keychain = !state.remember_keychain;
+            }
+            return;
+        }
         if buttons[0].contains(pt) {
             // Closing discards the typed password with the form.
+            if let Some(cancel) = &app.oauth_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
             app.setup = None;
             app.status = "Account setup cancelled".into();
         } else if buttons[1].contains(pt) {
@@ -3119,8 +3373,9 @@ fn print_once() {
         SMTP_IMPLEMENTED
     );
     println!(
-        "  Account setup: Account dialog in the window (IMAP/SMTP over TLS); \
-         password session-only or {PASSWORD_ENV}, never saved."
+        "  Account setup: Account dialog in the window (IMAP/SMTP over TLS, \
+         OAuth when a client id is configured); credentials in the session \
+         vault or OS keychain, never in the mailbox file."
     );
     println!(
         "  Local store: {}",
@@ -3218,11 +3473,17 @@ fn main() {
     if args.view == ViewChoice::Smart {
         app.smart_open = true;
     }
-    // An env credential is an explicit opt-in to live sync at
-    // startup; a session password syncs when entered instead.
+    // An env or keychain credential is an explicit opt-in to
+    // live sync at startup; a session password syncs when
+    // entered instead.
     if app.setup.is_none()
         && account_is_configured(app.account())
-        && app.vault.kind() == CredentialSourceKind::Environment
+        && matches!(
+            app.vault.kind(),
+            CredentialSourceKind::Environment
+                | CredentialSourceKind::Keychain
+                | CredentialSourceKind::OAuth
+        )
     {
         app.start_sync();
     }
@@ -3241,7 +3502,7 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = app.poll_sync() || app.poll_idle() || app.is_syncing();
+        let mut dirty = app.poll_sync() || app.poll_idle() || app.poll_oauth() || app.is_syncing();
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {

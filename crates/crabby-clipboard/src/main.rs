@@ -123,7 +123,7 @@ impl App {
 
     fn visible(&self) -> Vec<Entry> {
         self.history
-            .search(&self.query)
+            .search_ranked(&self.query)
             .into_iter()
             .filter(|e| match self.filter {
                 Filter::All => true,
@@ -484,7 +484,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         search,
         &app.query,
-        "Search history  (kind:url, #pin, words)",
+        "Search history  (kind:url, #pin, \"phrase\", -exclude)",
         app.focus == Focus::Search,
         &pal,
         46.0,

@@ -878,13 +878,15 @@ impl AgentApi {
         action: &str,
         now: i64,
     ) -> Result<PathBuf, String> {
-        let (title, text) = {
+        // Preserve the document's detected encoding + line
+        // ending, exactly like the UI save path.
+        let (title, (bytes_out, _lossy)) = {
             let d = &self.editor.tabs[tab];
-            (d.title(), d.text.clone())
+            (d.title(), d.to_bytes())
         };
-        match std::fs::write(&path, &text) {
+        match std::fs::write(&path, &bytes_out) {
             Ok(()) => {
-                let bytes = text.len();
+                let bytes = bytes_out.len();
                 self.editor.tabs[tab].mark_saved(path.clone());
                 self.log(
                     now,

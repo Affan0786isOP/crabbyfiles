@@ -18,6 +18,8 @@ path = "src/bin/crabby-agent.rs"
 # adds no new packages). See docs/AGENT_AUDIT_PERSISTENCE.md.
 foundation = { path = "../foundation" }
 crabby-core = { path = "../core" }
+# SessionQuota vocabulary shared with the core file agent.
+crabby-agent-types = { path = "../crabby-agent-types" }
 crabby-calculator = { path = "../crabby-calculator" }
 crabby-clock = { path = "../crabby-clock" }
 crabby-clipboard = { path = "../crabby-clipboard" }

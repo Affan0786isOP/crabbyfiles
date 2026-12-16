@@ -380,8 +380,18 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         offset_min: -360,
     },
     WorldCity {
+        name: "Mexico City",
+        country: "Mexico",
+        offset_min: -360,
+    },
+    WorldCity {
         name: "New York",
         country: "USA",
+        offset_min: -300,
+    },
+    WorldCity {
+        name: "Toronto",
+        country: "Canada",
         offset_min: -300,
     },
     WorldCity {
@@ -400,8 +410,18 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         offset_min: 60,
     },
     WorldCity {
+        name: "Paris",
+        country: "France",
+        offset_min: 60,
+    },
+    WorldCity {
         name: "Cairo",
         country: "Egypt",
+        offset_min: 120,
+    },
+    WorldCity {
+        name: "Johannesburg",
+        country: "South Africa",
         offset_min: 120,
     },
     WorldCity {
@@ -420,8 +440,18 @@ pub const WORLD_CITIES: &[WorldCity] = &[
         offset_min: 480,
     },
     WorldCity {
+        name: "Perth",
+        country: "Australia",
+        offset_min: 480,
+    },
+    WorldCity {
         name: "Tokyo",
         country: "Japan",
+        offset_min: 540,
+    },
+    WorldCity {
+        name: "Seoul",
+        country: "South Korea",
         offset_min: 540,
     },
     WorldCity {
@@ -467,6 +497,201 @@ pub fn relative_day_label(now_unix: i64, viewer_offset_min: i32, city_offset_min
         -1 => "Yesterday".into(),
         _ => crate::time::WEEKDAYS_SHORT[city.weekday as usize].into(),
     }
+}
+
+// ---------- deeper timer / stopwatch / alarm helpers ----------
+
+impl Stopwatch {
+    /// Lap-time spread: (fastest, slowest, mean, stdev) in ms.
+    /// None with no laps; stdev is population.
+    pub fn lap_stats(&self) -> Option<(i64, i64, i64, i64)> {
+        if self.laps.is_empty() {
+            return None;
+        }
+        let times: Vec<f64> = self.laps.iter().map(|l| l.lap_ms as f64).collect();
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        let var = times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / times.len() as f64;
+        Some((
+            self.fastest_lap()?.lap_ms,
+            self.slowest_lap()?.lap_ms,
+            mean.round() as i64,
+            var.sqrt().round() as i64,
+        ))
+    }
+    /// How far each lap was from the fastest, ms (0 = fastest).
+    pub fn lap_deltas_ms(&self) -> Vec<i64> {
+        match self.fastest_lap() {
+            Some(f) => self.laps.iter().map(|l| l.lap_ms - f.lap_ms).collect(),
+            None => Vec::new(),
+        }
+    }
+    /// Projected total for `target_laps` at the current average
+    /// pace. None before the first lap.
+    pub fn projected_total_ms(&self, target_laps: usize) -> Option<i64> {
+        self.average_lap_ms()
+            .map(|avg| avg.saturating_mul(target_laps as i64))
+    }
+}
+
+impl CountdownTimer {
+    /// Add time to a running or paused timer ("+1 min" button).
+    /// Idle timers grow their duration; finished timers are
+    /// left alone. Returns the new remaining ms.
+    pub fn extend(&mut self, now_ms: i64, extra_ms: i64) -> i64 {
+        let extra = extra_ms.max(0);
+        match self.state {
+            TimerState::Running => {
+                if let Some(end) = self.ends_at_ms {
+                    self.ends_at_ms = Some(end + extra);
+                }
+                self.duration_ms += extra;
+            }
+            TimerState::Paused => {
+                self.remaining_when_paused_ms += extra;
+                self.duration_ms += extra;
+            }
+            TimerState::Idle => {
+                self.duration_ms += extra;
+                self.remaining_when_paused_ms = self.duration_ms;
+            }
+            TimerState::Finished => {}
+        }
+        self.remaining_ms(now_ms)
+    }
+    /// Fraction remaining 0..1 (inverse of progress), for rings
+    /// that drain instead of fill.
+    pub fn remaining_fraction(&self, now_ms: i64) -> f32 {
+        1.0 - self.progress(now_ms)
+    }
+}
+
+/// Parse a typed duration: `90`, `90s`, `5m`, `1h30m`, `1:30`
+/// (m:ss), `1:02:03` (h:mm:ss), `2 min 30 sec`. Returns ms.
+/// Rejects empty, negative, unknown units and overflow beyond
+/// 7 days, naming the problem instead of guessing.
+pub fn parse_duration(text: &str) -> Result<i64, String> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Err("enter a duration like 5m or 1:30".into());
+    }
+    let total_ms: i64 = if t.contains(':') {
+        let parts: Vec<&str> = t.split(':').collect();
+        if parts.len() > 3 {
+            return Err("use h:mm:ss at most".into());
+        }
+        let mut secs: i64 = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let v: i64 = part
+                .trim()
+                .parse()
+                .map_err(|_| format!("{part:?} is not a number"))?;
+            if v < 0 || (i > 0 && v >= 60) {
+                return Err("minutes/seconds must be under 60".into());
+            }
+            secs = secs * 60 + v;
+        }
+        secs * 1000
+    } else {
+        // Sequence of <number><unit> groups; bare number = seconds.
+        let mut rest = t.as_str();
+        let mut total: i64 = 0;
+        let mut any = false;
+        while !rest.trim().is_empty() {
+            rest = rest.trim_start();
+            let num_len = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            if num_len == 0 {
+                return Err(format!("expected a number in {text:?}"));
+            }
+            let value: f64 = rest[..num_len]
+                .parse()
+                .map_err(|_| format!("{:?} is not a number", &rest[..num_len]))?;
+            rest = rest[num_len..].trim_start();
+            let unit_len = rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len());
+            let unit = &rest[..unit_len];
+            let factor_ms: f64 = match unit {
+                "" | "s" | "sec" | "secs" | "second" | "seconds" => 1000.0,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+                "d" | "day" | "days" => 86_400_000.0,
+                other => return Err(format!("unknown unit {other:?}; use s, m or h")),
+            };
+            if value < 0.0 {
+                return Err("duration cannot be negative".into());
+            }
+            total += (value * factor_ms).round() as i64;
+            any = true;
+            rest = &rest[unit_len..];
+        }
+        if !any {
+            return Err("enter a duration like 5m or 1:30".into());
+        }
+        total
+    };
+    if total_ms <= 0 {
+        return Err("duration must be more than zero".into());
+    }
+    if total_ms > 7 * 86_400_000 {
+        return Err("duration is over 7 days".into());
+    }
+    Ok(total_ms)
+}
+
+impl Alarm {
+    /// Next trigger in a DST-observing city: the wall time is
+    /// resolved against the offset actually in force on each
+    /// candidate day, so a 07:30 alarm stays 07:30 local across
+    /// a transition (the fixed-offset `next_trigger` cannot).
+    /// A wall time inside the spring-forward gap fires at the
+    /// first valid instant after it; an ambiguous fall-back
+    /// time fires at its first occurrence.
+    pub fn next_trigger_in_city(&self, now_unix: i64, city: &WorldCity) -> Option<i64> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(snooze) = self.snooze_until_unix {
+            if snooze > now_unix {
+                return Some(snooze);
+            }
+        }
+        let (offset, _) = crate::dst::effective_offset(city, now_unix);
+        let today = (now_unix + offset as i64 * 60).div_euclid(86_400);
+        for ahead in 0..8 {
+            let day = today + ahead;
+            if self.repeats() && !self.days[weekday_from_days(day) as usize] {
+                continue;
+            }
+            let c = crate::time::civil_from_unix(day * 86_400, 0);
+            let resolved =
+                crate::dst::resolve_local(city, c.year, c.month, c.day, self.hour, self.minute, 0)?;
+            let trigger = match resolved {
+                crate::dst::LocalResolution::Unique(t) => t,
+                crate::dst::LocalResolution::Ambiguous(first, _) => first,
+                crate::dst::LocalResolution::Nonexistent(t) => t,
+            };
+            if trigger > now_unix {
+                return Some(trigger);
+            }
+        }
+        None
+    }
+}
+
+/// Search world cities by name/country substring (for a city
+/// picker); empty query returns all, in list order.
+pub fn search_cities(query: &str) -> Vec<&'static WorldCity> {
+    let q = query.trim().to_ascii_lowercase();
+    WORLD_CITIES
+        .iter()
+        .filter(|c| {
+            q.is_empty()
+                || c.name.to_ascii_lowercase().contains(&q)
+                || c.country.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 // ---------- focus sessions (pomodoro cycles) ----------
@@ -786,7 +1011,7 @@ mod tests {
         assert_eq!(day_part(3), DayPart::Night);
         assert_eq!(day_part(9), DayPart::Morning);
         assert_eq!(day_part(19), DayPart::Evening);
-        assert_eq!(WORLD_CITIES.len(), 16);
+        assert_eq!(WORLD_CITIES.len(), 22);
     }
     #[test]
     fn focus_cycles_advance_and_count() {
@@ -842,5 +1067,68 @@ mod tests {
         assert_eq!(expired.state, TimerState::Finished);
         let paused = CountdownTimer::restore(2, "Egg", 60_000, TimerState::Paused, 30_000, None, 0);
         assert_eq!(paused.remaining_ms(999), 30_000);
+    }
+
+    #[test]
+    fn duration_parsing() {
+        assert_eq!(parse_duration("90").unwrap(), 90_000);
+        assert_eq!(parse_duration("90s").unwrap(), 90_000);
+        assert_eq!(parse_duration("5m").unwrap(), 300_000);
+        assert_eq!(parse_duration("1h30m").unwrap(), 5_400_000);
+        assert_eq!(parse_duration("2 min 30 sec").unwrap(), 150_000);
+        assert_eq!(parse_duration("1:30").unwrap(), 90_000);
+        assert_eq!(parse_duration("1:02:03").unwrap(), 3_723_000);
+        assert_eq!(parse_duration("1.5m").unwrap(), 90_000);
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("0").is_err());
+        assert!(parse_duration("5x").is_err());
+        assert!(parse_duration("1:99").is_err());
+        assert!(parse_duration("30d").is_err());
+    }
+
+    #[test]
+    fn lap_stats_and_timer_extend() {
+        let mut sw = Stopwatch::new();
+        sw.start(0);
+        sw.lap(10_000);
+        sw.lap(22_000);
+        sw.lap(33_000);
+        let (fast, slow, mean, _sd) = sw.lap_stats().unwrap();
+        assert_eq!((fast, slow, mean), (10_000, 12_000, 11_000));
+        assert_eq!(sw.lap_deltas_ms(), vec![0, 2000, 1000]);
+        assert_eq!(sw.projected_total_ms(10), Some(110_000));
+        let mut t = CountdownTimer::new(1, "Tea", 60_000);
+        t.start(0);
+        assert_eq!(t.extend(10_000, 60_000), 110_000);
+        t.pause(10_000);
+        assert_eq!(t.extend(99_000, 30_000), 140_000);
+        assert!((t.remaining_fraction(99_000) - 140.0 / 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn alarm_dst_aware_trigger() {
+        let ny = WORLD_CITIES.iter().find(|c| c.name == "New York").unwrap();
+        let alarm = Alarm::new(1, "Wake", 7, 30);
+        // Sat 7 Mar 2026 12:00 EST; next 07:30 is Sun 8 Mar,
+        // after spring-forward, so 07:30 EDT = 11:30 UTC (not
+        // 12:30 UTC as a fixed -5 offset would give).
+        let sat_noon_est = crate::time::unix_from_civil(
+            &crate::time::Civil {
+                year: 2026,
+                month: 3,
+                day: 7,
+                hour: 12,
+                minute: 0,
+                second: 0,
+                weekday: 6,
+            },
+            -300,
+        );
+        let next = alarm.next_trigger_in_city(sat_noon_est, ny).unwrap();
+        let c = civil_from_unix(next, -240);
+        assert_eq!((c.day, c.hour, c.minute), (8, 7, 30));
+        assert_eq!(search_cities("york").len(), 1);
+        assert_eq!(search_cities("").len(), WORLD_CITIES.len());
+        assert!(search_cities("atlantis").is_empty());
     }
 }

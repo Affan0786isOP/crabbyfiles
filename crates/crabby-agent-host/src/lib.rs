@@ -569,7 +569,7 @@ pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
             "files.copy",
             AuditOutcome::Completed,
             "copied; undo available",
-            Some("undo-7"),
+            Some("undo_00000000000000000000000000000007"),
         ),
         demo_entry(
             46,
@@ -632,7 +632,7 @@ pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
             "clock.add_alarm",
             AuditOutcome::Completed,
             "alarm added",
-            Some("undo-8"),
+            Some("undo_00000000000000000000000000000008"),
         ),
         demo_entry(
             53,
@@ -659,7 +659,7 @@ pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
             "notes.create_note",
             AuditOutcome::Completed,
             "note created",
-            Some("undo-9"),
+            Some("undo_00000000000000000000000000000009"),
         ),
         demo_entry(
             56,
@@ -796,11 +796,11 @@ pub fn demo_descriptors() -> Vec<ActionDescriptor> {
         ),
         demo_descriptor(
             "bus.audit",
-            "Recent audit entries (newest first)",
+            "Recent audit entries (sensitive: explicit grant, own entries unless `*`)",
             false,
             false,
             true,
-            false,
+            true,
             false,
         ),
         demo_descriptor(

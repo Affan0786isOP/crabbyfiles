@@ -17,7 +17,11 @@
 //! against the parsed DOM; one script failing does not stop the
 //! next, matching browser behavior.
 //!
-//! Second slice: classes (constructor/methods/statics/fields/
+//! Third slice: destructuring declarations/parameters/for-of/
+//! catch/assignment (nested, defaults, rest, computed keys),
+//! real spread in calls/array/object literals, rest and
+//! default parameters, and `matchMedia` against the document
+//! media env. Second slice: classes (constructor/methods/statics/fields/
 //! getters/setters, `extends` + `super`), ES modules
 //! (`type=module`, import/export, dynamic `import()`), a real
 //! regex engine ([`crate::regex`]: literals, `RegExp`,
@@ -26,7 +30,7 @@
 //!
 //! Honest limits, labeled in the page banner via
 //! [`ScriptReport`]: this is not a spec-complete engine. No
-//! generators, proxies, symbols, BigInt, destructuring, private
+//! generators, proxies, symbols, BigInt, private
 //! `#fields`, lookahead/named regex groups, live module bindings,
 //! import maps, or JIT. `await` pumps microtasks/timers until the
 //! promise settles; a promise that never settles in that drain is
@@ -790,6 +794,146 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
     New(Box<Expr>, Vec<Expr>),
+    /// `...expr` in call arguments / array literals. Object
+    /// spread uses the `"\u{0}spread"` pair key in `Object`.
+    Spread(Box<Expr>),
+}
+
+/// Binding pattern (declarations, parameters, for-of).
+#[derive(Clone, Debug)]
+enum Pattern {
+    Ident(String),
+    Array(Vec<PatternElem>),
+    Object(Vec<ObjectPatternElem>),
+}
+
+#[derive(Clone, Debug)]
+struct PatternElem {
+    target: Option<Pattern>, // None = hole
+    default: Option<Expr>,
+    rest: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ObjectPatternElem {
+    key: PatternKey,
+    target: Pattern,
+    default: Option<Expr>,
+    rest: bool,
+}
+
+#[derive(Clone, Debug)]
+enum PatternKey {
+    Name(String),
+    Computed(Expr),
+}
+
+/// Assignment pattern converted from an array/object literal
+/// expression (`[a, obj.x] = rhs`); targets stay expressions.
+#[derive(Clone, Debug)]
+enum AssignPattern {
+    Target(Expr),
+    Array(Vec<AssignPatternElem>),
+    Object(Vec<AssignObjectElem>),
+}
+
+#[derive(Clone, Debug)]
+struct AssignPatternElem {
+    target: Option<AssignPattern>,
+    default: Option<Expr>,
+    rest: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AssignObjectElem {
+    key: PatternKey,
+    target: AssignPattern,
+    default: Option<Expr>,
+    rest: bool,
+}
+
+/// `value === undefined ? default : value` when a default exists.
+fn apply_default(value: Expr, default: &Option<Expr>) -> Expr {
+    match default {
+        Some(default) => Expr::Ternary(
+            Box::new(Expr::Binary(
+                "===".into(),
+                Box::new(value.clone()),
+                Box::new(Expr::Undefined),
+            )),
+            Box::new(default.clone()),
+            Box::new(value),
+        ),
+        None => value,
+    }
+}
+
+/// Convert an array/object literal expression into an assignment
+/// pattern, if every element is a valid target.
+fn expr_to_assign_pattern(expr: &Expr) -> Option<AssignPattern> {
+    match expr {
+        Expr::Ident(_) | Expr::Member(..) | Expr::Index(..) => {
+            Some(AssignPattern::Target(expr.clone()))
+        }
+        Expr::Array(items) => {
+            let mut elems = Vec::new();
+            for item in items {
+                match item {
+                    None => elems.push(AssignPatternElem {
+                        target: None,
+                        default: None,
+                        rest: false,
+                    }),
+                    Some(Expr::Spread(inner)) => elems.push(AssignPatternElem {
+                        target: Some(expr_to_assign_pattern(inner)?),
+                        default: None,
+                        rest: true,
+                    }),
+                    Some(Expr::Assign { op, target, value }) if op == "=" => {
+                        elems.push(AssignPatternElem {
+                            target: Some(expr_to_assign_pattern(target)?),
+                            default: Some((**value).clone()),
+                            rest: false,
+                        })
+                    }
+                    Some(target) => elems.push(AssignPatternElem {
+                        target: Some(expr_to_assign_pattern(target)?),
+                        default: None,
+                        rest: false,
+                    }),
+                }
+            }
+            Some(AssignPattern::Array(elems))
+        }
+        Expr::Object(pairs) => {
+            let mut elems = Vec::new();
+            for (key, value) in pairs {
+                if key == "\u{0}spread" {
+                    elems.push(AssignObjectElem {
+                        key: PatternKey::Name(String::new()),
+                        target: expr_to_assign_pattern(value)?,
+                        default: None,
+                        rest: true,
+                    });
+                    continue;
+                }
+                let (target, default) = match value {
+                    Expr::Assign { op, target, value } if op == "=" => {
+                        (expr_to_assign_pattern(target)?, Some((**value).clone()))
+                    }
+                    other => (expr_to_assign_pattern(other)?, None),
+                };
+                elems.push(AssignObjectElem {
+                    key: PatternKey::Name(key.clone()),
+                    target,
+                    default,
+                    rest: false,
+                });
+            }
+            Some(AssignPattern::Object(elems))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -884,6 +1028,11 @@ pub enum Stmt {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    temp_counter: usize,
+    /// Destructuring/default prologues for the function whose
+    /// body is parsed next (stack: defaults may nest functions).
+    /// `parse_block_stmts` and arrow bodies consume the top.
+    param_prologues: Vec<Vec<Stmt>>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -989,7 +1138,9 @@ impl Parser {
 
     fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect_punct("{")?;
-        let mut stmts = Vec::new();
+        // A pending parameter prologue (destructuring/defaults
+        // from the parse_params just before this body) runs first.
+        let mut stmts = self.param_prologues.pop().unwrap_or_default();
         while !self.at_punct("}") {
             if *self.peek() == Tok::Eof {
                 return Err("unterminated block".into());
@@ -1003,42 +1154,369 @@ impl Parser {
     fn parse_params(&mut self) -> Result<Vec<String>, String> {
         self.expect_punct("(")?;
         let mut params = Vec::new();
+        let mut prologue: Vec<Stmt> = Vec::new();
         if !self.at_punct(")") {
             loop {
-                self.eat_punct("...");
-                params.push(self.expect_ident()?);
-                if self.eat_punct("=") {
-                    // Default values: parsed, not applied (subset).
-                    let _ = self.parse_assign()?;
+                let rest = self.eat_punct("...");
+                if rest {
+                    // Rest parameter: encoded with a "..." prefix;
+                    // call_value binds the remaining arguments.
+                    let name = self.expect_ident()?;
+                    params.push(format!("...{name}"));
+                } else if self.at_punct("{") || self.at_punct("[") {
+                    let pattern = self.parse_pattern()?;
+                    let temp = self.fresh_temp();
+                    params.push(temp.clone());
+                    let init = if self.eat_punct("=") {
+                        apply_default(Expr::Ident(temp), &Some(self.parse_assign()?))
+                    } else {
+                        Expr::Ident(temp)
+                    };
+                    let mut decls = Vec::new();
+                    self.pattern_decls(&pattern, init, &mut decls);
+                    prologue.push(Stmt::Decl(decls));
+                } else {
+                    let name = self.expect_ident()?;
+                    params.push(name.clone());
+                    if self.eat_punct("=") {
+                        // Default values apply when the argument
+                        // is undefined (previously parsed and
+                        // silently dropped).
+                        let default = self.parse_assign()?;
+                        prologue.push(Stmt::Decl(vec![(
+                            name.clone(),
+                            Some(apply_default(Expr::Ident(name), &Some(default))),
+                        )]));
+                    }
                 }
                 if !self.eat_punct(",") {
+                    break;
+                }
+                if self.at_punct(")") {
                     break;
                 }
             }
         }
         self.expect_punct(")")?;
+        self.param_prologues.push(prologue);
         Ok(params)
     }
 
     fn parse_decl_list(&mut self) -> Result<Vec<(String, Option<Expr>)>, String> {
         let mut decls = Vec::new();
         loop {
-            // Destructuring is outside the subset: honest error.
             if self.at_punct("{") || self.at_punct("[") {
-                return Err("destructuring declarations are not in the Crabby JS subset".into());
-            }
-            let name = self.expect_ident()?;
-            let init = if self.eat_punct("=") {
-                Some(self.parse_assign()?)
+                // Destructuring declaration: desugared into
+                // sequential declarations against a temp.
+                let pattern = self.parse_pattern()?;
+                self.expect_punct("=")?;
+                let init = self.parse_assign()?;
+                self.pattern_decls(&pattern, init, &mut decls);
             } else {
-                None
-            };
-            decls.push((name, init));
+                let name = self.expect_ident()?;
+                let init = if self.eat_punct("=") {
+                    Some(self.parse_assign()?)
+                } else {
+                    None
+                };
+                decls.push((name, init));
+            }
             if !self.eat_punct(",") {
                 break;
             }
         }
         Ok(decls)
+    }
+
+    fn fresh_temp(&mut self) -> String {
+        self.temp_counter += 1;
+        format!("__crabby_tmp{}", self.temp_counter)
+    }
+
+    /// Parse a binding/assignment pattern: identifier, array
+    /// pattern (`[a, , b = 1, ...rest]`) or object pattern
+    /// (`{a, b: c = 1, "k": d, [expr]: e, ...rest}`).
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        if self.eat_punct("[") {
+            let mut elems = Vec::new();
+            while !self.at_punct("]") {
+                if self.eat_punct(",") {
+                    elems.push(PatternElem {
+                        target: None,
+                        default: None,
+                        rest: false,
+                    });
+                    continue;
+                }
+                let rest = self.eat_punct("...");
+                let target = self.parse_pattern()?;
+                let default = if !rest && self.eat_punct("=") {
+                    Some(self.parse_assign()?)
+                } else {
+                    None
+                };
+                elems.push(PatternElem {
+                    target: Some(target),
+                    default,
+                    rest,
+                });
+                if rest {
+                    break;
+                }
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("]")?;
+            return Ok(Pattern::Array(elems));
+        }
+        if self.eat_punct("{") {
+            let mut elems = Vec::new();
+            while !self.at_punct("}") {
+                if self.eat_punct("...") {
+                    let name = self.expect_ident()?;
+                    elems.push(ObjectPatternElem {
+                        key: PatternKey::Name(String::new()),
+                        target: Pattern::Ident(name),
+                        default: None,
+                        rest: true,
+                    });
+                    break;
+                }
+                let key = if self.eat_punct("[") {
+                    let expr = self.parse_assign()?;
+                    self.expect_punct("]")?;
+                    PatternKey::Computed(expr)
+                } else {
+                    match self.next() {
+                        Tok::Ident(name) => PatternKey::Name(name),
+                        Tok::Str(s) => PatternKey::Name(s),
+                        Tok::Num(n) => PatternKey::Name(format_js_number(n)),
+                        other => return Err(format!("bad destructuring key {other:?}")),
+                    }
+                };
+                let target = if self.eat_punct(":") {
+                    self.parse_pattern()?
+                } else {
+                    match &key {
+                        PatternKey::Name(name) => Pattern::Ident(name.clone()),
+                        PatternKey::Computed(_) => {
+                            return Err("computed destructuring key needs a target".into())
+                        }
+                    }
+                };
+                let default = if self.eat_punct("=") {
+                    Some(self.parse_assign()?)
+                } else {
+                    None
+                };
+                elems.push(ObjectPatternElem {
+                    key,
+                    target,
+                    default,
+                    rest: false,
+                });
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+            self.expect_punct("}")?;
+            return Ok(Pattern::Object(elems));
+        }
+        let name = self.expect_ident()?;
+        if KEYWORDS.contains(&name.as_str()) {
+            return Err(format!("'{name}' cannot be a binding name"));
+        }
+        Ok(Pattern::Ident(name))
+    }
+
+    /// Desugar `pattern = init` into sequential declarations.
+    /// The source value is bound to a temp once (getters and
+    /// computed keys evaluate once); defaults apply only when
+    /// the extracted value is `undefined`, per spec.
+    fn pattern_decls(
+        &mut self,
+        pattern: &Pattern,
+        init: Expr,
+        out: &mut Vec<(String, Option<Expr>)>,
+    ) {
+        match pattern {
+            Pattern::Ident(name) => out.push((name.clone(), Some(init))),
+            Pattern::Array(elems) => {
+                let temp = self.fresh_temp();
+                out.push((
+                    temp.clone(),
+                    Some(Expr::Call(
+                        Box::new(Expr::Ident("__crabby_require_iterable".into())),
+                        vec![init],
+                    )),
+                ));
+                for (index, elem) in elems.iter().enumerate() {
+                    let Some(target) = &elem.target else { continue };
+                    let value = if elem.rest {
+                        Expr::Call(
+                            Box::new(Expr::Ident("__crabby_rest_array".into())),
+                            vec![Expr::Ident(temp.clone()), Expr::Num(index as f64)],
+                        )
+                    } else {
+                        Expr::Index(
+                            Box::new(Expr::Ident(temp.clone())),
+                            Box::new(Expr::Num(index as f64)),
+                        )
+                    };
+                    let value = apply_default(value, &elem.default);
+                    self.pattern_decls(target, value, out);
+                }
+            }
+            Pattern::Object(elems) => {
+                let temp = self.fresh_temp();
+                out.push((
+                    temp.clone(),
+                    Some(Expr::Call(
+                        Box::new(Expr::Ident("__crabby_require_object".into())),
+                        vec![init],
+                    )),
+                ));
+                let mut taken: Vec<String> = Vec::new();
+                for elem in elems {
+                    if elem.rest {
+                        let mut args = vec![Expr::Ident(temp.clone())];
+                        args.extend(taken.iter().cloned().map(Expr::Str));
+                        let value =
+                            Expr::Call(Box::new(Expr::Ident("__crabby_rest_object".into())), args);
+                        self.pattern_decls(&elem.target, value, out);
+                        continue;
+                    }
+                    let value = match &elem.key {
+                        PatternKey::Name(name) => {
+                            taken.push(name.clone());
+                            Expr::Member(Box::new(Expr::Ident(temp.clone())), name.clone())
+                        }
+                        PatternKey::Computed(expr) => {
+                            // Evaluate the key once into a temp so
+                            // the default check does not re-run it.
+                            let key_temp = self.fresh_temp();
+                            out.push((key_temp.clone(), Some(expr.clone())));
+                            Expr::Index(
+                                Box::new(Expr::Ident(temp.clone())),
+                                Box::new(Expr::Ident(key_temp)),
+                            )
+                        }
+                    };
+                    let value = apply_default(value, &elem.default);
+                    self.pattern_decls(&elem.target, value, out);
+                }
+            }
+        }
+    }
+
+    /// Desugar an assignment pattern (`[a, b] = rhs`,
+    /// `({a} = rhs)`) into a comma expression whose value is
+    /// the right-hand side, per spec. Targets may be
+    /// identifiers or member/index expressions.
+    fn pattern_assign_expr(&mut self, pattern: &AssignPattern, init: Expr) -> Expr {
+        let temp = self.fresh_temp();
+        let mut exprs: Vec<Expr> = vec![Expr::Assign {
+            op: "=".into(),
+            target: Box::new(Expr::Ident(temp.clone())),
+            value: Box::new(init),
+        }];
+        self.assign_pattern_steps(pattern, &temp, &mut exprs);
+        exprs.push(Expr::Ident(temp));
+        exprs
+            .into_iter()
+            .reduce(|acc, next| Expr::Binary(",".into(), Box::new(acc), Box::new(next)))
+            .unwrap_or(Expr::Undefined)
+    }
+
+    fn assign_pattern_steps(
+        &mut self,
+        pattern: &AssignPattern,
+        source_temp: &str,
+        out: &mut Vec<Expr>,
+    ) {
+        // Bind the (sub)source to its own temp first so nested
+        // patterns and defaults evaluate it once.
+        let temp = self.fresh_temp();
+        let require = match pattern {
+            AssignPattern::Array(_) => "__crabby_require_iterable",
+            AssignPattern::Object(_) => "__crabby_require_object",
+            AssignPattern::Target(_) => "",
+        };
+        if !require.is_empty() {
+            out.push(Expr::Assign {
+                op: "=".into(),
+                target: Box::new(Expr::Ident(temp.clone())),
+                value: Box::new(Expr::Call(
+                    Box::new(Expr::Ident(require.into())),
+                    vec![Expr::Ident(source_temp.into())],
+                )),
+            });
+        }
+        match pattern {
+            AssignPattern::Target(_) => {}
+            AssignPattern::Array(elems) => {
+                for (index, elem) in elems.iter().enumerate() {
+                    let Some(target) = &elem.target else { continue };
+                    let value = if elem.rest {
+                        Expr::Call(
+                            Box::new(Expr::Ident("__crabby_rest_array".into())),
+                            vec![Expr::Ident(temp.clone()), Expr::Num(index as f64)],
+                        )
+                    } else {
+                        Expr::Index(
+                            Box::new(Expr::Ident(temp.clone())),
+                            Box::new(Expr::Num(index as f64)),
+                        )
+                    };
+                    let value = apply_default(value, &elem.default);
+                    self.assign_target_steps(target, value, out);
+                }
+            }
+            AssignPattern::Object(elems) => {
+                let mut taken: Vec<String> = Vec::new();
+                for elem in elems {
+                    if elem.rest {
+                        let mut args = vec![Expr::Ident(temp.clone())];
+                        args.extend(taken.iter().cloned().map(Expr::Str));
+                        let value =
+                            Expr::Call(Box::new(Expr::Ident("__crabby_rest_object".into())), args);
+                        self.assign_target_steps(&elem.target, value, out);
+                        continue;
+                    }
+                    let value = match &elem.key {
+                        PatternKey::Name(name) => {
+                            taken.push(name.clone());
+                            Expr::Member(Box::new(Expr::Ident(temp.clone())), name.clone())
+                        }
+                        PatternKey::Computed(expr) => {
+                            Expr::Index(Box::new(Expr::Ident(temp.clone())), Box::new(expr.clone()))
+                        }
+                    };
+                    let value = apply_default(value, &elem.default);
+                    self.assign_target_steps(&elem.target, value, out);
+                }
+            }
+        }
+    }
+
+    fn assign_target_steps(&mut self, target: &AssignPattern, value: Expr, out: &mut Vec<Expr>) {
+        match target {
+            AssignPattern::Target(expr) => out.push(Expr::Assign {
+                op: "=".into(),
+                target: Box::new(expr.clone()),
+                value: Box::new(value),
+            }),
+            nested => {
+                let temp = self.fresh_temp();
+                out.push(Expr::Assign {
+                    op: "=".into(),
+                    target: Box::new(Expr::Ident(temp.clone())),
+                    value: Box::new(value),
+                });
+                self.assign_pattern_steps(nested, &temp, out);
+            }
+        }
     }
 
     fn peek_at(&self, offset: usize) -> Option<&Tok> {
@@ -1469,6 +1947,61 @@ impl Parser {
             if declare {
                 self.next();
             }
+            // for (const [k, v] of pairs) / for ({x} of items):
+            // bind each item to a temp, destructure in the body.
+            if self.at_punct("[") || self.at_punct("{") {
+                let pattern_save = self.pos;
+                if let Ok(pattern) = self.parse_pattern() {
+                    if self.at_ident("of") || self.at_ident("in") {
+                        let keys = self.at_ident("in");
+                        self.next();
+                        let iter = self.parse_expr()?;
+                        self.expect_punct(")")?;
+                        let inner = self.parse_stmt()?;
+                        let temp = self.fresh_temp();
+                        let mut decls = Vec::new();
+                        self.pattern_decls(&pattern, Expr::Ident(temp.clone()), &mut decls);
+                        let body = Box::new(Stmt::Block(vec![Stmt::Decl(decls), inner]));
+                        return Ok(Stmt::ForOf {
+                            name: temp,
+                            declare: true,
+                            iter,
+                            body,
+                            keys,
+                        });
+                    }
+                }
+                self.pos = pattern_save;
+                if declare {
+                    // Not a for-of pattern; fall through to the
+                    // classic-for path below from `save`.
+                    self.pos = save;
+                    let init = {
+                        self.next();
+                        Some(Box::new(Stmt::Decl(self.parse_decl_list()?)))
+                    };
+                    self.expect_punct(";")?;
+                    let cond = if self.at_punct(";") {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    self.expect_punct(";")?;
+                    let update = if self.at_punct(")") {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    self.expect_punct(")")?;
+                    let body = Box::new(self.parse_stmt()?);
+                    return Ok(Stmt::For {
+                        init,
+                        cond,
+                        update,
+                        body,
+                    });
+                }
+            }
             if let Tok::Ident(name) = self.peek().clone() {
                 if !KEYWORDS.contains(&name.as_str()) {
                     let after = self.toks.get(self.pos + 1).cloned();
@@ -1577,11 +2110,22 @@ impl Parser {
             let mut catch_body = Vec::new();
             let mut finally_body = Vec::new();
             if self.eat_ident("catch") {
+                let mut catch_pattern = None;
                 if self.eat_punct("(") {
-                    catch_name = Some(self.expect_ident()?);
+                    if self.at_punct("{") || self.at_punct("[") {
+                        catch_pattern = Some(self.parse_pattern()?);
+                        catch_name = Some(self.fresh_temp());
+                    } else {
+                        catch_name = Some(self.expect_ident()?);
+                    }
                     self.expect_punct(")")?;
                 }
                 catch_body = self.parse_block_stmts()?;
+                if let (Some(pattern), Some(temp)) = (catch_pattern, &catch_name) {
+                    let mut decls = Vec::new();
+                    self.pattern_decls(&pattern, Expr::Ident(temp.clone()), &mut decls);
+                    catch_body.insert(0, Stmt::Decl(decls));
+                }
             }
             if self.eat_ident("finally") {
                 finally_body = self.parse_block_stmts()?;
@@ -1644,6 +2188,7 @@ impl Parser {
             }
             if self.punct_at(1, "(") {
                 let save = self.pos;
+                let prologues = self.param_prologues.len();
                 self.next();
                 if let Ok(params) = self.parse_params() {
                     if self.eat_punct("=>") {
@@ -1651,6 +2196,7 @@ impl Parser {
                     }
                 }
                 self.pos = save;
+                self.param_prologues.truncate(prologues);
             }
         }
         // Arrow functions: ident => ... or (params) => ...
@@ -1665,18 +2211,30 @@ impl Parser {
         }
         if self.at_punct("(") {
             let save = self.pos;
+            let prologues = self.param_prologues.len();
             if let Ok(params) = self.parse_params() {
                 if self.eat_punct("=>") {
                     return self.parse_arrow_body(params, false);
                 }
             }
             self.pos = save;
+            self.param_prologues.truncate(prologues);
         }
         let lhs = self.parse_ternary()?;
         for op in ["=", "+=", "-=", "*=", "/=", "%=", "**="] {
             if self.at_punct(op) {
                 self.next();
                 let value = self.parse_assign()?;
+                if op == "=" && matches!(lhs, Expr::Array(_) | Expr::Object(_)) {
+                    // Assignment destructuring: `[a, b] = rhs`,
+                    // `({a} = rhs)` (the parens are required by
+                    // JS grammar and already consumed as grouping).
+                    if let Some(pattern) = expr_to_assign_pattern(&lhs) {
+                        if matches!(pattern, AssignPattern::Array(_) | AssignPattern::Object(_)) {
+                            return Ok(self.pattern_assign_expr(&pattern, value));
+                        }
+                    }
+                }
                 return Ok(Expr::Assign {
                     op: op.to_string(),
                     target: Box::new(lhs),
@@ -1688,6 +2246,26 @@ impl Parser {
     }
 
     fn parse_arrow_body(&mut self, params: Vec<String>, is_async: bool) -> Result<Expr, String> {
+        if !self.at_punct("{")
+            && self
+                .param_prologues
+                .last()
+                .is_some_and(|prologue| !prologue.is_empty())
+        {
+            // Destructuring/default params with an expression
+            // body: `( {a} ) => a` becomes a block with return.
+            let mut body = self.param_prologues.pop().unwrap_or_default();
+            let expr = self.parse_assign()?;
+            body.push(Stmt::Return(Some(expr)));
+            return Ok(Expr::Func {
+                name: String::new(),
+                params,
+                body: Rc::new(body),
+                expr_body: None,
+                arrow: true,
+                is_async,
+            });
+        }
         if self.at_punct("{") {
             let body = Rc::new(self.parse_block_stmts()?);
             Ok(Expr::Func {
@@ -1699,6 +2277,7 @@ impl Parser {
                 is_async,
             })
         } else {
+            self.param_prologues.pop();
             let expr = self.parse_assign()?;
             Ok(Expr::Func {
                 name: String::new(),
@@ -1847,8 +2426,11 @@ impl Parser {
         let mut args = Vec::new();
         if !self.at_punct(")") {
             loop {
-                self.eat_punct("..."); // spread: passed through
-                args.push(self.parse_assign()?);
+                if self.eat_punct("...") {
+                    args.push(Expr::Spread(Box::new(self.parse_assign()?)));
+                } else {
+                    args.push(self.parse_assign()?);
+                }
                 if !self.eat_punct(",") {
                     break;
                 }
@@ -1987,8 +2569,11 @@ impl Parser {
                         items.push(None);
                         continue;
                     }
-                    self.eat_punct("...");
-                    items.push(Some(self.parse_assign()?));
+                    if self.eat_punct("...") {
+                        items.push(Some(Expr::Spread(Box::new(self.parse_assign()?))));
+                    } else {
+                        items.push(Some(self.parse_assign()?));
+                    }
                     if !self.eat_punct(",") {
                         break;
                     }
@@ -1999,7 +2584,16 @@ impl Parser {
             Tok::Punct(p) if p == "{" => {
                 let mut pairs = Vec::new();
                 while !self.at_punct("}") {
-                    self.eat_punct("...");
+                    if self.eat_punct("...") {
+                        // Object spread: sentinel key, expanded
+                        // at evaluation (see Expr::Object).
+                        let value = self.parse_assign()?;
+                        pairs.push(("\u{0}spread".to_string(), value));
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                        continue;
+                    }
                     // { async name() {} }, { get name() {} },
                     // { set name(v) {} } -- getters/setters are
                     // stored under __crabby_get_/set_ keys and
@@ -2065,7 +2659,13 @@ impl Parser {
 
 pub fn parse_script(source: &str) -> Result<Vec<Stmt>, String> {
     let toks = lex(source)?;
-    Parser { toks, pos: 0 }.parse_program()
+    Parser {
+        toks,
+        pos: 0,
+        temp_counter: 0,
+        param_prologues: Vec::new(),
+    }
+    .parse_program()
 }
 
 // ------------------------------------------------------------------ interp
@@ -2490,6 +3090,37 @@ impl<'d> Interp<'d> {
 
     // ---------------------------------------------------------- eval
 
+    /// Evaluate call arguments, expanding `...spread` (arrays
+    /// and strings; anything else is a TypeError, as in JS).
+    fn eval_args(&mut self, arg_exprs: &[Expr], env: &EnvRef) -> JsResult<Vec<Value>> {
+        let mut args = Vec::with_capacity(arg_exprs.len());
+        for arg in arg_exprs {
+            if let Expr::Spread(inner) = arg {
+                match self.eval(inner, env)? {
+                    Value::Array(items) => args.extend(items.borrow().iter().cloned()),
+                    Value::Str(text) => {
+                        args.extend(text.chars().map(|c| Value::Str(c.to_string())))
+                    }
+                    other => {
+                        return Err(type_error(format!(
+                            "{} is not iterable (spread in call)",
+                            other.to_js_string()
+                        )))
+                    }
+                }
+            } else {
+                args.push(self.eval(arg, env)?);
+            }
+        }
+        if args.len() > MAX_ARRAY {
+            return Err(throw_error(
+                "RangeError",
+                "argument list exceeds the Crabby JS subset cap".into(),
+            ));
+        }
+        Ok(args)
+    }
+
     fn eval(&mut self, expr: &Expr, env: &EnvRef) -> JsResult<Value> {
         self.tick()?;
         match expr {
@@ -2509,22 +3140,70 @@ impl<'d> Interp<'d> {
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(match item {
-                        Some(expr) => self.eval(expr, env)?,
-                        None => Value::Undefined,
-                    });
+                    match item {
+                        Some(Expr::Spread(inner)) => match self.eval(inner, env)? {
+                            Value::Array(spread) => out.extend(spread.borrow().iter().cloned()),
+                            Value::Str(text) => {
+                                out.extend(text.chars().map(|c| Value::Str(c.to_string())))
+                            }
+                            other => {
+                                return Err(type_error(format!(
+                                    "{} is not iterable (spread in array literal)",
+                                    other.to_js_string()
+                                )))
+                            }
+                        },
+                        Some(expr) => out.push(self.eval(expr, env)?),
+                        None => out.push(Value::Undefined),
+                    }
+                    if out.len() > MAX_ARRAY {
+                        return Err(throw_error(
+                            "RangeError",
+                            "array exceeds the Crabby JS subset cap".into(),
+                        ));
+                    }
                 }
                 Ok(Value::arr(out))
             }
+            Expr::Spread(inner) => self.eval(inner, env),
             Expr::Object(pairs) => {
                 let mut out: Vec<(String, Value)> = Vec::new();
-                for (key, value_expr) in pairs {
-                    let value = self.eval(value_expr, env)?;
-                    if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
+                let set_pair = |out: &mut Vec<(String, Value)>, key: String, value: Value| {
+                    if let Some(slot) = out.iter_mut().find(|(k, _)| *k == key) {
                         slot.1 = value;
                     } else {
-                        out.push((key.clone(), value));
+                        out.push((key, value));
                     }
+                };
+                for (key, value_expr) in pairs {
+                    if key == "\u{0}spread" {
+                        // Object spread: own enumerable pairs are
+                        // copied; null/undefined are ignored.
+                        match self.eval(value_expr, env)? {
+                            Value::Object(spread) => {
+                                for (k, v) in spread.borrow().iter() {
+                                    if !k.starts_with("__crabby_") {
+                                        set_pair(&mut out, k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                            Value::Array(items) => {
+                                for (i, v) in items.borrow().iter().enumerate() {
+                                    set_pair(&mut out, i.to_string(), v.clone());
+                                }
+                            }
+                            Value::Str(text) => {
+                                for (i, c) in text.chars().enumerate() {
+                                    set_pair(&mut out, i.to_string(), Value::Str(c.to_string()));
+                                }
+                            }
+                            Value::Null | Value::Undefined => {}
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    let value = self.eval(value_expr, env)?;
+                    set_pair(&mut out, key.clone(), value);
                 }
                 Ok(Value::obj(out))
             }
@@ -2563,10 +3242,7 @@ impl<'d> Interp<'d> {
                 self.await_value(value)
             }
             Expr::SuperCall(arg_exprs) => {
-                let mut args = Vec::with_capacity(arg_exprs.len());
-                for arg in arg_exprs {
-                    args.push(self.eval(arg, env)?);
-                }
+                let args = self.eval_args(arg_exprs, env)?;
                 self.super_construct(&args)
             }
             Expr::SuperMember(name) => self.super_member(name),
@@ -2683,18 +3359,12 @@ impl<'d> Interp<'d> {
                     }
                     other => (self.eval(other, env)?, Value::Window),
                 };
-                let mut args = Vec::with_capacity(arg_exprs.len());
-                for arg in arg_exprs {
-                    args.push(self.eval(arg, env)?);
-                }
+                let args = self.eval_args(arg_exprs, env)?;
                 self.call_value(&callee_value, this, &args)
             }
             Expr::New(callee, arg_exprs) => {
                 let callee_value = self.eval(callee, env)?;
-                let mut args = Vec::with_capacity(arg_exprs.len());
-                for arg in arg_exprs {
-                    args.push(self.eval(arg, env)?);
-                }
+                let args = self.eval_args(arg_exprs, env)?;
                 self.construct(&callee_value, &args)
             }
         }
@@ -2841,7 +3511,17 @@ impl<'d> Interp<'d> {
                 let func = func.clone();
                 let env = Env::child(&func.env);
                 for (i, param) in func.params.iter().enumerate() {
-                    env.declare(param, args.get(i).cloned().unwrap_or(Value::Undefined));
+                    if let Some(rest) = param.strip_prefix("...") {
+                        // Rest parameter: remaining arguments.
+                        let rest_args = if i < args.len() {
+                            args[i..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        env.declare(rest, Value::arr(rest_args));
+                    } else {
+                        env.declare(param, args.get(i).cloned().unwrap_or(Value::Undefined));
+                    }
                 }
                 env.declare("arguments", Value::arr(args.to_vec()));
                 if !func.name.is_empty() && func.home_class.is_none() {
@@ -3969,30 +4649,33 @@ impl<'d> Interp<'d> {
     /// All element paths matching a CSS selector (comma groups
     /// supported), optionally scoped under a subtree path.
     fn query_all(&self, scope: Option<&[usize]>, selector_text: &str) -> Vec<Vec<usize>> {
-        let selectors: Vec<Selector> = selector_text
-            .split(',')
+        let selectors: Vec<Selector> = crate::engine::split_top_level(selector_text, ',')
+            .into_iter()
             .filter_map(|part| crate::engine::parse_selector(part.trim()))
             .collect();
         if selectors.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        fn walk(
-            el: &Element,
+        // Ancestors are real references into the cloned tree so
+        // sibling/structural selector matching sees true sibling
+        // identity and position.
+        fn walk<'a>(
+            el: &'a Element,
             path: &mut Vec<usize>,
-            ancestors: &mut Vec<Element>,
+            ancestors: &mut Vec<&'a Element>,
             selectors: &[Selector],
             out: &mut Vec<Vec<usize>>,
         ) {
             for (index, child) in el.children.iter().enumerate() {
                 if let Node::Element(child_el) = child {
                     path.push(index);
-                    let mut chain: Vec<&Element> = ancestors.iter().collect();
+                    let mut chain: Vec<&Element> = ancestors.clone();
                     chain.push(child_el);
                     if selectors.iter().any(|s| s.matches(&chain)) {
                         out.push(path.clone());
                     }
-                    ancestors.push(child_el.clone());
+                    ancestors.push(child_el);
                     walk(child_el, path, ancestors, selectors, out);
                     ancestors.pop();
                     path.pop();
@@ -5618,8 +6301,115 @@ impl<'d> Interp<'d> {
         set("undefined", Value::Undefined);
         set("NaN", Value::Num(f64::NAN));
         set("Infinity", Value::Num(f64::INFINITY));
-        set("innerWidth", Value::Num(1280.0));
-        set("innerHeight", Value::Num(800.0));
+        // Viewport globals follow the document media env the
+        // shell set from the real canvas (1280x800 default).
+        let media_env = self.doc.media_env;
+        set("innerWidth", Value::Num(media_env.width as f64));
+        set("innerHeight", Value::Num(media_env.height as f64));
+        set("devicePixelRatio", Value::Num(1.0));
+        set(
+            "matchMedia",
+            Value::native("matchMedia", move |_i, _t, args| {
+                let query = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                let matches = crate::engine::parse_media_query_list(&query).matches(&media_env);
+                Ok(Value::obj(vec![
+                    ("matches".into(), Value::Bool(matches)),
+                    ("media".into(), Value::Str(query)),
+                    (
+                        "addEventListener".into(),
+                        Value::native("addEventListener", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                    (
+                        "removeEventListener".into(),
+                        Value::native("removeEventListener", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                ]))
+            }),
+        );
+        // Destructuring desugar helpers (not page API; the
+        // __crabby_ prefix keeps them out of object spread).
+        set(
+            "__crabby_require_object",
+            Value::native("__crabby_require_object", |_i, _t, args| {
+                match args.first() {
+                    Some(Value::Null) | Some(Value::Undefined) | None => {
+                        Err(type_error("cannot destructure null or undefined".into()))
+                    }
+                    Some(value) => Ok(value.clone()),
+                }
+            }),
+        );
+        set(
+            "__crabby_require_iterable",
+            Value::native("__crabby_require_iterable", |interp, _t, args| {
+                match args.first() {
+                    Some(Value::Array(_)) => Ok(args[0].clone()),
+                    Some(Value::Str(text)) => Ok(Value::arr(
+                        text.chars().map(|c| Value::Str(c.to_string())).collect(),
+                    )),
+                    Some(value @ Value::Object(_)) => {
+                        // Array-like objects destructure by index.
+                        let length = interp.get_prop(value, "length")?.to_number();
+                        if length.is_finite() && length >= 0.0 {
+                            let mut items = Vec::new();
+                            for i in 0..(length as usize).min(MAX_ARRAY) {
+                                items.push(interp.get_prop(value, &i.to_string())?);
+                            }
+                            Ok(Value::arr(items))
+                        } else {
+                            Err(type_error(
+                                "object is not iterable (array destructuring)".into(),
+                            ))
+                        }
+                    }
+                    _ => Err(type_error(
+                        "value is not iterable (array destructuring)".into(),
+                    )),
+                }
+            }),
+        );
+        set(
+            "__crabby_rest_array",
+            Value::native("__crabby_rest_array", |_i, _t, args| {
+                let from = args.get(1).map(|v| v.to_number() as usize).unwrap_or(0);
+                match args.first() {
+                    Some(Value::Array(items)) => {
+                        let items = items.borrow();
+                        Ok(Value::arr(items.iter().skip(from).cloned().collect()))
+                    }
+                    _ => Ok(Value::arr(Vec::new())),
+                }
+            }),
+        );
+        set(
+            "__crabby_rest_object",
+            Value::native("__crabby_rest_object", |_i, _t, args| {
+                let taken: Vec<String> = args[1.min(args.len())..]
+                    .iter()
+                    .map(|v| v.to_js_string())
+                    .collect();
+                match args.first() {
+                    Some(Value::Object(pairs)) => Ok(Value::obj(
+                        pairs
+                            .borrow()
+                            .iter()
+                            .filter(|(k, _)| !taken.contains(k) && !k.starts_with("__crabby_"))
+                            .cloned()
+                            .collect(),
+                    )),
+                    Some(Value::Array(items)) => Ok(Value::obj(
+                        items
+                            .borrow()
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !taken.contains(&i.to_string()))
+                            .map(|(i, v)| (i.to_string(), v.clone()))
+                            .collect(),
+                    )),
+                    _ => Ok(Value::obj(Vec::new())),
+                }
+            }),
+        );
         set(
             "navigator",
             Value::obj(vec![
@@ -6815,5 +7605,116 @@ mod tests {
         assert!(text.contains("Hello from the Crabby JS subset"), "{text}");
         assert!(text.contains("6. DOMContentLoaded handlers"), "{text}");
         assert!(!text.contains("has not run yet"), "{text}");
+    }
+    #[test]
+    fn destructuring_declarations_params_and_assignment() {
+        let (doc, report) = run(&page(
+            r#"
+            const user = { name: "Ada", address: { city: "Scranton", zip: "18503" },
+                           roles: ["dev", "ops"], extra: 1 };
+            const { name, address: { city }, missing = "fallback", ...rest } = user;
+            const [first, , third = "three", ...tail] = [10, 20];
+            const key = "na" + "me";
+            const { [key]: computed } = user;
+            let a = 1, b = 2;
+            [a, b] = [b, a];
+            let renamed;
+            ({ name: renamed } = user);
+            function greet({ name: who, punct = "!" }, greeting = "hi") {
+              return greeting + " " + who + punct;
+            }
+            const shout = ({ name }) => name.toUpperCase();
+            let entries = "";
+            for (const [k, v] of [["x", 1], ["y", 2]]) { entries += k + v; }
+            let caught = "";
+            try { throw { message: "boom" }; }
+            catch ({ message }) { caught = message; }
+            let nullThrew = false;
+            try { const { x } = null; } catch (e) { nullThrew = true; }
+            document.getElementById("h").textContent =
+              [name, city, missing, rest.extra, first, third, tail.length,
+               computed, a, b, renamed, greet(user), greet({name: "Bo"}, "yo"),
+               shout(user), entries, caught, nullThrew].join("|");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "Ada|Scranton|fallback|1|10|three|0|Ada|2|1|Ada|hi Ada!|yo Bo!|ADA|x1y2|boom|true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn spread_and_rest_and_default_params() {
+        let (doc, report) = run(&page(
+            r#"
+            function sum(...nums) { return nums.reduce((t, n) => t + n, 0); }
+            function label(text, suffix = "!") { return text + suffix; }
+            const base = [1, 2, 3];
+            const merged = [...base, 4, ..."ab"];
+            const config = { theme: "light", size: 2 };
+            const themed = { ...config, theme: "dark", extra: true };
+            const { theme, ...others } = themed;
+            document.getElementById("h").textContent =
+              [sum(...base), sum(1, ...[2, 3], 4), merged.join(","),
+               label("hey"), label("hey", "?"), theme, others.size,
+               others.extra, Math.max(...base)].join("|");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("6|10|1,2,3,4,a,b|hey!|hey?|dark|2|true|3"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn query_selector_combinators_and_pseudos() {
+        let html = r#"<html><body>
+            <div id="wrap"><p class="a">one</p><section><p class="a">two</p></section></div>
+            <ul><li>i1</li><li data-x="1">i2</li><li>i3</li></ul>
+            <h1 id="h">before</h1>
+            <script>
+              const counts = [
+                document.querySelectorAll("div > p").length,
+                document.querySelectorAll("div p").length,
+                document.querySelectorAll("li:nth-child(2)").length,
+                document.querySelectorAll("li[data-x]").length,
+                document.querySelectorAll("li:first-child, li:last-child").length,
+                document.querySelectorAll("p:not(.a)").length,
+                document.querySelector("ul > li:nth-of-type(3)").textContent
+              ];
+              document.getElementById("h").textContent = counts.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("1|2|1|1|2|0|i3"), "{text}");
+    }
+
+    #[test]
+    fn match_media_and_viewport_globals_follow_media_env() {
+        let mut doc = parse_html(
+            &page(
+                r#"
+                document.getElementById("h").textContent = [
+                  innerWidth, innerHeight,
+                  matchMedia("(max-width: 700px)").matches,
+                  matchMedia("(prefers-color-scheme: dark)").matches,
+                  matchMedia("print").matches
+                ].join("|");
+                "#,
+            ),
+            "https://example.com/page.html",
+        );
+        doc.set_media_env(600.0, 900.0, true);
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(text.contains("600|900|true|true|false"), "{text}");
     }
 }

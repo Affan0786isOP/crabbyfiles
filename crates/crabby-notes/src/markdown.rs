@@ -1,12 +1,16 @@
 //! Markdown subset parser: source text -> structured blocks.
 //!
-//! Supported blocks: ATX headings (`#`..`######`), paragraphs,
-//! bullet / ordered / checkbox list items (with indent depth),
-//! fenced code, block quotes and horizontal rules. Supported
-//! inline spans: `**bold**`, `*italic*` / `_italic_`, `` `code` ``,
-//! `~~strike~~`, `[label](url)` and wiki links `[[Title]]` /
-//! `[[Title|alias]]` (link target `note:Title`). Anything unrecognised degrades
-//! to literal paragraph text, so no user content is ever dropped.
+//! Supported blocks: ATX headings (`#`..`######`), setext headings
+//! (`===` / `---` underlines), paragraphs, bullet / ordered /
+//! checkbox list items (with indent depth), fenced code, block
+//! quotes, horizontal rules, GFM tables (`| a | b |` + `|---|:-:|`)
+//! and standalone images (`![alt](src "title")`). Supported inline
+//! spans: `**bold**`, `*italic*` / `_italic_`, `` `code` ``,
+//! `~~strike~~`, `[label](url)`, inline images `![alt](src)`,
+//! autolinks (`<https://…>`, bare `https://…` / `www.…`), backslash
+//! escapes, and wiki links `[[Title]]` / `[[Title|alias]]` (link
+//! target `note:Title`). Anything unrecognised degrades to literal
+//! paragraph text, so no user content is ever dropped.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -16,6 +20,8 @@ pub struct Span {
     pub code: bool,
     pub strike: bool,
     pub link: Option<String>,
+    /// Inline image: `text` is the alt text, `link` the source.
+    pub image: bool,
 }
 
 impl Span {
@@ -60,7 +66,29 @@ pub enum Block {
     Quote {
         spans: Vec<Span>,
     },
+    /// GFM table. `aligns.len() == header.len()`; body rows are
+    /// padded/truncated to the header width at parse time.
+    Table {
+        header: Vec<Vec<Span>>,
+        aligns: Vec<Align>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
+    /// Standalone image line. The GUI shows an attachment card;
+    /// image bytes are resolved through the note's attachments.
+    Image {
+        alt: String,
+        src: String,
+        title: Option<String>,
+    },
     Rule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
 }
 
 impl Block {
@@ -77,6 +105,15 @@ impl Block {
             | Block::Checkbox { spans, .. }
             | Block::Quote { spans } => join(spans),
             Block::Code { text, .. } => text.clone(),
+            Block::Table { header, rows, .. } => {
+                let cell = |c: &Vec<Span>| join(c);
+                let mut lines = vec![header.iter().map(cell).collect::<Vec<_>>().join(" | ")];
+                for row in rows {
+                    lines.push(row.iter().map(cell).collect::<Vec<_>>().join(" | "));
+                }
+                lines.join("\n")
+            }
+            Block::Image { alt, .. } => alt.clone(),
             Block::Rule => String::new(),
         }
     }
@@ -106,6 +143,94 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
 
     while i < chars.len() {
         let c = chars[i];
+        // Backslash escape of ASCII punctuation: literal next char.
+        if c == '\\' {
+            if let Some(&next) = chars.get(i + 1) {
+                if next.is_ascii_punctuation() {
+                    buf.push(next);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // ![alt](src) inline image (before plain links).
+        if c == '!' && chars.get(i + 1) == Some(&'[') {
+            if let Some(close) = find(i + 2, &[']']) {
+                if chars.get(close + 1) == Some(&'(') {
+                    if let Some(end) = find(close + 2, &[')']) {
+                        let (src, _title) = split_link_target(&slice(close + 2, end));
+                        flush(&mut spans, &mut buf);
+                        spans.push(Span {
+                            text: slice(i + 2, close),
+                            link: Some(src),
+                            image: true,
+                            ..Span::default()
+                        });
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // <https://…> / <mailto:…> autolink.
+        if c == '<' {
+            if let Some(end) = find(i + 1, &['>']) {
+                let inner = slice(i + 1, end);
+                if (inner.contains("://") || inner.starts_with("mailto:"))
+                    && !inner.contains(char::is_whitespace)
+                {
+                    flush(&mut spans, &mut buf);
+                    spans.push(Span {
+                        text: inner.clone(),
+                        link: Some(inner),
+                        ..Span::default()
+                    });
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // Bare URL autolink at a word boundary.
+        if (c == 'h' || c == 'w') && (i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(')
+        {
+            let rest: String = chars[i..].iter().collect();
+            let is_url = rest.starts_with("https://")
+                || rest.starts_with("http://")
+                || rest.starts_with("www.");
+            if is_url {
+                let mut end = i;
+                while end < chars.len()
+                    && !chars[end].is_whitespace()
+                    && chars[end] != '<'
+                    && chars[end] != '>'
+                {
+                    end += 1;
+                }
+                // Trailing sentence punctuation is not part of the URL.
+                let mut trimmed = end;
+                while trimmed > i && matches!(chars[trimmed - 1], '.' | ',' | ';' | ':' | '!' | '?')
+                {
+                    trimmed -= 1;
+                }
+                if trimmed > i && chars[trimmed - 1] == ')' && !slice(i, trimmed).contains('(') {
+                    trimmed -= 1;
+                }
+                let url = slice(i, trimmed);
+                let href = if url.starts_with("www.") {
+                    format!("https://{url}")
+                } else {
+                    url.clone()
+                };
+                flush(&mut spans, &mut buf);
+                spans.push(Span {
+                    text: url,
+                    link: Some(href),
+                    ..Span::default()
+                });
+                i = trimmed;
+                continue;
+            }
+        }
         // `code`
         if c == '`' {
             if let Some(end) = find(i + 1, &['`']) {
@@ -190,9 +315,10 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
                 if chars.get(close + 1) == Some(&'(') {
                     if let Some(end) = find(close + 2, &[')']) {
                         flush(&mut spans, &mut buf);
+                        let (href, _title) = split_link_target(&slice(close + 2, end));
                         spans.push(Span {
                             text: slice(i + 1, close),
-                            link: Some(slice(close + 2, end)),
+                            link: Some(href),
                             ..Span::default()
                         });
                         i = end + 1;
@@ -209,6 +335,83 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
         spans.push(Span::plain(""));
     }
     spans
+}
+
+/// Split a link target `url "title"` / `url 'title'` / `<url>`.
+pub fn split_link_target(raw: &str) -> (String, Option<String>) {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('<') {
+        if let Some((url, tail)) = rest.split_once('>') {
+            let title = tail.trim().trim_matches(['"', '\'']).to_string();
+            return (url.to_string(), (!title.is_empty()).then_some(title));
+        }
+    }
+    match raw.split_once(char::is_whitespace) {
+        Some((url, tail)) => {
+            let title = tail.trim().trim_matches(['"', '\'']).to_string();
+            (url.to_string(), (!title.is_empty()).then_some(title))
+        }
+        None => (raw.to_string(), None),
+    }
+}
+
+/// Split a table row on unescaped `|`, dropping the optional
+/// leading/trailing pipes. `\|` inside a cell stays a literal pipe.
+fn split_table_row(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '|' => {
+                cells.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur.trim().to_string());
+    if cells.first().is_some_and(|c| c.is_empty()) {
+        cells.remove(0);
+    }
+    if cells.last().is_some_and(|c| c.is_empty()) {
+        cells.pop();
+    }
+    cells
+}
+
+/// A GFM separator row: cells of `-`, `:`, spaces only, each with
+/// at least one dash. Returns alignments, or `None`.
+fn table_aligns(line: &str) -> Option<Vec<Align>> {
+    if !line.contains('-') || !line.contains('|') && !line.trim().starts_with(':') {
+        // Single-column tables need a pipe or colon to not clash
+        // with setext headings / rules.
+        if !line.contains('|') {
+            return None;
+        }
+    }
+    let cells = split_table_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::new();
+    for cell in &cells {
+        let c = cell.trim();
+        if c.is_empty() || !c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')) || !c.contains('-') {
+            return None;
+        }
+        aligns.push(match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            (true, false) => Align::Left,
+            (false, false) => Align::None,
+        });
+    }
+    Some(aligns)
 }
 
 fn indent_depth(line: &str) -> (usize, &str) {
@@ -268,6 +471,64 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
                 text: code.join("\n"),
             });
             continue;
+        }
+        // Setext heading: paragraph text underlined with === / ---.
+        if !paragraph.is_empty()
+            && trimmed.len() >= 1
+            && (trimmed.chars().all(|c| c == '=')
+                || (trimmed.len() >= 2 && trimmed.chars().all(|c| c == '-')))
+        {
+            let level = if trimmed.starts_with('=') { 1 } else { 2 };
+            let text = paragraph.join(" ");
+            paragraph.clear();
+            blocks.push(Block::Heading {
+                level,
+                spans: parse_inline(text.trim()),
+            });
+            continue;
+        }
+        // GFM table: header row, separator row, then body rows.
+        if trimmed.contains('|') {
+            if let Some(aligns) = lines.peek().and_then(|next| table_aligns(next.trim())) {
+                let header_cells = split_table_row(trimmed);
+                if header_cells.len() == aligns.len() {
+                    flush_para!();
+                    lines.next(); // separator
+                    let width = header_cells.len();
+                    let header: Vec<Vec<Span>> =
+                        header_cells.iter().map(|c| parse_inline(c)).collect();
+                    let mut rows: Vec<Vec<Vec<Span>>> = Vec::new();
+                    while let Some(next) = lines.peek() {
+                        let row_line = next.trim();
+                        if row_line.is_empty() || !row_line.contains('|') {
+                            break;
+                        }
+                        let mut cells = split_table_row(row_line);
+                        cells.resize(width, String::new());
+                        cells.truncate(width);
+                        rows.push(cells.iter().map(|c| parse_inline(c)).collect());
+                        lines.next();
+                    }
+                    blocks.push(Block::Table {
+                        header,
+                        aligns,
+                        rows,
+                    });
+                    continue;
+                }
+            }
+        }
+        // Standalone image line: ![alt](src "title")
+        if trimmed.starts_with("![") && trimmed.ends_with(')') {
+            if let Some(close) = trimmed.find("](") {
+                let alt = trimmed[2..close].to_string();
+                let (src, title) = split_link_target(&trimmed[close + 2..trimmed.len() - 1]);
+                if !src.is_empty() {
+                    flush_para!();
+                    blocks.push(Block::Image { alt, src, title });
+                    continue;
+                }
+            }
         }
         // Heading.
         let hashes = trimmed.chars().take_while(|&c| c == '#').count();
@@ -426,7 +687,12 @@ pub fn word_count(src: &str) -> usize {
 pub fn excerpt(src: &str, max_chars: usize) -> String {
     let text = parse_markdown(src)
         .iter()
-        .filter(|b| !matches!(b, Block::Heading { .. } | Block::Rule))
+        .filter(|b| {
+            !matches!(
+                b,
+                Block::Heading { .. } | Block::Rule | Block::Table { .. } | Block::Image { .. }
+            )
+        })
         .map(|b| b.plain_text())
         .find(|t| !t.trim().is_empty())
         .unwrap_or_default();
@@ -543,5 +809,86 @@ mod tests {
         assert_eq!(excerpt(src, 100), "First real paragraph here.");
         assert!(excerpt(src, 10).ends_with('…'));
         assert_eq!(word_count(src), 6); // Head First real paragraph here. item
+    }
+    #[test]
+    fn gfm_table_with_alignments_and_ragged_rows() {
+        let src = "Intro\n\n| App | State | Count |\n|:---|:---:|---:|\n| Calendar | **live** | 3 |\n| Notes | draft |\n| PDF | live | 5 | extra |\n\nAfter\n";
+        let blocks = parse_markdown(src);
+        let table = blocks
+            .iter()
+            .find(|b| matches!(b, Block::Table { .. }))
+            .expect("table parsed");
+        match table {
+            Block::Table {
+                header,
+                aligns,
+                rows,
+            } => {
+                assert_eq!(header.len(), 3);
+                assert_eq!(*aligns, vec![Align::Left, Align::Center, Align::Right]);
+                assert_eq!(rows.len(), 3);
+                assert!(rows[0][1][0].bold, "inline markup inside cells");
+                assert_eq!(rows[1].len(), 3, "ragged row padded");
+                assert_eq!(rows[2].len(), 3, "extra cells truncated");
+            }
+            _ => unreachable!(),
+        }
+        assert!(plain_text(src).contains("Calendar | live | 3"));
+        // A pipe line without a separator row is just a paragraph.
+        let blocks = parse_markdown("a | b\nnot a separator\n");
+        assert!(matches!(blocks[0], Block::Paragraph { .. }));
+        // Escaped pipe stays in the cell.
+        let blocks = parse_markdown("| a \\| b | c |\n|---|---|\n| 1 | 2 |\n");
+        match &blocks[0] {
+            Block::Table { header, .. } => {
+                assert_eq!(header[0][0].text, "a | b");
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn images_autolinks_escapes_setext() {
+        let blocks = parse_markdown(
+            "Title Here\n==========\n\n![diagram](attachments/flow.png \"Flow\")\n\nSee https://example.com/docs, or www.example.com and <mailto:hi@example.com>. Inline ![icon](i.png) here. \\*not italic\\*\n",
+        );
+        assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
+        match &blocks[1] {
+            Block::Image { alt, src, title } => {
+                assert_eq!(alt, "diagram");
+                assert_eq!(src, "attachments/flow.png");
+                assert_eq!(title.as_deref(), Some("Flow"));
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+        let spans = match &blocks[2] {
+            Block::Paragraph { spans } => spans,
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        let link = |t: &str| {
+            spans
+                .iter()
+                .find(|s| s.text == t)
+                .unwrap_or_else(|| panic!("span {t:?} in {spans:?}"))
+                .clone()
+        };
+        assert_eq!(
+            link("https://example.com/docs").link.as_deref(),
+            Some("https://example.com/docs"),
+            "trailing comma excluded"
+        );
+        assert_eq!(
+            link("www.example.com").link.as_deref(),
+            Some("https://www.example.com")
+        );
+        assert!(link("icon").image);
+        assert_eq!(link("icon").link.as_deref(), Some("i.png"));
+        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(joined.contains("*not italic*"), "escapes literal: {joined}");
+        assert!(!spans.iter().any(|s| s.italic));
+        // Setext level 2 vs thematic rule after blank line.
+        let blocks = parse_markdown("Sub\n---\n\n---\n");
+        assert!(matches!(blocks[0], Block::Heading { level: 2, .. }));
+        assert_eq!(blocks[1], Block::Rule);
     }
 }

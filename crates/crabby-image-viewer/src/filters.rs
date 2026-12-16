@@ -1,0 +1,652 @@
+//! Filter pipeline and export resizing for Crabby Image Viewer.
+//!
+//! [`crate::edit::EditStack`] covers crop/rotate/adjustments
+//! non-destructively. This module adds the spatial half of an editor:
+//!
+//! - **Convolution filters**: Gaussian blur (separable, any sigma),
+//!   unsharp-mask sharpen, Sobel edge detect, emboss, 3x3 median
+//!   (noise reduction that keeps edges), pixelate, posterize, invert.
+//! - **Resampling**: nearest, bilinear, Catmull-Rom bicubic, and
+//!   area-average (the right choice for big downscales), plus
+//!   aspect-preserving fit dimensions.
+//! - **Export composition**: [`render_export`] runs edit stack ->
+//!   filter -> resize-to-fit -> encode, so an export at "max 2048px"
+//!   is one call and previews/exports share the same pixels.
+//!
+//! All functions are pure over [`Image`] (ARGB u32 pixels) and never
+//! mutate the source. Alpha is filtered/resampled like any channel
+//! except posterize/invert, which keep alpha untouched.
+//!
+//! Honest limits: filters are single-pass CPU, no GPU; bicubic can
+//! overshoot (clamped); area-average is box sampling, not Lanczos.
+
+use render::Image;
+
+use crate::edit::{EditStack, ExportFormat};
+
+/// A spatial/point filter. Parameters are clamped on apply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Filter {
+    None,
+    /// Separable Gaussian, sigma in pixels (0.3..=32).
+    GaussianBlur {
+        sigma: f32,
+    },
+    /// Unsharp mask: out = in + amount * (in - blur(in, sigma)).
+    Sharpen {
+        amount: f32,
+        sigma: f32,
+    },
+    /// Sobel gradient magnitude, grayscale.
+    EdgeDetect,
+    /// Directional emboss (light from top-left), grayscale +128.
+    Emboss,
+    /// 3x3 per-channel median (salt-and-pepper removal).
+    Median3,
+    /// Mosaic blocks of `block` pixels (2..=256), area-averaged.
+    Pixelate {
+        block: u32,
+    },
+    /// Quantize each channel to `levels` steps (2..=32).
+    Posterize {
+        levels: u32,
+    },
+    Invert,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::None => "None",
+            Filter::GaussianBlur { .. } => "Gaussian Blur",
+            Filter::Sharpen { .. } => "Sharpen",
+            Filter::EdgeDetect => "Edge Detect",
+            Filter::Emboss => "Emboss",
+            Filter::Median3 => "Median (denoise)",
+            Filter::Pixelate { .. } => "Pixelate",
+            Filter::Posterize { .. } => "Posterize",
+            Filter::Invert => "Invert",
+        }
+    }
+    pub fn is_none(&self) -> bool {
+        matches!(self, Filter::None)
+    }
+}
+
+fn channels(px: u32) -> [f32; 4] {
+    [
+        ((px >> 24) & 0xff) as f32,
+        ((px >> 16) & 0xff) as f32,
+        ((px >> 8) & 0xff) as f32,
+        (px & 0xff) as f32,
+    ]
+}
+
+fn pack(c: [f32; 4]) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 255.0).round() as u32) & 0xff;
+    (q(c[0]) << 24) | (q(c[1]) << 16) | (q(c[2]) << 8) | q(c[3])
+}
+
+fn clamp_xy(img: &Image, x: i32, y: i32) -> u32 {
+    let cx = x.clamp(0, img.width.saturating_sub(1) as i32) as u32;
+    let cy = y.clamp(0, img.height.saturating_sub(1) as i32) as u32;
+    img.pixel(cx, cy)
+}
+
+/// 3x3 convolution with edge-clamped sampling. `divisor` 0 = sum of
+/// kernel (or 1 when the sum is 0, e.g. edge kernels).
+pub fn convolve3(img: &Image, kernel: [[f32; 3]; 3], divisor: f32, bias: f32) -> Image {
+    if img.width == 0 || img.height == 0 {
+        return Image::new(0, 0, Vec::new());
+    }
+    let sum: f32 = kernel.iter().flatten().sum();
+    let div = if divisor != 0.0 {
+        divisor
+    } else if sum != 0.0 {
+        sum
+    } else {
+        1.0
+    };
+    let mut out = Vec::with_capacity(img.pixels.len());
+    for y in 0..img.height as i32 {
+        for x in 0..img.width as i32 {
+            let mut acc = [bias; 4];
+            // Alpha is preserved, not convolved: zero-sum kernels
+            // (emboss/edge) would otherwise erase it.
+            acc[0] = ((img.pixel(x as u32, y as u32) >> 24) & 0xff) as f32;
+            for ky in -1..=1i32 {
+                for kx in -1..=1i32 {
+                    let w = kernel[(ky + 1) as usize][(kx + 1) as usize] / div;
+                    let c = channels(clamp_xy(img, x + kx, y + ky));
+                    for i in 1..4 {
+                        acc[i] += c[i] * w;
+                    }
+                }
+            }
+            out.push(pack(acc));
+        }
+    }
+    Image::new(img.width, img.height, out)
+}
+
+/// Separable Gaussian blur. Radius = ceil(3*sigma), weights
+/// normalized; two 1D passes (O(w*h*radius), not radius^2).
+pub fn gaussian_blur(img: &Image, sigma: f32) -> Image {
+    if img.width == 0 || img.height == 0 {
+        return Image::new(0, 0, Vec::new());
+    }
+    let sigma = sigma.clamp(0.3, 32.0);
+    let radius = ((sigma * 3.0).ceil() as i32).max(1);
+    let mut weights: Vec<f32> = (-radius..=radius)
+        .map(|i| (-(i as f32).powi(2) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let total: f32 = weights.iter().sum();
+    for w in &mut weights {
+        *w /= total;
+    }
+    let pass = |src: &Image, horizontal: bool| -> Image {
+        let mut out = Vec::with_capacity(src.pixels.len());
+        for y in 0..src.height as i32 {
+            for x in 0..src.width as i32 {
+                let mut acc = [0.0f32; 4];
+                for (i, w) in weights.iter().enumerate() {
+                    let d = i as i32 - radius;
+                    let px = if horizontal {
+                        clamp_xy(src, x + d, y)
+                    } else {
+                        clamp_xy(src, x, y + d)
+                    };
+                    let c = channels(px);
+                    for ch in 0..4 {
+                        acc[ch] += c[ch] * w;
+                    }
+                }
+                out.push(pack(acc));
+            }
+        }
+        Image::new(src.width, src.height, out)
+    };
+    pass(&pass(img, true), false)
+}
+
+fn luma(px: u32) -> f32 {
+    let c = channels(px);
+    0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3]
+}
+
+/// Apply a filter, returning a new image; the source is untouched.
+pub fn apply_filter(img: &Image, filter: Filter) -> Image {
+    if img.width == 0 || img.height == 0 {
+        return Image::new(0, 0, Vec::new());
+    }
+    match filter {
+        Filter::None => Image::new(img.width, img.height, img.pixels.clone()),
+        Filter::GaussianBlur { sigma } => gaussian_blur(img, sigma),
+        Filter::Sharpen { amount, sigma } => {
+            let amount = amount.clamp(0.0, 4.0);
+            let blurred = gaussian_blur(img, sigma);
+            let out = img
+                .pixels
+                .iter()
+                .zip(blurred.pixels.iter())
+                .map(|(orig, blur)| {
+                    let o = channels(*orig);
+                    let b = channels(*blur);
+                    pack([
+                        o[0],
+                        o[1] + amount * (o[1] - b[1]),
+                        o[2] + amount * (o[2] - b[2]),
+                        o[3] + amount * (o[3] - b[3]),
+                    ])
+                })
+                .collect();
+            Image::new(img.width, img.height, out)
+        }
+        Filter::EdgeDetect => {
+            let gx = [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]];
+            let gy = [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]];
+            let mut out = Vec::with_capacity(img.pixels.len());
+            for y in 0..img.height as i32 {
+                for x in 0..img.width as i32 {
+                    let (mut sx, mut sy) = (0.0f32, 0.0f32);
+                    for ky in -1..=1i32 {
+                        for kx in -1..=1i32 {
+                            let l = luma(clamp_xy(img, x + kx, y + ky));
+                            sx += l * gx[(ky + 1) as usize][(kx + 1) as usize];
+                            sy += l * gy[(ky + 1) as usize][(kx + 1) as usize];
+                        }
+                    }
+                    let mag = (sx * sx + sy * sy).sqrt().clamp(0.0, 255.0);
+                    let a = (img.pixel(x as u32, y as u32) >> 24) & 0xff;
+                    out.push(pack([a as f32, mag, mag, mag]));
+                }
+            }
+            Image::new(img.width, img.height, out)
+        }
+        Filter::Emboss => convolve3(
+            img,
+            [[-2.0, -1.0, 0.0], [-1.0, 0.0, 1.0], [0.0, 1.0, 2.0]],
+            1.0,
+            128.0,
+        ),
+        Filter::Median3 => {
+            let mut out = Vec::with_capacity(img.pixels.len());
+            for y in 0..img.height as i32 {
+                for x in 0..img.width as i32 {
+                    let mut per_channel: [[u8; 9]; 4] = [[0; 9]; 4];
+                    let mut n = 0;
+                    for ky in -1..=1i32 {
+                        for kx in -1..=1i32 {
+                            let px = clamp_xy(img, x + kx, y + ky);
+                            for ch in 0..4 {
+                                per_channel[ch][n] = ((px >> (24 - 8 * ch)) & 0xff) as u8;
+                            }
+                            n += 1;
+                        }
+                    }
+                    let mut c = [0.0f32; 4];
+                    for ch in 0..4 {
+                        per_channel[ch].sort_unstable();
+                        c[ch] = per_channel[ch][4] as f32;
+                    }
+                    out.push(pack(c));
+                }
+            }
+            Image::new(img.width, img.height, out)
+        }
+        Filter::Pixelate { block } => {
+            let block = block.clamp(2, 256);
+            let mut out = vec![0u32; img.pixels.len()];
+            let mut by = 0;
+            while by < img.height {
+                let mut bx = 0;
+                while bx < img.width {
+                    let (x1, y1) = ((bx + block).min(img.width), (by + block).min(img.height));
+                    let mut acc = [0.0f32; 4];
+                    let mut n = 0.0f32;
+                    for y in by..y1 {
+                        for x in bx..x1 {
+                            let c = channels(img.pixel(x, y));
+                            for ch in 0..4 {
+                                acc[ch] += c[ch];
+                            }
+                            n += 1.0;
+                        }
+                    }
+                    let avg = pack([acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n]);
+                    for y in by..y1 {
+                        for x in bx..x1 {
+                            out[(y * img.width + x) as usize] = avg;
+                        }
+                    }
+                    bx += block;
+                }
+                by += block;
+            }
+            Image::new(img.width, img.height, out)
+        }
+        Filter::Posterize { levels } => {
+            let levels = levels.clamp(2, 32) as f32;
+            let q = |v: f32| (v / 255.0 * (levels - 1.0)).round() / (levels - 1.0) * 255.0;
+            let out = img
+                .pixels
+                .iter()
+                .map(|px| {
+                    let c = channels(*px);
+                    pack([c[0], q(c[1]), q(c[2]), q(c[3])])
+                })
+                .collect();
+            Image::new(img.width, img.height, out)
+        }
+        Filter::Invert => {
+            let out = img
+                .pixels
+                .iter()
+                .map(|px| (px & 0xff00_0000) | (!px & 0x00ff_ffff))
+                .collect();
+            Image::new(img.width, img.height, out)
+        }
+    }
+}
+
+/// Resampling algorithm for [`resize_image`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resample {
+    Nearest,
+    Bilinear,
+    /// Catmull-Rom bicubic: sharper than bilinear, slight ringing.
+    Bicubic,
+    /// Box area average: correct for large downscales, soft upscale.
+    AreaAverage,
+}
+
+impl Resample {
+    pub fn label(self) -> &'static str {
+        match self {
+            Resample::Nearest => "Nearest",
+            Resample::Bilinear => "Bilinear",
+            Resample::Bicubic => "Bicubic",
+            Resample::AreaAverage => "Area Average",
+        }
+    }
+}
+
+/// Aspect-preserving dimensions fitting `w`x`h` inside
+/// `max_w`x`max_h`. Never upscales unless `allow_upscale`.
+pub fn fit_dims(w: u32, h: u32, max_w: u32, max_h: u32, allow_upscale: bool) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    let mut scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+    if !allow_upscale {
+        scale = scale.min(1.0);
+    }
+    (
+        ((w as f32 * scale).round() as u32).clamp(1, max_w),
+        ((h as f32 * scale).round() as u32).clamp(1, max_h),
+    )
+}
+
+fn catmull_rom(t: f32) -> f32 {
+    let t = t.abs();
+    if t <= 1.0 {
+        1.5 * t.powi(3) - 2.5 * t.powi(2) + 1.0
+    } else if t < 2.0 {
+        -0.5 * t.powi(3) + 2.5 * t.powi(2) - 4.0 * t + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Resize to exact dimensions with the chosen resampler.
+/// Same-size resize returns an exact copy for every algorithm.
+pub fn resize_image(img: &Image, width: u32, height: u32, how: Resample) -> Image {
+    if img.width == 0 || img.height == 0 || width == 0 || height == 0 {
+        return Image::new(0, 0, Vec::new());
+    }
+    if width == img.width && height == img.height {
+        return Image::new(width, height, img.pixels.clone());
+    }
+    let sx = img.width as f32 / width as f32;
+    let sy = img.height as f32 / height as f32;
+    let mut out = Vec::with_capacity((width * height) as usize);
+    for dy in 0..height {
+        for dx in 0..width {
+            let px = match how {
+                Resample::Nearest => {
+                    let x = (((dx as f32 + 0.5) * sx) as u32).min(img.width - 1);
+                    let y = (((dy as f32 + 0.5) * sy) as u32).min(img.height - 1);
+                    img.pixel(x, y)
+                }
+                Resample::Bilinear => {
+                    let fx = (dx as f32 + 0.5) * sx - 0.5;
+                    let fy = (dy as f32 + 0.5) * sy - 0.5;
+                    let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+                    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                    let mut acc = [0.0f32; 4];
+                    for (ox, oy, w) in [
+                        (0, 0, (1.0 - tx) * (1.0 - ty)),
+                        (1, 0, tx * (1.0 - ty)),
+                        (0, 1, (1.0 - tx) * ty),
+                        (1, 1, tx * ty),
+                    ] {
+                        let c = channels(clamp_xy(img, x0 + ox, y0 + oy));
+                        for ch in 0..4 {
+                            acc[ch] += c[ch] * w;
+                        }
+                    }
+                    pack(acc)
+                }
+                Resample::Bicubic => {
+                    let fx = (dx as f32 + 0.5) * sx - 0.5;
+                    let fy = (dy as f32 + 0.5) * sy - 0.5;
+                    let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+                    let mut acc = [0.0f32; 4];
+                    for oy in -1..=2i32 {
+                        for ox in -1..=2i32 {
+                            let w = catmull_rom(fx - (x0 + ox) as f32)
+                                * catmull_rom(fy - (y0 + oy) as f32);
+                            let c = channels(clamp_xy(img, x0 + ox, y0 + oy));
+                            for ch in 0..4 {
+                                acc[ch] += c[ch] * w;
+                            }
+                        }
+                    }
+                    pack(acc)
+                }
+                Resample::AreaAverage => {
+                    // Source box covered by this destination pixel,
+                    // weighted by fractional coverage at the edges.
+                    let (fx0, fx1) = (dx as f32 * sx, (dx as f32 + 1.0) * sx);
+                    let (fy0, fy1) = (dy as f32 * sy, (dy as f32 + 1.0) * sy);
+                    let mut acc = [0.0f32; 4];
+                    let mut total = 0.0f32;
+                    let mut y = fy0.floor() as i32;
+                    while (y as f32) < fy1 {
+                        let wy = ((y as f32 + 1.0).min(fy1) - (y as f32).max(fy0)).max(0.0);
+                        let mut x = fx0.floor() as i32;
+                        while (x as f32) < fx1 {
+                            let wx = ((x as f32 + 1.0).min(fx1) - (x as f32).max(fx0)).max(0.0);
+                            let w = wx * wy;
+                            if w > 0.0 {
+                                let c = channels(clamp_xy(img, x, y));
+                                for ch in 0..4 {
+                                    acc[ch] += c[ch] * w;
+                                }
+                                total += w;
+                            }
+                            x += 1;
+                        }
+                        y += 1;
+                    }
+                    if total > 0.0 {
+                        for ch in 0..4 {
+                            acc[ch] /= total;
+                        }
+                    }
+                    pack(acc)
+                }
+            };
+            out.push(px);
+        }
+    }
+    Image::new(width, height, out)
+}
+
+/// Full export pipeline: non-destructive edit stack, then filter,
+/// then resize to fit `max_dim` on the long edge (never upscaling),
+/// then encode. `max_dim` 0 = keep full size. Returns encoded bytes
+/// plus the exported dimensions so callers can report honestly.
+pub fn render_export(
+    stack: &EditStack,
+    src: &Image,
+    filter: Filter,
+    max_dim: u32,
+    resample: Resample,
+    format: ExportFormat,
+) -> (Vec<u8>, u32, u32) {
+    let edited = stack.render(src);
+    let filtered = apply_filter(&edited, filter);
+    let resized = if max_dim > 0 && (filtered.width > max_dim || filtered.height > max_dim) {
+        let (w, h) = fit_dims(filtered.width, filtered.height, max_dim, max_dim, false);
+        resize_image(&filtered, w, h, resample)
+    } else {
+        filtered
+    };
+    let (w, h) = (resized.width, resized.height);
+    (format.encode(&resized), w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(w: u32, h: u32, px: Vec<u32>) -> Image {
+        Image::new(w, h, px)
+    }
+    const BLACK: u32 = 0xff00_0000;
+    const WHITE: u32 = 0xffff_ffff;
+
+    #[test]
+    fn blur_spreads_impulse_and_preserves_flat() {
+        let flat = img(9, 9, vec![0xff80_4020; 81]);
+        assert!(apply_filter(&flat, Filter::GaussianBlur { sigma: 2.0 })
+            .pixels
+            .iter()
+            .all(|p| *p == 0xff80_4020));
+        let mut px = vec![BLACK; 81];
+        px[40] = WHITE;
+        let blurred = apply_filter(&img(9, 9, px), Filter::GaussianBlur { sigma: 1.0 });
+        let center = blurred.pixel(4, 4) & 0xff;
+        let neighbor = blurred.pixel(5, 4) & 0xff;
+        let corner = blurred.pixel(0, 0) & 0xff;
+        assert!(
+            center > neighbor && neighbor > corner,
+            "{center} {neighbor} {corner}"
+        );
+        assert!(center < 255 && corner < 5);
+    }
+
+    #[test]
+    fn sharpen_increases_edge_contrast() {
+        // Vertical step edge: dark left, bright right.
+        let mut px = Vec::new();
+        for _y in 0..9 {
+            for x in 0..9 {
+                px.push(if x < 4 { 0xff40_4040 } else { 0xffc0_c0c0 });
+            }
+        }
+        let src = img(9, 9, px);
+        let sharp = apply_filter(
+            &src,
+            Filter::Sharpen {
+                amount: 1.5,
+                sigma: 1.0,
+            },
+        );
+        // Just left of the edge gets darker, just right gets brighter.
+        assert!(sharp.pixel(3, 4) & 0xff < 0x40);
+        assert!(sharp.pixel(4, 4) & 0xff > 0xc0);
+        // Flat area unchanged.
+        assert_eq!(sharp.pixel(0, 4), 0xff40_4040);
+    }
+
+    #[test]
+    fn edge_detect_and_median_and_posterize() {
+        let mut px = Vec::new();
+        for _y in 0..9 {
+            for x in 0..9 {
+                px.push(if x < 4 { BLACK } else { WHITE });
+            }
+        }
+        let edges = apply_filter(&img(9, 9, px), Filter::EdgeDetect);
+        assert!(edges.pixel(4, 4) & 0xff > 200, "edge strong");
+        assert!(edges.pixel(0, 4) & 0xff < 10, "flat is dark");
+
+        // Median removes a single salt pixel, keeps the field.
+        let mut noisy = vec![0xff40_4040; 25];
+        noisy[12] = WHITE;
+        let med = apply_filter(&img(5, 5, noisy), Filter::Median3);
+        assert_eq!(med.pixel(2, 2), 0xff40_4040);
+
+        // Posterize to 2 levels: only 0 or 255 per channel.
+        let grad = img(
+            4,
+            1,
+            vec![0xff10_8040, 0xff90_30c0, 0xff00_ff7f, 0xff7e_7e7e],
+        );
+        let post = apply_filter(&grad, Filter::Posterize { levels: 2 });
+        for p in &post.pixels {
+            for sh in [16, 8, 0] {
+                assert!(matches!((p >> sh) & 0xff, 0 | 255), "{p:#x}");
+            }
+        }
+        assert_eq!(apply_filter(&grad, Filter::Invert).pixel(2, 0), 0xffff_0080);
+    }
+
+    #[test]
+    fn pixelate_averages_blocks() {
+        // 4x4, left half black right half white, block 4 -> one gray.
+        let mut px = Vec::new();
+        for _y in 0..4 {
+            px.extend([BLACK, BLACK, WHITE, WHITE]);
+        }
+        let out = apply_filter(&img(4, 4, px), Filter::Pixelate { block: 4 });
+        assert!(out.pixels.iter().all(|p| (p & 0xff).abs_diff(128) <= 1));
+        // Emboss of a flat field is mid-gray.
+        let flat = img(5, 5, vec![0xff60_6060; 25]);
+        let emb = apply_filter(&flat, Filter::Emboss);
+        assert!((emb.pixel(2, 2) & 0xff).abs_diff(128) <= 2);
+        assert_eq!(emb.pixel(2, 2) >> 24, 0xff, "alpha preserved");
+    }
+
+    #[test]
+    fn resize_algorithms_and_fit_dims() {
+        assert_eq!(fit_dims(4000, 3000, 2048, 2048, false), (2048, 1536));
+        assert_eq!(fit_dims(800, 600, 2048, 2048, false), (800, 600));
+        assert_eq!(fit_dims(800, 600, 1600, 1600, true), (1600, 1200));
+        assert_eq!(fit_dims(0, 600, 100, 100, false), (0, 0));
+
+        // 2x2 -> 1x1 area average is the mean; nearest picks a corner.
+        let src = img(2, 2, vec![BLACK, WHITE, WHITE, BLACK]);
+        let avg = resize_image(&src, 1, 1, Resample::AreaAverage);
+        assert!((avg.pixel(0, 0) & 0xff).abs_diff(128) <= 1);
+        // Same-size is identity for every algorithm.
+        for how in [
+            Resample::Nearest,
+            Resample::Bilinear,
+            Resample::Bicubic,
+            Resample::AreaAverage,
+        ] {
+            assert_eq!(resize_image(&src, 2, 2, how).pixels, src.pixels);
+        }
+        // Bilinear/bicubic upscale of a gradient stays monotonic.
+        let grad = img(4, 1, vec![BLACK, 0xff55_5555, 0xffaa_aaaa, WHITE]);
+        for how in [Resample::Bilinear, Resample::Bicubic] {
+            let up = resize_image(&grad, 16, 1, how);
+            let vals: Vec<u32> = up.pixels.iter().map(|p| p & 0xff).collect();
+            assert!(
+                vals.windows(2).all(|w| w[1] + 2 >= w[0]),
+                "{how:?} {vals:?}"
+            );
+            assert!(vals[0] < 40 && vals[15] > 215);
+        }
+        // Downscale keeps dimensions exact.
+        let big = img(64, 48, vec![0xff30_6090; 64 * 48]);
+        let small = resize_image(&big, 16, 12, Resample::AreaAverage);
+        assert_eq!((small.width, small.height), (16, 12));
+        assert!(small.pixels.iter().all(|p| *p == 0xff30_6090));
+    }
+
+    #[test]
+    fn export_pipeline_composes_stack_filter_resize() {
+        let src = crate::synthetic_photo(1, 200, 100);
+        let mut stack = EditStack::default();
+        stack.quarter_turns = 1; // now 100x200
+        let (bytes, w, h) = render_export(
+            &stack,
+            &src,
+            Filter::Sharpen {
+                amount: 0.8,
+                sigma: 1.0,
+            },
+            50,
+            Resample::AreaAverage,
+            ExportFormat::Ppm,
+        );
+        assert_eq!((w, h), (25, 50));
+        assert!(bytes.starts_with(b"P6"), "PPM magic");
+        // Source untouched by the whole pipeline.
+        assert_eq!((src.width, src.height), (200, 100));
+        // max_dim 0 keeps full edited size.
+        let (_b, w2, h2) = render_export(
+            &EditStack::default(),
+            &src,
+            Filter::None,
+            0,
+            Resample::Bilinear,
+            ExportFormat::Bmp,
+        );
+        assert_eq!((w2, h2), (200, 100));
+    }
+}

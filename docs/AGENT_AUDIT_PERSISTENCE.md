@@ -147,8 +147,9 @@ is anchored by the next segment's rotation entry).
   trail (e.g. `--root-rw $HOME` with the default per-user audit
   file) refuses startup instead of handing the agent its own
   audit log through `files.*`. A sink failure is sticky
-  (`Registry::audit_sink_error`) and gates `call`/`undo` (reading
-  `bus.audit` still works). Same in-memory ring.
+  (`Registry::audit_sink_error`) and gates `call`/`undo` (a granted `bus.audit` read of
+  the in-memory ring still works; it is a sensitive,
+  own-entries-only read, never a zero-grant one). Same in-memory ring.
 - MCP host (`crabby-agent-mcp`): persistent by default at the
   per-user location (`$XDG_DATA_HOME/crabby-agent/audit.jsonl`,
   `~/.local/share/crabby-agent/audit.jsonl`,

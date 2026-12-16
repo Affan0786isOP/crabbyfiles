@@ -1,11 +1,22 @@
 # Crabby Linux installer, persistence enable, first-boot wizard
 
-Status: **prototype, dry-run only** (2026-12-16, branch
-`feat/distro-installer-prototype`). Nothing here installs,
-partitions, formats or writes a disk. Demo disks and requirement
-values are labelled as demo data in the UI. Gates before any real
-install are at the bottom; until they pass, `execute_real`
-refuses in code, not just in prose.
+Status: **prototype, dry-run only** (2026-12-16). Nothing here
+installs, partitions, formats or writes a disk. Demo disks and
+requirement values are labelled as demo data in the UI. Gates
+before any real install are at the bottom; until they pass,
+`execute_real` refuses in code, not just in prose.
+
+<!-- current-state:start -->
+Current state: the catalog (`packaging/suite-apps.tsv`) holds
+40 binaries including `crabby-installer`; the persistence
+three-boot QEMU harness
+(`packaging/distro/qemu-persistence-test.sh`) is implemented
+with validator-tested guest probe and fixture image, but a
+green run against a built ISO, the LUKS variant and real-USB
+proof are still owed. This block and the counts below are
+checked against the tree by
+`packaging/distro/check-doc-drift.py`.
+<!-- current-state:end -->
 
 ## Why not Calamares itself
 
@@ -72,7 +83,8 @@ Catalog: `packaging/suite-apps.tsv` row `installer`
 (tools, NoDisplay, like the agent tools) so every installer and
 the ISO ship it; the live session adds a visible
 "Install Crabby Linux (prototype)" entry
-(`crabby-installer-live.desktop`). Suite count 36 → 37.
+(`crabby-installer-live.desktop`). The catalog currently holds
+40 binaries in total.
 
 ## Generated config bundle and deep validation (overnight6)
 
@@ -196,10 +208,14 @@ Light/Dark/Glass for partitions and Light for every step:
   persistence defaults/conf checker/typed confirmation/refusals,
   first-boot once-per-home/opt-out/settings generation.
 - `packaging/distro/validate-distro.sh` — catalog exact-set
-  (37), installer NoDisplay + live entry, first-boot
+  (40 binaries), installer NoDisplay + live entry, first-boot
   preference/fallback/once/opt-out, GRUB/isolinux persistent
-  entry idempotence and default-entry isolation, persistence
-  checker + setup refusal.
+  entry idempotence and default-entry isolation over the
+  checked-in menu fixtures, persistence checker over good/bad
+  fixtures + setup refusal, guest persistence probe
+  write/check/absent fixture, QEMU persistence harness
+  `--dry-run` image construction, and the doc-drift checker
+  (plus its self-test).
 - `packaging/check-suite-catalog.py`, `packaging/test-packaging.py`.
 
 ## Gates before a real install
@@ -210,8 +226,11 @@ Light/Dark/Glass for partitions and Light for every step:
    requirements from the actual machine.
 3. QEMU install test: install to a virtual disk from the ISO,
    boot the installed system, first-boot wizard runs once.
-4. Persistence QEMU two-boot + LUKS wrong-passphrase tests, then
-   real USB on real hardware (PERSISTENCE.md test plan).
+4. Persistence QEMU three-boot run green against a built ISO
+   (`qemu-persistence-test.sh`; harness implemented, run still
+   owed), then the LUKS wrong-passphrase variant (not
+   implemented; `--luks` refuses), then real USB on real
+   hardware (PERSISTENCE.md test plan).
 5. Real-hardware install (BIOS + UEFI), dual-boot alongside
    shrink against a real Windows partition, Secure Boot story.
 6. Update channel for the installed system (Debian + Crabby

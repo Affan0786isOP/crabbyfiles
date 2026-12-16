@@ -14,6 +14,12 @@
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
 //!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
+//!       Ctrl+Up/Down jump between shell-integration prompts ·
+//!       URLs/paths in output are underlined (link detection).
+//!       --import-profiles FILE prints profiles found in a Windows
+//!       Terminal settings.json / alacritty.toml / kitty.conf.
+//!       CRABBY_TERMINAL_SESSION=path restores tabs/panes from and
+//!       saves them to that file (layout + cwd, not processes).
 //!       Shift+PageUp/Down scrollback · wheel scrolls pane under cursor.
 //! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
 //! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
@@ -28,7 +34,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
+use crabby_terminal::links::find_links;
 use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
+use crabby_terminal::persistence::{SessionState, SplitState, TabState};
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
 use crabby_terminal::session::TabSession;
@@ -285,6 +293,59 @@ impl App {
             _ => self.tabs.active_mut(),
         }
     }
+    fn snapshot_state(&self) -> SessionState {
+        let mut state = SessionState::new(
+            self.tabs
+                .iter()
+                .map(|t| TabState {
+                    profile: t.kind,
+                    cwd: t.cwd.clone(),
+                    title: t.title(),
+                })
+                .collect(),
+            self.tabs.active_index(),
+        );
+        if let Some((layout, secondary)) = &self.split {
+            state.split = Some(SplitState {
+                layout: *layout,
+                secondary: TabState {
+                    profile: secondary.kind,
+                    cwd: secondary.cwd.clone(),
+                    title: secondary.title(),
+                },
+            });
+        }
+        state
+    }
+
+    /// Replace tabs/panes with a restored session (shells respawn
+    /// in their saved directories).
+    fn restore_state(&mut self, mut state: SessionState, cols: usize, rows: usize) {
+        state.repair_cwds(&self.cwd.clone());
+        self.tabs = TabSet::new();
+        for tab in &state.tabs {
+            let session = TabSession::spawn(
+                tab.profile,
+                resolve_current(tab.profile),
+                &tab.cwd,
+                cols,
+                rows,
+            );
+            self.tabs.push(session);
+        }
+        self.tabs.activate(state.active);
+        self.split = state.split.map(|split| {
+            let session = TabSession::spawn(
+                split.secondary.profile,
+                resolve_current(split.secondary.profile),
+                &split.secondary.cwd,
+                cols,
+                rows,
+            );
+            (split.layout, session)
+        });
+    }
+
     fn poll_all(&mut self, primary: (usize, usize), secondary: Option<(usize, usize)>) -> bool {
         let mut dirty = false;
         if self.find_open && self.find_tab != self.tabs.active_index() {
@@ -746,13 +807,34 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             12.0,
             Color::rgb(0xc9, 0xd6, 0xe6),
         );
+        let focused_tab = match &app.split {
+            Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => secondary,
+            _ => tab,
+        };
+        let exit_note = match focused_tab.shell.last_exit_code() {
+            Some(0) => " \u{b7} last exit 0".to_string(),
+            Some(code) => format!(" \u{b7} last exit {code}"),
+            None => String::new(),
+        };
+        let link_count: usize = (0..focused_tab.rows())
+            .filter_map(|row| focused_tab.visible_line(focused_tab.scroll_offset, row))
+            .map(|line| {
+                let text: String = line.iter().map(|c| c.ch).collect();
+                find_links(text.trim_end()).len()
+            })
+            .sum();
+        let link_note = if link_count > 0 {
+            format!(" \u{b7} {link_count} links")
+        } else {
+            String::new()
+        };
         let right = if app.split.is_some() {
             format!(
-                "{cols}\u{d7}{rows} \u{b7} Alt+arrows switch pane \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+X close pane"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} Alt+arrows switch pane \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+X close pane"
             )
         } else {
             format!(
-                "{cols}\u{d7}{rows} \u{b7} Ctrl+Shift+F find \u{b7} Alt+Shift+= split \u{b7} Ctrl+Shift+L theme"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} Ctrl+Shift+F find \u{b7} Alt+Shift+= split \u{b7} Ctrl+Shift+L theme"
             )
         };
         let rw = text.width(&right, 12.0);
@@ -885,6 +967,38 @@ fn draw_pane(
                     } else {
                         Color::rgba(0xf2, 0xc9, 0x4c, 110)
                     },
+                );
+            }
+        }
+        // Shell-integration gutter dot: green/red for finished
+        // commands, accent while running (only with OSC 133).
+        {
+            let abs_line = tab.top_line() + row;
+            if let Some(block) = tab
+                .shell
+                .blocks()
+                .iter()
+                .find(|b| b.prompt_line == abs_line)
+            {
+                let color = match block.succeeded() {
+                    Some(true) => Color::rgb(0x3f, 0xb9, 0x50),
+                    Some(false) => Color::rgb(0xf8, 0x51, 0x49),
+                    None => ACCENT,
+                };
+                p.circle(Point::new(rect.x() + 6.0, y + CELL_H / 2.0), 3.0, color);
+            }
+        }
+        // Link underlines (URLs, paths, e-mails).
+        {
+            let text_line: String = line.iter().map(|c| c.ch).collect();
+            for link in find_links(text_line.trim_end()) {
+                let lx = origin_x + link.col as f32 * cell_w;
+                if lx > rect.right() - 12.0 {
+                    continue;
+                }
+                p.fill_rect(
+                    Rect::new(lx, y + CELL_H - 2.5, link.len as f32 * cell_w, 1.4),
+                    Color::rgba(0x4c, 0xc2, 0xff, 190),
                 );
             }
         }
@@ -1086,12 +1200,71 @@ fn parse_args() -> (ProfileKind, PathBuf) {
     (profile, cwd)
 }
 
+fn import_profiles_cli(path: &str) -> i32 {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        eprintln!("cannot read {path}");
+        return 1;
+    };
+    let lower = path.to_ascii_lowercase();
+    let report = if lower.ends_with(".json") {
+        crabby_terminal::profile_import::import_windows_terminal(&content)
+    } else if lower.ends_with(".toml") {
+        crabby_terminal::profile_import::import_alacritty(&content)
+    } else {
+        crabby_terminal::profile_import::import_kitty(&content)
+    };
+    for p in &report.profiles {
+        println!(
+            "{} [{}]: {}{}",
+            p.name,
+            p.source,
+            p.command.join(" "),
+            p.cwd
+                .as_ref()
+                .map(|c| format!("  (cwd {c})"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(d) = &report.default_profile {
+        println!("default profile: {d}");
+    }
+    for skipped in &report.skipped {
+        println!("skipped: {skipped}");
+    }
+    println!(
+        "{} profile(s) importable, {} skipped",
+        report.profiles.len(),
+        report.skipped.len()
+    );
+    0
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--import-profiles") {
+        match raw_args.get(pos + 1) {
+            Some(path) => std::process::exit(import_profiles_cli(path)),
+            None => {
+                eprintln!("usage: crabby-terminal --import-profiles <settings.json|alacritty.toml|kitty.conf>");
+                std::process::exit(2);
+            }
+        }
+    }
     let (profile, cwd) = parse_args();
     let text = Text::load();
     let (w0, h0) = (1100u32, 700u32);
     let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32);
     let mut app = App::new(cwd, profile);
+    // Session restore (layout + cwd; shells respawn).
+    let session_path = std::env::var_os("CRABBY_TERMINAL_SESSION").map(PathBuf::from);
+    if let Some(path) = &session_path {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            match SessionState::parse(&text) {
+                Ok(state) => app.restore_state(state, cols, rows),
+                Err(e) => eprintln!("crabby-terminal: ignoring session file: {e}"),
+            }
+        }
+    }
     app.poll_all((cols, rows), None);
 
     if std::env::var_os("CRABBY_TERMINAL_DEMO").is_some() {
@@ -1165,6 +1338,16 @@ fn main() {
         }
     }
 
+    if std::env::var_os("CRABBY_TERMINAL_LINKS").is_some() {
+        // Screenshot QA: synthetic output with links + OSC 133
+        // marks (labelled demo data, fed through the real path).
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(
+                b"\x1b]7;file://host/home/roshan/dev\x07\x1b]133;A\x07$ cargo test\r\n\x1b]133;C\x07error at crates/app/src/main.rs:142:9: mismatched types\r\ndocs: https://crabbyfiles.com/docs and hello@crabbyfiles.com\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ echo fixed\r\n\x1b]133;C\x07fixed\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+            );
+        }
+        app.blink_on = true;
+    }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
@@ -1202,7 +1385,12 @@ fn main() {
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         let mut dirty = app.poll_all(primary, secondary);
         match window.next_event(Duration::from_millis(50)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                if let Some(path) = &session_path {
+                    let _ = std::fs::write(path, app.snapshot_state().serialize());
+                }
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -1329,6 +1517,22 @@ fn main() {
                         }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'x') => {
                             app.close_split();
+                        }
+                        Key::Up | Key::Down if modifiers.ctrl && !modifiers.shift => {
+                            if let Some(tab) = app.focused_mut() {
+                                let top = tab.top_line();
+                                let target = if key == Key::Up {
+                                    tab.shell
+                                        .prev_prompt(top + tab.rows())
+                                        .filter(|&p| p < top + tab.rows())
+                                        .or_else(|| tab.shell.prev_prompt(top + 1))
+                                } else {
+                                    tab.shell.next_prompt(top)
+                                };
+                                if let Some(line) = target {
+                                    tab.reveal_line(line);
+                                }
+                            }
                         }
                         Key::Left | Key::Right | Key::Up | Key::Down if modifiers.alt => {
                             if let Some((layout, _)) = &mut app.split {

@@ -146,6 +146,25 @@ pub struct NoteRevision {
     pub notebook_id: Option<Id>,
     pub tags: Vec<String>,
     pub saved_at: i64,
+    /// User-given name ("Before the rewrite"); labelled revisions
+    /// are the ones worth finding again in a long history.
+    pub label: Option<String>,
+    /// Pinned revisions are exempt from the per-note prune cap.
+    pub pinned: bool,
+}
+
+impl NoteRevision {
+    pub fn word_count(&self) -> usize {
+        markdown::word_count(&self.body)
+    }
+    /// History-list label: the user label when set, else a
+    /// generated summary.
+    pub fn display_label(&self) -> String {
+        match &self.label {
+            Some(l) if !l.trim().is_empty() => l.clone(),
+            _ => format!("{} words", self.word_count()),
+        }
+    }
 }
 
 /// Line-level difference between a revision body and the current
@@ -467,12 +486,15 @@ impl Store {
             notebook_id: note.notebook_id,
             tags: note.tags,
             saved_at: now,
+            label: None,
+            pinned: false,
         });
-        // Prune oldest beyond the cap for this note.
+        // Prune oldest *unpinned* beyond the cap for this note;
+        // pinned revisions are kept however old they are.
         let mut mine: Vec<Id> = self
             .revisions
             .iter()
-            .filter(|r| r.note_id == note_id)
+            .filter(|r| r.note_id == note_id && !r.pinned)
             .map(|r| r.id)
             .collect();
         if mine.len() > MAX_REVISIONS_PER_NOTE {
@@ -551,6 +573,68 @@ impl Store {
         let mut diff = diff_bodies(&revision.body, &note.body);
         diff.title_changed = revision.title != note.title;
         Some(diff)
+    }
+
+    /// Snapshot with a user label. If the current content is
+    /// identical to the newest revision, the label is applied to
+    /// that revision instead of minting a duplicate.
+    pub fn snapshot_labeled(&mut self, note_id: Id, label: &str, now: i64) -> Option<Id> {
+        let label = label.trim().to_string();
+        if label.is_empty() {
+            return self.snapshot_revision(note_id, now);
+        }
+        match self.snapshot_revision(note_id, now) {
+            Some(id) => {
+                if let Some(rev) = self.revisions.iter_mut().find(|r| r.id == id) {
+                    rev.label = Some(label);
+                }
+                Some(id)
+            }
+            None => {
+                // No-op snapshot: label the newest existing revision.
+                let latest_id = self
+                    .revisions
+                    .iter()
+                    .filter(|r| r.note_id == note_id)
+                    .max_by_key(|r| r.id)
+                    .map(|r| r.id)?;
+                if let Some(rev) = self.revisions.iter_mut().find(|r| r.id == latest_id) {
+                    rev.label = Some(label);
+                }
+                Some(latest_id)
+            }
+        }
+    }
+
+    /// Pin/unpin a revision (pinned = exempt from pruning).
+    pub fn set_revision_pinned(&mut self, revision_id: Id, pinned: bool) -> bool {
+        match self.revisions.iter_mut().find(|r| r.id == revision_id) {
+            Some(rev) => {
+                rev.pinned = pinned;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restore a revision as a *new* note, leaving the current
+    /// note untouched (the "branch this old draft" path).
+    pub fn restore_revision_as_new_note(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        now: i64,
+    ) -> Option<Id> {
+        let revision = self.revision(revision_id)?.clone();
+        if revision.note_id != note_id {
+            return None;
+        }
+        let title = format!("{} (restored)", revision.title);
+        let new_id = self.create_note(&title, &revision.body, revision.notebook_id, now);
+        if let Some(note) = self.note_mut(new_id) {
+            note.tags = revision.tags.clone();
+        }
+        Some(new_id)
     }
 
     pub fn set_notebook(&mut self, id: Id, notebook_id: Option<Id>, now: i64) -> bool {
@@ -787,7 +871,7 @@ pub fn demo_store(now: i64) -> Store {
     let welcome = s.create_note(
         "Welcome to Crabby Notes (demo)",
         "# Welcome to Crabby Notes\n\nThis is **demo data** so you can see the three-pane layout. \
-         Notes are plain *markdown* underneath, stored locally.\n\n## Try it\n\n- [x] Open a note from the list\n- [ ] Tick a checkbox in this note\n- [ ] Search for `markdown` in the search box\n- [ ] Pin, archive or trash a note from the toolbar\n\n> Your real notes never leave this machine unless you export them.\n\nSee [CrabbyFiles](https://crabbyfiles.com) for the rest of the suite.\n\nLinked notes: [[Weekend groceries (demo)]] and [[Release checklist (demo)]].\n",
+         Notes are plain *markdown* underneath, stored locally.\n\n## Try it\n\n- [x] Open a note from the list\n- [ ] Tick a checkbox in this note\n- [ ] Search for `markdown` in the search box\n- [ ] Pin, archive or trash a note from the toolbar\n\n| Surface | State |\n|:---|:---:|\n| Markdown tables | live |\n| Images and autolinks | live |\n\n> Your real notes never leave this machine unless you export them.\n\nSee [CrabbyFiles](https://crabbyfiles.com) for the rest of the suite.\n\nLinked notes: [[Weekend groceries (demo)]] and [[Release checklist (demo)]].\n",
         Some(personal),
         now - 3_600,
     );
@@ -1025,5 +1109,39 @@ mod tests {
         assert_eq!(human_size(812), "812 B");
         assert_eq!(human_size(34_816), "34 KB");
         assert_eq!(human_size(2_500_000), "2.4 MB");
+    }
+    #[test]
+    fn labeled_pinned_revisions_and_restore_as_new() {
+        let (mut s, _nb, a, _b) = seeded();
+        s.set_body(a, "draft one", 1_000);
+        let rev = s.snapshot_labeled(a, "First draft", 1_100).unwrap();
+        assert_eq!(
+            s.revision(rev).unwrap().label.as_deref(),
+            Some("First draft")
+        );
+        // Labelling identical content reuses the newest revision.
+        let again = s.snapshot_labeled(a, "First draft v2", 1_200).unwrap();
+        assert_eq!(again, rev);
+        assert_eq!(
+            s.revision(rev).unwrap().label.as_deref(),
+            Some("First draft v2")
+        );
+        assert!(s.set_revision_pinned(rev, true));
+        // Flood past the cap: pinned survives, unpinned prune.
+        for i in 0..(MAX_REVISIONS_PER_NOTE + 10) {
+            s.set_body(a, &format!("edit {i}"), 2_000 + i as i64 * 1_000);
+            s.snapshot_revision(a, 2_500 + i as i64 * 1_000);
+        }
+        assert!(s.revision(rev).is_some(), "pinned exempt from prune");
+        let unpinned = s.revisions_for(a).iter().filter(|r| !r.pinned).count();
+        assert!(unpinned <= MAX_REVISIONS_PER_NOTE);
+        // Restore as new note leaves the current note alone.
+        let current = s.note(a).unwrap().body.clone();
+        let restored = s.restore_revision_as_new_note(a, rev, 999_999).unwrap();
+        assert_eq!(s.note(restored).unwrap().body, "draft one");
+        assert!(s.note(restored).unwrap().title.contains("(restored)"));
+        assert_eq!(s.note(a).unwrap().body, current);
+        // Wrong-note revision is rejected.
+        assert!(s.restore_revision_as_new_note(restored, rev, 1).is_none());
     }
 }

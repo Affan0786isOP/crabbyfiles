@@ -350,6 +350,217 @@ pub fn compound_growth(
     balance
 }
 
+// ---------- deeper statistics ----------
+
+/// Shape of a distribution: Fisher skewness and excess
+/// kurtosis (population moments; 0/0 for a normal curve).
+/// `None` for empty, non-finite, or constant data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub skewness: f64,
+    pub excess_kurtosis: f64,
+    /// Coefficient of variation (stdev / |mean|); None if mean 0.
+    pub coefficient_of_variation: Option<f64>,
+}
+
+pub fn shape(values: &[f64]) -> Option<Shape> {
+    let s = summarize(values)?;
+    if s.stdev_population == 0.0 {
+        return None;
+    }
+    let n = values.len() as f64;
+    let m3: f64 = values.iter().map(|v| (v - s.mean).powi(3)).sum::<f64>() / n;
+    let m4: f64 = values.iter().map(|v| (v - s.mean).powi(4)).sum::<f64>() / n;
+    let sd = s.stdev_population;
+    Some(Shape {
+        skewness: m3 / sd.powi(3),
+        excess_kurtosis: m4 / sd.powi(4) - 3.0,
+        coefficient_of_variation: if s.mean != 0.0 {
+            Some(sd / s.mean.abs())
+        } else {
+            None
+        },
+    })
+}
+
+/// Tukey outliers: values outside [q1 - 1.5*IQR, q3 + 1.5*IQR],
+/// in input order. Empty for fewer than 4 values (quartiles
+/// are not meaningful) or zero IQR.
+pub fn outliers(values: &[f64]) -> Vec<f64> {
+    if values.len() < 4 {
+        return Vec::new();
+    }
+    let Some(s) = summarize(values) else {
+        return Vec::new();
+    };
+    if s.iqr == 0.0 {
+        return Vec::new();
+    }
+    let (lo, hi) = (s.q1 - 1.5 * s.iqr, s.q3 + 1.5 * s.iqr);
+    values
+        .iter()
+        .copied()
+        .filter(|v| *v < lo || *v > hi)
+        .collect()
+}
+
+/// One histogram bin [lo, hi); the last bin includes hi.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bin {
+    pub lo: f64,
+    pub hi: f64,
+    pub count: usize,
+}
+
+/// Histogram with Freedman-Diaconis bin width (2*IQR/n^(1/3)),
+/// falling back to Sturges' rule when IQR is zero, capped at
+/// 50 bins. Constant data yields a single bin.
+pub fn histogram(values: &[f64]) -> Vec<Bin> {
+    let Some(s) = summarize(values) else {
+        return Vec::new();
+    };
+    if s.range == 0.0 {
+        return vec![Bin {
+            lo: s.min,
+            hi: s.max,
+            count: s.count,
+        }];
+    }
+    let n = values.len() as f64;
+    let width = if s.iqr > 0.0 {
+        2.0 * s.iqr / n.cbrt()
+    } else {
+        s.range / (n.log2().ceil() + 1.0).max(1.0)
+    };
+    let bins = ((s.range / width).ceil() as usize).clamp(1, 50);
+    let width = s.range / bins as f64;
+    let mut out: Vec<Bin> = (0..bins)
+        .map(|i| Bin {
+            lo: s.min + width * i as f64,
+            hi: s.min + width * (i + 1) as f64,
+            count: 0,
+        })
+        .collect();
+    for v in values {
+        let idx = (((v - s.min) / width) as usize).min(bins - 1);
+        out[idx].count += 1;
+    }
+    out
+}
+
+/// Percentile rank of `value` within `values`: percentage of
+/// data below it, ties counting half. 0..=100.
+pub fn percentile_rank(values: &[f64], value: f64) -> Option<f64> {
+    if values.is_empty() || !value.is_finite() {
+        return None;
+    }
+    let below = values.iter().filter(|v| **v < value).count() as f64;
+    let ties = values.iter().filter(|v| **v == value).count() as f64;
+    Some((below + 0.5 * ties) / values.len() as f64 * 100.0)
+}
+
+/// Z-score of `value` against a dataset (population stdev).
+pub fn z_score(values: &[f64], value: f64) -> Option<f64> {
+    let s = summarize(values)?;
+    if s.stdev_population == 0.0 {
+        return None;
+    }
+    Some((value - s.mean) / s.stdev_population)
+}
+
+/// Covariance (population and sample) of paired data.
+pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<(f64, Option<f64>)> {
+    if xs.len() != ys.len() || xs.is_empty() {
+        return None;
+    }
+    let n = xs.len() as f64;
+    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
+    let cov: f64 = xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(x, y)| (x - mx) * (y - my))
+        .sum();
+    Some((
+        cov / n,
+        if xs.len() > 1 {
+            Some(cov / (n - 1.0))
+        } else {
+            None
+        },
+    ))
+}
+
+/// Standard normal CDF via the Abramowitz-Stegun erf
+/// approximation (|error| < 1.5e-7). Labelled approximate
+/// wherever shown; good for z-table work, not for tails
+/// beyond about 6 sigma where it saturates to 0/1.
+pub fn normal_cdf(z: f64) -> f64 {
+    0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2))
+}
+
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
+            + 0.254_829_592)
+            * t
+            * (-x * x).exp();
+    sign * y
+}
+
+/// Binomial probability of exactly `k` successes in `n` trials
+/// with success probability `p`. Log-space coefficient, so
+/// large n does not overflow; `None` for invalid inputs.
+pub fn binomial_pmf(n: u32, k: u32, p: f64) -> Option<f64> {
+    if k > n || !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    if p == 0.0 {
+        return Some(if k == 0 { 1.0 } else { 0.0 });
+    }
+    if p == 1.0 {
+        return Some(if k == n { 1.0 } else { 0.0 });
+    }
+    let small = k.min(n - k);
+    let ln_coeff: f64 = (1..=small)
+        .map(|i| ((n - small + i) as f64).ln() - (i as f64).ln())
+        .sum();
+    Some((ln_coeff + k as f64 * p.ln() + (n - k) as f64 * (1.0 - p).ln()).exp())
+}
+
+/// Binomial CDF: probability of at most `k` successes.
+pub fn binomial_cdf(n: u32, k: u32, p: f64) -> Option<f64> {
+    if !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    if k >= n {
+        return Some(1.0);
+    }
+    let mut total = 0.0;
+    for i in 0..=k {
+        total += binomial_pmf(n, i, p)?;
+    }
+    Some(total.min(1.0))
+}
+
+/// Geometric mean; `None` unless every value is positive.
+pub fn geometric_mean(values: &[f64]) -> Option<f64> {
+    if values.is_empty() || values.iter().any(|v| *v <= 0.0 || !v.is_finite()) {
+        return None;
+    }
+    Some((values.iter().map(|v| v.ln()).sum::<f64>() / values.len() as f64).exp())
+}
+
+/// Harmonic mean; `None` unless every value is positive.
+pub fn harmonic_mean(values: &[f64]) -> Option<f64> {
+    if values.is_empty() || values.iter().any(|v| *v <= 0.0 || !v.is_finite()) {
+        return None;
+    }
+    Some(values.len() as f64 / values.iter().map(|v| 1.0 / v).sum::<f64>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +662,57 @@ mod tests {
         close(compound_growth(1000.0, 0.0, 0.0, 12), 1000.0);
         close(compound_growth(0.0, 100.0, 0.0, 12), 1200.0);
         assert!(compound_growth(1000.0, 100.0, 12.0, 12) > 2350.0);
+    }
+
+    #[test]
+    fn shape_outliers_histogram() {
+        // Right-skewed data has positive skewness.
+        let sh = shape(&[1.0, 1.0, 1.0, 2.0, 3.0, 10.0]).unwrap();
+        assert!(sh.skewness > 1.0, "{}", sh.skewness);
+        assert!(shape(&[5.0, 5.0, 5.0]).is_none());
+        let sym = shape(&[2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).unwrap();
+        assert!(sym.coefficient_of_variation.unwrap() > 0.0);
+        // Tukey: 100 is far outside the fence.
+        let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 100.0];
+        assert_eq!(outliers(&data), vec![100.0]);
+        assert!(outliers(&[1.0, 2.0, 100.0]).is_empty());
+        let bins = histogram(&data);
+        assert_eq!(bins.iter().map(|b| b.count).sum::<usize>(), 8);
+        assert!(bins.len() <= 50);
+        assert_eq!(histogram(&[3.0, 3.0]).len(), 1);
+        assert!(histogram(&[]).is_empty());
+    }
+
+    #[test]
+    fn ranks_z_and_covariance() {
+        let data = [10.0, 20.0, 30.0, 40.0];
+        close(percentile_rank(&data, 30.0).unwrap(), 62.5);
+        close(percentile_rank(&data, 5.0).unwrap(), 0.0);
+        // mean 25, pop stdev ~11.18; z of 25 is 0.
+        close(z_score(&data, 25.0).unwrap(), 0.0);
+        assert!(z_score(&[2.0, 2.0], 2.0).is_none());
+        let (pop, sample) = covariance(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]).unwrap();
+        close(pop, 4.0 / 3.0);
+        close(sample.unwrap(), 2.0);
+        assert!(covariance(&[1.0], &[1.0, 2.0]).is_none());
+    }
+
+    #[test]
+    fn normal_and_binomial() {
+        close(normal_cdf(0.0), 0.5);
+        assert!((normal_cdf(1.96) - 0.975).abs() < 0.001);
+        assert!((normal_cdf(-1.0) - 0.1587).abs() < 0.001);
+        // Fair coin, exactly 5 heads in 10: 252/1024.
+        close(binomial_pmf(10, 5, 0.5).unwrap(), 252.0 / 1024.0);
+        close(binomial_cdf(10, 10, 0.5).unwrap(), 1.0);
+        assert!((binomial_cdf(10, 5, 0.5).unwrap() - 0.623).abs() < 0.001);
+        assert!(binomial_pmf(10, 11, 0.5).is_none());
+        assert!(binomial_pmf(10, 5, 1.5).is_none());
+        // PMF sums to 1 even for larger n.
+        let total: f64 = (0..=100).map(|k| binomial_pmf(100, k, 0.3).unwrap()).sum();
+        assert!((total - 1.0).abs() < 1e-9, "{total}");
+        close(geometric_mean(&[2.0, 8.0]).unwrap(), 4.0);
+        close(harmonic_mean(&[2.0, 2.0]).unwrap(), 2.0);
+        assert!(geometric_mean(&[1.0, -1.0]).is_none());
     }
 }

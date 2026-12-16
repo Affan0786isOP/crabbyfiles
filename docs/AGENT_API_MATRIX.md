@@ -22,7 +22,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | Crates with a semantic agent facade | **34** (27 with `src/agent.rs` incl. `core` + 7 lib-embedded: devmgr, diskmgr, eventviewer, firewall, recovery, security, services) |
 | …with explicit permissions + audit | 34 / 34 (deny-by-default or read-only default; audit incl. refusals) |
 | …on shared `crabby-agent-types` | **4** (`core`, calculator, notes, devmgr) — rest still local redefinitions, migration recipe in the security model |
-| Agent bus | ● `crabby-agent`: registry (309 actions; see overnight2-6 update below), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
+| Agent bus | ● `crabby-agent`: registry (311 actions; see overnight2-6 update below), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
 | MCP | ● stdio JSON-RPC (`crabby-agent-mcp`) + authenticated local IPC; no network listener |
 | Apps registered on the bus | **33 adapters** (files/core, calculator, clock, clipboard, paint, terminal, task-manager, text-editor, image-viewer, browser, mail, calendar, notes, media, pdf, archive, backup, store, shell, settings, devmgr, diskmgr, eventviewer, services, firewall, security, recovery, notifications, search, quicksettings, launcher, widgets, wm) — lock/login deliberately NOT registered (no unlock/login verb) |
 | Real agent undo verb | `core` undo+redo, devmgr `undo_last`, bus `bus.undo` for registered mutations |
@@ -36,7 +36,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | --- | --- | --- | --- | --- |
 | `app` (CrabbyFiles GUI) | ◐ via `core`; GUI has no agent host wiring | — | ◐ GUI ops | 86 |
 | `core` (file engine) | ● typed `AgentRequest` ×11 + `plan()`; roots incl. `Deny` carve-outs, sensitive-name denial, Windows-unsafe name rejection, quota/expiry | ● | ● undo+redo | 244 |
-| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 309 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
+| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 311 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
 | `crabby-agent-types` | n/a shared vocabulary crate (zero deps) | ● | n/a | 5 |
 | `crabby-archive` | ● `src/agent.rs` | — | ◐ note | 15 |
 | `crabby-backup` | ● `src/agent.rs` | — | ◐ note | 15 |
@@ -121,7 +121,7 @@ only. See `docs/AGENT_BUS.md`.
 All six agent branches merged in order (agent-types,
 audit-persistence, mcp-host-tokens, mcp-facades-ttev,
 mcp-facades-p1, mcp-facades-shell): **291 actions** = base 32
-+ terminal/task-manager/editor/viewer 60 + P1 apps 97 (incl. 3 notifications focus-schedule) +
++ terminal/task-manager/editor/viewer 60 + P1 apps 98 (incl. 3 notifications focus-schedule) +
 shell/settings/system-tools/shell-adjacent 99 + bus meta 3.
 `register_suite` takes one `SuiteHostOptions` struct.
 Unavailable verbs are listed `available: false` and never
@@ -155,9 +155,10 @@ migration batches, security dispatch.
 ## Update: overnight2-6 staging (2026-12-16)
 
 Auth/login/lock status facades joined the registry
-(`crates/crabby-agent/src/auth_status.rs`): **309 actions**
-(267 available, 42 unavailable) per `crabby-agent facade-audit`
-— auth 5, login 6, lock 7 on top of the 291 above. Status reads
+(`crates/crabby-agent/src/auth_status.rs`): **311 actions**
+(269 available, 42 unavailable) per `crabby-agent facade-audit`
+— auth 5, login 6, lock 7, plus `bus.session` session
+capability introspection, on top of the 291 above. Status reads
 are honestly `not_available` without a wired provider;
 credential/unlock/sign-in verbs are listed unavailable, never
 grantable (not even by `*`), host-confirmation-only in audit

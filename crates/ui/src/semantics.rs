@@ -295,10 +295,51 @@ impl SemanticNode {
         if let Some((start, end)) = self.text_selection {
             node = node.text_selection(start, end);
         }
-        let extra = if self.invalid {
-            self.error_text.clone().or_else(|| self.description.clone())
+        // Rich facts the bridge snapshot has no field for yet
+        // (set position, current, shortcut, heading level, tree
+        // level, required) fold into the description channel in
+        // screen-reader phrasing, so they reach AT today instead
+        // of being silently dropped. When bridges grow native
+        // fields (AT-SPI attributes / UIA properties), these move
+        // there and this folding shrinks.
+        let mut extras: Vec<String> = Vec::new();
+        if self.invalid {
+            if let Some(e) = &self.error_text {
+                extras.push(e.clone());
+            }
+        } else if let Some(d) = &self.description {
+            if !d.is_empty() {
+                extras.push(d.clone());
+            }
+        }
+        if let (Some(pos), Some(size)) = (self.pos_in_set, self.set_size) {
+            if size > 1 {
+                extras.push(format!("{pos} of {size}"));
+            }
+        }
+        if self.current != Current::None {
+            extras.push("current".to_string());
+        }
+        if let Some(level) = self.level {
+            if level > 1 {
+                extras.push(format!("level {level}"));
+            }
+        }
+        if let Some(heading) = self.heading_level {
+            extras.push(format!("heading level {heading}"));
+        }
+        if self.required {
+            extras.push("required".to_string());
+        }
+        if let Some(shortcut) = &self.shortcut {
+            if !shortcut.is_empty() {
+                extras.push(shortcut.clone());
+            }
+        }
+        let extra = if extras.is_empty() {
+            None
         } else {
-            self.description.clone()
+            Some(extras.join(", "))
         };
         node.value = match (&self.value, &extra) {
             (Some(v), Some(d)) if !d.is_empty() => Some(format!("{v} - {d}")),

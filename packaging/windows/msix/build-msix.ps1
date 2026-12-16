@@ -1,0 +1,147 @@
+<#
+.SYNOPSIS
+  Build the CrabbyFiles Microsoft Store MSIX package (unsigned).
+
+.DESCRIPTION
+  Stages crabbyfiles.exe + AppxManifest.xml + generated logo assets
+  and packs them with MakeAppx.exe from the Windows SDK.
+
+  The package is intentionally UNSIGNED: the Microsoft Store
+  re-signs MSIX packages after certification, so no code-signing
+  certificate is needed (or wanted) for the Store upload.
+
+  For a local sideload smoke test only, pass -SelfSign: a throwaway
+  self-signed cert whose subject matches -Publisher is created in
+  the current-user store and used with SignTool. Never upload a
+  self-signed package to Partner Center.
+
+  Identity values default to placeholders so CI can prove the pack
+  step. For a real submission pass the exact values from Partner
+  Center > Product management > Product identity:
+    -IdentityName "12345Publisher.CrabbyFiles"
+    -Publisher "CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+    -PublisherDisplayName "<publisher display name>"
+
+.EXAMPLE
+  pwsh packaging/windows/msix/build-msix.ps1 -StubBinary
+  pwsh packaging/windows/msix/build-msix.ps1 -BinaryPath target\release\crabbyfiles.exe -IdentityName ... -Publisher ... -PublisherDisplayName ...
+#>
+[CmdletBinding()]
+param(
+  [string]$BinaryPath = "",
+  [switch]$StubBinary,
+  [string]$IdentityName = "CrabbyFiles.Placeholder",
+  [string]$Publisher = "CN=CrabbyFiles Placeholder",
+  [string]$PublisherDisplayName = "CrabbyFiles",
+  [string]$Version = "",
+  [string]$OutDir = "",
+  [switch]$SelfSign
+)
+$ErrorActionPreference = "Stop"
+
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+if (-not $OutDir) { $OutDir = Join-Path $repo "dist\msix" }
+$stage = Join-Path $OutDir "stage"
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# --- Version: Store requires 4-part, major >= 1, revision = 0.
+if (-not $Version) {
+  $cargo = Get-Content (Join-Path $repo "crates\app\Cargo.toml") -Raw
+  if ($cargo -notmatch 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw "cannot read version from crates/app/Cargo.toml" }
+  $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+  if ($maj -eq 0) { $maj = 1 }  # 0.2.0 -> 1.2.0.0 while pre-1.0
+  $Version = "$maj.$min.$pat.0"
+}
+if ($Version -notmatch '^[1-9]\d*\.\d+\.\d+\.0$') {
+  throw "MSIX version '$Version' invalid: need major>=1 and revision 0 (e.g. 1.2.0.0)"
+}
+Write-Host "MSIX version: $Version  identity: $IdentityName  publisher: $Publisher"
+if ($IdentityName -like "*Placeholder*") {
+  Write-Warning "Placeholder identity: pack proof only, Partner Center will reject this package."
+}
+
+# --- Binary
+$exeDest = Join-Path $stage "crabbyfiles.exe"
+if ($StubBinary) {
+  # Minimal PE stub: enough for MakeAppx pack proof in CI.
+  $bytes = [byte[]](0x4D,0x5A) + (New-Object byte[] 510)
+  [IO.File]::WriteAllBytes($exeDest, $bytes)
+  Write-Host "stub binary staged (CI pack proof only)"
+} else {
+  if (-not $BinaryPath) { $BinaryPath = Join-Path $repo "target\release\crabbyfiles.exe" }
+  if (-not (Test-Path $BinaryPath)) { throw "binary not found: $BinaryPath (build: cargo build --release -p crabbyfiles)" }
+  Copy-Item $BinaryPath $exeDest
+}
+
+# --- Logo assets generated from the 512px brand icon.
+Add-Type -AssemblyName System.Drawing
+$src = [System.Drawing.Image]::FromFile((Join-Path $repo "assets\icons\crabbyfiles-512.png"))
+function Save-Asset([string]$Name, [int]$W, [int]$H) {
+  $bmp = New-Object System.Drawing.Bitmap($W, $H)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.Clear([System.Drawing.Color]::Transparent)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $side = [Math]::Min($W, $H)
+  $g.DrawImage($src, [int](($W-$side)/2), [int](($H-$side)/2), $side, $side)
+  $g.Dispose()
+  $bmp.Save((Join-Path $stage "Assets\$Name"), [System.Drawing.Imaging.ImageFormat]::Png)
+  $bmp.Dispose()
+}
+Save-Asset "StoreLogo.png"        50  50
+Save-Asset "Square44x44Logo.png"  44  44
+Save-Asset "Square71x71Logo.png"  71  71
+Save-Asset "Square150x150Logo.png" 150 150
+Save-Asset "Square310x310Logo.png" 310 310
+Save-Asset "Wide310x150Logo.png"  310 150
+Save-Asset "SplashScreen.png"     620 300
+$src.Dispose()
+
+# --- Manifest from template.
+$manifest = Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml.in") -Raw
+$manifest = $manifest.Replace("{{IDENTITY_NAME}}", $IdentityName)
+$manifest = $manifest.Replace("{{PUBLISHER}}", $Publisher)
+$manifest = $manifest.Replace("{{PUBLISHER_DISPLAY_NAME}}", $PublisherDisplayName)
+$manifest = $manifest.Replace("{{VERSION}}", $Version)
+if ($manifest -match '\{\{') { throw "unsubstituted token left in manifest" }
+[IO.File]::WriteAllText((Join-Path $stage "AppxManifest.xml"), $manifest, (New-Object Text.UTF8Encoding($false)))
+
+Copy-Item (Join-Path $repo "LICENSE") (Join-Path $stage "LICENSE.txt")
+
+# --- Locate MakeAppx / SignTool in the Windows SDK.
+function Find-SdkTool([string]$Name) {
+  $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $roots = @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "$env:ProgramFiles\Windows Kits\10\bin")
+  foreach ($root in $roots) {
+    if (Test-Path $root) {
+      $hit = Get-ChildItem $root -Recurse -Filter $Name -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match 'x64' } |
+        Sort-Object FullName -Descending | Select-Object -First 1
+      if ($hit) { return $hit.FullName }
+    }
+  }
+  throw "$Name not found: install the Windows 10/11 SDK"
+}
+$makeappx = Find-SdkTool "makeappx.exe"
+$msix = Join-Path $OutDir "CrabbyFiles_${Version}_x64.msix"
+if (Test-Path $msix) { Remove-Item $msix -Force }
+& $makeappx pack /d $stage /p $msix /o
+if ($LASTEXITCODE -ne 0) { throw "makeappx failed ($LASTEXITCODE)" }
+Write-Host "packed: $msix"
+
+if ($SelfSign) {
+  # Local sideload smoke ONLY. Subject must equal manifest Publisher.
+  $signtool = Find-SdkTool "signtool.exe"
+  $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher `
+    -KeyUsage DigitalSignature -FriendlyName "CrabbyFiles MSIX sideload test" `
+    -CertStoreLocation "Cert:\CurrentUser\My" `
+    -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+  & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $msix
+  if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+  Write-Warning "Self-signed for LOCAL sideload test only. Do not upload to Partner Center."
+} else {
+  Write-Host "unsigned (correct for Store upload; Microsoft re-signs after certification)"
+}
+Write-Host "MSIX_OK $msix"

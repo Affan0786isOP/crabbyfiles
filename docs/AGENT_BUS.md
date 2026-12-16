@@ -33,19 +33,30 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (**309 total**:
+  actions `bus.actions`, `bus.audit`, `bus.session`,
+  `bus.undo` (**311 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
-  17, P1 apps 97, shell/settings/system-tools/shell-adjacent
-  99, auth 5, login 6, lock 7, bus 3 — 267 available, 42
+  17, P1 apps 98, shell/settings/system-tools/shell-adjacent
+  99, auth 5, login 6, lock 7, bus 4 — 269 available, 42
   unavailable including the never-grantable credential/unlock/
   sign-in verbs; verified by `facade-audit`, see below).
-  MCP `tools/list` mirrors descriptors 1:1. Agent arguments
-  never carry authority: `actor`/`permissions`/`confirmed` keys
-  inside arguments are rejected, not ignored.
-  `bus.actions` returns every descriptor with description,
-  mutation/confirmation flags, JSON input schema, and whether it
-  is granted to this caller.
+  MCP `tools/list` and `bus.actions` show only actions granted
+  to this session (description, mutation/confirmation flags,
+  JSON input schema): ungranted, sensitive, host-only, and
+  unavailable verbs are not disclosed to a caller that cannot
+  use them, and a zero-grant session lists nothing. The full
+  catalog stays host-side (`Registry::descriptors`, the CLI
+  listing, `facade-audit`). Agent arguments never carry
+  authority: `actor`/`permissions`/`confirmed` keys inside
+  arguments are rejected, not ignored.
+  `bus.session` is the compact own-session introspection
+  form: actor, the session's own grant patterns, allowed-action
+  ids (`include_actions: false` omits the list), counts,
+  per-app totals, confirmation TTL, and pending-confirmation
+  counts for this session only. It never widens grants and
+  does not disclose other sessions, tokens, or registry grant
+  patterns; `bus.audit` remains explicit-grant, own-entries.
 - **Deny by default.** A fresh registry grants nothing. The host
   grants patterns: an action id (`files.copy`), an app wildcard
   (`clock.*`), `readonly` (every non-mutating, non-sensitive
@@ -91,6 +102,13 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   argv values, document/screen/cmdline text, or EXIF values.
   Editor-open/viewer-gallery are confined to host read roots,
   editor save-as/terminal cwd to host write roots.
+- **Session quota.** Each host session carries a request/
+  mutation quota with optional expiry (`SessionQuota`,
+  default 100k/10k, host-configurable per session) and a
+  per-session cap on live confirmation prompts (8; 64 global),
+  so one agent cannot loop forever, fatigue the approver, or
+  starve other sessions. Over-quota calls return
+  `quota_exceeded` and are audited; denials count too.
 - **Dry-run.** `_dry_run: true` (MCP) / `"dry_run": true` (IPC) /
   `--dry-run` (CLI) validates and describes without executing.
 - **Audit.** Every attempt — completed, denied, dry-run, failed,
@@ -100,11 +118,19 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   head-anchored append-only log (sequence continues across
   sessions; sink failures fail closed); the MCP host defaults to
   a per-user audit file unless `--no-audit-file`. See
-  `docs/AGENT_AUDIT_PERSISTENCE.md`. `bus.audit` reads it.
-- **Undo ids.** Undoable mutations return `undo_id`;
-  `bus.undo {"undo_id": "undo-3"}` reverses exactly that
-  mutation. Undo needs the original action's grant and, where
-  the original needed confirmation, confirmation again. Tokens
+  `docs/AGENT_AUDIT_PERSISTENCE.md`. `bus.audit` reads it, but
+  it is a sensitive read: it needs an explicit grant
+  (`bus.audit`, `bus.*`, or `*`; never `readonly`) and returns
+  only the caller's own entries — other actors' details and
+  undo ids stay private — unless both grant layers are `*`.
+- **Undo ids.** Undoable mutations return an unguessable
+  `undo_id` (`undo_` + 128 random bits, never a sequence
+  number); `bus.undo {"undo_id": "undo_…"}` reverses exactly
+  that mutation. Undo needs the original action's grant,
+  confirmation again where the original needed it, and the
+  same actor that performed the mutation (session `*` is the
+  operator override); a non-owner gets no plan text and
+  cannot spend the id. Undo records are retention-capped. Tokens
   are bound to the exact mutation: they capture the previous
   value or a bounded snapshot (never assume the old value was
   simply the negation), and undo refuses when the state has
@@ -393,7 +419,7 @@ Wire format (one line each way):
 {"token":"<hex>","action":"clock.add_alarm","arguments":{"label":"Gym","hour":7,"minute":0,"days":[false,true,true,true,true,true,false]},"dry_run":false}
 {"ok":false,"error":{"code":"needs_confirmation","message":"host approval required…","plan":"clock.add_alarm","confirmation_token":"ct_<hex>","expires_at":1730000120,"status":"pending"}}
 {"token":"<hex>","action":"clock.add_alarm","arguments":{"label":"Gym","hour":7,"minute":0,"days":[false,true,true,true,true,true,false]},"dry_run":false,"confirmation_token":"ct_<hex>"}
-{"ok":true,"result":{"id":1,"undo_id":"undo-1"}}
+{"ok":true,"result":{"id":1,"undo_id":"undo_9f2c…"}}
 ```
 
 On Windows the same commands work over the named pipe

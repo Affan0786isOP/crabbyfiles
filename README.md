@@ -128,7 +128,7 @@ now also carries, in this repository:
   Panel surfaces, aimed at being identical on Windows, Linux,
   and Mac;
 - an **agent-native semantic API** — a deny-by-default action
-  registry (309 actions at last count) with host-owned sessions,
+  registry (311 actions at last count) with host-owned sessions,
   single-use confirmation tokens, audit, and undo
   (`docs/AGENT_API.md`, `docs/AGENT_API_MATRIX.md`);
 - **distro packaging and a spin prototype** (Debian live ISO,

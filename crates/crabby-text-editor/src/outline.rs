@@ -381,7 +381,19 @@ impl Document {
     /// Bucket the document into at most `max_rows` minimap rows.
     pub fn minimap_rows(&self, max_rows: usize) -> Vec<MinimapRow> {
         let lines: Vec<&str> = self.text.lines().collect();
-        let total = lines.len().max(1);
+        if lines.is_empty() {
+            // An empty document is one blank line on screen; the
+            // bucket loop below must not slice past the empty vec
+            // (this panicked the headless render of a fresh tab).
+            return vec![MinimapRow {
+                first_line: 0,
+                last_line: 0,
+                max_len: 0,
+                indent: 0,
+                kind: MinimapKind::Blank,
+            }];
+        }
+        let total = lines.len();
         let max_rows = max_rows.max(1);
         let bucket = total.div_ceil(max_rows).max(1);
         let comment_prefix = self.language().line_comment();
@@ -519,5 +531,17 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, MinimapKind::Heading);
         assert_eq!(rows[1].kind, MinimapKind::Blank);
+    }
+
+    #[test]
+    fn minimap_empty_document_is_one_blank_row() {
+        // Regression: a fresh Untitled tab panicked the headless
+        // screenshot render (range end 1 on an empty line vec).
+        let empty = doc("untitled.txt", "");
+        let rows = empty.minimap_rows(200);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].first_line, rows[0].last_line), (0, 0));
+        assert_eq!(rows[0].kind, MinimapKind::Blank);
+        assert_eq!(rows[0].max_len, 0);
     }
 }
