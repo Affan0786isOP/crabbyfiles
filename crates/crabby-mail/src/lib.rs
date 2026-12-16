@@ -485,16 +485,106 @@ pub struct Flags {
     pub deleted: bool,
 }
 
+/// Largest attachment body kept in the local store. Bigger
+/// attachments keep their metadata only and the UI says so
+/// instead of pretending the file can be saved.
+pub const MAX_STORED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     pub filename: String,
     pub content_type: String,
     pub size_bytes: u64,
+    /// Decoded body when it fit the local-store cap; empty for
+    /// metadata-only attachments (demo data, oversized parts).
+    pub data: Vec<u8>,
 }
 
 impl Attachment {
+    pub fn metadata(filename: &str, content_type: &str, size_bytes: u64) -> Attachment {
+        Attachment {
+            filename: filename.to_string(),
+            content_type: content_type.to_string(),
+            size_bytes,
+            data: Vec::new(),
+        }
+    }
+
+    pub fn with_data(filename: &str, content_type: &str, data: Vec<u8>) -> Attachment {
+        let size_bytes = data.len() as u64;
+        let data = if data.len() <= MAX_STORED_ATTACHMENT_BYTES {
+            data
+        } else {
+            Vec::new()
+        };
+        Attachment {
+            filename: filename.to_string(),
+            content_type: content_type.to_string(),
+            size_bytes,
+            data,
+        }
+    }
+
+    pub fn has_data(&self) -> bool {
+        !self.data.is_empty() || self.size_bytes == 0
+    }
+
     pub fn size_label(&self) -> String {
         human_bytes(self.size_bytes)
+    }
+}
+
+/// Make a sender-supplied attachment name safe to write into a
+/// downloads folder: no path separators, no leading dots, no
+/// control or shell-hostile characters, bounded length. Never
+/// returns an empty name.
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut out: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    out = out.trim().trim_start_matches('.').trim().to_string();
+    if out.is_empty() {
+        return "attachment".into();
+    }
+    if out.chars().count() > 120 {
+        out = out.chars().take(120).collect();
+    }
+    out
+}
+
+/// Best-effort content type from a filename extension, for
+/// files the user attaches from disk.
+pub fn guess_content_type(filename: &str) -> &'static str {
+    match filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "txt" | "md" | "log" => "text/plain",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        "ics" => "text/calendar",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
     }
 }
 
@@ -796,6 +886,8 @@ pub struct MailStore {
     pub folder_sync: Vec<FolderSyncState>,
     /// Sent mail awaiting APPEND to the server Sent folder.
     pub pending_appends: Vec<PendingAppend>,
+    /// Locally snoozed messages (hidden until their deadline).
+    pub snoozed: SnoozeQueue,
     next_id: u64,
 }
 
@@ -926,6 +1018,29 @@ impl MailStore {
             .iter()
             .filter(|m| m.folder_id == folder_id && m.is_unread())
             .count()
+    }
+
+    /// Unread count excluding messages snoozed past `now_unix`
+    /// (they are hidden until they wake).
+    pub fn unread_count_at(&self, folder_id: &str, now_unix: i64) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| {
+                m.folder_id == folder_id
+                    && m.is_unread()
+                    && !self.snoozed.is_snoozed(&m.id, now_unix)
+            })
+            .count()
+    }
+
+    pub fn is_snoozed(&self, id: &str, now_unix: i64) -> bool {
+        self.snoozed.is_snoozed(id, now_unix)
+    }
+
+    /// Wake every snoozed message whose deadline passed.
+    /// Returns the woken ids (they reappear in their folders).
+    pub fn wake_snoozed(&mut self, now_unix: i64) -> Vec<MessageId> {
+        self.snoozed.wake_due(now_unix)
     }
 
     pub fn mark_read(&mut self, id: &str, read: bool) -> bool {
@@ -1461,6 +1576,87 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
     out
 }
 
+/// Decode bytes in a MIME charset to text. UTF-8, US-ASCII,
+/// ISO-8859-1/-15, Windows-1252 and UTF-16LE/BE (BOM or
+/// declared) are exact; anything else falls back to lossy
+/// UTF-8 rather than failing the whole message.
+pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
+    let cs = charset.trim().trim_matches('"').to_ascii_lowercase();
+    match cs.as_str() {
+        "iso-8859-1" | "latin1" | "iso8859-1" | "iso88591" => {
+            bytes.iter().map(|&b| b as char).collect()
+        }
+        "iso-8859-15" | "latin9" | "iso8859-15" => bytes
+            .iter()
+            .map(|&b| match b {
+                0xA4 => '\u{20AC}',
+                0xA6 => '\u{0160}',
+                0xA8 => '\u{0161}',
+                0xB4 => '\u{017D}',
+                0xB8 => '\u{017E}',
+                0xBC => '\u{0152}',
+                0xBD => '\u{0153}',
+                0xBE => '\u{0178}',
+                _ => b as char,
+            })
+            .collect(),
+        "windows-1252" | "cp1252" | "x-cp1252" => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80 => '\u{20AC}',
+                0x82 => '\u{201A}',
+                0x83 => '\u{0192}',
+                0x84 => '\u{201E}',
+                0x85 => '\u{2026}',
+                0x86 => '\u{2020}',
+                0x87 => '\u{2021}',
+                0x88 => '\u{02C6}',
+                0x89 => '\u{2030}',
+                0x8A => '\u{0160}',
+                0x8B => '\u{2039}',
+                0x8C => '\u{0152}',
+                0x8E => '\u{017D}',
+                0x91 => '\u{2018}',
+                0x92 => '\u{2019}',
+                0x93 => '\u{201C}',
+                0x94 => '\u{201D}',
+                0x95 => '\u{2022}',
+                0x96 => '\u{2013}',
+                0x97 => '\u{2014}',
+                0x98 => '\u{02DC}',
+                0x99 => '\u{2122}',
+                0x9A => '\u{0161}',
+                0x9B => '\u{203A}',
+                0x9C => '\u{0153}',
+                0x9E => '\u{017E}',
+                0x9F => '\u{0178}',
+                _ => b as char,
+            })
+            .collect(),
+        "utf-16" | "utf-16le" | "utf-16be" => {
+            let (big_endian, body) = if bytes.starts_with(&[0xFE, 0xFF]) {
+                (true, &bytes[2..])
+            } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                (false, &bytes[2..])
+            } else {
+                (cs == "utf-16be", bytes)
+            };
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| {
+                    if big_endian {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 /// Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=`,
 /// `=?ISO-8859-1?Q?...?=`) in a header value. Unknown charsets
 /// fall back to lossy UTF-8 / Latin-1 mapping; adjacent encoded
@@ -1493,13 +1689,7 @@ pub fn decode_header_value(value: &str) -> String {
                 "Q" => decode_quoted_printable(payload, true),
                 _ => return None,
             };
-            let text = if charset.eq_ignore_ascii_case("iso-8859-1")
-                || charset.eq_ignore_ascii_case("latin1")
-            {
-                bytes.iter().map(|&b| b as char).collect::<String>()
-            } else {
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
+            let text = decode_charset(&bytes, charset);
             // Bytes consumed from `rest`: "=?" + charset?enc?payload?=
             Some((text, 2 + q1 + 1 + q2 + 1 + end + 2))
         })();
@@ -1641,18 +1831,19 @@ fn collect_parts(
         || filename.is_some();
     if is_attachment {
         let bytes = decode_transfer(body, encoding);
-        attachments.push(Attachment {
-            filename: filename.unwrap_or_else(|| "attachment".into()),
-            content_type: ctype,
-            size_bytes: bytes.len() as u64,
-        });
+        attachments.push(Attachment::with_data(
+            &filename.unwrap_or_else(|| "attachment".into()),
+            &ctype,
+            bytes,
+        ));
         return;
     }
+    let charset = param(&params, "charset").unwrap_or("utf-8");
     match ctype.as_str() {
         "text/html" => {
             if html.is_none() {
                 *html = Some(
-                    String::from_utf8_lossy(&decode_transfer(body, encoding))
+                    decode_charset(&decode_transfer(body, encoding), charset)
                         .trim()
                         .to_string(),
                 );
@@ -1662,7 +1853,7 @@ fn collect_parts(
             // text/plain and anything else textual: first wins.
             if text.is_none() {
                 *text = Some(
-                    String::from_utf8_lossy(&decode_transfer(body, encoding))
+                    decode_charset(&decode_transfer(body, encoding), charset)
                         .replace("\r\n", "\n")
                         .trim()
                         .to_string(),
@@ -1673,8 +1864,7 @@ fn collect_parts(
 }
 
 /// Parse a raw RFC 5322 / MIME message into the fields Crabby
-/// Mail stores. Charset handling is UTF-8 lossy (plus Latin-1 in
-/// encoded-words); full charset transcoding is future work.
+/// Mail stores. Charsets: see [`decode_charset`].
 pub fn parse_mime_message(raw: &str) -> ParsedMessage {
     let (headers, body) = parse_headers(raw);
     let decoded = |name: &str| get_header(&headers, name).map(decode_header_value);
@@ -1752,7 +1942,10 @@ pub struct ComposeDraft {
     pub subject: String,
     pub body: String,
     pub in_reply_to: Option<String>,
+    /// Legacy name-only attachments (kept for store compat);
+    /// new attaches carry their bytes in `attachments`.
     pub attachment_names: Vec<String>,
+    pub attachments: Vec<Attachment>,
     pub created_unix: i64,
     pub updated_unix: i64,
     /// Bumps on every edit; the autosave writer stores the
@@ -1781,6 +1974,7 @@ impl ComposeDraft {
             body: String::new(),
             in_reply_to: None,
             attachment_names: Vec::new(),
+            attachments: Vec::new(),
             created_unix: now_unix,
             updated_unix: now_unix,
             revision: 0,
@@ -1893,13 +2087,14 @@ impl ComposeDraft {
                 ..Flags::default()
             },
             attachments: self
-                .attachment_names
+                .attachments
                 .iter()
-                .map(|n| Attachment {
-                    filename: n.clone(),
-                    content_type: "application/octet-stream".into(),
-                    size_bytes: 0,
-                })
+                .cloned()
+                .chain(
+                    self.attachment_names
+                        .iter()
+                        .map(|n| Attachment::metadata(n, "application/octet-stream", 0)),
+                )
                 .collect(),
             labels: Vec::new(),
         }
@@ -2092,6 +2287,35 @@ pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
     log
 }
 
+/// Run enabled rules over every Inbox message of one account
+/// (the manual "Run rules now" action; IMAP import applies the
+/// same rules per newly imported message). Returns
+/// (messages touched, action log lines).
+pub fn run_rules_on_inbox(store: &mut MailStore, account_id: &str) -> (usize, Vec<String>) {
+    let Some(inbox) = store
+        .system_folder(account_id, FolderKind::Inbox)
+        .map(|f| f.id.clone())
+    else {
+        return (0, Vec::new());
+    };
+    let ids: Vec<String> = store
+        .messages
+        .iter()
+        .filter(|m| m.folder_id == inbox)
+        .map(|m| m.id.clone())
+        .collect();
+    let mut touched = 0;
+    let mut log = Vec::new();
+    for id in ids {
+        let lines = apply_rules(store, &id);
+        if !lines.is_empty() {
+            touched += 1;
+            log.extend(lines);
+        }
+    }
+    (touched, log)
+}
+
 // ---------- sync: implemented in protocol ----------
 
 pub const IMAP_IMPLEMENTED: bool = true;
@@ -2169,11 +2393,11 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         Flags { read: true, ..Flags::default() },
     );
     root.message_id_header = Some("suite-review-1@example.com".into());
-    root.attachments.push(Attachment {
-        filename: "design-notes.pdf".into(),
-        content_type: "application/pdf".into(),
-        size_bytes: 248_120,
-    });
+    root.attachments.push(Attachment::metadata(
+        "design-notes.pdf",
+        "application/pdf",
+        248_120,
+    ));
     store.add_message(root);
 
     let mut reply = demo_msg(
@@ -2207,11 +2431,11 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         "suite-review-1@example.com".into(),
         "suite-review-2@example.com".into(),
     ];
-    latest.attachments.push(Attachment {
-        filename: "spacing-spec.pdf".into(),
-        content_type: "application/pdf".into(),
-        size_bytes: 96_400,
-    });
+    latest.attachments.push(Attachment::metadata(
+        "spacing-spec.pdf",
+        "application/pdf",
+        96_400,
+    ));
     latest.labels.push("Design".into());
     store.add_message(latest);
 
@@ -2225,11 +2449,11 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
         "Hello,\n\nAttached is the invoice for December hosting. Payment is due within 14 days; the PDF has the full breakdown.\n\nRegards,\nPriya",
         Flags::default(),
     );
-    invoice.attachments.push(Attachment {
-        filename: "invoice-december.pdf".into(),
-        content_type: "application/pdf".into(),
-        size_bytes: 58_210,
-    });
+    invoice.attachments.push(Attachment::metadata(
+        "invoice-december.pdf",
+        "application/pdf",
+        58_210,
+    ));
     store.add_message(invoice);
 
     store.add_message(demo_msg(
@@ -2893,6 +3117,10 @@ impl MailStore {
                                                         "size_bytes".into(),
                                                         Json::Num(a.size_bytes as f64),
                                                     ),
+                                                    (
+                                                        "data_b64".into(),
+                                                        Json::Str(base64_encode(&a.data)),
+                                                    ),
                                                 ])
                                             })
                                             .collect(),
@@ -2923,6 +3151,34 @@ impl MailStore {
                                     d.in_reply_to.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                                 ("attachment_names".into(), strings_json(&d.attachment_names)),
+                                (
+                                    "attachments".into(),
+                                    Json::Arr(
+                                        d.attachments
+                                            .iter()
+                                            .map(|a| {
+                                                Json::Obj(vec![
+                                                    (
+                                                        "filename".into(),
+                                                        Json::Str(a.filename.clone()),
+                                                    ),
+                                                    (
+                                                        "content_type".into(),
+                                                        Json::Str(a.content_type.clone()),
+                                                    ),
+                                                    (
+                                                        "size_bytes".into(),
+                                                        Json::Num(a.size_bytes as f64),
+                                                    ),
+                                                    (
+                                                        "data_b64".into(),
+                                                        Json::Str(base64_encode(&a.data)),
+                                                    ),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
                                 ("created_unix".into(), Json::Num(d.created_unix as f64)),
                                 ("updated_unix".into(), Json::Num(d.updated_unix as f64)),
                                 ("revision".into(), Json::Num(d.revision as f64)),
@@ -2956,6 +3212,7 @@ impl MailStore {
                         .collect(),
                 ),
             ),
+            ("snoozed".into(), Json::Str(self.snoozed.serialize())),
             (
                 "rules".into(),
                 Json::Arr(
@@ -3179,6 +3436,11 @@ impl MailStore {
                                 filename: a.str_or("filename", "attachment"),
                                 content_type: a.str_or("content_type", "application/octet-stream"),
                                 size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+                                data: a
+                                    .get("data_b64")
+                                    .and_then(Json::as_str)
+                                    .and_then(base64_decode)
+                                    .unwrap_or_default(),
                             })
                             .collect()
                     })
@@ -3200,6 +3462,24 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string),
                 attachment_names: strings_from_json(d.get("attachment_names")),
+                attachments: d
+                    .get("attachments")
+                    .and_then(Json::as_arr)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| Attachment {
+                                filename: a.str_or("filename", "attachment"),
+                                content_type: a.str_or("content_type", "application/octet-stream"),
+                                size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+                                data: a
+                                    .get("data_b64")
+                                    .and_then(Json::as_str)
+                                    .and_then(base64_decode)
+                                    .unwrap_or_default(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 created_unix: d.get("created_unix").and_then(Json::as_i64).unwrap_or(0),
                 updated_unix: d.get("updated_unix").and_then(Json::as_i64).unwrap_or(0),
                 revision: d.get("revision").and_then(Json::as_u64).unwrap_or(0),
@@ -3209,6 +3489,9 @@ impl MailStore {
                 remote_uid_validity: d.get("remote_uid_validity").and_then(Json::as_u64),
                 uploaded_revision: d.get("uploaded_revision").and_then(Json::as_u64),
             });
+        }
+        if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
+            store.snoozed = SnoozeQueue::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -3515,7 +3798,13 @@ runs on a persistent connection.
 
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens
-compose (Tab moves between fields).
+compose (To/Cc/Bcc/Subject/Body plus attach-by-path; Tab moves
+between fields). Ctrl+K opens smart folders, snooze and reply
+templates; Ctrl+U toggles read/unread; sidebar rules toggle on
+click and apply to newly imported mail. Queueing holds mail
+for a 10-second undo-send window. Attachment cards save to
+~/Downloads (CRABBY_MAIL_DOWNLOAD_DIR overrides); bodies over
+10 MiB stay metadata-only and are labelled as such.
 ";
 
 // ---------- PNG writer (fixed-Huffman DEFLATE, no dependencies) ----------
@@ -4317,5 +4606,100 @@ mod tests {
         assert_eq!(back.accounts[0].auth_method, AuthMethod::Password);
         assert!(back.folder_sync.is_empty());
         assert!(back.pending_appends.is_empty());
+    }
+
+    #[test]
+    fn charset_decoding_covers_legacy_mail() {
+        // Windows-1252 smart quotes / euro, ISO-8859-15 euro,
+        // UTF-16LE with BOM, unknown falls back lossy.
+        assert_eq!(
+            decode_charset(&[0x93, b'h', b'i', 0x94, 0x80], "windows-1252"),
+            "\u{201c}hi\u{201d}\u{20ac}"
+        );
+        assert_eq!(decode_charset(&[0xA4], "iso-8859-15"), "\u{20ac}");
+        assert_eq!(decode_charset(&[0xE9], "iso-8859-1"), "é");
+        let utf16: Vec<u8> = [0xFF, 0xFE, b'H', 0, b'i', 0].to_vec();
+        assert_eq!(decode_charset(&utf16, "utf-16"), "Hi");
+        assert_eq!(decode_charset(b"plain", "x-unknown-charset"), "plain");
+        // Encoded-word + body charset flow through MIME parsing.
+        let raw = "From: a@example.com\r\nSubject: =?WINDOWS-1252?Q?=93Hi=94?=\r\nContent-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9 =80\r\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.subject, "\u{201c}Hi\u{201d}");
+        assert!(
+            parsed.body_text.contains("café \u{20ac}"),
+            "{}",
+            parsed.body_text
+        );
+    }
+
+    #[test]
+    fn attachment_bytes_and_snooze_survive_store_round_trip() {
+        let mut store = demo_mailbox(1_797_422_400);
+        let inbox = store
+            .system_folder(&store.accounts[0].id.clone(), FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let mut msg = store.folder_messages(&inbox)[0].clone();
+        msg.attachments = vec![Attachment::with_data(
+            "a.pdf",
+            "application/pdf",
+            vec![1, 2, 3, 250],
+        )];
+        let id = msg.id.clone();
+        *store.message_mut(&id).unwrap() = msg;
+        store.snoozed.snooze(&id, 1_797_500_000);
+        let mut draft = ComposeDraft::new("d-att", &store.accounts[0].id.clone(), 1_797_422_400);
+        draft.attachments.push(Attachment::with_data(
+            "notes.txt",
+            "text/plain",
+            b"hello".to_vec(),
+        ));
+        store.drafts.push(draft);
+
+        let back = MailStore::deserialize(&store.serialize()).unwrap();
+        assert_eq!(
+            back.message(&id).unwrap().attachments[0].data,
+            vec![1, 2, 3, 250]
+        );
+        assert!(back.is_snoozed(&id, 1_797_422_400));
+        assert_eq!(
+            back.unread_count_at(&inbox, 1_797_422_400),
+            store.unread_count_at(&inbox, 1_797_422_400)
+        );
+        let back_draft = back.drafts.iter().find(|d| d.id == "d-att").unwrap();
+        assert_eq!(back_draft.attachments[0].data, b"hello".to_vec());
+        // Waking returns the id exactly once.
+        let mut back = back;
+        assert_eq!(back.wake_snoozed(1_797_500_000), vec![id]);
+        assert!(back.wake_snoozed(1_797_500_000).is_empty());
+    }
+
+    #[test]
+    fn attachment_filename_sanitizing_never_escapes() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_attachment_filename("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(sanitize_attachment_filename("..."), "attachment");
+        assert_eq!(sanitize_attachment_filename("a<b>:c.pdf"), "a_b__c.pdf");
+        assert_eq!(guess_content_type("x.PDF"), "application/pdf");
+        assert_eq!(
+            guess_content_type("x.unknownext"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn run_rules_on_inbox_touches_matching_mail_only() {
+        let mut store = demo_mailbox(1_797_422_400);
+        let acc = store.accounts[0].id.clone();
+        let (touched, log) = run_rules_on_inbox(&mut store, &acc);
+        assert!(touched >= 1, "demo rules should match demo mail");
+        assert!(!log.is_empty());
+        // Disabled rules do not fire.
+        for rule in &mut store.rules {
+            rule.enabled = false;
+        }
+        let (touched2, _) = run_rules_on_inbox(&mut store, &acc);
+        assert_eq!(touched2, 0);
     }
 }

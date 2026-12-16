@@ -2076,6 +2076,7 @@ mod tests {
             in_reply_to: None,
             message_id: Some("q-1@example.com".into()),
             date_unix: NOW,
+            attachments: Vec::new(),
         };
         let mut entry = QueuedMessage::new("q1", &acc, "d1", &outgoing, NOW).unwrap();
         entry.next_attempt_unix = NOW + 300;

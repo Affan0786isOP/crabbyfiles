@@ -20,7 +20,8 @@
 
 use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
 use crate::model::{
-    Calendar, Event, EventStatus, Frequency, RecurrenceRule, Reminder, ReminderAction, WeekdayRule,
+    Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule, Reminder,
+    ReminderAction, WeekdayRule,
 };
 use std::fmt;
 
@@ -728,6 +729,65 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
     }
 }
 
+/// Outcome of merging an ICS import into an existing store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    pub calendar_id: String,
+    pub calendar_created: bool,
+    pub added: usize,
+    /// Same UID already present: the imported copy replaces
+    /// the local one (ICS import is an explicit user action).
+    pub updated: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Merge a parsed ICS document into `store`: the imported
+/// calendar is created if missing (matched by id, then by
+/// case-insensitive name), events are added or replace the
+/// same-UID local copy in that calendar. Events whose UID
+/// exists in a *different* local calendar are reported as a
+/// warning and skipped, never silently moved.
+pub fn merge_import(store: &mut CalendarStore, import: IcsImport) -> MergeReport {
+    let mut report = MergeReport {
+        warnings: import.warnings.clone(),
+        ..MergeReport::default()
+    };
+    let target_id = if store.calendar(&import.calendar.id).is_some() {
+        import.calendar.id.clone()
+    } else if let Some(existing) = store
+        .calendars
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&import.calendar.name))
+    {
+        existing.id.clone()
+    } else {
+        report.calendar_created = true;
+        let id = import.calendar.id.clone();
+        store.add_calendar(import.calendar.clone());
+        id
+    };
+    report.calendar_id = target_id.clone();
+    for mut event in import.events {
+        if let Some(existing) = store.event(&event.id) {
+            if existing.calendar_id != target_id {
+                report.warnings.push(format!(
+                    "skipped {:?}: UID already exists in another calendar",
+                    event.title
+                ));
+                continue;
+            }
+            event.calendar_id = target_id.clone();
+            store.add_event(event);
+            report.updated += 1;
+        } else {
+            event.calendar_id = target_id.clone();
+            store.add_event(event);
+            report.added += 1;
+        }
+    }
+    report
+}
+
 /// Serialise one calendar + its events to an ICS document.
 /// `dtstamp` is written as each event's DTSTAMP (pass "now" in UTC).
 pub fn write_ics(calendar: &Calendar, events: &[Event], dtstamp_utc: DateTime) -> String {
@@ -988,5 +1048,35 @@ END:VCALENDAR\r\n";
         assert_eq!(imp.events[0].title, "A very long title folded");
         assert_eq!(escape_text("a;b,c\\d\ne"), "a\\;b\\,c\\\\d\\ne");
         assert_eq!(unescape_text("a\\;b\\,c\\\\d\\ne"), "a;b,c\\d\ne");
+    }
+
+    #[test]
+    fn merge_import_into_store_dedupes_by_uid() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Work\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        let imp = parse_ics(ics, "work", "Work", "#2563EB").unwrap();
+        let report = merge_import(&mut store, imp);
+        assert!(report.calendar_created);
+        assert_eq!(report.added, 1);
+        // Re-import replaces, never duplicates.
+        let imp = parse_ics(ics, "work", "Work", "#2563EB").unwrap();
+        let report = merge_import(&mut store, imp);
+        assert!(!report.calendar_created);
+        assert_eq!(report.updated, 1);
+        assert_eq!(store.events.len(), 1);
+        // Same UID in another calendar is skipped with a warning.
+        let mut other = CalendarStore::new();
+        other.add_calendar(Calendar::new("home", "Home", "#111111"));
+        let mut clash = store.events[0].clone();
+        clash.calendar_id = "home".into();
+        other.add_event(clash);
+        let imp = parse_ics(ics, "work", "Work", "#2563EB").unwrap();
+        let report = merge_import(&mut other, imp);
+        assert_eq!(report.added, 0);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("another calendar")));
     }
 }
