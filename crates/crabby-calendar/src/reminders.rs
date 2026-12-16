@@ -3,8 +3,10 @@
 //! reminders trigger) and actually showing them exactly once.
 //!
 //! The engine is deterministic — every call takes `now` — and
-//! keyed by `(event_id, occurrence_start, minutes_before)` so a
-//! recurring series' instances snooze/dismiss independently and a
+//! keyed by `(event_id, occurrence_start, trigger, absolute)` so a
+//! recurring series' instances snooze/dismiss independently, an
+//! absolute (single-instant) firing never collides with a relative
+//! one at the same offset, and a
 //! re-scan of the same window never re-fires a reminder the user
 //! already saw, snoozed or dismissed. State serialises to a small
 //! line format so snoozes survive an app restart; entries for
@@ -21,12 +23,17 @@ use crate::model::{ReminderAction, ReminderDue};
 use std::collections::BTreeMap;
 
 /// Identity of one reminder firing: one reminder rule on one
-/// occurrence of one event.
+/// occurrence of one event. `trigger` (not just the offset) is
+/// part of the identity so two absolute alarms seconds apart, or
+/// an absolute and a relative alarm at the same offset, stay
+/// distinct firings.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReminderKey {
     pub event_id: String,
     pub occurrence_start: DateTime,
+    pub trigger: DateTime,
     pub minutes_before: i64,
+    pub absolute: bool,
 }
 
 impl ReminderKey {
@@ -34,7 +41,9 @@ impl ReminderKey {
         ReminderKey {
             event_id: due.event_id.clone(),
             occurrence_start: due.occurrence_start,
+            trigger: due.trigger,
             minutes_before: due.minutes_before,
+            absolute: due.absolute,
         }
     }
 }
@@ -178,11 +187,8 @@ impl ReminderEngine {
     pub fn poll_window_start(&self, now: DateTime) -> DateTime {
         let mut start = now.add_minutes(-LATE_FIRE_GRACE_MINUTES);
         for (key, state) in &self.states {
-            if let ReminderState::Snoozed { .. } = state {
-                let trigger = key.occurrence_start.add_minutes(-key.minutes_before);
-                if trigger < start {
-                    start = trigger;
-                }
+            if matches!(state, ReminderState::Snoozed { .. }) && key.trigger < start {
+                start = key.trigger;
             }
         }
         start
@@ -258,7 +264,9 @@ impl ReminderEngine {
     // ---- persistence: one line per entry, tab-separated ----
     // key fields are escaped like the store file (\t \n \\).
     pub fn serialize(&self) -> String {
-        let mut out = String::from("crabby-reminders\tv1\n");
+        // v2 adds trigger instant + absolute flag to the key
+        // (v1 files still load; see deserialize).
+        let mut out = String::from("crabby-reminders\tv2\n");
         for (key, state) in &self.states {
             let (kind, at) = match state {
                 ReminderState::Fired { at } => ("fired", at.epoch_seconds_as_utc()),
@@ -267,10 +275,12 @@ impl ReminderEngine {
                 ReminderState::Missed => ("missed", 0),
             };
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 escape(&key.event_id),
                 key.occurrence_start.epoch_seconds_as_utc(),
+                key.trigger.epoch_seconds_as_utc(),
                 key.minutes_before,
+                key.absolute as u8,
                 kind,
                 at
             ));
@@ -280,30 +290,70 @@ impl ReminderEngine {
 
     pub fn deserialize(text: &str) -> Result<ReminderEngine, String> {
         let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-reminders\tv1") => {}
+        // v1 keys carried only the offset; their trigger is
+        // reconstructed as occurrence_start - minutes_before and
+        // they were all relative firings.
+        let version = match lines.next() {
+            Some("crabby-reminders\tv1") => 1,
+            Some("crabby-reminders\tv2") => 2,
             other => return Err(format!("bad reminders header {other:?}")),
-        }
+        };
         let mut engine = ReminderEngine::new();
         for (i, line) in lines.enumerate() {
             if line.is_empty() {
                 continue;
             }
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 5 {
-                return Err(format!("reminders line {}: expected 5 fields", i + 2));
+            let expected = if version == 1 { 5 } else { 7 };
+            if f.len() != expected {
+                return Err(format!(
+                    "reminders line {}: expected {expected} fields",
+                    i + 2
+                ));
             }
             let parse = |s: &str| {
                 s.parse::<i64>()
                     .map_err(|_| format!("reminders line {}: bad number {s:?}", i + 2))
             };
-            let key = ReminderKey {
-                event_id: unescape(f[0])?,
-                occurrence_start: DateTime::from_epoch_seconds_utc(parse(f[1])?),
-                minutes_before: parse(f[2])?,
+            let occurrence_start = DateTime::from_epoch_seconds_utc(parse(f[1])?);
+            let (key, kind, at_raw) = if version == 1 {
+                let minutes_before = parse(f[2])?;
+                (
+                    ReminderKey {
+                        event_id: unescape(f[0])?,
+                        occurrence_start,
+                        trigger: occurrence_start.add_minutes(-minutes_before),
+                        minutes_before,
+                        absolute: false,
+                    },
+                    f[3],
+                    f[4],
+                )
+            } else {
+                let absolute = match f[4] {
+                    "0" => false,
+                    "1" => true,
+                    other => {
+                        return Err(format!(
+                            "reminders line {}: bad absolute flag {other:?}",
+                            i + 2
+                        ))
+                    }
+                };
+                (
+                    ReminderKey {
+                        event_id: unescape(f[0])?,
+                        occurrence_start,
+                        trigger: DateTime::from_epoch_seconds_utc(parse(f[2])?),
+                        minutes_before: parse(f[3])?,
+                        absolute,
+                    },
+                    f[5],
+                    f[6],
+                )
             };
-            let at = DateTime::from_epoch_seconds_utc(parse(f[4])?);
-            let state = match f[3] {
+            let at = DateTime::from_epoch_seconds_utc(parse(at_raw)?);
+            let state = match kind {
                 "fired" => ReminderState::Fired { at },
                 "snoozed" => ReminderState::Snoozed { until: at },
                 "dismissed" => ReminderState::Dismissed,
@@ -377,6 +427,7 @@ mod tests {
             occurrence_start: start,
             trigger: start.add_minutes(-before),
             minutes_before: before,
+            absolute: false,
             action: ReminderAction::Display,
         }
     }
@@ -430,6 +481,42 @@ mod tests {
             1,
             "tomorrow's instance unaffected by today's dismiss"
         );
+    }
+
+    #[test]
+    fn absolute_firing_key_is_distinct_and_persists() {
+        // An absolute firing and a relative firing at the same
+        // trigger/occurrence are distinct keys: dismissing one
+        // does not dismiss the other.
+        let mut e = ReminderEngine::new();
+        let relative = due("a", dt(10, 0), 30); // trigger 09:30
+        let mut absolute = relative.clone();
+        absolute.absolute = true;
+        assert_ne!(ReminderKey::of(&relative), ReminderKey::of(&absolute));
+        assert_eq!(
+            e.poll(&[relative.clone(), absolute.clone()], dt(9, 30))
+                .len(),
+            2
+        );
+        e.dismiss(&ReminderKey::of(&absolute));
+        // v2 round-trip preserves the absolute flag + trigger.
+        let back = ReminderEngine::deserialize(&e.serialize()).unwrap();
+        assert_eq!(back, e);
+        assert_eq!(
+            back.state(&ReminderKey::of(&absolute)),
+            Some(ReminderState::Dismissed)
+        );
+        // v1 state still loads: trigger reconstructed from offset.
+        let v1 = "crabby-reminders\tv1\na\t1797318000\t30\tdismissed\t0\n";
+        let old = ReminderEngine::deserialize(v1).unwrap();
+        let key = ReminderKey {
+            event_id: "a".into(),
+            occurrence_start: DateTime::from_epoch_seconds_utc(1_797_318_000),
+            trigger: DateTime::from_epoch_seconds_utc(1_797_318_000).add_minutes(-30),
+            minutes_before: 30,
+            absolute: false,
+        };
+        assert_eq!(old.state(&key), Some(ReminderState::Dismissed));
     }
 
     #[test]

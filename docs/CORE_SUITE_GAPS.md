@@ -14,6 +14,14 @@ nothing here claims real-Windows/Mac proof.
   import (before/at/after start, TZID/floating forms, honest
   warn-and-skip for unrelatable zones); `RELATED=END` conversion
   sign fixed.
+- Calendar: absolute triggers are modelled as the single instant
+  they name (`ReminderTrigger::Absolute`, RFC 5545 §3.8.6.3), so
+  on a recurring event they fire once at that instant instead of
+  repeating at the first occurrence's offset; export round-trips
+  `VALUE=DATE-TIME` in the imported UTC/TZID/floating form
+  (seconds preserved), relative triggers still repeat per
+  occurrence. VALARM `REPEAT` remains unmodelled (warned on
+  import, fires once).
 - Explorer: FTP RMD folder delete, RNFR/RNTO rename, and
   recursive folder upload (MKD + STOR) in core and wired in the
   app (mock-server tested; empty folders only for delete, no
@@ -101,13 +109,11 @@ nothing here claims real-Windows/Mac proof.
    machinery, network/disk I/O counters on unsupported
    platforms.
 7. Paint: IME composition, editable text layers.
-8. Calendar: absolute triggers on recurring events repeat at
-   the first occurrence's offset (model is start-relative).
-9. Screenshot thin spots (2026-12-16 counts): Notes 12,
+8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 16, Paint 15 after
    this round; gallery 928 PNGs, index recounted.)
-10. Real-hardware verification debt across all apps: Windows
+9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
     CI (Linux/Windows/macOS/Nix) is the current ceiling.
