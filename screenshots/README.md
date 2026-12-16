@@ -2,11 +2,12 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**332 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**335 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
 - [accessibility-i18n](#accessibility-i18n) — 11 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
+- [apps/agent-host](#appsagent-host) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/browser](#appsbrowser) — 14 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup

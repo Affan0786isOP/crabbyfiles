@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-agent -p crabby-compat -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-agent -p crabby-agent-host -p crabby-compat -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -115,6 +115,7 @@ Name: "tools\store"; Description: "Crabby Store: Crabby suite app catalog and up
 Name: "tools\task_manager"; Description: "Crabby Task Manager: CPU, memory and process manager"; Types: full
 Name: "tools\agent"; Description: "Crabby Agent: Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)"; Types: full
 Name: "tools\agent_mcp"; Description: "Crabby Agent MCP: MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)"; Types: full
+Name: "tools\agent_host"; Description: "Crabby Agent Host: GUI approval window and MCP host for the Crabby semantic action bus (live app state, deny by default)"; Types: full
 Name: "tools\compat"; Description: "Crabby Compat: Proton/Wine detection and dry-run launch/VM plans (plan-only CLI, executes nothing)"; Types: full
 ; The shell layer is opt-in only: in no Type (so unchecked by
 ; default; "unchecked" is a [Tasks] flag, not a [Components]
@@ -163,6 +164,7 @@ Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: 
 Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task_manager
 Source: "{#RepoRoot}\target\release\crabby-agent.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent
 Source: "{#RepoRoot}\target\release\crabby-agent-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent_mcp
+Source: "{#RepoRoot}\target\release\crabby-agent-host.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\agent_host
 Source: "{#RepoRoot}\target\release\crabby-compat.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\compat
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 ; Shell surfaces: no [Icons] entries (nodisplay in the catalog);
@@ -204,6 +206,7 @@ Name: "{group}\Crabby Security Center"; Filename: "{app}\crabby-security.exe"; W
 Name: "{group}\Crabby Services"; Filename: "{app}\crabby-services.exe"; WorkingDir: "{app}"; Comment: "Service manager"; Components: tools\services
 Name: "{group}\Crabby Store"; Filename: "{app}\crabby-store.exe"; WorkingDir: "{app}"; Comment: "Crabby suite app catalog and updater"; Components: tools\store
 Name: "{group}\Crabby Task Manager"; Filename: "{app}\crabby-task-manager.exe"; WorkingDir: "{app}"; Comment: "CPU, memory and process manager"; Components: tools\task_manager
+Name: "{group}\Crabby Agent Host"; Filename: "{app}\crabby-agent-host.exe"; WorkingDir: "{app}"; Comment: "GUI approval window and MCP host for the Crabby semantic action bus (live app state, deny by default)"; Components: tools\agent_host
 Name: "{group}\Crabby Shell"; Filename: "{app}\crabby-shell.exe"; WorkingDir: "{app}"; Comment: "Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Components: shell
 
 [Registry]
@@ -281,6 +284,7 @@ begin
     RemoveIfDeselected('tools\task_manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
     RemoveIfDeselected('tools\agent', 'crabby-agent.exe', 'Crabby Agent');
     RemoveIfDeselected('tools\agent_mcp', 'crabby-agent-mcp.exe', 'Crabby Agent MCP');
+    RemoveIfDeselected('tools\agent_host', 'crabby-agent-host.exe', 'Crabby Agent Host');
     RemoveIfDeselected('tools\compat', 'crabby-compat.exe', 'Crabby Compat');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');
     RemoveIfDeselected('shell', 'crabby-launcher.exe', 'Crabby Launcher');

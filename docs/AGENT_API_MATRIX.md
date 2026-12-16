@@ -133,3 +133,21 @@ fields stripped); audit is persistent/hash-chained by default
 on the MCP host and fails closed. No `lock.*`/`login.*`
 action exists and the agent crate does not depend on the
 lock/login crates.
+
+## Update: GUI approval window, live hosting, undo tokens
+
+`crabby-agent-host` (new crate) is the GUI approval window:
+one shared host, MCP stdio on a side thread, confirmation
+requests deferred to a native Light/Dark/Glass window with
+exact plan/arguments (sanitized, truncation labelled) and
+deliberate Approve/Deny. `--live` / `--live-dir` host the
+real suite stores (clock, clipboard, browser profile, mail,
+calendar, notes, settings merge-save) with persistence after
+every mutation and undo; corrupt stores refuse startup;
+session-only apps are labelled at startup. `bus.undo` tokens
+now cover the suite facades wherever an exact inverse or
+bounded snapshot exists (see AGENT_BUS.md for the list and
+the honest exclusions); tokens capture previous values and
+refuse when state has moved on. Remaining: hosting inside
+the running suite apps' in-memory state, shared-types
+migration batches, security dispatch.

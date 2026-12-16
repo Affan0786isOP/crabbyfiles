@@ -526,11 +526,29 @@ impl SemanticApp for CalculatorApp {
                 )])))
             }
             "clear_history" => {
+                let snapshot: Vec<Json> = self
+                    .api
+                    .calc
+                    .history
+                    .iter()
+                    .map(|h| {
+                        Json::obj(vec![
+                            ("expression", Json::s(&h.expression)),
+                            ("result", Json::Num(h.result)),
+                        ])
+                    })
+                    .collect();
                 let n = self.api.clear_history(confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    (n > 0).then(|| UndoToken {
+                        description: format!("Restore {n} calculator history entries"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("restore_history")),
+                            ("entries", Json::Arr(snapshot)),
+                        ]),
+                    }),
                     None,
-                    Some("history cannot be restored".into()),
                 ))
             }
             "set_memory" => {
@@ -551,10 +569,10 @@ impl SemanticApp for CalculatorApp {
                     Json::obj(vec![("value", value.map(Json::Num).unwrap_or(Json::Null))]),
                     Some(UndoToken {
                         description: format!("Restore memory to {before:?}"),
-                        payload: Json::obj(vec![(
-                            "value",
-                            before.map(Json::Num).unwrap_or(Json::Null),
-                        )]),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("set_memory")),
+                            ("value", before.map(Json::Num).unwrap_or(Json::Null)),
+                        ]),
                     }),
                     None,
                 ))
@@ -565,12 +583,49 @@ impl SemanticApp for CalculatorApp {
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
-        let value = token.payload.get("value").and_then(Json::as_f64);
-        self.api.set_memory(value, true, now).map_err(classify)?;
-        Ok(Json::obj(vec![(
-            "value",
-            value.map(Json::Num).unwrap_or(Json::Null),
-        )]))
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_history") => {
+                let entries = token
+                    .payload
+                    .get("entries")
+                    .and_then(Json::as_arr)
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let mut restored = 0;
+                for entry in entries.iter().rev() {
+                    let expression = entry
+                        .get("expression")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !self
+                        .api
+                        .calc
+                        .history
+                        .iter()
+                        .any(|h| h.expression == expression)
+                    {
+                        self.api.calc.history.insert(
+                            0,
+                            crabby_calculator::HistoryEntry {
+                                expression,
+                                result: entry.get("result").and_then(Json::as_f64).unwrap_or(0.0),
+                            },
+                        );
+                        restored += 1;
+                    }
+                }
+                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            _ => {
+                let value = token.payload.get("value").and_then(Json::as_f64);
+                self.api.set_memory(value, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![(
+                    "value",
+                    value.map(Json::Num).unwrap_or(Json::Null),
+                )]))
+            }
+        }
     }
 }
 
@@ -578,6 +633,7 @@ impl SemanticApp for CalculatorApp {
 
 pub struct ClockApp {
     api: crabby_clock::AgentApi,
+    store: Option<PathBuf>,
 }
 
 impl ClockApp {
@@ -587,6 +643,7 @@ impl ClockApp {
         offset_min: i32,
     ) -> ClockApp {
         ClockApp {
+            store: None,
             api: crabby_clock::AgentApi::new(
                 alarms,
                 timers,
@@ -598,6 +655,16 @@ impl ClockApp {
                 },
             ),
         }
+    }
+}
+
+impl ClockApp {
+    /// Live hosting: persist alarms to `path` after every
+    /// mutation/undo (same file format as Crabby Clock's
+    /// `--store` / `CRABBY_CLOCK_STORE`).
+    pub fn with_store(mut self, path: PathBuf) -> ClockApp {
+        self.store = Some(path);
+        self
     }
 }
 
@@ -831,8 +898,14 @@ impl SemanticApp for ClockApp {
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
+                    Some(UndoToken {
+                        description: format!("Delete timer {id}"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("delete_timer")),
+                            ("id", Json::Num(id as f64)),
+                        ]),
+                    }),
                     None,
-                    Some("timers are session state; no undo".into()),
                 ))
             }
             other => Err(BusError::UnknownAction {
@@ -840,8 +913,33 @@ impl SemanticApp for ClockApp {
             }),
         }
     }
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                    }
+                }
+                crabby_clock::save_alarms(&self.api.alarms, path)
+            }
+        }
+    }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete_timer") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let before = self.api.timers.len();
+                self.api.timers.retain(|t| t.id != id);
+                if self.api.timers.len() == before {
+                    return Err(BusError::Failed {
+                        reason: format!("timer {id} no longer exists"),
+                    });
+                }
+                Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
             Some("delete_alarm") => {
                 let id = arg_u64(&token.payload, "id")?;
                 self.api.delete_alarm(id, true, now).map_err(classify)?;
@@ -895,6 +993,7 @@ impl SemanticApp for ClockApp {
 
 pub struct ClipboardApp {
     api: crabby_clipboard::AgentApi,
+    store: Option<PathBuf>,
 }
 
 impl ClipboardApp {
@@ -902,6 +1001,7 @@ impl ClipboardApp {
     /// explicitly enabled by the host.
     pub fn new(history: crabby_clipboard::History, can_read_sensitive: bool) -> ClipboardApp {
         ClipboardApp {
+            store: None,
             api: crabby_clipboard::AgentApi::new(
                 history,
                 crabby_clipboard::AgentPermissions {
@@ -912,6 +1012,17 @@ impl ClipboardApp {
                 },
             ),
         }
+    }
+}
+
+impl ClipboardApp {
+    /// Live hosting: persist history to `path` after every
+    /// mutation/undo (same format as Crabby Clipboard's
+    /// `--store`; sensitive entries are withheld by the
+    /// serializer, exactly as in the GUI app).
+    pub fn with_store(mut self, path: PathBuf) -> ClipboardApp {
+        self.store = Some(path);
+        self
     }
 }
 
@@ -1075,6 +1186,20 @@ impl SemanticApp for ClipboardApp {
             other => Err(BusError::UnknownAction {
                 id: format!("clipboard.{other}"),
             }),
+        }
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                    }
+                }
+                crabby_clipboard::save_history(&self.api.history, path).map(|_| ())
+            }
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {

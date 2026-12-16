@@ -498,6 +498,20 @@ impl Center {
     pub fn get(&self, id: u64) -> Option<&Notification> {
         self.items.iter().find(|n| n.id == id)
     }
+    /// Restore previously dismissed/cleared notifications
+    /// (agent undo): items whose id is not currently live are
+    /// re-inserted in snapshot order; live items and history
+    /// are untouched. Returns how many came back.
+    pub fn restore_items(&mut self, snapshot: Vec<Notification>) -> usize {
+        let mut restored = 0;
+        for item in snapshot.into_iter().rev() {
+            if !self.items.iter().any(|n| n.id == item.id) {
+                self.items.insert(0, item);
+                restored += 1;
+            }
+        }
+        restored
+    }
     pub fn unread(&self, now_unix: i64) -> usize {
         self.items
             .iter()

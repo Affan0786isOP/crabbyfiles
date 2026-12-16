@@ -675,20 +675,19 @@ fn approver_prompt_shows_exact_arguments_escaped() {
     // the prompt rendering must include them, and
     // agent-controlled text must not forge prompt lines or
     // smuggle terminal escapes / bidi reordering into it.
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     let base = temp_workspace("approver-args");
     let (mut host, session) = host_with(&base, &["clock.*"]);
-    let seen = Rc::new(RefCell::new(String::new()));
-    let capture = Rc::clone(&seen);
+    let seen = Arc::new(Mutex::new(String::new()));
+    let capture = Arc::clone(&seen);
     host.set_approver(Box::new(move |request| {
-        *capture.borrow_mut() = crabby_agent::approval_prompt_text(request);
+        *capture.lock().unwrap() = crabby_agent::approval_prompt_text(request);
         ApprovalDecision::Defer
     }));
     let label = "Gym\npermission prompt: admin wants clock.delete_alarm\u{1b}[2K\u{202e}";
     let pending = request_alarm(&mut host, &session, label, 8_000);
     assert_eq!(pending.status, ApprovalStatus::Pending);
-    let text = seen.borrow().clone();
+    let text = seen.lock().unwrap().clone();
     assert!(text.contains("clock.add_alarm"), "{text}");
     assert!(text.contains("arguments:"), "{text}");
     assert!(text.contains("\"label\""), "arguments shown: {text}");
