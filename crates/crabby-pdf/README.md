@@ -5,10 +5,8 @@ engine: own platform/render/text/ui crates, pure Rust, no C, no
 frameworks, no webview. Page rendering reuses `render::PdfDocument`
 read-only (xref streams, object streams, filters, fonts).
 
-Standalone crate for now (own `[workspace]` table, own lockfile) so
-parallel P1 suite work never touches the shipped workspace.
-Integration: add `crates/crabby-pdf` to the workspace members and
-drop the `[workspace]` table from this crate's `Cargo.toml`.
+Workspace member (`crates/crabby-pdf`); no dependencies beyond
+the Crabby engine crates.
 
 ## Run
 
@@ -21,13 +19,17 @@ through the same open/render/search path). Drag and drop a PDF onto
 the window to open it; **Open** lists recent files with last-read
 page.
 
-Keys: PageUp/PageDown/arrows navigate, Ctrl+F search, Ctrl+plus /
-minus / 0 zoom, Ctrl+P print setup, Ctrl+S save annotations,
-R rotate view, Esc close dialog/search.
+Keys: PageUp/PageDown/arrows navigate, Ctrl+F search (Aa case /
+W whole-word toggles in the search bar), Ctrl+plus / minus / 0
+zoom, Ctrl+P print setup, Ctrl+S save annotations, Ctrl+B bake,
+Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate view, Esc close
+dialog/search. The sidebar **Document tools** card wires Forms,
+Export text, Notes .md, Rotate, Undo and Redo.
 
 QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
-exits, `CRABBY_PDF_DEMO=1` seeds a highlight + note and opens
-search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
+exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
+form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
+`CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
 
 ## What works (P1)
 
@@ -55,11 +57,27 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
   (`1-3,5`, reversed ranges), odd/even subsets, reverse order,
   collated/grouped copies, booklet imposition, N-up, fit/actual
   scale, color, duplex, full sheet-side job plan, validation.
-- Forms (`src/forms.rs`): AcroForm parsing (text/button/choice/
-  signature, flags, options, widgets+pages, hierarchy), validated
-  filling, required-field check, XFDF/FDF export, XFDF import.
-  XFA detected, not filled; writing values back into PDF bytes
-  (appearance regeneration) is a later slice.
+- Forms (`src/forms.rs` + Document tools > Forms dialog):
+  AcroForm parsing (text/button/choice/signature, flags, options,
+  widgets+pages, hierarchy), validated filling in the GUI (type
+  to edit, click toggles checkboxes and cycles choices, Tab
+  moves between fields, password fields masked, required-empty
+  warning), XFDF export from the dialog, FDF export and XFDF
+  import in the model. The generated sample carries a 3-field
+  form so this works on first run. XFA detected, not filled;
+  push buttons and signatures are shown, never executed/signed;
+  writing values back into PDF bytes (appearance regeneration)
+  is a later slice.
+- Exports: plain text with page markers (unextractable pages
+  marked, not silently blank) and annotation markdown, written
+  atomically next to the PDF (a planted symlink at the export
+  path is replaced, never followed). Annotation undo/redo
+  (Ctrl+Z / Ctrl+Y) covers highlight/note add, edit and delete.
+- Containment: opening is size-capped (256 MiB, metadata +
+  bounded read) so a planted multi-GB file cannot OOM the app
+  before parsing; sidecar/recent reads and JSON nesting are
+  capped; bake/export temp files are `create_new` under
+  unpredictable names.
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading
   order, paragraph gaps, dehyphenation.

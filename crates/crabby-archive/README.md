@@ -56,8 +56,25 @@ new dependencies). Container/codec work is reused read-only from
   the folder chain) and flagged in the table. Decryption is
   **not** supported yet; encrypted entries are refused for extract
   and skipped-with-note in tests. No password prompt is faked.
+- Listing controls: filter box (Ctrl+F), sort cycle (archive
+  order / name / size / newest), bounded entry Preview (text
+  with truncation note, binary as hex head, encrypted/link
+  refusals surfaced), explicit extract overwrite mode
+  (skip / replace / fail), Ctrl+click multi-select with
+  extract-selected, arrow-key selection, per-row create-queue
+  remove (removing the first of two same-name items promotes
+  the duplicate back to Ready; queued symlinks are marked and
+  never followed).
 - Light / Dark / Glass themes, Windows-familiar toolbar + table +
   sidebar layout, drop an archive to open it, drop files to queue.
+- Containment: open is size-capped (512 MiB) with a listed-entry
+  cap; read/preview/test enforce the decompression-bomb budget
+  before inflating; extraction decode-verifies every entry
+  (CRC + decoded size vs listing) before writing anything, so a
+  corrupt or size-lying entry leaves no partial tree (I/O errors
+  mid-write are reported, not hidden); create-queue expansion is
+  depth/item/byte capped with no-follow reads; a failed create
+  write removes the truncated archive.
 
 ## Use
 
@@ -65,16 +82,16 @@ new dependencies). Container/codec work is reused read-only from
 cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dark|glass] [ARCHIVE]
 ```
 
-Keys: `E` extract all, `T` test. With no archive argument a
-clearly labeled sample archive is shown.
+Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
+Ctrl+F filter, arrows move selection, Esc closes dialogs/filter.
+With no archive argument a clearly labeled sample archive is
+shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
+`CRABBY_ARCHIVE_FILTER=text`, `CRABBY_ARCHIVE_SORT=name|size|modified`.
 
 ## Honest caveats
 
-- This crate is deliberately **not** yet a member of the
-  CrabbyFiles workspace (its `Cargo.toml` carries an empty
-  `[workspace]` table) so parallel suite work does not touch the
-  shared manifest. Integration step: add it to workspace members
-  and drop that table.
+- Workspace member (`crates/crabby-archive`); no dependencies
+  beyond the Crabby engine crates.
 - 7z/RAR writing, archive passwords (encrypt or decrypt),
   assembling/extracting split archives (volumes are detected and
   refused honestly, not joined), ZIP64 listing/extraction in core

@@ -9,7 +9,16 @@ use std::path::{Path, PathBuf};
 
 use render::{Image, PdfDocument};
 
+use crate::forms::{parse_form, Form};
 use crate::scan::{self, OutlineItem, Scan};
+
+/// Hard cap on a PDF opened from disk or bytes. The document is
+/// held in memory by the render engine and scanned for text, so
+/// an unbounded read of a planted multi-GB "PDF" is a memory
+/// DoS before any parser validation runs. 256 MiB is far above
+/// real-world reader documents; larger files are refused with a
+/// clear message instead of OOM-killing the app.
+pub const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -17,6 +26,9 @@ pub enum OpenError {
     /// The render engine rejected the bytes (message from it).
     Parse(String),
     NotPdf,
+    /// File exceeds [`MAX_PDF_BYTES`]; refused before reading it
+    /// all into memory.
+    TooLarge(u64),
 }
 
 impl std::fmt::Display for OpenError {
@@ -25,6 +37,12 @@ impl std::fmt::Display for OpenError {
             OpenError::Io(e) => write!(f, "{e}"),
             OpenError::Parse(m) => write!(f, "could not open PDF: {m}"),
             OpenError::NotPdf => write!(f, "not a PDF file"),
+            OpenError::TooLarge(n) => write!(
+                f,
+                "PDF is {} - larger than the {} in-memory limit",
+                human_size(*n),
+                human_size(MAX_PDF_BYTES)
+            ),
         }
     }
 }
@@ -39,11 +57,31 @@ pub struct Document {
     pub author: Option<String>,
     pub version: String,
     pub file_size: u64,
+    /// AcroForm model parsed at open (empty when the document
+    /// has no form). The GUI edits this model and exports
+    /// XFDF/FDF; writing values back into PDF bytes is a later
+    /// slice (see `forms` module docs).
+    pub form: Form,
 }
 
 impl Document {
     pub fn open_path(path: &Path) -> Result<Document, OpenError> {
-        let bytes = std::fs::read(path).map_err(OpenError::Io)?;
+        // Bounded read: check metadata first, then read through
+        // a `take` cap so a file that grows (or lies about its
+        // size, e.g. a FIFO/device) still cannot exhaust memory.
+        use std::io::Read as _;
+        let meta = std::fs::metadata(path).map_err(OpenError::Io)?;
+        if meta.is_file() && meta.len() > MAX_PDF_BYTES {
+            return Err(OpenError::TooLarge(meta.len()));
+        }
+        let file = std::fs::File::open(path).map_err(OpenError::Io)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PDF_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(OpenError::Io)?;
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            return Err(OpenError::TooLarge(bytes.len() as u64));
+        }
         let mut doc = Self::open_bytes(&bytes)?;
         doc.path = Some(path.to_path_buf());
         if doc.scan.title.is_none() {
@@ -55,11 +93,18 @@ impl Document {
     }
 
     pub fn open_bytes(bytes: &[u8]) -> Result<Document, OpenError> {
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            return Err(OpenError::TooLarge(bytes.len() as u64));
+        }
         if !render::is_pdf(bytes) {
             return Err(OpenError::NotPdf);
         }
         let inner = PdfDocument::open(bytes).map_err(|e| OpenError::Parse(format!("{e:?}")))?;
         let scan = scan::scan(bytes);
+        // Form parsing is best-effort at open: a malformed
+        // AcroForm must not block reading the document. The
+        // empty model + has_xfa flag keep the UI honest.
+        let form = parse_form(bytes).unwrap_or_default();
         let title = scan
             .title
             .clone()
@@ -73,6 +118,7 @@ impl Document {
             path: None,
             title,
             file_size: bytes.len() as u64,
+            form,
         })
     }
 
@@ -141,6 +187,37 @@ impl Document {
             .count()
     }
 
+    pub fn has_form(&self) -> bool {
+        !self.form.fields.is_empty() || self.form.has_xfa
+    }
+
+    /// Plain-text export of the extracted page text, with page
+    /// markers. Pages the scan could not reach (object-stream
+    /// PDFs) are marked as such instead of silently blank, so
+    /// the export never pretends to be complete when it is not.
+    pub fn export_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.title);
+        out.push_str("\n");
+        if let Some(author) = &self.author {
+            out.push_str(&format!("by {author}\n"));
+        }
+        for (i, text) in self.scan.page_texts.iter().enumerate() {
+            out.push_str(&format!(
+                "\n----- Page {} of {} -----\n",
+                i + 1,
+                self.page_count()
+            ));
+            if text.trim().is_empty() {
+                out.push_str("[no extractable text on this page]\n");
+            } else {
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// "3 pages - PDF 1.4 - 12 KB" style summary.
     pub fn summary(&self) -> String {
         format!(
@@ -197,6 +274,29 @@ mod tests {
         assert!(matches!(
             Document::open_bytes(b"hello world, not a pdf"),
             Err(OpenError::NotPdf)
+        ));
+    }
+
+    #[test]
+    fn sample_form_and_text_export() {
+        let doc = Document::sample();
+        assert!(doc.has_form(), "sample carries an AcroForm");
+        assert!(doc.form.field("full_name").is_some());
+        assert!(doc.form.field("agree").is_some());
+        assert!(doc.form.field("color").is_some());
+        let text = doc.export_text();
+        assert!(text.contains("Page 1 of 3"), "{text}");
+        assert!(text.contains("Welcome"), "{text}");
+    }
+
+    #[test]
+    fn rejects_oversized_bytes_before_parsing() {
+        // Length check runs before is_pdf, so a sparse-looking
+        // oversized buffer is refused without a parse attempt.
+        let big = vec![0u8; (MAX_PDF_BYTES + 1) as usize];
+        assert!(matches!(
+            Document::open_bytes(&big),
+            Err(OpenError::TooLarge(_))
         ));
     }
 
