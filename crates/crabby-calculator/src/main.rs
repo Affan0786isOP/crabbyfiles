@@ -1,5 +1,6 @@
 //! Crabby Calculator — standard / scientific / units /
-//! programmer calculator on the Crabby UI engine (own
+//! programmer / graphing / date-and-statistics calculator on
+//! the Crabby UI engine (own
 //! platform/render/text/theme crates, no frameworks, no new
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
@@ -17,15 +18,24 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_calculator::analysis::{breakdown_between, loan, parse_dataset, summarize, Date};
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
+use crabby_calculator::engine::{evaluate_with_x, AngleMode};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-const TABS: [&str; 4] = ["Standard", "Scientific", "Units", "Programmer"];
+const TABS: [&str; 6] = [
+    "Standard",
+    "Scientific",
+    "Units",
+    "Programmer",
+    "Graphing",
+    "Date & Stats",
+];
 
 struct App {
     kind: ThemeKind,
@@ -48,6 +58,18 @@ struct App {
     prog_word: WordSize,
     prog_pending: Option<(u64, BitOp)>,
     prog_entry: String,
+    // Graphing tab
+    graph_expr: String,
+    graph_range: f64,
+    // Date & Stats tab
+    stats_text: String,
+    focus_stats: bool,
+    date_a: Date,
+    date_b: Date,
+    add_days: i64,
+    loan_principal: f64,
+    loan_rate: f64,
+    loan_years: u32,
 }
 
 impl App {
@@ -79,6 +101,16 @@ impl App {
             prog_word: WordSize::Bits32,
             prog_pending: None,
             prog_entry: String::new(),
+            graph_expr: "sin(x) + x/4".into(),
+            graph_range: 10.0,
+            stats_text: "2, 4, 4, 4, 5, 5, 7, 9".into(),
+            focus_stats: false,
+            date_a: Date::new(2026, 12, 15).unwrap(),
+            date_b: Date::new(2027, 12, 25).unwrap(),
+            add_days: 30,
+            loan_principal: 200_000.0,
+            loan_rate: 6.0,
+            loan_years: 30,
         }
     }
 
@@ -104,7 +136,9 @@ impl App {
                     0 => "Standard calculator. History tape on the right.".into(),
                     1 => "Scientific: function keys wrap the current expression.".into(),
                     2 => "Unit converter. No currency: live rates need a network service.".into(),
-                    _ => "Programmer: bitwise ops, word sizes and a clickable bit grid.".into(),
+                    3 => "Programmer: bitwise ops, word sizes and a clickable bit grid.".into(),
+                    4 => "Graphing: type an expression in x (radians), or pick a preset.".into(),
+                    _ => "Date difference, dataset statistics and loan maths.".into(),
                 };
             }
             return;
@@ -132,6 +166,75 @@ impl App {
             if let Some(v) = self.calc.current_value() {
                 self.pending_copy = Some(crabby_calculator::engine::plain_number(v));
                 self.status = "Result copied to the clipboard.".into();
+            }
+            return;
+        }
+        // Graphing
+        if let Some(expr) = id.strip_prefix("graph-preset:") {
+            self.graph_expr = expr.to_string();
+            self.status = format!("Graphing y = {expr} (radians).");
+            return;
+        }
+        if id == "graph-zoom-in" {
+            self.graph_range = (self.graph_range / 1.5).max(1.0);
+            return;
+        }
+        if id == "graph-zoom-out" {
+            self.graph_range = (self.graph_range * 1.5).min(1000.0);
+            return;
+        }
+        if id == "graph-clear" {
+            self.graph_expr.clear();
+            return;
+        }
+        // Date & Stats
+        if id == "stats-field" {
+            self.focus_stats = true;
+            return;
+        }
+        if let Some(data) = id.strip_prefix("stats-preset:") {
+            self.stats_text = data.to_string();
+            self.focus_stats = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("date-step:") {
+            // date-step:<a|b>:<y|m|d>:<delta>
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 3 {
+                if let Ok(delta) = parts[2].parse::<i64>() {
+                    let date = if parts[0] == "a" {
+                        &mut self.date_a
+                    } else {
+                        &mut self.date_b
+                    };
+                    *date = step_date(*date, parts[1], delta);
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("add-days:") {
+            if let Ok(delta) = n.parse::<i64>() {
+                self.add_days = (self.add_days + delta).clamp(-36500, 36500);
+            }
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("loan-step:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() == 2 {
+                if let Ok(delta) = parts[1].parse::<f64>() {
+                    match parts[0] {
+                        "principal" => {
+                            self.loan_principal =
+                                (self.loan_principal + delta).clamp(0.0, 10_000_000.0)
+                        }
+                        "rate" => self.loan_rate = (self.loan_rate + delta).clamp(0.0, 30.0),
+                        "years" => {
+                            self.loan_years =
+                                (self.loan_years as i64 + delta as i64).clamp(1, 50) as u32
+                        }
+                        _ => {}
+                    }
+                }
             }
             return;
         }
@@ -304,6 +407,8 @@ impl App {
             "floor" => Key::Func("floor"),
             "ceil" => Key::Func("ceil"),
             "round" => Key::Func("round"),
+            "gamma" => Key::Func("gamma"),
+            "phi" => Key::Constant("phi"),
             _ => return,
         };
         self.calc.press(key);
@@ -397,7 +502,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Calculator",
-        "Standard, scientific, units and programmer modes",
+        "Standard, scientific, units, programmer, graphing and more",
         app.kind,
         &pal,
         &mut app.hits,
@@ -447,7 +552,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         2 => draw_units_tab(
             app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
         ),
-        _ => draw_prog_tab(
+        3 => draw_prog_tab(
+            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+        ),
+        4 => draw_graph_tab(
+            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+        ),
+        _ => draw_date_stats_tab(
             app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
         ),
     }
@@ -468,6 +579,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let right = match app.tab {
         2 => "No currency conversion (needs live rates)",
         3 => "Click bits to toggle them",
+        4 => "Graphing uses radians",
+        5 => "Gregorian calendar dates",
         _ => "Ctrl+C copy result  ·  Ctrl+V paste expression",
     };
     chrome::draw_statusbar(
@@ -661,7 +774,7 @@ fn draw_keypad_tab(
         }
     }
     let note = if scientific {
-        "Factorial: integers only (no gamma)"
+        "Factorial uses gamma: 0.5! works"
     } else {
         "Scientific tab adds trig, logs and constants"
     };
@@ -1098,6 +1211,546 @@ fn draw_prog_tab(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn step_date(date: Date, part: &str, delta: i64) -> Date {
+    match part {
+        "d" => date.add_days(delta),
+        "m" => {
+            let total = date.year * 12 + (date.month as i64 - 1) + delta;
+            let year = total.div_euclid(12);
+            let month = total.rem_euclid(12) as u32 + 1;
+            let day = date
+                .day
+                .min(crabby_calculator::analysis::days_in_month(year, month));
+            Date::new(year, month, day).unwrap_or(date)
+        }
+        _ => {
+            let year = date.year + delta;
+            let day = date
+                .day
+                .min(crabby_calculator::analysis::days_in_month(year, date.month));
+            Date::new(year, date.month, day).unwrap_or(date)
+        }
+    }
+}
+
+/// Compact button for stepper grids (chrome::button truncates
+/// short labels in narrow cells due to its side padding).
+fn small_button(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    style: Btn,
+    pal: &Pal,
+    hover: bool,
+) {
+    let (fill, ink) = match style {
+        Btn::Accent => (CRAB, Color::WHITE),
+        Btn::Selected => (pal.card_sel, pal.ink),
+        Btn::Disabled => (pal.key.with_alpha(110), pal.faint),
+        _ => (if hover { pal.card_sel } else { pal.key }, pal.ink),
+    };
+    p.rounded_rect(r, 8.0, fill);
+    p.border(r, 8.0, 1.0, pal.border);
+    let size = if text.width(label, 12.5) > r.width() - 6.0 {
+        11.0
+    } else {
+        12.5
+    };
+    text.draw_center(
+        p,
+        label,
+        r.x() + r.width() / 2.0,
+        r.y() + r.height() / 2.0 + 4.5,
+        size,
+        ink,
+        style == Btn::Accent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_graph_tab(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    // Expression field: y = <expr in x>
+    let field = Rect::new(x, y, w - 196.0, 46.0);
+    if glass {
+        p.rounded_rect(field, 12.0, pal.paper);
+        p.border(field, 12.0, 1.0, pal.border);
+    } else {
+        chrome::card(p, field, pal, glass);
+    }
+    text.draw(p, "y =", x + 18.0, y + 30.0, 18.0, pal.muted);
+    let shown = text.fit(&app.graph_expr.clone(), 18.0, field.width() - 90.0);
+    text.draw(p, &shown, x + 62.0, y + 30.0, 18.0, pal.ink);
+    text.draw_right(
+        p,
+        "radians",
+        field.x() + field.width() - 16.0,
+        y + 30.0,
+        12.0,
+        pal.faint,
+        false,
+    );
+    for (i, (label, id)) in [
+        ("-", "graph-zoom-out"),
+        ("+", "graph-zoom-in"),
+        ("Clear", "graph-clear"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bw = if *label == "Clear" { 76.0 } else { 48.0 };
+        let bx = x + w - 184.0 + i as f32 * 56.0;
+        let r = Rect::new(bx, y + 4.0, bw, 38.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, *id);
+    }
+    // Presets.
+    let presets = [
+        "sin(x) + x/4",
+        "x^2 - 2",
+        "cos(x)*x/3",
+        "1/x",
+        "sqrt(x)",
+        "exp(-x^2/8)",
+        "tan(x)",
+    ];
+    let mut px = x;
+    let py = y + 58.0;
+    for preset in presets {
+        let bw = text.width(preset, 12.5) + 28.0;
+        if px + bw > x + w {
+            break;
+        }
+        let r = Rect::new(px, py, bw, 32.0);
+        let active = app.graph_expr == preset;
+        small_button(
+            text,
+            p,
+            r,
+            preset,
+            if active { Btn::Selected } else { Btn::Normal },
+            pal,
+            r.contains(app.hover),
+        );
+        app.hits.push(r, format!("graph-preset:{preset}"));
+        px += bw + 8.0;
+    }
+
+    // Plot card.
+    let plot = Rect::new(x, y + 102.0, w, h - 102.0);
+    if glass {
+        p.rounded_rect(plot, 12.0, pal.paper);
+        p.border(plot, 12.0, 1.0, pal.border);
+    } else {
+        chrome::card(p, plot, pal, glass);
+    }
+    let range = app.graph_range;
+    let y_range = range * (plot.height() / plot.width()) as f64;
+    let to_px = |vx: f64, vy: f64| -> Point {
+        Point::new(
+            plot.x() + ((vx + range) / (2.0 * range)) as f32 * plot.width(),
+            plot.y() + plot.height() - ((vy + y_range) / (2.0 * y_range)) as f32 * plot.height(),
+        )
+    };
+    // Gridlines at a 1/2/5 step.
+    let step = {
+        let raw = range / 5.0;
+        let mag = 10f64.powf(raw.log10().floor());
+        [1.0, 2.0, 5.0, 10.0]
+            .iter()
+            .map(|m| m * mag)
+            .find(|s| *s >= raw)
+            .unwrap_or(10.0 * mag)
+    };
+    let mut gx = (-range / step).ceil() * step;
+    while gx <= range {
+        let a = to_px(gx, -y_range);
+        let b = to_px(gx, y_range);
+        let axis = gx.abs() < step * 0.01;
+        p.line(
+            a,
+            b,
+            if axis { 1.8 } else { 1.0 },
+            if axis {
+                pal.muted
+            } else {
+                pal.border.with_alpha(130)
+            },
+        );
+        if !axis {
+            text.draw_center(
+                p,
+                &format_number(gx),
+                a.x.clamp(plot.x() + 16.0, plot.x() + plot.width() - 16.0),
+                plot.y() + plot.height() - 8.0,
+                11.0,
+                pal.faint,
+                false,
+            );
+        }
+        gx += step;
+    }
+    let mut gy = (-y_range / step).ceil() * step;
+    while gy <= y_range {
+        let a = to_px(-range, gy);
+        let b = to_px(range, gy);
+        let axis = gy.abs() < step * 0.01;
+        p.line(
+            a,
+            b,
+            if axis { 1.8 } else { 1.0 },
+            if axis {
+                pal.muted
+            } else {
+                pal.border.with_alpha(130)
+            },
+        );
+        if !axis {
+            text.draw(
+                p,
+                &format_number(gy),
+                plot.x() + 8.0,
+                a.y - 4.0,
+                11.0,
+                pal.faint,
+            );
+        }
+        gy += step;
+    }
+    text.draw(
+        p,
+        "0",
+        to_px(0.0, 0.0).x + 6.0,
+        to_px(0.0, 0.0).y + 16.0,
+        11.0,
+        pal.faint,
+    );
+
+    // Sample the curve; break the line at errors/asymptotes.
+    let samples = 720;
+    let mut prev: Option<Point> = None;
+    let mut prev_y: Option<f64> = None;
+    let mut any = false;
+    for i in 0..=samples {
+        let vx = -range + 2.0 * range * i as f64 / samples as f64;
+        match evaluate_with_x(&app.graph_expr, AngleMode::Rad, vx) {
+            Ok(vy) if vy.is_finite() && vy.abs() <= y_range * 1.6 => {
+                let pt = to_px(vx, vy);
+                if let (Some(pp), Some(py)) = (prev, prev_y) {
+                    if (vy - py).abs() <= y_range * 1.2 {
+                        p.line(pp, pt, 2.6, CRAB);
+                        any = true;
+                    }
+                }
+                prev = Some(pt);
+                prev_y = Some(vy);
+            }
+            _ => {
+                prev = None;
+                prev_y = None;
+            }
+        }
+    }
+    if app.graph_expr.trim().is_empty() {
+        text.draw_center(
+            p,
+            "Type an expression in x, e.g. sin(x) + x/4",
+            plot.x() + plot.width() / 2.0,
+            plot.y() + plot.height() / 2.0,
+            15.0,
+            pal.muted,
+            false,
+        );
+    } else if !any {
+        text.draw_center(
+            p,
+            "Nothing to plot in this range (check the expression)",
+            plot.x() + plot.width() / 2.0,
+            plot.y() + plot.height() / 2.0,
+            15.0,
+            pal.danger,
+            false,
+        );
+    }
+    // Value readout at x = 0 / 1.
+    let readout = match (
+        evaluate_with_x(&app.graph_expr, AngleMode::Rad, 0.0),
+        evaluate_with_x(&app.graph_expr, AngleMode::Rad, 1.0),
+    ) {
+        (Ok(a), Ok(b)) => format!(
+            "f(0) = {}    f(1) = {}",
+            format_number((a * 1e6).round() / 1e6),
+            format_number((b * 1e6).round() / 1e6)
+        ),
+        (Ok(a), Err(_)) => format!("f(0) = {}", format_number((a * 1e6).round() / 1e6)),
+        _ => String::new(),
+    };
+    if !readout.is_empty() {
+        text.draw_right(
+            p,
+            &readout,
+            plot.x() + plot.width() - 14.0,
+            plot.y() + 24.0,
+            13.0,
+            pal.muted,
+            false,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_date_stats_tab(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let col_w = (w - 16.0) / 2.0;
+    // ---- left: dates + loan ----
+    let left = Rect::new(x, y, col_w, h);
+    chrome::card(p, left, pal, glass);
+    chrome::heading(text, p, "Date difference", x + 18.0, y + 30.0, pal);
+    let mut cy = y + 48.0;
+    for (which, label, date) in [("a", "From", app.date_a), ("b", "To", app.date_b)] {
+        text.draw(p, label, x + 18.0, cy + 20.0, 13.0, pal.muted);
+        text.draw_bold(
+            p,
+            &format!("{} ({})", date.label(), date.weekday_name()),
+            x + 70.0,
+            cy + 20.0,
+            15.0,
+            pal.ink,
+        );
+        cy += 30.0;
+        // Y / M / D steppers.
+        let mut bx = x + 18.0;
+        for (part, name) in [("y", "Year"), ("m", "Month"), ("d", "Day")] {
+            text.draw(p, name, bx, cy + 20.0, 12.0, pal.faint);
+            bx += 44.0;
+            for (sign, delta) in [("-", -1i64), ("+", 1i64)] {
+                let r = Rect::new(bx, cy, 34.0, 30.0);
+                small_button(text, p, r, sign, Btn::Normal, pal, r.contains(app.hover));
+                app.hits
+                    .push(r, format!("date-step:{which}:{part}:{delta}"));
+                bx += 40.0;
+            }
+            bx += 10.0;
+        }
+        cy += 44.0;
+    }
+    let days = app.date_a.days_until(app.date_b);
+    let breakdown = if days >= 0 {
+        breakdown_between(app.date_a, app.date_b)
+    } else {
+        breakdown_between(app.date_b, app.date_a)
+    };
+    let (yy, mm, dd) = breakdown.unwrap_or((0, 0, 0));
+    text.draw_bold(
+        p,
+        &format!("{} days", format_number(days as f64)),
+        x + 18.0,
+        cy + 26.0,
+        26.0,
+        CRAB,
+    );
+    text.draw(
+        p,
+        &format!(
+            "= {yy} years, {mm} months, {dd} days{}",
+            if days < 0 { " (To is before From)" } else { "" }
+        ),
+        x + 18.0,
+        cy + 52.0,
+        13.5,
+        pal.muted,
+    );
+    cy += 76.0;
+    // Add days.
+    text.draw(p, "From + days:", x + 18.0, cy + 20.0, 13.0, pal.muted);
+    let mut bx = x + 118.0;
+    for (label, delta) in [("-30", -30i64), ("-1", -1), ("+1", 1), ("+30", 30)] {
+        let r = Rect::new(bx, cy, 48.0, 30.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, format!("add-days:{delta}"));
+        bx += 54.0;
+    }
+    let landed = app.date_a.add_days(app.add_days);
+    text.draw(
+        p,
+        &format!(
+            "{} days -> {} ({})",
+            app.add_days,
+            landed.label(),
+            landed.weekday_name()
+        ),
+        x + 18.0,
+        cy + 56.0,
+        13.5,
+        pal.ink,
+    );
+    cy += 84.0;
+    // Loan.
+    chrome::heading(text, p, "Loan", x + 18.0, cy + 16.0, pal);
+    cy += 28.0;
+    for (label, value, key, step) in [
+        (
+            "Principal",
+            format!("${}", format_number(app.loan_principal)),
+            "principal",
+            10_000.0,
+        ),
+        ("Rate %", format!("{:.2}", app.loan_rate), "rate", 0.25),
+        ("Years", format!("{}", app.loan_years), "years", 1.0),
+    ] {
+        text.draw(p, label, x + 18.0, cy + 20.0, 13.0, pal.muted);
+        text.draw_bold(p, &value, x + 110.0, cy + 20.0, 14.5, pal.ink);
+        let mut bx = x + col_w - 92.0;
+        for (sign, delta) in [("-", -step), ("+", step)] {
+            let r = Rect::new(bx, cy, 38.0, 30.0);
+            small_button(text, p, r, sign, Btn::Normal, pal, r.contains(app.hover));
+            app.hits.push(r, format!("loan-step:{key}:{delta}"));
+            bx += 44.0;
+        }
+        cy += 40.0;
+    }
+    if let Some(l) = loan(app.loan_principal, app.loan_rate, app.loan_years * 12) {
+        text.draw_bold(
+            p,
+            &format!("${:.2} / month", l.monthly_payment),
+            x + 18.0,
+            cy + 24.0,
+            20.0,
+            CRAB,
+        );
+        text.draw(
+            p,
+            &format!(
+                "Total ${}  ·  interest ${}",
+                format_number((l.total_paid * 100.0).round() / 100.0),
+                format_number((l.total_interest * 100.0).round() / 100.0)
+            ),
+            x + 18.0,
+            cy + 48.0,
+            13.0,
+            pal.muted,
+        );
+    }
+
+    // ---- right: statistics ----
+    let rx = x + col_w + 16.0;
+    let right = Rect::new(rx, y, col_w, h);
+    chrome::card(p, right, pal, glass);
+    chrome::heading(text, p, "Statistics", rx + 18.0, y + 30.0, pal);
+    text.draw(
+        p,
+        "Dataset (comma or space separated)",
+        rx + 18.0,
+        y + 56.0,
+        12.5,
+        pal.muted,
+    );
+    let field = Rect::new(rx + 18.0, y + 66.0, col_w - 36.0, 42.0);
+    p.rounded_rect(field, 9.0, pal.field);
+    p.border(
+        field,
+        9.0,
+        if app.focus_stats { 1.8 } else { 1.0 },
+        if app.focus_stats { CRAB } else { pal.border },
+    );
+    let shown = text.fit(&app.stats_text.clone(), 15.0, field.width() - 24.0);
+    text.draw(p, &shown, field.x() + 12.0, y + 93.0, 15.0, pal.ink);
+    app.hits.push(field, "stats-field");
+    let mut px = rx + 18.0;
+    for (label, data) in [
+        ("Textbook set", "2, 4, 4, 4, 5, 5, 7, 9"),
+        ("1..10", "1,2,3,4,5,6,7,8,9,10"),
+        ("Clear", ""),
+    ] {
+        let bw = text.width(label, 12.5) + 28.0;
+        let r = Rect::new(px, y + 118.0, bw, 32.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, format!("stats-preset:{data}"));
+        px += bw + 8.0;
+    }
+    let mut sy = y + 178.0;
+    match parse_dataset(&app.stats_text)
+        .and_then(|v| summarize(&v).ok_or_else(|| "no usable numbers".to_string()))
+    {
+        Ok(s) => {
+            let modes = if s.modes.is_empty() {
+                "none".to_string()
+            } else {
+                s.modes
+                    .iter()
+                    .map(|m| format_number(*m))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rows: [(&str, String); 11] = [
+                ("Count", format!("{}", s.count)),
+                ("Sum", format_number(s.sum)),
+                ("Mean", format_number(s.mean)),
+                ("Median", format_number(s.median)),
+                ("Mode", modes),
+                (
+                    "Min / Max",
+                    format!("{} / {}", format_number(s.min), format_number(s.max)),
+                ),
+                ("Range", format_number(s.range)),
+                ("Std dev (population)", format_number(s.stdev_population)),
+                (
+                    "Std dev (sample)",
+                    s.stdev_sample
+                        .map(format_number)
+                        .unwrap_or_else(|| "n/a".into()),
+                ),
+                (
+                    "Q1 / Q3",
+                    format!("{} / {}", format_number(s.q1), format_number(s.q3)),
+                ),
+                ("IQR", format_number(s.iqr)),
+            ];
+            for (label, value) in rows {
+                text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
+                text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
+                sy += 30.0;
+                p.line(
+                    Point::new(rx + 18.0, sy - 8.0),
+                    Point::new(rx + col_w - 18.0, sy - 8.0),
+                    1.0,
+                    pal.border.with_alpha(110),
+                );
+            }
+        }
+        Err(e) => {
+            text.draw(p, &e, rx + 18.0, sy, 14.0, pal.danger);
+            text.draw(
+                p,
+                "Click the field and type numbers separated by commas.",
+                rx + 18.0,
+                sy + 26.0,
+                12.5,
+                pal.muted,
+            );
+        }
+    }
+}
+
 fn draw_history(
     app: &mut App,
     text: &Text,
@@ -1213,6 +1866,8 @@ fn parse_args() -> Result<Args, String> {
                     "scientific" => 1,
                     "units" => 2,
                     "programmer" => 3,
+                    "graphing" => 4,
+                    "date" | "stats" | "date-stats" => 5,
                     _ => return Err(format!("unknown tab {v:?}")),
                 });
             }
@@ -1223,7 +1878,8 @@ fn parse_args() -> Result<Args, String> {
 }
 
 const HELP: &str = "\
-Crabby Calculator — standard, scientific, units and programmer modes
+Crabby Calculator — standard, scientific, units, programmer,
+graphing, and date/statistics modes
 
 Usage: crabby-calculator [--theme light|dark|glass] [--demo]
                          [--render out.png]
@@ -1231,16 +1887,16 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
-  --tab <name>     Start on standard|scientific|units|programmer
+  --tab <name>     Start on standard|scientific|units|programmer|graphing|date
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
   --help           This text
 
 Keyboard: digits/operators type the expression, Enter evaluates,
 Backspace deletes a token, Esc clears, Ctrl+C copies the result,
-Ctrl+V pastes an expression. Honest limits: factorial is
-integer-only, and there is no currency conversion (live rates
-need a network service).
+Ctrl+V pastes an expression. Graphing evaluates in radians.
+Honest limit: no currency conversion (live rates need a
+network service).
 ";
 
 fn main() {
@@ -1338,6 +1994,19 @@ fn main() {
                                 app.prog_digit(d);
                             }
                         }
+                        4 => {
+                            if !c.is_control() && app.graph_expr.len() < 120 {
+                                app.graph_expr.push(c);
+                            }
+                        }
+                        5 => {
+                            if app.focus_stats
+                                && (c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-' | ' '))
+                                && app.stats_text.len() < 400
+                            {
+                                app.stats_text.push(c);
+                            }
+                        }
                         _ => {
                             app.calc.type_char(c);
                         }
@@ -1370,17 +2039,27 @@ fn main() {
                     }
                     PKey::Enter => match app.tab {
                         3 => app.prog_equals(),
-                        2 => {}
+                        2 | 4 | 5 => {}
                         _ => app.calc.press(Key::Equals),
                     },
                     PKey::Escape => match app.tab {
                         2 => app.unit_value = "0".into(),
                         3 => app.activate("prog-clear"),
+                        4 => app.graph_expr.clear(),
+                        5 => app.focus_stats = false,
                         _ => app.calc.press(Key::Clear),
                     },
                     PKey::Backspace => match app.tab {
                         2 => app.activate("unit-back"),
                         3 => app.activate("prog-back"),
+                        4 => {
+                            app.graph_expr.pop();
+                        }
+                        5 => {
+                            if app.focus_stats {
+                                app.stats_text.pop();
+                            }
+                        }
                         _ => app.calc.press(Key::Backspace),
                     },
                     PKey::Tab => {
