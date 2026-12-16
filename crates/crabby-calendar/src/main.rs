@@ -1483,14 +1483,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 13.0,
                 fg,
             );
-            let lead = match r.minutes_before {
-                0 => "at start".to_string(),
-                m if m < 60 => format!("{m} min before"),
-                60 => "1 hr before".to_string(),
-                m if m < 1440 => format!("{} hr before", m / 60),
-                1440 => "1 day before".to_string(),
-                m => format!("{} days before", m / 1440),
-            };
+            // Reminder::label covers after-start reminders
+            // (negative minutes_before, e.g. from an absolute ICS
+            // TRIGGER) as "30 minutes after start".
+            let lead = Reminder::display(r.minutes_before).label().to_lowercase();
             let when = format!(
                 "{} {} · {} · {}",
                 r.trigger.date.weekday().short(),
