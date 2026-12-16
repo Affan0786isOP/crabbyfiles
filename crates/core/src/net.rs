@@ -14,6 +14,7 @@ use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -1414,9 +1415,204 @@ impl FtpClient {
         Ok(())
     }
 
+    /// Recursively upload a local directory tree to `remote`
+    /// (created with MKD, files sent with STOR, parents before
+    /// children, entries in name order). A remote directory that
+    /// already exists is merged into: MKD answering 550 is only
+    /// accepted after CWD proves the directory is there (the
+    /// session's working directory is restored afterwards), so a
+    /// permission refusal is never mistaken for "already exists".
+    ///
+    /// Partial failure is reported, not hidden: a refused STOR,
+    /// unreadable local file, symlink (never followed, so cycles
+    /// cannot loop), non-UTF-8 name, or name containing CR/LF
+    /// (which would inject FTP commands) lands in
+    /// [`FtpUploadReport::errors`] and siblings still upload. A
+    /// transport-level failure aborts the rest of the walk, since
+    /// the session can no longer be trusted. Only upfront
+    /// validation (missing/non-directory local path, empty or
+    /// CR/LF remote path) returns `Err`. Files are read whole
+    /// into memory, like [`FtpClient::stor`].
+    pub fn upload_dir(&mut self, local: &Path, remote: &str) -> Result<FtpUploadReport> {
+        if remote.is_empty() || remote.contains(['\r', '\n']) {
+            return invalid(format!("bad remote upload path: {remote:?}"));
+        }
+        let metadata = std::fs::metadata(local)?;
+        if !metadata.is_dir() {
+            return invalid(format!("not a directory: {}", local.display()));
+        }
+        let remote = remote.trim_end_matches('/');
+        let remote = if remote.is_empty() { "/" } else { remote };
+        let mut report = FtpUploadReport::default();
+        self.upload_dir_inner(local, remote, &mut report);
+        Ok(report)
+    }
+
+    /// Returns false when the walk must stop (broken session).
+    fn upload_dir_inner(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        report: &mut FtpUploadReport,
+    ) -> bool {
+        match self.ensure_remote_dir(remote, report) {
+            DirOutcome::Usable => {}
+            DirOutcome::Skip => return true,
+            DirOutcome::Abort => return false,
+        }
+        let entries = match std::fs::read_dir(local) {
+            Ok(entries) => entries,
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", local.display()));
+                return true;
+            }
+        };
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort_by_key(|e| e.as_ref().map(|e| e.file_name()).unwrap_or_default());
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", local.display()));
+                    continue;
+                }
+            };
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                report.errors.push(format!(
+                    "{}: skipped, name is not valid UTF-8",
+                    entry.path().display()
+                ));
+                continue;
+            };
+            if name.contains(['\r', '\n']) {
+                report.errors.push(format!(
+                    "{}: skipped, name contains a line break",
+                    entry.path().display()
+                ));
+                continue;
+            }
+            let child_remote = if remote == "/" {
+                format!("/{name}")
+            } else {
+                format!("{remote}/{name}")
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(e) => {
+                    report.errors.push(format!("{child_remote}: {e}"));
+                    continue;
+                }
+            };
+            if file_type.is_symlink() {
+                report
+                    .errors
+                    .push(format!("{child_remote}: skipped, symlink not followed"));
+            } else if file_type.is_dir() {
+                if !self.upload_dir_inner(&entry.path(), &child_remote, report) {
+                    return false;
+                }
+            } else if file_type.is_file() {
+                match std::fs::read(entry.path()) {
+                    Ok(data) => match self.stor(&child_remote, &data) {
+                        Ok(()) => {
+                            report.files_uploaded += 1;
+                            report.bytes_uploaded += data.len() as u64;
+                        }
+                        Err(e @ NetError::Ftp { .. }) => {
+                            // Server refused this file; the session
+                            // is still usable for its siblings.
+                            report.errors.push(format!("{child_remote}: {e}"));
+                        }
+                        Err(e) => {
+                            report.errors.push(format!("{child_remote}: {e}"));
+                            return false;
+                        }
+                    },
+                    Err(e) => report.errors.push(format!("{child_remote}: {e}")),
+                }
+            } else {
+                report
+                    .errors
+                    .push(format!("{child_remote}: skipped, not a regular file"));
+            }
+        }
+        true
+    }
+
+    fn ensure_remote_dir(&mut self, remote: &str, report: &mut FtpUploadReport) -> DirOutcome {
+        if remote == "/" {
+            report.dirs_existing += 1;
+            return DirOutcome::Usable;
+        }
+        match self.command(&format!("MKD {remote}")) {
+            Ok((257, _)) => {
+                report.dirs_created += 1;
+                DirOutcome::Usable
+            }
+            Ok((550, message)) => {
+                // 550 covers both "already exists" and "permission
+                // denied"; only a successful CWD distinguishes them.
+                let saved = match self.pwd() {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        report.errors.push(format!(
+                            "{remote}: ftp 550 {message} (could not verify: {e})"
+                        ));
+                        return DirOutcome::Skip;
+                    }
+                };
+                if self.cwd(remote).is_err() {
+                    report.errors.push(format!("{remote}: ftp 550 {message}"));
+                    return DirOutcome::Skip;
+                }
+                if let Err(e) = self.cwd(&saved) {
+                    report.errors.push(format!(
+                        "{remote}: could not restore working directory {saved}: {e}; upload stopped"
+                    ));
+                    return DirOutcome::Abort;
+                }
+                report.dirs_existing += 1;
+                DirOutcome::Usable
+            }
+            Ok((code, message)) => {
+                report
+                    .errors
+                    .push(format!("{remote}: ftp {code} {message}"));
+                DirOutcome::Skip
+            }
+            Err(e) => {
+                report.errors.push(format!("{remote}: {e}"));
+                DirOutcome::Abort
+            }
+        }
+    }
+
     pub fn quit(mut self) {
         let _ = self.command("QUIT");
     }
+}
+
+/// Outcome of a recursive FTP folder upload; see
+/// [`FtpClient::upload_dir`]. `errors` holds one entry per
+/// skipped/failed item (`remote/path: reason`), so a non-empty
+/// list means the upload was partial even when counts are > 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FtpUploadReport {
+    pub files_uploaded: usize,
+    pub dirs_created: usize,
+    /// Remote directories that already existed and were merged into.
+    pub dirs_existing: usize,
+    pub bytes_uploaded: u64,
+    pub errors: Vec<String>,
+}
+
+enum DirOutcome {
+    Usable,
+    /// This subtree is skipped; siblings may continue.
+    Skip,
+    /// Session state is untrustworthy; stop the whole walk.
+    Abort,
 }
 
 /// Parse `227 Entering Passive Mode (127,0,0,1,195,80).`
@@ -1976,6 +2172,204 @@ mod tests {
         assert_eq!(commands[refused + 1], "RMD Empty");
         assert!(!commands.iter().any(|c| c == "RNTO whatever.txt"));
     }
+
+    /// Mock FTP server for folder upload: MKD succeeds except for
+    /// paths containing "existing" (550, but CWD works) or "denied"
+    /// (550 and CWD also 550); STOR is refused for paths containing
+    /// "refused". Records commands and (path, bytes) per STOR.
+    fn mock_ftp_upload() -> (
+        u16,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let stored = Arc::new(Mutex::new(Vec::new()));
+        let (commands_c, stored_c) = (commands.clone(), stored.clone());
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "PWD" {
+                    reply("257 \"/home/roshan\" is current\r\n");
+                } else if line.starts_with("CWD ") {
+                    if line.contains("denied") {
+                        reply("550 permission denied\r\n");
+                    } else {
+                        reply("250 ok\r\n");
+                    }
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("MKD ") {
+                    if line.contains("existing") || line.contains("denied") {
+                        reply("550 cannot create\r\n");
+                    } else {
+                        reply("257 created\r\n");
+                    }
+                } else if line.starts_with("STOR ") {
+                    if line.contains("refused") {
+                        reply("550 permission denied\r\n");
+                    } else {
+                        reply("150 receiving\r\n");
+                        let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                        let mut buf = Vec::new();
+                        let _ = data.read_to_end(&mut buf);
+                        stored_c
+                            .lock()
+                            .unwrap()
+                            .push((line["STOR ".len()..].to_string(), buf));
+                        reply("226 done\r\n");
+                    }
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands, stored)
+    }
+
+    #[test]
+    fn ftp_upload_dir_against_mock() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-upload");
+        let root = local.mkdir("Photos");
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("sub/b.bin"), [0u8, 1, 2]).unwrap();
+        std::fs::write(root.join("sub/deep/c.txt"), b"deep").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        // Existing remote dir: merged into, contents still upload.
+        std::fs::create_dir(root.join("existing")).unwrap();
+        std::fs::write(root.join("existing/kept.txt"), b"kept").unwrap();
+        // Denied remote dir: subtree skipped, siblings continue.
+        std::fs::create_dir(root.join("denied")).unwrap();
+        std::fs::write(root.join("denied/never.txt"), b"never").unwrap();
+        // Refused file: per-file error, later siblings still upload.
+        std::fs::write(root.join("refused.txt"), b"no").unwrap();
+        std::fs::write(root.join("z-after.txt"), b"after").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
+
+        let (port, commands, stored) = mock_ftp_upload();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        let report = ftp.upload_dir(&root, "/pub/Photos").unwrap();
+        ftp.quit();
+
+        // a.txt, sub/b.bin, sub/deep/c.txt, existing/kept.txt, z-after.txt
+        assert_eq!(report.files_uploaded, 5, "{report:?}");
+        assert_eq!(report.bytes_uploaded, 5 + 3 + 4 + 4 + 5);
+        // Photos, empty, sub, sub/deep created; existing merged.
+        assert_eq!(report.dirs_created, 4, "{report:?}");
+        assert_eq!(report.dirs_existing, 1, "{report:?}");
+        // denied dir, refused file (+ symlink on Unix): partial, honest.
+        #[cfg(unix)]
+        assert_eq!(report.errors.len(), 3, "{report:?}");
+        #[cfg(not(unix))]
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("/pub/Photos/denied")),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("refused.txt") && e.contains("550")),
+            "{report:?}"
+        );
+
+        let stored = stored.lock().unwrap();
+        let paths: Vec<&str> = stored.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/pub/Photos/a.txt",
+                "/pub/Photos/existing/kept.txt",
+                "/pub/Photos/sub/b.bin",
+                "/pub/Photos/sub/deep/c.txt",
+                "/pub/Photos/z-after.txt",
+            ]
+        );
+        assert_eq!(stored[2].1, vec![0, 1, 2]);
+
+        let commands = commands.lock().unwrap();
+        // Parents are created before children upload into them.
+        let mkd_sub = commands
+            .iter()
+            .position(|c| c == "MKD /pub/Photos/sub")
+            .expect("MKD sub");
+        let stor_b = commands
+            .iter()
+            .position(|c| c == "STOR /pub/Photos/sub/b.bin")
+            .expect("STOR b.bin");
+        assert!(mkd_sub < stor_b, "{commands:?}");
+        assert!(commands.iter().any(|c| c == "MKD /pub/Photos/empty"));
+        // Existing dir: 550 verified by CWD, working directory restored.
+        let cwd_existing = commands
+            .iter()
+            .position(|c| c == "CWD /pub/Photos/existing")
+            .expect("CWD existing");
+        assert_eq!(commands[cwd_existing + 1], "CWD /home/roshan");
+        // Denied subtree never reaches STOR.
+        assert!(!commands.iter().any(|c| c.contains("never.txt")));
+    }
+
+    #[test]
+    fn ftp_upload_dir_validation() {
+        use crate::entry::testutil::TempDir;
+        let local = TempDir::new("ftp-upload-validation");
+        let file = local.write("plain.txt", b"x");
+        let (port, _commands, _stored) = mock_ftp_upload();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        assert!(ftp.upload_dir(&file, "/pub/plain.txt").is_err());
+        assert!(ftp
+            .upload_dir(&local.path().join("missing"), "/pub/x")
+            .is_err());
+        assert!(ftp.upload_dir(local.path(), "").is_err());
+        assert!(ftp.upload_dir(local.path(), "/pub/x\r\nDELE y").is_err());
+        // Empty local folder: just the remote MKD, no errors.
+        let empty = local.mkdir("empty");
+        let report = ftp.upload_dir(&empty, "/pub/empty/").unwrap();
+        assert_eq!(report.dirs_created, 1);
+        assert_eq!(report.files_uploaded, 0);
+        assert!(report.errors.is_empty(), "{report:?}");
+        ftp.quit();
+    }
+
     #[test]
     fn multistatus_propstat_statuses() {
         // 404 propstat for unknown props must not shadow the 200 one;
