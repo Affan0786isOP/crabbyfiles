@@ -2783,7 +2783,16 @@ struct SettingsLayout {
     /// Rects for the visible window of rows only.
     rows: Vec<Rect>,
     detail_x: f32,
+    detail_w: f32,
+    /// Sidebar rail surface behind the category items.
+    rail: Rect,
+    /// Device/profile card at the rail foot (empty when short).
+    profile: Rect,
+    /// Content header band (title/subtitle left, search right).
+    header: Rect,
     search: Rect,
+    /// Vertical band the row cards live in (for group clipping).
+    rows_area: Rect,
     /// Index of the first visible row (clamped scroll offset).
     first: usize,
     visible: usize,
@@ -2792,26 +2801,44 @@ struct SettingsLayout {
 impl SettingsLayout {
     const ROW_H: f32 = 56.0;
     const GAP: f32 = 8.0;
+    const RAIL_W: f32 = 208.0;
     fn new(body: Rect, row_count: usize, scroll: usize) -> Self {
-        // Sixteen categories share the body height.
-        let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0);
+        // Sixteen categories share the rail height.
+        let rail = Rect::new(body.x(), body.y(), Self::RAIL_W, body.height());
+        // Reserve the rail foot for the device/profile card.
+        let side_h = ((body.height() - 76.0) / Category::ALL.len() as f32 - 3.0).clamp(8.0, 44.0);
         let sidebar = (0..Category::ALL.len())
             .map(|i| {
                 Rect::new(
-                    body.x(),
-                    body.y() + i as f32 * (side_h + 4.0),
-                    196.0,
+                    body.x() + 8.0,
+                    body.y() + 8.0 + i as f32 * (side_h + 3.0),
+                    Self::RAIL_W - 16.0,
                     side_h,
                 )
             })
             .collect();
-        let detail_x = body.x() + 214.0;
+        let items_bottom = body.y() + 8.0 + Category::ALL.len() as f32 * (side_h + 3.0);
+        let profile_h = body.bottom() - 8.0 - (items_bottom + 6.0);
+        let profile = if profile_h >= 44.0 {
+            Rect::new(
+                body.x() + 8.0,
+                items_bottom + 6.0,
+                Self::RAIL_W - 16.0,
+                profile_h,
+            )
+        } else {
+            Rect::new(body.x(), body.bottom(), 0.0, 0.0)
+        };
+        let detail_x = body.x() + Self::RAIL_W + 16.0;
         // Reserve 14px on the right for the scrollbar.
-        let detail_w = body.right() - detail_x - 14.0;
-        let search = Rect::new(detail_x, body.y(), detail_w, 40.0);
-        let rows_y = body.y() + 52.0;
+        let detail_w = (body.right() - detail_x - 14.0).max(120.0);
+        let header = Rect::new(detail_x, body.y(), detail_w, 52.0);
+        let search_w = 248.0f32.min(detail_w * 0.46).max(120.0);
+        let search = Rect::new(header.right() - search_w, body.y() + 5.0, search_w, 36.0);
+        let rows_y = body.y() + 64.0;
         // Footer hint line keeps the bottom 26px.
         let area_h = (body.bottom() - 26.0 - rows_y).max(Self::ROW_H);
+        let rows_area = Rect::new(detail_x, rows_y, detail_w, area_h);
         let visible = (((area_h + Self::GAP) / (Self::ROW_H + Self::GAP)).floor() as usize).max(1);
         let first = scroll.min(row_count.saturating_sub(visible));
         let shown = visible.min(row_count.saturating_sub(first));
@@ -2829,14 +2856,19 @@ impl SettingsLayout {
             sidebar,
             rows,
             detail_x,
+            detail_w,
+            rail,
+            profile,
+            header,
             search,
+            rows_area,
             first,
             visible,
             total: row_count,
         }
     }
     fn toggle_rect(&self, row: Rect) -> Rect {
-        Rect::new(row.right() - 68.0, row.center().y - 14.0, 52.0, 28.0)
+        Rect::new(row.right() - 64.0, row.center().y - 13.0, 48.0, 26.0)
     }
     fn choice_total(row: Rect, n: usize) -> f32 {
         match n {
@@ -2847,16 +2879,28 @@ impl SettingsLayout {
             _ => (row.width() * 0.68).clamp(360.0, 440.0),
         }
     }
-    fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
+    /// Segmented-control track; segments sit inset inside it.
+    fn choice_track(&self, row: Rect, n: usize) -> Rect {
         let total = Self::choice_total(row, n);
-        let w = total / n.max(1) as f32;
+        Rect::new(
+            row.right() - 16.0 - total,
+            row.center().y - 17.0,
+            total,
+            34.0,
+        )
+    }
+    fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
+        let track = self.choice_track(row, n);
+        let n = n.max(1);
+        let inner = track.width() - 6.0 - (n - 1) as f32 * 3.0;
+        let w = inner / n as f32;
         (0..n)
             .map(|i| {
                 Rect::new(
-                    row.right() - 16.0 - total + i as f32 * w,
-                    row.center().y - 16.0,
-                    w - 4.0,
-                    32.0,
+                    track.x() + 3.0 + i as f32 * (w + 3.0),
+                    track.y() + 3.0,
+                    w,
+                    track.height() - 6.0,
                 )
             })
             .collect()
@@ -2866,54 +2910,490 @@ impl SettingsLayout {
     }
     fn stepper_buttons(&self, row: Rect) -> (Rect, Rect) {
         (
-            Rect::new(row.right() - 252.0, row.center().y - 16.0, 36.0, 32.0),
-            Rect::new(row.right() - 52.0, row.center().y - 16.0, 36.0, 32.0),
+            Rect::new(row.right() - 248.0, row.center().y - 16.0, 32.0, 32.0),
+            Rect::new(row.right() - 48.0, row.center().y - 16.0, 32.0, 32.0),
         )
     }
+}
+
+/// Grouped-card spans over the visible window: contiguous runs of
+/// non-header rows render as one card with dividers (real-OS
+/// Settings grouping) instead of floating per-row cards. Returns
+/// (start, end) visible indices plus whether the group continues
+/// above/below the scroll window (so corners clip, not round).
+fn settings_group_spans(
+    is_header: &[bool],
+    first: usize,
+    visible: usize,
+) -> Vec<(usize, usize, bool, bool)> {
+    let mut spans = Vec::new();
+    let end = (first + visible).min(is_header.len());
+    let mut i = first;
+    while i < end {
+        if is_header[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < end && !is_header[i] {
+            i += 1;
+        }
+        let continues_before = start == first && first > 0 && !is_header[first - 1];
+        let continues_after = i == end && end < is_header.len() && !is_header[end];
+        spans.push((
+            start - first,
+            i - 1 - first,
+            continues_before,
+            continues_after,
+        ));
+    }
+    spans
+}
+
+/// Settings-only material tokens derived from the theme, so Light,
+/// Dark and Glass each get a real rail/card/track hierarchy while
+/// the panel itself stays opaque in every theme.
+struct SetPal {
+    rail: Color,
+    rail_sheen: Color,
+    card_top: Color,
+    card_bottom: Color,
+    divider: Color,
+    track: Color,
+    hover: Color,
+    selected_tint: Color,
+    search_fill: Color,
+    shadow_alpha: u8,
+}
+fn settings_palette(theme: &Theme, accent: Color) -> SetPal {
+    match theme.kind {
+        ThemeKind::Light => SetPal {
+            rail: Color::rgb(0xe9, 0xed, 0xf3),
+            rail_sheen: Color::WHITE.with_alpha(46),
+            card_top: Color::WHITE,
+            card_bottom: Color::rgb(0xfa, 0xfb, 0xfc),
+            divider: Color::BLACK.with_alpha(20),
+            track: Color::rgb(0xee, 0xf1, 0xf6),
+            hover: Color::BLACK.with_alpha(12),
+            selected_tint: accent.with_alpha(30),
+            search_fill: Color::WHITE,
+            shadow_alpha: 36,
+        },
+        ThemeKind::Dark => SetPal {
+            rail: Color::rgb(0x22, 0x22, 0x22),
+            rail_sheen: Color::WHITE.with_alpha(14),
+            card_top: Color::rgb(0x39, 0x39, 0x39),
+            card_bottom: Color::rgb(0x33, 0x33, 0x33),
+            divider: Color::WHITE.with_alpha(18),
+            track: Color::rgb(0x2a, 0x2a, 0x2a),
+            hover: Color::WHITE.with_alpha(16),
+            selected_tint: accent.with_alpha(48),
+            search_fill: Color::rgb(0x2d, 0x2d, 0x2d),
+            shadow_alpha: 90,
+        },
+        ThemeKind::Glass => SetPal {
+            // Translucent layers over the opaque dialog surface:
+            // glass chrome depth without wallpaper bleed.
+            rail: Color::WHITE.with_alpha(16),
+            rail_sheen: Color::WHITE.with_alpha(20),
+            card_top: Color::rgb(0x25, 0x44, 0x6d),
+            card_bottom: Color::rgb(0x1e, 0x3a, 0x5f),
+            divider: Color::WHITE.with_alpha(30),
+            track: Color::rgb(0x14, 0x2a, 0x48),
+            hover: Color::WHITE.with_alpha(22),
+            selected_tint: accent.with_alpha(56),
+            search_fill: Color::rgb(0x16, 0x2e, 0x4e),
+            shadow_alpha: 110,
+        },
+    }
+}
+
+fn draw_chevron(p: &mut Painter, c: Point, s: f32, color: Color) {
+    p.line(
+        Point::new(c.x - s * 0.45, c.y - s * 0.8),
+        Point::new(c.x + s * 0.45, c.y),
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(c.x + s * 0.45, c.y),
+        Point::new(c.x - s * 0.45, c.y + s * 0.8),
+        1.8,
+        color,
+    );
+}
+
+/// White stroke glyph for a category icon tile, drawn from painter
+/// primitives (no emoji, no letter initials). `s` is the glyph
+/// half-size in px.
+fn draw_category_glyph(p: &mut Painter, cat: Category, c: Point, s: f32, color: Color) {
+    let pt = |dx: f32, dy: f32| Point::new(c.x + dx * s, c.y + dy * s);
+    let ln = |p: &mut Painter, a: (f32, f32), b: (f32, f32)| {
+        p.line(pt(a.0, a.1), pt(b.0, b.1), (s * 0.22).max(1.5), color)
+    };
+    match cat {
+        Category::Display => {
+            p.border(
+                Rect::new(c.x - s * 0.95, c.y - s * 0.75, s * 1.9, s * 1.3),
+                2.0,
+                (s * 0.22).max(1.5),
+                color,
+            );
+            ln(p, (0.0, 0.55), (0.0, 0.85));
+            ln(p, (-0.45, 0.9), (0.45, 0.9));
+        }
+        Category::Sound => {
+            p.polygon(
+                &[
+                    pt(-0.85, -0.3),
+                    pt(-0.4, -0.3),
+                    pt(0.15, -0.8),
+                    pt(0.15, 0.8),
+                    pt(-0.4, 0.3),
+                    pt(-0.85, 0.3),
+                ],
+                color,
+            );
+            ln(p, (0.45, -0.45), (0.75, -0.15));
+            ln(p, (0.75, -0.15), (0.75, 0.15));
+            ln(p, (0.75, 0.15), (0.45, 0.45));
+        }
+        Category::Network => {
+            p.circle_border(c, s * 0.85, (s * 0.2).max(1.4), color);
+            ln(p, (-0.85, 0.0), (0.85, 0.0));
+            ln(p, (0.0, -0.85), (0.0, 0.85));
+            ln(p, (-0.6, -0.6), (0.6, -0.6));
+            ln(p, (-0.6, 0.6), (0.6, 0.6));
+        }
+        Category::Power => {
+            p.circle_border(
+                Point::new(c.x, c.y + s * 0.12),
+                s * 0.72,
+                (s * 0.22).max(1.5),
+                color,
+            );
+            ln(p, (0.0, -0.95), (0.0, -0.05));
+        }
+        Category::Storage => {
+            for i in 0..3 {
+                let y = c.y - s * 0.75 + i as f32 * s * 0.55;
+                p.border(
+                    Rect::new(c.x - s * 0.85, y, s * 1.7, s * 0.42),
+                    s * 0.2,
+                    (s * 0.18).max(1.3),
+                    color,
+                );
+            }
+            p.circle(pt(0.55, -0.54), s * 0.11, color);
+            p.circle(pt(0.55, 0.01), s * 0.11, color);
+        }
+        Category::Bluetooth => {
+            ln(p, (0.0, -0.95), (0.0, 0.95));
+            ln(p, (0.0, -0.95), (0.65, -0.45));
+            ln(p, (0.65, -0.45), (-0.55, 0.5));
+            ln(p, (-0.55, -0.5), (0.65, 0.45));
+            ln(p, (0.65, 0.45), (0.0, 0.95));
+        }
+        Category::Printers => {
+            p.border(
+                Rect::new(c.x - s * 0.55, c.y - s * 0.95, s * 1.1, s * 0.7),
+                1.5,
+                (s * 0.18).max(1.3),
+                color,
+            );
+            p.rounded_rect(
+                Rect::new(c.x - s * 0.9, c.y - s * 0.25, s * 1.8, s * 0.75),
+                2.0,
+                color,
+            );
+            p.circle(pt(0.6, 0.12), s * 0.12, Color::BLACK.with_alpha(90));
+            ln(p, (-0.5, 0.85), (0.5, 0.85));
+        }
+        Category::DefaultApps => {
+            for (dx, dy) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+                p.rounded_rect(
+                    Rect::new(
+                        c.x + dx * s - s * 0.36,
+                        c.y + dy * s - s * 0.36,
+                        s * 0.72,
+                        s * 0.72,
+                    ),
+                    2.0,
+                    color,
+                );
+            }
+        }
+        Category::Startup => {
+            p.circle_border(c, s * 0.85, (s * 0.2).max(1.4), color);
+            p.polygon(&[pt(-0.3, -0.45), pt(0.55, 0.0), pt(-0.3, 0.45)], color);
+        }
+        Category::Personalization => {
+            p.circle_border(c, s * 0.85, (s * 0.2).max(1.4), color);
+            for (dx, dy) in [(-0.4, -0.35), (0.15, -0.5), (0.5, -0.05), (-0.15, 0.25)] {
+                p.circle(pt(dx, dy), s * 0.16, color);
+            }
+            p.circle(pt(0.35, 0.55), s * 0.22, color);
+        }
+        Category::Gaming => {
+            p.rounded_rect(
+                Rect::new(c.x - s * 1.0, c.y - s * 0.55, s * 2.0, s * 1.1),
+                s * 0.55,
+                color,
+            );
+            let hole = Color::BLACK.with_alpha(110);
+            p.line(pt(-0.62, -0.05), pt(-0.3, -0.05), s * 0.2, hole);
+            p.line(pt(-0.46, -0.21), pt(-0.46, 0.11), s * 0.2, hole);
+            p.circle(pt(0.42, -0.18), s * 0.13, hole);
+            p.circle(pt(0.68, 0.08), s * 0.13, hole);
+        }
+        Category::Users => {
+            p.circle(pt(0.0, -0.42), s * 0.42, color);
+            let pts: Vec<Point> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 12.0);
+                    pt(0.8 * a.cos(), 0.95 - 0.72 * a.sin())
+                })
+                .collect();
+            p.polygon(&pts, color);
+        }
+        Category::TimeLanguage => {
+            p.circle_border(c, s * 0.88, (s * 0.2).max(1.4), color);
+            ln(p, (0.0, 0.0), (0.0, -0.55));
+            ln(p, (0.0, 0.0), (0.42, 0.18));
+            p.circle(c, s * 0.12, color);
+        }
+        Category::Update => {
+            p.circle_border(c, s * 0.78, (s * 0.22).max(1.5), color);
+            p.polygon(&[pt(0.35, -1.05), pt(1.0, -0.75), pt(0.3, -0.42)], color);
+        }
+        Category::Privacy => {
+            p.polygon(
+                &[
+                    pt(0.0, -0.95),
+                    pt(0.75, -0.65),
+                    pt(0.75, 0.1),
+                    pt(0.0, 0.95),
+                    pt(-0.75, 0.1),
+                    pt(-0.75, -0.65),
+                ],
+                color,
+            );
+            let hole = Color::BLACK.with_alpha(120);
+            p.line(pt(-0.34, 0.02), pt(-0.08, 0.3), s * 0.22, hole);
+            p.line(pt(-0.08, 0.3), pt(0.4, -0.32), s * 0.22, hole);
+        }
+        Category::Accessibility => {
+            p.circle(pt(0.0, -0.72), s * 0.3, color);
+            ln(p, (-0.85, -0.28), (0.85, -0.28));
+            ln(p, (0.0, -0.28), (0.0, 0.3));
+            ln(p, (0.0, 0.3), (-0.5, 0.95));
+            ln(p, (0.0, 0.3), (0.5, 0.95));
+        }
+    }
+}
+
+/// Faux-bold: the UI font has one weight, so emphasis text is drawn
+/// twice with a sub-pixel offset (same trick real single-weight
+/// shells use) instead of pretending a bold face exists.
+fn draw_emphasis(
+    text: &Text,
+    p: &mut Painter,
+    s: &str,
+    x: f32,
+    baseline: f32,
+    size: f32,
+    color: Color,
+) {
+    text.draw(p, s, x, baseline, size, color);
+    text.draw(p, s, x + 0.45, baseline, size, color.with_alpha(170));
 }
 
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
     let pal = palette(&shell.theme);
     let s = &shell.settings;
-    let fg = shell.theme.text;
     let accent = accent_color(s);
+    let sp = settings_palette(&shell.theme, accent);
     let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
     let rows = settings_rows(shell);
     let lay = SettingsLayout::new(body, rows.len(), shell.settings_scroll);
-    // Search box (theme-aware card; typing filters every category).
-    p.rounded_rect(lay.search, 10.0, pal.card);
-    p.border(lay.search, 10.0, 1.0, pal.border);
     let searching = !shell.settings_query.trim().is_empty();
-    let q = if searching {
-        shell.settings_query.as_str()
+
+    // --- sidebar rail ---
+    p.rounded_rect(lay.rail, 14.0, sp.rail);
+    p.rounded_rect_gradient(lay.rail, 14.0, sp.rail_sheen, sp.rail_sheen.with_alpha(0));
+    p.border(lay.rail, 14.0, 1.0, pal.border);
+    for (i, cat) in Category::ALL.iter().enumerate() {
+        let r = lay.sidebar[i];
+        let on = *cat == shell.category && !searching;
+        if on {
+            p.rounded_rect(r, 10.0, sp.selected_tint);
+            p.border(r, 10.0, 1.0, accent.with_alpha(70));
+            // Accent indicator bar, the Win11/macOS selection cue.
+            p.rounded_rect(
+                Rect::new(r.x() + 5.0, r.center().y - 8.0, 3.5, 16.0),
+                1.75,
+                accent,
+            );
+        } else if r.contains(shell.hover) {
+            p.rounded_rect(r, 10.0, sp.hover);
+        }
+        let tile = (r.height() - 5.0).clamp(12.0, 28.0).min(r.height() - 2.0);
+        let tile_r = Rect::new(r.x() + 10.0, r.center().y - tile / 2.0, tile, tile);
+        let (tr, tg, tb) = cat.tile_rgb();
+        let tile_color = Color::rgb(tr, tg, tb);
+        p.rounded_rect_gradient(
+            tile_r,
+            7.0,
+            tile_color.lerp(Color::WHITE, 0.22),
+            tile_color.lerp(Color::BLACK, 0.08),
+        );
+        p.border(tile_r, 7.0, 1.0, Color::BLACK.with_alpha(36));
+        draw_category_glyph(
+            p,
+            *cat,
+            tile_r.center(),
+            tile * 0.34,
+            Color::WHITE.with_alpha(245),
+        );
+        let label_size = if r.height() < 20.0 {
+            11.0
+        } else if r.height() < 32.0 {
+            13.0
+        } else {
+            14.0
+        };
+        let label = text.fit(cat.label(), label_size, r.width() - tile - 30.0);
+        let lx = tile_r.right() + 10.0;
+        let ly = r.center().y + label_size * 0.36;
+        if on {
+            draw_emphasis(text, p, &label, lx, ly, label_size, pal.text);
+        } else {
+            text.draw(p, &label, lx, ly, label_size, pal.text);
+        }
+    }
+
+    // --- device/profile card at the rail foot ---
+    if lay.profile.height() >= 44.0 {
+        let card = lay.profile;
+        p.rounded_rect_gradient(card, 12.0, sp.card_top, sp.card_bottom);
+        p.border(card, 12.0, 1.0, pal.border);
+        let tile = Rect::new(card.x() + 10.0, card.center().y - 19.0, 38.0, 38.0);
+        p.rounded_rect_gradient(tile, 11.0, sp.track, sp.track);
+        p.border(tile, 11.0, 1.0, pal.border);
+        let crab_style = CrabStyle {
+            body: accent.to_hex(),
+            dark: accent.lerp(Color::BLACK, 0.25).to_hex(),
+            belly: "#ffffff".into(),
+            background: String::new(),
+            plate: false,
+        };
+        draw_crab(p, tile.center().x, tile.center().y + 2.0, 10.5, &crab_style);
+        p.circle(
+            Point::new(tile.right() - 2.0, tile.bottom() - 2.0),
+            5.5,
+            sp.card_top,
+        );
+        p.circle(
+            Point::new(tile.right() - 2.0, tile.bottom() - 2.0),
+            4.0,
+            Color::rgb(0x22, 0xc5, 0x5e),
+        );
+        let tx = tile.right() + 10.0;
+        let host = text.fit(&shell.snapshot.hostname, 13.5, card.right() - tx - 10.0);
+        draw_emphasis(text, p, &host, tx, card.center().y - 2.0, 13.5, pal.text);
+        let who = if shell.snapshot.current_user.is_empty() {
+            "Crabby Shell".to_string()
+        } else {
+            format!("{} - Crabby", shell.snapshot.current_user)
+        };
+        text.draw(
+            p,
+            &text.fit(&who, 11.5, card.right() - tx - 10.0),
+            tx,
+            card.center().y + 15.0,
+            11.5,
+            pal.muted,
+        );
+    }
+
+    // --- content header: title + subtitle + search ---
+    let title = if searching {
+        "Search results".to_string()
     } else {
-        "Search settings..."
+        shell.category.label().to_string()
     };
-    text.draw(
-        p,
-        &text.fit(q, 15.0, lay.search.width() - 150.0),
-        lay.search.x() + 16.0,
-        lay.search.center().y + 5.0,
-        15.0,
-        if searching { pal.text } else { pal.faint },
-    );
-    let count = if searching {
+    let subtitle = if searching {
         format!(
-            "{} result{}",
+            "{} result{} for \"{}\" - select one to open it",
             rows.len(),
-            if rows.len() == 1 { "" } else { "s" }
+            if rows.len() == 1 { "" } else { "s" },
+            shell.settings_query.trim()
         )
     } else {
-        format!("{} settings", rows.len())
+        shell.category.subtitle().to_string()
+    };
+    let title_w = lay.header.width() - lay.search.width() - 18.0;
+    draw_emphasis(
+        text,
+        p,
+        &text.fit(&title, 22.0, title_w),
+        lay.detail_x + 2.0,
+        lay.header.y() + 30.0,
+        22.0,
+        pal.text,
+    );
+    let subtitle = if searching {
+        subtitle
+    } else {
+        format!("{} - {} settings", subtitle, rows.len())
     };
     text.draw(
         p,
-        &count,
-        lay.search.right() - 16.0 - text.width(&count, 12.5),
-        lay.search.center().y + 4.5,
+        &text.fit(&subtitle, 12.5, lay.header.width() - 4.0),
+        lay.detail_x + 2.0,
+        lay.header.y() + 52.0,
         12.5,
         pal.muted,
     );
+    // Search field with magnifier and focus ring while searching.
+    p.rounded_rect(lay.search, 10.0, sp.search_fill);
+    p.border(
+        lay.search,
+        10.0,
+        if searching { 1.6 } else { 1.0 },
+        if searching { accent } else { pal.border },
+    );
+    let mag = Point::new(lay.search.x() + 18.0, lay.search.center().y - 1.0);
+    p.circle_border(mag, 6.0, 1.8, pal.faint);
+    p.line(
+        Point::new(mag.x + 4.5, mag.y + 4.5),
+        Point::new(mag.x + 9.0, mag.y + 9.0),
+        1.8,
+        pal.faint,
+    );
+    let q = if searching {
+        shell.settings_query.as_str()
+    } else {
+        "Search settings"
+    };
+    let q_fit = text.fit(q, 14.5, lay.search.width() - 52.0);
+    text.draw(
+        p,
+        &q_fit,
+        lay.search.x() + 36.0,
+        lay.search.center().y + 5.0,
+        14.5,
+        if searching { pal.text } else { pal.faint },
+    );
+    if searching {
+        let caret_x = lay.search.x() + 38.0 + text.width(&q_fit, 14.5);
+        p.line(
+            Point::new(caret_x, lay.search.center().y - 8.0),
+            Point::new(caret_x, lay.search.center().y + 8.0),
+            1.6,
+            accent,
+        );
+    }
     if rows.is_empty() {
         text.draw(
             p,
@@ -2923,78 +3403,48 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             15.0,
             pal.muted,
         );
-    }
-    // Sidebar.
-    for (i, cat) in Category::ALL.iter().enumerate() {
-        let r = lay.sidebar[i];
-        let on = *cat == shell.category;
-        p.rounded_rect(
-            r,
-            11.0,
-            if on {
-                accent
-            } else if r.contains(shell.hover) {
-                pal.card_hover
-            } else {
-                pal.card
-            },
-        );
-        let compact = r.height() < 38.0;
-        p.circle(
-            Point::new(r.x() + 22.0, r.center().y),
-            if compact { 10.0 } else { 13.0 },
-            if on {
-                fg_a(shell, 60)
-            } else {
-                accent.with_alpha(200)
-            },
-        );
-        let initial = &cat.label()[..1];
-        let initial_size = if compact { 11.0 } else { 14.0 };
         text.draw(
             p,
-            initial,
-            r.x() + 22.0 - text.width(initial, initial_size) / 2.0,
-            r.center().y + initial_size * 0.36,
-            initial_size,
-            Color::WHITE,
-        );
-        let label_size = if compact { 13.0 } else { 14.5 };
-        text.draw(
-            p,
-            cat.label(),
-            r.x() + 42.0,
-            r.center().y + label_size * 0.36,
-            label_size,
-            if on { Color::WHITE } else { pal.text },
+            "Try a shorter word, or press Esc to clear the search.",
+            lay.detail_x + 16.0,
+            lay.search.bottom() + 68.0,
+            13.0,
+            pal.faint,
         );
     }
-    // Detail rows (visible window; scroll for the rest).
-    for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
-        let r = lay.rows[i];
-        if row.id.ends_with(".__header") {
-            text.draw(
-                p,
-                &text.fit(&row.label, 17.0, r.width() - 32.0),
-                r.x() + 4.0,
-                r.y() + 30.0,
-                17.0,
-                accent,
+
+    // --- grouped cards behind contiguous rows ---
+    let is_header: Vec<bool> = rows.iter().map(|r| r.id.ends_with(".__header")).collect();
+    let spans = settings_group_spans(&is_header, lay.first, lay.visible);
+    for (start, end, cont_before, cont_after) in &spans {
+        let top = lay.rows[*start].y();
+        let bottom = lay.rows[*end].bottom();
+        let mut card = Rect::new(lay.detail_x, top, lay.detail_w, bottom - top);
+        if *cont_before {
+            card = Rect::new(
+                card.x(),
+                card.y() - 16.0,
+                card.width(),
+                card.height() + 16.0,
             );
-            text.draw(
-                p,
-                &text.fit(&row.desc, 12.0, r.width() - 32.0),
-                r.x() + 4.0,
-                r.y() + 50.0,
-                12.0,
-                pal.muted,
-            );
-            continue;
         }
-        p.rounded_rect(r, 12.0, pal.card);
+        if *cont_after {
+            card = Rect::new(card.x(), card.y(), card.width(), card.height() + 16.0);
+        }
+        p.push_clip(lay.rows_area);
+        if !cont_before {
+            p.shadow(
+                card,
+                14.0,
+                Point::new(0.0, 2.0),
+                8.0,
+                Color::BLACK.with_alpha(sp.shadow_alpha),
+            );
+        }
+        p.rounded_rect_gradient(card, 14.0, sp.card_top, sp.card_bottom);
         p.border(
-            r,
-            12.0,
+            card,
+            14.0,
             1.0,
             if s.high_contrast {
                 pal.muted
@@ -3002,91 +3452,191 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 pal.border
             },
         );
+        // Top highlight: material depth, strongest on Glass.
+        p.line(
+            Point::new(card.x() + 14.0, card.y() + 1.0),
+            Point::new(card.right() - 14.0, card.y() + 1.0),
+            1.0,
+            Color::WHITE.with_alpha(match shell.theme.kind {
+                ThemeKind::Light => 160,
+                ThemeKind::Dark => 36,
+                ThemeKind::Glass => 64,
+            }),
+        );
+        p.pop_clip();
+        // Dividers between grouped rows.
+        for i in *start..*end {
+            let y = lay.rows[i].bottom() + SettingsLayout::GAP / 2.0;
+            p.line(
+                Point::new(lay.detail_x + 16.0, y),
+                Point::new(lay.detail_x + lay.detail_w - 16.0, y),
+                1.0,
+                if s.high_contrast {
+                    pal.muted
+                } else {
+                    sp.divider
+                },
+            );
+        }
+    }
+
+    // --- detail rows (visible window; scroll for the rest) ---
+    for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
+        let r = lay.rows[i];
+        if row.id.ends_with(".__header") {
+            p.rounded_rect(
+                Rect::new(r.x() + 2.0, r.y() + 12.0, 3.5, 18.0),
+                1.75,
+                accent,
+            );
+            draw_emphasis(
+                text,
+                p,
+                &text.fit(&row.label, 15.0, r.width() - 40.0),
+                r.x() + 14.0,
+                r.y() + 27.0,
+                15.0,
+                pal.text,
+            );
+            text.draw(
+                p,
+                &text.fit(&row.desc, 12.0, r.width() - 40.0),
+                r.x() + 14.0,
+                r.y() + 47.0,
+                12.0,
+                pal.muted,
+            );
+            continue;
+        }
+        if r.contains(shell.hover) && !searching {
+            p.rounded_rect(r.inset(4.0, 2.0, 4.0, 2.0), 10.0, sp.hover);
+        }
         let control_w = match &row.kind {
-            RowKind::Toggle { .. } => 84.0,
+            RowKind::Toggle { .. } => 108.0,
             RowKind::Choice { options, .. } => {
                 SettingsLayout::choice_total(r, options.len()) + 24.0
             }
-            RowKind::Stepper { .. } => 268.0,
+            RowKind::Stepper { .. } => 264.0,
             RowKind::Button { .. } => 182.0,
             RowKind::Info(_) => r.width() * 0.46,
         };
-        let label_size = (15.0 * ts).min(r.height() * 0.36);
+        let label_size = (14.5 * ts).min(r.height() * 0.36);
         let desc_size = (12.0 * ts).min(r.height() * 0.30);
-        let label = text.fit(&row.label, label_size, r.width() - control_w - 28.0);
+        let text_w = (r.width() - control_w - 32.0).max(60.0);
+        let label = text.fit(&row.label, label_size, text_w);
+        let has_desc = !row.desc.is_empty();
         text.draw(
             p,
             &label,
             r.x() + 16.0,
-            r.y() + r.height() * 0.44,
+            if has_desc {
+                r.y() + r.height() * 0.42
+            } else {
+                r.center().y + label_size * 0.36
+            },
             label_size,
             pal.text,
         );
-        let desc = text.fit(&row.desc, desc_size, r.width() - control_w - 28.0);
-        text.draw(
-            p,
-            &desc,
-            r.x() + 16.0,
-            r.y() + r.height() * 0.80,
-            desc_size,
-            if s.high_contrast { pal.text } else { pal.muted },
-        );
+        if has_desc {
+            let desc = text.fit(&row.desc, desc_size, text_w);
+            text.draw(
+                p,
+                &desc,
+                r.x() + 16.0,
+                r.y() + r.height() * 0.76,
+                desc_size,
+                if s.high_contrast { pal.text } else { pal.muted },
+            );
+        }
         match &row.kind {
-            RowKind::Info(value) => {
-                let v = text.fit(value, 14.0 * ts, control_w - 16.0);
+            RowKind::Info(value) if !value.trim().is_empty() => {
+                let v = text.fit(value, 13.5 * ts, control_w - 40.0);
+                let chip_w = (text.width(&v, 13.5 * ts) + 26.0).min(control_w - 8.0);
+                let chip = Rect::new(r.right() - 16.0 - chip_w, r.center().y - 14.0, chip_w, 28.0);
+                p.rounded_rect(chip, 8.0, sp.track);
+                p.border(chip, 8.0, 1.0, pal.border);
                 text.draw(
                     p,
                     &v,
-                    r.right() - 16.0 - text.width(&v, 14.0 * ts),
-                    r.center().y + 5.0,
-                    14.0 * ts,
+                    chip.center().x - text.width(&v, 13.5 * ts) / 2.0,
+                    chip.center().y + 4.8,
+                    13.5 * ts,
                     pal.muted,
                 );
             }
+            RowKind::Info(_) => {}
             RowKind::Toggle { on, locked } => {
                 let tr = lay.toggle_rect(r);
-                p.rounded_rect(
-                    tr,
-                    14.0,
-                    if *on {
-                        accent
-                    } else {
-                        if *locked {
-                            pal.card
-                        } else {
-                            pal.card_hover
-                        }
-                    },
+                let state = if *on { "On" } else { "Off" };
+                text.draw(
+                    p,
+                    state,
+                    tr.x() - 12.0 - text.width(state, 12.5),
+                    tr.center().y + 4.5,
+                    12.5,
+                    if *locked { pal.faint } else { pal.muted },
                 );
-                let kx = if *on {
-                    tr.right() - 15.0
-                } else {
-                    tr.x() + 15.0
-                };
-                p.circle(Point::new(kx, tr.center().y), 11.5, fg.with_alpha(90));
-                p.circle(Point::new(kx, tr.center().y), 11.0, Color::WHITE);
-                if *locked {
-                    text.draw(
-                        p,
-                        "Off",
-                        tr.x() - 34.0,
-                        tr.center().y + 5.0,
+                let dim = if *locked { 130 } else { 255 };
+                if *on {
+                    p.rounded_rect_gradient(
+                        tr,
                         13.0,
-                        pal.muted,
+                        accent.lerp(Color::WHITE, 0.16).with_alpha(dim),
+                        accent.with_alpha(dim),
+                    );
+                } else {
+                    p.rounded_rect(tr, 13.0, sp.track.with_alpha(dim));
+                    p.border(
+                        tr,
+                        13.0,
+                        1.2,
+                        pal.muted.with_alpha(if *locked { 90 } else { 150 }),
+                    );
+                }
+                if tr.contains(shell.hover) && !locked {
+                    p.border(tr.inflate(2.5), 15.0, 1.4, accent.with_alpha(120));
+                }
+                let kx = if *on {
+                    tr.right() - 14.0
+                } else {
+                    tr.x() + 14.0
+                };
+                p.circle(
+                    Point::new(kx, tr.center().y + 1.0),
+                    10.0,
+                    Color::BLACK.with_alpha(70),
+                );
+                p.circle(
+                    Point::new(kx, tr.center().y),
+                    10.0,
+                    Color::WHITE.with_alpha(dim),
+                );
+                if !on {
+                    p.circle_border(
+                        Point::new(kx, tr.center().y),
+                        10.0,
+                        1.0,
+                        pal.muted.with_alpha(120),
                     );
                 }
             }
             RowKind::Choice { options, selected } => {
+                let track = lay.choice_track(r, options.len());
+                p.rounded_rect(track, 10.0, sp.track);
+                p.border(track, 10.0, 1.0, pal.border);
                 for (j, seg) in lay.choice_segments(r, options.len()).iter().enumerate() {
-                    p.rounded_rect(
-                        *seg,
-                        9.0,
-                        if j == *selected {
-                            accent
-                        } else {
-                            pal.card_hover
-                        },
-                    );
+                    if j == *selected {
+                        p.shadow(
+                            *seg,
+                            8.0,
+                            Point::new(0.0, 1.5),
+                            5.0,
+                            Color::BLACK.with_alpha(sp.shadow_alpha),
+                        );
+                        p.rounded_rect_gradient(*seg, 8.0, accent.lerp(Color::WHITE, 0.16), accent);
+                    } else if seg.contains(shell.hover) {
+                        p.rounded_rect(*seg, 8.0, sp.hover);
+                    }
                     let display = options[j]
                         .rsplit('/')
                         .next()
@@ -3115,7 +3665,18 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             RowKind::Stepper { label, frac } => {
                 let (minus, plus) = lay.stepper_buttons(r);
                 for (btn, glyph) in [(minus, "-"), (plus, "+")] {
-                    p.rounded_rect(btn, 9.0, pal.card_hover);
+                    let hovered = btn.contains(shell.hover);
+                    p.rounded_rect(btn, 10.0, if hovered { pal.card_hover } else { sp.track });
+                    p.border(
+                        btn,
+                        10.0,
+                        1.0,
+                        if hovered {
+                            accent.with_alpha(140)
+                        } else {
+                            pal.border
+                        },
+                    );
                     text.draw(
                         p,
                         glyph,
@@ -3126,42 +3687,90 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     );
                 }
                 let bar = Rect::new(
-                    minus.right() + 12.0,
-                    r.center().y - 4.0,
-                    plus.x() - minus.right() - 24.0,
-                    8.0,
+                    minus.right() + 14.0,
+                    r.center().y + 2.0,
+                    plus.x() - minus.right() - 28.0,
+                    6.0,
                 );
-                p.rounded_rect(bar, 4.0, pal.card_hover);
-                p.rounded_rect(
-                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
-                    4.0,
+                p.rounded_rect(bar, 3.0, sp.track);
+                p.border(bar, 3.0, 1.0, pal.border);
+                let fill_w = (bar.width() * frac.clamp(0.0, 1.0)).max(6.0);
+                p.rounded_rect_gradient(
+                    Rect::new(bar.x(), bar.y(), fill_w, 6.0),
+                    3.0,
+                    accent.lerp(Color::WHITE, 0.18),
                     accent,
                 );
-                text.draw(
+                let thumb_x = (bar.x() + fill_w).clamp(bar.x() + 8.0, bar.right() - 8.0);
+                p.circle(
+                    Point::new(thumb_x, bar.center().y + 1.0),
+                    8.5,
+                    Color::BLACK.with_alpha(70),
+                );
+                p.circle(Point::new(thumb_x, bar.center().y), 8.5, Color::WHITE);
+                p.circle_border(Point::new(thumb_x, bar.center().y), 8.5, 2.0, accent);
+                let value = text.fit(label, 12.5, bar.width() + 24.0);
+                draw_emphasis(
+                    text,
                     p,
-                    label,
-                    bar.center().x - text.width(label, 13.0) / 2.0,
-                    bar.y() - 8.0,
-                    13.0,
-                    fg,
+                    &value,
+                    bar.center().x - text.width(&value, 12.5) / 2.0,
+                    bar.y() - 9.0,
+                    12.5,
+                    pal.text,
                 );
             }
             RowKind::Button { label, danger } => {
                 let br = lay.button_rect(r);
-                let (fill, text_color) = if *danger {
-                    (shell.theme.danger.with_alpha(255), shell.theme.danger_text)
+                let hovered = br.contains(shell.hover);
+                let (fill_top, fill_bottom, text_color) = if *danger {
+                    let d = shell.theme.danger.with_alpha(255);
+                    (
+                        d.lerp(Color::WHITE, if hovered { 0.22 } else { 0.12 }),
+                        d,
+                        shell.theme.danger_text,
+                    )
+                } else if hovered {
+                    (pal.card_hover, pal.card_hover, pal.text)
                 } else {
-                    (accent, Color::WHITE)
+                    (sp.track, sp.track, pal.text)
                 };
-                p.rounded_rect(br, 9.0, fill);
-                let label = text.fit(label, 13.0, br.width() - 16.0);
+                if *danger {
+                    p.shadow(
+                        br,
+                        9.0,
+                        Point::new(0.0, 1.5),
+                        5.0,
+                        Color::BLACK.with_alpha(sp.shadow_alpha),
+                    );
+                }
+                p.rounded_rect_gradient(br, 9.0, fill_top, fill_bottom);
+                p.border(
+                    br,
+                    9.0,
+                    1.0,
+                    if *danger {
+                        Color::BLACK.with_alpha(40)
+                    } else if hovered {
+                        accent.with_alpha(140)
+                    } else {
+                        pal.border
+                    },
+                );
+                let label = text.fit(label, 13.0, br.width() - 40.0);
                 text.draw(
                     p,
                     &label,
-                    br.center().x - text.width(&label, 13.0) / 2.0,
+                    br.center().x - 7.0 - text.width(&label, 13.0) / 2.0,
                     br.center().y + 4.5,
                     13.0,
                     text_color,
+                );
+                draw_chevron(
+                    p,
+                    Point::new(br.right() - 15.0, br.center().y),
+                    5.0,
+                    text_color.with_alpha(170),
                 );
             }
         }
@@ -3170,16 +3779,25 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     if lay.total > lay.visible {
         let track = Rect::new(
             body.right() - 8.0,
-            lay.search.bottom() + 12.0,
-            5.0,
-            (body.bottom() - 26.0) - (lay.search.bottom() + 12.0),
+            lay.rows_area.y(),
+            6.0,
+            lay.rows_area.height(),
         );
-        p.rounded_rect(track, 2.5, pal.card_hover);
-        let thumb_h = (track.height() * lay.visible as f32 / lay.total as f32).max(28.0);
+        let thumb_h = (track.height() * lay.visible as f32 / lay.total as f32).max(36.0);
         let max_first = lay.total - lay.visible;
         let thumb_y =
             track.y() + (track.height() - thumb_h) * (lay.first as f32 / max_first.max(1) as f32);
-        p.rounded_rect(Rect::new(track.x(), thumb_y, 5.0, thumb_h), 2.5, accent);
+        let thumb = Rect::new(track.x(), thumb_y, 6.0, thumb_h);
+        let hot = Rect::new(track.x() - 4.0, track.y(), 14.0, track.height()).contains(shell.hover);
+        p.rounded_rect(
+            thumb,
+            3.0,
+            if hot {
+                accent
+            } else {
+                pal.muted.with_alpha(150)
+            },
+        );
     }
     // Device summary fills the panel when every row fits.
     if lay.total <= lay.visible {
@@ -3187,81 +3805,151 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             let card = Rect::new(
                 lay.detail_x,
                 last.bottom() + 14.0,
-                body.right() - lay.detail_x,
+                lay.detail_w,
                 (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
             );
             if card.height() >= 64.0 {
-                p.rounded_rect(card, 12.0, pal.card);
+                p.shadow(
+                    card,
+                    14.0,
+                    Point::new(0.0, 2.0),
+                    8.0,
+                    Color::BLACK.with_alpha(sp.shadow_alpha),
+                );
+                p.rounded_rect_gradient(card, 14.0, sp.card_top, sp.card_bottom);
+                p.border(card, 14.0, 1.0, pal.border);
+                // Crab avatar tile: brand mark on the accent.
+                let tile = Rect::new(card.x() + 16.0, card.y() + 16.0, 48.0, 48.0);
+                p.rounded_rect_gradient(tile, 13.0, sp.track, sp.track);
+                p.border(tile, 13.0, 1.0, pal.border);
+                let crab_style = CrabStyle {
+                    body: accent.to_hex(),
+                    dark: accent.lerp(Color::BLACK, 0.25).to_hex(),
+                    belly: "#ffffff".into(),
+                    background: String::new(),
+                    plate: false,
+                };
+                draw_crab(p, tile.center().x, tile.center().y + 2.5, 13.5, &crab_style);
                 p.circle(
-                    Point::new(card.x() + 36.0, card.y() + 36.0),
-                    20.0,
-                    accent.with_alpha(215),
+                    Point::new(tile.right() - 3.0, tile.bottom() - 3.0),
+                    6.0,
+                    sp.card_top,
                 );
-                let initial = shell
-                    .snapshot
-                    .hostname
-                    .chars()
-                    .next()
-                    .unwrap_or('C')
-                    .to_uppercase()
-                    .to_string();
+                p.circle(
+                    Point::new(tile.right() - 3.0, tile.bottom() - 3.0),
+                    4.5,
+                    Color::rgb(0x22, 0xc5, 0x5e),
+                );
+                let tx = tile.right() + 16.0;
+                let host = text.fit(&shell.snapshot.hostname, 16.0, card.right() - tx - 16.0);
+                draw_emphasis(text, p, &host, tx, card.y() + 34.0, 16.0, pal.text);
+                let who = if shell.snapshot.current_user.is_empty() {
+                    "Crabby Shell".to_string()
+                } else {
+                    format!("{} - Crabby Shell", shell.snapshot.current_user)
+                };
                 text.draw(
                     p,
-                    &initial,
-                    card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
-                    card.y() + 42.0,
-                    18.0,
-                    Color::WHITE,
-                );
-                text.draw(
-                    p,
-                    &shell.snapshot.hostname,
-                    card.x() + 68.0,
-                    card.y() + 32.0,
-                    17.0,
-                    pal.text,
-                );
-                let summary = format!(
-                    "Crabby Shell · {} processors · {} memory available of {}",
-                    shell.snapshot.cpu_count,
-                    human_kb(shell.snapshot.mem_avail_kb),
-                    human_kb(shell.snapshot.mem_total_kb)
-                );
-                text.draw(
-                    p,
-                    &text.fit(&summary, 13.0, card.width() - 84.0),
-                    card.x() + 68.0,
+                    &text.fit(&who, 12.5, card.right() - tx - 16.0),
+                    tx,
                     card.y() + 54.0,
-                    13.0,
+                    12.5,
                     pal.muted,
                 );
-                if card.height() >= 100.0 {
+                // Spec chips.
+                let chips = [
+                    format!("{} processors", shell.snapshot.cpu_count),
+                    format!(
+                        "{} free of {}",
+                        human_kb(shell.snapshot.mem_avail_kb),
+                        human_kb(shell.snapshot.mem_total_kb)
+                    ),
+                ];
+                let mut cx = tx;
+                for chip_label in &chips {
+                    let w = text.width(chip_label, 11.5) + 20.0;
+                    if cx + w > card.right() - 16.0 || card.height() < 96.0 {
+                        break;
+                    }
+                    let chip = Rect::new(cx, card.y() + 68.0, w, 22.0);
+                    p.rounded_rect(chip, 11.0, sp.track);
+                    p.border(chip, 11.0, 1.0, pal.border);
                     text.draw(
                         p,
-                        "Preferences: ~/.config/crabby/settings.toml (local only)",
-                        card.x() + 68.0,
-                        card.y() + 80.0,
-                        12.5,
-                        pal.faint,
+                        chip_label,
+                        chip.center().x - text.width(chip_label, 11.5) / 2.0,
+                        chip.center().y + 4.0,
+                        11.5,
+                        pal.muted,
                     );
+                    cx += w + 8.0;
+                }
+                if card.height() >= 96.0 {
+                    let prefs = "Preferences: ~/.config/crabby/settings.toml (local only)";
+                    let pw = text.width(prefs, 11.5);
+                    if cx + pw + 12.0 <= card.right() - 8.0 {
+                        text.draw(
+                            p,
+                            prefs,
+                            card.right() - 16.0 - pw,
+                            card.y() + 83.0,
+                            11.5,
+                            pal.faint,
+                        );
+                    }
                 }
             }
         }
     }
-    let hint = if shell.status.is_empty() {
-        "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
-            .to_string()
+    // Footer: status line, or keyboard hints as key chips.
+    let footer_y = panel.bottom() - 14.0;
+    if !shell.status.is_empty() {
+        p.circle(Point::new(lay.detail_x + 4.0, footer_y - 4.0), 3.5, accent);
+        text.draw(
+            p,
+            &text.fit(
+                &shell.status,
+                12.5,
+                panel.width() - lay.detail_x + panel.x() - 48.0,
+            ),
+            lay.detail_x + 14.0,
+            footer_y,
+            12.5,
+            pal.muted,
+        );
     } else {
-        shell.status.clone()
-    };
-    text.draw(
-        p,
-        &text.fit(&hint, 12.5, panel.width() - 48.0),
-        lay.detail_x,
-        panel.bottom() - 14.0,
-        12.5,
-        pal.muted,
-    );
+        let hints: [(&str, &str); 4] = [
+            ("Scroll", "rows"),
+            ("PgUp/PgDn", "page"),
+            ("Up/Down", "category"),
+            ("R", "reset category"),
+        ];
+        let mut x = lay.detail_x;
+        for (key, what) in hints {
+            let kw = text.width(key, 11.0) + 14.0;
+            if x + kw + text.width(what, 12.0) + 22.0 > panel.right() - 24.0 {
+                break;
+            }
+            let chip = Rect::new(x, footer_y - 14.0, kw, 18.0);
+            p.rounded_rect(chip, 5.0, sp.track);
+            p.border(chip, 5.0, 1.0, pal.border);
+            text.draw(
+                p,
+                key,
+                chip.center().x - text.width(key, 11.0) / 2.0,
+                chip.center().y + 3.8,
+                11.0,
+                pal.muted,
+            );
+            x += kw + 6.0;
+            text.draw(p, what, x, footer_y, 12.0, pal.faint);
+            x += text.width(what, 12.0) + 16.0;
+        }
+        let saved = "saved locally";
+        if x + text.width(saved, 12.0) <= panel.right() - 24.0 {
+            text.draw(p, saved, x, footer_y, 12.0, pal.faint);
+        }
+    }
 }
 
 // ---------- confirmation dialog (opaque in every theme) ----------
@@ -3313,14 +4001,82 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(r, 16.0, t.content.with_alpha(255));
+    // Opaque in every theme, Glass included; gradient + top
+    // highlight give the modal material depth without bleed.
+    let pal = palette(t);
+    let sp = settings_palette(t, accent_color(&shell.settings));
+    p.rounded_rect_gradient(
+        r,
+        16.0,
+        sp.card_top.with_alpha(255),
+        sp.card_bottom.with_alpha(255),
+    );
     p.border(r, 16.0, 1.0, t.border.with_alpha(255));
-    text.draw(
+    p.line(
+        Point::new(r.x() + 16.0, r.y() + 1.0),
+        Point::new(r.right() - 16.0, r.y() + 1.0),
+        1.0,
+        Color::WHITE.with_alpha(70),
+    );
+    // Icon tile: warning triangle for danger, check otherwise.
+    let tile = Rect::new(r.x() + 28.0, r.y() + 24.0, 44.0, 44.0);
+    let tile_color = if pending.confirmation.danger {
+        t.danger.with_alpha(255)
+    } else {
+        accent_color(&shell.settings)
+    };
+    p.rounded_rect_gradient(
+        tile,
+        12.0,
+        tile_color.lerp(Color::WHITE, 0.18),
+        tile_color.lerp(Color::BLACK, 0.08),
+    );
+    p.border(tile, 12.0, 1.0, Color::BLACK.with_alpha(36));
+    let tc = tile.center();
+    // Dark/Glass danger fills are light pink: glyph ink flips.
+    let glyph_ink = if tile_color.luminance() > 0.55 {
+        t.danger_text
+    } else {
+        Color::WHITE.with_alpha(245)
+    };
+    if pending.confirmation.danger {
+        p.polygon(
+            &[
+                Point::new(tc.x, tc.y - 11.0),
+                Point::new(tc.x + 12.0, tc.y + 9.0),
+                Point::new(tc.x - 12.0, tc.y + 9.0),
+            ],
+            glyph_ink,
+        );
+        p.line(
+            Point::new(tc.x, tc.y - 3.0),
+            Point::new(tc.x, tc.y + 3.5),
+            2.4,
+            tile_color,
+        );
+        p.circle(Point::new(tc.x, tc.y + 6.8), 1.4, tile_color);
+    } else {
+        p.line(
+            Point::new(tc.x - 9.0, tc.y + 1.0),
+            Point::new(tc.x - 3.0, tc.y + 8.0),
+            3.0,
+            glyph_ink,
+        );
+        p.line(
+            Point::new(tc.x - 3.0, tc.y + 8.0),
+            Point::new(tc.x + 10.0, tc.y - 8.0),
+            3.0,
+            glyph_ink,
+        );
+    }
+    let title = text.fit(&pending.confirmation.title, 19.0, r.width() - 112.0);
+    draw_emphasis(
+        text,
         p,
-        &pending.confirmation.title,
-        r.x() + 28.0,
-        r.y() + 46.0,
-        20.0,
+        &title,
+        tile.right() + 16.0,
+        r.y() + 52.0,
+        19.0,
         t.text,
     );
     for (i, line) in wrap_text(text, &pending.confirmation.body, 14.5, r.width() - 56.0)
@@ -3332,13 +4088,17 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             line,
             r.x() + 28.0,
-            r.y() + 82.0 + i as f32 * 22.0,
+            r.y() + 98.0 + i as f32 * 22.0,
             14.5,
             t.text_muted,
         );
     }
     let (cancel, confirm) = confirm_buttons(w, h);
-    let cancel_fill = palette(t).card.with_alpha(255);
+    let cancel_fill = if cancel.contains(shell.hover) {
+        pal.card_hover.with_alpha(255)
+    } else {
+        sp.track.with_alpha(255)
+    };
     p.rounded_rect(cancel, 10.0, cancel_fill);
     p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
     text.draw(
@@ -3354,7 +4114,27 @@ fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         (accent_color(&shell.settings), Color::WHITE)
     };
-    p.rounded_rect(confirm, 10.0, fill);
+    p.shadow(
+        confirm,
+        10.0,
+        Point::new(0.0, 2.0),
+        6.0,
+        Color::BLACK.with_alpha(sp.shadow_alpha),
+    );
+    p.rounded_rect_gradient(
+        confirm,
+        10.0,
+        fill.lerp(
+            Color::WHITE,
+            if confirm.contains(shell.hover) {
+                0.24
+            } else {
+                0.14
+            },
+        ),
+        fill,
+    );
+    p.border(confirm, 10.0, 1.0, Color::BLACK.with_alpha(40));
     let label = text.fit(
         &pending.confirmation.confirm_label,
         14.5,
@@ -4620,6 +5400,88 @@ mod layout_tests {
                 let br = lay.button_rect(*row);
                 assert!(br.x() >= row.x() && br.right() <= row.right());
             }
+        }
+    }
+
+    #[test]
+    fn settings_header_search_and_rail_never_overlap() {
+        // Full-size panel and the smallest panel the shell allows.
+        for body in [
+            Rect::new(24.0, 64.0, 812.0, 532.0),
+            Rect::new(24.0, 64.0, 472.0, 532.0),
+            Rect::new(24.0, 64.0, 812.0, 300.0),
+            Rect::new(24.0, 64.0, 472.0, 232.0),
+        ] {
+            let lay = SettingsLayout::new(body, 40, 0);
+            assert!(lay.rail.right() < lay.detail_x, "rail overlaps content");
+            assert!(lay.search.x() >= lay.detail_x);
+            assert!(lay.search.right() <= body.right() - 13.0);
+            assert!(
+                lay.search.bottom() < lay.rows_area.y(),
+                "search overlaps rows"
+            );
+            assert!(lay.header.bottom() <= lay.rows_area.y());
+            for item in &lay.sidebar {
+                assert!(item.x() >= lay.rail.x() && item.right() <= lay.rail.right());
+                assert!(item.bottom() <= lay.rail.bottom() + 0.1);
+            }
+            if lay.profile.height() > 0.0 {
+                assert!(lay.profile.y() > lay.sidebar.last().unwrap().bottom());
+                assert!(lay.profile.bottom() <= lay.rail.bottom() + 0.1);
+                assert!(lay.profile.right() <= lay.rail.right());
+            }
+            for row in &lay.rows {
+                assert!(row.y() >= lay.rows_area.y());
+                assert!(row.bottom() <= body.bottom() - 25.0);
+                // Segmented track contains its segments with inset.
+                let track = lay.choice_track(*row, 4);
+                for seg in lay.choice_segments(*row, 4) {
+                    assert!(seg.x() > track.x() && seg.right() < track.right());
+                    assert!(seg.y() > track.y() && seg.bottom() < track.bottom());
+                }
+                // Toggle leaves room for its On/Off label.
+                let tr = lay.toggle_rect(*row);
+                assert!(tr.x() - 44.0 > row.x() + 120.0);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_group_spans_group_rows_between_headers() {
+        // header, row, row, header, row, row, row
+        let is_header = [true, false, false, true, false, false, false];
+        assert_eq!(
+            settings_group_spans(&is_header, 0, 7),
+            vec![(1, 2, false, false), (4, 6, false, false)]
+        );
+        // Scrolled into the middle of a group: corners clip.
+        assert_eq!(
+            settings_group_spans(&is_header, 5, 1),
+            vec![(0, 0, true, true)]
+        );
+        // Header-only and empty windows produce no cards.
+        assert!(settings_group_spans(&[true, true], 0, 2).is_empty());
+        assert!(settings_group_spans(&[], 0, 4).is_empty());
+    }
+
+    #[test]
+    fn settings_categories_have_subtitle_and_tile_color() {
+        for cat in Category::ALL {
+            assert!(!cat.subtitle().is_empty(), "{} subtitle", cat.label());
+            assert!(
+                cat.subtitle().len() < 64,
+                "{} subtitle too long",
+                cat.label()
+            );
+        }
+        // Tile colors are distinct so sections stay color-coded.
+        let mut seen = std::collections::HashSet::new();
+        for cat in Category::ALL {
+            assert!(
+                seen.insert(cat.tile_rgb()),
+                "{} tile color repeats",
+                cat.label()
+            );
         }
     }
 }

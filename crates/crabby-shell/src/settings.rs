@@ -134,6 +134,52 @@ impl Category {
         let n = Category::ALL.len() as i32;
         Category::ALL[(self.index() as i32 + delta).rem_euclid(n) as usize]
     }
+    /// One-line description shown under the category title in the
+    /// Settings header (and usable by search/agent surfaces).
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Category::Display => "Resolution, brightness, scale and night light",
+            Category::Sound => "Output, volume and system sounds",
+            Category::Network => "Wi-Fi, airplane mode and connection details",
+            Category::Power => "Battery, power plan, sleep and lid behavior",
+            Category::Storage => "Disk usage, cleanup and storage sense",
+            Category::Bluetooth => "Radios and paired devices",
+            Category::Printers => "Printers and default destinations",
+            Category::DefaultApps => "Which app opens each file type",
+            Category::Startup => "Apps that launch when you sign in",
+            Category::Personalization => "Theme, accent color and wallpaper",
+            Category::Gaming => "Graphics, game mode and controllers",
+            Category::Users => "Accounts, sign-in and permissions",
+            Category::TimeLanguage => "Clock, time zone, language and region",
+            Category::Update => "System updates and restart options",
+            Category::Privacy => "Permissions, history and agent access",
+            Category::Accessibility => "Text size, contrast and input aids",
+        }
+    }
+    /// Identity color for the category icon tile in the Settings
+    /// sidebar. Distinct hues per category (the way real OS
+    /// settings apps color-code sections), tuned to carry a white
+    /// glyph at small sizes in every theme.
+    pub fn tile_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Category::Display => (0x2f, 0x7d, 0xf6),
+            Category::Sound => (0x7c, 0x4d, 0xff),
+            Category::Network => (0x0e, 0x9f, 0x8a),
+            Category::Power => (0xf2, 0x9e, 0x0c),
+            Category::Storage => (0x5b, 0x7c, 0x99),
+            Category::Bluetooth => (0x1d, 0x6f, 0xd6),
+            Category::Printers => (0x63, 0x6b, 0x7a),
+            Category::DefaultApps => (0xd6, 0x33, 0x6c),
+            Category::Startup => (0x1f, 0xa8, 0x6b),
+            Category::Personalization => (0xf0, 0x64, 0x23),
+            Category::Gaming => (0x8b, 0x5c, 0xf6),
+            Category::Users => (0x0e, 0x8a, 0xb8),
+            Category::TimeLanguage => (0xb8, 0x6b, 0x0e),
+            Category::Update => (0x2e, 0x9e, 0x5b),
+            Category::Privacy => (0x3d, 0x5a, 0x80),
+            Category::Accessibility => (0x0f, 0x76, 0x6e),
+        }
+    }
 }
 
 /// Persisted preferences. Every field has a sane default and is
