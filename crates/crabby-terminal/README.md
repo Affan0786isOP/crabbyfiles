@@ -30,6 +30,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
   Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
+- **Split panes** (two panes max, honest scope): `Split right` /
+  `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
+  pane is its own PTY session in the active tab's profile. Click a
+  pane or Alt+arrows to focus (unfocused pane dims, cursor only in
+  the focused pane), drag the divider to resize (20–80% clamp),
+  wheel scrolls the pane under the cursor, × in the pane header or
+  Ctrl+Shift+X closes the pane. Layout model: `src/panes.rs`.
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
