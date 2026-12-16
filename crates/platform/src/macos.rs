@@ -1819,6 +1819,43 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// NSWorkspace open for an http(s) URL (system browser).
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    unsafe {
+        let workspace: Id = msg!(
+            cls("NSWorkspace"),
+            sel("sharedWorkspace"),
+            unsafe extern "C" fn(Id, Sel) -> Id
+        );
+        let ns_url: Id = msg!(
+            cls("NSURL"),
+            sel("URLWithString:"),
+            unsafe extern "C" fn(Id, Sel, Id) -> Id,
+            nsstring(url)
+        );
+        if ns_url.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "malformed URL",
+            ));
+        }
+        let ok: Bool = msg!(
+            workspace,
+            sel("openURL:"),
+            unsafe extern "C" fn(Id, Sel, Id) -> Bool,
+            ns_url
+        );
+        if ok != NO {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "NSWorkspace could not open the URL",
+            ))
+        }
+    }
+}
+
 /// NSSearchPathDirectory lookup (Desktop/Documents/Downloads/...).
 pub fn search_path_directory(directory: u64) -> Option<PathBuf> {
     unsafe {

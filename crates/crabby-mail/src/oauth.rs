@@ -17,15 +17,21 @@
 //!   `protocol::ImapClient::authenticate_xoauth2` and
 //!   `protocol::SmtpClient::authenticate_xoauth2`.
 //!
-//! What is deliberately NOT here yet (see
-//! docs/CRABBY_MAIL_OAUTH.md): a registered OAuth client id
-//! (Crabby must register with each provider; no client secret is
-//! shipped or embedded), the loopback redirect listener + system
-//! browser launch in the GUI, OS-keychain storage of refresh
-//! tokens, and the live HTTPS token exchange. Until those land,
-//! the account dialog must not offer an OAuth button that cannot
-//! complete; password/app-password auth remains the offered path
-//! and XOAUTH2 is exercised only with tokens obtained elsewhere.
+//! Also implemented: the one-shot loopback redirect listener
+//! ([`LoopbackListener`]), the HTTPS token exchange / refresh /
+//! revocation over the foundation TLS client
+//! ([`HttpsTokenEndpoint`], injectable for mock tests), and the
+//! [`OAuthFlow`] that ties PKCE + listener + exchange together.
+//! Refresh tokens persist only in the OS keychain
+//! (`crate::keychain`); access tokens stay in memory.
+//!
+//! What is still missing is a registered OAuth client id:
+//! Crabby must register an installed-app client with each
+//! provider (no client secret is shipped or embedded). Until
+//! then, sign-in completes only when a client id is supplied
+//! via `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`, and the account
+//! dialog offers the button only in that case — never a button
+//! that cannot complete. See docs/CRABBY_MAIL_OAUTH.md.
 
 use std::fmt;
 
@@ -45,6 +51,8 @@ pub struct OAuthProvider {
     /// Extra authorization parameters (e.g. Google needs
     /// access_type=offline to issue a refresh token).
     pub extra_auth_params: &'static [(&'static str, &'static str)],
+    /// Token revocation endpoint, when the provider exposes one.
+    pub revocation_endpoint: Option<&'static str>,
 }
 
 pub const GOOGLE: OAuthProvider = OAuthProvider {
@@ -56,6 +64,7 @@ pub const GOOGLE: OAuthProvider = OAuthProvider {
     imap_host: "imap.gmail.com",
     smtp_host: "smtp.gmail.com",
     extra_auth_params: &[("access_type", "offline"), ("prompt", "consent")],
+    revocation_endpoint: Some("https://oauth2.googleapis.com/revoke"),
 };
 
 pub const MICROSOFT: OAuthProvider = OAuthProvider {
@@ -71,6 +80,7 @@ pub const MICROSOFT: OAuthProvider = OAuthProvider {
     imap_host: "outlook.office365.com",
     smtp_host: "smtp.office365.com",
     extra_auth_params: &[],
+    revocation_endpoint: None,
 };
 
 pub const YAHOO: OAuthProvider = OAuthProvider {
@@ -82,6 +92,7 @@ pub const YAHOO: OAuthProvider = OAuthProvider {
     imap_host: "imap.mail.yahoo.com",
     smtp_host: "smtp.mail.yahoo.com",
     extra_auth_params: &[],
+    revocation_endpoint: None,
 };
 
 pub const PROVIDERS: [OAuthProvider; 3] = [GOOGLE, MICROSOFT, YAHOO];
@@ -306,7 +317,7 @@ pub fn refresh_body(provider: &OAuthProvider, client_id: &str, refresh_token: &s
 
 /// Access + refresh tokens with expiry. Debug is redacted;
 /// tokens must never reach the mailbox JSON store or logs.
-/// Refresh tokens belong in the OS keychain (not yet wired).
+/// Refresh tokens belong in the OS keychain (`crate::keychain`).
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -413,6 +424,409 @@ pub fn xoauth2_initial_response(username: &str, access_token: &str) -> String {
     base64_encode(format!("user={username}\x01auth=Bearer {access_token}\x01\x01").as_bytes())
 }
 
+// ---------------------------------------------------------------- client id config
+
+/// Environment variable carrying a registered OAuth client id
+/// for a provider, e.g. `CRABBY_MAIL_OAUTH_CLIENT_ID_GOOGLE`.
+/// Crabby ships no embedded client id (see
+/// docs/CRABBY_MAIL_OAUTH.md); until the project registers its
+/// own, a user who registers an installed-app client can supply
+/// it here and provider sign-in works end to end. Client ids
+/// are public identifiers, not secrets.
+pub fn client_id_env_name(provider: &OAuthProvider) -> String {
+    format!(
+        "CRABBY_MAIL_OAUTH_CLIENT_ID_{}",
+        provider.id.to_ascii_uppercase()
+    )
+}
+
+pub fn client_id_from_env(provider: &OAuthProvider) -> Option<String> {
+    std::env::var(client_id_env_name(provider))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// True when provider sign-in can actually complete for this
+/// provider (a client id is configured). The UI must not offer
+/// a sign-in button when this is false.
+pub fn sign_in_available(provider: &OAuthProvider) -> bool {
+    client_id_from_env(provider).is_some()
+}
+
+// ---------------------------------------------------------------- loopback listener
+
+/// One-shot loopback redirect listener (RFC 8252 §7.3). Binds
+/// `127.0.0.1` on an ephemeral port, serves exactly one OAuth
+/// callback (plus harmless 404s for favicon probes), validates
+/// `state`, answers with a plain close-this-tab page, and shuts
+/// down. Nothing is served to non-loopback peers because the
+/// socket never binds another interface.
+pub struct LoopbackListener {
+    listener: std::net::TcpListener,
+    pub port: u16,
+}
+
+impl LoopbackListener {
+    pub fn bind() -> Result<LoopbackListener, String> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("binding the OAuth loopback listener: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("reading the OAuth loopback port: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("configuring the OAuth loopback listener: {e}"))?;
+        Ok(LoopbackListener { listener, port })
+    }
+
+    pub fn redirect_uri(&self) -> String {
+        loopback_redirect_uri(self.port)
+    }
+
+    /// Wait for the provider redirect. `timeout` bounds the
+    /// whole wait; setting `cancel` aborts promptly. A callback
+    /// with the wrong `state` is refused and ends the flow (a
+    /// mismatched state is never retried silently).
+    pub fn wait_for_callback(
+        &self,
+        expected_state: &str,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Callback, String> {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("OAuth sign-in cancelled".into());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("OAuth sign-in timed out waiting for the browser redirect".into());
+            }
+            let (mut stream, _peer) = match self.listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) => return Err(format!("OAuth loopback accept failed: {e}")),
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            // Read only the request head, capped: the callback is
+            // a single GET line plus headers we ignore.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while buf.len() < 16 * 1024 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let target = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            if !target.starts_with("/oauth/callback") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let result = parse_callback(&target, expected_state);
+            let (status, page) = match &result {
+                Ok(Callback::Code(_)) => (
+                    "200 OK",
+                    "<!doctype html><title>Crabby Mail</title>\
+                     <p>Signed in. You can close this tab and return to Crabby Mail.</p>",
+                ),
+                _ => (
+                    "400 Bad Request",
+                    "<!doctype html><title>Crabby Mail</title>\
+                     <p>Sign-in did not complete. You can close this tab and \
+                     return to Crabby Mail.</p>",
+                ),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            return result;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- token endpoint
+
+/// Transport for token-endpoint POSTs, injectable so tests use
+/// a mock and production uses HTTPS over the foundation TLS
+/// client. Implementations return the response body; HTTP
+/// error bodies are returned too (they carry the OAuth error
+/// JSON `parse_token_response` understands).
+pub trait TokenEndpoint {
+    fn post_form(&self, url: &str, body: &str) -> Result<String, String>;
+}
+
+/// Production token endpoint: HTTPS only, TLS 1.3 via
+/// `foundation::tls_client`, system trust roots, capped
+/// response, `Connection: close`.
+pub struct HttpsTokenEndpoint;
+
+impl TokenEndpoint for HttpsTokenEndpoint {
+    fn post_form(&self, url: &str, body: &str) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let (host, port, path) = parse_https_url(url)?;
+        let roots = foundation::tls_client::RootStore::system_cached()
+            .map_err(|e| format!("loading system trust roots: {e}"))?;
+        let mut cfg = foundation::tls_client::TlsConnectConfig::new(roots);
+        cfg.alpn = Vec::new();
+        cfg.timeout = Some(std::time::Duration::from_secs(30));
+        let mut stream = foundation::tls_client::TlsStream::connect(&host, port, &cfg)
+            .map_err(|e| format!("connecting to the token endpoint: {e}"))?;
+        let request = build_form_post(&host, &path, body);
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("sending the token request: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("sending the token request: {e}"))?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > 256 * 1024 {
+                        return Err("token endpoint response exceeds the 256 KiB cap".into());
+                    }
+                }
+                Err(e) => return Err(format!("reading the token response: {e}")),
+            }
+        }
+        parse_http_response(&raw)
+    }
+}
+
+/// Split an `https://host[:port]/path` URL. Plain HTTP is
+/// refused: token requests carry codes and refresh tokens.
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "token endpoint must be an https:// URL".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|_| "bad port in token endpoint URL".to_string())?,
+        ),
+        None => (authority.to_string(), 443),
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+    {
+        return Err("bad host in token endpoint URL".into());
+    }
+    Ok((host, port, path.to_string()))
+}
+
+pub fn build_form_post(host: &str, path: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Accept: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Extract the body from an HTTP/1.1 response, handling
+/// `Content-Length` and `Transfer-Encoding: chunked`. The
+/// status line is not treated as an error here: OAuth error
+/// JSON rides in 400 bodies and is parsed by the caller.
+pub fn parse_http_response(raw: &[u8]) -> Result<String, String> {
+    let text = String::from_utf8_lossy(raw);
+    let Some(split) = text.find("\r\n\r\n") else {
+        return Err("token endpoint returned a malformed HTTP response".into());
+    };
+    let (head, body) = text.split_at(split + 4);
+    let chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !chunked {
+        return Ok(body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let Some(line_end) = rest.find("\r\n") else {
+            return Err("malformed chunked token response".into());
+        };
+        let size_text = rest[..line_end].split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| "malformed chunk size in token response".to_string())?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size {
+            return Err("truncated chunked token response".into());
+        }
+        out.push_str(&rest[..size]);
+        rest = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+    }
+    Ok(out)
+}
+
+/// Exchange an authorization code for tokens.
+pub fn exchange_code(
+    endpoint: &dyn TokenEndpoint,
+    provider: &OAuthProvider,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    pkce: &Pkce,
+    now_unix: i64,
+) -> Result<TokenSet, String> {
+    let body = token_exchange_body(client_id, code, redirect_uri, pkce);
+    let json = endpoint.post_form(provider.token_endpoint, &body)?;
+    parse_token_response(&json, now_unix, None)
+}
+
+/// Refresh an access token. `invalid_grant` in the error means
+/// the refresh token is dead (revoked/expired): the caller
+/// marks the account sign-in-expired instead of retrying.
+pub fn refresh_tokens(
+    endpoint: &dyn TokenEndpoint,
+    provider: &OAuthProvider,
+    client_id: &str,
+    tokens: &TokenSet,
+    now_unix: i64,
+) -> Result<TokenSet, String> {
+    let refresh = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "no refresh token held; sign in again".to_string())?;
+    let body = refresh_body(provider, client_id, refresh);
+    let json = endpoint.post_form(provider.token_endpoint, &body)?;
+    parse_token_response(&json, now_unix, tokens.refresh_token.clone())
+}
+
+pub fn is_invalid_grant(error: &str) -> bool {
+    error.contains("invalid_grant")
+}
+
+/// Revoke a refresh token at the provider, when the provider
+/// exposes a revocation endpoint. Providers without one return
+/// an honest error; deleting the keychain entry still happens
+/// caller-side.
+pub fn revoke_token(
+    endpoint: &dyn TokenEndpoint,
+    provider: &OAuthProvider,
+    token: &str,
+) -> Result<(), String> {
+    let Some(url) = provider.revocation_endpoint else {
+        return Err(format!(
+            "{} does not expose a token revocation endpoint; \
+             remove Crabby Mail from the account's connected apps to revoke",
+            provider.name
+        ));
+    };
+    let body = format!("token={}", url_encode(token));
+    endpoint.post_form(url, &body)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- full flow
+
+/// One provider sign-in attempt: PKCE + state + loopback
+/// listener bound before the browser opens, so the redirect
+/// URI in the authorization URL is the one actually listening.
+pub struct OAuthFlow {
+    pub provider: OAuthProvider,
+    client_id: String,
+    pkce: Pkce,
+    state: String,
+    listener: LoopbackListener,
+}
+
+impl OAuthFlow {
+    pub fn begin(provider: OAuthProvider, client_id: String) -> Result<OAuthFlow, String> {
+        if client_id.trim().is_empty() {
+            return Err(
+                "no OAuth client id configured for this provider; provider sign-in \
+                 cannot complete yet"
+                    .into(),
+            );
+        }
+        Ok(OAuthFlow {
+            provider,
+            client_id,
+            pkce: Pkce::generate()?,
+            state: generate_state()?,
+            listener: LoopbackListener::bind()?,
+        })
+    }
+
+    pub fn authorization_url(&self, login_hint: Option<&str>) -> String {
+        authorization_url(
+            &self.provider,
+            &self.client_id,
+            &self.listener.redirect_uri(),
+            &self.state,
+            &self.pkce,
+            login_hint,
+        )
+    }
+
+    /// Block until the browser redirect lands (or timeout /
+    /// cancel), then exchange the code. The caller opens
+    /// `authorization_url()` in the system browser first.
+    pub fn complete(
+        self,
+        endpoint: &dyn TokenEndpoint,
+        timeout: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+        now_unix: i64,
+    ) -> Result<TokenSet, String> {
+        let callback = self
+            .listener
+            .wait_for_callback(&self.state, timeout, cancel)?;
+        match callback {
+            Callback::Code(code) => exchange_code(
+                endpoint,
+                &self.provider,
+                &self.client_id,
+                &code,
+                &self.listener.redirect_uri(),
+                &self.pkce,
+                now_unix,
+            ),
+            Callback::Error { error, description } => Err(format!(
+                "provider sign-in was refused: {error} {description}"
+            )
+            .trim()
+            .to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +922,162 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&decoded),
             "user=demo@gmail.com\x01auth=Bearer token-1\x01\x01"
+        );
+    }
+    #[test]
+    fn loopback_listener_serves_one_callback() {
+        use std::io::{Read, Write};
+        let listener = LoopbackListener::bind().unwrap();
+        assert!(listener.redirect_uri().starts_with("http://127.0.0.1:"));
+        let port = listener.port;
+        let client = std::thread::spawn(move || {
+            // Favicon probe first: 404, listener keeps waiting.
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("404"), "{resp}");
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(
+                b"GET /oauth/callback?code=code-9&state=state-1 HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\r\n",
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200 OK"), "{resp}");
+            assert!(resp.contains("close this tab"), "{resp}");
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let callback = listener
+            .wait_for_callback("state-1", std::time::Duration::from_secs(10), &cancel)
+            .unwrap();
+        assert_eq!(callback, Callback::Code("code-9".into()));
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_listener_refuses_wrong_state_and_times_out() {
+        use std::io::Write;
+        let listener = LoopbackListener::bind().unwrap();
+        let port = listener.port;
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ =
+                s.write_all(b"GET /oauth/callback?code=x&state=forged HTTP/1.1\r\nHost: x\r\n\r\n");
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let err = listener
+            .wait_for_callback("real-state", std::time::Duration::from_secs(10), &cancel)
+            .unwrap_err();
+        assert!(err.contains("state mismatch"), "{err}");
+        client.join().unwrap();
+
+        let listener = LoopbackListener::bind().unwrap();
+        let err = listener
+            .wait_for_callback("s", std::time::Duration::from_millis(150), &cancel)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = listener
+            .wait_for_callback("s", std::time::Duration::from_secs(5), &cancel)
+            .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    struct MockEndpoint {
+        seen: std::sync::Mutex<Vec<(String, String)>>,
+        response: String,
+    }
+    impl TokenEndpoint for MockEndpoint {
+        fn post_form(&self, url: &str, body: &str) -> Result<String, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((url.to_string(), body.to_string()));
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn token_exchange_refresh_and_revoke_via_mock_endpoint() {
+        let pkce = Pkce::from_entropy(&[3u8; 32]);
+        let endpoint = MockEndpoint {
+            seen: std::sync::Mutex::new(Vec::new()),
+            response: r#"{"access_token":"ya29.fake","expires_in":3600,"refresh_token":"1//fake"}"#
+                .into(),
+        };
+        let tokens = exchange_code(
+            &endpoint,
+            &GOOGLE,
+            "client-123",
+            "code-1",
+            &loopback_redirect_uri(8765),
+            &pkce,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(tokens.expires_at_unix, 4_600);
+        {
+            let seen = endpoint.seen.lock().unwrap();
+            assert_eq!(seen[0].0, "https://oauth2.googleapis.com/token");
+            assert!(seen[0].1.contains("grant_type=authorization_code"));
+            assert!(!seen[0].1.contains("client_secret"));
+        }
+        // Refresh keeps the old refresh token when omitted.
+        let endpoint = MockEndpoint {
+            seen: std::sync::Mutex::new(Vec::new()),
+            response: r#"{"access_token":"ya29.new","expires_in":3600}"#.into(),
+        };
+        let refreshed = refresh_tokens(&endpoint, &GOOGLE, "client-123", &tokens, 5_000).unwrap();
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("1//fake"));
+        // invalid_grant is recognisable for sign-in-expired UX.
+        let endpoint = MockEndpoint {
+            seen: std::sync::Mutex::new(Vec::new()),
+            response: r#"{"error":"invalid_grant","error_description":"revoked"}"#.into(),
+        };
+        let err = refresh_tokens(&endpoint, &GOOGLE, "client-123", &tokens, 5_000).unwrap_err();
+        assert!(is_invalid_grant(&err), "{err}");
+        // Revoke: Google has an endpoint, Microsoft does not.
+        let endpoint = MockEndpoint {
+            seen: std::sync::Mutex::new(Vec::new()),
+            response: "{}".into(),
+        };
+        revoke_token(&endpoint, &GOOGLE, "1//fake").unwrap();
+        assert_eq!(
+            endpoint.seen.lock().unwrap()[0].0,
+            "https://oauth2.googleapis.com/revoke"
+        );
+        assert!(revoke_token(&endpoint, &MICROSOFT, "x").is_err());
+    }
+
+    #[test]
+    fn https_url_and_http_response_parsing() {
+        assert_eq!(
+            parse_https_url("https://oauth2.googleapis.com/token").unwrap(),
+            ("oauth2.googleapis.com".into(), 443, "/token".into())
+        );
+        assert!(parse_https_url("http://oauth2.googleapis.com/token").is_err());
+        let req = build_form_post("example.com", "/token", "a=b");
+        assert!(req.starts_with("POST /token HTTP/1.1\r\nHost: example.com\r\n"));
+        assert!(req.contains("Content-Length: 3\r\n"));
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+            )
+            .unwrap(),
+            "hello world"
+        );
+        assert!(parse_http_response(b"garbage").is_err());
+        assert_eq!(
+            client_id_env_name(&GOOGLE),
+            "CRABBY_MAIL_OAUTH_CLIENT_ID_GOOGLE"
         );
     }
 }
