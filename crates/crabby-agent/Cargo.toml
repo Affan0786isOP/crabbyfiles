@@ -35,3 +35,17 @@ crabby-pdf = { path = "../crabby-pdf" }
 crabby-archive = { path = "../crabby-archive" }
 crabby-backup = { path = "../crabby-backup" }
 crabby-store = { path = "../crabby-store" }
+crabby-shell = { path = "../crabby-shell" }
+crabby-devmgr = { path = "../crabby-devmgr" }
+crabby-diskmgr = { path = "../crabby-diskmgr" }
+crabby-eventviewer = { path = "../crabby-eventviewer" }
+crabby-services = { path = "../crabby-services" }
+crabby-firewall = { path = "../crabby-firewall" }
+crabby-security = { path = "../crabby-security" }
+crabby-recovery = { path = "../crabby-recovery" }
+crabby-notifications = { path = "../crabby-notifications" }
+crabby-search = { path = "../crabby-search" }
+crabby-quicksettings = { path = "../crabby-quicksettings" }
+crabby-launcher = { path = "../crabby-launcher" }
+crabby-widgets = { path = "../crabby-widgets" }
+crabby-wm = { path = "../crabby-wm" }

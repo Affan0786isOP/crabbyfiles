@@ -1359,6 +1359,7 @@ pub fn register_suite(
     )));
     crate::ttev::register_ttev(registry, &options.ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
+    crate::shell_apps::register_shell_suite(registry, &options.actor);
     let _ = options.now_unix;
     Ok(())
 }

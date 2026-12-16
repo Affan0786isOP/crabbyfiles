@@ -297,8 +297,16 @@ fn suite_actions_and_registry_listing() {
     // + terminal 12 + task_manager 12 + text_editor 19
     // + image_viewer 17 + P1 apps 94 (browser 16, mail 13,
     // calendar 10, notes 16, media 9, pdf 9, archive 6,
-    // backup 9, store 6) + bus 3
-    assert_eq!(list.len(), 189);
+    // backup 9, store 6)
+    // + shell 12 + settings 7 + devmgr 4 + diskmgr 4 + eventviewer 6
+    // + services 4 + firewall 6 + security 5 + recovery 5
+    // + notifications 10 + search 4 + quicksettings 8 + launcher 5
+    // + widgets 8 + wm 11 (no lock/login actions exist) + bus 3
+    assert_eq!(list.len(), 288);
+    assert!(list.iter().all(|a| {
+        let id = a.get("id").and_then(Json::as_str).unwrap_or("");
+        !id.starts_with("lock.") && !id.starts_with("login.") && !id.contains("unlock")
+    }));
     assert!(list.iter().any(|a| {
         a.get("id").and_then(Json::as_str) == Some("files.trash")
             && a.get("allowed").and_then(Json::as_bool) == Some(false)

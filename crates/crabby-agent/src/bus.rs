@@ -984,7 +984,7 @@ impl Registry {
         // Agent arguments never carry authority: actor,
         // permissions and confirmation are host-side only.
         if let Json::Obj(map) = args {
-            if let Some(key) = ["actor", "permissions", "confirmed", "_confirmed"]
+            if let Some(key) = ["actor", "permissions", "confirmed", "_confirmed", "_dry_run"]
                 .iter()
                 .find(|k| map.contains_key(**k))
             {

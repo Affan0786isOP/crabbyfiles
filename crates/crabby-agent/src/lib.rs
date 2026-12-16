@@ -2,9 +2,10 @@
 //!
 //! One registry unifying every suite app's semantic actions
 //! (files, calculator, clock, clipboard, paint, terminal,
-//! task manager, text editor, image viewer, plus the P1 apps
-//! browser, mail, calendar, notes, media, pdf, archive,
-//! backup, store via [`apps_p1`]) behind
+//! task manager, text editor, image viewer, the P1 apps
+//! browser/mail/calendar/notes/media/pdf/archive/backup/store,
+//! shell, settings, system tools and shell-adjacent apps —
+//! deliberately no lock/login) behind
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
@@ -24,6 +25,7 @@ pub mod host;
 pub mod ipc;
 pub mod json;
 pub mod mcp;
+pub mod shell_apps;
 pub mod ttev;
 
 pub use bus::{

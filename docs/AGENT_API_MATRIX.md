@@ -1,11 +1,11 @@
 # Crabby Agent API Coverage Matrix
 
 Snapshot: branch `feat/agent-types` on main `15dc75b` (supersedes the
-2026-12-15 `49ff30b` snapshot: 34 crates, 12 facades, no bus/MCP).
-P1 wiring update: browser/mail/calendar/notes/media/pdf/
-archive/backup/store registered on the bus (94 actions) on
-top of the terminal/task-manager/editor/viewer wiring (95
-with bus meta); registry total 189 before shell/settings.
+2026-12-15 `49ff30b` snapshot: 34 crates, 12 facades, no bus/MCP),
+integrated on `integrate/agent-all` with audit persistence,
+host confirmation tokens, and the TTEV/P1/shell facade wiring:
+**288 registry actions** (see final update below). Per-crate
+rows/test counts are the agent-types snapshot unless noted.
 Method: crate inventory + per-crate grep for agent facades,
 permissions, audit, undo, MCP, shared-types use, and `#[test]` counts
 (1,709 by grep across the tree; CI is the authority).
@@ -22,9 +22,9 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | Crates with a semantic agent facade | **34** (27 with `src/agent.rs` incl. `core` + 7 lib-embedded: devmgr, diskmgr, eventviewer, firewall, recovery, security, services) |
 | …with explicit permissions + audit | 34 / 34 (deny-by-default or read-only default; audit incl. refusals) |
 | …on shared `crabby-agent-types` | **4** (`core`, calculator, notes, devmgr) — rest still local redefinitions, migration recipe in the security model |
-| Agent bus | ● `crabby-agent`: registry, deny-by-default grants, confirmation prompts, plans, audit, undo ids |
+| Agent bus | ● `crabby-agent`: registry (288 actions), deny-by-default grants, host-owned sessions + single-use confirmation tokens, plans, persistent hash-chained audit, undo ids |
 | MCP | ● stdio JSON-RPC (`crabby-agent-mcp`) + authenticated local IPC; no network listener |
-| Apps registered on the bus | **5** (files/core, calculator, clock, clipboard, paint) — other 29 facades are library-only |
+| Apps registered on the bus | **33 adapters** (files/core, calculator, clock, clipboard, paint, terminal, task-manager, text-editor, image-viewer, browser, mail, calendar, notes, media, pdf, archive, backup, store, shell, settings, devmgr, diskmgr, eventviewer, services, firewall, security, recovery, notifications, search, quicksettings, launcher, widgets, wm) — lock/login deliberately NOT registered (no unlock/login verb) |
 | Real agent undo verb | `core` undo+redo, devmgr `undo_last`, bus `bus.undo` for registered mutations |
 | Undo as `undo_note` text only | most app facades (archive, backup, browser, calculator, calendar, clipboard, clock, image-viewer, launcher, mail, media, notes, notifications, paint, pdf, services, shell, store, task-manager, terminal, widgets, wm, …) |
 | No undo story | diskmgr, eventviewer, firewall, lock, login, recovery, security (several by design: destructive/plan-only) |
@@ -36,7 +36,7 @@ Legend: ● agent-exposed · ◐ partial · — none · n/a engine crate.
 | --- | --- | --- | --- | --- |
 | `app` (CrabbyFiles GUI) | ◐ via `core`; GUI has no agent host wiring | — | ◐ GUI ops | 86 |
 | `core` (file engine) | ● typed `AgentRequest` ×11 + `plan()`; roots incl. `Deny` carve-outs, sensitive-name denial, Windows-unsafe name rejection, quota/expiry | ● | ● undo+redo | 244 |
-| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 5 apps registered | — | ● undo ids | 2 |
+| `crabby-agent` (bus) | ● registry + MCP stdio + IPC, 288 actions, host-token gate on both transports | — | ● undo ids | bus/host/ttev/p1/shell suites |
 | `crabby-agent-types` | n/a shared vocabulary crate (zero deps) | ● | n/a | 5 |
 | `crabby-archive` | ● `src/agent.rs` | — | ◐ note | 15 |
 | `crabby-backup` | ● `src/agent.rs` | — | ◐ note | 15 |
@@ -83,15 +83,17 @@ The five historical shapes (typed core; `AgentApi`+permissions+
 variants; catalog-only security) still exist, but the vocabulary is
 now defined once in `crabby-agent-types` and 4 representative
 facades (core files, devmgr system tool, notes, calculator) are
-migrated. The bus/MCP transport exists; the gap is registration
-(5 of 34 facades) and migrating the remaining local type
-redefinitions (recipe in `docs/AGENT_SECURITY_MODEL.md`).
+migrated. Registration is done (288 actions, lock/login
+excluded by design); the remaining gap is migrating the
+remaining local type redefinitions (recipe in
+`docs/AGENT_SECURITY_MODEL.md`) and hosting the bus inside the
+running suite apps with live state instead of demo/empty state.
 
 ## Recommended order
 
-1. Register the already-migrated/high-value facades on the bus
-   (notes, services, terminal, task-manager, store) behind host
-   confirmation; never expose caller-asserted `confirmed` directly.
+1. Host the bus in the running suite apps (live state, GUI
+   approver for confirmation tokens); never expose
+   caller-asserted `confirmed` on a transport.
 2. Migrate remaining facades to `crabby-agent-types` in batches
    (clipboard/clock/paint first — bus-registered, same shape as
    calculator).
@@ -112,5 +114,22 @@ reads are excluded from `readonly` and need separate host
 capability flags (all default off); destructive verbs are
 host-confirmation-only (host-approved single-use tokens;
 client `_confirmed` never approves them); audit detail for those actions carries outcome codes
-only. See `docs/AGENT_BUS.md`. The summary counts above are
-the original 2026-12-15 snapshot and predate this wiring.
+only. See `docs/AGENT_BUS.md`.
+
+## Update: full integration (`integrate/agent-all`)
+
+All six agent branches merged in order (agent-types,
+audit-persistence, mcp-host-tokens, mcp-facades-ttev,
+mcp-facades-p1, mcp-facades-shell): **288 actions** = base 32
++ terminal/task-manager/editor/viewer 60 + P1 apps 94 +
+shell/settings/system-tools/shell-adjacent 99 + bus meta 3.
+`register_suite` takes one `SuiteHostOptions` struct.
+Unavailable verbs are listed `available: false` and never
+grantable in every family; sensitive reads are excluded from
+`readonly` and audit-redacted; both transports (MCP stdio,
+IPC) go through the host gate (host-owned sessions,
+single-use plan-bound confirmation tokens, agent authority
+fields stripped); audit is persistent/hash-chained by default
+on the MCP host and fails closed. No `lock.*`/`login.*`
+action exists and the agent crate does not depend on the
+lock/login crates.

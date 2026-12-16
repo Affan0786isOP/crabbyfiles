@@ -11,7 +11,14 @@ JSON codec is in-crate and size/depth bounded). The file actions
 are the typed API from [AGENT_API.md](AGENT_API.md); calculator,
 clock, clipboard, paint, terminal, task-manager, text-editor,
 and image-viewer actions wrap those apps' `agent` facades
-(the high-risk four via `crates/crabby-agent/src/ttev.rs`).
+(the high-risk four via `crates/crabby-agent/src/ttev.rs`);
+browser/mail/calendar/notes/media/pdf/archive/backup/store via
+`src/apps_p1.rs`; shell, settings, the seven system tools
+(devmgr, diskmgr, eventviewer, services, firewall, security,
+recovery) and notifications/search/quicksettings/launcher/
+widgets/wm wrap theirs in `src/shell_apps.rs`. Lock/login are
+deliberately not registered: no unlock/login verb exists in
+the registry.
 
 ```sh
 cargo run -p crabby-agent --bin crabby-agent -- demo   # guided tour
@@ -23,10 +30,14 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (**95 total**:
+  actions `bus.actions`, `bus.audit`, `bus.undo` (**288 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
-  17, bus 3 — including unavailable verbs, see below).
+  17, P1 apps 94, shell/settings/system-tools/shell-adjacent
+  99, bus 3 — including unavailable verbs, see below).
+  MCP `tools/list` mirrors descriptors 1:1. Agent arguments
+  never carry authority: `actor`/`permissions`/`confirmed` keys
+  inside arguments are rejected, not ignored.
   `bus.actions` returns every descriptor with description,
   mutation/confirmation flags, JSON input schema, and whether it
   is granted to this caller.
@@ -99,7 +110,13 @@ checks and audit; the core file policy (granted roots, no
 overwrite, no permanent delete, trash/content grants, caps)
 applies underneath bus grants. Clipboard sensitive reads stay off
 unless the host enables them in code; `paint.export` is confined
-to a host-chosen export root and never overwrites.
+to a host-chosen export root and never overwrites. Likewise shell
+sensitive-clipboard/screenshot, search clipboard, launcher
+discovered-app launch and wm close stay off in their adapters,
+Settings writes refuse while Privacy > Agent access is off
+(sensitive keys always need host confirmation), firewall and
+recovery plans execute nothing, and diskmgr destructive kinds
+keep refusing.
 
 ## P1 apps (browser, mail, calendar, notes, media, pdf, archive, backup, store)
 
@@ -152,6 +169,28 @@ permissions, or confirmation state. Transports strip `actor`,
 confirmation-gated P1 mutation executes only via the
 host-approved single-use token flow above (or the in-process
 host prompt/trust when embedding, never from agent input).
+
+## Shell, settings, system tools, shell-adjacent apps
+
+Shell, settings, devmgr, diskmgr, eventviewer, services,
+firewall, security, recovery, notifications, search,
+quicksettings, launcher, widgets, and wm are registered via
+`src/shell_apps.rs` (99 actions). Sealed facades stay sealed:
+firewall requests return a plan and execute nothing, recovery
+execute/restore/reset/write are not registered,
+`eventviewer.clear_system_logs` is listed `available: false`
+(never grantable), diskmgr destructive kinds are refused by
+the facade, and settings writes are gated by Privacy > Agent
+access with sensitive rows requiring plan + host confirmation
+(secret-like values are never returned). Destructive system
+verbs (`devmgr.perform`, `diskmgr.execute`,
+`services.request_action`, firewall rule changes, app launch,
+wm close) are host-confirmation-only. Clipboard/log/settings/
+audit reads are `sensitive` (excluded from `readonly`,
+audit-redacted). There is deliberately **no** lock/login
+adapter and the agent crate does not depend on the lock/login
+crates: no `lock.*`/`login.*` action, unlock, or credential
+verb exists in this registry.
 
 ## Host options (both binaries)
 
