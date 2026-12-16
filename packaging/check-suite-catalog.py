@@ -202,8 +202,11 @@ def main() -> int:
     if not re.search(r'Name: "core";[^\n]*Types: full compact custom;'
                      r'[^\n]*Flags: fixed', iss):
         err("crabbyfiles.iss: core must be fixed in full/compact/custom")
-    if not re.search(r'Name: "shell";[^\n]*Flags: unchecked', iss):
-        err("crabbyfiles.iss: shell component must be unchecked")
+    # Opt-in shell: in no Type means unchecked by default.
+    # ("unchecked" is a [Tasks] flag; ISCC rejects it here.)
+    if re.search(r'Name: "shell";[^\n]*Flags:[^\n]*unchecked', iss):
+        err("crabbyfiles.iss: shell component must not use the "
+            "[Tasks]-only unchecked flag")
     if re.search(r'Name: "shell";[^\n]*Types:', iss):
         err("crabbyfiles.iss: shell must be in no install Type")
     # Header cargo build list: every catalog package (the
