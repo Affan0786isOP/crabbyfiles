@@ -10,6 +10,11 @@ name = "crabby-office"
 path = "src/main.rs"
 
 [dependencies]
+# Path-only workspace crate: crabby-core's own ZIP reader (list_zip /
+# read_zip_entry, CRC + inflate, decompression budgets) is reused for
+# OOXML/ODF package import instead of duplicating a ZIP reader here.
+# No new external dependency is introduced.
+crabby-core = { path = "../core" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
 render = { path = "../render" }

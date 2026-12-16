@@ -9,6 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::import::ImportedOffice;
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -44,6 +45,11 @@ pub struct OfficeApp {
     pub ribbon_tab: usize,
     pub doc: Document,
     pub sheet: Sheet,
+    /// Further worksheets from an imported workbook. Sheets is
+    /// still a single-sheet surface, so these are retained in
+    /// memory (and counted in the status line) but not shown
+    /// or saved yet — see GAPS.md.
+    pub extra_sheets: Vec<Sheet>,
     pub deck: Deck,
     pub hover: Point,
     pub hits: Hits,
@@ -72,6 +78,7 @@ impl OfficeApp {
             } else {
                 Sheet::default()
             },
+            extra_sheets: Vec::new(),
             deck: if demo { Deck::demo() } else { Deck::default() },
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
@@ -86,6 +93,43 @@ impl OfficeApp {
             selected_shape: None,
             writer_block: 1,
         }
+    }
+
+    /// Load a read-only OOXML/ODF import (see `crate::import`)
+    /// into the matching surface and switch to it. The status
+    /// line carries the import summary, including any
+    /// unsupported features that were not imported.
+    pub fn load_imported(&mut self, imported: ImportedOffice, source_name: &str) {
+        let summary = imported.report().summary();
+        match imported {
+            ImportedOffice::Writer { document, .. } => {
+                self.doc = document;
+                self.mode = AppMode::Writer;
+                self.writer_block = 0;
+            }
+            ImportedOffice::Sheets { mut sheets, report } => {
+                let active = report.active_sheet.min(sheets.len().saturating_sub(1));
+                self.sheet = sheets.remove(active);
+                self.extra_sheets = sheets;
+                self.mode = AppMode::Sheets;
+                self.sheet_edit = None;
+            }
+            ImportedOffice::Slides { deck, .. } => {
+                self.deck = deck;
+                self.mode = AppMode::Slides;
+                self.selected_shape = None;
+            }
+        }
+        self.demo = false;
+        self.status = if self.extra_sheets.is_empty() {
+            format!("{source_name}: {summary}")
+        } else {
+            format!(
+                "{source_name}: {summary} {} more sheet(s) imported but not shown \
+                 (single-sheet surface).",
+                self.extra_sheets.len()
+            )
+        };
     }
 
     pub fn title(&self) -> String {
@@ -1746,7 +1790,7 @@ fn draw_writer(
     p.border(note, 10.0, 1.0, CRAB.with_alpha(110));
     for (i, line) in text
         .wrap(
-            "Exports: plain text and a Markdown subset. No .docx claim.",
+            "Exports: plain text + Markdown subset. Import is read-only.",
             11.5,
             insp_w - 48.0,
             3,

@@ -2,7 +2,8 @@
 //! of shapes (z-order = list order) on a 1280x720 logical
 //! canvas, with layouts, speaker notes, bar-chart shapes,
 //! outline export and own-format (`CRABDECK 1`) IO.
-//! No .pptx claim (see crate `GAPS.md`).
+//! Read-only .pptx/.odp import lives in `crate::import`
+//! (no .pptx writing; see crate `GAPS.md`).
 
 use crate::{esc, split_fields};
 
@@ -247,6 +248,26 @@ impl Deck {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Build a deck from imported slides (OOXML/ODF import), keeping
+    /// the id allocator ahead of every imported shape id.
+    pub(crate) fn from_imported(title: String, slides: Vec<Slide>) -> Self {
+        let next_id = slides
+            .iter()
+            .flat_map(|s| s.shapes.iter().map(|sh| sh.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        Self {
+            title,
+            slides,
+            current: 0,
+            dirty: false,
+            next_id,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
     }
     fn checkpoint(&mut self) {
         self.undo.push(self.slides.clone());
@@ -773,7 +794,7 @@ impl Deck {
         s3.notes = "Numbers mirror the Sheets demo total.".into();
         deck.slides.push(s3);
 
-        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "No .docx, .xlsx or .pptx\ncompatibility is claimed.\n\nFiles use Crabby formats\nplus plain text exports.");
+        let mut s4 = deck.make_slide(Layout::TwoColumn, "Honest limits", "Office files (.docx/.xlsx/.pptx,\n.odt/.ods/.odp) import read-only.\n\nSaving uses Crabby formats\nplus plain text exports.");
         if let Some(second) = s4.shapes.get_mut(3) {
             second.text = "Next: richer editing,\nmore functions,\nprint layout.".into();
         }
