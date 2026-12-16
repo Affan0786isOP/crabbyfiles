@@ -317,6 +317,32 @@ impl Hits {
     pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
         self.items.push((rect, id.into()));
     }
+    /// Current hit count, for later `clip_from`.
+    pub fn mark(&self) -> usize {
+        self.items.len()
+    }
+    /// Intersect hits pushed since `mark` with `view`, dropping
+    /// any left empty. Scrolled board cards are drawn clipped
+    /// to the board area, so their hits must be clipped the
+    /// same way or invisible card parts stay clickable.
+    /// (Ported from crabby-widgets, its last local chrome copy.)
+    pub fn clip_from(&mut self, mark: usize, view: Rect) {
+        let mut kept = Vec::with_capacity(self.items.len());
+        for (i, (r, id)) in self.items.drain(..).enumerate() {
+            if i < mark {
+                kept.push((r, id));
+                continue;
+            }
+            let x0 = r.x().max(view.x());
+            let y0 = r.y().max(view.y());
+            let x1 = (r.x() + r.width()).min(view.x() + view.width());
+            let y1 = (r.y() + r.height()).min(view.y() + view.height());
+            if x1 > x0 && y1 > y0 {
+                kept.push((Rect::new(x0, y0, x1 - x0, y1 - y0), id));
+            }
+        }
+        self.items = kept;
+    }
     /// Topmost (last pushed) hit wins.
     pub fn hit(&self, pt: Point) -> Option<&str> {
         self.items
@@ -811,6 +837,22 @@ mod tests {
         assert_eq!(hits.hit(Point::new(500.0, 500.0)), None);
         hits.clear();
         assert_eq!(hits.hit(Point::new(15.0, 15.0)), None);
+    }
+
+    #[test]
+    fn hits_clip_from_intersects_scrolled_hits() {
+        let mut hits = Hits::default();
+        hits.push(Rect::new(0.0, 0.0, 50.0, 50.0), "chrome");
+        let mark = hits.mark();
+        hits.push(Rect::new(0.0, 80.0, 50.0, 50.0), "card-partly");
+        hits.push(Rect::new(0.0, 300.0, 50.0, 50.0), "card-hidden");
+        hits.clip_from(mark, Rect::new(0.0, 0.0, 100.0, 100.0));
+        // Pre-mark hits untouched; partly visible card clipped
+        // to the view; fully hidden card dropped.
+        assert_eq!(hits.hit(Point::new(10.0, 10.0)), Some("chrome"));
+        assert_eq!(hits.hit(Point::new(10.0, 90.0)), Some("card-partly"));
+        assert_eq!(hits.hit(Point::new(10.0, 110.0)), None);
+        assert_eq!(hits.hit(Point::new(10.0, 310.0)), None);
     }
 
     #[test]

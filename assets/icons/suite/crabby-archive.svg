@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Archive">
+<title>Archive</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#e8a33d"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="12" y="15" width="40" height="11" rx="2"/><path d="M16 26v24h32V26M27 35h10"/></g>
+</svg>

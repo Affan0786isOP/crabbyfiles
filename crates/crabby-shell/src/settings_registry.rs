@@ -1,0 +1,982 @@
+//! Settings page registry: renders the `settings_*.rs` model
+//! modules that previously existed only as tested models.
+//!
+//! Each module registers one page under a core [`Category`]; the
+//! shell appends its rows (converted to the generic [`Row`] the
+//! panel already draws) below the core rows, with scrolling,
+//! search across every category, and deep-links
+//! (`settings://<category>/<row-id>`).
+//!
+//! Honesty: extension rows are stored preferences until a backend
+//! applies them — their descriptions say so, every write is
+//! confirmation-gated by the shell, and confirmed writes persist
+//! as `ext.<module>.<row-id>` overrides in the shared settings
+//! file via the merge-save in [`crate::settings`], never by
+//! truncating it. Modules with a native `rows()` use it; modules
+//! without one render their serialized model defaults; the
+//! Control Panel applet catalogue renders as deep-link rows.
+
+use foundation::{Config, ConfigValue};
+
+use crate::settings::{self, Action, Category, Confirmation, Row, RowKind};
+use crate::{
+    settings_accessibility, settings_accounts, settings_apps, settings_control_applets,
+    settings_devices, settings_display, settings_gaming, settings_input, settings_multitasking,
+    settings_network, settings_notifications, settings_personalization, settings_power,
+    settings_privacy_security, settings_search, settings_sound, settings_storage,
+    settings_system_update, settings_time_language,
+};
+
+/// One registered extension page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Module slug; row ids are `ext.<module>.<native-id>`.
+    pub module: &'static str,
+    pub title: &'static str,
+    pub category: Category,
+    /// Search synonyms beyond the title.
+    pub keywords: &'static str,
+}
+
+pub const PAGES: &[Page] = &[
+    Page {
+        module: "display",
+        title: "Display (advanced)",
+        category: Category::Display,
+        keywords: "resolution scale orientation hdr night light monitor refresh",
+    },
+    Page {
+        module: "sound",
+        title: "Sound (advanced)",
+        category: Category::Sound,
+        keywords: "audio output input microphone volume balance device",
+    },
+    Page {
+        module: "notifications",
+        title: "Notifications & Focus",
+        category: Category::Sound,
+        keywords: "alerts banner do not disturb focus lock screen badge",
+    },
+    Page {
+        module: "network",
+        title: "Network (advanced)",
+        category: Category::Network,
+        keywords: "wifi ethernet vpn proxy dns ip firewall hotspot metered",
+    },
+    Page {
+        module: "power",
+        title: "Power & Battery (advanced)",
+        category: Category::Power,
+        keywords: "battery saver sleep hibernate lid charge wake energy",
+    },
+    Page {
+        module: "storage",
+        title: "Storage (advanced)",
+        category: Category::Storage,
+        keywords: "disk cleanup sense save locations temp low space",
+    },
+    Page {
+        module: "devices",
+        title: "Bluetooth & Devices",
+        category: Category::Bluetooth,
+        keywords: "bluetooth usb printer scanner camera pen autoplay pairing",
+    },
+    Page {
+        module: "apps",
+        title: "Apps",
+        category: Category::DefaultApps,
+        keywords: "installed defaults startup optional features permissions uninstall",
+    },
+    Page {
+        module: "control_applets",
+        title: "Control Panel",
+        category: Category::DefaultApps,
+        keywords: "control panel applets classic cpl msc device manager programs",
+    },
+    Page {
+        module: "search",
+        title: "Search",
+        category: Category::Startup,
+        keywords: "indexing semantic web search history find files",
+    },
+    Page {
+        module: "personalization",
+        title: "Personalization (advanced)",
+        category: Category::Personalization,
+        keywords: "theme accent wallpaper start taskbar font cursor lock screen",
+    },
+    Page {
+        module: "multitasking",
+        title: "Multitasking",
+        category: Category::Personalization,
+        keywords: "snap alt-tab workspaces tiling virtual desktops shake",
+    },
+    Page {
+        module: "gaming",
+        title: "Gaming (advanced)",
+        category: Category::Gaming,
+        keywords: "game mode overlay capture gpu controller proton fps",
+    },
+    Page {
+        module: "accounts",
+        title: "Accounts",
+        category: Category::Users,
+        keywords: "sign-in family sync email agent access password pin",
+    },
+    Page {
+        module: "time_language",
+        title: "Time & Language (advanced)",
+        category: Category::TimeLanguage,
+        keywords: "date time region language keyboard speech timezone",
+    },
+    Page {
+        module: "system_update",
+        title: "System & Update",
+        category: Category::Update,
+        keywords: "about recovery remote desktop clipboard update restart",
+    },
+    Page {
+        module: "privacy_security",
+        title: "Privacy & Security",
+        category: Category::Privacy,
+        keywords: "permissions location microphone camera security agent",
+    },
+    Page {
+        module: "accessibility",
+        title: "Accessibility (advanced)",
+        category: Category::Accessibility,
+        keywords: "vision hearing mobility magnifier narrator captions sticky keys contrast",
+    },
+    Page {
+        module: "input",
+        title: "Input",
+        category: Category::Accessibility,
+        keywords: "mouse pointer touchpad keyboard pen touch speed scroll",
+    },
+];
+
+pub fn page_for_module(module: &str) -> Option<&'static Page> {
+    PAGES.iter().find(|p| p.module == module)
+}
+
+pub fn pages_for_category(cat: Category) -> Vec<&'static Page> {
+    PAGES.iter().filter(|p| p.category == cat).collect()
+}
+
+fn ext_id(module: &str, native: &str) -> String {
+    format!("ext.{module}.{native}")
+}
+
+pub fn is_ext_id(id: &str) -> bool {
+    id.starts_with("ext.")
+}
+
+/// Config key holding a confirmed override for an extension row.
+fn override_key(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn row(module: &str, native: &str, label: String, desc: String, kind: RowKind) -> Row {
+    Row {
+        id: ext_id(module, native),
+        label,
+        desc,
+        kind,
+    }
+}
+
+fn header(page: &Page) -> Row {
+    Row {
+        id: format!("ext.{}.__header", page.module),
+        label: page.title.to_string(),
+        desc: "Stored preferences; a backend applies them where one exists".into(),
+        kind: RowKind::Info("More".into()),
+    }
+}
+
+/// Apply a persisted override (if any) to a converted row so the
+/// panel shows the confirmed stored value, not the model default.
+fn apply_override(cfg: &Config, r: &mut Row) {
+    let Some(v) = cfg.get_string(&override_key(&r.id)) else {
+        return;
+    };
+    match &mut r.kind {
+        RowKind::Toggle { on, .. } => *on = v == "on",
+        RowKind::Choice { options, selected } => {
+            if let Some(i) = options.iter().position(|o| o == v) {
+                *selected = i;
+            }
+        }
+        RowKind::Stepper { label, frac } => {
+            *label = v.to_string();
+            if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
+                *frac = (n / 100.0).clamp(0.0, 1.0);
+            }
+        }
+        _ => {}
+    }
+    if !r.desc.contains("stored override") {
+        r.desc = format!("{} (stored override)", r.desc);
+    }
+}
+
+/// Rows for one registered page, overrides applied.
+pub fn module_rows(page: &Page) -> Vec<Row> {
+    let cfg = settings::load_config_file();
+    module_rows_with(page, &cfg)
+}
+
+pub fn module_rows_with(page: &Page, cfg: &Config) -> Vec<Row> {
+    let mut rows = native_rows(page.module);
+    // Dedupe by id (some modules repeat ids across sections).
+    let mut seen = std::collections::BTreeSet::new();
+    rows.retain(|r| seen.insert(r.id.clone()));
+    for r in &mut rows {
+        apply_override(cfg, r);
+    }
+    rows
+}
+
+/// Extension rows appended under a core category: a header row per
+/// page, then that page's rows.
+pub fn category_rows(cat: Category) -> Vec<Row> {
+    let cfg = settings::load_config_file();
+    let mut out = Vec::new();
+    for page in pages_for_category(cat) {
+        out.push(header(page));
+        out.extend(module_rows_with(page, &cfg));
+    }
+    out
+}
+
+fn native_rows(module: &str) -> Vec<Row> {
+    match module {
+        "accounts" => {
+            let s = settings_accounts::AccountsSettings::default();
+            let snap = settings_accounts::AccountsSnapshot::default();
+            settings_accounts::rows(&s, &snap)
+                .into_iter()
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_accounts::AccountRowKind::Info(v) => RowKind::Info(v),
+                        settings_accounts::AccountRowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_accounts::AccountRowKind::Action { enabled } => RowKind::Button {
+                            label: if enabled {
+                                "Open".into()
+                            } else {
+                                "Unavailable".into()
+                            },
+                            danger: false,
+                        },
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "devices" => {
+            let cfg = settings_devices::DevicesConfig::default();
+            let snap = settings_devices::snapshot();
+            let pairing = settings_devices::PairingList::default();
+            settings_devices::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_devices::rows(*sec, &cfg, &snap, &pairing))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_devices::RowKind::Info(v) => RowKind::Info(v),
+                        settings_devices::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_devices::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_devices::RowKind::Action { button } => RowKind::Button {
+                            label: button,
+                            danger: false,
+                        },
+                    };
+                    row(module, &r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "gaming" => {
+            let s = settings_gaming::GamingSettings::default();
+            settings_gaming::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_gaming::rows(*sec, &s))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_gaming::RowKind::Info(v) => RowKind::Info(v),
+                        settings_gaming::RowKind::Toggle { on } => {
+                            RowKind::Toggle { on, locked: false }
+                        }
+                        settings_gaming::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_gaming::RowKind::Stepper { label, frac } => {
+                            RowKind::Stepper { label, frac }
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "multitasking" => {
+            let s = settings_multitasking::MultitaskingSettings::default();
+            settings_multitasking::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_multitasking::rows(*sec, &s))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_multitasking::RowKind::Info(v) => RowKind::Info(v),
+                        settings_multitasking::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_multitasking::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_multitasking::RowKind::Stepper { label, frac } => {
+                            RowKind::Stepper { label, frac }
+                        }
+                    };
+                    row(module, &r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "network" => {
+            let s = settings_network::NetworkSettings::default();
+            let snap = settings_network::snapshot();
+            settings_network::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_network::rows(*sec, &s, &snap))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_network::RowKind::Info(v) => RowKind::Info(v),
+                        settings_network::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_network::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "personalization" => {
+            let s = settings_personalization::PersonalizationSettings::default();
+            let env = settings_personalization::detect_environment();
+            settings_personalization::rows(&s, &env)
+                .into_iter()
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_personalization::RowKind::Info(v) => RowKind::Info(v),
+                        settings_personalization::RowKind::Toggle { on } => {
+                            RowKind::Toggle { on, locked: false }
+                        }
+                        settings_personalization::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_personalization::RowKind::Stepper { label, frac } => {
+                            RowKind::Stepper { label, frac }
+                        }
+                        settings_personalization::RowKind::Swatch { detail, .. } => {
+                            RowKind::Info(detail)
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "power" => {
+            let s = settings_power::PowerSettings::default();
+            let snap = settings_power::read_power_snapshot(None);
+            settings_power::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_power::rows(*sec, &s, &snap))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_power::RowKind::Info(v) => RowKind::Info(v),
+                        settings_power::RowKind::Toggle { on } => {
+                            RowKind::Toggle { on, locked: false }
+                        }
+                        settings_power::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_power::RowKind::Stepper { label, frac } => {
+                            RowKind::Stepper { label, frac }
+                        }
+                        // Session actions stay confirmation-gated
+                        // stored requests; never executed from here.
+                        settings_power::RowKind::SessionAction(a) => RowKind::Button {
+                            label: a.label().to_string(),
+                            danger: true,
+                        },
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "privacy_security" => {
+            let s = settings_privacy_security::PrivacySecuritySettings::default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            s.rows(now)
+                .into_iter()
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_privacy_security::RowKind::Info(v) => RowKind::Info(v),
+                        settings_privacy_security::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_privacy_security::RowKind::Link { status, .. } => {
+                            RowKind::Info(status)
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "sound" => {
+            let s = settings_sound::SoundSettings::default();
+            s.rows(&[], None)
+                .into_iter()
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_sound::RowKind::Info | settings_sound::RowKind::Link => {
+                            RowKind::Info(r.value_label.clone())
+                        }
+                        settings_sound::RowKind::Toggle => RowKind::Toggle {
+                            on: matches!(
+                                r.value_label.to_ascii_lowercase().as_str(),
+                                "on" | "true" | "yes"
+                            ),
+                            locked: false,
+                        },
+                        settings_sound::RowKind::Slider
+                        | settings_sound::RowKind::BalanceSlider => {
+                            let n: f32 = r.value_label.trim_end_matches('%').parse().unwrap_or(0.0);
+                            RowKind::Stepper {
+                                label: r.value_label.clone(),
+                                frac: (n / 100.0).clamp(0.0, 1.0),
+                            }
+                        }
+                        settings_sound::RowKind::Choice => RowKind::Info(r.value_label.clone()),
+                        settings_sound::RowKind::Action => RowKind::Button {
+                            label: if r.value_label.is_empty() {
+                                "Run".into()
+                            } else {
+                                r.value_label.clone()
+                            },
+                            danger: false,
+                        },
+                    };
+                    row(module, &r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "system_update" => {
+            let s = settings_system_update::SystemUpdateSettings::default();
+            let specs = settings_system_update::read_device_specs();
+            settings_system_update::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_system_update::rows(*sec, &s, &specs))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_system_update::RowKind::Info(v) => RowKind::Info(v),
+                        settings_system_update::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_system_update::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_system_update::RowKind::Action { label } => RowKind::Button {
+                            label,
+                            danger: false,
+                        },
+                        settings_system_update::RowKind::Link { .. } => {
+                            RowKind::Info("Open".into())
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        "time_language" => {
+            let s = settings_time_language::TimeLanguageSettings::default();
+            settings_time_language::Section::ALL
+                .iter()
+                .flat_map(|sec| settings_time_language::rows(*sec, &s))
+                .map(|r| {
+                    let kind = match r.kind {
+                        settings_time_language::RowKind::Info(v) => RowKind::Info(v),
+                        settings_time_language::RowKind::Toggle { on, locked } => {
+                            RowKind::Toggle { on, locked }
+                        }
+                        settings_time_language::RowKind::Choice { options, selected } => {
+                            RowKind::Choice { options, selected }
+                        }
+                        settings_time_language::RowKind::Stepper { label, frac } => {
+                            RowKind::Stepper { label, frac }
+                        }
+                    };
+                    row(module, r.id, r.label, r.desc, kind)
+                })
+                .collect()
+        }
+        // Modules without a native rows(): render the serialized
+        // model defaults (booleans become toggles, the rest info).
+        "display" => text_rows(
+            module,
+            &settings_display::DisplaySettings::default().to_config_string(),
+        ),
+        "input" => text_rows(
+            module,
+            &settings_input::InputSettings::default().to_config_text(),
+        ),
+        "notifications" => text_rows(
+            module,
+            &settings_notifications::NotificationsSettings::default().to_config_text(),
+        ),
+        "search" => text_rows(
+            module,
+            &settings_search::SearchSettings::default().to_text(),
+        ),
+        "storage" => text_rows(
+            module,
+            &settings_storage::StorageSettings::defaults_for_home(&settings::home_dir()).to_text(),
+        ),
+        "accessibility" => accessibility_rows(module),
+        "apps" => apps_rows(module),
+        "control_applets" => settings_control_applets::icon_view()
+            .into_iter()
+            .map(|a| {
+                row(
+                    module,
+                    a.id,
+                    a.name.to_string(),
+                    format!("{} ({})", a.description, a.windows_ref),
+                    RowKind::Info(format!("{:?}", a.status)),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn humanize(key: &str) -> String {
+    let last = key.rsplit('.').next().unwrap_or(key);
+    let mut out = String::new();
+    for (i, word) in last.split('_').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(f) = chars.next() {
+            out.extend(f.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn text_rows(module: &str, text: &str) -> Vec<Row> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim().trim_matches('"').to_string();
+            if key.is_empty() {
+                return None;
+            }
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" => RowKind::Toggle {
+                    on: true,
+                    locked: false,
+                },
+                "false" | "off" | "no" => RowKind::Toggle {
+                    on: false,
+                    locked: false,
+                },
+                _ => RowKind::Info(value),
+            };
+            Some(row(
+                module,
+                key,
+                humanize(key),
+                format!("{key} - stored preference (model default)"),
+                kind,
+            ))
+        })
+        .collect()
+}
+
+fn accessibility_rows(module: &str) -> Vec<Row> {
+    let s = settings_accessibility::AccessibilitySettings::default();
+    let t = |id: &str, label: &str, on: bool| {
+        row(
+            module,
+            id,
+            label.into(),
+            "Stored preference; backend applies it where available".into(),
+            RowKind::Toggle { on, locked: false },
+        )
+    };
+    vec![
+        t("vision.bold_text", "Bold text", s.vision.bold_text),
+        t(
+            "vision.reduce_motion",
+            "Reduce motion",
+            s.vision.reduce_motion,
+        ),
+        t(
+            "vision.reduce_transparency",
+            "Reduce transparency",
+            s.vision.reduce_transparency,
+        ),
+        t("vision.magnifier", "Magnifier", s.vision.magnifier.enabled),
+        t("vision.narrator", "Narrator", s.vision.narrator.enabled),
+        t(
+            "vision.color_filter",
+            "Color filter",
+            s.vision.color_filter.enabled,
+        ),
+        row(
+            module,
+            "vision.text_scale_pct",
+            "Text scale".into(),
+            "Stored preference".into(),
+            RowKind::Info(format!("{}%", s.vision.text_scale_pct)),
+        ),
+        row(
+            module,
+            "vision.cursor_size_px",
+            "Cursor size".into(),
+            "Stored preference".into(),
+            RowKind::Info(format!("{} px", s.vision.cursor_size_px)),
+        ),
+        t("hearing.captions", "Captions", s.hearing.captions.enabled),
+        t(
+            "hearing.live_captions",
+            "Live captions",
+            s.hearing.captions.live_captions,
+        ),
+        t("hearing.mono_audio", "Mono audio", s.hearing.mono_audio),
+        t(
+            "hearing.visual_alerts",
+            "Visual alerts",
+            s.hearing.visual_alerts,
+        ),
+        t(
+            "mobility.sticky_keys",
+            "Sticky keys",
+            s.mobility.sticky_keys.enabled,
+        ),
+        t(
+            "mobility.on_screen_keyboard",
+            "On-screen keyboard",
+            s.mobility.on_screen_keyboard,
+        ),
+    ]
+}
+
+fn apps_rows(module: &str) -> Vec<Row> {
+    let s = settings_apps::AppsSettings::default();
+    vec![
+        row(
+            module,
+            "agent.enabled",
+            "Agent app actions".into(),
+            "Stored preference; agent actions stay confirmation-gated".into(),
+            RowKind::Toggle {
+                on: s.agent.enabled,
+                locked: false,
+            },
+        ),
+        row(
+            module,
+            "defaults",
+            "Default apps by type".into(),
+            "Per-extension, protocol and MIME defaults (model)".into(),
+            RowKind::Info("Model".into()),
+        ),
+        row(
+            module,
+            "startup",
+            "Startup apps".into(),
+            "Login startup entries (model)".into(),
+            RowKind::Info("Model".into()),
+        ),
+        row(
+            module,
+            "features",
+            "Optional features".into(),
+            "Optional feature toggles (model)".into(),
+            RowKind::Info("Model".into()),
+        ),
+        row(
+            module,
+            "permissions",
+            "App permissions".into(),
+            "Per-app permission grants (model)".into(),
+            RowKind::Info("Model".into()),
+        ),
+    ]
+}
+
+// ---------- search + deep-links ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub category: Category,
+    pub row: Row,
+    pub score: u32,
+}
+
+/// Ranked search over `(category, row)` pairs from every page:
+/// label prefix > label substring > description/id substring.
+/// Header rows are excluded.
+pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<SearchHit> = all
+        .iter()
+        .filter(|(_, r)| !r.id.ends_with(".__header"))
+        .filter_map(|(cat, r)| {
+            let label = r.label.to_ascii_lowercase();
+            let score = if label.starts_with(&q) {
+                100
+            } else if label.contains(&q) {
+                60
+            } else if r.desc.to_ascii_lowercase().contains(&q) || r.id.contains(&q) {
+                30
+            } else if cat.label().to_ascii_lowercase().contains(&q) {
+                10
+            } else {
+                return None;
+            };
+            Some(SearchHit {
+                category: *cat,
+                row: r.clone(),
+                score,
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.row.label.cmp(&b.row.label)));
+    hits
+}
+
+/// Deep-link for a row: `settings://<category-slug>/<row-id>`.
+pub fn deep_link(cat: Category, row_id: &str) -> String {
+    let slug = cat
+        .label()
+        .to_ascii_lowercase()
+        .replace(" & ", "-")
+        .replace(' ', "-");
+    format!("settings://{slug}/{row_id}")
+}
+
+/// Parse `settings://display/display.brightness`,
+/// `display/display.brightness`, or a bare row id (category is
+/// then resolved by the caller against the registry).
+pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
+    let rest = link
+        .trim()
+        .strip_prefix("settings://")
+        .unwrap_or(link.trim());
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((head, tail)) = rest.split_once('/') {
+        if let Some(cat) = Category::from_name(head) {
+            return Some((Some(cat), tail.to_string()));
+        }
+        // ext.<module>/... style: module determines the category.
+        if let Some(page) = page_for_module(head) {
+            return Some((Some(page.category), format!("ext.{head}.{tail}")));
+        }
+    }
+    Some((None, rest.to_string()))
+}
+
+/// Category owning an extension row id, if registered.
+pub fn category_for_ext_id(id: &str) -> Option<Category> {
+    let module = id.strip_prefix("ext.")?.split('.').next()?;
+    page_for_module(module).map(|p| p.category)
+}
+
+// ---------- confirmation-gated writes ----------
+
+/// Every extension write confirms first: these are stored
+/// preferences, and the dialog says exactly that.
+pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
+    let what = match action {
+        Action::Toggle => "toggle",
+        Action::Choice(_) => "change",
+        Action::Step(_) => "adjust",
+        Action::Press => "request",
+    };
+    Confirmation {
+        title: format!("{} {}?", capitalize(what), row.label),
+        body: format!(
+            "This stores the preference locally ({}). No system backend applies it yet, and nothing else changes.",
+            row.id
+        ),
+        confirm_label: "Store".into(),
+        danger: matches!(&row.kind, RowKind::Button { danger: true, .. }),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Persist a confirmed extension write as an override, merge-saved
+/// so core/explorer keys in the shared file survive.
+pub fn apply_write(
+    row: &Row,
+    action: Action,
+    choice_value: Option<&str>,
+) -> Result<String, String> {
+    let value = match (&row.kind, action) {
+        (RowKind::Toggle { on, locked }, Action::Toggle) => {
+            if *locked {
+                return Err(format!("{} is locked", row.label));
+            }
+            if *on {
+                "off".into()
+            } else {
+                "on".into()
+            }
+        }
+        (RowKind::Choice { options, .. }, Action::Choice(j)) => options
+            .get(j)
+            .cloned()
+            .or_else(|| choice_value.map(str::to_string))
+            .ok_or_else(|| "invalid choice".to_string())?,
+        (RowKind::Stepper { label, .. }, Action::Step(d)) => {
+            let n: i64 = label.trim_end_matches('%').trim().parse().unwrap_or(50);
+            format!("{}%", (n + d as i64 * 5).clamp(0, 100))
+        }
+        (RowKind::Button { .. }, Action::Press) => "requested".into(),
+        _ => return Err(format!("{} is read-only", row.label)),
+    };
+    let mut owned = Config::new();
+    owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
+    settings::write_config_merged(&owned).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{} stored as {value} (no backend applies it yet)",
+        row.label
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_renders_rows() {
+        assert_eq!(PAGES.len(), 19);
+        for page in PAGES {
+            let rows = module_rows_with(page, &Config::new());
+            assert!(!rows.is_empty(), "{} renders no rows", page.module);
+            assert!(
+                rows.iter().all(|r| r.id.starts_with("ext.")),
+                "{} row ids must be ext-prefixed",
+                page.module
+            );
+        }
+    }
+
+    #[test]
+    fn category_rows_have_headers_and_unique_ids() {
+        for cat in Category::ALL {
+            let rows = category_rows(cat);
+            let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), rows.len(), "{} duplicate row ids", cat.label());
+        }
+        // Every category gets at least one extension page except
+        // the ones already fully native; check the mapped ones.
+        assert!(!category_rows(Category::Display).is_empty());
+        assert!(!category_rows(Category::Accessibility).is_empty());
+    }
+
+    #[test]
+    fn overrides_apply_to_toggles_and_choices() {
+        let page = page_for_module("gaming").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        let toggle = rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Toggle { .. }))
+            .unwrap()
+            .clone();
+        let mut cfg = Config::new();
+        cfg.set(&override_key(&toggle.id), ConfigValue::String("on".into()));
+        let rows = module_rows_with(page, &cfg);
+        let after = rows.iter().find(|r| r.id == toggle.id).unwrap();
+        assert!(matches!(after.kind, RowKind::Toggle { on: true, .. }));
+        assert!(after.desc.contains("stored override"));
+    }
+
+    #[test]
+    fn search_ranks_label_over_description() {
+        let all: Vec<(Category, Row)> = Category::ALL
+            .iter()
+            .flat_map(|cat| category_rows(*cat).into_iter().map(move |r| (*cat, r)))
+            .collect();
+        let hits = search("magnifier", &all);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].category, Category::Accessibility);
+        assert!(search("", &all).is_empty());
+        assert!(search("zzz-no-such-setting", &all).is_empty());
+    }
+
+    #[test]
+    fn deep_links_round_trip() {
+        let link = deep_link(Category::Display, "display.brightness");
+        assert_eq!(link, "settings://display/display.brightness");
+        let (cat, id) = parse_deep_link(&link).unwrap();
+        assert_eq!(cat, Some(Category::Display));
+        assert_eq!(id, "display.brightness");
+        let (cat, id) = parse_deep_link("input/pointer.speed").unwrap();
+        assert_eq!(cat, Some(Category::Accessibility));
+        assert_eq!(id, "ext.input.pointer.speed");
+        assert_eq!(
+            category_for_ext_id("ext.input.pointer.speed"),
+            Some(Category::Accessibility)
+        );
+        assert!(parse_deep_link("").is_none());
+    }
+
+    #[test]
+    fn text_rows_parse_defaults() {
+        let rows = text_rows("input", "# comment\npointer.speed=50\npointer.accel=true\n");
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].kind, RowKind::Info(_)));
+        assert!(matches!(rows[1].kind, RowKind::Toggle { on: true, .. }));
+        assert_eq!(rows[0].id, "ext.input.pointer.speed");
+    }
+}

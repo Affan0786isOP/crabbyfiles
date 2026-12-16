@@ -18,7 +18,7 @@ pub mod agent;
 pub mod discover;
 pub mod launch;
 pub mod persist;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod registry;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
@@ -27,7 +27,10 @@ pub use discover::{
     discover_start_menu_apps, discover_start_menu_in_dirs, exec_argv, parse_desktop_entry,
     parse_shortcut_fixture, parse_url_shortcut,
 };
-pub use launch::{execute, plan_for, LaunchOutcome, LaunchPlan};
+pub use launch::{
+    execute, live_process_names, plan_for, program_basename, running_ids_from_process_names,
+    LaunchOutcome, LaunchPlan,
+};
 pub use persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use registry::{

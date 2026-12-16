@@ -15,7 +15,7 @@
 //! window always asks first, in the UI and in the agent API;
 //! there is no kill action anywhere.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::time::Duration;
 

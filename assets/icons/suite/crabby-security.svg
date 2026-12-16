@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Security Center">
+<title>Security Center</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#1f7a4d"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M32 11l17 6v14c0 11-7 18-17 22C22 49 15 42 15 31V17z"/><path d="M24 32l6 6 11-12"/></g>
+</svg>

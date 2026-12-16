@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Disk Management">
+<title>Disk Management</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<ellipse cx="32" cy="18" rx="17" ry="6"/><path d="M15 18v28c0 3 8 6 17 6s17-3 17-6V18M15 32c0 3 8 6 17 6s17-3 17-6"/></g>
+</svg>

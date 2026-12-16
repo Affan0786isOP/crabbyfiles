@@ -20,16 +20,27 @@
 //! Network: IMAP (login, folders, header/body fetch, search,
 //! flags) and SMTP submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
-//! a persistent offline outbox queue. Credentials are refused on
-//! plaintext and are never stored in the local JSON store. There
-//! is no account-setup UI yet, so an unconfigured account still
-//! shows the labeled demo mailbox, never a fake "connected".
+//! a persistent offline outbox queue. [`wiring`] connects the
+//! account-setup UI, the session/env credential source, multi-
+//! folder IMAP sync, and the SMTP outbox drain into one sync
+//! cycle with honest phase/queue/error surfaces. Credentials are
+//! refused on plaintext and are never stored in the local JSON
+//! store; an unconfigured account still shows the labeled demo
+//! mailbox, never a fake "connected". HTML-only bodies render as
+//! safe extracted text (no scripts, images, or link following).
 
 pub mod protocol;
 pub use protocol::{
     drain_queue, send_message, send_queued, sync_account, ConnectionState, DrainReport, ImapClient,
     ImapSearch, MailError, MailResult, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder,
     RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport,
+};
+
+pub mod wiring;
+pub use wiring::{
+    account_is_configured, is_valid_host, perform_cycle_with_clients, perform_live_cycle,
+    AccountSetupForm, CredentialSourceKind, CycleOutcome, QueueStatus, SessionVault, SyncPhase,
+    SyncSession, PASSWORD_ENV, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -417,8 +428,9 @@ pub struct Message {
     pub subject: String,
     pub date_unix: i64,
     pub body_text: String,
-    /// Kept for a future HTML renderer; the P1 reading pane shows
-    /// `body_text` only and never renders remote HTML.
+    /// Original HTML part, when present. The reading pane never
+    /// renders it as HTML; HTML-only mail shows
+    /// [`html_to_safe_text`] output instead.
     pub body_html: Option<String>,
     pub flags: Flags,
     pub attachments: Vec<Attachment>,
@@ -432,10 +444,32 @@ impl Message {
     pub fn has_attachment(&self) -> bool {
         !self.attachments.is_empty()
     }
+    /// True when there is no usable plain-text part but an HTML
+    /// part exists (shown as safe extracted text).
+    pub fn is_html_only(&self) -> bool {
+        self.body_text.trim().is_empty()
+            && self
+                .body_html
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty())
+    }
+
+    /// Body for display: the plain-text part when present,
+    /// otherwise safe text extracted from the HTML part.
+    pub fn display_body(&self) -> String {
+        if !self.body_text.trim().is_empty() {
+            return self.body_text.clone();
+        }
+        match &self.body_html {
+            Some(html) => html_to_safe_text(html),
+            None => String::new(),
+        }
+    }
+
     /// One-line preview: body whitespace collapsed, truncated.
     pub fn snippet(&self, max_chars: usize) -> String {
         let flat: String = self
-            .body_text
+            .display_body()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -452,6 +486,162 @@ impl Message {
         } else {
             &self.subject
         }
+    }
+}
+
+/// Convert an HTML mail body to safe plain text for display.
+///
+/// This is deliberately not a renderer: `script`/`style`/`head`
+/// content is dropped, every tag is stripped, links keep only
+/// their visible text (hrefs are never followed or shown as
+/// actionable), images contribute nothing, and entities are
+/// decoded. Block elements become line breaks and list items
+/// get a "- " prefix, so structure survives without any remote
+/// content loading. Output is capped so a hostile body cannot
+/// blow up the reading pane.
+pub fn html_to_safe_text(html: &str) -> String {
+    const MAX_OUT: usize = 200_000;
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+    while i < bytes.len() && out.len() < MAX_OUT {
+        if bytes[i] == b'<' {
+            // Comment: drop through -->.
+            if lower[i..].starts_with("<!--") {
+                match lower[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let Some(gt) = html[i..].find('>') else {
+                break;
+            };
+            let tag_inner = html[i + 1..i + gt].trim();
+            let closing = tag_inner.starts_with('/');
+            let name: String = tag_inner
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            i += gt + 1;
+            match name.as_str() {
+                // Drop element content entirely.
+                "script" | "style" | "head" | "title" if !closing => {
+                    let close = format!("</{name}");
+                    match lower[i..].find(&close) {
+                        Some(end) => {
+                            i += end;
+                            if let Some(gt2) = html[i..].find('>') {
+                                i += gt2 + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                "br" => out.push('\n'),
+                "li" if !closing => {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("- ");
+                }
+                "p" | "div" | "tr" | "table" | "ul" | "ol" | "blockquote" | "h1" | "h2" | "h3"
+                | "h4" | "h5" | "h6" | "pre" | "section" | "article" => {
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push_str("\n\n");
+                    }
+                }
+                "td" | "th" if closing => out.push_str("  "),
+                _ => {}
+            }
+        } else if bytes[i] == b'&' {
+            // Entity: &name; / &#123; / &#x1f600;
+            let rest = &html[i..];
+            let semi = rest.find(';').filter(|&n| n <= 12);
+            match semi {
+                Some(n) => {
+                    let entity = &rest[1..n];
+                    let decoded: Option<String> = match entity {
+                        "amp" => Some("&".into()),
+                        "lt" => Some("<".into()),
+                        "gt" => Some(">".into()),
+                        "quot" => Some("\"".into()),
+                        "apos" => Some("'".into()),
+                        "nbsp" => Some(" ".into()),
+                        "mdash" => Some("-".into()),
+                        "ndash" => Some("-".into()),
+                        "hellip" => Some("...".into()),
+                        "copy" => Some("(c)".into()),
+                        _ => entity
+                            .strip_prefix("#x")
+                            .or_else(|| entity.strip_prefix("#X"))
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .or_else(|| {
+                                entity
+                                    .strip_prefix('#')
+                                    .and_then(|dec| dec.parse::<u32>().ok())
+                            })
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string()),
+                    };
+                    match decoded {
+                        Some(text) => {
+                            out.push_str(&text);
+                            i += n + 1;
+                        }
+                        None => {
+                            out.push('&');
+                            i += 1;
+                        }
+                    }
+                }
+                None => {
+                    out.push('&');
+                    i += 1;
+                }
+            }
+        } else {
+            // Copy one UTF-8 char.
+            let ch_len = utf8_len(bytes[i]);
+            let end = (i + ch_len).min(bytes.len());
+            out.push_str(&String::from_utf8_lossy(&bytes[i..end]));
+            i = end;
+        }
+    }
+    // Normalize: trim each line, collapse 3+ blank lines.
+    let mut lines: Vec<String> = Vec::new();
+    for line in out.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            if lines.last().is_some_and(|l: &String| !l.is_empty()) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
     }
 }
 
@@ -2965,6 +3155,7 @@ pub enum ThemeChoice {
 pub enum ViewChoice {
     Inbox,
     Compose,
+    Account,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3011,11 +3202,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                 a.render = Some(it.next().ok_or("--render needs a .png path")?);
             }
             "--view" => {
-                let v = it.next().ok_or("--view needs inbox|compose")?;
+                let v = it.next().ok_or("--view needs inbox|compose|account")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose)")),
+                    "account" => ViewChoice::Account,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account)")),
                 };
             }
             other if other.starts_with("--theme=") => {
@@ -3030,7 +3222,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                 a.view = match v {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,
-                    _ => return Err(format!("unknown view {v:?} (inbox|compose)")),
+                    "account" => ViewChoice::Account,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose|account)")),
                 };
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -3042,7 +3235,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
 pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
-Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose]
+Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose|account]
                    [--render out.png] [--once]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -3054,11 +3247,15 @@ Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose]
   --help           This text
 
 The mailbox is stored as JSON under the app data dir
-(CRABBY_MAIL_DATA_DIR overrides it). IMAP sync and SMTP sending
-are implemented over TLS with a persistent offline Outbox queue;
-until an account is configured the window shows labeled demo
-data, and composed mail is never shown as sent before the
-server accepts it.
+(CRABBY_MAIL_DATA_DIR overrides it). Open Account in the window
+to configure IMAP/SMTP servers (STARTTLS or implicit TLS only);
+Sync now runs IMAP sync plus the SMTP Outbox drain. The
+password is held for the session only, or read once from
+CRABBY_MAIL_PASSWORD at startup; it is never saved. Until an
+account is configured the window shows labeled demo data, and
+composed mail is never shown as sent before the server
+accepts it. Password/app-password auth only: no OAuth, IDLE,
+or APPEND yet.
 
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens

@@ -3,8 +3,11 @@
 //! Sink ladder on Linux (first that opens wins, label says which):
 //! 1. [`AlsaSink`] — direct `/dev/snd/pcmC*D*p` via kernel ioctls,
 //!    no libasound, no C library beyond libc syscalls (OS API, per
-//!    ADR 0002). S16_LE interleaved; no resampler yet, so a device
-//!    that cannot do the track's rate is an honest open failure.
+//!    ADR 0002). S16_LE interleaved. A device that cannot do the
+//!    track's rate is retried at standard rates behind
+//!    [`ResamplingSink`] (windowed-sinc, see `resample.rs`) and the
+//!    label names the conversion; only if every rate fails does
+//!    the engine drop to decode-only.
 //! 2. [`PipeSink`] — raw PCM piped to `aplay`/`paplay`/`pw-cat`
 //!    when installed (they handle Pulse/PipeWire routing).
 //! 3. [`NullSink`] — decode-only: samples are really decoded and
@@ -23,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::decoder::{open_decoder, waveform_peaks, AudioFormat, Decoder};
 use crate::player::AudioOutput;
+use crate::resample::Resampler;
 use crate::track::Track;
 
 /// A PCM destination. `write_frames` may block (device/pipe
@@ -36,6 +40,9 @@ pub trait PcmSink: Send {
     fn resume(&mut self) {}
     /// Drop buffered-but-unplayed audio (seek/stop).
     fn flush(&mut self) {}
+    /// End of stream: emit any held-back tail (resampler latency)
+    /// so the last frames are heard, not clipped.
+    fn finish(&mut self) {}
     fn close(&mut self) {}
     /// Immediate teardown (track switch/shutdown); default = close.
     fn terminate(&mut self) {
@@ -122,6 +129,139 @@ impl PcmSink for VecSink {
     }
     fn flush(&mut self) {
         self.flushes += 1;
+    }
+}
+
+// ---------- resampling wrapper ----------
+
+/// Wraps a sink opened at `target_rate` and converts the track's
+/// PCM to that rate (windowed-sinc, `resample.rs`). This is what
+/// lets a 22050 Hz track play on 48000 Hz-only ALSA hardware
+/// instead of failing open and dropping to decode-only.
+///
+/// `write_frames` reports *input* frames accepted (the engine
+/// counts position in decoder frames); converted output that the
+/// inner sink has not taken yet is buffered and drained first on
+/// the next write / `finish`. Inner sinks here block on
+/// backpressure (ALSA/pipe), so the buffer stays chunk-sized.
+pub struct ResamplingSink {
+    inner: Box<dyn PcmSink>,
+    target_rate: u32,
+    label: String,
+    resampler: Option<Resampler>,
+    channels: usize,
+    pending: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+impl ResamplingSink {
+    pub fn new(inner: Box<dyn PcmSink>, target_rate: u32) -> Self {
+        let label = format!("{} (resampled to {} Hz)", inner.label(), target_rate);
+        Self {
+            inner,
+            target_rate,
+            label,
+            resampler: None,
+            channels: 1,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn drain_pending(&mut self) -> Result<(), String> {
+        while !self.pending.is_empty() {
+            let frames = self.pending.len() / self.channels;
+            let taken = self.inner.write_frames(&self.pending, self.channels)?;
+            if taken == 0 {
+                break; // inner would block; retry next write
+            }
+            self.pending.drain(..taken.min(frames) * self.channels);
+        }
+        Ok(())
+    }
+}
+
+impl PcmSink for ResamplingSink {
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn is_real(&self) -> bool {
+        self.inner.is_real()
+    }
+    fn open(&mut self, format: AudioFormat) -> Result<(), String> {
+        self.channels = format.channels.max(1) as usize;
+        self.inner.open(AudioFormat {
+            sample_rate: self.target_rate,
+            channels: format.channels,
+        })?;
+        self.label = format!(
+            "{} (resampled {} -> {} Hz)",
+            self.inner.label(),
+            format.sample_rate,
+            self.target_rate
+        );
+        self.resampler = Some(Resampler::new(
+            format.sample_rate,
+            self.target_rate,
+            self.channels,
+        ));
+        self.pending.clear();
+        Ok(())
+    }
+    fn write_frames(&mut self, interleaved: &[f32], channels: usize) -> Result<usize, String> {
+        let frames = interleaved.len() / channels.max(1);
+        self.drain_pending()?;
+        let Some(resampler) = &mut self.resampler else {
+            return Err("resampling sink not open".into());
+        };
+        self.scratch.clear();
+        resampler.process(&interleaved[..frames * self.channels], &mut self.scratch);
+        self.pending.extend_from_slice(&self.scratch);
+        self.drain_pending()?;
+        Ok(frames)
+    }
+    fn pause(&mut self) {
+        self.inner.pause();
+    }
+    fn resume(&mut self) {
+        self.inner.resume();
+    }
+    fn flush(&mut self) {
+        if let Some(r) = &mut self.resampler {
+            r.reset();
+        }
+        self.pending.clear();
+        self.inner.flush();
+    }
+    fn finish(&mut self) {
+        if let Some(r) = &mut self.resampler {
+            self.scratch.clear();
+            r.finish(&mut self.scratch);
+            self.pending.extend_from_slice(&self.scratch);
+        }
+        let _ = self.drain_pending();
+    }
+    fn close(&mut self) {
+        self.inner.close();
+    }
+    fn terminate(&mut self) {
+        self.inner.terminate();
+    }
+    fn delay_frames(&mut self) -> u64 {
+        // Report in decoder (input-rate) frames: inner delay
+        // converted back, plus resampler hold-back and any
+        // undrained pending output.
+        let Some(r) = &self.resampler else { return 0 };
+        let (in_rate, out_rate) = (r.in_rate() as u64, r.out_rate() as u64);
+        let inner = self.inner.delay_frames() * in_rate / out_rate.max(1);
+        let held = r
+            .total_in()
+            .saturating_sub(r.total_out() * in_rate / out_rate.max(1));
+        let pending = (self.pending.len() / self.channels) as u64 * in_rate / out_rate.max(1);
+        inner + held + pending
+    }
+    fn paces_realtime(&self) -> bool {
+        self.inner.paces_realtime()
     }
 }
 
@@ -520,7 +660,7 @@ pub mod alsa {
             Self::set_interval(&mut params, PARAM_BUFFER_SIZE, self.buffer_frames as u32);
             ioctl_ptr(fd, IOC_HW_PARAMS, &mut params).map_err(|e| {
                 format!(
-                    "{e} (device may not support {} Hz / {} ch S16; no resampler yet)",
+                    "{e} (device may not support {} Hz / {} ch S16)",
                     format.sample_rate, format.channels
                 )
             })?;
@@ -808,6 +948,40 @@ fn set_error(shared: &Shared, message: String) {
     shared.finished.store(true, Ordering::Relaxed);
 }
 
+/// Open a sink at the track's native rate; on failure retry
+/// standard device rates behind [`ResamplingSink`]. Each attempt
+/// asks the factory for a fresh sink (a failed ALSA open may have
+/// claimed the device). Returns the last error if all fail.
+fn open_sink_ladder(
+    factory: &mut SinkFactory,
+    format: AudioFormat,
+) -> Result<Box<dyn PcmSink>, String> {
+    let mut native = factory(format);
+    match native.open(format) {
+        Ok(()) => return Ok(native),
+        Err(e) => {
+            // A decode-only sink opening "successfully" is the
+            // factory's own fallback; a failure here with a
+            // non-real sink means resampling cannot help either.
+            if !native.is_real() {
+                return Err(e);
+            }
+            let mut last = e;
+            for target in [48000u32, 44100, 96000, 32000, 16000] {
+                if target == format.sample_rate {
+                    continue;
+                }
+                let mut wrapped = ResamplingSink::new(factory(format), target);
+                match wrapped.open(format) {
+                    Ok(()) => return Ok(Box::new(wrapped)),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        }
+    }
+}
+
 fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: SinkFactory) {
     let mut decoder: Option<Box<dyn Decoder>> = None;
     let mut sink: Option<Box<dyn PcmSink>> = None;
@@ -891,9 +1065,14 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                                     }
                                 })
                                 .ok();
-                            let mut new_sink = factory(format);
-                            match new_sink.open(format) {
-                                Ok(()) => {
+                            // Sink ladder: native rate first; if
+                            // the device rejects it (e.g. ALSA
+                            // hardware without 22050 Hz), retry
+                            // standard rates behind the resampler
+                            // before giving up to decode-only.
+                            let opened = open_sink_ladder(&mut factory, format);
+                            match opened {
+                                Ok(new_sink) => {
                                     *shared.label.lock().unwrap() =
                                         format!("{} via {}", dec.codec_name(), new_sink.label());
                                     shared.is_real.store(new_sink.is_real(), Ordering::Relaxed);
@@ -1002,6 +1181,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
         match dec.read_frames(&mut chunk, 2048) {
             Ok(0) => {
                 playing = false;
+                snk.finish(); // resampler tail, not clipped
                 shared.finished.store(true, Ordering::Relaxed);
                 let delay = snk.delay_frames();
                 shared.position_frames.store(
@@ -1299,6 +1479,126 @@ mod tests {
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(values, vec![0, 16384, -16384, 32767]);
+    }
+
+    #[test]
+    fn engine_resamples_when_device_rejects_track_rate() {
+        // 0.5s of 440 Hz mono at 22050 Hz; the fake device only
+        // opens at 48000 Hz (the ALSA-hardware case). The engine
+        // must retry behind the resampler, label it, and deliver
+        // exactly 24000 frames incl. the flushed tail.
+        let samples: Vec<i16> = (0..11025)
+            .map(|i| {
+                (0.8 * 32767.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 22050.0).sin())
+                    as i16
+            })
+            .collect();
+        let path = temp_wav("resample.wav", &samples, 22050, 1);
+
+        let recorded = Arc::new(StdMutex::new(VecSink::default()));
+        let recorded2 = recorded.clone();
+        struct RateGated(Arc<StdMutex<VecSink>>);
+        impl PcmSink for RateGated {
+            fn label(&self) -> &str {
+                "Rate-gated device (test)"
+            }
+            fn is_real(&self) -> bool {
+                true
+            }
+            fn open(&mut self, format: AudioFormat) -> Result<(), String> {
+                if format.sample_rate != 48000 {
+                    return Err(format!("device does not support {} Hz", format.sample_rate));
+                }
+                self.0.lock().unwrap().open(format)
+            }
+            fn write_frames(
+                &mut self,
+                interleaved: &[f32],
+                channels: usize,
+            ) -> Result<usize, String> {
+                self.0.lock().unwrap().write_frames(interleaved, channels)
+            }
+            fn flush(&mut self) {
+                self.0.lock().unwrap().flush()
+            }
+        }
+        let engine = Engine::with_factory(Box::new(move |_| {
+            Box::new(RateGated(recorded2.clone())) as Box<dyn PcmSink>
+        }));
+        engine.set_volume(1.0);
+        engine.load_and_play(path);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !engine.finished() {
+            assert!(Instant::now() < deadline, "engine never finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(engine.error().is_none(), "{:?}", engine.error());
+        assert!(engine.is_real());
+        let label = engine.label();
+        assert!(
+            label.contains("resampled 22050 -> 48000 Hz"),
+            "label: {label}"
+        );
+        // Position is still reported in track time.
+        assert!((engine.position_secs().unwrap() - 0.5).abs() < 0.01);
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.format.unwrap().sample_rate, 48000);
+        assert_eq!(rec.samples.len(), 24000, "0.5s at 48000 Hz");
+        let peak = rec.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak - 0.8).abs() < 0.01, "peak {peak}");
+        // 440 Hz for 0.5s = 440 zero crossings (+/- edge effects).
+        let crossings = rec
+            .samples
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count();
+        assert!((435..=445).contains(&crossings), "crossings {crossings}");
+    }
+
+    // Live-output proof without audio hardware: resampled PCM
+    // really leaves the process through the pipe sink (the same
+    // path aplay/paplay/pw-cat use), captured to a file.
+    #[cfg(unix)]
+    #[test]
+    fn resampling_pipe_sink_writes_converted_pcm() {
+        let dir = std::env::temp_dir().join("crabby-media-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("pipe-resampled.raw");
+        let _ = std::fs::remove_file(&out_path);
+        let pipe = PipeSink::with_command(
+            "sh",
+            vec!["-c".into(), format!("cat > {}", out_path.display())],
+        );
+        let mut sink = ResamplingSink::new(Box::new(pipe), 48000);
+        sink.open(AudioFormat {
+            sample_rate: 22050,
+            channels: 1,
+        })
+        .unwrap();
+        assert!(sink.label().contains("resampled 22050 -> 48000 Hz"));
+        let input: Vec<f32> = (0..22050)
+            .map(|i| (0.5 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 22050.0).sin()) as f32)
+            .collect();
+        // Feed in engine-sized chunks; write reports input frames.
+        let mut accepted = 0usize;
+        for chunk in input.chunks(2048) {
+            accepted += sink.write_frames(chunk, 1).unwrap();
+        }
+        assert_eq!(accepted, 22050);
+        sink.finish();
+        sink.close();
+        std::thread::sleep(Duration::from_millis(50));
+        let bytes = std::fs::read(&out_path).unwrap();
+        assert_eq!(bytes.len(), 48000 * 2, "1s of S16 at 48000 Hz");
+        let values: Vec<i16> = bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!(
+            (peak as f64 - 0.5 * 32767.0).abs() < 0.02 * 32767.0,
+            "peak {peak}"
+        );
     }
 
     #[test]

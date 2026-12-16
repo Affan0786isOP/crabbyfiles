@@ -18,7 +18,7 @@
 //! the tray registry is the SNI model with demo items until the
 //! crabby-shell D-Bus watcher/host transport lands.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::Duration;

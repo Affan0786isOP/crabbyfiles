@@ -19,7 +19,7 @@ pub mod agent;
 pub mod media;
 pub mod model;
 pub mod persist;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod system;
 pub mod time;
 pub mod weather;

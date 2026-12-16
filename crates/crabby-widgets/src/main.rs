@@ -16,7 +16,7 @@
 //! /sys) and labelled unavailable elsewhere; times use a
 //! fixed UTC offset (no DST database).
 
-mod chrome;
+use crabby_suite_ui::chrome;
 mod view;
 
 use std::path::PathBuf;

@@ -18,17 +18,14 @@
 //! * The only real-system readout is [`detect_environment`]: environment
 //!   variables plus, on Linux, the GTK/KDE preference files when they
 //!   exist. Anything it cannot determine is `Unknown`, never guessed.
-//! * Known defect at time of writing (2026-12-15, verified by reading
-//!   `main.rs`): `draw_panel`/`draw_settings` hardcode the dark-glass
-//!   panel fill (`0x162c47`) and white text and never read
-//!   `shell.theme`, so choosing Light/Dark does not retheme the
-//!   Settings panel itself. [`effective_palette`] gives the integrator
-//!   the tokens to fix that; this module cannot fix the draw code.
+//! * The Settings panel is theme-aware: `draw_panel`/`draw_settings`
+//!   in `main.rs` take every fill and text colour from the active
+//!   Light/Dark/Glass palette (screenshot-verified per category),
+//!   and this module's rows render through `settings_registry`.
+//!   [`effective_palette`] remains the token source for previews.
 //!
-//! Integration (wiring into `lib.rs`, persistence keys, rendering rows)
-//! is deliberately left to the integrator; see
-//! `docs/SETTINGS_PERSONALIZATION.md`. This file compiles and tests
-//! standalone: `rustc --test -D warnings settings_personalization.rs`.
+//! This file compiles and tests standalone:
+//! `rustc --test -D warnings settings_personalization.rs`.
 
 use std::fmt;
 

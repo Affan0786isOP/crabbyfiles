@@ -19,10 +19,15 @@
 //! * Links resolve against the document base and are hit-testable.
 //! * Reader fallback extracts paragraphs from the parsed DOM.
 //!
+//! External stylesheets and scripts are fetched as subresources
+//! ([`Document::load_external_stylesheets`], [`fetch_subresource`])
+//! and `gzip`/`deflate` content-encoding is decoded by the own
+//! inflate in [`crate::gzip`]. JavaScript runs in the own subset
+//! interpreter in [`crate::js`].
+//!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
-//! no JavaScript, no external stylesheets/scripts/images/fonts are
-//! fetched, no flex/grid/floats/positioning, no forms submission,
-//! no cookies/cache, no gzip content-encoding, synchronous fetch.
+//! images/fonts are not fetched, no flex/grid/floats/positioning,
+//! no forms submission, no cookies/cache, synchronous fetch.
 //! Nothing here uses a webview, C library, or external crate.
 
 use std::fmt;
@@ -200,7 +205,7 @@ impl Element {
         collect_text(self, &mut out);
         out
     }
-    fn find_first<'a>(&'a self, tag: &str) -> Option<&'a Element> {
+    pub(crate) fn find_first<'a>(&'a self, tag: &str) -> Option<&'a Element> {
         if self.tag == tag {
             return Some(self);
         }
@@ -213,7 +218,7 @@ impl Element {
         }
         None
     }
-    fn count_tag(&self, tag: &str) -> usize {
+    pub(crate) fn count_tag(&self, tag: &str) -> usize {
         let mut n = usize::from(self.tag == tag);
         for child in &self.children {
             if let Node::Element(el) = child {
@@ -277,6 +282,79 @@ impl Document {
         }
         out
     }
+    /// Fetch `<link rel=stylesheet>` subresources and rebuild the
+    /// stylesheet list in document order (external and `<style>`
+    /// interleaved as authored). Caps: 16 sheets, 512 KiB each.
+    /// Returns (loaded, failed). Call before running scripts.
+    pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
+        enum SheetSource {
+            Inline(String),
+            External(String),
+        }
+        fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
+            if el.tag == "style" {
+                out.push(SheetSource::Inline(el.text_content()));
+            } else if el.tag == "link"
+                && el
+                    .attr("rel")
+                    .map(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                    .unwrap_or(false)
+            {
+                if let Some(href) = el.attr("href") {
+                    if let Some(url) = resolve_url(base, href) {
+                        out.push(SheetSource::External(url));
+                    }
+                }
+            }
+            for child in &el.children {
+                if let Node::Element(e) = child {
+                    walk(e, base, out);
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        walk(&self.root.clone(), &self.base_url.clone(), &mut sources);
+        if !sources
+            .iter()
+            .any(|s| matches!(s, SheetSource::External(_)))
+        {
+            return (0, 0);
+        }
+        let mut sheets = Vec::new();
+        let (mut loaded, mut failed) = (0usize, 0usize);
+        for source in sources {
+            match source {
+                SheetSource::Inline(css) => sheets.push(parse_css(&css)),
+                SheetSource::External(url) => {
+                    if loaded + failed >= 16 {
+                        failed += 1;
+                        continue;
+                    }
+                    match fetch_subresource(&url) {
+                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                            sheets.push(parse_css(&fetched.body));
+                            loaded += 1;
+                        }
+                        _ => failed += 1,
+                    }
+                }
+            }
+        }
+        self.stylesheets = sheets;
+        self.notes
+            .retain(|note| !note.contains("external stylesheet"));
+        if loaded > 0 {
+            self.notes
+                .push(format!("{loaded} external stylesheet(s) loaded"));
+        }
+        if failed > 0 {
+            self.notes.push(format!(
+                "{failed} external stylesheet(s) could not be loaded"
+            ));
+        }
+        (loaded, failed)
+    }
+
     pub fn from_plain_text(text: &str, source_url: &str) -> Document {
         let html = format!(
             "<html><head><title>{}</title></head><body><pre>{}</pre></body></html>",
@@ -628,12 +706,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
     let mut notes = Vec::new();
     if script_count > 0 {
         notes.push(format!(
-            "{script_count} script(s) ignored: no JavaScript engine yet"
+            "{script_count} script(s) present: not run yet (the JS subset runs on load)"
         ));
     }
     if external_css > 0 {
         notes.push(format!(
-            "{external_css} external stylesheet(s) not fetched: inline and <style> CSS only"
+            "{external_css} external stylesheet(s) not fetched yet"
         ));
     }
     if image_count > 0 {
@@ -656,7 +734,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
     }
 }
 
-fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
+pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
     if el.tag == "style" {
         out.push(parse_css(&el.text_content()));
     }
@@ -772,7 +850,7 @@ pub struct SimpleSelector {
 }
 
 impl SimpleSelector {
-    fn matches(&self, el: &Element) -> bool {
+    pub(crate) fn matches(&self, el: &Element) -> bool {
         if let Some(tag) = &self.tag {
             if tag != "*" && *tag != el.tag {
                 return false;
@@ -788,7 +866,7 @@ impl SimpleSelector {
 }
 
 impl Selector {
-    fn matches(&self, path: &[&Element]) -> bool {
+    pub(crate) fn matches(&self, path: &[&Element]) -> bool {
         // Last part must match the element itself; earlier parts
         // must match ancestors in order (descendant combinator).
         let Some((last, ancestors)) = self.parts.split_last() else {
@@ -861,7 +939,7 @@ pub fn parse_css(css: &str) -> StyleSheet {
     sheet
 }
 
-fn parse_selector(text: &str) -> Option<Selector> {
+pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
     // Pseudo-classes/elements and attribute/child/sibling
     // combinators are unsupported: such selectors simply do not
     // match (the rule is dropped, page still renders).
@@ -2208,25 +2286,43 @@ fn io_err(e: std::io::Error) -> FetchError {
     FetchError::Io(e.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchKind {
+    Document,
+    /// Stylesheet/script/fetch() subresource: text payloads only.
+    Subresource,
+}
+
 /// Fetch one document. Synchronous (labeled limit); callers run it
 /// on navigation. Supports file/data/http/https only.
 pub fn fetch(url: &str) -> FetchResult<Fetched> {
+    fetch_kind(url, FetchKind::Document)
+}
+
+/// Fetch a text subresource (external CSS/JS, JS `fetch()`).
+/// Same transports and caps as [`fetch`], but CSS/JS/JSON/plain
+/// text content types are accepted and binary is refused.
+pub fn fetch_subresource(url: &str) -> FetchResult<Fetched> {
+    fetch_kind(url, FetchKind::Subresource)
+}
+
+fn fetch_kind(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("data:") {
-        return fetch_data(url);
+        return fetch_data(url, kind);
     }
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     match parsed.scheme.as_str() {
-        "file" => fetch_file(&parsed),
-        "http" | "https" => fetch_http(&parsed.display(), 0),
+        "file" => fetch_file(&parsed, kind),
+        "http" | "https" => fetch_http(&parsed.display(), 0, kind),
         other => Err(FetchError::Unsupported(format!(
             "scheme {other}:// cannot be loaded by the engine yet"
         ))),
     }
 }
 
-fn fetch_data(url: &str) -> FetchResult<Fetched> {
+fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     let rest = &url[5..];
     let (meta, data) = rest
         .split_once(',')
@@ -2236,6 +2332,16 @@ fn fetch_data(url: &str) -> FetchResult<Fetched> {
     let is_html = match mime {
         "" | "text/plain" => false,
         "text/html" | "application/xhtml+xml" => true,
+        other
+            if kind == FetchKind::Subresource
+                && (other.starts_with("text/")
+                    || matches!(
+                        other,
+                        "application/javascript" | "application/ecmascript" | "application/json"
+                    )) =>
+        {
+            false
+        }
         other => {
             return Err(FetchError::Unsupported(format!(
                 "data:{other} cannot be rendered; only text/html and text/plain data URLs"
@@ -2265,7 +2371,7 @@ fn fetch_data(url: &str) -> FetchResult<Fetched> {
     })
 }
 
-fn fetch_file(parsed: &crate::url::ParsedUrl) -> FetchResult<Fetched> {
+fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fetched> {
     if !parsed.host.is_empty() && parsed.host != "localhost" {
         return Err(FetchError::Unsupported(
             "file:// URLs with a remote host are not loaded".into(),
@@ -2326,7 +2432,13 @@ fn fetch_file(parsed: &crate::url::ParsedUrl) -> FetchResult<Fetched> {
         || lower_path.ends_with(".htm")
         || lower_path.ends_with(".xhtml")
         || sniff_html(bytes);
-    if !is_html
+    if kind == FetchKind::Subresource && bytes.contains(&0) {
+        return Err(FetchError::Unsupported(format!(
+            "{path} is not a text subresource"
+        )));
+    }
+    if kind == FetchKind::Document
+        && !is_html
         && !lower_path.ends_with(".txt")
         && !lower_path.ends_with(".md")
         && bytes.contains(&0)
@@ -2338,9 +2450,14 @@ fn fetch_file(parsed: &crate::url::ParsedUrl) -> FetchResult<Fetched> {
     Ok(Fetched {
         final_url: parsed.display(),
         status: 200,
-        content_type: if is_html { "text/html" } else { "text/plain" }.into(),
+        content_type: if is_html && kind == FetchKind::Document {
+            "text/html"
+        } else {
+            "text/plain"
+        }
+        .into(),
         body: decode_body(bytes, None),
-        is_html,
+        is_html: is_html && kind == FetchKind::Document,
         truncated,
     })
 }
@@ -2564,14 +2681,19 @@ fn proxy_tunnel(proxy: &Proxy, host: &str, port: u16) -> FetchResult<TcpStream> 
     Ok(stream)
 }
 
-fn fetch_http(url: &str, redirects: usize) -> FetchResult<Fetched> {
+fn fetch_http(url: &str, redirects: usize, kind: FetchKind) -> FetchResult<Fetched> {
     let scheme = url.split("://").next().unwrap_or("http");
     let host = parse_absolute(url).map(|u| u.host).unwrap_or_default();
     let proxy = proxy_from_env(scheme, &host);
-    fetch_http_via(url, redirects, proxy.as_ref())
+    fetch_http_via(url, redirects, proxy.as_ref(), kind)
 }
 
-fn fetch_http_via(url: &str, redirects: usize, proxy: Option<&Proxy>) -> FetchResult<Fetched> {
+fn fetch_http_via(
+    url: &str,
+    redirects: usize,
+    proxy: Option<&Proxy>,
+    kind: FetchKind,
+) -> FetchResult<Fetched> {
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
@@ -2601,11 +2723,15 @@ fn fetch_http_via(url: &str, redirects: usize, proxy: Option<&Proxy>) -> FetchRe
             .unwrap_or_default(),
         _ => String::new(),
     };
+    let accept = match kind {
+        FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+        FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
+    };
     let request = format!(
         "GET {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
-         User-Agent: CrabbyBrowser/0.1 (pure Rust engine slice; no JavaScript)\r\n\
-         Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1\r\n\
-         Accept-Encoding: identity\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
+         User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n\
+         Accept: {accept}\r\n\
+         Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
     );
     let raw = if secure {
         // Existing foundation TLS 1.3 client: system roots,
@@ -2644,7 +2770,7 @@ fn fetch_http_via(url: &str, redirects: usize, proxy: Option<&Proxy>) -> FetchRe
                     "redirect to a blocked scheme was refused".into(),
                 ));
             }
-            return fetch_http_via(&next, redirects + 1, proxy);
+            return fetch_http_via(&next, redirects + 1, proxy, kind);
         }
     }
     if !(200..300).contains(&response.status) {
@@ -2653,22 +2779,40 @@ fn fetch_http_via(url: &str, redirects: usize, proxy: Option<&Proxy>) -> FetchRe
             reason: response.reason,
         });
     }
+    // Content-Encoding: gzip/deflate decoded by the own inflate
+    // (stacked encodings unwound in reverse order, output capped).
+    let mut response_body = response.body.clone();
     if let Some(enc) = response.header("content-encoding") {
-        if !enc.eq_ignore_ascii_case("identity") {
-            return Err(FetchError::Unsupported(format!(
-                "server sent Content-Encoding: {enc}; gzip decoding is not in the engine slice yet"
-            )));
+        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
+        for encoding in encodings.iter().rev() {
+            response_body =
+                crate::gzip::decode_content_encoding(encoding, &response_body, 8 * 1024 * 1024)
+                    .map_err(FetchError::Unsupported)?;
         }
     }
+    let response = HttpResponse {
+        body: response_body,
+        ..response
+    };
     let content_type = response
         .header("content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     let mime = content_type.split(';').next().unwrap_or("").trim();
     let is_html = match mime {
-        "text/html" | "application/xhtml+xml" => true,
+        "text/html" | "application/xhtml+xml" => kind == FetchKind::Document,
         "text/plain" => false,
-        "" => sniff_html(&response.body),
+        "" => kind == FetchKind::Document && sniff_html(&response.body),
+        other
+            if kind == FetchKind::Subresource
+                && (other.starts_with("text/")
+                    || matches!(
+                        other,
+                        "application/javascript" | "application/ecmascript" | "application/json"
+                    )) =>
+        {
+            false
+        }
         other => {
             return Err(FetchError::Unsupported(format!(
                 "content type {other} cannot be rendered by the engine slice yet"
@@ -3131,7 +3275,13 @@ mod tests {
         });
         let proxy = parse_proxy(&format!("http://user:pass@127.0.0.1:{port}")).unwrap();
         assert!(!format!("{proxy:?}").contains("pass"));
-        let fetched = fetch_http_via("http://example.com/page", 0, Some(&proxy)).unwrap();
+        let fetched = fetch_http_via(
+            "http://example.com/page",
+            0,
+            Some(&proxy),
+            FetchKind::Document,
+        )
+        .unwrap();
         assert!(fetched.body.contains("Via proxy"));
         server.join().unwrap();
     }
@@ -3162,8 +3312,99 @@ mod tests {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
         });
         let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
-        let err = fetch_http_via("https://example.com/", 0, Some(&proxy)).unwrap_err();
+        let err = fetch_http_via("https://example.com/", 0, Some(&proxy), FetchKind::Document)
+            .unwrap_err();
         assert!(matches!(err, FetchError::Tls(_)), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_gzip_body_is_decoded() {
+        // gzip.compress of the body below (Python, mtime=0).
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let gz = unhex("1f8b0800000000000203b3c928c9cdb1b3c9484d4cb1b329c92cc949b573afca2cb0d187b06df4213249f9299540558660c982d41485e4a2c4248582c4f454a00a43a03288027db069006a89d6ae54000000");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(
+                request.contains("Accept-Encoding: gzip, deflate"),
+                "{request}"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                 Content-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                gz.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&gz).unwrap();
+        });
+        let fetched = fetch(&format!("http://127.0.0.1:{port}/")).unwrap();
+        assert!(
+            fetched.body.contains("Gzipped crab page"),
+            "{}",
+            fetched.body
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn external_stylesheet_and_script_load_in_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/site.css") {
+                    ("text/css", "h1 { color: rgb(1, 2, 3); }")
+                } else {
+                    (
+                        "text/javascript",
+                        "document.getElementById('h').textContent = 'external script ran';",
+                    )
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                             Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            }
+        });
+        let html = format!(
+            "<html><head><link rel=\"stylesheet\" href=\"/site.css\"></head>\
+             <body><h1 id=\"h\">before</h1>\
+             <script src=\"/app.js\"></script></body></html>"
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/index.html"));
+        assert_eq!(doc.load_external_stylesheets(), (1, 0));
+        assert!(doc
+            .notes
+            .iter()
+            .any(|n| n.contains("external stylesheet(s) loaded")));
+        let report = crate::js::run_document_scripts(&mut doc);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("external script ran"));
+        let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        assert!(layout.items.iter().any(|p| matches!(
+            p,
+            Paint::Text { color, .. } if *color == CssColor::rgb(1, 2, 3)
+        )));
         server.join().unwrap();
     }
 

@@ -8,6 +8,8 @@
 //!   with theme switcher, status bar, buttons, tabs, chips/status
 //!   pills, search bar, modal dialog panel and the click-hit
 //!   registry.
+//! * [`icons`] — per-app vector glyphs, category tints, tile
+//!   drawing and standalone SVG generation for every suite app.
 //! * [`png`] — zero-dependency PNG encoder (per-row filters +
 //!   fixed-Huffman DEFLATE) for screenshot QA and image export.
 //!
@@ -21,9 +23,11 @@
 //! vector shapes).
 
 pub mod chrome;
+pub mod icons;
 pub mod png;
 
 pub use chrome::{
     palette, theme_from_str, theme_name, Btn, Hits, Pal, Text, CRAB, NAVY, STATUS_H, TITLE_H,
 };
+pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use png::{encode_png_argb, encode_png_rgba};

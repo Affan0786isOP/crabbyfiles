@@ -8,12 +8,14 @@
 //! themes -- plus a minimal pure-Rust web engine slice: file://,
 //! data:text/html|plain, http:// and https:// (foundation TLS)
 //! fetch, own HTML DOM, basic CSS box/inline layout, clickable
-//! links, reader fallback. No JavaScript, external resources,
-//! flex/grid, or form submission yet; limits are labeled in-page.
+//! links, reader fallback, a JavaScript subset interpreter
+//! (inline + external scripts, DOM hooks), external stylesheets
+//! and gzip decoding. No flex/grid or form submission yet;
+//! limits are labeled in-page.
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -489,6 +491,8 @@ struct LoadedPage {
 /// navigation fetches the typed URL; this never pretends to be it.
 const DEMO_PAGE_HTML: &str = include_str!("../tests/fixtures/article.html");
 const DEMO_PAGE_URL: &str = "https://example.com/news/tide.html";
+const JS_DEMO_HTML: &str = include_str!("../tests/fixtures/js.html");
+const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
 
 const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
 <style>body{margin:0}</style></head><body>
@@ -642,17 +646,30 @@ impl App {
         self.page_scroll = 0.0;
         match fetch(url) {
             Ok(fetched) => {
-                let doc = if fetched.is_html {
+                let mut doc = if fetched.is_html {
                     parse_html(&fetched.body, &fetched.final_url)
                 } else {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
+                let mut script_navigation = None;
+                if fetched.is_html {
+                    // External CSS first (document order), then
+                    // scripts against the styled DOM.
+                    doc.load_external_stylesheets();
+                    let report = run_document_scripts(&mut doc);
+                    script_navigation = report.navigation;
+                }
                 let title = if doc.title.is_empty() {
                     fallback_title.to_string()
                 } else {
                     doc.title.clone()
                 };
-                self.status = if fetched.truncated {
+                self.status = if let Some(target) = script_navigation {
+                    format!(
+                        "Loaded {}; script requested navigation to {target} (not followed yet)",
+                        fetched.final_url
+                    )
+                } else if fetched.truncated {
                     format!(
                         "Loaded {} (truncated at 2 MiB engine limit)",
                         fetched.final_url
@@ -678,16 +695,28 @@ impl App {
 
     /// Offline fixture for screenshot QA, labeled in the banner.
     fn load_demo_page(&mut self) {
+        self.load_fixture_page(DEMO_PAGE_HTML, DEMO_PAGE_URL);
+    }
+
+    /// Offline JS fixture for screenshot QA (--page js): the
+    /// heading/list/status only exist after the script runs.
+    fn load_js_demo_page(&mut self) {
+        self.load_fixture_page(JS_DEMO_HTML, JS_DEMO_URL);
+    }
+
+    fn load_fixture_page(&mut self, html: &str, url: &str) {
         self.page_error = None;
         self.page_scroll = 0.0;
-        let doc = parse_html(DEMO_PAGE_HTML, DEMO_PAGE_URL);
+        let mut doc = parse_html(html, url);
+        doc.load_external_stylesheets();
+        run_document_scripts(&mut doc);
         let title = doc.title.clone();
         self.page = Some(LoadedPage {
-            url: DEMO_PAGE_URL.to_string(),
+            url: url.to_string(),
             doc,
             truncated: false,
         });
-        self.navigate_entry(NavEntry::new(DEMO_PAGE_URL, title));
+        self.navigate_entry(NavEntry::new(url, title));
         self.session.active_mut().load_state = LoadState::Ready;
         self.status = "Demo fixture rendered by the engine slice (offline)".into();
         self.sync_address();
@@ -809,7 +838,7 @@ impl App {
             Some(InternalPage::Start) => {
                 "Crabby Browser Search or enter web address Shortcuts CrabbyFiles \
                  Engine status Tabs history bookmarks downloads find privacy are real. \
-                 Simple pages render with the minimal engine slice: no JavaScript yet. \
+                 Simple pages render with the minimal engine slice and a JavaScript subset. \
                  Privacy Tracking protection No telemetry"
                     .into()
             }
@@ -1629,8 +1658,9 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     let body = "Tabs, history, bookmarks, downloads, find and privacy are real. \
                 Simple pages now render with Crabby's minimal pure-Rust HTML/CSS \
-                engine slice (file, data, http, https; clickable links). \
-                No JavaScript or external resources yet -- limits are labeled.";
+                engine slice (file, data, http, https; clickable links, \
+                external CSS, gzip) with a JavaScript subset interpreter. \
+                Limits are labeled in-page.";
     let mut ly = left.y() + 58.0;
     for line in text.wrap(body, 13.0, card_w - 36.0) {
         text.draw(p, &line, left.x() + 18.0, ly, 13.0, t.text_muted);
@@ -2319,7 +2349,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         let page = app.page_for_current().unwrap();
         (page.doc.notes.clone(), page.truncated)
     };
-    let mut label = "Engine slice: HTML/CSS only, no JavaScript or external resources".to_string();
+    let mut label = "Engine slice: HTML/CSS + JS subset, external CSS/JS, gzip".to_string();
     if truncated {
         label.push_str("  ·  page truncated at 2 MiB");
     } else if let Some(first) = notes.first() {
@@ -2475,10 +2505,11 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         "fallback, history, bookmarks with HTML import/export, downloads list,",
         "find-in-page, reader mode, privacy settings, three themes -- and a",
         "minimal pure-Rust HTML/CSS engine slice: file, data, http and https",
-        "pages render with clickable links; limits are labeled in-page.",
+        "pages render with clickable links, external CSS, gzip decoding and",
+        "a JavaScript subset interpreter; limits are labeled in-page.",
         "",
-        "Not yet: JavaScript, external stylesheets/images/fonts, flex/grid",
-        "layout, form submission, cookies or a page cache.",
+        "Not yet: full JavaScript, images/fonts, flex/grid layout, form",
+        "submission, cookies or a page cache.",
     ];
     let mut ly = rect.y() + 232.0;
     for line in lines {
@@ -2856,9 +2887,9 @@ struct Args {
     url: Option<String>,
 }
 
-const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice, no JavaScript yet)\n\
+const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -2916,6 +2947,7 @@ fn apply_page(app: &mut App, page: &str) {
         "settings" => app.navigate_input(InternalPage::Settings.url()),
         "about" => app.navigate_input(InternalPage::About.url()),
         "web" | "engine" => app.load_demo_page(),
+        "js" => app.load_js_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
@@ -2971,7 +3003,7 @@ fn main() {
     if args.once {
         println!(
             "Crabby Browser 0.1.3 - {} tab(s), {} history, {} bookmarks, {} downloads; \
-             tracking {}; engine: minimal HTML/CSS slice (file/data/http/https, no JavaScript); \
+             tracking {}; engine: minimal HTML/CSS slice + JS subset (file/data/http/https, gzip); \
              current: {} [{}] status: {}",
             app.session.tabs().len(),
             app.history.len(),

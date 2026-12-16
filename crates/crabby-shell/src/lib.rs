@@ -23,6 +23,7 @@ pub mod settings_notifications;
 pub mod settings_personalization;
 pub mod settings_power;
 pub mod settings_privacy_security;
+pub mod settings_registry;
 pub mod settings_search;
 pub mod settings_sound;
 pub mod settings_storage;

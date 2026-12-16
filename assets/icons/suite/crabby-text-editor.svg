@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Text Editor">
+<title>Text Editor</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#2e6fb8"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M16 48l3-11L42 14l8 8-23 23z"/><path d="M38 18l8 8M14 54h36"/></g>
+</svg>

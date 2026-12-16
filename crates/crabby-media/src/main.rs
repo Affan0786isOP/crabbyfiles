@@ -11,7 +11,8 @@
 //! output) and the title bar labels it "Demo data".
 //!
 //! Usage: crabby-media [folder ...]   (scan real folders)
-//!        crabby-media --probe <file> (decode headlessly, print stats)
+//!        crabby-media --probe <file> [--resample <hz>] [--dump-pcm <f>]
+//!        (decode headlessly, print stats)
 //! Env hooks for screenshots/tests:
 //!   CRABBY_MEDIA_RENDER=/path/out.ppm   headless render, then exit
 //!   CRABBY_MEDIA_RENDER_DELAY_MS=n      let playback advance first
@@ -1495,7 +1496,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 /// Headless decode check: prints codec/format/duration and, for
 /// decodable files, exact decoded frame count + peak/RMS. Exit
 /// code 0 = decoded (or indexed, for MP3), 1 = error.
-fn probe(path: &std::path::Path, dump_pcm: Option<&std::path::Path>) -> i32 {
+fn probe(
+    path: &std::path::Path,
+    dump_pcm: Option<&std::path::Path>,
+    resample_rate: Option<u32>,
+) -> i32 {
     match crabby_media::probe_audio(path) {
         Ok(info) => {
             println!(
@@ -1518,21 +1523,53 @@ fn probe(path: &std::path::Path, dump_pcm: Option<&std::path::Path>) -> i32 {
             }
             match crabby_media::open_decoder(path) {
                 Ok(mut dec) => {
+                    let channels = info.format.channels.max(1) as usize;
+                    let mut resampler = resample_rate.map(|rate| {
+                        crabby_media::Resampler::new(info.format.sample_rate, rate, channels)
+                    });
+                    if let Some(rate) = resample_rate {
+                        println!(
+                            "resampling {} -> {} Hz (windowed-sinc)",
+                            info.format.sample_rate, rate
+                        );
+                    }
+                    // Stats/dump describe the resampled stream
+                    // when --resample is given, decoded otherwise.
                     let mut buf: Vec<f32> = Vec::new();
+                    let mut converted: Vec<f32> = Vec::new();
                     let mut dump: Vec<u8> = Vec::new();
                     let (mut frames, mut peak, mut sum_sq) = (0u64, 0.0f32, 0.0f64);
+                    let mut account = |samples: &[f32]| {
+                        frames += (samples.len() / channels) as u64;
+                        for &s in samples {
+                            peak = peak.max(s.abs());
+                            sum_sq += (s as f64) * (s as f64);
+                            if dump_pcm.is_some() {
+                                dump.extend_from_slice(&s.to_le_bytes());
+                            }
+                        }
+                    };
                     loop {
                         buf.clear();
                         match dec.read_frames(&mut buf, 16384) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                frames += n as u64;
-                                for &s in &buf {
-                                    peak = peak.max(s.abs());
-                                    sum_sq += (s as f64) * (s as f64);
-                                    if dump_pcm.is_some() {
-                                        dump.extend_from_slice(&s.to_le_bytes());
-                                    }
+                            Ok(0) => {
+                                if let Some(r) = &mut resampler {
+                                    converted.clear();
+                                    r.finish(&mut converted);
+                                    let tail = std::mem::take(&mut converted);
+                                    account(&tail);
+                                }
+                                break;
+                            }
+                            Ok(_) => {
+                                if let Some(r) = &mut resampler {
+                                    converted.clear();
+                                    r.process(&buf, &mut converted);
+                                    let chunk = std::mem::take(&mut converted);
+                                    account(&chunk);
+                                } else {
+                                    let chunk = std::mem::take(&mut buf);
+                                    account(&chunk);
                                 }
                             }
                             Err(e) => {
@@ -1541,10 +1578,10 @@ fn probe(path: &std::path::Path, dump_pcm: Option<&std::path::Path>) -> i32 {
                             }
                         }
                     }
-                    let rms = if buf.is_empty() && frames == 0 {
+                    let rms = if frames == 0 {
                         0.0
                     } else {
-                        (sum_sq / (frames.max(1) * info.format.channels as u64) as f64).sqrt()
+                        (sum_sq / (frames * channels as u64) as f64).sqrt()
                     };
                     println!("decoded {frames} frames, peak {peak:.4}, rms {rms:.4}");
                     if let Some(out) = dump_pcm {
@@ -1585,10 +1622,17 @@ fn main() {
                     .position(|a| a == "--dump-pcm")
                     .and_then(|i| args.get(i + 1))
                     .map(std::path::Path::new);
-                std::process::exit(probe(std::path::Path::new(file), dump))
+                let resample = args
+                    .iter()
+                    .position(|a| a == "--resample")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|v| v.parse::<u32>().ok());
+                std::process::exit(probe(std::path::Path::new(file), dump, resample))
             }
             None => {
-                eprintln!("usage: crabby-media --probe <file>");
+                eprintln!(
+                    "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>]"
+                );
                 std::process::exit(2);
             }
         }

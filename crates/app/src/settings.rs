@@ -697,7 +697,13 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&path, cfg.serialize());
+        // Atomic replace: the shell and extension modules share
+        // this file via CRABBY_SETTINGS_FILE, so a crash mid-write
+        // must not leave a truncated document for them to parse.
+        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, cfg.serialize()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub(crate) fn accent_color(&self) -> Color {
