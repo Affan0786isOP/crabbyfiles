@@ -8,10 +8,12 @@
 //! there. Flattening produces the single [`Canvas`] that PNG/BMP
 //! export writes, so exports always match what the editor shows.
 //!
-//! Honest limits: blend modes are per-channel arithmetic (Normal,
-//! Multiply, Screen, Overlay), there are no layer masks, no text
-//! layers and no adjustment layers; adjustments apply destructively
-//! to the active layer (undoable).
+//! Blend modes are per-channel arithmetic (Normal, Multiply, Screen,
+//! Overlay, Darken, Lighten, Difference, Exclusion, Hard/Soft Light,
+//! Color Dodge/Burn). Layers may carry a grayscale mask (255 = fully
+//! shown, 0 = hidden) honoured by flatten/merge and transformed with
+//! the layer. Honest limits: no text layers and no adjustment layers;
+//! adjustments apply destructively to the active layer (undoable).
 
 use crate::canvas::{blend_over, Canvas};
 
@@ -22,24 +24,50 @@ pub enum BlendMode {
     Multiply,
     Screen,
     Overlay,
+    Darken,
+    Lighten,
+    Difference,
+    Exclusion,
+    HardLight,
+    SoftLight,
+    ColorDodge,
+    ColorBurn,
 }
 
 impl BlendMode {
+    pub const ALL: [BlendMode; 12] = [
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::HardLight,
+        BlendMode::SoftLight,
+        BlendMode::ColorDodge,
+        BlendMode::ColorBurn,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             BlendMode::Normal => "Normal",
             BlendMode::Multiply => "Multiply",
             BlendMode::Screen => "Screen",
             BlendMode::Overlay => "Overlay",
+            BlendMode::Darken => "Darken",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::Difference => "Difference",
+            BlendMode::Exclusion => "Exclusion",
+            BlendMode::HardLight => "Hard Light",
+            BlendMode::SoftLight => "Soft Light",
+            BlendMode::ColorDodge => "Color Dodge",
+            BlendMode::ColorBurn => "Color Burn",
         }
     }
     pub fn next(self) -> Self {
-        match self {
-            BlendMode::Normal => BlendMode::Multiply,
-            BlendMode::Multiply => BlendMode::Screen,
-            BlendMode::Screen => BlendMode::Overlay,
-            BlendMode::Overlay => BlendMode::Normal,
-        }
+        let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
     }
     fn channel(self, dst: u32, src: u32) -> u32 {
         match self {
@@ -51,6 +79,49 @@ impl BlendMode {
                     2 * dst * src / 255
                 } else {
                     255 - 2 * (255 - dst) * (255 - src) / 255
+                }
+            }
+            BlendMode::Darken => dst.min(src),
+            BlendMode::Lighten => dst.max(src),
+            BlendMode::Difference => dst.abs_diff(src),
+            BlendMode::Exclusion => {
+                // dst + src - 2*dst*src/255, in u32 (max 510 fits).
+                (dst + src).saturating_sub(2 * dst * src / 255).min(255)
+            }
+            BlendMode::HardLight => {
+                if src < 128 {
+                    2 * dst * src / 255
+                } else {
+                    255 - 2 * (255 - dst) * (255 - src) / 255
+                }
+            }
+            BlendMode::SoftLight => {
+                let d = dst as f32 / 255.0;
+                let s = src as f32 / 255.0;
+                let out = if s <= 0.5 {
+                    d - (1.0 - 2.0 * s) * d * (1.0 - d)
+                } else {
+                    let g = if d <= 0.25 {
+                        ((16.0 * d - 12.0) * d + 4.0) * d
+                    } else {
+                        d.sqrt()
+                    };
+                    d + (2.0 * s - 1.0) * (g - d)
+                };
+                (out.clamp(0.0, 1.0) * 255.0).round() as u32
+            }
+            BlendMode::ColorDodge => {
+                if src >= 255 {
+                    255
+                } else {
+                    (dst * 255 / (255 - src)).min(255)
+                }
+            }
+            BlendMode::ColorBurn => {
+                if src == 0 {
+                    0
+                } else {
+                    255 - ((255 - dst) * 255 / src).min(255)
                 }
             }
         }
@@ -91,6 +162,11 @@ pub struct Layer {
     /// 0.0..=1.0
     pub opacity: f32,
     pub blend: BlendMode,
+    /// Optional grayscale mask, one byte per canvas pixel
+    /// (255 = fully shown, 0 = fully hidden). `None` = no mask.
+    /// A mask whose length no longer matches the canvas (should not
+    /// happen through Document transforms) is ignored, not panicked on.
+    pub mask: Option<Vec<u8>>,
 }
 
 impl Layer {
@@ -101,6 +177,88 @@ impl Layer {
             visible: true,
             opacity: 1.0,
             blend: BlendMode::Normal,
+            mask: None,
+        }
+    }
+    pub fn has_mask(&self) -> bool {
+        self.mask
+            .as_ref()
+            .is_some_and(|m| m.len() == self.canvas.pixels.len())
+    }
+    /// Add (or reset) a mask filled with `value` (255 = reveal all,
+    /// 0 = hide all, the two mainstream starting points).
+    pub fn add_mask(&mut self, value: u8) {
+        self.mask = Some(vec![value; self.canvas.pixels.len()]);
+    }
+    pub fn remove_mask(&mut self) -> bool {
+        self.mask.take().is_some()
+    }
+    /// Invert the mask in place. False when there is no usable mask.
+    pub fn invert_mask(&mut self) -> bool {
+        if !self.has_mask() {
+            return false;
+        }
+        if let Some(m) = &mut self.mask {
+            for v in m.iter_mut() {
+                *v = 255 - *v;
+            }
+        }
+        true
+    }
+    /// Mask value at a pixel; 255 when unmasked or out of bounds.
+    pub fn mask_at(&self, x: u32, y: u32) -> u8 {
+        if !self.has_mask() || x >= self.canvas.width || y >= self.canvas.height {
+            return 255;
+        }
+        self.mask.as_ref().unwrap()[(y * self.canvas.width + x) as usize]
+    }
+    /// Paint into the mask with a soft round brush toward `value`
+    /// (255 reveals, 0 hides); `strength` 0..=1 scales each stamp.
+    /// Creates a reveal-all mask first if none exists, so painting a
+    /// mask never silently does nothing. Returns pixels touched.
+    pub fn paint_mask_stamp(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        value: u8,
+        strength: f32,
+    ) -> usize {
+        if !self.has_mask() {
+            self.add_mask(255);
+        }
+        let (w, h) = (self.canvas.width as i32, self.canvas.height as i32);
+        let r = radius.max(0.5);
+        let strength = strength.clamp(0.0, 1.0);
+        let mut touched = 0;
+        let mask = self.mask.as_mut().unwrap();
+        for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
+            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    continue;
+                }
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > r {
+                    continue;
+                }
+                let feather = 1.0 - (dist / r).powi(2);
+                let t = (strength * feather).clamp(0.0, 1.0);
+                let i = (y * w + x) as usize;
+                let cur = mask[i] as f32;
+                mask[i] = (cur + (value as f32 - cur) * t).round() as u8;
+                touched += 1;
+            }
+        }
+        touched
+    }
+    /// Effective opacity of one pixel: layer opacity x mask.
+    fn effective_opacity(&self, index: usize) -> f32 {
+        if self.has_mask() {
+            self.opacity * self.mask.as_ref().unwrap()[index] as f32 / 255.0
+        } else {
+            self.opacity
         }
     }
 }
@@ -260,9 +418,30 @@ impl Document {
         self.active -= 1;
         if top.visible {
             let below = &mut self.layers[self.active];
-            for (dst, src) in below.canvas.pixels.iter_mut().zip(top.canvas.pixels.iter()) {
-                *dst = blend_layer_pixel(*dst, *src, top.opacity, top.blend);
+            for (i, (dst, src)) in below
+                .canvas
+                .pixels
+                .iter_mut()
+                .zip(top.canvas.pixels.iter())
+                .enumerate()
+            {
+                *dst = blend_layer_pixel(*dst, *src, top.effective_opacity(i), top.blend);
             }
+        }
+        true
+    }
+
+    /// Bake the active layer's mask into its alpha and drop the
+    /// mask (mainstream "Apply Layer Mask"). False without a mask.
+    pub fn apply_active_mask(&mut self) -> bool {
+        let layer = self.active_layer_mut();
+        if !layer.has_mask() {
+            return false;
+        }
+        let mask = layer.mask.take().unwrap();
+        for (px, m) in layer.canvas.pixels.iter_mut().zip(mask.iter()) {
+            let a = ((*px >> 24) & 0xff) * *m as u32 / 255;
+            *px = (*px & 0x00ff_ffff) | (a << 24);
         }
         true
     }
@@ -274,8 +453,13 @@ impl Document {
             if !layer.visible {
                 continue;
             }
-            for (dst, src) in out.pixels.iter_mut().zip(layer.canvas.pixels.iter()) {
-                *dst = blend_layer_pixel(*dst, *src, layer.opacity, layer.blend);
+            for (i, (dst, src)) in out
+                .pixels
+                .iter_mut()
+                .zip(layer.canvas.pixels.iter())
+                .enumerate()
+            {
+                *dst = blend_layer_pixel(*dst, *src, layer.effective_opacity(i), layer.blend);
             }
         }
         out
@@ -285,6 +469,17 @@ impl Document {
     pub fn resize(&mut self, width: u32, height: u32, background: u32) {
         for (i, layer) in self.layers.iter_mut().enumerate() {
             let fill = if i == 0 { background } else { 0 };
+            if layer.has_mask() {
+                let (ow, oh) = (layer.canvas.width, layer.canvas.height);
+                let old = layer.mask.take().unwrap();
+                let mut mask = vec![255u8; (width * height) as usize];
+                for y in 0..height.min(oh) {
+                    for x in 0..width.min(ow) {
+                        mask[(y * width + x) as usize] = old[(y * ow + x) as usize];
+                    }
+                }
+                layer.mask = Some(mask);
+            }
             layer.canvas.resize(width, height, fill);
         }
         self.width = width;
@@ -294,15 +489,39 @@ impl Document {
     pub fn flip_horizontal(&mut self) {
         for layer in &mut self.layers {
             layer.canvas.flip_horizontal();
+            if layer.has_mask() {
+                let w = layer.canvas.width as usize;
+                for row in layer.mask.as_mut().unwrap().chunks_mut(w) {
+                    row.reverse();
+                }
+            }
         }
     }
     pub fn flip_vertical(&mut self) {
         for layer in &mut self.layers {
             layer.canvas.flip_vertical();
+            if layer.has_mask() {
+                let w = layer.canvas.width as usize;
+                let mask = layer.mask.as_mut().unwrap();
+                let rows: Vec<&[u8]> = mask.chunks(w).collect();
+                *mask = rows.iter().rev().flat_map(|r| r.iter().copied()).collect();
+            }
         }
     }
     pub fn rotate_90_cw(&mut self) {
         for layer in &mut self.layers {
+            if layer.has_mask() {
+                let (w, h) = (layer.canvas.width, layer.canvas.height);
+                let old = layer.mask.take().unwrap();
+                let mut mask = vec![255u8; old.len()];
+                for y in 0..h {
+                    for x in 0..w {
+                        // CW: (x, y) -> (h-1-y, x) in an h-wide image.
+                        mask[(x * h + (h - 1 - y)) as usize] = old[(y * w + x) as usize];
+                    }
+                }
+                layer.mask = Some(mask);
+            }
             layer.canvas.rotate_90_cw();
         }
         std::mem::swap(&mut self.width, &mut self.height);
@@ -311,7 +530,7 @@ impl Document {
     fn byte_size(&self) -> usize {
         self.layers
             .iter()
-            .map(|l| l.canvas.pixels.len() * 4)
+            .map(|l| l.canvas.pixels.len() * 4 + l.mask.as_ref().map_or(0, |m| m.len()))
             .sum::<usize>()
             .max(1)
     }
@@ -501,5 +720,104 @@ mod tests {
         doc.resize(8, 8, WHITE);
         assert_eq!(doc.layers[1].canvas.get(7, 7), Some(0)); // transparent fill
         assert_eq!(doc.layers[0].canvas.get(7, 7), Some(WHITE));
+    }
+
+    #[test]
+    fn extended_blend_modes_pixel_math() {
+        // Opaque src over opaque dst: result channel = mode formula.
+        let dst = 0xff64_c832; // 100,200,50
+        let src = 0xffc8_6496; // 200,100,150
+        let ch = |px: u32, sh: u32| (px >> sh) & 0xff;
+        let d = blend_layer_pixel(dst, src, 1.0, BlendMode::Darken);
+        assert_eq!((ch(d, 16), ch(d, 8), ch(d, 0)), (100, 100, 50));
+        let l = blend_layer_pixel(dst, src, 1.0, BlendMode::Lighten);
+        assert_eq!((ch(l, 16), ch(l, 8), ch(l, 0)), (200, 200, 150));
+        let df = blend_layer_pixel(dst, src, 1.0, BlendMode::Difference);
+        assert_eq!((ch(df, 16), ch(df, 8), ch(df, 0)), (100, 100, 100));
+        // Dodge with white src saturates; burn with black src blacks out.
+        assert_eq!(
+            blend_layer_pixel(dst, WHITE, 1.0, BlendMode::ColorDodge),
+            WHITE
+        );
+        assert_eq!(
+            blend_layer_pixel(dst, 0xff00_0000, 1.0, BlendMode::ColorBurn),
+            0xff00_0000
+        );
+        // Hard light with mid-gray src is ~identity; soft light too.
+        let gray = 0xff80_8080;
+        for mode in [BlendMode::HardLight, BlendMode::SoftLight] {
+            let out = blend_layer_pixel(dst, gray, 1.0, mode);
+            for sh in [16, 8, 0] {
+                assert!(ch(out, sh).abs_diff(ch(dst, sh)) <= 2, "{mode:?} {out:#x}");
+            }
+        }
+        // Exclusion with black src is identity.
+        assert_eq!(
+            blend_layer_pixel(dst, 0xff00_0000, 1.0, BlendMode::Exclusion),
+            dst
+        );
+        // Cycle visits every mode exactly once and returns to start.
+        let mut m = BlendMode::Normal;
+        for _ in 0..BlendMode::ALL.len() {
+            m = m.next();
+        }
+        assert_eq!(m, BlendMode::Normal);
+    }
+
+    #[test]
+    fn layer_mask_hides_reveals_and_bakes() {
+        let mut doc = Document::new(4, 4, WHITE);
+        doc.add_layer();
+        doc.active_canvas_mut().clear(RED);
+        doc.active_layer_mut().add_mask(0); // hide all
+        assert_eq!(doc.flatten().get(1, 1), Some(WHITE));
+        // Paint a reveal stamp in the middle.
+        let touched = doc
+            .active_layer_mut()
+            .paint_mask_stamp(2.0, 2.0, 1.5, 255, 1.0);
+        assert!(touched > 0);
+        let flat = doc.flatten();
+        assert_eq!(flat.get(0, 0), Some(WHITE)); // corner still hidden
+        let mid = flat.get(2, 2).unwrap();
+        assert!(
+            (mid >> 16) & 0xff > 200 && (mid >> 8) & 0xff < 80,
+            "{mid:#x}"
+        );
+        // Invert flips hidden/revealed.
+        assert!(doc.active_layer_mut().invert_mask());
+        assert_eq!(doc.flatten().get(0, 0), Some(RED));
+        // Bake: mask becomes alpha, mask dropped, composite unchanged.
+        let before = doc.flatten().pixels.clone();
+        assert!(doc.apply_active_mask());
+        assert!(!doc.active_layer().has_mask());
+        assert_eq!(doc.flatten().pixels, before);
+        assert!(!doc.apply_active_mask()); // nothing left to bake
+    }
+
+    #[test]
+    fn mask_survives_transforms_and_merge() {
+        let mut doc = Document::new(4, 2, WHITE);
+        doc.add_layer();
+        doc.active_canvas_mut().clear(RED);
+        doc.active_layer_mut().add_mask(255);
+        doc.active_layer_mut().mask.as_mut().unwrap()[0] = 0; // hide (0,0)
+        doc.flip_horizontal();
+        assert_eq!(doc.active_layer().mask_at(3, 0), 0);
+        assert_eq!(doc.active_layer().mask_at(0, 0), 255);
+        doc.rotate_90_cw();
+        assert_eq!((doc.width, doc.height), (2, 4));
+        assert!(doc.active_layer().has_mask());
+        doc.resize(6, 6, WHITE);
+        assert!(doc.active_layer().has_mask());
+        assert_eq!(doc.active_layer().mask_at(5, 5), 255); // new area revealed
+                                                           // Merge honours the mask: hidden pixel stays background.
+        let mut doc2 = Document::new(2, 1, WHITE);
+        doc2.add_layer();
+        doc2.active_canvas_mut().clear(RED);
+        doc2.active_layer_mut().add_mask(255);
+        doc2.active_layer_mut().mask.as_mut().unwrap()[0] = 0;
+        assert!(doc2.merge_down());
+        assert_eq!(doc2.flatten().get(0, 0), Some(WHITE));
+        assert_eq!(doc2.flatten().get(1, 0), Some(RED));
     }
 }
