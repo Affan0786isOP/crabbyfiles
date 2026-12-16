@@ -6,12 +6,14 @@
 //! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
 //! BYMONTHDAY/BYMONTH), EXDATE / RDATE (multi-value), and `VALARM`
 //! with ACTION + relative (`TRIGGER:-PT15M`, `RELATED=END`) or
-//! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER. An absolute
-//! trigger is converted to the model's start-relative
-//! `minutes_before` (negative when it fires after the start, which
-//! the model and reminder engine already support); export always
-//! writes the equivalent relative TRIGGER, so absolute imports
-//! round-trip. Line unfolding and text escaping
+//! absolute (`TRIGGER;VALUE=DATE-TIME:...Z`) TRIGGER. A relative
+//! trigger repeats with every occurrence of a recurring event; an
+//! absolute trigger names one instant and fires exactly once at
+//! that instant (RFC 5545 §3.8.6.3), so it is modelled as such
+//! ([`crate::model::ReminderTrigger::Absolute`]) and export writes
+//! it back as `VALUE=DATE-TIME` in its imported form (UTC `Z`,
+//! `TZID=`, or floating), seconds included. Line unfolding and
+//! text escaping
 //! follow the RFC. Unknown properties/components are skipped, not
 //! fatal; malformed known values produce an error naming the line.
 //!
@@ -26,8 +28,8 @@
 
 use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
 use crate::model::{
-    Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule, Reminder,
-    ReminderAction, WeekdayRule,
+    absolute_trigger_wall, Calendar, CalendarStore, Event, EventStatus, Frequency, RecurrenceRule,
+    Reminder, ReminderAction, ReminderTrigger, WeekdayRule,
 };
 use std::fmt;
 
@@ -644,43 +646,44 @@ fn build_event(
             .find(|p| p.name == "ACTION")
             .map(|p| ReminderAction::from_ics_name(&p.value))
             .unwrap_or(ReminderAction::Display);
+        if alarm.iter().any(|p| p.name == "REPEAT") {
+            // VALARM REPEAT/DURATION (repeated firings) is not
+            // modelled; the alarm fires once. Say so, never
+            // silently under-fire.
+            warnings.push("VALARM REPEAT is not supported; reminder fires once".to_string());
+        }
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
-            if let Some(minutes_before) = trigger_minutes_before(trigger, &event, warnings) {
-                event.reminders.push(Reminder {
-                    minutes_before,
-                    action,
-                });
+            if let Some(trigger) = parse_trigger(trigger, &event, warnings) {
+                event.reminders.push(Reminder { trigger, action });
             }
         }
     }
     Ok(event)
 }
 
-/// Resolve one VALARM `TRIGGER` to start-relative `minutes_before`
-/// (positive fires before the start, 0 at the start, negative after
-/// it). Relative durations keep their historical conversion.
-/// Absolute date-times (`VALUE=DATE-TIME`, or a bare date-time value
-/// from producers that omit the parameter) are differenced against
-/// the event start in a common frame:
+/// Resolve one VALARM `TRIGGER` to a model [`ReminderTrigger`].
 ///
-/// - a `Z` (UTC) or resolvable-`TZID` trigger is converted to a UTC
-///   instant and compared with the start's UTC instant — impossible
-///   when DTSTART is floating or in an unresolved zone, in which
-///   case the reminder is skipped with a warning rather than
-///   guessed;
-/// - a floating trigger (no `Z`, no `TZID`) is read as wall time in
-///   the event's own zone, and an unresolved-`TZID` trigger naming
-///   the event's zone is differenced wall-to-wall (exact, since
-///   both share the unknown offset).
-///
-/// The model is minute-granular, so a sub-minute remainder rounds
-/// to the nearest minute with a warning. Malformed values warn and
-/// skip, never abort the import.
-fn trigger_minutes_before(
+/// Relative durations keep their historical conversion to
+/// start-relative minutes (`RELATED=END` converts through the
+/// event duration). Absolute date-times (`VALUE=DATE-TIME`, or a
+/// bare date-time value from producers that omit the parameter)
+/// are preserved as the single instant they name — wall time plus
+/// its zone (UTC for `Z`, the `TZID=` zone, floating otherwise),
+/// seconds included — *not* differenced into a per-occurrence
+/// offset, so a recurring event does not repeat the alarm at the
+/// first occurrence's offset. An absolute instant that cannot be
+/// related to the event's frame (a UTC/resolvable-`TZID` instant
+/// against a floating or unresolved-zone DTSTART, or an unresolved
+/// trigger zone differing from the event zone) is skipped with a
+/// warning rather than guessed; a floating trigger is read as wall
+/// time in the event's zone, and an unresolved-`TZID` trigger
+/// naming the event's zone shares its frame exactly. Malformed
+/// values warn and skip, never abort the import.
+fn parse_trigger(
     trigger: &Prop,
     event: &Event,
     warnings: &mut Vec<String>,
-) -> Option<i64> {
+) -> Option<ReminderTrigger> {
     let value_kind = trigger.param("VALUE").map(|v| v.to_ascii_uppercase());
     match value_kind.as_deref() {
         None | Some("DURATION") | Some("DATE-TIME") => {}
@@ -701,7 +704,7 @@ fn trigger_minutes_before(
                 .param("RELATED")
                 .map(|v| v.eq_ignore_ascii_case("END"))
                 .unwrap_or(false);
-            return Some(if related_end {
+            let minutes_before = if related_end {
                 // Fire time = end + secs = start + duration + secs,
                 // so minutes_before = -(duration + secs) / 60.
                 // (TRIGGER;RELATED=END:-PT15M on a 1h event fires
@@ -709,7 +712,8 @@ fn trigger_minutes_before(
                 -(event.duration_seconds() + secs) / 60
             } else {
                 -secs / 60
-            });
+            };
+            return Some(ReminderTrigger::Relative { minutes_before });
         }
         if value_kind.as_deref() == Some("DURATION") {
             warnings.push(format!(
@@ -719,7 +723,7 @@ fn trigger_minutes_before(
             return None;
         }
     }
-    // Absolute date-time trigger.
+    // Absolute date-time trigger: one instant, preserved as-is.
     let Some((wall, date_only, is_utc)) = parse_ics_datetime(&trigger.value) else {
         warnings.push(format!(
             "line {}: unparseable TRIGGER {:?}; reminder skipped",
@@ -740,54 +744,34 @@ fn trigger_minutes_before(
             trigger.line
         ));
     }
-    // `None` = trigger wall time is already in the event's frame.
-    let trigger_utc: Option<DateTime> = if is_utc {
-        Some(wall)
+    let timezone = if is_utc {
+        TimeZone::utc()
     } else if let Some(tzid) = trigger.param("TZID") {
-        let zone = TimeZone::named(tzid);
-        match zone.resolve_wall(wall) {
-            Some(resolved) => Some(resolved.utc()),
-            None if zone.id == event.timezone.id => None,
-            None => {
-                warnings.push(format!(
-                    "line {}: absolute TRIGGER timezone {tzid:?} is unresolved and differs from the event zone {:?}; reminder skipped",
-                    trigger.line, event.timezone.id
-                ));
-                return None;
-            }
+        TimeZone::named(tzid)
+    } else {
+        TimeZone::floating()
+    };
+    if absolute_trigger_wall(wall, &timezone, &event.timezone).is_none() {
+        if timezone.kind == TzKind::NamedUnresolved {
+            warnings.push(format!(
+                "line {}: absolute TRIGGER timezone {:?} is unresolved and differs from the event zone {:?}; reminder skipped",
+                trigger.line, timezone.id, event.timezone.id
+            ));
+        } else {
+            warnings.push(format!(
+                "line {}: absolute TRIGGER cannot be related to a DTSTART in {} zone {:?}; reminder skipped",
+                trigger.line,
+                if event.timezone.kind == TzKind::Floating {
+                    "floating"
+                } else {
+                    "unresolved"
+                },
+                event.timezone.id
+            ));
         }
-    } else {
-        None // floating: wall time in the event's zone
-    };
-    let diff_secs = match trigger_utc {
-        None => wall.seconds_until(event.start),
-        Some(trigger_utc) => match event.timezone.resolve_wall(event.start) {
-            Some(start) => trigger_utc.seconds_until(start.utc()),
-            None => {
-                warnings.push(format!(
-                    "line {}: absolute TRIGGER cannot be related to a DTSTART in {} zone {:?}; reminder skipped",
-                    trigger.line,
-                    if event.timezone.kind == TzKind::Floating {
-                        "floating"
-                    } else {
-                        "unresolved"
-                    },
-                    event.timezone.id
-                ));
-                return None;
-            }
-        },
-    };
-    if diff_secs % 60 != 0 {
-        warnings.push(format!(
-            "line {}: absolute TRIGGER is not a whole number of minutes from the event start; rounded to the nearest minute",
-            trigger.line
-        ));
-        // Round half away from zero (truncating division).
-        Some((diff_secs + if diff_secs >= 0 { 30 } else { -30 }) / 60)
-    } else {
-        Some(diff_secs / 60)
+        return None;
     }
+    Some(ReminderTrigger::Absolute { at: wall, timezone })
 }
 
 /// Fold a content line to <= 75 octets per RFC 5545, never splitting
@@ -835,15 +819,49 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
             TzKind::Utc => format!("{name}:{}", format_ics_datetime(wall, true)),
             TzKind::Floating => format!("{name}:{}", format_ics_datetime(wall, false)),
             TzKind::FixedOffset | TzKind::NamedResolved | TzKind::NamedUnresolved => {
-                // Param values containing ':' (UTC+05:30) must be quoted.
-                let tzid = if event.timezone.id.contains([':', ';', ',']) {
-                    format!("\"{}\"", event.timezone.id)
-                } else {
-                    event.timezone.id.clone()
-                };
-                format!("{name};TZID={tzid}:{}", format_ics_datetime(wall, false))
+                format!(
+                    "{name};TZID={}:{}",
+                    quoted_tzid(&event.timezone.id),
+                    format_ics_datetime(wall, false)
+                )
             }
         }
+    }
+}
+
+/// Param values containing ':' (UTC+05:30) must be quoted.
+fn quoted_tzid(id: &str) -> String {
+    if id.contains([':', ';', ',']) {
+        format!("\"{id}\"")
+    } else {
+        id.to_string()
+    }
+}
+
+/// `TRIGGER` property for one reminder. Relative triggers export
+/// as durations; absolute triggers export as `VALUE=DATE-TIME` in
+/// their stored form (UTC `Z`, `TZID=`, or floating), so an
+/// imported absolute alarm round-trips as the same single instant
+/// instead of becoming a per-occurrence offset.
+fn trigger_prop(reminder: &Reminder) -> String {
+    match &reminder.trigger {
+        ReminderTrigger::Relative { minutes_before } => {
+            format!("TRIGGER:{}", format_ics_duration(-minutes_before * 60))
+        }
+        ReminderTrigger::Absolute { at, timezone } => match timezone.kind {
+            TzKind::Utc => format!("TRIGGER;VALUE=DATE-TIME:{}", format_ics_datetime(*at, true)),
+            TzKind::Floating => format!(
+                "TRIGGER;VALUE=DATE-TIME:{}",
+                format_ics_datetime(*at, false)
+            ),
+            TzKind::FixedOffset | TzKind::NamedResolved | TzKind::NamedUnresolved => {
+                format!(
+                    "TRIGGER;VALUE=DATE-TIME;TZID={}:{}",
+                    quoted_tzid(&timezone.id),
+                    format_ics_datetime(*at, false)
+                )
+            }
+        },
     }
 }
 
@@ -992,18 +1010,9 @@ fn write_ics_method(
             }
         }
         for reminder in &event.reminders {
-            // Reminders always export as relative TRIGGERs; an
-            // imported absolute trigger round-trips as the
-            // equivalent start-relative duration.
             push_prop(&mut out, "BEGIN:VALARM".into());
             push_prop(&mut out, format!("ACTION:{}", reminder.action.ics_name()));
-            push_prop(
-                &mut out,
-                format!(
-                    "TRIGGER:{}",
-                    format_ics_duration(-reminder.minutes_before * 60)
-                ),
-            );
+            push_prop(&mut out, trigger_prop(reminder));
             push_prop(
                 &mut out,
                 format!("DESCRIPTION:{}", escape_text(&event.title)),
@@ -1191,41 +1200,50 @@ END:VCALENDAR\r\n";
             "DTEND:20261216T100000Z",
             "TRIGGER;RELATED=END:-PT15M",
         );
-        assert_eq!(imp.events[0].reminders[0].minutes_before, -45);
+        assert_eq!(imp.events[0].reminders[0].minutes_before(), Some(-45));
         // RELATED=END:PT30M fires 30 min after the end: -90.
         let imp = import_trigger(
             "DTSTART:20261216T090000Z",
             "DTEND:20261216T100000Z",
             "TRIGGER;RELATED=END:PT30M",
         );
-        assert_eq!(imp.events[0].reminders[0].minutes_before, -90);
+        assert_eq!(imp.events[0].reminders[0].minutes_before(), Some(-90));
+    }
+
+    fn utc_at(h: u32, m: u32) -> Reminder {
+        Reminder::display_at(DateTime::at(d(2026, 12, 16), h, m), TimeZone::utc())
     }
 
     #[test]
     fn absolute_trigger_before_at_and_after_start() {
         let start = "DTSTART:20261216T150000Z";
         let end = "DTEND:20261216T160000Z";
-        // 30 minutes before.
+        // 30 minutes before: stored as the instant it names, not
+        // as a start-relative offset.
         let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T143000Z");
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert_eq!(imp.events[0].reminders, vec![utc_at(14, 30)]);
+        assert!(imp.events[0].reminders[0].is_absolute());
+        assert_eq!(imp.events[0].reminders[0].minutes_before(), None);
         assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
         // Exactly at start.
         let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T150000Z");
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(0)]);
-        assert_eq!(imp.events[0].reminders[0].label(), "At start");
-        // After start: negative minutes_before, which the model,
-        // label and reminder engine already support.
+        assert_eq!(imp.events[0].reminders, vec![utc_at(15, 0)]);
+        // After start: still the same single instant; the label
+        // names it instead of phrasing a relative offset.
         let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T153000Z");
-        let reminder = imp.events[0].reminders[0];
-        assert_eq!(reminder, Reminder::display(-30));
-        assert_eq!(reminder.label(), "30 minutes after start");
+        let reminder = imp.events[0].reminders[0].clone();
+        assert_eq!(reminder, utc_at(15, 30));
+        assert_eq!(reminder.label(), "At Wed 16 Dec 2026 3:30 PM UTC");
         assert_eq!(
-            reminder.trigger_for(imp.events[0].start).iso(),
+            reminder
+                .trigger_for(imp.events[0].start, &imp.events[0].timezone)
+                .unwrap()
+                .iso(),
             "2026-12-16 15:30"
         );
         // Bare date-time value (no VALUE parameter) also works.
         let imp = import_trigger(start, end, "TRIGGER:20261216T140000Z");
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(60)]);
+        assert_eq!(imp.events[0].reminders, vec![utc_at(14, 0)]);
         // Relative triggers are unchanged.
         let imp = import_trigger(start, end, "TRIGGER:-PT15M");
         assert_eq!(imp.events[0].reminders, vec![Reminder::display(15)]);
@@ -1234,40 +1252,78 @@ END:VCALENDAR\r\n";
     #[test]
     fn absolute_trigger_across_zones() {
         // New York in December is EST (UTC-5): 10:00 local = 15:00Z.
+        // Every form below names 09:30 New York wall time; the
+        // stored form is preserved and the firing wall time in the
+        // event frame is 09:30.
         let start = "DTSTART;TZID=America/New_York:20261216T100000";
         let end = "DTEND;TZID=America/New_York:20261216T110000";
+        let firing_wall = |imp: &IcsImport| {
+            imp.events[0].reminders[0]
+                .trigger_for(imp.events[0].start, &imp.events[0].timezone)
+                .unwrap()
+                .iso()
+        };
         // UTC trigger against a zoned start.
         let imp = import_trigger(start, end, "TRIGGER;VALUE=DATE-TIME:20261216T143000Z");
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert_eq!(imp.events[0].reminders, vec![utc_at(14, 30)]);
+        assert_eq!(firing_wall(&imp), "2026-12-16 09:30");
         // TZID trigger in the event's own zone.
         let imp = import_trigger(
             start,
             end,
             "TRIGGER;VALUE=DATE-TIME;TZID=America/New_York:20261216T093000",
         );
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display_at(
+                DateTime::at(d(2026, 12, 16), 9, 30),
+                TimeZone::named("America/New_York")
+            )]
+        );
+        assert_eq!(firing_wall(&imp), "2026-12-16 09:30");
         // Fixed-offset TZID trigger: 20:00 at UTC+05:30 = 14:30Z.
         let imp = import_trigger(
             "DTSTART:20261216T150000Z",
             "DTEND:20261216T160000Z",
             "TRIGGER;VALUE=DATE-TIME;TZID=\"UTC+05:30\":20261216T200000",
         );
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display_at(
+                DateTime::at(d(2026, 12, 16), 20, 0),
+                TimeZone::fixed(330)
+            )]
+        );
+        assert_eq!(firing_wall(&imp), "2026-12-16 14:30");
         // Floating trigger is wall time in the event's zone.
         let imp = import_trigger(
             "DTSTART:20261216T090000",
             "DTEND:20261216T100000",
             "TRIGGER;VALUE=DATE-TIME:20261216T084500",
         );
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(15)]);
-        // Unresolved zone shared by DTSTART and TRIGGER: exact
-        // wall-to-wall difference.
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display_at(
+                DateTime::at(d(2026, 12, 16), 8, 45),
+                TimeZone::floating()
+            )]
+        );
+        assert_eq!(firing_wall(&imp), "2026-12-16 08:45");
+        // Unresolved zone shared by DTSTART and TRIGGER: same
+        // frame, exact wall time.
         let imp = import_trigger(
             "DTSTART;TZID=Custom/Zone:20261216T090000",
             "DTEND;TZID=Custom/Zone:20261216T100000",
             "TRIGGER;VALUE=DATE-TIME;TZID=Custom/Zone:20261216T083000",
         );
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display_at(
+                DateTime::at(d(2026, 12, 16), 8, 30),
+                TimeZone::named("Custom/Zone")
+            )]
+        );
+        assert_eq!(firing_wall(&imp), "2026-12-16 08:30");
     }
 
     #[test]
@@ -1315,37 +1371,131 @@ END:VCALENDAR\r\n";
                 imp.warnings
             );
         }
-        // Sub-minute remainder rounds to the nearest minute, warned.
+        // Seconds are preserved exactly now (no minute rounding):
+        // 14:29:40Z stays 14:29:40Z, with no warning.
         let imp = import_trigger(
             "DTSTART:20261216T150000Z",
             "DTEND:20261216T160000Z",
             "TRIGGER;VALUE=DATE-TIME:20261216T142940Z",
         );
-        assert_eq!(imp.events[0].reminders, vec![Reminder::display(30)]);
-        assert!(
-            imp.warnings.iter().any(|w| w.contains("rounded")),
-            "{:?}",
-            imp.warnings
+        assert_eq!(
+            imp.events[0].reminders,
+            vec![Reminder::display_at(
+                DateTime::at(d(2026, 12, 16), 14, 29).add_seconds(40),
+                TimeZone::utc()
+            )]
         );
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     }
 
     #[test]
-    fn absolute_trigger_exports_as_equivalent_relative() {
+    fn absolute_trigger_exports_as_value_date_time_round_trip() {
+        // Each imported form exports back in the same form and
+        // re-imports to the identical reminder.
+        for (dtstart, dtend, trigger) in [
+            (
+                "DTSTART:20261216T150000Z",
+                "DTEND:20261216T160000Z",
+                "TRIGGER;VALUE=DATE-TIME:20261216T153000Z",
+            ),
+            (
+                "DTSTART;TZID=America/New_York:20261216T100000",
+                "DTEND;TZID=America/New_York:20261216T110000",
+                "TRIGGER;VALUE=DATE-TIME;TZID=America/New_York:20261216T093000",
+            ),
+            (
+                "DTSTART:20261216T150000Z",
+                "DTEND:20261216T160000Z",
+                "TRIGGER;VALUE=DATE-TIME;TZID=\"UTC+05:30\":20261216T200000",
+            ),
+            (
+                "DTSTART:20261216T090000",
+                "DTEND:20261216T100000",
+                "TRIGGER;VALUE=DATE-TIME:20261216T084500",
+            ),
+            (
+                "DTSTART;TZID=Custom/Zone:20261216T090000",
+                "DTEND;TZID=Custom/Zone:20261216T100000",
+                "TRIGGER;VALUE=DATE-TIME;TZID=Custom/Zone:20261216T083000",
+            ),
+        ] {
+            let imp = import_trigger(dtstart, dtend, trigger);
+            let text = write_ics(
+                &imp.calendar,
+                &imp.events,
+                DateTime::at(d(2026, 12, 15), 12, 0),
+            );
+            assert!(text.contains(trigger), "{trigger} not in:\n{text}");
+            let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+            assert_eq!(
+                imp2.events[0].reminders, imp.events[0].reminders,
+                "{trigger}"
+            );
+        }
+        // Relative triggers still export as durations.
         let imp = import_trigger(
             "DTSTART:20261216T150000Z",
             "DTEND:20261216T160000Z",
-            "TRIGGER;VALUE=DATE-TIME:20261216T153000Z",
+            "TRIGGER:-PT15M",
         );
         let text = write_ics(
             &imp.calendar,
             &imp.events,
             DateTime::at(d(2026, 12, 15), 12, 0),
         );
-        // After-start absolute trigger exports as a positive
-        // relative duration and re-imports identically.
-        assert!(text.contains("TRIGGER:PT30M"), "{text}");
+        assert!(text.contains("TRIGGER:-PT15M"), "{text}");
+        assert!(!text.contains("VALUE=DATE-TIME"), "{text}");
+    }
+
+    #[test]
+    fn absolute_trigger_on_recurring_event_fires_once() {
+        // Weekly standup, 4 occurrences, with one absolute alarm
+        // (30 min before the first occurrence) and one relative
+        // alarm (10 min before every occurrence). The absolute
+        // alarm must fire once at its instant, not repeat at the
+        // first occurrence's offset on later weeks.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:weekly-1\n\
+                   DTSTART:20261214T150000Z\nDTEND:20261214T160000Z\n\
+                   SUMMARY:Weekly standup\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\n\
+                   TRIGGER;VALUE=DATE-TIME:20261214T143000Z\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT10M\nEND:VALARM\n\
+                   END:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp.events[0].reminders.len(), 2);
+        let mut store = CalendarStore::new();
+        store.add_calendar(imp.calendar.clone());
+        for event in &imp.events {
+            store.add_event(event.clone());
+        }
+        let due = store.reminders_between(
+            DateTime::at(d(2026, 12, 1), 0, 0),
+            DateTime::at(d(2027, 2, 1), 0, 0),
+        );
+        let absolute: Vec<_> = due.iter().filter(|r| r.absolute).collect();
+        let relative: Vec<_> = due.iter().filter(|r| !r.absolute).collect();
+        assert_eq!(absolute.len(), 1, "{due:?}");
+        assert_eq!(absolute[0].trigger.iso(), "2026-12-14 14:30");
+        assert_eq!(absolute[0].occurrence_start.iso(), "2026-12-14 15:00");
+        assert_eq!(relative.len(), 4, "{due:?}");
+        assert_eq!(relative[0].trigger.iso(), "2026-12-14 14:50");
+        assert_eq!(relative[3].trigger.iso(), "2027-01-04 14:50");
+        // Export keeps RRULE + the absolute form; re-import fires
+        // the same single absolute alarm.
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(text.contains("RRULE:FREQ=WEEKLY;COUNT=4"), "{text}");
+        assert!(
+            text.contains("TRIGGER;VALUE=DATE-TIME:20261214T143000Z"),
+            "{text}"
+        );
+        assert!(text.contains("TRIGGER:-PT10M"), "{text}");
         let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
-        assert_eq!(imp2.events[0].reminders, vec![Reminder::display(-30)]);
+        assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+        assert_eq!(imp2.events[0].recurrence, imp.events[0].recurrence);
     }
 
     #[test]

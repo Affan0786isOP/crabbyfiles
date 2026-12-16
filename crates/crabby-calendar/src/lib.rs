@@ -55,7 +55,7 @@ pub use ics::{
 };
 pub use model::{
     Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
-    ReminderAction, ReminderDue, WeekdayRule,
+    ReminderAction, ReminderDue, ReminderTrigger, WeekdayRule,
 };
 pub use persist::{
     app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,

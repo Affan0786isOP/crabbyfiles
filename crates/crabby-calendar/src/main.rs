@@ -322,7 +322,10 @@ impl App {
             start_minute: event.start.time.minute,
             duration_minutes: (event.duration_seconds() / 60).max(15),
             calendar_idx,
-            reminder_minutes: event.reminders.first().map(|r| r.minutes_before),
+            // The form edits one relative reminder; absolute
+            // (single-instant) reminders are shown in the detail
+            // view and preserved untouched on save.
+            reminder_minutes: event.reminders.iter().find_map(|r| r.minutes_before()),
             editing_id: Some(event.id.clone()),
         }));
     }
@@ -651,9 +654,20 @@ impl App {
             event.calendar_id = calendar_id;
             event.start = start;
             event.end = start.add_minutes(duration);
-            event.reminders = reminder
-                .map(|m| vec![Reminder::display(m)])
-                .unwrap_or_default();
+            // Replace the relative reminder from the form, but
+            // keep absolute reminders: the form cannot represent
+            // them and silently dropping an imported one-shot
+            // alarm on any edit would lose it.
+            let mut reminders: Vec<Reminder> = event
+                .reminders
+                .iter()
+                .filter(|r| r.is_absolute())
+                .cloned()
+                .collect();
+            if let Some(m) = reminder {
+                reminders.push(Reminder::display(m));
+            }
+            event.reminders = reminders;
             self.store.add_event(event)
         } else {
             self.next_id += 1;
@@ -1483,10 +1497,10 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 13.0,
                 fg,
             );
-            // Reminder::label covers after-start reminders
-            // (negative minutes_before, e.g. from an absolute ICS
-            // TRIGGER) as "30 minutes after start".
-            let lead = Reminder::display(r.minutes_before).label().to_lowercase();
+            // ReminderDue::label phrases absolute firings as
+            // "once, at ..." so the list never implies they
+            // repeat with the series.
+            let lead = r.label().to_lowercase();
             let when = format!(
                 "{} {} · {} · {}",
                 r.trigger.date.weekday().short(),
@@ -3367,7 +3381,7 @@ fn print_once(app: &App) {
                 r.trigger.date.iso(),
                 r.trigger.time.hhmm(),
                 r.title,
-                Reminder::display(r.minutes_before).label()
+                r.label()
             );
         }
     }
