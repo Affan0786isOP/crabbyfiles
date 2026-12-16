@@ -155,9 +155,11 @@ impl App {
             return;
         }
         let now = self.now();
-        // Local minute-of-day for quiet hours (UTC-based until
-        // the suite shares an offset helper; labelled in UI).
-        self.center.minute_of_day = ((now.rem_euclid(86_400)) / 60) as u16;
+        // Weekday + minute-of-day for quiet hours/schedules.
+        // Offset 0 (UTC) until the suite shares a local-offset
+        // helper; labelled in UI. set_clock_from_unix takes
+        // the real offset once one exists.
+        self.center.set_clock_from_unix(now, 0);
         let expired = self.center.expire_due(now);
         let woken = self.center.wake_due(now);
         if expired > 0 || !woken.is_empty() {
