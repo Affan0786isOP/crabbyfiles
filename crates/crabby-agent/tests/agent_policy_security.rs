@@ -99,7 +99,7 @@ fn zero_grant_session_sees_no_catalog_no_audit_no_tools() {
     let _undo = add_alarm(&mut host, &alice, "Alice alarm", 1_000);
 
     let nobody = session(&mut host, "nobody", &[]);
-    // bus.actions: empty, not the 310-action catalog.
+    // bus.actions: empty, not the 311-action catalog.
     let actions = completed(&mut host, &nobody, "bus.actions", Json::obj(vec![]), 1_010);
     assert_eq!(
         actions.get("actions").unwrap().as_arr().unwrap().len(),

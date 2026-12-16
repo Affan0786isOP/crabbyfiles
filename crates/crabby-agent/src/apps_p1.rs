@@ -3102,6 +3102,7 @@ impl SemanticApp for ArchiveApp {
             self.catalog(),
             &[
                 verb("list", false, &[("query", "string", false)]),
+                verb("probe", false, &[]),
                 verb("test_integrity", false, &[]),
                 verb("read_entry", false, &[("index", "integer", true)]),
                 destructive(
@@ -3168,6 +3169,20 @@ impl SemanticApp for ArchiveApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("entries", Json::Arr(items))]))
+            }
+            "probe" => {
+                let probe = self.api.probe().map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(probe.notable_summary())),
+                    (
+                        "needs_other_volumes",
+                        Json::Bool(probe.needs_other_volumes()),
+                    ),
+                    (
+                        "warnings",
+                        Json::Arr(probe.warnings.iter().map(Json::s).collect()),
+                    ),
+                ]))
             }
             "test_integrity" => {
                 let report = self.api.test_integrity().map_err(classify)?;

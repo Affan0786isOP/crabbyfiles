@@ -230,8 +230,8 @@ fn every_facade_action_registered_exactly_once() {
     }
     let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
     assert_eq!(actual, expected);
-    // 91 catalog verbs + 3 extras.
-    assert_eq!(actual.len(), 94);
+    // 92 catalog verbs + 3 extras (incl. archive.probe).
+    assert_eq!(actual.len(), 95);
 }
 
 #[test]

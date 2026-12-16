@@ -34,11 +34,11 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
   actions `bus.actions`, `bus.audit`, `bus.session`,
-  `bus.undo` (**310 total**:
+  `bus.undo` (**311 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
-  17, P1 apps 97, shell/settings/system-tools/shell-adjacent
-  99, auth 5, login 6, lock 7, bus 4 — 268 available, 42
+  17, P1 apps 98, shell/settings/system-tools/shell-adjacent
+  99, auth 5, login 6, lock 7, bus 4 — 269 available, 42
   unavailable including the never-grantable credential/unlock/
   sign-in verbs; verified by `facade-audit`, see below).
   MCP `tools/list` and `bus.actions` show only actions granted
