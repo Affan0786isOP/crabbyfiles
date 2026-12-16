@@ -302,3 +302,575 @@ mod tests {
         assert_eq!(&png[12..16], b"IHDR");
     }
 }
+
+// ---------------------------------------------------------------
+// Audit viewer + policy simulator view models.
+//
+// Same rule as the approval window: agent-influenced text
+// (actor, action, detail) is sanitized for display, and demo
+// data is labelled demo. Filtering/search/timeline reuse the
+// pure `crabby_agent::audit_export` logic so the GUI, CLI
+// export, and tests agree on what a filter means.
+// ---------------------------------------------------------------
+
+use crabby_agent::bus::{ActionDescriptor, AuditEntry, AuditOutcome};
+use crabby_agent::{summarize, timeline, AuditFilter, AuditSummary, TimelineBucket};
+
+/// Outcome filter chips in the audit viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeFilter {
+    All,
+    Completed,
+    Denied,
+    DryRun,
+    Failed,
+    Approved,
+}
+
+impl OutcomeFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            OutcomeFilter::All => "All",
+            OutcomeFilter::Completed => "Completed",
+            OutcomeFilter::Denied => "Denied",
+            OutcomeFilter::DryRun => "Dry-run",
+            OutcomeFilter::Failed => "Failed",
+            OutcomeFilter::Approved => "Approved",
+        }
+    }
+    pub fn outcome(self) -> Option<AuditOutcome> {
+        match self {
+            OutcomeFilter::All => None,
+            OutcomeFilter::Completed => Some(AuditOutcome::Completed),
+            OutcomeFilter::Denied => Some(AuditOutcome::Denied),
+            OutcomeFilter::DryRun => Some(AuditOutcome::DryRun),
+            OutcomeFilter::Failed => Some(AuditOutcome::Failed),
+            OutcomeFilter::Approved => Some(AuditOutcome::Approved),
+        }
+    }
+    pub const ALL: [OutcomeFilter; 6] = [
+        OutcomeFilter::All,
+        OutcomeFilter::Completed,
+        OutcomeFilter::Denied,
+        OutcomeFilter::DryRun,
+        OutcomeFilter::Failed,
+        OutcomeFilter::Approved,
+    ];
+}
+
+/// Audit viewer state: search text + outcome chip + selection.
+/// Pure data; the window owns rendering and input.
+#[derive(Clone, Debug, Default)]
+pub struct AuditViewState {
+    pub query: String,
+    pub outcome: OutcomeFilter,
+    pub selected: usize,
+    /// Newest first (the operator default) vs chronological.
+    pub newest_first: bool,
+}
+
+impl Default for OutcomeFilter {
+    fn default() -> Self {
+        OutcomeFilter::All
+    }
+}
+
+impl AuditViewState {
+    pub fn new() -> AuditViewState {
+        AuditViewState {
+            query: String::new(),
+            outcome: OutcomeFilter::All,
+            selected: 0,
+            newest_first: true,
+        }
+    }
+
+    pub fn filter(&self) -> AuditFilter {
+        AuditFilter {
+            query: self.query.clone(),
+            outcomes: self.outcome.outcome().into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Filtered rows in display order, sanitized for rendering.
+    pub fn rows(&self, entries: &[AuditEntry]) -> Vec<AuditRow> {
+        let filter = self.filter();
+        let mut rows: Vec<AuditRow> = entries
+            .iter()
+            .filter(|e| filter.matches(e))
+            .map(AuditRow::from_entry)
+            .collect();
+        if self.newest_first {
+            rows.reverse();
+        }
+        rows
+    }
+
+    pub fn summary(&self, entries: &[AuditEntry]) -> AuditSummary {
+        let filter = self.filter();
+        summarize(entries.iter().filter(|e| filter.matches(e)))
+    }
+
+    pub fn timeline(&self, entries: &[AuditEntry], max_buckets: usize) -> Vec<TimelineBucket> {
+        let filter = self.filter();
+        let selected: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
+        timeline(selected.into_iter(), max_buckets)
+    }
+
+    /// Keep selection inside the filtered row count.
+    pub fn clamp_selection(&mut self, row_count: usize) {
+        if row_count == 0 {
+            self.selected = 0;
+        } else if self.selected >= row_count {
+            self.selected = row_count - 1;
+        }
+    }
+}
+
+/// One audit row flattened + sanitized for rendering.
+#[derive(Clone, Debug)]
+pub struct AuditRow {
+    pub seq: u64,
+    pub unix_time: i64,
+    pub time_label: String,
+    pub actor: String,
+    pub action_id: String,
+    pub app: String,
+    pub outcome: AuditOutcome,
+    pub detail: String,
+    pub undo_id: Option<String>,
+    pub hash_short: Option<String>,
+}
+
+impl AuditRow {
+    pub fn from_entry(entry: &AuditEntry) -> AuditRow {
+        AuditRow {
+            seq: entry.seq,
+            unix_time: entry.unix_time,
+            time_label: format_unix_utc(entry.unix_time),
+            actor: sanitize_display(&entry.actor),
+            action_id: sanitize_display(&entry.action_id),
+            app: entry.action_id.split('.').next().unwrap_or("").to_string(),
+            outcome: entry.outcome,
+            detail: sanitize_display(&entry.detail),
+            undo_id: entry.undo_id.clone(),
+            hash_short: entry.hash.as_ref().map(|h| h.chars().take(12).collect()),
+        }
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` from a unix timestamp (civil-date
+/// conversion, no clock/timezone database: audit times are
+/// stored as unix seconds and shown in UTC, labelled as such).
+pub fn format_unix_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Short `HH:MM` UTC label for timeline buckets.
+pub fn format_hhmm_utc(unix: i64) -> String {
+    let secs = unix.rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+fn demo_entry(
+    seq: u64,
+    at: i64,
+    actor: &str,
+    action: &str,
+    outcome: AuditOutcome,
+    detail: &str,
+    undo: Option<&str>,
+) -> AuditEntry {
+    AuditEntry {
+        seq,
+        unix_time: at,
+        actor: actor.into(),
+        action_id: action.into(),
+        outcome,
+        detail: detail.into(),
+        undo_id: undo.map(str::to_string),
+        hash: Some(format!(
+            "{:016x}{:016x}{:016x}{:016x}",
+            seq.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            seq.wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
+            seq.wrapping_mul(0x1656_67b1_9e37_79f9),
+            seq.wrapping_mul(0x85eb_ca6b_c2b2_ae35)
+        )),
+    }
+}
+
+/// Clearly labelled seeded audit trail for `--demo` / `--render`
+/// screenshot QA: a realistic mix of completed, denied,
+/// dry-run, approved, and failed attempts across apps. Not
+/// connected to any host; exporting it exports demo data and
+/// the window says so.
+pub fn demo_audit_entries(now_unix: i64) -> Vec<AuditEntry> {
+    let t = now_unix - 3 * 3600;
+    vec![
+        demo_entry(
+            41,
+            t,
+            "agent",
+            "bus.actions",
+            AuditOutcome::Completed,
+            "312 actions",
+            None,
+        ),
+        demo_entry(
+            42,
+            t + 240,
+            "agent",
+            "files.list",
+            AuditOutcome::Completed,
+            "ok",
+            None,
+        ),
+        demo_entry(
+            43,
+            t + 610,
+            "agent",
+            "files.copy",
+            AuditOutcome::DryRun,
+            "Copy Documents/report.txt to Documents/report-copy.txt",
+            None,
+        ),
+        demo_entry(
+            44,
+            t + 655,
+            "agent",
+            "files.copy",
+            AuditOutcome::Approved,
+            "host approved confirmation for plan 9f2c41aa07b3",
+            None,
+        ),
+        demo_entry(
+            45,
+            t + 700,
+            "agent",
+            "files.copy",
+            AuditOutcome::Completed,
+            "copied; undo available",
+            Some("undo-7"),
+        ),
+        demo_entry(
+            46,
+            t + 1500,
+            "agent",
+            "terminal.run_argv",
+            AuditOutcome::Denied,
+            "permission_denied",
+            None,
+        ),
+        demo_entry(
+            47,
+            t + 2100,
+            "agent",
+            "notes.create_note",
+            AuditOutcome::DryRun,
+            "plan issued",
+            None,
+        ),
+        demo_entry(
+            48,
+            t + 2600,
+            "agent",
+            "browser.history",
+            AuditOutcome::Denied,
+            "browser.history is not granted to this session",
+            None,
+        ),
+        demo_entry(
+            49,
+            t + 3400,
+            "agent",
+            "calculator.evaluate",
+            AuditOutcome::Completed,
+            "ok",
+            None,
+        ),
+        demo_entry(
+            50,
+            t + 4200,
+            "agent",
+            "files.trash",
+            AuditOutcome::DryRun,
+            "Move Documents/old-draft.txt to trash",
+            None,
+        ),
+        demo_entry(
+            51,
+            t + 4700,
+            "agent",
+            "files.read_text",
+            AuditOutcome::Failed,
+            "not found: Documents/missing.txt",
+            None,
+        ),
+        demo_entry(
+            52,
+            t + 5600,
+            "agent",
+            "clock.add_alarm",
+            AuditOutcome::Completed,
+            "alarm added",
+            Some("undo-8"),
+        ),
+        demo_entry(
+            53,
+            t + 7200,
+            "agent",
+            "mail.search",
+            AuditOutcome::Denied,
+            "search (detail 38 chars)",
+            None,
+        ),
+        demo_entry(
+            54,
+            t + 8100,
+            "agent",
+            "notes.create_note",
+            AuditOutcome::Approved,
+            "host approved confirmation for plan 51bd08c2e77a",
+            None,
+        ),
+        demo_entry(
+            55,
+            t + 8600,
+            "agent",
+            "notes.create_note",
+            AuditOutcome::Completed,
+            "note created",
+            Some("undo-9"),
+        ),
+        demo_entry(
+            56,
+            t + 9800,
+            "agent",
+            "files.trash",
+            AuditOutcome::Denied,
+            "confirmation_denied",
+            None,
+        ),
+    ]
+}
+
+fn demo_descriptor(
+    id: &str,
+    description: &str,
+    mutates: bool,
+    requires_confirmation: bool,
+    available: bool,
+    sensitive: bool,
+    host_confirmation_only: bool,
+) -> ActionDescriptor {
+    let (app, name) = id.split_once('.').unwrap_or((id, ""));
+    ActionDescriptor {
+        id: id.into(),
+        app: app.into(),
+        name: name.into(),
+        description: description.into(),
+        mutates,
+        requires_confirmation,
+        available,
+        sensitive,
+        host_confirmation_only,
+        input_schema: Json::obj(vec![]),
+    }
+}
+
+/// Seeded descriptor set for the policy simulator in demo /
+/// render mode, covering each decision class: plain read,
+/// gated mutation, sensitive read, host-confirmation-only
+/// destructive verb, and an unavailable honest stub. In live
+/// mode the simulator uses the real registry descriptors.
+pub fn demo_descriptors() -> Vec<ActionDescriptor> {
+    vec![
+        demo_descriptor(
+            "files.list",
+            "List a granted directory",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "files.read_text",
+            "Read a text file, capped by policy",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "files.copy",
+            "Copy a file inside granted roots (undoable)",
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "files.trash",
+            "Move a file to trash (undoable)",
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "notes.create_note",
+            "Create a note in the live notes store",
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "clock.add_alarm",
+            "Add an alarm",
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "browser.history",
+            "Read browser history (sensitive)",
+            false,
+            false,
+            true,
+            true,
+            false,
+        ),
+        demo_descriptor(
+            "terminal.run_argv",
+            "Run a command in a terminal tab (host confirmation only)",
+            true,
+            true,
+            true,
+            false,
+            true,
+        ),
+        demo_descriptor(
+            "task_manager.kill_process",
+            "Kill a process (host confirmation only)",
+            true,
+            true,
+            true,
+            false,
+            true,
+        ),
+        demo_descriptor(
+            "terminal.send_input",
+            "Send input to a terminal (not available to agents)",
+            true,
+            true,
+            false,
+            false,
+            true,
+        ),
+        demo_descriptor(
+            "bus.audit",
+            "Recent audit entries (newest first)",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        demo_descriptor(
+            "bus.undo",
+            "Undo one earlier mutation by undo_id",
+            true,
+            true,
+            true,
+            false,
+            false,
+        ),
+    ]
+}
+
+/// Grant presets offered by the policy simulator. The first
+/// entries are the launch shapes operators actually choose
+/// between; simulation is what-if and changes nothing live.
+pub const GRANT_PRESETS: &[(&str, &[&str])] = &[
+    ("None", &[]),
+    ("readonly", &["readonly"]),
+    ("files.*", &["files.*"]),
+    ("readonly+copy", &["readonly", "files.copy"]),
+    ("notes+clock", &["notes.*", "clock.*"]),
+    ("* (all)", &["*"]),
+];
+
+#[cfg(test)]
+mod audit_view_tests {
+    use super::*;
+
+    #[test]
+    fn time_format_known_instants() {
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_hhmm_utc(1_700_000_000), "22:13");
+    }
+
+    #[test]
+    fn filter_search_and_outcome_compose() {
+        let entries = demo_audit_entries(1_700_100_000);
+        let mut state = AuditViewState::new();
+        assert_eq!(state.rows(&entries).len(), entries.len());
+        state.outcome = OutcomeFilter::Denied;
+        let denied = state.rows(&entries);
+        assert!(!denied.is_empty());
+        assert!(denied.iter().all(|r| r.outcome == AuditOutcome::Denied));
+        state.query = "files".into();
+        let rows = state.rows(&entries);
+        assert!(rows.iter().all(|r| r.action_id.contains("files")));
+        // Newest first by default.
+        state.query.clear();
+        state.outcome = OutcomeFilter::All;
+        let rows = state.rows(&entries);
+        assert!(rows.first().unwrap().seq > rows.last().unwrap().seq);
+        let summary = state.summary(&entries);
+        assert_eq!(summary.total, entries.len());
+        assert!(summary.denied > 0);
+        let buckets = state.timeline(&entries, 24);
+        assert_eq!(
+            buckets.iter().map(|b| b.total).sum::<usize>(),
+            entries.len()
+        );
+    }
+
+    #[test]
+    fn demo_descriptors_cover_decision_classes() {
+        let descs = demo_descriptors();
+        assert!(descs.iter().any(|d| d.sensitive));
+        assert!(descs.iter().any(|d| d.host_confirmation_only));
+        assert!(descs.iter().any(|d| !d.available));
+        assert!(descs.iter().any(|d| d.mutates && d.requires_confirmation));
+    }
+}
