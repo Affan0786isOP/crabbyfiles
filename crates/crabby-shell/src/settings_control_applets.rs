@@ -369,6 +369,29 @@ pub const APPLETS: &[Applet] = &[
         admin: true,
     },
     Applet {
+        // Crabby-native (no classic Windows equivalent): the
+        // distro installer prototype. Partial, not Available,
+        // because it is dry-run only: it seals an install
+        // manifest and refuses real disk writes until the
+        // helper/QEMU/hardware gates pass.
+        id: "install-crabby-linux",
+        name: "Install Crabby Linux",
+        category: SystemAndSecurity,
+        keywords: &[
+            "install",
+            "distro",
+            "installer",
+            "partition",
+            "dual boot",
+            "manifest",
+        ],
+        description: "Install Crabby Linux (prototype, dry-run manifest only)",
+        windows_ref: "none (Crabby native)",
+        status: Partial,
+        mapping: sib("crabby-installer"),
+        admin: true,
+    },
+    Applet {
         id: "storage-spaces",
         name: "Storage Spaces",
         category: SystemAndSecurity,
@@ -1066,6 +1089,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "crabby-eventviewer",
     "crabby-files",
     "crabby-firewall",
+    "crabby-installer",
     "crabby-mail",
     "crabby-recovery",
     "crabby-search",
@@ -2398,6 +2422,25 @@ mod tests {
             .map(|cat| coverage_in(*cat).total)
             .sum();
         assert_eq!(per_cat, c.total);
+    }
+
+    #[test]
+    fn install_crabby_linux_applet_is_honest_and_confirmed() {
+        let a = applet("install-crabby-linux").expect("installer applet catalogued");
+        // Dry-run prototype: Partial, never claimed Available,
+        // and the description says so where users read it.
+        assert_eq!(a.status, Status::Partial);
+        assert!(a.description.contains("dry-run"), "{}", a.description);
+        assert!(a.admin);
+        let plan = plan_launch("install-crabby-linux", &[]).unwrap();
+        assert!(plan.requires_confirmation, "admin applet must confirm");
+        assert_eq!(plan.describe(), "crabby-installer");
+        // Searchable by the words a user would type.
+        assert!(search("install linux", 5)
+            .iter()
+            .any(|h| h.applet.id == "install-crabby-linux"));
+        // Caller-supplied args still refused outright.
+        assert!(plan_launch("install-crabby-linux", &["--yes"]).is_err());
     }
 
     #[test]

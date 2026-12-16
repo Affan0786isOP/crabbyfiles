@@ -75,6 +75,8 @@ crabby-installer --persistence-plan
 crabby-installer --check-persistence [persistence.conf]
 crabby-installer --first-boot-plan
 crabby-installer --config-bundle
+crabby-installer --install-manifest [--json]
+crabby-installer --preflight
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
@@ -143,6 +145,34 @@ Still dry-run only: no disk is opened, partitioned, formatted
 or written, and no bootloader command is executed. The gates
 below are unchanged.
 
+## Install manifest + preflight gate (morning6)
+
+`crates/crabby-installer/src/manifest.rs` binds wizard choices,
+detailed partition geometry, the ordered job plan and every
+generated config file (path, mode, byte count, SHA-256) into one
+deterministic, digest-sealed install manifest (schema 1, text or
+JSON via `--install-manifest [--json]`). The digest seals a
+canonical body, so any choice changed after the Summary step
+changes the digest; `verify_rendered` re-checks a carried copy
+and any tampering fails. The password never enters the manifest;
+placeholder UUIDs stay labelled. Options a mode would silently
+ignore (separate `/home` outside erase-disk, swap toggle in
+manual mode) refuse instead of sealing a misleading plan, and
+LUKS + autologin seals with an explicit warning.
+
+`--preflight` enumerates every reason real execution refuses,
+gate by gate: typed-device confirmation missing/mismatched,
+approved-digest missing/mismatched, target unprobed (demo data)
+or the live boot medium, target mounted, no privileged helper,
+QEMU gate, real-hardware gate — and, finally, this prototype
+build itself, so no claimed combination of facts can talk it
+into writing a disk. The Summary step shows the short digest,
+destructive-job count and unmet-gate count
+(`screenshots/apps/installer/morning6-installer-manifest-{light,dark,glass}.png`).
+Settings/Control Panel gained a matching "Install Crabby Linux"
+applet (Partial, admin-confirmed, launches the real
+`crabby-installer` binary; see `docs/CONTROL_PANEL_APPLETS.md`).
+
 ## Persistence enable design
 
 Implements `packaging/distro/PERSISTENCE.md` as code
@@ -201,7 +231,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 29 tests: step validation
+- `cargo test -p crabby-installer` — 38 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,

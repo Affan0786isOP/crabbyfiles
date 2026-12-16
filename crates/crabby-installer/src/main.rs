@@ -1007,7 +1007,7 @@ fn draw_installer(
             }
             // Deep validation + bootloader panel (configgen).
             {
-                let panel = Rect::new(x, y + 6.0, cw, 62.0);
+                let panel = Rect::new(x, y + 6.0, cw, 84.0);
                 p.rounded_rect(panel, 12.0, pal.surface1);
                 match crabby_installer::build_config_bundle(&app.state) {
                     Ok(bundle) => {
@@ -1024,6 +1024,36 @@ fn draw_installer(
                             pal.ink,
                         );
                         text.draw(p, &text.fit(&format!("Bootloader: {}  -  {} warning(s), placeholder UUIDs replaced after format", bundle.bootloader.label(), bundle.report.warnings().len()), 12.0, cw - 32.0), x + 16.0, y + 52.0, 12.0, pal.muted);
+                        // Digest-sealed install manifest (manifest.rs):
+                        // any later choice change changes this digest,
+                        // and preflight still refuses real execution.
+                        match crabby_installer::build_manifest(&app.state) {
+                            Ok(m) => {
+                                let gates = crabby_installer::evaluate_preflight(
+                                    &m,
+                                    &crabby_installer::PreflightFacts::default(),
+                                )
+                                .len();
+                                text.draw(p, &text.fit(&format!("Install manifest sha256:{}...  -  {} destructive job(s), real install refused ({} preflight gate(s) unmet)", m.short_digest(), m.destructive_jobs, gates), 12.0, cw - 32.0), x + 16.0, y + 72.0, 12.0, pal.muted);
+                            }
+                            Err(errors) => {
+                                text.draw(
+                                    p,
+                                    &text.fit(
+                                        &format!(
+                                            "Install manifest: not sealed - {}",
+                                            errors.first().cloned().unwrap_or_default()
+                                        ),
+                                        12.0,
+                                        cw - 32.0,
+                                    ),
+                                    x + 16.0,
+                                    y + 72.0,
+                                    12.0,
+                                    pal.danger,
+                                );
+                            }
+                        }
                     }
                     Err(report) => {
                         p.border(panel, 12.0, 1.2, pal.danger);
@@ -1050,7 +1080,7 @@ fn draw_installer(
                         }
                     }
                 }
-                y += 74.0;
+                y += 96.0;
             }
             if app.state.mode == PartitionMode::EraseDisk {
                 let disk = app
@@ -1931,6 +1961,8 @@ struct Args {
     check_persistence: Option<Option<String>>,
     first_boot_plan: bool,
     config_bundle: bool,
+    install_manifest: bool,
+    preflight: bool,
     help: bool,
 }
 
@@ -1947,6 +1979,8 @@ fn parse_args() -> Result<Args, String> {
         check_persistence: None,
         first_boot_plan: false,
         config_bundle: false,
+        install_manifest: false,
+        preflight: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -1960,6 +1994,8 @@ fn parse_args() -> Result<Args, String> {
             "--persistence-plan" => a.persistence_plan = true,
             "--first-boot-plan" => a.first_boot_plan = true,
             "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
+            "--install-manifest" => a.install_manifest = true,
+            "--preflight" => a.preflight = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -2005,6 +2041,8 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --check-persistence [persistence.conf]
        crabby-installer --first-boot-plan
        crabby-installer --config-bundle   (generated config + bootloader, dry run)
+       crabby-installer --install-manifest [--json]  (digest-sealed plan, dry run)
+       crabby-installer --preflight       (why real install refuses, gate by gate)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
@@ -2102,6 +2140,38 @@ fn main() {
             Err(report) => {
                 for issue in report.errors() {
                     eprintln!("ERROR [{}] {}", issue.code, issue.message);
+                }
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.install_manifest || args.preflight {
+        let mut state = InstallerState::demo();
+        state.erase_acknowledged = true;
+        match crabby_installer::build_manifest(&state) {
+            Ok(manifest) => {
+                if args.preflight {
+                    println!(
+                        "Preflight for {} (manifest sha256:{}...): real installation REFUSED",
+                        manifest.disk_device,
+                        manifest.short_digest()
+                    );
+                    for refusal in crabby_installer::evaluate_preflight(
+                        &manifest,
+                        &crabby_installer::PreflightFacts::default(),
+                    ) {
+                        println!("  [{}] {}", refusal.code, refusal.message);
+                    }
+                } else if args.json {
+                    print!("{}", manifest.render_json());
+                } else {
+                    print!("{}", manifest.render_text());
+                }
+            }
+            Err(errors) => {
+                for e in &errors {
+                    eprintln!("ERROR {e}");
                 }
                 std::process::exit(1);
             }
