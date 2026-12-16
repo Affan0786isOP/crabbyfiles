@@ -404,7 +404,7 @@ impl App {
                 lines.push("Multi-disk archive: other volumes are required.".into());
             }
             if let Some(n) = z.encrypted_entries {
-                lines.push(format!("Encrypted entries: {n} (decryption not supported)"));
+                lines.push(format!("Encrypted entries: {n} (traditional ZIP password supported; AES/strong/7z/RAR not)"));
             }
         }
         if let Some(t) = &probe.tar {
@@ -1281,7 +1281,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
                     format!(" · {}", entry.detail)
                 },
                 if entry.encryption.is_encrypted() {
-                    " — password-protected (decryption not supported yet)"
+                    " — password-protected (traditional ZIP password supported)"
                 } else {
                     ""
                 }
