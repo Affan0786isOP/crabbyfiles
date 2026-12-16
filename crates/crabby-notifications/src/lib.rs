@@ -4,20 +4,22 @@
 //! weekday schedules and next-transition computation
 //! (`schedule`); a semantic
 //! agent API (deny-by-default, confirmation-gated, audited);
-//! honest platform bridge stubs (Linux D-Bus, Windows toast,
-//! macOS) with real, tested payload conversion; and text-file
-//! persistence.
+//! a real freedesktop D-Bus notification server (`dbus_server`,
+//! opt-in name ownership, ActionInvoked/NotificationClosed);
+//! honest Windows toast / macOS bridge stubs with tested payload
+//! conversion; and text-file persistence.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a tabbed notification center on the shared Crabby UI
 //! engine.
 //!
-//! Honest limits: no OS notification system is wired yet (see
-//! `platform_bridge`), banners are drawn by this window rather
-//! than the OS, and there is no sound engine, so per-app sound
-//! preferences do not exist yet.
+//! Honest limits: the D-Bus server center is not merged with
+//! the GUI center yet (`--serve-dbus` runs it headless), banners
+//! are drawn by this window rather than the OS, and there is no
+//! sound engine, so per-app sound preferences do not exist yet.
 
 pub mod agent;
+pub mod dbus_server;
 pub mod model;
 pub mod persist;
 pub mod platform_bridge;
@@ -25,6 +27,7 @@ pub mod schedule;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Summary};
+pub use dbus_server::{NotificationServer, OutgoingSignal, Reply as DBusReply};
 pub use model::{
     future_label, relative_label, seed_demo, AppPermission, Center, CloseReason, Delivery,
     FocusMode, Group, HistoryEntry, NewNotification, Notification, NotificationAction, PostOutcome,

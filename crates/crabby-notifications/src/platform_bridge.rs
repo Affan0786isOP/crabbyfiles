@@ -1,16 +1,12 @@
-//! Platform bridges: honest design + pure conversion code for
-//! the three OS notification systems, **none of them wired
-//! yet**.
+//! Platform bridges: honest status + pure conversion code for
+//! the three OS notification systems.
 //!
 //! - **Linux**: a freedesktop.org `org.freedesktop.Notifications`
-//!   D-Bus server. The parameter conversion (Notify arguments
-//!   to [`NewNotification`], close-reason codes, capabilities)
-//!   is real and tested. The wire transport is not: Crabby's
-//!   dependency policy allows only audited pure-Rust crates, no
-//!   D-Bus crate has passed that audit yet, and writing the
-//!   D-Bus wire protocol by hand is a deliberate future slice,
-//!   not something to fake. [`DBusServer::start`] therefore
-//!   returns an error instead of pretending to listen.
+//!   D-Bus server, **wired** in [`crate::dbus_server`] over
+//!   Crabby's own pure-Rust D-Bus codec (no external crate).
+//!   Owning the bus name is opt-in and polite (never replaces an
+//!   incumbent daemon); the GUI center and server center are not
+//!   merged yet, so `--serve-dbus` runs it headless.
 //! - **Windows**: WinRT toast notifications need an AppUserModel
 //!   ID, a Start-menu shortcut carrying it, and COM activation
 //!   for button callbacks. The toast XML payload builder is
@@ -28,12 +24,15 @@ use crate::model::{NewNotification, Notification, Source, Urgency};
 pub enum BridgeStatus {
     /// Designed, conversion code tested, transport not wired.
     StubNotWired,
+    /// Transport wired; runs only when explicitly started.
+    WiredOptIn,
 }
 
 impl BridgeStatus {
     pub fn label(self) -> &'static str {
         match self {
             BridgeStatus::StubNotWired => "STUB - NOT WIRED",
+            BridgeStatus::WiredOptIn => "WIRED - OPT-IN",
         }
     }
 }
@@ -52,15 +51,16 @@ pub fn all_bridges() -> Vec<BridgeInfo> {
         BridgeInfo {
             platform: "Linux",
             mechanism: "D-Bus org.freedesktop.Notifications server",
-            status: BridgeStatus::StubNotWired,
-            summary: "Notify/GetCapabilities/GetServerInformation/CloseNotification \
-                      conversion is implemented and tested; the session-bus wire \
-                      transport is not. No other app can post here yet.",
+            status: BridgeStatus::WiredOptIn,
+            summary: "Notify/CloseNotification/GetCapabilities/GetServerInformation \
+                      served over Crabby's own D-Bus codec with ActionInvoked and \
+                      NotificationClosed signals. Opt-in: --serve-dbus owns the \
+                      name politely and never replaces an incumbent daemon.",
             next_steps: &[
-                "Audit a pure-Rust D-Bus crate, or write the wire protocol in-tree",
-                "Own the org.freedesktop.Notifications name on the session bus",
-                "Emit NotificationClosed / ActionInvoked signals",
-                "Handle replaces_id, hints (urgency, category, transient) and icons",
+                "Merge the GUI center and the D-Bus server center",
+                "Render banners from the server center in the shell",
+                "Decode image-data / app-icon hints (not advertised yet)",
+                "Resident + transient presentation polish",
             ],
         },
         BridgeInfo {
@@ -223,9 +223,11 @@ pub fn parse_session_bus_address(addr: &str) -> Option<String> {
     None
 }
 
-/// The D-Bus server handle. Honestly a stub: `start` fails
-/// until a transport exists, so callers cannot silently believe
-/// the center is receiving system notifications.
+/// Legacy handle kept for the Platform tab. The real server is
+/// [`crate::dbus_server::NotificationServer`] +
+/// `dbus_server::transport::connect_and_own` (Unix); `start`
+/// here still fails so old callers cannot silently believe this
+/// handle is listening.
 pub struct DBusServer {
     pub bus_address: Option<String>,
 }
@@ -241,8 +243,8 @@ impl DBusServer {
 
     pub fn start(&self) -> Result<(), String> {
         Err(
-            "D-Bus notification server is a stub: conversion code exists, \
-             but no session-bus transport is wired yet (see docs/NOTIFICATIONS.md)"
+            "use crabby-notifications --serve-dbus (dbus_server module); \
+             this legacy handle does not listen (see docs/SHELL_WM_CONTROL.md)"
                 .into(),
         )
     }
@@ -352,10 +354,11 @@ mod tests {
     }
 
     #[test]
-    fn bridges_all_labelled_stub() {
+    fn bridges_labelled_honestly() {
         let bridges = all_bridges();
         assert_eq!(bridges.len(), 3);
-        assert!(bridges
+        assert_eq!(bridges[0].status.label(), "WIRED - OPT-IN", "Linux D-Bus");
+        assert!(bridges[1..]
             .iter()
             .all(|b| b.status.label() == "STUB - NOT WIRED"));
         assert!(DBusServer { bus_address: None }.start().is_err());

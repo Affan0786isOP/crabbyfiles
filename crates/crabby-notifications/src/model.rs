@@ -364,6 +364,8 @@ pub struct PostOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     Dismissed,
+    /// `CloseNotification` D-Bus call from the owning app.
+    ClosedByCall,
     Expired,
     Cleared,
     ActionInvoked(String),
@@ -375,6 +377,7 @@ impl CloseReason {
     pub fn label(&self) -> String {
         match self {
             CloseReason::Dismissed => "Dismissed".into(),
+            CloseReason::ClosedByCall => "Closed by app".into(),
             CloseReason::Expired => "Expired".into(),
             CloseReason::Cleared => "Cleared".into(),
             CloseReason::ActionInvoked(id) => format!("Action: {id}"),
@@ -388,7 +391,7 @@ impl CloseReason {
         match self {
             CloseReason::Expired => 1,
             CloseReason::Dismissed => 2,
-            CloseReason::Cleared | CloseReason::ActionInvoked(_) => 3,
+            CloseReason::Cleared | CloseReason::ClosedByCall | CloseReason::ActionInvoked(_) => 3,
             CloseReason::Suppressed(_) | CloseReason::Replaced => 4,
         }
     }
@@ -771,6 +774,12 @@ impl Center {
         self.close(id, now_unix, CloseReason::Dismissed)
     }
 
+    /// Close via the freedesktop `CloseNotification` call
+    /// (reason code 3, distinct from user dismissal).
+    pub fn close_by_call(&mut self, id: u64, now_unix: i64) -> bool {
+        self.close(id, now_unix, CloseReason::ClosedByCall)
+    }
+
     /// Invoke one of a notification's actions; closes the item
     /// into history. Errors if the id or action does not exist.
     pub fn invoke_action(
@@ -859,17 +868,22 @@ impl Center {
 
     /// Move expired items to history; returns how many.
     pub fn expire_due(&mut self, now_unix: i64) -> usize {
+        self.expire_due_ids(now_unix).len()
+    }
+
+    /// Like [`Center::expire_due`] but returns the expired ids,
+    /// so the D-Bus server can emit `NotificationClosed` per id.
+    pub fn expire_due_ids(&mut self, now_unix: i64) -> Vec<u64> {
         let ids: Vec<u64> = self
             .items
             .iter()
             .filter(|n| n.is_expired(now_unix))
             .map(|n| n.id)
             .collect();
-        let n = ids.len();
-        for id in ids {
-            self.close(id, now_unix, CloseReason::Expired);
+        for id in &ids {
+            self.close(*id, now_unix, CloseReason::Expired);
         }
-        n
+        ids
     }
 
     pub fn mark_read(&mut self, id: u64) -> bool {

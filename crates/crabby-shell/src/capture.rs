@@ -216,6 +216,80 @@ fn unique_dest(dir: &Path, unix_secs: i64, offset_secs: i64, ext: &str) -> PathB
     dir.join(format!("{stem}-overflow.{ext}"))
 }
 
+/// Parse a portal Request `Response` body `(response, results)`:
+/// 0 = success with a `uri` result, 1 = user cancelled, anything
+/// else = portal failure. Pure, so cancellation/error shapes are
+/// unit-tested without a bus. The URI is *not* trusted here;
+/// [`validate_portal_image`] gates what gets copied.
+#[cfg(unix)]
+pub fn parse_portal_response(values: &[platform::dbus::Value]) -> Result<String, String> {
+    use platform::dbus::Value;
+    let response = match values.first() {
+        Some(Value::UInt32(r)) => *r,
+        _ => return Err("portal Response missing response code".into()),
+    };
+    if response == 1 {
+        return Err("screenshot cancelled in the portal picker".into());
+    }
+    if response != 0 {
+        return Err(format!("portal screenshot failed (response {response})"));
+    }
+    match values.get(1) {
+        Some(Value::Array { items, .. }) => items.iter().find_map(|item| match item {
+            Value::DictEntry(k, v) if matches!(&**k, Value::String(s) if s == "uri") => {
+                match &**v {
+                    Value::Variant { value, .. } => match &**value {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }),
+        _ => None,
+    }
+    .ok_or_else(|| "portal Response carried no uri".to_string())
+}
+
+/// Gate the file a portal hands back before copying it into the
+/// screenshot directory: it must be a regular file with an image
+/// extension and a plausible size. A buggy/hostile portal must
+/// not turn "take a screenshot" into "copy ~/.ssh/id_rsa into
+/// Pictures" — extension alone is not proof of content, so the
+/// copy also keeps the portal's extension instead of relabelling
+/// arbitrary bytes as `.png`.
+pub fn validate_portal_image(src: &Path) -> Result<String, String> {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| format!("portal file {} has no extension", src.display()))?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Err(format!(
+            "portal returned a non-image file (.{ext}); refusing to copy {}",
+            src.display()
+        ));
+    }
+    let meta = std::fs::metadata(src)
+        .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "portal path {} is not a regular file",
+            src.display()
+        ));
+    }
+    const MAX_PORTAL_BYTES: u64 = 64 * 1024 * 1024;
+    if meta.len() == 0 || meta.len() > MAX_PORTAL_BYTES {
+        return Err(format!(
+            "portal file {} has implausible size {} bytes",
+            src.display(),
+            meta.len()
+        ));
+    }
+    Ok(ext)
+}
+
 // ----- xdg-desktop-portal backend -----
 
 #[cfg(unix)]
@@ -294,40 +368,11 @@ fn portal_capture(
             continue;
         }
         let values = msg.body_values().map_err(|e| e.to_string())?;
-        let response = match values.first() {
-            Some(Value::UInt32(r)) => *r,
-            _ => return Err("portal Response missing response code".into()),
-        };
-        if response == 1 {
-            return Err("screenshot cancelled in the portal picker".into());
-        }
-        if response != 0 {
-            return Err(format!("portal screenshot failed (response {response})"));
-        }
-        let uri = match values.get(1) {
-            Some(Value::Array { items, .. }) => items.iter().find_map(|item| match item {
-                Value::DictEntry(k, v) if matches!(&**k, Value::String(s) if s == "uri") => {
-                    match &**v {
-                        Value::Variant { value, .. } => match &**value {
-                            Value::String(s) => Some(s.clone()),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }),
-            _ => None,
-        }
-        .ok_or("portal Response carried no uri")?;
+        let uri = parse_portal_response(&values)?;
         let src =
             file_uri_to_path(&uri).ok_or_else(|| format!("portal returned non-file uri {uri}"))?;
+        let ext = validate_portal_image(&src)?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png")
-            .to_string();
         let dest = unique_dest(dir, unix_secs, offset_secs, &ext);
         std::fs::copy(&src, &dest)
             .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dest.display()))?;
@@ -622,6 +667,56 @@ mod tests {
             portal_handle_path(":1.42", "crabby_1"),
             "/org/freedesktop/portal/request/1_42/crabby_1"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portal_response_shapes() {
+        use platform::dbus::Value as V;
+        let ok = vec![
+            V::UInt32(0),
+            V::dict(
+                "s",
+                "v",
+                vec![(
+                    V::String("uri".into()),
+                    V::variant(V::String("file:///tmp/a.png".into())).unwrap(),
+                )],
+            ),
+        ];
+        assert_eq!(parse_portal_response(&ok).unwrap(), "file:///tmp/a.png");
+        assert!(parse_portal_response(&[V::UInt32(1)])
+            .unwrap_err()
+            .contains("cancelled"));
+        assert!(parse_portal_response(&[V::UInt32(2)])
+            .unwrap_err()
+            .contains("response 2"));
+        assert!(parse_portal_response(&[V::UInt32(0)])
+            .unwrap_err()
+            .contains("no uri"));
+        assert!(parse_portal_response(&[]).is_err());
+    }
+
+    #[test]
+    fn portal_image_gate() {
+        let dir = std::env::temp_dir().join(format!("crabby-portal-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.PNG");
+        std::fs::write(&png, b"not really a png but a regular file").unwrap();
+        assert_eq!(validate_portal_image(&png).unwrap(), "png");
+        let key = dir.join("id_rsa");
+        std::fs::write(&key, b"secret").unwrap();
+        assert!(validate_portal_image(&key)
+            .unwrap_err()
+            .contains("no extension"));
+        let exe = dir.join("evil.png.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert!(validate_portal_image(&exe)
+            .unwrap_err()
+            .contains("non-image"));
+        assert!(validate_portal_image(&dir.join("missing.png")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
