@@ -302,7 +302,7 @@ fn suite_actions_and_registry_listing() {
     // + services 4 + firewall 6 + security 5 + recovery 5
     // + notifications 10 + search 4 + quicksettings 8 + launcher 5
     // + widgets 8 + wm 11 (no lock/login actions exist) + bus 3
-    assert_eq!(list.len(), 288);
+    assert_eq!(list.len(), 291);
     assert!(list.iter().all(|a| {
         let id = a.get("id").and_then(Json::as_str).unwrap_or("");
         !id.starts_with("lock.") && !id.starts_with("login.") && !id.contains("unlock")

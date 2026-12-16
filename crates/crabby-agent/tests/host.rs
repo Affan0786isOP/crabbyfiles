@@ -371,7 +371,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
     assert!(descriptors.iter().all(|(d, _, _)| {
         !d.id.starts_with("lock.") && !d.id.starts_with("login.") && !d.id.contains("unlock")
     }));
-    assert_eq!(descriptors.len(), 288);
+    assert_eq!(descriptors.len(), 291);
     let _ = std::fs::remove_dir_all(&base);
 }
 
