@@ -1,6 +1,6 @@
 [package]
 name = "crabby-agent-types"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Shared semantic-agent vocabulary for the Crabby suite: permission levels, permissions, action info, plans/confirmation, audit entries, error taxonomy, quotas, sensitive/Windows-unsafe name checks. Pure Rust, zero dependencies."

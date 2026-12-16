@@ -1,0 +1,19 @@
+# DRAFT ONLY - DO NOT SUBMIT. Generated shape for v0.2.0 packaging prep;
+# InstallerUrl/InstallerSha256 are placeholders because no
+# crabbyfiles-0.2.0-setup.exe release asset exists yet. Regenerate from
+# the real published asset with tools/signing/generate-winget-manifest.py
+# (see ../README.md) and delete this header before any winget-pkgs PR.
+PackageIdentifier: RoshanKumarSingh.CrabbyFiles
+PackageVersion: 0.2.0
+InstallerType: inno
+Scope: user
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+Installers:
+- Architecture: x64
+  InstallerUrl: REPLACE_WITH_PUBLISHED_HTTPS_URL_OF_crabbyfiles-0.2.0-setup.exe
+  InstallerSha256: REPLACE_WITH_SHA256_OF_PUBLISHED_SETUP_EXE
+ManifestType: installer
+ManifestVersion: 1.6.0

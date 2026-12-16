@@ -1,6 +1,6 @@
 [package]
 name = "crabby-compat"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Compatibility: Proton/Wine runtime detection, dry-run launch plans, seamless-VM plans, and failure learning (pure std, no dependencies)"

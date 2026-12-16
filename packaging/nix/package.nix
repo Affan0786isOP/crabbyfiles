@@ -24,7 +24,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "crabbyfiles";
-  version = "0.1.3";
+  version = "0.2.0";
 
   # Whole workspace: the binary crate (crates/app) path-depends on
   # the other workspace crates. lib.cleanSource drops .git/target.

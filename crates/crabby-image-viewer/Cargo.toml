@@ -1,6 +1,6 @@
 [package]
 name = "crabby-image-viewer"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Image Viewer: standalone photo viewer with zoom, gallery and EXIF on the Crabby UI engine (own platform/render/text/theme, pure Rust, no frameworks)"

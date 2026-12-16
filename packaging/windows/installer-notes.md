@@ -57,7 +57,7 @@ still a human release step).
   `%LocalAppData%\Programs`), with an override dialog for all-users installs.
   No admin prompt for the common case.
 - **Component selection** (`[Types]`/`[Components]`): *Full* (default)
-  = core + 14 everyday suite apps (`apps\*`) + 12 system tools
+  = core + 14 everyday suite apps (`apps\*`) + 15 system tools
   (`tools\*`, including the headless `crabby-agent` CLI and
   `crabby-agent-mcp` MCP server: `nodisplay` rows, so no Start
   Menu shortcuts); *Compact* = CrabbyFiles core only; *Custom* = tick
