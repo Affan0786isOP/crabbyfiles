@@ -346,6 +346,14 @@ pub fn register_live_suite(
     )));
 
     crate::shell_apps::register_shell_suite_live(registry, &options.actor);
+    // Auth/login/lock status facades (read-only; credential and
+    // unlock verbs are never grantable). No host provider is
+    // wired into the live host yet, so status is honestly
+    // not_available rather than fabricated.
+    match options.auth_status {
+        Some(provider) => crate::auth_status::register_auth_status(registry, provider),
+        None => crate::auth_status::register_auth_status_unavailable(registry),
+    }
     report.loaded.push((
         "settings".into(),
         format!(
