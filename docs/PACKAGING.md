@@ -152,24 +152,46 @@ packaging/linux/install.sh --uninstall       # core + all suite apps
 packaging/linux/install.sh --uninstall --apps=terminal   # just one
 ```
 
-Installs the selected binaries, one `.desktop` entry per app, and
-hicolor icons (suite apps share the CrabbyFiles icon until per-app
-icons exist), and records the selection in
-`~/.local/share/crabbyfiles/installed-apps.txt`. The Crabby Shell
-layer is opt-in only (`--suite=all`, `--suite=shell` or
-`--apps=shell`), matching the Windows installer. Needs an X11
+Installs the selected binaries, one `.desktop` entry per app
+(generated from the catalog, including GenericName/MimeType/
+Keywords/ExecArgs), and hicolor icons (suite apps share the
+CrabbyFiles icon until per-app icons exist), and records the
+selection in `~/.local/share/crabbyfiles/installed-apps.txt`.
+The Crabby Shell layer is opt-in only (`--suite=all`,
+`--suite=shell` or `--apps=<id>` per surface), matching the
+Windows installer; its surfaces install `NoDisplay`. Needs an X11
 session (or XWayland; native Wayland is in progress) and a system
 font (DejaVu/Noto).
 
 ## Suite app catalog
 
 `packaging/suite-apps.tsv` is the single list of suite apps
-(core / everyday apps / system tools / shell layer) that the
-Linux and macOS scripts read at packaging time and that
-`packaging/check-suite-catalog.py` checks the Windows Inno
-script against. Adding a suite app means adding a catalog row
-plus its Inno component/file/icon entries, then running the
-checker.
+(34 rows: CrabbyFiles core, 14 everyday apps, 10 system tools,
+and the 9-row shell layer — Crabby Shell plus its launcher,
+notifications, quick settings, search, widgets, window
+management, lock and login surfaces, which install as
+`NoDisplay` binaries with no Start Menu/desktop entry). The
+Linux installer, macOS bundle builder and distro ISO build
+read it at packaging time; `packaging/check-suite-catalog.py`
+checks the Windows Inno script against it and fails if a
+workspace binary crate has no catalog row (the headless
+`crabby-agent`/`crabby-agent-mcp` CLI/MCP binaries are the one
+explicit exclusion, documented in the checker). There is no
+second distro manifest. Adding a suite app means adding a
+catalog row plus its Inno `[Files]` entry (and component/icon
+unless `nodisplay`), then running the checker and the
+functional tests:
+
+```bash
+python3 packaging/check-suite-catalog.py
+python3 packaging/test-packaging.py   # temp-prefix install/uninstall
+sh packaging/distro/validate-distro.sh
+```
+
+CI runs all three (`.github/workflows/packaging.yml`). The AUR
+and Nix packages above are deliberately core-only
+(CrabbyFiles); the suite ships via the Linux/Windows/macOS
+installers and the distro ISO.
 
 ## Windows / macOS
 

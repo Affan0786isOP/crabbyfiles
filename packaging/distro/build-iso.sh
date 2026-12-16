@@ -4,7 +4,8 @@
 # Usage: packaging/distro/build-iso.sh [workdir]
 # Env: SKIP_CARGO=1 reuses target/release binaries (CI builds them first,
 #      outside the Debian container); every suite binary must exist.
-# The full Crabby suite (suite-apps.tsv) is built, installed to
+# The full Crabby suite (packaging/suite-apps.tsv, the single
+# catalog every installer reads) is built, installed to
 # /usr/local/bin, and registered with generated .desktop entries so the
 # Crabby Shell launcher discovers all of it. Default apps come from the
 # checked-in skel mimeapps.list, also installed system-wide.
@@ -12,17 +13,20 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${1:-$ROOT/target/distro-build}"
 PROFILE="$ROOT/packaging/distro/live-build"
-MANIFEST="$ROOT/packaging/distro/suite-apps.tsv"
+MANIFEST="$ROOT/packaging/suite-apps.tsv"
 
 command -v lb >/dev/null || { echo "live-build not installed (apt install live-build xorriso squashfs-tools)"; exit 1; }
 [ -f "$MANIFEST" ] || { echo "missing $MANIFEST"; exit 1; }
 
-# Package list for cargo, binary list for staging: from the manifest.
+# Package list for cargo, binary list for staging: from the
+# catalog (package name == binary name for every row).
 PKGS=""
-while IFS="|" read -r pkg bin _rest; do
-  case "$pkg" in ''|'#'*) continue ;; esac
-  PKGS="$PKGS -p $pkg"
-done < "$MANIFEST"
+while IFS="$(printf '\037')" read -r id bin _rest; do
+  case "$id" in ''|'#'*|id) continue ;; esac
+  PKGS="$PKGS -p $bin"
+done <<EOF
+$(tr '\t' '\037' < "$MANIFEST")
+EOF
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
   echo "== building Crabby suite (release):$PKGS =="
@@ -39,8 +43,14 @@ mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/etc/skel/.config"
 
 MISSING=""
-while IFS="|" read -r pkg bin name generic comment cats mime keywords args nodisplay; do
-  case "$pkg" in ''|'#'*) continue ;; esac
+# \037 separator: tab is IFS whitespace and would collapse the
+# catalog's empty MimeType/ExecArgs fields.
+while IFS="$(printf '\037')" read -r id bin name group cats comment \
+    nodisplay generic mime keywords args; do
+  case "$id" in ''|'#'*|id) continue ;; esac
+  # In the ISO crabby-shell is the session, not a launchable app,
+  # so it is hidden here even though user installs show it.
+  [ "$bin" = crabby-shell ] && nodisplay=true
   if [ ! -x "$ROOT/target/release/$bin" ]; then
     MISSING="$MISSING $bin"
     continue
@@ -59,7 +69,7 @@ while IFS="|" read -r pkg bin name generic comment cats mime keywords args nodis
     echo "Terminal=false"
     echo "Categories=$cats"
     [ -n "$mime" ] && echo "MimeType=$mime"
-    [ -n "$keywords" ] && echo "Keywords=$keywords"
+    [ -n "$keywords" ] && echo "Keywords=crabby;$keywords"
     echo "StartupNotify=true"
     echo "StartupWMClass=$bin"
     [ "$nodisplay" = "true" ] && echo "NoDisplay=true"

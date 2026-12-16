@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -23,7 +23,9 @@
 ;   setup.exe /VERYSILENT ... /COMPONENTS="core,apps,apps\terminal,tools,tools\task-manager"
 ;       exactly those components (include parent groups; core is
 ;       fixed and installs regardless). Add "shell" for the
-;       opt-in Crabby Shell layer.
+;       opt-in Crabby Shell layer (crabby-shell plus its launcher/
+;       notifications/quicksettings/search/widgets/wm/lock/login
+;       surfaces, which get no Start Menu shortcuts).
 ;   /TASKS="desktopicon,folderassoc"  optional tasks (off by default)
 ;   /CURRENTUSER | /ALLUSERS, /DIR="C:\path"  scope / location
 ; Uninstall: unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -111,7 +113,7 @@ Name: "tools\task-manager"; Description: "Crabby Task Manager: CPU, memory and p
 ; The shell layer is opt-in only: in no Type, unchecked by
 ; default, never a shell replacement, and installing it does
 ; not register autostart or change the Windows shell.
-Name: "shell"; Description: "Crabby Shell: Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)"; Flags: unchecked
+Name: "shell"; Description: "Crabby Shell layer: taskbar/control center plus launcher, notifications, quick settings, search, widgets, window management, lock and login previews (opt-in, not a shell replacement)"; Flags: unchecked
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -153,6 +155,16 @@ Source: "{#RepoRoot}\target\release\crabby-services.exe"; DestDir: "{app}"; Flag
 Source: "{#RepoRoot}\target\release\crabby-store.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\store
 Source: "{#RepoRoot}\target\release\crabby-task-manager.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: tools\task-manager
 Source: "{#RepoRoot}\target\release\crabby-shell.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+; Shell surfaces: no [Icons] entries (nodisplay in the catalog);
+; they are launched by the shell layer, not from the Start Menu.
+Source: "{#RepoRoot}\target\release\crabby-launcher.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-notifications.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-quicksettings.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-search.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-widgets.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-wm.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-lock.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
+Source: "{#RepoRoot}\target\release\crabby-login.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: shell
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Components: core
@@ -258,5 +270,13 @@ begin
     RemoveIfDeselected('tools\store', 'crabby-store.exe', 'Crabby Store');
     RemoveIfDeselected('tools\task-manager', 'crabby-task-manager.exe', 'Crabby Task Manager');
     RemoveIfDeselected('shell', 'crabby-shell.exe', 'Crabby Shell');
+    RemoveIfDeselected('shell', 'crabby-launcher.exe', 'Crabby Launcher');
+    RemoveIfDeselected('shell', 'crabby-notifications.exe', 'Crabby Notifications');
+    RemoveIfDeselected('shell', 'crabby-quicksettings.exe', 'Crabby Quick Settings');
+    RemoveIfDeselected('shell', 'crabby-search.exe', 'Crabby Search');
+    RemoveIfDeselected('shell', 'crabby-widgets.exe', 'Crabby Widgets');
+    RemoveIfDeselected('shell', 'crabby-wm.exe', 'Crabby Window Management');
+    RemoveIfDeselected('shell', 'crabby-lock.exe', 'Crabby Lock');
+    RemoveIfDeselected('shell', 'crabby-login.exe', 'Crabby Login');
   end;
 end;

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Validate the distro profile without building an ISO (no root, no lb):
-#  - suite-apps.tsv covers every crabby-* binary crate + crabbyfiles,
+#  - packaging/suite-apps.tsv (the single catalog) covers every
+#    crabby-* binary crate + crabbyfiles,
 #    no duplicates, well-formed rows
 #  - mimeapps.list defaults reference manifest apps only
 #  - shell pinned apps exist in the manifest (or are @internal views)
@@ -13,25 +14,25 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DISTRO="$ROOT/packaging/distro"
 CFG="$DISTRO/live-build/config"
-MANIFEST="$DISTRO/suite-apps.tsv"
+MANIFEST="$ROOT/packaging/suite-apps.tsv"
 FAIL=0
 err() { echo "FAIL: $*" >&2; FAIL=1; }
 
-# --- manifest vs workspace crates ---
-BINS=$(awk -F'|' '$1 !~ /^#/ && NF {print $2}' "$MANIFEST" | sort)
+# --- catalog vs workspace crates ---
+BINS=$(awk -F'\t' '$1 !~ /^#/ && $1 != "id" && NF {print $2}' "$MANIFEST" | sort)
 DUPES=$(printf '%s\n' "$BINS" | uniq -d)
 [ -z "$DUPES" ] || err "duplicate binaries in manifest: $DUPES"
 for d in "$ROOT"/crates/crabby-*/; do
   crate=$(basename "$d")
   [ -f "$d/src/main.rs" ] || continue
   printf '%s\n' "$BINS" | grep -qx "$crate" \
-    || err "suite crate $crate missing from suite-apps.tsv (would be left out of ISO)"
+    || err "suite crate $crate missing from packaging/suite-apps.tsv (would be left out of ISO)"
 done
 printf '%s\n' "$BINS" | grep -qx crabbyfiles || err "crabbyfiles missing from manifest"
-awk -F'|' '$1 !~ /^#/ && NF && NF != 10 {print "FAIL: manifest row with " NF " fields: " $0; bad=1} END {exit bad}' \
+awk -F'\t' '$1 !~ /^#/ && NF && NF != 11 {print "FAIL: catalog row with " NF " fields: " $0; bad=1} END {exit bad}' \
   "$MANIFEST" || FAIL=1
 COUNT=$(printf '%s\n' "$BINS" | wc -l)
-echo "manifest: $COUNT suite apps"
+echo "catalog: $COUNT suite apps"
 
 # --- mimeapps defaults reference manifest apps ---
 MIME="$CFG/includes.chroot/etc/skel/.config/mimeapps.list"
@@ -100,9 +101,9 @@ PY
 # --- dry-run desktop generation (same fields build-iso.sh emits) ---
 python3 - "$MANIFEST" <<'PY' || FAIL=1
 import sys
-rows = [l.rstrip("\n").split("|") for l in open(sys.argv[1])
-        if l.strip() and not l.startswith("#")]
-for pkg, bin_, name, generic, comment, cats, mime, kw, args, nodisp in rows:
+rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])
+        if l.strip() and not l.startswith("#") and not l.startswith("id\t")]
+for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args in rows:
     assert name and generic and comment and cats.endswith(";"), bin_
     assert nodisp in ("true", "false"), bin_
     assert args in ("", "%F", "%U"), (bin_, args)
