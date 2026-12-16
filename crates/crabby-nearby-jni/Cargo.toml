@@ -1,0 +1,16 @@
+[package]
+name = "crabby-nearby-jni"
+version = "0.1.3"
+edition = "2021"
+description = "Android JNI bridge for the nearby-sharing PAKE: runs crabby-core's SPAKE2-style state machines (ristretto255 via curve25519-dalek) so the Kotlin companion never reimplements group arithmetic. No external dependencies; the four JNI array functions are called through the stable JNINativeInterface vtable."
+license = "MIT"
+
+[lib]
+name = "crabby_nearby_jni"
+# cdylib is the shipped artifact on Android (libcrabby_nearby_jni.so,
+# loaded by NativePake.kt); rlib keeps it testable on desktop, where
+# the tests drive the JNI exports through a fake JNINativeInterface.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crabby-core = { path = "../core" }

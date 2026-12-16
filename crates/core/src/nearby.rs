@@ -826,10 +826,10 @@ pub fn verify_pin(expected: &str, presented: &str) -> bool {
 /// both the PIN and the QR token) runs the PAKE with the matching
 /// secret; with a PAKE there is no trial-decryption to discover
 /// it. Reveals only the credential type, never the secret.
-const SECRET_KIND_PIN: u8 = 0;
-const SECRET_KIND_TOKEN: u8 = 1;
+pub const SECRET_KIND_PIN: u8 = 0;
+pub const SECRET_KIND_TOKEN: u8 = 1;
 
-fn secret_kind(secret: &str) -> u8 {
+pub fn secret_kind(secret: &str) -> u8 {
     if secret.starts_with("ct1_") {
         SECRET_KIND_TOKEN
     } else {
@@ -1587,12 +1587,15 @@ fn wipe(bytes: &mut [u8]) {
     std::hint::black_box(&*bytes);
 }
 
-/// Initiator PAKE state. `start` produces the first frame payload
+/// Initiator PAKE state (public so the Android JNI bridge in
+/// `crates/crabby-nearby-jni` runs this exact state machine instead
+/// of a Kotlin reimplementation of the group arithmetic). `start`
+/// produces the first frame payload
 /// (`kind || pA`); `finish` consumes the responder's payload
 /// (`pB || cB`), verifies `cB`, and returns the Noise PSK plus
 /// the initiator confirmation tag `cA` to piggyback on Noise
 /// message 1.
-struct PakeInitiator {
+pub struct PakeInitiator {
     kind: u8,
     x_wide: [u8; 64],
     w_wide: [u8; 64],
@@ -1600,7 +1603,7 @@ struct PakeInitiator {
 }
 
 impl PakeInitiator {
-    fn start(secret: &str) -> Result<(Self, Vec<u8>)> {
+    pub fn start(secret: &str) -> Result<(Self, Vec<u8>)> {
         let mut x_wide = [0u8; 64];
         random_bytes(&mut x_wide)?;
         Self::start_with_ephemeral(secret, x_wide)
@@ -1630,7 +1633,7 @@ impl PakeInitiator {
         ))
     }
 
-    fn finish(mut self, payload: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+    pub fn finish(mut self, payload: &[u8]) -> Result<([u8; 32], [u8; 32])> {
         let result = self.finish_inner(payload);
         wipe(&mut self.x_wide);
         wipe(&mut self.w_wide);
@@ -1660,17 +1663,24 @@ impl PakeInitiator {
     }
 }
 
+impl Drop for PakeInitiator {
+    fn drop(&mut self) {
+        wipe(&mut self.x_wide);
+        wipe(&mut self.w_wide);
+    }
+}
+
 /// Responder PAKE state. `start` consumes the initiator payload
 /// (`kind || pA`) with the secret matching the declared kind and
 /// produces the reply payload (`pB || cB`); `verify` checks the
 /// initiator tag `cA` piggybacked on Noise message 1.
-struct PakeResponder {
+pub struct PakeResponder {
     expected_c_a: [u8; 32],
     psk: [u8; 32],
 }
 
 impl PakeResponder {
-    fn start(secret: &str, payload: &[u8]) -> Result<(Self, Vec<u8>)> {
+    pub fn start(secret: &str, payload: &[u8]) -> Result<(Self, Vec<u8>)> {
         let mut y_wide = [0u8; 64];
         random_bytes(&mut y_wide)?;
         Self::start_with_ephemeral(secret, payload, y_wide)
@@ -1719,13 +1729,20 @@ impl PakeResponder {
         Ok((Self { expected_c_a, psk }, reply))
     }
 
-    fn verify(&self, c_a: &[u8; 32]) -> Result<[u8; 32]> {
+    pub fn verify(&self, c_a: &[u8; 32]) -> Result<[u8; 32]> {
         if !ct_eq_32(c_a, &self.expected_c_a) {
             return Err(NearbyError::Handshake(
                 "PAKE key confirmation failed (wrong PIN or tampered handshake)",
             ));
         }
         Ok(self.psk)
+    }
+}
+
+impl Drop for PakeResponder {
+    fn drop(&mut self) {
+        wipe(&mut self.expected_c_a);
+        wipe(&mut self.psk);
     }
 }
 

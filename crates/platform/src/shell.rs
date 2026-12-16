@@ -574,8 +574,9 @@ pub const SHELLEX_PREVIEW: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 /// the image formats `render::image::decode_image` handles,
 /// plus PDF (first page). One list for the registry plan and
 /// its removals so they cannot drift apart.
-pub const HANDLER_EXTENSIONS: [&str; 7] =
-    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf"];
+pub const HANDLER_EXTENSIONS: [&str; 10] = [
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf", ".ppm", ".pgm", ".pnm",
+];
 
 /// One registry value to write under `HKCU`. `name: None` is the
 /// key's default value.

@@ -2638,27 +2638,80 @@ impl App {
                         cell.contains(self.hover),
                     );
                 }
-                icons::entry(
-                    p,
-                    Rect::new(cell.center().x - 24.0, y + 12.0, 48.0, 48.0),
-                    entry.kind,
-                    entry.is_dir,
-                    t,
-                );
+                // Real thumbnails in grid view (image/PDF first page),
+                // decoded on the same worker pool + cache as the
+                // gallery filmstrip; only visible cells enqueue work
+                // and undecodable files keep the negative cache entry
+                // so they are not re-decoded every frame. Everything
+                // else keeps the kind icon, centered in the same area
+                // so rows do not jump as thumbnails land.
+                let thumb_rect = views::grid_thumb_rect(cell, self.cell_h());
+                let mut drew_thumb = false;
+                if !entry.is_dir && views::is_image_ext(&entry.extension) {
+                    if !self.film_thumbs.borrow().contains_key(&entry.path) {
+                        let mut pending = self.thumb_pending.borrow_mut();
+                        if pending.insert(entry.path.clone()) {
+                            let _ = self.thumb_tx.send(ThumbJob::Film(entry.clone()));
+                        }
+                    }
+                    let thumbs = self.film_thumbs.borrow();
+                    if let Some(img) = thumbs.get(&entry.path).and_then(|t| t.as_ref()) {
+                        p.rounded_rect(thumb_rect, 6.0, t.surface_hover);
+                        let scale = (thumb_rect.width() / img.width as f32)
+                            .min(thumb_rect.height() / img.height as f32)
+                            .min(1.0);
+                        let dw = img.width as f32 * scale;
+                        let dh = img.height as f32 * scale;
+                        Self::blit(
+                            p,
+                            img,
+                            thumb_rect.center().x - dw / 2.0,
+                            thumb_rect.top() + (thumb_rect.height() - dh) / 2.0,
+                            dw,
+                            dh,
+                        );
+                        p.border(thumb_rect, 6.0, 1.0, t.border);
+                        drew_thumb = true;
+                    }
+                }
+                if !drew_thumb {
+                    let icon = thumb_rect.height().min(52.0);
+                    icons::entry(
+                        p,
+                        Rect::new(
+                            cell.center().x - icon / 2.0,
+                            thumb_rect.top() + (thumb_rect.height() - icon) / 2.0,
+                            icon,
+                            icon,
+                        ),
+                        entry.kind,
+                        entry.is_dir,
+                        t,
+                    );
+                }
+                let name_y = thumb_rect.bottom() + 16.0;
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                     let field = &self.rename.as_ref().unwrap().1;
                     self.draw_field(
                         p,
                         text,
-                        Rect::new(x, y + 64.0, CELL_W - 10.0, 30.0),
+                        Rect::new(x, thumb_rect.bottom() + 4.0, CELL_W - 10.0, 28.0),
                         field,
                         true,
                     );
                 } else {
                     let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
                     let tw = text.width(&name, t.font_size - 1.5);
-                    text.draw(p, &name, cell.center().x - tw / 2.0, y + 80.0, 12.5, t.text);
-                    self.draw_entry_marks(p, text, entry, cell.center().x - 24.0, y + 92.0);
+                    text.draw(p, &name, cell.center().x - tw / 2.0, name_y, 12.5, t.text);
+                    if name_y + 12.0 <= cell.bottom() + 4.0 {
+                        self.draw_entry_marks(
+                            p,
+                            text,
+                            entry,
+                            cell.center().x - 24.0,
+                            name_y + 12.0,
+                        );
+                    }
                     self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
                 }
             }

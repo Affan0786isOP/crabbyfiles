@@ -17,39 +17,33 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * STALE — protocol v2. The desktop core moved to v3 (SPAKE2-style
- * PAKE over ristretto255 before the Noise handshake; see
- * `crates/core/src/nearby.rs` module docs and `docs/ANDROID.md`)
- * and rejects v2 peers. This file cannot pair with current
- * desktop builds until the PAKE is ported with a vetted
- * ristretto255 implementation; do not hand-roll the group
- * arithmetic here.
- *
- * Noise-style XXpsk0 handshake, ported 1:1 from
+ * Protocol v3 handshake: SPAKE2-style PAKE first (via [NativePake],
+ * the Rust state machines over ristretto255), then the Noise-style
+ * XXpsk0 handshake with the PAKE output as the PSK, ported 1:1 from
  * `crates/core/src/nearby.rs` (`SymmetricState`,
  * `initiator_handshake`, `responder_handshake`):
  *
- *   Noise_XXpsk0_25519_ChaChaPoly_SHA256, prologue "crabby-nearby-v2"
- *   -> psk, e
+ *   -> kind, pA            (PAKE)
+ *   <- pB, cB              (PAKE)
+ *   Noise_XXpsk0_25519_ChaChaPoly_SHA256,
+ *   prologue "crabby-nearby-v3-spake2-ristretto255"
+ *   -> psk, e (+ cA piggybacked)
  *   <- e, ee, s, es
  *   -> s, se
  *
- * Each side's public identity rides as the encrypted payload of its
- * static-key message and is checked against the decrypted static
- * key. The 6-digit PIN is stretched (50k iterated SHA-256, see
- * [pinPsk]) and mixed as the PSK before the first message, so a
- * wrong PIN fails decrypting message 1 — before any file metadata
- * is exchanged. After Split(), frames are ChaCha20-Poly1305 sealed
+ * A wrong PIN/token fails PAKE key confirmation before any file
+ * metadata is exchanged, and a passive capture gives no offline PIN
+ * test. Each side's public identity rides as the encrypted payload
+ * of its static-key message and is checked against the decrypted
+ * static key. After Split(), frames are ChaCha20-Poly1305 sealed
  * with per-direction counter nonces (32 zero bits || u64 LE counter)
  * and the frame header as AAD.
  *
- * STATUS: skeleton, never compiled or run. Crypto goes through JCA:
- * ChaCha20-Poly1305 Cipher (API 28+), HMAC-SHA256, SHA-256, and
- * X25519 KeyAgreement. X25519 availability through JCA varies by
- * Android version/provider — TODO(verify): confirm on target
- * devices, otherwise port foundation's x25519 (crates/foundation/
- * src/crypto.rs) to Kotlin. Raw X25519 public keys are 32 bytes;
- * JCA needs X.509 SubjectPublicKeyInfo wrapping (prefix below).
+ * STATUS: source-complete for v3, never compiled or run (no Android
+ * SDK in the dev VM). Crypto via JCA: ChaCha20-Poly1305 Cipher
+ * (API 28+), HMAC-SHA256, SHA-256, X25519 KeyAgreement (availability
+ * varies by Android version/provider — TODO(verify) on target
+ * devices). The PAKE itself is native Rust; see NativePake.kt.
  */
 object NoiseCrypto {
     // DER prefix for an X25519 SubjectPublicKeyInfo (RFC 8410):
@@ -122,22 +116,6 @@ object NoiseCrypto {
     }
 }
 
-/** Stretch the PIN into the 32-byte PSK. Mirrors core `pin_psk`. */
-fun pinPsk(pin: String): ByteArray {
-    var state = Protocol.sha256(
-        "crabby-nearby-pin-psk-v2:".toByteArray(Charsets.US_ASCII) +
-            pin.toByteArray(Charsets.US_ASCII)
-    )
-    val pinBytes = pin.toByteArray(Charsets.US_ASCII)
-    repeat(50_000) {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(state)
-        digest.update(pinBytes)
-        state = digest.digest()
-    }
-    return state
-}
-
 /** Noise HKDF (spec section 4.3): HMAC chain, not RFC 5869 HKDF. */
 private fun noiseHkdf(chainingKey: ByteArray, ikm: ByteArray, outputs: Int): List<ByteArray> {
     val tempKey = NoiseCrypto.hmacSha256(chainingKey, ikm)
@@ -161,7 +139,7 @@ private class SymmetricState(psk: ByteArray) {
         // Protocol name is longer than the hash, so h = SHA256(name).
         h = Protocol.sha256("Noise_XXpsk0_25519_ChaChaPoly_SHA256".toByteArray(Charsets.US_ASCII))
         ck = h
-        mixHash("crabby-nearby-v2".toByteArray(Charsets.US_ASCII)) // prologue
+        mixHash("crabby-nearby-v3-spake2-ristretto255".toByteArray(Charsets.US_ASCII)) // prologue
         mixKeyAndHash(psk) // XXpsk0: PSK mixed before the first message
     }
 
@@ -265,19 +243,43 @@ class SecureChannel(
     }
 }
 
-/** Sender side: -> psk, e / <- e, ee, s, es / -> s, se. */
-fun initiatorHandshake(socket: Socket, local: LocalIdentity, pin: String): SecureChannel {
+/**
+ * Sender side: PAKE (-> kind, pA / <- pB, cB), then
+ * -> psk, e (+cA) / <- e, ee, s, es / -> s, se.
+ * [secret] is the 6-digit PIN or a `ct1_` pairing token.
+ */
+fun initiatorHandshake(socket: Socket, local: LocalIdentity, secret: String): SecureChannel {
     val input = DataInputStream(socket.getInputStream())
     val output = socket.getOutputStream()
-    val state = SymmetricState(pinPsk(pin))
+
+    // PAKE: prove knowledge of the pairing secret without giving a
+    // passive capture anything to guess against offline.
+    val pake = NativePake.initiatorStart(secret)
+    Protocol.writeRawFrame(output, Protocol.FRAME_PAKE_1, pake.payload)
+    val (pakeKind, pakeReply) = Protocol.readRawFrame(input)
+    if (pakeKind == Protocol.FRAME_REJECT) {
+        pake.close()
+        throw NearbyRejected()
+    }
+    require(pakeKind == Protocol.FRAME_PAKE_2) { "unexpected PAKE message" }
+    val (psk, cA) = try {
+        pake.finish(pakeReply)
+    } catch (e: Exception) {
+        // Best-effort reject so the responder records a failed
+        // attempt (lockout) instead of waiting on EOF.
+        runCatching { Protocol.writeRawFrame(output, Protocol.FRAME_REJECT, ByteArray(0)) }
+        throw e
+    }
+
+    val state = SymmetricState(psk)
     val ephemeral = NoiseCrypto.generateKeypair()
 
-    // -> psk, e
+    // -> psk, e (plus PAKE confirmation tag cA)
     state.mixHash(ephemeral.publicKey)
     state.mixKey(ephemeral.publicKey) // PSK patterns also MixKey the ephemeral
     Protocol.writeRawFrame(
         output, Protocol.FRAME_HANDSHAKE_1,
-        ephemeral.publicKey + state.encryptAndHash(ByteArray(0)),
+        ephemeral.publicKey + state.encryptAndHash(ByteArray(0)) + cA,
     )
 
     // <- e, ee, s, es
@@ -309,34 +311,58 @@ fun initiatorHandshake(socket: Socket, local: LocalIdentity, pin: String): Secur
 }
 
 /**
- * Receiver side. A wrong PIN fails while decrypting message 1,
- * before any metadata is exchanged. On failure a plaintext REJECT
- * frame is sent best-effort so the sender learns it was refused
- * instead of seeing a bare EOF (carries no other information).
+ * Receiver side. [secrets] holds the PIN and/or QR token; the
+ * initiator declares which kind it is using in the first PAKE
+ * frame and only that secret runs (trying both would give an
+ * attacker two guesses per connection). A wrong secret fails PAKE
+ * key confirmation before any metadata is exchanged. On failure a
+ * plaintext REJECT frame is sent best-effort so the sender learns
+ * it was refused instead of seeing a bare EOF.
  */
-fun responderHandshake(socket: Socket, local: LocalIdentity, pin: String): SecureChannel {
+fun responderHandshake(
+    socket: Socket,
+    local: LocalIdentity,
+    secrets: List<String>,
+): SecureChannel {
     try {
-        return responderHandshakeInner(socket, local, pin)
+        return responderHandshakeInner(socket, local, secrets)
     } catch (e: Exception) {
         runCatching { Protocol.writeRawFrame(socket.getOutputStream(), Protocol.FRAME_REJECT, ByteArray(0)) }
         throw e
     }
 }
 
-private fun responderHandshakeInner(socket: Socket, local: LocalIdentity, pin: String): SecureChannel {
+private fun responderHandshakeInner(
+    socket: Socket,
+    local: LocalIdentity,
+    secrets: List<String>,
+): SecureChannel {
     val input = DataInputStream(socket.getInputStream())
     val output = socket.getOutputStream()
-    val state = SymmetricState(pinPsk(pin))
 
-    // <- psk, e
-    val (kind1, msg1) = Protocol.readRawFrame(input)
-    require(kind1 == Protocol.FRAME_HANDSHAKE_1 && msg1.size == 32 + 16) {
-        "unexpected handshake message"
+    // <- kind, pA (PAKE). Select the secret of the declared kind.
+    val (pakeKind, pakePayload) = Protocol.readRawFrame(input)
+    require(pakeKind == Protocol.FRAME_PAKE_1 && pakePayload.size == 33) {
+        "unexpected PAKE message"
     }
+    val declared = pakePayload[0]
+    val secret = secrets.firstOrNull { Protocol.secretKind(it) == declared }
+        ?: throw NearbyRejected()
+    val pake = NativePake.responderStart(secret, pakePayload)
+    Protocol.writeRawFrame(output, Protocol.FRAME_PAKE_2, pake.reply)
+
+    // <- psk, e, cA
+    val (kind1, msg1) = Protocol.readRawFrame(input)
+    if (kind1 != Protocol.FRAME_HANDSHAKE_1 || msg1.size != 32 + 16 + 32) {
+        pake.close()
+        throw IllegalArgumentException("unexpected handshake message")
+    }
+    val psk = pake.verify(msg1.copyOfRange(48, 80))
+    val state = SymmetricState(psk)
     val rePublic = msg1.copyOfRange(0, 32)
     state.mixHash(rePublic)
     state.mixKey(rePublic)
-    state.decryptAndHash(msg1.copyOfRange(32, msg1.size)) // verifies the PIN
+    state.decryptAndHash(msg1.copyOfRange(32, 48))
 
     // -> e, ee, s, es
     val ephemeral = NoiseCrypto.generateKeypair()

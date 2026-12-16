@@ -14,6 +14,10 @@
 //! - TREE_CONNECT, CREATE, READ, WRITE, CLOSE and QUERY_DIRECTORY
 //!   request/response codecs, plus a small synchronous [`SmbClient`]
 //!   that ties them together (`list`, `read_file`, `write_file`).
+//! - QUERY_INFO / SET_INFO (basic/standard info, rename, disposition
+//!   delete, end-of-file truncate), FLUSH and ECHO, with client
+//!   helpers `stat`, `rename`, `delete_path`, `mkdir`, `truncate`,
+//!   `flush`, `echo`.
 //! - **Message signing** (MS-SMB2 §3.1.4.1): HMAC-SHA256 for
 //!   2.0.2/2.1 (session key directly), AES-128-CMAC for 3.0/3.0.2 and
 //!   by default 3.1.1, plus negotiated AES-GMAC / HMAC-SHA256 signing
@@ -49,7 +53,8 @@
 //! - No Kerberos/SPNEGO mech other than NTLM, no anonymous/guest
 //!   fallback logic beyond empty-password NTLM, no DFS referrals, no
 //!   compounding, no credits management beyond echoing requests, no
-//!   oplocks/leases, no change notify, no IOCTL, no SMB1 fallback.
+//!   oplocks/leases, no change notify, no IOCTL, no byte-range LOCK,
+//!   no SMB1 fallback.
 //! - READ/WRITE are single-request (bounded by the server's max sizes);
 //!   large files are looped by the convenience helpers only.
 //! - QUERY_DIRECTORY decodes FileDirectoryInformation,
@@ -1264,6 +1269,219 @@ pub fn encode_query_directory_response(entries_buf: &[u8]) -> Vec<u8> {
     put_u16(&mut body, 2, (HEADER_LEN + 8) as u16);
     put_u32(&mut body, 4, entries_buf.len() as u32);
     body.extend_from_slice(entries_buf);
+    body
+}
+
+// ---------------------------------------------------------------- query/set info, flush, echo
+
+pub mod info_type {
+    pub const FILE: u8 = 0x01;
+    pub const FILESYSTEM: u8 = 0x02;
+    pub const SECURITY: u8 = 0x03;
+    pub const QUOTA: u8 = 0x04;
+}
+
+/// MS-FSCC file information classes used by QUERY_INFO/SET_INFO.
+pub mod file_info_class {
+    pub const BASIC: u8 = 4;
+    pub const STANDARD: u8 = 5;
+    pub const RENAME: u8 = 10;
+    pub const DISPOSITION: u8 = 13;
+    pub const END_OF_FILE: u8 = 20;
+}
+
+/// SMB2 QUERY_INFO request (MS-SMB2 §2.2.37).
+pub fn encode_query_info_request(
+    file_id: &FileId,
+    info_type: u8,
+    file_info_class: u8,
+    output_len: u32,
+) -> Vec<u8> {
+    let mut body = vec![0u8; 40];
+    put_u16(&mut body, 0, 41);
+    body[2] = info_type;
+    body[3] = file_info_class;
+    put_u32(&mut body, 4, output_len);
+    put_u16(&mut body, 8, (HEADER_LEN + 40) as u16); // input buffer offset
+                                                     // reserved(2), input length(4)=0, additional info(4)=0, flags(4)=0
+    body[24..40].copy_from_slice(file_id);
+    body
+}
+
+/// SMB2 QUERY_INFO response (§2.2.38) -> output buffer bytes.
+pub fn decode_query_info_response(body: &[u8]) -> SmbResult<Vec<u8>> {
+    if rd_u16(body, 0)? != 9 {
+        return Err(SmbError::Malformed("query info response structure size"));
+    }
+    let off = rd_u16(body, 2)? as usize;
+    let len = rd_u32(body, 4)? as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if off < HEADER_LEN {
+        return Err(SmbError::Malformed("query info output offset"));
+    }
+    Ok(slice(body, off - HEADER_LEN, len)?.to_vec())
+}
+
+pub fn encode_query_info_response(output: &[u8]) -> Vec<u8> {
+    let mut body = vec![0u8; 8];
+    put_u16(&mut body, 0, 9);
+    put_u16(&mut body, 2, (HEADER_LEN + 8) as u16);
+    put_u32(&mut body, 4, output.len() as u32);
+    body.extend_from_slice(output);
+    body
+}
+
+/// SMB2 SET_INFO request (MS-SMB2 §2.2.39).
+pub fn encode_set_info_request(
+    file_id: &FileId,
+    info_type: u8,
+    file_info_class: u8,
+    buffer: &[u8],
+) -> Vec<u8> {
+    let mut body = vec![0u8; 32];
+    put_u16(&mut body, 0, 33);
+    body[2] = info_type;
+    body[3] = file_info_class;
+    put_u32(&mut body, 4, buffer.len() as u32);
+    put_u16(&mut body, 8, (HEADER_LEN + 32) as u16);
+    // reserved(2), additional info(4)=0
+    body[16..32].copy_from_slice(file_id);
+    body.extend_from_slice(buffer);
+    body
+}
+
+/// FileRenameInformation (MS-FSCC §2.4.34): replace flag, root
+/// directory handle (0 = relative to share root), new name.
+pub fn encode_rename_info(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
+    let name = utf16le(new_name);
+    let mut buf = vec![0u8; 20];
+    buf[0] = u8::from(replace_if_exists);
+    put_u32(&mut buf, 16, name.len() as u32);
+    buf.extend_from_slice(&name);
+    buf
+}
+
+pub fn decode_rename_info(buf: &[u8]) -> SmbResult<(bool, String)> {
+    if buf.len() < 20 {
+        return Err(SmbError::Malformed("rename info too short"));
+    }
+    let name_len = rd_u32(buf, 16)? as usize;
+    Ok((buf[0] != 0, from_utf16le(slice(buf, 20, name_len)?)))
+}
+
+/// FileDispositionInformation: delete-on-close flag.
+pub fn encode_disposition_info(delete_pending: bool) -> Vec<u8> {
+    vec![u8::from(delete_pending)]
+}
+
+/// FileEndOfFileInformation: new EOF (truncate/extend).
+pub fn encode_end_of_file_info(len: u64) -> Vec<u8> {
+    len.to_le_bytes().to_vec()
+}
+
+/// FileBasicInformation (times + attributes, 40 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileBasicInfo {
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+    pub change_time: u64,
+    pub file_attributes: u32,
+}
+
+impl FileBasicInfo {
+    pub fn decode(buf: &[u8]) -> SmbResult<FileBasicInfo> {
+        if buf.len() < 40 {
+            return Err(SmbError::Malformed("basic info too short"));
+        }
+        Ok(FileBasicInfo {
+            creation_time: rd_u64(buf, 0)?,
+            last_access_time: rd_u64(buf, 8)?,
+            last_write_time: rd_u64(buf, 16)?,
+            change_time: rd_u64(buf, 24)?,
+            file_attributes: rd_u32(buf, 32)?,
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; 40];
+        put_u64(&mut buf, 0, self.creation_time);
+        put_u64(&mut buf, 8, self.last_access_time);
+        put_u64(&mut buf, 16, self.last_write_time);
+        put_u64(&mut buf, 24, self.change_time);
+        put_u32(&mut buf, 32, self.file_attributes);
+        buf
+    }
+    pub fn is_dir(&self) -> bool {
+        self.file_attributes & file_attributes::DIRECTORY != 0
+    }
+    pub fn modified_unix(&self) -> i64 {
+        filetime_to_unix(self.last_write_time)
+    }
+}
+
+/// FileStandardInformation (sizes + link/delete/dir flags, 24 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStandardInfo {
+    pub allocation_size: u64,
+    pub end_of_file: u64,
+    pub number_of_links: u32,
+    pub delete_pending: bool,
+    pub is_dir: bool,
+}
+
+impl FileStandardInfo {
+    pub fn decode(buf: &[u8]) -> SmbResult<FileStandardInfo> {
+        if buf.len() < 24 {
+            return Err(SmbError::Malformed("standard info too short"));
+        }
+        Ok(FileStandardInfo {
+            allocation_size: rd_u64(buf, 0)?,
+            end_of_file: rd_u64(buf, 8)?,
+            number_of_links: rd_u32(buf, 16)?,
+            delete_pending: buf[20] != 0,
+            is_dir: buf[21] != 0,
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; 24];
+        put_u64(&mut buf, 0, self.allocation_size);
+        put_u64(&mut buf, 8, self.end_of_file);
+        put_u32(&mut buf, 16, self.number_of_links);
+        buf[20] = u8::from(self.delete_pending);
+        buf[21] = u8::from(self.is_dir);
+        buf
+    }
+}
+
+/// Combined stat result from QUERY_INFO basic + standard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStat {
+    pub basic: FileBasicInfo,
+    pub standard: FileStandardInfo,
+}
+
+impl FileStat {
+    pub fn is_dir(&self) -> bool {
+        self.standard.is_dir || self.basic.is_dir()
+    }
+    pub fn size(&self) -> u64 {
+        self.standard.end_of_file
+    }
+}
+
+/// SMB2 FLUSH request (§2.2.17) / ECHO request (§2.2.28).
+pub fn encode_flush_request(file_id: &FileId) -> Vec<u8> {
+    let mut body = vec![0u8; 24];
+    put_u16(&mut body, 0, 24);
+    body[8..24].copy_from_slice(file_id);
+    body
+}
+
+pub fn encode_echo_request() -> Vec<u8> {
+    let mut body = vec![0u8; 4];
+    put_u16(&mut body, 0, 4);
     body
 }
 
@@ -2934,6 +3152,155 @@ impl SmbClient {
         }
         self.close(&created.file_id)
     }
+    /// Raw QUERY_INFO: returns the output buffer for `class`.
+    pub fn query_info(
+        &mut self,
+        file_id: &FileId,
+        info_type: u8,
+        class: u8,
+        output_len: u32,
+    ) -> SmbResult<Vec<u8>> {
+        let response = self.transact_ok(
+            cmd::QUERY_INFO,
+            encode_query_info_request(file_id, info_type, class, output_len),
+        )?;
+        decode_query_info_response(&response.body)
+    }
+
+    /// Raw SET_INFO with `buffer` for `class`.
+    pub fn set_info(
+        &mut self,
+        file_id: &FileId,
+        info_type: u8,
+        class: u8,
+        buffer: &[u8],
+    ) -> SmbResult<()> {
+        self.transact_ok(
+            cmd::SET_INFO,
+            encode_set_info_request(file_id, info_type, class, buffer),
+        )?;
+        Ok(())
+    }
+
+    /// Stat one path (file or directory) via QUERY_INFO basic +
+    /// standard. Path is share-relative, `\`-separated.
+    pub fn stat(&mut self, path: &str) -> SmbResult<FileStat> {
+        let created = self.create(&CreateRequest::open_read(path))?;
+        let result = (|| {
+            let basic = FileBasicInfo::decode(&self.query_info(
+                &created.file_id,
+                info_type::FILE,
+                file_info_class::BASIC,
+                64,
+            )?)?;
+            let standard = FileStandardInfo::decode(&self.query_info(
+                &created.file_id,
+                info_type::FILE,
+                file_info_class::STANDARD,
+                64,
+            )?)?;
+            Ok(FileStat { basic, standard })
+        })();
+        let _ = self.close(&created.file_id);
+        result
+    }
+
+    /// Rename/move within the share via SET_INFO
+    /// FileRenameInformation. The handle is opened with DELETE
+    /// access, as the protocol requires for rename.
+    pub fn rename(&mut self, from: &str, to: &str, replace_if_exists: bool) -> SmbResult<()> {
+        let request = CreateRequest {
+            desired_access: access::DELETE | access::SYNCHRONIZE,
+            file_attributes: 0,
+            share_access: 0x7,
+            create_disposition: disposition::OPEN,
+            create_options: 0,
+            name: from.to_string(),
+        };
+        let created = self.create(&request)?;
+        let result = self.set_info(
+            &created.file_id,
+            info_type::FILE,
+            file_info_class::RENAME,
+            &encode_rename_info(to, replace_if_exists),
+        );
+        let _ = self.close(&created.file_id);
+        result
+    }
+
+    /// Delete a file or empty directory via SET_INFO
+    /// FileDispositionInformation + close (the server removes it
+    /// when the handle closes; a non-empty directory fails there).
+    pub fn delete_path(&mut self, path: &str, is_dir: bool) -> SmbResult<()> {
+        let request = CreateRequest {
+            desired_access: access::DELETE | access::SYNCHRONIZE,
+            file_attributes: 0,
+            share_access: 0x7,
+            create_disposition: disposition::OPEN,
+            create_options: if is_dir {
+                create_options::DIRECTORY_FILE
+            } else {
+                create_options::NON_DIRECTORY_FILE
+            },
+            name: path.to_string(),
+        };
+        let created = self.create(&request)?;
+        let result = self.set_info(
+            &created.file_id,
+            info_type::FILE,
+            file_info_class::DISPOSITION,
+            &encode_disposition_info(true),
+        );
+        let closed = self.close(&created.file_id);
+        result.and(closed)
+    }
+
+    /// Create a directory (fails if it already exists).
+    pub fn mkdir(&mut self, path: &str) -> SmbResult<()> {
+        let request = CreateRequest {
+            desired_access: access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE,
+            file_attributes: file_attributes::DIRECTORY,
+            share_access: 0x7,
+            create_disposition: disposition::CREATE,
+            create_options: create_options::DIRECTORY_FILE,
+            name: path.to_string(),
+        };
+        let created = self.create(&request)?;
+        self.close(&created.file_id)
+    }
+
+    /// Truncate/extend a file to `len` bytes.
+    pub fn truncate(&mut self, path: &str, len: u64) -> SmbResult<()> {
+        let request = CreateRequest {
+            desired_access: access::FILE_WRITE_DATA | access::SYNCHRONIZE,
+            file_attributes: 0,
+            share_access: 0x7,
+            create_disposition: disposition::OPEN,
+            create_options: create_options::NON_DIRECTORY_FILE,
+            name: path.to_string(),
+        };
+        let created = self.create(&request)?;
+        let result = self.set_info(
+            &created.file_id,
+            info_type::FILE,
+            file_info_class::END_OF_FILE,
+            &encode_end_of_file_info(len),
+        );
+        let _ = self.close(&created.file_id);
+        result
+    }
+
+    /// FLUSH buffered writes for an open handle to stable storage.
+    pub fn flush(&mut self, file_id: &FileId) -> SmbResult<()> {
+        self.transact_ok(cmd::FLUSH, encode_flush_request(file_id))?;
+        Ok(())
+    }
+
+    /// ECHO keepalive / liveness probe.
+    pub fn echo(&mut self) -> SmbResult<()> {
+        self.transact_ok(cmd::ECHO, encode_echo_request())?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- tests
@@ -3718,6 +4085,61 @@ mod tests {
                         put_u16(&mut body, 0, 60);
                         body
                     }
+                    cmd::QUERY_INFO => {
+                        // body[3] = file info class
+                        let output = match packet.body[3] {
+                            file_info_class::BASIC => FileBasicInfo {
+                                creation_time: filetime_now(),
+                                last_access_time: filetime_now(),
+                                last_write_time: filetime_now(),
+                                change_time: filetime_now(),
+                                file_attributes: file_attributes::ARCHIVE,
+                            }
+                            .encode(),
+                            file_info_class::STANDARD => FileStandardInfo {
+                                allocation_size: 4096,
+                                end_of_file: 5,
+                                number_of_links: 1,
+                                delete_pending: false,
+                                is_dir: false,
+                            }
+                            .encode(),
+                            other => panic!("unexpected query info class {other}"),
+                        };
+                        encode_query_info_response(&output)
+                    }
+                    cmd::SET_INFO => {
+                        // Validate the buffer shape per class, like a
+                        // real server would reject malformed info.
+                        let class = packet.body[3];
+                        let buf_len = rd_u32(&packet.body, 4).unwrap() as usize;
+                        let buf_off = rd_u16(&packet.body, 8).unwrap() as usize;
+                        let buffer =
+                            &packet.body[buf_off - HEADER_LEN..buf_off - HEADER_LEN + buf_len];
+                        match class {
+                            file_info_class::RENAME => {
+                                let (replace, name) = decode_rename_info(buffer).unwrap();
+                                assert!(!replace);
+                                assert_eq!(name, "renamed.txt");
+                            }
+                            file_info_class::DISPOSITION => {
+                                assert_eq!(buffer, [1]);
+                            }
+                            file_info_class::END_OF_FILE => {
+                                assert_eq!(u64::from_le_bytes(buffer.try_into().unwrap()), 3);
+                            }
+                            other => panic!("unexpected set info class {other}"),
+                        }
+                        let mut body = vec![0u8; 2];
+                        put_u16(&mut body, 0, 2);
+                        body
+                    }
+                    cmd::FLUSH => {
+                        let mut body = vec![0u8; 4];
+                        put_u16(&mut body, 0, 4);
+                        body
+                    }
+                    cmd::ECHO => encode_echo_request(),
                     other => panic!("unexpected command {other}"),
                 };
                 let mut raw_response = Packet { header, body }.encode();
@@ -4116,6 +4538,58 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(client.negotiate(), Err(SmbError::Integrity(_))));
+        drop(client);
+        server.join().unwrap();
+    }
+    #[test]
+    fn info_codecs_roundtrip() {
+        let (replace, name) =
+            decode_rename_info(&encode_rename_info("dir\\new.txt", true)).unwrap();
+        assert!(replace);
+        assert_eq!(name, "dir\\new.txt");
+        let basic = FileBasicInfo {
+            creation_time: 1,
+            last_access_time: 2,
+            last_write_time: 3,
+            change_time: 4,
+            file_attributes: file_attributes::DIRECTORY,
+        };
+        assert_eq!(FileBasicInfo::decode(&basic.encode()).unwrap(), basic);
+        assert!(basic.is_dir());
+        let standard = FileStandardInfo {
+            allocation_size: 4096,
+            end_of_file: 5,
+            number_of_links: 1,
+            delete_pending: false,
+            is_dir: false,
+        };
+        assert_eq!(
+            FileStandardInfo::decode(&standard.encode()).unwrap(),
+            standard
+        );
+        assert!(decode_query_info_response(&[0, 0]).is_err());
+        assert!(FileBasicInfo::decode(&[0; 8]).is_err());
+    }
+
+    #[test]
+    fn query_set_info_flush_echo_end_to_end() {
+        let (port, server) = spawn_mock(MockConfig::default());
+        let mut client = login(port, SmbOptions::default()).unwrap();
+        client.echo().unwrap();
+        let stat = client.stat("hello.txt").unwrap();
+        assert_eq!(stat.size(), 5);
+        assert!(!stat.is_dir());
+        assert!(stat.basic.modified_unix() > 0);
+        client.rename("hello.txt", "renamed.txt", false).unwrap();
+        client.truncate("renamed.txt", 3).unwrap();
+        client.delete_path("renamed.txt", false).unwrap();
+        client.mkdir("newdir").unwrap();
+        // Flush on an open handle.
+        let created = client
+            .create(&CreateRequest::open_read("hello.txt"))
+            .unwrap();
+        client.flush(&created.file_id).unwrap();
+        client.close(&created.file_id).unwrap();
         drop(client);
         server.join().unwrap();
     }

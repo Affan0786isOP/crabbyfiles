@@ -5,6 +5,9 @@
 //! - PDF info dictionary basics (title/author/producer/dates, page count).
 //! - Text preview with UTF-8 / UTF-16 encoding detection.
 //! - Hex preview.
+//! - Preview-handler dispatch ([`preview_document`]): image/PDF/audio/
+//!   video metadata, archive + Office/EPUB container listings, CSV/TSV
+//!   tables, JSON/XML structure, Markdown, text, and binary hex.
 //!
 //! All parsers are defensive: truncated or hostile input yields `None` /
 //! partial fields, never a panic.
@@ -72,6 +75,17 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     }
     if data.starts_with(b"%PDF-") {
         return Some(parse_pdf(data));
+    }
+    if let Some(m) = image_metadata(data) {
+        // JPEG already returned above with EXIF; this covers PNG/GIF/
+        // BMP/WebP/Netpbm dimensions for the details pane.
+        return Some(m);
+    }
+    if let Some(m) = wav_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = mp4_metadata(data) {
+        return Some(m);
     }
     None
 }
@@ -754,6 +768,887 @@ pub fn preview_hex(data: &[u8], max_bytes: usize) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Preview handlers: one dispatch table for the preview pane, quick look,
+// properties details, and any future shell preview surface.
+//
+// Dispatch is magic-first, extension-second: a renamed file still gets the
+// handler its bytes deserve, and an unknown binary never falls into the
+// text handler just because it is called `.txt`. Every handler is bounded
+// (input caps in `preview_document_file`, line caps here) and defensive:
+// hostile/truncated input yields partial fields, never a panic, and never
+// executes, decompresses beyond the archive listers' own caps, or follows
+// external references (Office/EPUB XML is read as inert text).
+// ---------------------------------------------------------------------------
+
+/// Which preview handler claimed a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewHandlerKind {
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Archive,
+    /// ZIP-container documents: OOXML (docx/xlsx/pptx) and EPUB.
+    Office,
+    /// CSV/TSV tabular text.
+    Table,
+    /// JSON / XML / HTML structured text.
+    Structured,
+    Markdown,
+    Text,
+    Binary,
+}
+
+impl PreviewHandlerKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            PreviewHandlerKind::Image => "image",
+            PreviewHandlerKind::Pdf => "pdf",
+            PreviewHandlerKind::Audio => "audio",
+            PreviewHandlerKind::Video => "video",
+            PreviewHandlerKind::Archive => "archive",
+            PreviewHandlerKind::Office => "office",
+            PreviewHandlerKind::Table => "table",
+            PreviewHandlerKind::Structured => "structured",
+            PreviewHandlerKind::Markdown => "markdown",
+            PreviewHandlerKind::Text => "text",
+            PreviewHandlerKind::Binary => "binary",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewHandlerKind::Image => "Image",
+            PreviewHandlerKind::Pdf => "PDF document",
+            PreviewHandlerKind::Audio => "Audio",
+            PreviewHandlerKind::Video => "Video",
+            PreviewHandlerKind::Archive => "Archive",
+            PreviewHandlerKind::Office => "Office document",
+            PreviewHandlerKind::Table => "Table",
+            PreviewHandlerKind::Structured => "Structured text",
+            PreviewHandlerKind::Markdown => "Markdown",
+            PreviewHandlerKind::Text => "Text",
+            PreviewHandlerKind::Binary => "Binary data",
+        }
+    }
+}
+
+/// A handler's output: display lines plus ordered metadata fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewDocument {
+    pub handler: PreviewHandlerKind,
+    pub lines: Vec<String>,
+    pub fields: Vec<(String, String)>,
+    /// True when more content exists than `lines` shows.
+    pub truncated: bool,
+}
+
+impl PreviewDocument {
+    fn new(handler: PreviewHandlerKind) -> Self {
+        Self {
+            handler,
+            lines: Vec::new(),
+            fields: Vec::new(),
+            truncated: false,
+        }
+    }
+    fn field(&mut self, label: &str, value: impl Into<String>) {
+        let value = value.into();
+        let value = value.trim().trim_matches('\0').trim().to_string();
+        if !value.is_empty() && !self.fields.iter().any(|(l, _)| l == label) {
+            self.fields.push((label.to_string(), value));
+        }
+    }
+    fn absorb(&mut self, meta: Metadata) {
+        for (label, value) in meta.fields {
+            self.field(&label, value);
+        }
+    }
+    fn set_lines(&mut self, lines: Vec<String>, max_lines: usize) {
+        self.truncated = lines.len() > max_lines;
+        self.lines = lines.into_iter().take(max_lines).collect();
+    }
+}
+
+fn extension_of(name: &str) -> String {
+    name.rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_zip(data: &[u8]) -> bool {
+    data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+}
+
+fn looks_like_text(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let sample = &data[..data.len().min(4096)];
+    if sample.contains(&0) {
+        // UTF-16 text is full of NULs; let the encoding detector judge,
+        // then verify the decoded text is plausible (a binary blob can
+        // trip the NUL-pattern heuristic, e.g. [0,1,2,3,0,9]).
+        let encoding = detect_encoding(sample);
+        if !matches!(encoding, TextEncoding::Utf16Le | TextEncoding::Utf16Be) {
+            return false;
+        }
+        let decoded = decode_text(sample, encoding);
+        let total = decoded.chars().count().max(1);
+        let control = decoded
+            .chars()
+            .filter(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+            .count();
+        return control * 32 <= total;
+    }
+    let control = sample
+        .iter()
+        .filter(|&&b| b < 0x09 || (0x0E..0x20).contains(&b) && b != 0x1B)
+        .count();
+    control * 32 <= sample.len()
+}
+
+/// Pick the preview handler for `name` + leading `data` (magic first).
+pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
+    use PreviewHandlerKind as H;
+    let ext = extension_of(name);
+    // Magic bytes win over the name.
+    if data.starts_with(&[0xFF, 0xD8])
+        || data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"BM")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+        || (data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]))
+    {
+        return H::Image;
+    }
+    if data.starts_with(b"%PDF-") {
+        return H::Pdf;
+    }
+    if data.starts_with(b"ID3")
+        || data.starts_with(b"fLaC")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE")
+        || data.starts_with(b"OggS")
+    {
+        return H::Audio;
+    }
+    if data.len() >= 12 && &data[4..8] == b"ftyp" {
+        return H::Video;
+    }
+    if is_zip(data) {
+        return match ext.as_str() {
+            "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => H::Office,
+            _ => H::Archive,
+        };
+    }
+    if crate::archive::detect_format(data).is_some() {
+        return H::Archive;
+    }
+    // Extension dispatch, but only when the bytes do not contradict it:
+    // a binary blob named .csv is binary, not a table.
+    let textual = looks_like_text(data);
+    match ext.as_str() {
+        "csv" | "tsv" if textual => return H::Table,
+        "json" | "jsonl" | "xml" | "html" | "htm" | "svg" if textual => return H::Structured,
+        "md" | "markdown" if textual => return H::Markdown,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => return H::Audio,
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
+        | "tiff" | "avif" | "heic" | "ico" => return H::Image,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" => return H::Archive,
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => return H::Office,
+        _ => {}
+    }
+    if textual {
+        H::Text
+    } else {
+        H::Binary
+    }
+}
+
+/// Run the handler for `name` over `data` (already size-capped by the
+/// caller for archives; see `preview_document_file`).
+pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDocument {
+    use PreviewHandlerKind as H;
+    let max_lines = max_lines.max(1);
+    let handler = preview_handler_for(name, data);
+    let mut doc = PreviewDocument::new(handler);
+    match handler {
+        H::Image => {
+            if let Some(meta) = image_metadata(data) {
+                doc.absorb(meta);
+            }
+            if let Some(meta) = metadata_from_bytes(data) {
+                doc.absorb(meta);
+            }
+        }
+        H::Pdf => doc.absorb(parse_pdf(data)),
+        H::Audio => {
+            if let Some(meta) = metadata_from_bytes(data).or_else(|| wav_metadata(data)) {
+                doc.absorb(meta);
+            }
+        }
+        H::Video => {
+            if let Some(meta) = mp4_metadata(data) {
+                doc.absorb(meta);
+            }
+        }
+        H::Archive => archive_preview(data, max_lines, &mut doc),
+        H::Office => office_preview(name, data, max_lines, &mut doc),
+        H::Table => table_preview(name, data, max_lines, &mut doc),
+        H::Structured => structured_preview(name, data, max_lines, &mut doc),
+        H::Markdown => {
+            let tp = preview_text(data, max_lines.saturating_mul(4));
+            let headings: Vec<String> = tp
+                .lines
+                .iter()
+                .filter(|l| l.trim_start().starts_with('#'))
+                .cloned()
+                .collect();
+            if !headings.is_empty() {
+                doc.field("Headings", headings.len().to_string());
+            }
+            doc.set_lines(tp.lines, max_lines);
+            doc.truncated |= tp.truncated;
+        }
+        H::Text => {
+            let tp = preview_text(data, max_lines);
+            doc.field(
+                "Encoding",
+                match tp.encoding {
+                    TextEncoding::Utf8 => "UTF-8",
+                    TextEncoding::Utf16Le => "UTF-16 LE",
+                    TextEncoding::Utf16Be => "UTF-16 BE",
+                    TextEncoding::Latin1 => "Latin-1",
+                },
+            );
+            doc.set_lines(
+                tp.lines
+                    .into_iter()
+                    .map(|l| l.replace('\t', "    "))
+                    .collect(),
+                max_lines,
+            );
+            doc.truncated = tp.truncated;
+        }
+        H::Binary => {
+            let dump = preview_hex(data, max_lines.saturating_mul(16));
+            doc.truncated = data.len() > max_lines.saturating_mul(16);
+            doc.lines = dump.lines().map(str::to_string).collect();
+        }
+    }
+    doc
+}
+
+/// Preview a file from disk with per-handler read caps: text/structured
+/// 256 KiB, metadata 4 MiB, archives/office 64 MiB (their listers need
+/// the container; anything larger gets an honest size note, not a
+/// whole-file read into the UI worker).
+pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDocument> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let head = read_head(path, 8192)?;
+    let handler = preview_handler_for(&name, &head);
+    let cap: usize = match handler {
+        PreviewHandlerKind::Archive | PreviewHandlerKind::Office => 64 * 1024 * 1024,
+        PreviewHandlerKind::Table
+        | PreviewHandlerKind::Structured
+        | PreviewHandlerKind::Markdown
+        | PreviewHandlerKind::Text
+        | PreviewHandlerKind::Binary => 256 * 1024,
+        _ => 4 * 1024 * 1024,
+    };
+    if matches!(
+        handler,
+        PreviewHandlerKind::Archive | PreviewHandlerKind::Office
+    ) && size > cap as u64
+    {
+        let mut doc = PreviewDocument::new(handler);
+        doc.lines = vec![format!(
+            "Archive is {} bytes; listing is capped at {} bytes.",
+            size, cap
+        )];
+        doc.truncated = true;
+        return Some(doc);
+    }
+    let data = read_head(path, cap)?;
+    let mut doc = preview_document(&name, &data, max_lines);
+    if size > data.len() as u64
+        && matches!(
+            handler,
+            PreviewHandlerKind::Table
+                | PreviewHandlerKind::Structured
+                | PreviewHandlerKind::Markdown
+                | PreviewHandlerKind::Text
+                | PreviewHandlerKind::Binary
+        )
+    {
+        doc.truncated = true;
+    }
+    Some(doc)
+}
+
+fn archive_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    match crate::archive::list_archive(data) {
+        Ok(entries) => {
+            let total: u64 = entries.iter().map(|e| e.size).sum();
+            doc.field("Entries", entries.len().to_string());
+            doc.field("Uncompressed size", format!("{total} bytes"));
+            let lines = entries
+                .iter()
+                .map(|e| {
+                    if e.is_dir {
+                        format!("{}/", e.name.trim_end_matches('/'))
+                    } else {
+                        format!("{}  ({} bytes)", e.name, e.size)
+                    }
+                })
+                .collect();
+            doc.set_lines(lines, max_lines);
+        }
+        Err(e) => {
+            doc.lines = vec![format!("Cannot list archive: {e}")];
+        }
+    }
+}
+
+/// Extract inert text between `<prefix:tag ...>` and `</prefix:tag>`
+/// (namespace-agnostic local-name match), XML-unescaped.
+fn xml_tag_text(xml: &str, local: &str) -> Option<String> {
+    let bytes = xml.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = xml[search..].find('<') {
+        let lt = search + rel;
+        let rest = &xml[lt + 1..];
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
+            search = lt + 1;
+            continue;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        let tag = &rest[..name_end];
+        if tag.rsplit(':').next().unwrap_or(tag) != local {
+            search = lt + 1;
+            continue;
+        }
+        let gt = rest.find('>')?;
+        if rest[..gt].trim_end().ends_with('/') {
+            return None; // self-closing: present but empty
+        }
+        let inner_start = lt + 1 + gt + 1;
+        // Find the matching close tag by local name.
+        let mut pos = inner_start;
+        while let Some(rel) = xml[pos..].find("</") {
+            let close = pos + rel;
+            let crest = &xml[close + 2..];
+            let cend = crest
+                .find(|c: char| c.is_whitespace() || c == '>')
+                .unwrap_or(crest.len());
+            let ctag = &crest[..cend];
+            if ctag.rsplit(':').next().unwrap_or(ctag) == local {
+                let inner = &xml[inner_start..close];
+                // Strip any nested markup, keep text.
+                let mut text = String::new();
+                let mut in_tag = false;
+                for ch in inner.chars() {
+                    match ch {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        _ if !in_tag => text.push(ch),
+                        _ => {}
+                    }
+                }
+                let _ = bytes;
+                return Some(crate::net::xml_unescape(text.trim()));
+            }
+            pos = close + 2;
+        }
+        return None;
+    }
+    None
+}
+
+fn office_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let ext = extension_of(name);
+    doc.field(
+        "Doc type",
+        match ext.as_str() {
+            "docx" => "Word document",
+            "xlsx" => "Excel workbook",
+            "pptx" => "PowerPoint presentation",
+            "odt" => "OpenDocument text",
+            "ods" => "OpenDocument spreadsheet",
+            "odp" => "OpenDocument presentation",
+            "epub" => "EPUB book",
+            _ => "Office document",
+        },
+    );
+    let Ok(entries) = crate::archive::list_zip(data) else {
+        doc.lines = vec!["Cannot list document container.".to_string()];
+        return;
+    };
+    doc.field("Entries", entries.len().to_string());
+    // Core properties (OOXML docProps, ODF meta.xml, EPUB OPF) are inert
+    // XML: read title/creator/etc. as text, never resolve references.
+    let read_entry = |want: &dyn Fn(&str) -> bool| -> Option<String> {
+        let entry = entries.iter().find(|e| want(&e.name))?;
+        if entry.uncompressed_size > 1024 * 1024 {
+            return None;
+        }
+        let bytes = crate::archive::read_zip_entry(data, entry).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    if let Some(core) = read_entry(&|n| n == "docProps/core.xml" || n == "meta.xml") {
+        for (tag, label) in [
+            ("title", "Title"),
+            ("creator", "Author"),
+            ("lastModifiedBy", "Last modified by"),
+            ("subject", "Subject"),
+            ("keywords", "Keywords"),
+            ("created", "Created"),
+            ("modified", "Modified"),
+            ("date", "Date"),
+            ("language", "Language"),
+        ] {
+            if let Some(v) = xml_tag_text(&core, tag) {
+                doc.field(label, v);
+            }
+        }
+    }
+    if let Some(app) = read_entry(&|n| n == "docProps/app.xml") {
+        for (tag, label) in [
+            ("Pages", "Pages"),
+            ("Words", "Words"),
+            ("Paragraphs", "Paragraphs"),
+            ("Slides", "Slides"),
+            ("Company", "Company"),
+            ("Application", "Application"),
+        ] {
+            if let Some(v) = xml_tag_text(&app, tag) {
+                doc.field(label, v);
+            }
+        }
+    }
+    if ext == "epub" {
+        if let Some(opf) = read_entry(&|n| n.to_ascii_lowercase().ends_with(".opf")) {
+            for (tag, label) in [
+                ("title", "Title"),
+                ("creator", "Author"),
+                ("language", "Language"),
+                ("publisher", "Publisher"),
+                ("date", "Date"),
+                ("description", "Description"),
+            ] {
+                if let Some(v) = xml_tag_text(&opf, tag) {
+                    doc.field(label, v);
+                }
+            }
+        }
+    }
+    // Sheet / slide / chapter inventory as the visible lines.
+    let inventory: Vec<String> = entries
+        .iter()
+        .filter(|e| {
+            let n = e.name.to_ascii_lowercase();
+            (n.starts_with("xl/worksheets/sheet")
+                || n.starts_with("ppt/slides/slide")
+                || n.ends_with(".xhtml")
+                || n.ends_with(".html"))
+                && !e.is_dir
+        })
+        .map(|e| e.name.clone())
+        .collect();
+    if inventory.is_empty() {
+        let lines = entries
+            .iter()
+            .map(|e| format!("{}  ({} bytes)", e.name, e.uncompressed_size))
+            .collect();
+        doc.set_lines(lines, max_lines);
+    } else {
+        doc.set_lines(inventory, max_lines);
+    }
+}
+
+/// Split one CSV/TSV record honoring double-quoted fields (`""` = quote).
+fn split_delimited(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            quoted = true;
+        } else if c == delim {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn table_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let delim = if extension_of(name) == "tsv" {
+        '\t'
+    } else {
+        ','
+    };
+    let tp = preview_text(data, max_lines.saturating_add(1));
+    let rows: Vec<Vec<String>> = tp
+        .lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| split_delimited(l, delim))
+        .collect();
+    if let Some(header) = rows.first() {
+        doc.field("Columns", header.len().to_string());
+        doc.field("Header", header.join(", "));
+    }
+    doc.field("Rows shown", rows.len().saturating_sub(1).to_string());
+    let lines = rows.iter().map(|r| r.join("  |  ")).collect();
+    doc.set_lines(lines, max_lines);
+    doc.truncated |= tp.truncated;
+}
+
+fn structured_preview(name: &str, data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    let ext = extension_of(name);
+    let text = decode_text(data, detect_encoding(data));
+    let lines: Vec<String> = if ext == "json" || ext == "jsonl" {
+        pretty_json(&text)
+    } else {
+        pretty_xml(&text)
+    };
+    doc.field(
+        "Format",
+        match ext.as_str() {
+            "json" => "JSON",
+            "jsonl" => "JSON Lines",
+            "xml" => "XML",
+            "svg" => "SVG",
+            _ => "HTML",
+        },
+    );
+    doc.set_lines(lines, max_lines);
+}
+
+/// Indent JSON by structure (string-aware); invalid JSON degrades to
+/// plain lines rather than an error — this is a preview, not a parser.
+fn pretty_json(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut indent = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let push = |lines: &mut Vec<String>, cur: &mut String, indent: usize| {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("{}{}", "  ".repeat(indent), trimmed));
+        }
+        cur.clear();
+    };
+    for c in text.chars() {
+        if in_string {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                cur.push(c);
+            }
+            '{' | '[' => {
+                cur.push(c);
+                push(&mut lines, &mut cur, indent);
+                indent += 1;
+            }
+            '}' | ']' => {
+                push(&mut lines, &mut cur, indent);
+                indent = indent.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' => {
+                cur.push(c);
+                push(&mut lines, &mut cur, indent);
+            }
+            ':' => {
+                cur.push_str(": ");
+            }
+            ' ' | '\t' if cur.ends_with(": ") => {}
+            '\n' => push(&mut lines, &mut cur, indent),
+            _ => cur.push(c),
+        }
+        if lines.len() > 4096 {
+            break;
+        }
+    }
+    push(&mut lines, &mut cur, indent);
+    if lines.is_empty() {
+        text.lines().map(str::to_string).collect()
+    } else {
+        lines
+    }
+}
+
+/// One tag per line, indented by nesting depth (best-effort).
+fn pretty_xml(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut depth = 0usize;
+    let mut rest = text;
+    while !rest.is_empty() && lines.len() <= 4096 {
+        if let Some(stripped) = rest.strip_prefix('<') {
+            let Some(gt) = stripped.find('>') else { break };
+            let tag = &stripped[..gt + 1];
+            let closing = tag.starts_with('/');
+            let self_closing = tag.trim_end().ends_with("/>");
+            if closing {
+                depth = depth.saturating_sub(1);
+            }
+            lines.push(format!("{}<{}", "  ".repeat(depth), tag));
+            if !closing && !self_closing && !tag.starts_with('!') && !tag.starts_with('?') {
+                depth += 1;
+            }
+            rest = &stripped[gt + 1..];
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            let chunk = rest[..end].trim();
+            if !chunk.is_empty() {
+                lines.push(format!("{}{}", "  ".repeat(depth), chunk));
+            }
+            rest = &rest[end..];
+        }
+    }
+    if lines.is_empty() {
+        text.lines().map(str::to_string).collect()
+    } else {
+        lines
+    }
+}
+
+/// Dimensions/format for raster images without decoding pixels.
+pub fn image_metadata(data: &[u8]) -> Option<Metadata> {
+    let mut meta = Metadata::new("Image");
+    let (format, width, height) = if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        && data.len() >= 24
+        && &data[12..16] == b"IHDR"
+    {
+        (
+            "PNG image",
+            u32::from_be_bytes(data[16..20].try_into().ok()?),
+            u32::from_be_bytes(data[20..24].try_into().ok()?),
+        )
+    } else if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) && data.len() >= 10 {
+        (
+            "GIF image",
+            u16::from_le_bytes(data[6..8].try_into().ok()?) as u32,
+            u16::from_le_bytes(data[8..10].try_into().ok()?) as u32,
+        )
+    } else if data.starts_with(b"BM") && data.len() >= 26 {
+        let w = i32::from_le_bytes(data[18..22].try_into().ok()?);
+        let h = i32::from_le_bytes(data[22..26].try_into().ok()?);
+        ("BMP image", w.unsigned_abs(), h.unsigned_abs())
+    } else if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // VP8X carries canvas size-1 as 24-bit LE at offsets 24/27.
+        if &data[12..16] == b"VP8X" {
+            let w = 1 + (data[24] as u32 | (data[25] as u32) << 8 | (data[26] as u32) << 16);
+            let h = 1 + (data[27] as u32 | (data[28] as u32) << 8 | (data[29] as u32) << 16);
+            ("WebP image", w, h)
+        } else {
+            ("WebP image", 0, 0)
+        }
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        let (w, h) = jpeg_dimensions(data)?;
+        ("JPEG image", w, h)
+    } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
+        let text = String::from_utf8_lossy(&data[..data.len().min(256)]);
+        let mut nums = text
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|t| t.parse::<u32>().ok());
+        ("Netpbm image", nums.next()?, nums.next()?)
+    } else {
+        return None;
+    };
+    meta.kind = format;
+    if width > 0 && height > 0 {
+        meta.push("Dimensions", format!("{width} × {height} px"));
+    }
+    Some(meta)
+}
+
+fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        let marker = data[pos + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if len < 2 || pos + 2 + len > data.len() {
+            return None;
+        }
+        // SOF0/SOF1/SOF2 carry height/width after precision byte.
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) && len >= 7 {
+            let h = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as u32;
+            let w = u16::from_be_bytes([data[pos + 7], data[pos + 8]]) as u32;
+            return Some((w, h));
+        }
+        pos += 2 + len;
+    }
+    None
+}
+
+/// WAV (RIFF) fmt/data chunk summary.
+pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut meta = Metadata::new("WAV audio");
+    let mut pos = 12usize;
+    let mut byte_rate = 0u32;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = data.get(pos + 8..pos + 8 + len.min(data.len().saturating_sub(pos + 8)))?;
+        if id == b"fmt " && body.len() >= 16 {
+            let channels = u16::from_le_bytes(body[2..4].try_into().ok()?);
+            let rate = u32::from_le_bytes(body[4..8].try_into().ok()?);
+            byte_rate = u32::from_le_bytes(body[8..12].try_into().ok()?);
+            let bits = u16::from_le_bytes(body[14..16].try_into().ok()?);
+            meta.push("Channels", channels.to_string());
+            meta.push("Sample rate", format!("{rate} Hz"));
+            if bits > 0 {
+                meta.push("Bit depth", format!("{bits} bit"));
+            }
+        }
+        if id == b"data" && byte_rate > 0 {
+            let secs = len as f64 / byte_rate as f64;
+            meta.push("Duration", format!("{secs:.1} s"));
+        }
+        pos += 8 + len + (len % 2);
+    }
+    Some(meta)
+}
+
+/// MP4/MOV (ISO-BMFF) brand, duration, and track dimensions from boxes.
+pub fn mp4_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 12 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    let mut meta = Metadata::new("Video");
+    let brand = String::from_utf8_lossy(&data[8..12]).trim().to_string();
+    meta.push("Brand", brand);
+    fn boxes(data: &[u8], start: usize, end: usize, depth: usize, meta: &mut Metadata) {
+        if depth > 4 {
+            return;
+        }
+        let mut pos = start;
+        while pos + 8 <= end.min(data.len()) {
+            let size32 = u32::from_be_bytes(match data[pos..pos + 4].try_into() {
+                Ok(b) => b,
+                Err(_) => return,
+            }) as usize;
+            let kind = &data[pos + 4..pos + 8];
+            let (header, size) = if size32 == 1 && pos + 16 <= data.len() {
+                let large = u64::from_be_bytes(match data[pos + 8..pos + 16].try_into() {
+                    Ok(b) => b,
+                    Err(_) => return,
+                });
+                (16usize, large as usize)
+            } else if size32 == 0 {
+                (8usize, end - pos)
+            } else {
+                (8usize, size32)
+            };
+            if size < header || pos + size > data.len() && kind != b"mdat" {
+                // Truncated final box (common in a head-only read): stop.
+                if pos + header > data.len() {
+                    return;
+                }
+            }
+            let body_start = pos + header;
+            let body_end = (pos + size).min(data.len());
+            match kind {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    boxes(data, body_start, body_end, depth + 1, meta)
+                }
+                b"mvhd" if body_end - body_start >= 20 => {
+                    let version = data[body_start];
+                    let (timescale, duration) = if version == 1 && body_end - body_start >= 32 {
+                        (
+                            u32::from_be_bytes(
+                                data[body_start + 20..body_start + 24].try_into().unwrap(),
+                            ),
+                            u64::from_be_bytes(
+                                data[body_start + 24..body_start + 32].try_into().unwrap(),
+                            ),
+                        )
+                    } else {
+                        (
+                            u32::from_be_bytes(
+                                data[body_start + 12..body_start + 16].try_into().unwrap(),
+                            ),
+                            u32::from_be_bytes(
+                                data[body_start + 16..body_start + 20].try_into().unwrap(),
+                            ) as u64,
+                        )
+                    };
+                    if timescale > 0 {
+                        meta.push(
+                            "Duration",
+                            format!("{:.1} s", duration as f64 / timescale as f64),
+                        );
+                    }
+                }
+                b"tkhd" if body_end - body_start >= 8 => {
+                    // Width/height are the last 8 bytes, 16.16 fixed point.
+                    let w =
+                        u32::from_be_bytes(data[body_end - 8..body_end - 4].try_into().unwrap())
+                            >> 16;
+                    let h =
+                        u32::from_be_bytes(data[body_end - 4..body_end].try_into().unwrap()) >> 16;
+                    if w > 0 && h > 0 {
+                        meta.push("Dimensions", format!("{w} × {h} px"));
+                    }
+                }
+                _ => {}
+            }
+            if size == 0 {
+                return;
+            }
+            pos += size;
+        }
+    }
+    boxes(data, 0, data.len(), 0, &mut meta);
+    Some(meta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1857,155 @@ mod tests {
             "00000000  48 65 6c 6c 6f 2c 20 77  6f 72 6c 64 21 00 01 02  |Hello, world!...|"
         ));
         assert_eq!(dump.lines().count(), 1);
+    }
+    #[test]
+    fn handler_dispatch_magic_beats_extension() {
+        assert_eq!(
+            preview_handler_for("photo.txt", &[0xFF, 0xD8, 0xFF, 0xD9]),
+            PreviewHandlerKind::Image
+        );
+        assert_eq!(
+            preview_handler_for("data.csv", b"a,b\n1,2\n"),
+            PreviewHandlerKind::Table
+        );
+        // Binary named .csv is binary, not a table.
+        assert_eq!(
+            preview_handler_for("data.csv", &[0, 1, 2, 3, 0, 9]),
+            PreviewHandlerKind::Binary
+        );
+        assert_eq!(
+            preview_handler_for("book.epub", b"PK\x03\x04rest"),
+            PreviewHandlerKind::Office
+        );
+        assert_eq!(
+            preview_handler_for("bundle.zip", b"PK\x03\x04rest"),
+            PreviewHandlerKind::Archive
+        );
+    }
+
+    #[test]
+    fn table_and_structured_previews() {
+        let doc = preview_document("t.csv", b"name,note\n\"a, b\",\"say \"\"hi\"\"\"\n", 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Table);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Columns" && v == "2"));
+        assert!(doc.lines[1].contains("a, b"), "{:?}", doc.lines);
+        assert!(doc.lines[1].contains("say \"hi\""), "{:?}", doc.lines);
+
+        let doc = preview_document("t.json", br#"{"a":[1,2],"b":"x,y"}"#, 20);
+        assert_eq!(doc.handler, PreviewHandlerKind::Structured);
+        assert!(
+            doc.lines.iter().any(|l| l.trim() == "\"b\": \"x,y\""),
+            "{:?}",
+            doc.lines
+        );
+
+        let doc = preview_document("t.xml", b"<root><child>hi</child></root>", 20);
+        assert!(
+            doc.lines.iter().any(|l| l.trim() == "hi"),
+            "{:?}",
+            doc.lines
+        );
+    }
+
+    #[test]
+    fn image_wav_mp4_metadata_without_decode() {
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        let doc = preview_document("x.png", &png, 5);
+        assert!(doc
+            .fields
+            .iter()
+            .any(|(l, v)| l == "Dimensions" && v == "640 × 480 px"));
+
+        // Minimal WAV: fmt (stereo 44.1k 16-bit) + 1s of data.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&176400u32.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&176400u32.to_le_bytes());
+        let meta = wav_metadata(&wav).expect("wav");
+        assert_eq!(meta.get("Sample rate"), Some("44100 Hz"));
+        assert_eq!(meta.get("Duration"), Some("1.0 s"));
+
+        // Minimal MP4: ftyp + moov/mvhd (timescale 600, 3600 = 6s).
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.extend_from_slice(&0u32.to_be_bytes());
+        let mut mvhd = vec![0u8; 20];
+        mvhd[12..16].copy_from_slice(&600u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&3600u32.to_be_bytes());
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&((8 + mvhd.len()) as u32).to_be_bytes());
+        moov_body.extend_from_slice(b"mvhd");
+        moov_body.extend_from_slice(&mvhd);
+        mp4.extend_from_slice(&((8 + moov_body.len()) as u32).to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&moov_body);
+        let meta = mp4_metadata(&mp4).expect("mp4");
+        assert_eq!(meta.get("Brand"), Some("isom"));
+        assert_eq!(meta.get("Duration"), Some("6.0 s"));
+    }
+
+    #[test]
+    fn office_and_archive_previews() {
+        // Build a docx-shaped zip with core properties via our writer.
+        let mut writer = crate::archive::ZipWriter::new();
+        writer.add_file(
+            "docProps/core.xml",
+            b"<?xml version=\"1.0\"?><cp:coreProperties><dc:title>Quarterly &amp; Plan</dc:title><dc:creator>Ada</dc:creator></cp:coreProperties>",
+            true,
+        );
+        writer.add_file(
+            "docProps/app.xml",
+            b"<Properties><Pages>3</Pages><Words>120</Words></Properties>",
+            true,
+        );
+        writer.add_file("word/document.xml", b"<w:document/>", false);
+        let zip = writer.finish();
+        let doc = preview_document("plan.docx", &zip, 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Office);
+        assert!(
+            doc.fields
+                .iter()
+                .any(|(l, v)| l == "Title" && v == "Quarterly & Plan"),
+            "{:?}",
+            doc.fields
+        );
+        assert!(doc.fields.iter().any(|(l, v)| l == "Author" && v == "Ada"));
+        assert!(doc.fields.iter().any(|(l, v)| l == "Pages" && v == "3"));
+
+        let doc = preview_document("plan.zip", &zip, 2);
+        assert_eq!(doc.handler, PreviewHandlerKind::Archive);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Entries" && v == "3"));
+        assert_eq!(doc.lines.len(), 2);
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn hostile_inputs_do_not_panic() {
+        for data in [
+            &b""[..],
+            b"\x00\xff",
+            b"PK\x03\x04",
+            b"<root",
+            b"{\"a\":",
+            b"RIFF",
+        ] {
+            for name in ["x.docx", "x.csv", "x.json", "x.mp4", "x.wav", "x.png"] {
+                let _ = preview_document(name, data, 5);
+            }
+        }
     }
 }

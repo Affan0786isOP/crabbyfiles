@@ -24,7 +24,7 @@ use crabby_core::sftp::{
     HostKeyAssessment, HostKeyInfo, KnownHost, SftpAuth, SftpClient, SftpEntry, SftpError,
     SftpOptions,
 };
-use crabby_core::smb::{self, CreateRequest, DirEntry as SmbDirEntry};
+use crabby_core::smb::{self, DirEntry as SmbDirEntry};
 use crabby_core::{HttpClient, NtlmCredentials, SmbClient, SmbOptions, Url};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -494,6 +494,8 @@ pub(crate) struct RemoteSession {
     pub scroll: f32,
     pub status: String,
     client: Client,
+    /// Inline rename editor for the selected entry (F2), if open.
+    rename: Option<TextField>,
     /// Path prefix inside the share/server root (SMB share subpath,
     /// FTP initial dir, DAV/HTTP base path is in the client).
     root_prefix: String,
@@ -656,26 +658,9 @@ impl RemoteSession {
                 ftp.delete(&format!("/{}", full))
                     .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
             }
-            Client::Smb(smb) => {
-                let req = CreateRequest {
-                    desired_access: smb::access::DELETE | smb::access::SYNCHRONIZE,
-                    file_attributes: 0,
-                    share_access: 0x7,
-                    create_disposition: smb::disposition::OPEN,
-                    create_options: smb::create_options::DELETE_ON_CLOSE
-                        | if is_dir {
-                            smb::create_options::DIRECTORY_FILE
-                        } else {
-                            smb::create_options::NON_DIRECTORY_FILE
-                        },
-                    name: full.replace('/', "\\"),
-                };
-                let created = smb
-                    .create(&req)
-                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))?;
-                smb.close(&created.file_id)
-                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
-            }
+            Client::Smb(smb) => smb
+                .delete_path(&full.replace('/', "\\"), is_dir)
+                .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => if is_dir {
                 sftp.rmdir(&full)
             } else {
@@ -695,24 +680,44 @@ impl RemoteSession {
             Client::Ftp(ftp) => ftp
                 .mkdir(&format!("/{}", full))
                 .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
-            Client::Smb(smb) => {
-                let req = CreateRequest {
-                    desired_access: smb::access::FILE_READ_ATTRIBUTES | smb::access::SYNCHRONIZE,
-                    file_attributes: smb::file_attributes::DIRECTORY,
-                    share_access: 0x7,
-                    create_disposition: smb::disposition::CREATE,
-                    create_options: smb::create_options::DIRECTORY_FILE,
-                    name: full.replace('/', "\\"),
-                };
-                let created = smb
-                    .create(&req)
-                    .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())]))?;
-                smb.close(&created.file_id)
-                    .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())]))
-            }
+            Client::Smb(smb) => smb
+                .mkdir(&full.replace('/', "\\"))
+                .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => sftp
                 .mkdir(&full)
                 .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
+            Client::Http { .. } => Err(i18n::t("net.http_read_only")),
+        }
+    }
+    /// Rename `rel` to `new_name` in the same directory. WebDAV
+    /// MOVE and SMB SET_INFO rename are server-side (no download);
+    /// SFTP rename likewise. FTP has no rename in the core client.
+    fn rename(&mut self, rel: &str, new_name: &str) -> Result<(), String> {
+        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+            return Err(i18n::tf(
+                "net.rename_failed",
+                &[("error", &i18n::t("net.rename_bad_name"))],
+            ));
+        }
+        let parent = parent_remote(rel).unwrap_or_default();
+        let dest = join_remote(&parent, new_name);
+        let full_from = self.full(rel);
+        let full_to = self.full(&dest);
+        match &mut self.client {
+            Client::Dav(dav) => dav
+                .move_to(rel, &dest, false)
+                .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
+            Client::Smb(smb) => smb
+                .rename(
+                    &full_from.replace('/', "\\"),
+                    &full_to.replace('/', "\\"),
+                    false,
+                )
+                .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
+            Client::Sftp(sftp) => sftp
+                .rename(&full_from, &full_to)
+                .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
+            Client::Ftp(_) => Err(i18n::t("net.ftp_rename_unsupported")),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
@@ -1093,6 +1098,7 @@ fn connect(
         scroll: 0.0,
         status: String::new(),
         client,
+        rename: None,
         root_prefix,
     };
     let entries = session.list("")?;
@@ -1470,6 +1476,52 @@ impl App {
         }
     }
 
+    fn network_start_rename(&mut self) {
+        if let Some(session) = &mut self.network.session {
+            if !session.protocol.writable() {
+                session.status = i18n::t("net.http_read_only");
+                return;
+            }
+            if let Some(entry) = session
+                .selected
+                .and_then(|i| session.entries.get(i).cloned())
+            {
+                let mut field = TextField::new(ui::WidgetId(41), &i18n::t("common.name"));
+                field.set_text(entry.name.clone());
+                field.select_all();
+                session.rename = Some(field);
+            }
+        }
+    }
+
+    fn network_commit_rename(&mut self) {
+        let Some(session) = &mut self.network.session else {
+            return;
+        };
+        let Some(field) = session.rename.take() else {
+            return;
+        };
+        let new_name = field.text().trim().to_string();
+        let Some(entry) = session
+            .selected
+            .and_then(|i| session.entries.get(i).cloned())
+        else {
+            return;
+        };
+        if new_name == entry.name {
+            return;
+        }
+        let rel = join_remote(&session.dir, &entry.name);
+        match session.rename(&rel, &new_name) {
+            Ok(()) => {
+                session.refresh();
+                session.status = i18n::tf("net.renamed", &[("name", &new_name)]);
+                session.selected = session.entries.iter().position(|e| e.name == new_name);
+            }
+            Err(e) => session.status = e,
+        }
+    }
+
     fn network_new_folder(&mut self) {
         if let Some(session) = &mut self.network.session {
             if !session.protocol.writable() {
@@ -1589,8 +1641,38 @@ impl App {
             }
             return Some(false);
         }
+        if self
+            .network
+            .session
+            .as_ref()
+            .is_some_and(|s| s.rename.is_some())
+        {
+            match key {
+                Key::Enter => self.network_commit_rename(),
+                Key::Escape => {
+                    if let Some(s) = &mut self.network.session {
+                        s.rename = None;
+                    }
+                }
+                _ => {
+                    if let Some(field) = self
+                        .network
+                        .session
+                        .as_mut()
+                        .and_then(|s| s.rename.as_mut())
+                    {
+                        Self::edit_field_key(field, key, mods);
+                    }
+                }
+            }
+            return Some(false);
+        }
         if self.network.session.is_some() && self.focus == Focus::None {
             match key {
+                Key::F(2) => {
+                    self.network_start_rename();
+                    return Some(false);
+                }
                 Key::Up | Key::Down => {
                     if let Some(s) = &mut self.network.session {
                         if !s.entries.is_empty() {
@@ -1638,6 +1720,15 @@ impl App {
     pub(crate) fn network_text(&mut self, s: &str) -> bool {
         if self.network.pending_host_key.is_some() {
             return true; // swallow typing while the prompt is up
+        }
+        if let Some(field) = self
+            .network
+            .session
+            .as_mut()
+            .and_then(|s| s.rename.as_mut())
+        {
+            field.insert(s);
+            return true;
         }
         if let Some(d) = &mut self.network.dialog {
             match d.focus {
@@ -1956,14 +2047,40 @@ impl App {
                     t.surface_hover
                 },
             );
-            text.draw(
-                p,
-                &text.fit(&e.name, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
-                list_x + 58.0,
-                y + row_h / 2.0 + 5.0,
-                t.font_size,
-                t.text,
-            );
+            if s.selected == Some(i) {
+                if let Some(field) = &s.rename {
+                    self.draw_field(
+                        p,
+                        text,
+                        Rect::new(
+                            list_x + 52.0,
+                            y + (row_h - 30.0) / 2.0,
+                            (list_w * 0.44 - 64.0).max(120.0),
+                            30.0,
+                        ),
+                        field,
+                        true,
+                    );
+                } else {
+                    text.draw(
+                        p,
+                        &text.fit(&e.name, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
+                        list_x + 58.0,
+                        y + row_h / 2.0 + 5.0,
+                        t.font_size,
+                        t.text,
+                    );
+                }
+            } else {
+                text.draw(
+                    p,
+                    &text.fit(&e.name, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
+                    list_x + 58.0,
+                    y + row_h / 2.0 + 5.0,
+                    t.font_size,
+                    t.text,
+                );
+            }
             text.draw(
                 p,
                 &text.fit(
@@ -2436,6 +2553,8 @@ mod tests {
                 content_type: None,
                 last_modified: None,
                 etag: None,
+                creation_date: None,
+                status: 200,
             },
             DavEntry {
                 href: "/dav/docs/report.pdf".into(),
@@ -2445,6 +2564,8 @@ mod tests {
                 content_type: Some("application/pdf".into()),
                 last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
                 etag: None,
+                creation_date: None,
+                status: 200,
             },
             DavEntry {
                 href: "/dav/docs/sub/".into(),
@@ -2454,6 +2575,8 @@ mod tests {
                 content_type: None,
                 last_modified: None,
                 etag: None,
+                creation_date: None,
+                status: 200,
             },
         ];
         let mapped = dav_to_remote(&entries, "docs");
