@@ -871,7 +871,7 @@ fn start_rect(h: f32, bh: f32) -> Rect {
 /// `None` when the desktop is too short to hold it clear of
 /// the status line and taskbar (never drawn overlapped).
 fn desktop_widgets_rect(w: f32, h: f32, bh: f32) -> Option<Rect> {
-    let card = Rect::new(36.0, 176.0, 264.0f32.min((w - 72.0).max(0.0)), 76.0);
+    let card = Rect::new(124.0, 176.0, 264.0f32.min((w - 72.0).max(0.0)), 76.0);
     if card.width() < 180.0 || card.bottom() > h - bh - 44.0 {
         return None;
     }
