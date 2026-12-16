@@ -369,9 +369,7 @@ mod density_tests {
 
     #[test]
     fn presets_clamp_and_metrics() {
-        let _guard = TEST_DENSITY_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(UiDensity::default().preset_name(), "default");
         assert_eq!(
             UiDensity::preset("compact").unwrap().preset_name(),
