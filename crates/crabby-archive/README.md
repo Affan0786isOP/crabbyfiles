@@ -44,7 +44,7 @@ new dependencies). Container/codec work is reused read-only from
   central-directory encryption/AES/strong-encryption counts
   (unknown reported as unknown). Extraction refuses later split
   volumes and multi-disk members before writing anything.
-- Password-protected entries are detected- Listing health (`src/analysis.rs`): duplicate destinations,
+- Listing health (`src/analysis.rs`): duplicate destinations,
   case-insensitive collisions, unsafe names, link/split/encrypted
   counts, largest entries, real packed savings (unknown packed
   sizes counted, never estimated) in a sidebar panel. Create
@@ -53,9 +53,13 @@ new dependencies). Container/codec work is reused read-only from
   names, trailing dot/space) and file-is-parent entry names.
 - Password-protected entries are detected (ZIP central-directory
   flag bit 0 / AES method, RAR5 encryption record, 7z AES coder in
-  the folder chain) and flagged in the table. Decryption is
-  **not** supported yet; encrypted entries are refused for extract
-  and skipped-with-note in tests. No password prompt is faked.
+  the folder chain) and flagged in the table. ZIP decryption is
+  supported in the model (`*_with_password` APIs): traditional
+  ZipCrypto and WinZip AES (AE-1/AE-2, AES-128/192/256,
+  stored/deflate), with wrong-password and tamper failures
+  reported honestly. ZIP strong encryption and encrypted 7z/RAR
+  entries are refused with the reason. No encrypted-ZIP writer
+  is offered, and the GUI has no password prompt yet.
 - Listing controls: filter box (Ctrl+F), sort cycle (archive
   order / name / size / newest), bounded entry Preview (text
   with truncation note, binary as hex head, encrypted/link
@@ -92,7 +96,7 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
-- 7z/RAR writing, archive passwords (encrypt or decrypt),
+- RAR writing, encrypted-archive writing, 7z/RAR decryption,
   assembling/extracting split archives (volumes are detected and
   refused honestly, not joined), ZIP64 listing/extraction in core
   (probed and reported here, still refused by the lister), and

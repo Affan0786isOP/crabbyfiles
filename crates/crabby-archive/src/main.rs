@@ -4,9 +4,10 @@
 //! Open/list/extract/test ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd, 7z
 //! and RAR5 (stored) via crabby-core; create ZIP/TAR/TAR.GZ/7Z from
 //! a drag-and-drop queue (the Format button cycles all four).
-//! Password-protected entries are detected and flagged; traditional
-//! ZIP password decryption is supported, AES/strong/7z/RAR
-//! encryption is refused with the reason and never faked.
+//! Password-protected entries are detected and flagged; ZIP
+//! password decryption (traditional ZipCrypto and WinZip AES)
+//! is supported in the model, strong/7z/RAR encryption is
+//! refused with the reason and never faked.
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
@@ -407,7 +408,7 @@ impl App {
                 lines.push("Multi-disk archive: other volumes are required.".into());
             }
             if let Some(n) = z.encrypted_entries {
-                lines.push(format!("Encrypted entries: {n} (traditional ZIP password supported; AES/strong/7z/RAR not)"));
+                lines.push(format!("Encrypted entries: {n} (traditional ZIP password and WinZip AES supported; strong/7z/RAR not)"));
             }
         }
         if let Some(t) = &probe.tar {
@@ -1284,7 +1285,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
                     format!(" · {}", entry.detail)
                 },
                 if entry.encryption.is_encrypted() {
-                    " — password-protected (traditional ZIP password supported)"
+                    " — password-protected (traditional ZIP password / WinZip AES supported)"
                 } else {
                     ""
                 }

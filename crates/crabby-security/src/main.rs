@@ -1794,7 +1794,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, line) in text
         .wrap(
-            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-256/SHA-512 supported; SHA-1 not yet (no audited SHA-1 in tree).",
+            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-256/SHA-512 supported; SHA-1 not yet wired.",
             12.5,
             card.width() - 48.0,
             4,
