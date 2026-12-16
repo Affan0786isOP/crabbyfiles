@@ -87,7 +87,8 @@ pub struct Track {
     pub year: Option<u32>,
     pub track_no: Option<u32>,
     /// Seconds. `None` when no parser could determine it (common for
-    /// MP3 without TLEN, MKV/WebM in P1) — the UI shows `--:--`.
+    /// MP3 without TLEN, or MKV/WebM without a Duration element)
+    /// — the UI shows `--:--`.
     pub duration_secs: Option<f64>,
     pub size_bytes: u64,
     /// Sidecar/embedded subtitle tracks discovered for this item.
@@ -155,6 +156,14 @@ impl Track {
     pub fn apply_tags(&mut self, head: &[u8]) {
         if self.cover.is_none() {
             self.cover = extract_cover_art(head);
+        }
+        if crate::matroska::looks_like_ebml(head) {
+            if let Ok(info) = crate::matroska::parse_matroska(head) {
+                if let Some(title) = info.title.filter(|t| !t.is_empty()) {
+                    self.title = title;
+                }
+            }
+            return;
         }
         if head.starts_with(b"OggS") {
             if let Some(info) = crate::ogg::probe_ogg_head(head) {
@@ -481,6 +490,13 @@ pub fn duration_from_bytes(data: &[u8], path: &Path) -> Option<f64> {
     }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE".as_slice()) {
         return wav_duration(data);
+    }
+    if crate::matroska::looks_like_ebml(data) {
+        // Info Duration x TimestampScale; metadata sits before
+        // the first Cluster, so the head window suffices.
+        return crate::matroska::parse_matroska(data)
+            .ok()
+            .and_then(|info| info.duration_secs);
     }
     if data.starts_with(b"OggS") {
         // Granule duration, only when EOS is inside the window
@@ -902,5 +918,14 @@ mod tests {
         assert_eq!(track.title, "So What");
         assert_eq!(track.artist, "Miles Davis");
         assert_eq!(track.track_no, Some(1));
+    }
+    #[test]
+    fn matroska_duration_and_title_from_head() {
+        let data = crate::matroska::test_fixtures::sample_mkv();
+        let path = PathBuf::from("/v/harbor.mkv");
+        assert_eq!(duration_from_bytes(&data, &path), Some(5400.0));
+        let mut track = Track::from_path(1, path, data.len() as u64).expect("video");
+        track.apply_tags(&data);
+        assert_eq!(track.title, "The Quiet Harbor");
     }
 }
