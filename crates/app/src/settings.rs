@@ -456,7 +456,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_pref: ThemePref::System,
-            accent_hex: ACCENTS[0].1.to_string(),
+            // Crab orange by default (the suite identity accent);
+            // a saved accent choice always wins over this default.
+            accent_hex: "#EA580C".to_string(),
             density: Density::Comfortable,
             font_size: 14,
             ui_scale_pct: 100,
@@ -860,7 +862,7 @@ impl AppSettings {
     }
 
     pub(crate) fn accent_color(&self) -> Color {
-        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0x00, 0x67, 0xc0))
+        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0xea, 0x58, 0x0c))
     }
 
     /// The shared accessibility settings object for this record:
@@ -909,14 +911,20 @@ impl AppSettings {
     }
 
     pub(crate) fn theme(&self) -> Theme {
-        let base = match self.theme_pref {
-            ThemePref::Glass => Theme::glass(),
-            ThemePref::Dark => Theme::dark(),
-            ThemePref::Light => Theme::light(),
-            ThemePref::System if system_dark() => Theme::dark(),
-            ThemePref::System => Theme::light(),
+        // Explorer carries the Crabby design system (harbor navy /
+        // warm paper / crab orange from the shared suite palette),
+        // not the generic grey/blue `ui::Theme` defaults: the
+        // flagship surface must read as the same OS as the suite
+        // apps in Light, Dark and Glass. The user's accent and
+        // density/font settings still layer on top.
+        let kind = match self.theme_pref {
+            ThemePref::Glass => ui::ThemeKind::Glass,
+            ThemePref::Dark => ui::ThemeKind::Dark,
+            ThemePref::Light => ui::ThemeKind::Light,
+            ThemePref::System if system_dark() => ui::ThemeKind::Dark,
+            ThemePref::System => ui::ThemeKind::Light,
         };
-        let themed = base
+        let themed = crabby_suite_ui::theme_for(kind)
             .with_accent(self.accent_color())
             .with_density(self.density_settings(), self.font_size as f32);
         // High contrast wins over accent/density colours (AAA
@@ -3860,5 +3868,63 @@ mod tests {
         assert_eq!(plain.a11y_settings().contrast, ui::ContrastMode::Off);
         assert!(!plain.a11y_settings().focus_indicator.always_visible);
         assert_eq!(plain.a11y_settings().focus_indicator.thickness, 2.0);
+    }
+
+    #[test]
+    fn explorer_theme_carries_crabby_identity() {
+        // Default accent is crab orange, and every theme's surfaces
+        // come from the shared suite palette (warm paper / harbor
+        // navy / glass), never the generic grey/blue defaults.
+        assert_eq!(AppSettings::default().accent_hex, "#EA580C");
+        for (pref, kind) in [
+            (ThemePref::Light, ui::ThemeKind::Light),
+            (ThemePref::Dark, ui::ThemeKind::Dark),
+            (ThemePref::Glass, ui::ThemeKind::Glass),
+        ] {
+            let s = AppSettings {
+                theme_pref: pref,
+                ..AppSettings::default()
+            };
+            let t = s.theme();
+            let pal = crabby_suite_ui::palette(kind);
+            assert_eq!(t.kind, kind);
+            assert_eq!(t.text, pal.ink, "{pref:?} ink");
+            assert_eq!(t.border, pal.border, "{pref:?} border");
+            // Body and secondary text stay WCAG AA on the content
+            // surface they are read on (composited for Glass).
+            let content = t.content.blend_over(t.background);
+            for fg in [t.text, t.text_muted] {
+                assert!(
+                    fg.contrast_ratio(content) >= 4.5,
+                    "{pref:?} text contrast {:.2}",
+                    fg.contrast_ratio(content)
+                );
+            }
+            // The crab accent (small text: breadcrumbs, links)
+            // clears AA on the resting background after shading.
+            assert!(
+                t.accent.contrast_ratio(t.background) >= 4.5,
+                "{pref:?} accent contrast {:.2}",
+                t.accent.contrast_ratio(t.background)
+            );
+            // Selection tint keeps body text legible.
+            let sel = t.surface_selected.blend_over(content);
+            assert!(t.text.contrast_ratio(sel) >= 4.5, "{pref:?} selection");
+        }
+        // Light and Dark are visibly different materials, and Dark
+        // is harbor navy (blue-dominant), not neutral grey.
+        let light = AppSettings {
+            theme_pref: ThemePref::Light,
+            ..AppSettings::default()
+        }
+        .theme();
+        let dark = AppSettings {
+            theme_pref: ThemePref::Dark,
+            ..AppSettings::default()
+        }
+        .theme();
+        assert_ne!(light.background, dark.background);
+        assert!(dark.background.b > dark.background.r + 20);
+        assert!(light.background.r > light.background.b);
     }
 }

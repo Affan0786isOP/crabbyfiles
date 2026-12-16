@@ -674,6 +674,27 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
     let (w, h) = (1280.0f32, 820.0f32);
     app.win_w = w;
     match scene {
+        "explorer-home" => {
+            // The everyday list view: preview pane open, one file
+            // selected so the selected row + preview card show.
+            // Prefer an image entry (richer preview) when present.
+            app.preview_open = true;
+            let pick = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).cloned())
+                .filter(|e| !e.is_dir)
+                .max_by_key(|e| e.name.to_lowercase().contains("mockup"));
+            if let Some(entry) = pick {
+                app.tab().selected = HashSet::from([entry.path]);
+                app.ensure_preview();
+                let started = Instant::now();
+                while app.preview_cache.borrow().is_none()
+                    && started.elapsed() < Duration::from_secs(5)
+                {
+                    app.poll_thumbs();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         "search-filters" => {
             // Wait for the background index (CRABBY_INDEX_ROOT).
             let started = Instant::now();

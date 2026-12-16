@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**637 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**640 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates.
 
 ## Index
 
@@ -60,7 +60,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/search](#fileexplorersearch) — 3 shots. File search, content search and command palette
 - [file-explorer/tags-collections](#fileexplorertagscollections) — 6 shots. Tags, collections, shelf and pinned items
 - [file-explorer/updates-recovery](#fileexplorerupdatesrecovery) — 3 shots. Update prompts and crash recovery
-- [file-explorer/views-themes](#fileexplorerviewsthemes) — 16 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
+- [file-explorer/views-themes](#fileexplorerviewsthemes) — 19 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qacontactsheets) — 4 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 54 shots. Settings / Control Center categories and confirmations
@@ -1434,7 +1434,7 @@ Update prompts and crash recovery
 
 ## file-explorer/views-themes
 
-File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
+File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus. `explorer-home-{light,dark,glass}.png` regenerate with `CRABBY_RENDER_SCENE=explorer-home CRABBY_THEME=<theme> CRABBY_RENDER=<out.ppm> EXPLORER_START_DIR=<demo-folder> crabbyfiles` (palette-quantize the PPM to PNG like the suite shots).
 
 ### app2.png
 <img src="file-explorer/views-themes/app2.png" width="720" alt="app2.png">
@@ -1447,6 +1447,15 @@ File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handler
 
 ### dark.png
 <img src="file-explorer/views-themes/dark.png" width="720" alt="dark.png">
+
+### explorer-home-dark.png
+<img src="file-explorer/views-themes/explorer-home-dark.png" width="720" alt="explorer-home-dark.png">
+
+### explorer-home-glass.png
+<img src="file-explorer/views-themes/explorer-home-glass.png" width="720" alt="explorer-home-glass.png">
+
+### explorer-home-light.png
+<img src="file-explorer/views-themes/explorer-home-light.png" width="720" alt="explorer-home-light.png">
 
 ### focus.png
 <img src="file-explorer/views-themes/focus.png" width="720" alt="focus.png">
