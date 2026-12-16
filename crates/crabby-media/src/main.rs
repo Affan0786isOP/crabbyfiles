@@ -835,8 +835,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         )
     } else {
         (
-            "WAV/FLAC/Vorbis decode in",
-            "pure Rust; MP3/Opus indexed.",
+            "WAV/FLAC/MP3 decode in",
+            "pure Rust; Opus indexed.",
             "Label shows output path.",
         )
     };
@@ -1295,7 +1295,7 @@ fn draw_nowbar(
     }
 
     // Progress: decoded waveform when the engine has one, else a
-    // plain progress track (demo / MP3-indexed / video).
+    // plain progress track (demo / indexed-only / video).
     let prog = progress_rect(w, h);
     let frac = app.player.progress(&app.library);
     match app.player.output.waveform() {
@@ -1510,7 +1510,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 /// Headless decode check: prints codec/format/duration and, for
 /// decodable files, exact decoded frame count + peak/RMS. Exit
-/// code 0 = decoded (or indexed, for MP3), 1 = error.
+/// code 0 = decoded (or indexed, for Opus), 1 = error.
 fn probe(
     path: &std::path::Path,
     dump_pcm: Option<&std::path::Path>,

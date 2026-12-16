@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**425 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**426 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -56,7 +56,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/updates-recovery](#file-explorerupdates-recovery) — 3 shots. Update prompts and crash recovery
 - [file-explorer/views-themes](#file-explorerviews-themes) — 16 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
-- [qa-contact-sheets](#qa-contact-sheets) — 3 shots. QA contact sheets grouping many screens
+- [qa-contact-sheets](#qa-contact-sheets) — 4 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 39 shots. Settings / Control Center categories and confirmations
 - [shell/desktop-taskbar](#shelldesktop-taskbar) — 17 shots. Desktop, taskbar, tray, utilities and toasts
 - [shell/launcher](#shelllauncher) — 10 shots. Start/launcher (Windows, Linux and Crabby styles) and suite tiles
@@ -1560,3 +1560,6 @@ Size & density customization QA: Compact / Default / Spacious / Large presets in
 ![density/light/spacious-desktop.png](density/light/spacious-desktop.png)
 
 ![density/light/spacious-settings.png](density/light/spacious-settings.png)
+
+### morning-2026-12-16-contact-sheet.png
+<img src="qa-contact-sheets/morning-2026-12-16-contact-sheet.png" width="720" alt="morning-2026-12-16-contact-sheet.png">

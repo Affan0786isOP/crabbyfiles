@@ -1,22 +1,27 @@
-//! MPEG audio synthesis: Layers I/II decode to PCM; Layer III core
-//! pieces (side info, Huffman engine, requantization, alias
-//! reduction, IMDCT) without the ISO Huffman code tables yet.
+//! MPEG audio synthesis: Layers I, II, and III decode to PCM.
 //!
-//! Honest scope, measured against FFmpeg 8.1.2 encodes/decodes:
+//! Honest scope, measured against FFmpeg 8.1.2 / libmp3lame
+//! encodes and FFmpeg decodes (2026-12-16 matrix: mono, stereo,
+//! joint/MS stereo, VBR, 24-320 kbit/s, all nine sample rates,
+//! tonal and transient/short-block signals):
 //! - Layer I and Layer II (MPEG-1/2/2.5, mono/stereo/dual/intensity
-//!   joint stereo, CRC frames skipped over) synthesize real PCM.
-//!   On multi-tone/chirp fixtures the output matches FFmpeg's decode
-//!   at 55-63 dB SNR (the residual is the synthesis-window
-//!   approximation below, well under Layer II quantization noise).
-//! - Layer III does *not* synthesize yet: the 32 Huffman tables and
-//!   scalefactor-band tables from ISO/IEC 11172-3 Annex B are not
-//!   embedded, so `read_frames` on an .mp3 still returns
-//!   `Unsupported`. What is here and tested: side-info parsing
-//!   (MPEG-1 and LSF), a table-driven Huffman pair/quad decoder
-//!   (sign + linbits handling), requantization, alias-reduction
-//!   butterflies, long/short/start/end IMDCT with overlap-add, and
-//!   frequency inversion into the shared polyphase filterbank.
-//!   Dropping the ISO tables in is the remaining step.
+//!   joint stereo, CRC frames skipped over) synthesize real PCM
+//!   at 55-63 dB SNR vs FFmpeg (the residual is the
+//!   synthesis-window approximation below).
+//! - Layer III synthesizes real PCM at 54-63 dB SNR vs FFmpeg
+//!   across that matrix: ISO Huffman/band tables
+//!   ([`crate::mp3_l3_tables`]), bit reservoir with seek priming,
+//!   MPEG-1 scfsi and LSF scalefactor partitions, big-values and
+//!   count1 Huffman decoding with linbits, requantization with
+//!   pretab/subblock gain, MS and intensity joint stereo, short
+//!   block reordering, alias reduction, long/short/start/end
+//!   IMDCT with overlap-add, frequency inversion, and the shared
+//!   polyphase filterbank. Intensity stereo and mixed blocks are
+//!   implemented per spec and unit-tested, but libmp3lame did not
+//!   emit either in the matrix, so those two paths have no
+//!   encoder-fixture coverage yet. Corrupt or reservoir-starved
+//!   frames conceal as silence and the reservoir keeps advancing,
+//!   so the stream stays in sync.
 //!
 //! Synthesis window: instead of transcribing the standard's
 //! 512-coefficient D table, the prototype is generated from a
@@ -41,6 +46,14 @@ impl<'a> BitReader<'a> {
     }
     pub fn bits_read(&self) -> usize {
         self.pos
+    }
+    pub fn len_bits(&self) -> usize {
+        self.data.len() * 8
+    }
+    /// Jump to an absolute bit position (granule ancillary skip
+    /// and count1 checkpoint restore).
+    pub fn seek_bits(&mut self, pos: usize) {
+        self.pos = pos;
     }
     pub fn get(&mut self, n: u32) -> Option<u32> {
         if n == 0 {
@@ -681,10 +694,11 @@ pub fn decode_quad(
     Some(vals)
 }
 
-/// Alias-reduction butterflies across subband boundaries.
-/// `xr` is [subband][18] flattened. Skipped for short blocks
-/// (except the first two subbands of mixed blocks) by callers.
-pub fn alias_reduction(xr: &mut [f32; 576]) {
+/// Alias-reduction butterflies across the first `boundaries`
+/// subband boundaries (31 for long blocks, `mixed_long_subbands
+/// - 1` for mixed blocks, 0 for short blocks). `xr` is
+/// [subband][18] flattened.
+pub fn alias_reduction(xr: &mut [f32; 576], boundaries: usize) {
     // cs/ca pairs; cs^2 + ca^2 = 1 (energy-preserving rotation).
     const CS: [f32; 8] = [
         0.8574929, 0.8817420, 0.9496286, 0.9833146, 0.9955178, 0.9991606, 0.9998992, 0.9999937,
@@ -693,7 +707,7 @@ pub fn alias_reduction(xr: &mut [f32; 576]) {
         -0.5144958, -0.4717320, -0.3133775, -0.1819132, -0.0945742, -0.0409656, -0.0141986,
         -0.0035500,
     ];
-    for sb in 0..31 {
+    for sb in 0..boundaries.min(31) {
         for i in 0..8 {
             let a_idx = sb * 18 + 17 - i;
             let b_idx = (sb + 1) * 18 + i;
@@ -714,7 +728,7 @@ fn imdct_window(block_type: u32) -> [f64; 36] {
                 *slot = match i {
                     0..=17 => (pi / 36.0 * (i as f64 + 0.5)).sin(),
                     18..=23 => 1.0,
-                    24..=29 => (pi / 12.0 * (i as f64 - 24.0 + 0.5)).sin(),
+                    24..=29 => (pi / 12.0 * (i as f64 - 18.0 + 0.5)).sin(),
                     _ => 0.0,
                 };
             }
@@ -766,14 +780,21 @@ impl Imdct {
     /// subband). Returns time-domain subband samples in the same
     /// [subband][18] layout, ready for frequency inversion +
     /// polyphase.
-    pub fn granule(&mut self, xr: &[f32; 576], block_type: u32, mixed_block: bool) -> [f32; 576] {
+    pub fn granule(
+        &mut self,
+        xr: &[f32; 576],
+        block_type: u32,
+        mixed_block: bool,
+        mixed_long_subbands: usize,
+    ) -> [f32; 576] {
         let pi = std::f64::consts::PI;
         let mut out = [0f32; 576];
         for sb in 0..32 {
-            let short = block_type == 2 && !(mixed_block && sb < 2);
+            let short = block_type == 2 && !(mixed_block && sb < mixed_long_subbands);
             let mut time = [0f64; 36];
             if short {
-                // Three 12-point IMDCTs at offsets 0, 6, 12.
+                // Three 12-point IMDCTs at offsets 6, 12, 18
+                // (window w occupies 6+6w .. 17+6w of the 36).
                 for win in 0..3 {
                     for n in 0..12 {
                         let window = (pi / 12.0 * (n as f64 + 0.5)).sin();
@@ -782,7 +803,7 @@ impl Imdct {
                             let x = xr[sb * 18 + win * 6 + k] as f64;
                             acc += x * (pi / 12.0 * (n as f64 + 3.5) * (2 * k + 1) as f64).cos();
                         }
-                        time[win * 6 + n] += window * acc / 3.0;
+                        time[6 + win * 6 + n] += window * acc;
                     }
                 }
             } else {
@@ -793,7 +814,7 @@ impl Imdct {
                         let x = xr[sb * 18 + k] as f64;
                         acc += x * (pi / 36.0 * (n as f64 + 9.5) * (2 * k + 1) as f64).cos();
                     }
-                    time[n] = w[n] * acc / 9.0;
+                    time[n] = w[n] * acc;
                 }
             }
             for t in 0..18 {
@@ -855,6 +876,755 @@ pub fn granule_pair_to_pcm(
     for block in &blocks {
         synth.push(block, out);
     }
+}
+
+// ------------------------------------------------------------------
+// Layer III granule decoding: scalefactors, Huffman spectrum,
+// requantization, joint stereo, reorder, alias reduction, IMDCT,
+// polyphase PCM. Tables in `crate::mp3_l3_tables`.
+// ------------------------------------------------------------------
+
+use crate::mp3_l3_tables::{
+    lsf_slen, sfb_long_starts, sfb_short_starts, COUNT1_A, COUNT1_B, HUFF_TREES, LINBITS,
+    LSF_PARTITIONS_LONG, LSF_PARTITIONS_MIXED, LSF_PARTITIONS_SHORT,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockKind {
+    Long,
+    Short,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scalefactors {
+    /// Long bands 0..=21 (band 21 is not transmitted; 0, or the
+    /// intensity position copied from band 20 during stereo).
+    long: [u32; 22],
+    /// Short bands 0..=12 per window (band 12 not transmitted).
+    short: [[u32; 3]; 13],
+    /// Bits each band's scalefactor was stored with (LSF
+    /// intensity-stereo illegal-position check).
+    long_slen: [u32; 22],
+    short_slen: [u32; 13],
+    preflag: bool,
+}
+
+/// Streaming Layer III state: the bit reservoir (main-data bytes
+/// preceding the current frame), per-channel IMDCT overlap, and
+/// granule-0 scalefactors for MPEG-1 scfsi reuse.
+pub struct Layer3State {
+    reservoir: Vec<u8>,
+    imdct: [Imdct; 2],
+    prev_long_sf: [[u32; 21]; 2],
+}
+
+impl Default for Layer3State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Layer3State {
+    pub fn new() -> Self {
+        Self {
+            reservoir: Vec::new(),
+            imdct: [Imdct::new(), Imdct::new()],
+            prev_long_sf: [[0; 21]; 2],
+        }
+    }
+
+    /// Clear synthesis state (IMDCT overlap, scfsi) but keep the
+    /// reservoir: after a corrupt frame the main-data stream
+    /// position must still advance for the next frame.
+    pub fn reset_synthesis(&mut self) {
+        self.imdct[0].reset();
+        self.imdct[1].reset();
+        self.prev_long_sf = [[0; 21]; 2];
+    }
+
+    /// Full reset including the reservoir (stream restart).
+    pub fn reset(&mut self) {
+        self.reservoir.clear();
+        self.reset_synthesis();
+    }
+
+    /// Prime the reservoir with main-data bytes from frames
+    /// before a seek target, so the target frame's
+    /// `main_data_begin` can reach back into them. Only the last
+    /// 1024 bytes are kept (the reach is at most 511).
+    pub fn prime_reservoir(&mut self, bytes: &[u8]) {
+        self.reservoir.clear();
+        let keep = bytes.len().min(1024);
+        self.reservoir
+            .extend_from_slice(&bytes[bytes.len() - keep..]);
+    }
+
+    fn advance_reservoir(&mut self, main: &[u8]) {
+        self.reservoir.extend_from_slice(main);
+        if self.reservoir.len() > 1024 {
+            let drop = self.reservoir.len() - 1024;
+            self.reservoir.drain(..drop);
+        }
+    }
+}
+
+/// Main-data region of a Layer III frame (after header, CRC, and
+/// side information): the bytes that form the reservoir stream.
+pub fn layer3_main_data<'a>(header: &FrameHeader, frame: &'a [u8]) -> &'a [u8] {
+    let start = 4 + if header.crc_protected { 2 } else { 0 } + side_info_len(header);
+    frame.get(start..).unwrap_or(&[])
+}
+
+fn block_kind(g: &GranuleInfo) -> BlockKind {
+    if g.window_switching && g.block_type == 2 {
+        if g.mixed_block {
+            BlockKind::Mixed
+        } else {
+            BlockKind::Short
+        }
+    } else {
+        BlockKind::Long
+    }
+}
+
+/// Long bands in a mixed block / long subbands in a mixed block,
+/// by sample rate. The split is the first two subbands (36
+/// lines), four subbands (72 lines) at 8 kHz.
+fn mixed_split(sample_rate: u32) -> (usize, usize, usize) {
+    // (long bands, long subbands, long lines)
+    match sample_rate {
+        44100 | 48000 | 32000 => (8, 2, 36),
+        8000 => (6, 4, 72),
+        _ => (6, 2, 36), // LSF rates
+    }
+}
+
+/// Read one granule/channel's scalefactors (part 2). `scfsi` is
+/// the frame's scfsi flags for this channel, `prev` the previous
+/// granule's long scalefactors (MPEG-1 granule 1 reuse), and
+/// `intensity_right` selects the LSF intensity slen tables.
+#[allow(clippy::too_many_arguments)]
+fn read_scalefactors(
+    header: &FrameHeader,
+    g: &GranuleInfo,
+    kind: BlockKind,
+    scfsi: [bool; 4],
+    prev: &[u32; 21],
+    granule_index: usize,
+    intensity_right: bool,
+    br: &mut BitReader,
+) -> DecodeResult<Scalefactors> {
+    let mut sf = Scalefactors::default();
+    let lsf = header.version != MpegVersion::V1;
+    if !lsf {
+        let (slen1, slen2) = slen(g.scalefac_compress);
+        sf.preflag = g.preflag;
+        match kind {
+            BlockKind::Long => {
+                // scfsi groups: bands 0-5, 6-10, 11-15, 16-20.
+                const GROUPS: [(usize, usize); 4] = [(0, 6), (6, 11), (11, 16), (16, 21)];
+                for band in 0..21 {
+                    let bits = if band < 11 { slen1 } else { slen2 };
+                    sf.long_slen[band] = bits;
+                    let group = GROUPS.iter().position(|&(_, end)| band < end).unwrap();
+                    if granule_index == 1 && scfsi[group] {
+                        sf.long[band] = prev[band];
+                    } else {
+                        sf.long[band] = need(br.get(bits))?;
+                    }
+                }
+            }
+            BlockKind::Short => {
+                for band in 0..12 {
+                    let bits = if band < 6 { slen1 } else { slen2 };
+                    sf.short_slen[band] = bits;
+                    for win in 0..3 {
+                        sf.short[band][win] = need(br.get(bits))?;
+                    }
+                }
+            }
+            BlockKind::Mixed => {
+                let (long_bands, _, _) = mixed_split(header.sample_rate);
+                for band in 0..long_bands {
+                    sf.long_slen[band] = slen1;
+                    sf.long[band] = need(br.get(slen1))?;
+                }
+                for band in 3..12 {
+                    let bits = if band < 6 { slen1 } else { slen2 };
+                    sf.short_slen[band] = bits;
+                    for win in 0..3 {
+                        sf.short[band][win] = need(br.get(bits))?;
+                    }
+                }
+            }
+        }
+        return Ok(sf);
+    }
+    // LSF: four slen values covering partition counts of the
+    // scalefactors in transmission order.
+    let (slens, preflag, partition) = lsf_slen(g.scalefac_compress, intensity_right);
+    sf.preflag = preflag;
+    let counts = match kind {
+        BlockKind::Long => LSF_PARTITIONS_LONG[partition],
+        BlockKind::Short => LSF_PARTITIONS_SHORT[partition],
+        BlockKind::Mixed => LSF_PARTITIONS_MIXED[partition],
+    };
+    // Flattened transmission-order destinations.
+    #[derive(Clone, Copy)]
+    enum Dest {
+        Long(usize),
+        Short(usize, usize),
+    }
+    let mut dests: Vec<Dest> = Vec::with_capacity(36);
+    match kind {
+        BlockKind::Long => {
+            for band in 0..21 {
+                dests.push(Dest::Long(band));
+            }
+        }
+        BlockKind::Short => {
+            for band in 0..12 {
+                for win in 0..3 {
+                    dests.push(Dest::Short(band, win));
+                }
+            }
+        }
+        BlockKind::Mixed => {
+            let (long_bands, _, _) = mixed_split(header.sample_rate);
+            for band in 0..long_bands {
+                dests.push(Dest::Long(band));
+            }
+            for band in 3..12 {
+                for win in 0..3 {
+                    dests.push(Dest::Short(band, win));
+                }
+            }
+        }
+    }
+    let mut idx = 0usize;
+    for (part, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            let Some(&dest) = dests.get(idx) else { break };
+            idx += 1;
+            let value = need(br.get(slens[part]))?;
+            match dest {
+                Dest::Long(band) => {
+                    sf.long[band] = value;
+                    sf.long_slen[band] = slens[part];
+                }
+                Dest::Short(band, win) => {
+                    sf.short[band][win] = value;
+                    sf.short_slen[band] = slens[part];
+                }
+            }
+        }
+    }
+    Ok(sf)
+}
+
+/// Decode one big-values pair from an ISO Huffman tree,
+/// including linbits extension and sign bits.
+fn decode_huff_pair(table: u32, br: &mut BitReader) -> Option<(i32, i32)> {
+    if table == 0 {
+        return Some((0, 0));
+    }
+    let tree = HUFF_TREES.get(table as usize).copied()?;
+    if tree.is_empty() {
+        return None; // tables 4 and 14 are not used
+    }
+    let mut pos = 0usize;
+    let value = loop {
+        let entry = *tree.get(pos)?;
+        pos += 1;
+        if entry >= 0 {
+            break entry as i32;
+        }
+        if br.get(1)? == 1 {
+            pos += (-entry) as usize;
+        }
+    };
+    let (mut x, mut y) = (value / 16, value % 16);
+    let linbits = LINBITS[table as usize];
+    if x == 15 && linbits > 0 {
+        x += br.get(linbits)? as i32;
+    }
+    if x != 0 && br.get(1)? != 0 {
+        x = -x;
+    }
+    if y == 15 && linbits > 0 {
+        y += br.get(linbits)? as i32;
+    }
+    if y != 0 && br.get(1)? != 0 {
+        y = -y;
+    }
+    Some((x, y))
+}
+
+/// Decode one count1 quadruple (v, w, x, y) with sign bits.
+fn decode_count1(table_select: bool, br: &mut BitReader) -> Option<[i32; 4]> {
+    let codes = if table_select { &COUNT1_B } else { &COUNT1_A };
+    let mut code = 0u32;
+    let mut pattern = None;
+    for len in 1..=6u8 {
+        code = (code << 1) | br.get(1)?;
+        for (p, &(c, l)) in codes.iter().enumerate() {
+            if l == len && c as u32 == code {
+                pattern = Some(p);
+                break;
+            }
+        }
+        if pattern.is_some() {
+            break;
+        }
+    }
+    let pattern = pattern?;
+    let mut vals = [
+        ((pattern >> 3) & 1) as i32,
+        ((pattern >> 2) & 1) as i32,
+        ((pattern >> 1) & 1) as i32,
+        (pattern & 1) as i32,
+    ];
+    for v in &mut vals {
+        if *v != 0 && br.get(1)? != 0 {
+            *v = -*v;
+        }
+    }
+    Some(vals)
+}
+
+/// Per-line metadata in IMDCT layout, for requantization and
+/// joint-stereo processing.
+#[derive(Clone, Copy, Default)]
+struct LineMeta {
+    /// Band order index (frequency-ordered; mixed short bands
+    /// continue after the mixed long bands).
+    order: usize,
+    /// Scalefactor exponent term for `requantize_l3`.
+    sf_exp: f32,
+    /// Intensity-stereo position (right channel scalefactor).
+    position: u32,
+    /// Bits the position was stored with.
+    position_slen: u32,
+}
+
+struct GranuleChannel {
+    /// Requantized spectrum in IMDCT [subband][18] layout.
+    xr: [f32; 576],
+    meta: [LineMeta; 576],
+    /// Highest band order with a nonzero coded value, if any.
+    highest_nonzero_order: Option<usize>,
+}
+
+/// Decode one granule/channel: scalefactors + Huffman spectrum +
+/// requantization. `end_bit` is the granule's part2_3 boundary
+/// in the reservoir buffer; the reader is left there.
+#[allow(clippy::too_many_arguments)]
+fn decode_granule_channel(
+    header: &FrameHeader,
+    g: &GranuleInfo,
+    scfsi: [bool; 4],
+    prev: &[u32; 21],
+    granule_index: usize,
+    intensity_right: bool,
+    br: &mut BitReader,
+    end_bit: usize,
+) -> DecodeResult<(GranuleChannel, Scalefactors)> {
+    let kind = block_kind(g);
+    if g.part2_3_length == 0 {
+        // Silent granule (e.g. the Xing/Info frame): no part 2
+        // or part 3 bits at all.
+        return Ok((
+            GranuleChannel {
+                xr: [0.0; 576],
+                meta: [LineMeta::default(); 576],
+                highest_nonzero_order: None,
+            },
+            Scalefactors::default(),
+        ));
+    }
+    if g.big_values > 288 {
+        return Err(DecodeError::Invalid(format!(
+            "Layer III big_values {} > 288",
+            g.big_values
+        )));
+    }
+    let sf = read_scalefactors(
+        header,
+        g,
+        kind,
+        scfsi,
+        prev,
+        granule_index,
+        intensity_right,
+        br,
+    )?;
+    if br.bits_read() > end_bit {
+        return Err(DecodeError::Invalid(
+            "Layer III scalefactors overrun part2_3_length".into(),
+        ));
+    }
+
+    // Stored-order line metadata + IMDCT layout index per line.
+    let long_starts = sfb_long_starts(header.sample_rate);
+    let short_starts = sfb_short_starts(header.sample_rate);
+    let (mixed_long_bands, _, mixed_long_lines) = mixed_split(header.sample_rate);
+    let scalefac_mult = 1.0 + if g.scalefac_scale { 1.0 } else { 0.0 };
+    let mut layout = [0usize; 576];
+    let mut meta = [LineMeta::default(); 576];
+    let mut stored = 0usize;
+    let mut push_line = |layout_idx: usize, m: LineMeta, stored: &mut usize| {
+        layout[*stored] = layout_idx;
+        meta[layout_idx] = m;
+        *stored += 1;
+    };
+    match kind {
+        BlockKind::Long => {
+            for band in 0..22 {
+                let pretab = if sf.preflag { PRETAB[band] } else { 0 };
+                let m = LineMeta {
+                    order: band,
+                    sf_exp: scalefac_mult * (sf.long[band] + pretab) as f32,
+                    position: if band == 21 {
+                        sf.long[20]
+                    } else {
+                        sf.long[band]
+                    },
+                    position_slen: if band == 21 {
+                        sf.long_slen[20]
+                    } else {
+                        sf.long_slen[band]
+                    },
+                };
+                for line in long_starts[band]..long_starts[band + 1] {
+                    push_line(line, m, &mut stored);
+                }
+            }
+        }
+        BlockKind::Short | BlockKind::Mixed => {
+            let first_short_band = if kind == BlockKind::Mixed { 3 } else { 0 };
+            if kind == BlockKind::Mixed {
+                for band in 0..mixed_long_bands {
+                    let pretab = if sf.preflag { PRETAB[band] } else { 0 };
+                    let m = LineMeta {
+                        order: band,
+                        sf_exp: scalefac_mult * (sf.long[band] + pretab) as f32,
+                        position: sf.long[band],
+                        position_slen: sf.long_slen[band],
+                    };
+                    for line in long_starts[band]..long_starts[band + 1] {
+                        push_line(line, m, &mut stored);
+                    }
+                }
+            }
+            for band in first_short_band..13 {
+                for win in 0..3 {
+                    let order = if kind == BlockKind::Mixed {
+                        mixed_long_bands + (band - 3)
+                    } else {
+                        band
+                    };
+                    let m = LineMeta {
+                        order,
+                        sf_exp: scalefac_mult * sf.short[band][win] as f32
+                            + 4.0 * g.subblock_gain[win] as f32,
+                        position: if band == 12 {
+                            sf.short[11][win]
+                        } else {
+                            sf.short[band][win]
+                        },
+                        position_slen: if band == 12 {
+                            sf.short_slen[11]
+                        } else {
+                            sf.short_slen[band]
+                        },
+                    };
+                    for i in short_starts[band]..short_starts[band + 1] {
+                        // Frequency line of this window sample,
+                        // then its [subband][window*6+k] slot.
+                        let freq = if kind == BlockKind::Mixed {
+                            mixed_long_lines + 3 * (i - short_starts[3]) + win
+                        } else {
+                            3 * i + win
+                        };
+                        let layout_idx = (freq / 18) * 18 + win * 6 + (freq % 18) / 3;
+                        push_line(layout_idx, m, &mut stored);
+                    }
+                }
+            }
+        }
+    }
+    debug_assert_eq!(stored, 576);
+
+    // Huffman region boundaries in stored lines.
+    let (region0_end, region1_end) = match kind {
+        BlockKind::Long => {
+            let r0 = long_starts[(g.region0_count as usize + 1).min(22)];
+            let r1_idx = g.region0_count as usize + g.region1_count as usize + 2;
+            let r1 = if r1_idx >= 22 {
+                576
+            } else {
+                long_starts[r1_idx]
+            };
+            (r0, r1)
+        }
+        BlockKind::Mixed => (mixed_long_lines, 576),
+        // Window-switching blocks: table_select[0] covers the
+        // first two subbands (four at 8 kHz), table_select[1]
+        // the rest. (Measured: any other boundary garbles
+        // short-block granules against FFmpeg decodes.)
+        BlockKind::Short => (mixed_long_lines, 576),
+    };
+
+    let mut is = [0i32; 576];
+    let big_lines = (g.big_values as usize * 2).min(576);
+    let mut line = 0usize;
+    while line < big_lines {
+        let table = if line < region0_end {
+            g.table_select[0]
+        } else if line < region1_end {
+            g.table_select[1]
+        } else {
+            g.table_select[2]
+        };
+        let (x, y) = decode_huff_pair(table, br).ok_or_else(|| {
+            DecodeError::Invalid(format!("Layer III Huffman decode failed (table {table})"))
+        })?;
+        is[line] = x;
+        if line + 1 < 576 {
+            is[line + 1] = y;
+        }
+        line += 2;
+    }
+    if br.bits_read() > end_bit {
+        return Err(DecodeError::Invalid(
+            "Layer III Huffman data overruns part2_3_length".into(),
+        ));
+    }
+    // Count1 quadruples until the granule's bits run out. A
+    // quadruple that would cross the boundary is dropped.
+    while line + 4 <= 576 && br.bits_read() < end_bit {
+        let checkpoint = br.bits_read();
+        match decode_count1(g.count1_table_select, br) {
+            Some(vals) if br.bits_read() <= end_bit => {
+                is[line..line + 4].copy_from_slice(&vals);
+                line += 4;
+            }
+            _ => {
+                br.seek_bits(checkpoint);
+                break;
+            }
+        }
+    }
+    br.seek_bits(end_bit);
+
+    let mut xr = [0f32; 576];
+    let mut highest_nonzero_order: Option<usize> = None;
+    for (stored_idx, &value) in is.iter().enumerate() {
+        if value == 0 {
+            continue;
+        }
+        let layout_idx = layout[stored_idx];
+        let m = meta[layout_idx];
+        xr[layout_idx] = requantize_l3(value, g.global_gain, m.sf_exp);
+        highest_nonzero_order = Some(match highest_nonzero_order {
+            Some(h) => h.max(m.order),
+            None => m.order,
+        });
+    }
+    Ok((
+        GranuleChannel {
+            xr,
+            meta,
+            highest_nonzero_order,
+        },
+        sf,
+    ))
+}
+
+/// Joint-stereo processing for one granule, in place on the
+/// requantized spectra. Intensity stereo applies to bands above
+/// the right channel's highest nonzero band with a legal
+/// position; MS stereo applies everywhere else it is enabled.
+fn stereo_process(
+    header: &FrameHeader,
+    right_granule: &GranuleInfo,
+    left: &mut GranuleChannel,
+    right: &mut GranuleChannel,
+) {
+    if header.channel_mode != 1 {
+        return; // stereo / dual channel: channels are independent
+    }
+    let intensity = header.mode_extension & 0x01 != 0;
+    let ms = header.mode_extension & 0x02 != 0;
+    if !intensity && !ms {
+        return;
+    }
+    let lsf = header.version != MpegVersion::V1;
+    let bound = right.highest_nonzero_order.map(|h| h as i32).unwrap_or(-1);
+    let intensity_scale = right_granule.scalefac_compress & 1 != 0;
+    for idx in 0..576 {
+        let m = right.meta[idx];
+        let illegal = if lsf {
+            m.position_slen == 0 || m.position >= (1u32 << m.position_slen) - 1
+        } else {
+            m.position >= 7
+        };
+        if intensity && (m.order as i32) > bound && !illegal {
+            let v = left.xr[idx];
+            let (l, r) = if lsf {
+                let step = if intensity_scale {
+                    2f32.powf(-0.25)
+                } else {
+                    2f32.powf(-0.5)
+                };
+                if m.position % 2 == 0 {
+                    (v, v * step.powi((m.position / 2) as i32))
+                } else {
+                    (v * step.powi(((m.position + 1) / 2) as i32), v)
+                }
+            } else if m.position == 6 {
+                (v, 0.0)
+            } else {
+                let ratio = (m.position as f32 * std::f32::consts::PI / 12.0).tan();
+                (v * ratio / (1.0 + ratio), v / (1.0 + ratio))
+            };
+            left.xr[idx] = l;
+            right.xr[idx] = r;
+        } else if ms {
+            let (mid, side) = (left.xr[idx], right.xr[idx]);
+            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+            left.xr[idx] = (mid + side) * inv_sqrt2;
+            right.xr[idx] = (mid - side) * inv_sqrt2;
+        }
+    }
+}
+
+/// Decode one Layer III frame, appending interleaved PCM to
+/// `out`. Returns frames appended (1152 MPEG-1, 576 LSF).
+///
+/// The bit reservoir is advanced even when the frame cannot be
+/// decoded (insufficient reservoir after a seek, or corrupt
+/// granule data), so the stream stays in sync; such frames
+/// produce silence through the IMDCT overlap rather than an
+/// error. Errors are reserved for frames too short to hold
+/// side information.
+pub fn decode_layer3(
+    header: &FrameHeader,
+    frame: &[u8],
+    state: &mut Layer3State,
+    synth: &mut Polyphase,
+    out: &mut Vec<f32>,
+) -> DecodeResult<usize> {
+    let chs = header.channels as usize;
+    let main = layer3_main_data(header, frame).to_vec();
+    let side = parse_side_info(header, frame);
+    // Assemble the granule bit buffer: main_data_begin bytes of
+    // reservoir followed by this frame's main data. The
+    // reservoir then advances by this frame's main data,
+    // whatever happens below.
+    let side = match side {
+        Ok(side) => side,
+        Err(e) => {
+            state.advance_reservoir(&main);
+            return Err(e);
+        }
+    };
+    let mdb = side.main_data_begin as usize;
+    let reservoir_ok = mdb <= state.reservoir.len();
+    let mut buffer: Vec<u8> = Vec::with_capacity(mdb + main.len());
+    if reservoir_ok {
+        buffer.extend_from_slice(&state.reservoir[state.reservoir.len() - mdb..]);
+    }
+    buffer.extend_from_slice(&main);
+    state.advance_reservoir(&main);
+
+    let granule_count = side.granules.len();
+    let before = out.len();
+    let intensity = header.channel_mode == 1 && header.mode_extension & 0x01 != 0;
+    let mut br = BitReader::new(&buffer);
+    for (gr, pair) in side.granules.iter().enumerate() {
+        let mut channels: Vec<GranuleChannel> = Vec::with_capacity(chs);
+        let mut decode_ok = reservoir_ok;
+        for ch in 0..chs {
+            let g = &pair[ch];
+            let end_bit = br.bits_read() + g.part2_3_length as usize;
+            if end_bit > br.len_bits() {
+                decode_ok = false;
+                // Still walk past this granule's declared length
+                // if the buffer allows, to stay aligned.
+                br.seek_bits(end_bit.min(br.len_bits()));
+                channels.push(GranuleChannel {
+                    xr: [0.0; 576],
+                    meta: [LineMeta::default(); 576],
+                    highest_nonzero_order: None,
+                });
+                continue;
+            }
+            let prev = state.prev_long_sf[ch];
+            match decode_granule_channel(
+                header,
+                g,
+                side.scfsi[ch],
+                &prev,
+                gr,
+                intensity && ch == 1,
+                &mut br,
+                end_bit,
+            ) {
+                Ok((channel, sf)) => {
+                    if gr == 0 {
+                        state.prev_long_sf[ch].copy_from_slice(&sf.long[..21]);
+                    }
+                    channels.push(channel);
+                }
+                Err(_) => {
+                    decode_ok = false;
+                    br.seek_bits(end_bit);
+                    channels.push(GranuleChannel {
+                        xr: [0.0; 576],
+                        meta: [LineMeta::default(); 576],
+                        highest_nonzero_order: None,
+                    });
+                }
+            }
+        }
+        if !decode_ok {
+            // Conceal: silence spectrum through the IMDCT so the
+            // overlap drains instead of repeating stale audio.
+            for channel in &mut channels {
+                channel.xr = [0.0; 576];
+            }
+        } else if chs == 2 {
+            let (left, right) = channels.split_at_mut(1);
+            stereo_process(header, &pair[1], &mut left[0], &mut right[0]);
+        }
+        // Alias reduction + IMDCT per channel, then polyphase.
+        let (_, mixed_long_subbands, _) = mixed_split(header.sample_rate);
+        let mut time = [[0f32; 576]; 2];
+        for ch in 0..chs {
+            let kind = block_kind(&pair[ch]);
+            let boundaries = match kind {
+                BlockKind::Long => 31,
+                BlockKind::Mixed => mixed_long_subbands - 1,
+                BlockKind::Short => 0,
+            };
+            alias_reduction(&mut channels[ch].xr, boundaries);
+            time[ch] = state.imdct[ch].granule(
+                &channels[ch].xr,
+                pair[ch].block_type,
+                pair[ch].mixed_block,
+                mixed_long_subbands,
+            );
+        }
+        if chs == 2 {
+            granule_pair_to_pcm(&time[0], &time[1], synth, out);
+        } else {
+            granule_to_pcm(&time[0], synth, 0, out);
+        }
+    }
+    debug_assert_eq!((out.len() - before) / chs, granule_count * 576);
+    Ok((out.len() - before) / chs)
 }
 
 #[cfg(test)]
@@ -1075,7 +1845,7 @@ mod tests {
             *v = ((i * 37 % 101) as f32 - 50.0) / 50.0;
         }
         let before: f32 = xr.iter().map(|v| v * v).sum();
-        alias_reduction(&mut xr);
+        alias_reduction(&mut xr, 31);
         let after: f32 = xr.iter().map(|v| v * v).sum();
         assert!((after / before - 1.0).abs() < 1e-4, "{before} -> {after}");
     }
@@ -1105,14 +1875,23 @@ mod tests {
                 }
                 xr[k] = acc as f32;
             }
-            let time = imdct.granule(&xr, 0, false);
+            let time = imdct.granule(&xr, 0, false, 2);
             for t in 0..18 {
                 out[block * 18 + t] = time[t] as f64;
             }
         }
-        // Middle block is fully overlapped on both sides.
+        // Middle block is fully overlapped on both sides. The
+        // IMDCT is the spec's unscaled form, so overlap-add
+        // reconstructs at 9x the forward-MDCT input; the 9x is
+        // the calibration the requantization gain expects
+        // (measured end-to-end against FFmpeg decodes).
         for i in 36..54 {
-            assert!((out[i] - x[i]).abs() < 1e-4, "i={i} {} vs {}", out[i], x[i]);
+            assert!(
+                (out[i] / 9.0 - x[i]).abs() < 1e-4,
+                "i={i} {} vs {}",
+                out[i],
+                x[i]
+            );
         }
     }
 
@@ -1123,13 +1902,143 @@ mod tests {
         xr[0] = 1.0;
         xr[2 * 18 + 3] = 0.5;
         for (bt, mixed) in [(2, false), (2, true), (1, false), (3, false)] {
-            let out = imdct.granule(&xr, bt, mixed);
+            let out = imdct.granule(&xr, bt, mixed, 2);
             assert!(out.iter().all(|v| v.is_finite()));
             assert!(out.iter().any(|v| *v != 0.0));
         }
         // Silence in, silence out (after overlap drains).
         imdct.reset();
-        let out = imdct.granule(&[0.0; 576], 0, false);
+        let out = imdct.granule(&[0.0; 576], 0, false, 2);
         assert!(out.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn iso_huffman_pair_and_count1_decode() {
+        // Table 1: '1' -> (0,0), '01' + signs -> (1,0) with
+        // x sign 1 => (-1,0), '001' -> (0,1), '000' -> (1,1).
+        let bytes = [0b1011_0000u8];
+        let mut br = BitReader::new(&bytes);
+        assert_eq!(decode_huff_pair(1, &mut br), Some((0, 0)));
+        assert_eq!(decode_huff_pair(1, &mut br), Some((-1, 0)));
+        let bytes = [0b0010_0000u8];
+        let mut br = BitReader::new(&bytes);
+        // '001' -> (0,1), y sign bit 0.
+        assert_eq!(decode_huff_pair(1, &mut br), Some((0, 1)));
+        // Table 0 consumes no bits; tables 4/14 are invalid.
+        let mut br = BitReader::new(&[0xFF]);
+        assert_eq!(decode_huff_pair(0, &mut br), Some((0, 0)));
+        assert_eq!(br.bits_read(), 0);
+        assert_eq!(decode_huff_pair(4, &mut br), None);
+        assert_eq!(decode_huff_pair(14, &mut br), None);
+        // Count1 table A: '1' -> (0,0,0,0); '0111' + sign 1
+        // -> (-1,0,0,0). Table B: '0000' + four sign bits.
+        let bytes = [0b1011_1100u8];
+        let mut br = BitReader::new(&bytes);
+        assert_eq!(decode_count1(false, &mut br), Some([0, 0, 0, 0]));
+        assert_eq!(decode_count1(false, &mut br), Some([-1, 0, 0, 0]));
+        let bytes = [0b0000_1010u8];
+        let mut br = BitReader::new(&bytes);
+        assert_eq!(decode_count1(true, &mut br), Some([-1, 1, -1, 1]));
+    }
+
+    fn joint_header(version: MpegVersion, mode_extension: u8) -> FrameHeader {
+        FrameHeader {
+            version,
+            layer: 3,
+            bitrate_kbps: 128,
+            sample_rate: if version == MpegVersion::V1 {
+                44100
+            } else {
+                22050
+            },
+            padding: false,
+            channels: 2,
+            channel_mode: 1,
+            mode_extension,
+            crc_protected: false,
+            emphasis: 0,
+            frame_len: 0,
+            samples_per_frame: 1152,
+        }
+    }
+
+    fn channel_with(order: usize, position: u32, slen: u32, value: f32) -> GranuleChannel {
+        let mut meta = [LineMeta::default(); 576];
+        for m in &mut meta {
+            m.order = order;
+            m.position = position;
+            m.position_slen = slen;
+        }
+        GranuleChannel {
+            xr: [value; 576],
+            meta,
+            highest_nonzero_order: None,
+        }
+    }
+
+    #[test]
+    fn stereo_ms_and_intensity_positions() {
+        let g = GranuleInfo::default();
+        // MS only: L=(M+S)/sqrt2, R=(M-S)/sqrt2.
+        let header = joint_header(MpegVersion::V1, 0b10);
+        let mut left = channel_with(0, 0, 0, 1.0);
+        let mut right = channel_with(0, 0, 0, 0.0);
+        right.highest_nonzero_order = Some(0);
+        stereo_process(&header, &g, &mut left, &mut right);
+        assert!((left.xr[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert!((right.xr[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        // MPEG-1 intensity (mode_ext 01), right silent above
+        // band 0: position 0 => all right, 6 => all left,
+        // 3 => ratio tan(pi/4)=1 => equal split, 7 illegal =>
+        // untouched (no MS to fall back to here).
+        let header = joint_header(MpegVersion::V1, 0b01);
+        for (pos, want_l, want_r) in [(0, 0.0, 1.0), (6, 1.0, 0.0), (3, 0.5, 0.5)] {
+            let mut left = channel_with(5, 0, 0, 1.0);
+            let mut right = channel_with(5, pos, 3, 0.0);
+            right.highest_nonzero_order = Some(0);
+            stereo_process(&header, &g, &mut left, &mut right);
+            assert!(
+                (left.xr[0] - want_l).abs() < 1e-6,
+                "pos {pos} L {}",
+                left.xr[0]
+            );
+            assert!(
+                (right.xr[0] - want_r).abs() < 1e-6,
+                "pos {pos} R {}",
+                right.xr[0]
+            );
+        }
+        let mut left = channel_with(5, 0, 0, 1.0);
+        let mut right = channel_with(5, 7, 3, 0.25);
+        right.highest_nonzero_order = Some(0);
+        stereo_process(&header, &g, &mut left, &mut right);
+        assert_eq!((left.xr[0], right.xr[0]), (1.0, 0.25));
+        // LSF intensity: position 0 => L=R; even p scales R by
+        // step^(p/2), odd p scales L by step^((p+1)/2), with
+        // step 2^-1/2 when scalefac_compress is even. The
+        // illegal position is the all-ones slen value.
+        let header = joint_header(MpegVersion::V2, 0b01);
+        let step = 2f32.powf(-0.5);
+        for (pos, want_l, want_r) in [(0, 1.0, 1.0), (2, 1.0, step), (1, step, 1.0)] {
+            let mut left = channel_with(5, 0, 0, 1.0);
+            let mut right = channel_with(5, pos, 3, 0.0);
+            right.highest_nonzero_order = Some(0);
+            stereo_process(&header, &g, &mut left, &mut right);
+            assert!(
+                (left.xr[0] - want_l).abs() < 1e-6,
+                "lsf pos {pos} L {}",
+                left.xr[0]
+            );
+            assert!(
+                (right.xr[0] - want_r).abs() < 1e-6,
+                "lsf pos {pos} R {}",
+                right.xr[0]
+            );
+        }
+        let mut left = channel_with(5, 0, 0, 1.0);
+        let mut right = channel_with(5, 7, 3, 0.25);
+        right.highest_nonzero_order = Some(0);
+        stereo_process(&header, &g, &mut left, &mut right);
+        assert_eq!((left.xr[0], right.xr[0]), (1.0, 0.25));
     }
 }
