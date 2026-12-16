@@ -208,16 +208,13 @@ nothing here claims real-Windows/Mac proof.
    third-party reader opening Crabby-written 7z), a GUI password
    prompt for the model password APIs, and create-model
    timestamps. RAR writing stays unoffered (proprietary format).
-3. PDF: real-document fidelity checks beyond synthetic
-   fixtures.
-4. Browser: border-radius clip shaping, zlib preset
-   fixtures (object-stream/xref-stream support landed and its
-   fixture is poppler/Ghostscript-validated; a corpus of
+3. PDF: real-document fidelity beyond synthetic fixtures
+   (object-stream/xref-stream support landed and its fixture
+   is poppler/Ghostscript-validated; a corpus of
    producer-generated compressed/encrypted/linearized files
    and third-party-reader checks of Crabby-written updates
    are still owed).
-4. Browser: overflow on inline boxes, root overflow
-   propagation, border-radius clip shaping, zlib preset
+4. Browser: border-radius clip shaping, zlib preset
    dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
@@ -227,9 +224,8 @@ nothing here claims real-Windows/Mac proof.
 7. Paint: IME composition.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 10 after this round; gallery 946 PNGs,
    coverage as those apps deepen. (Archive 19, Paint 18,
+   Explorer properties 10 after this round; gallery 946 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
