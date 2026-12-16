@@ -1622,7 +1622,12 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 
     // Link strip: outgoing/backlink counts + top related note.
     {
-        let strip = Rect::new(x, l.editor.bottom() - attach_h - link_h + 4.0, content_w, 30.0);
+        let strip = Rect::new(
+            x,
+            l.editor.bottom() - attach_h - link_h + 4.0,
+            content_w,
+            30.0,
+        );
         p.rounded_rect(strip, 8.0, pal.chip);
         p.fill_rect(Rect::new(strip.x(), strip.y() + 6.0, 3.0, 18.0), CRAB);
         let mut label = link_summary(&app.store, note.id);
@@ -1630,7 +1635,14 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             label += &format!("  ·  Related: {}", rel.title);
         }
         let label = text.fit(&label, 12.0, strip.width() - 28.0);
-        text.draw(p, &label, strip.x() + 14.0, strip.center().y + 4.0, 12.0, pal.ink);
+        text.draw(
+            p,
+            &label,
+            strip.x() + 14.0,
+            strip.center().y + 4.0,
+            12.0,
+            pal.ink,
+        );
     }
 
     // Attachments footer (metadata model; files live beside the store).
@@ -1914,6 +1926,70 @@ fn draw_block(
                 CRAB,
             );
             end + 8.0
+        }
+        Block::Table {
+            header,
+            aligns,
+            rows,
+        } => {
+            let cols = header.len().max(1);
+            let col_w = w / cols as f32;
+            let row_h = 30.0;
+            let cell_text =
+                |spans: &[Span]| -> String { spans.iter().map(|s| s.text.as_str()).collect() };
+            // Header band + bold header cells.
+            p.rounded_rect(Rect::new(x, y + 4.0, w, row_h), 8.0, pal.code_bg);
+            for (i, cell) in header.iter().enumerate() {
+                let label = text.fit(&cell_text(cell), 13.5, col_w - 20.0);
+                let tw = text.width(&label, 13.5);
+                let cx = match aligns.get(i) {
+                    Some(crabby_notes::Align::Center) => x + i as f32 * col_w + (col_w - tw) / 2.0,
+                    Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
+                    _ => x + i as f32 * col_w + 10.0,
+                };
+                text.draw_styled(p, &label, cx, y + 24.0, 13.5, pal.ink, true);
+            }
+            let mut cy = y + 4.0 + row_h;
+            for row in rows {
+                for (i, cell) in row.iter().enumerate() {
+                    let label = text.fit(&cell_text(cell), 13.5, col_w - 20.0);
+                    let tw = text.width(&label, 13.5);
+                    let cx = match aligns.get(i) {
+                        Some(crabby_notes::Align::Center) => {
+                            x + i as f32 * col_w + (col_w - tw) / 2.0
+                        }
+                        Some(crabby_notes::Align::Right) => x + (i + 1) as f32 * col_w - tw - 10.0,
+                        _ => x + i as f32 * col_w + 10.0,
+                    };
+                    text.draw(p, &label, cx, cy + 20.0, 13.5, pal.ink);
+                }
+                cy += row_h;
+                p.fill_rect(Rect::new(x, cy - 4.0, w, 1.0), pal.border);
+            }
+            cy + 8.0
+        }
+        Block::Image { alt, src, title } => {
+            // Attachment card: image bytes resolve through the
+            // note's attachments; the preview card names the file
+            // honestly instead of faking a render.
+            let card_h = 64.0;
+            let r = Rect::new(x, y + 4.0, w, card_h);
+            p.rounded_rect(r, 10.0, pal.card);
+            p.border(r, 10.0, 1.0, pal.border);
+            let label = if alt.trim().is_empty() {
+                "Image".to_string()
+            } else {
+                alt.clone()
+            };
+            let label = text.fit(&label, 14.5, w - 32.0);
+            text.draw_styled(p, &label, x + 16.0, y + 30.0, 14.5, pal.ink, true);
+            let sub = match title {
+                Some(t) => format!("{src} - {t}"),
+                None => src.clone(),
+            };
+            let sub = text.fit(&sub, 12.0, w - 32.0);
+            text.draw(p, &sub, x + 16.0, y + 52.0, 12.0, pal.muted);
+            y + card_h + 14.0
         }
         Block::Rule => {
             p.fill_rect(Rect::new(x, y + 10.0, w, 1.0), pal.border);

@@ -1,4 +1,5 @@
-//! Annotations model: highlights and sticky notes anchored to
+//! Annotations model: highlights, underlines, strikeouts,
+//! free-text boxes and sticky notes anchored to
 //! a page + rectangle/point in PDF points (so they survive
 //! zoom and rotation), persisted in a sidecar JSON file next
 //! to the PDF (`report.pdf` -> `report.pdf.crabby.json`).
@@ -107,10 +108,55 @@ pub enum AnnotationKind {
         rects: Vec<PageRect>,
         color: HighlightColor,
     },
+    Underline {
+        rects: Vec<PageRect>,
+        color: HighlightColor,
+    },
+    Strikeout {
+        rects: Vec<PageRect>,
+        color: HighlightColor,
+    },
+    /// Text typed directly on the page inside `rect`.
+    FreeText {
+        rect: PageRect,
+        text: String,
+        color: HighlightColor,
+    },
     Note {
         at: (f32, f32),
         text: String,
     },
+}
+
+impl AnnotationKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AnnotationKind::Highlight { .. } => "Highlight",
+            AnnotationKind::Underline { .. } => "Underline",
+            AnnotationKind::Strikeout { .. } => "Strikeout",
+            AnnotationKind::FreeText { .. } => "Text box",
+            AnnotationKind::Note { .. } => "Note",
+        }
+    }
+    /// Markup rects for quad-based kinds (highlight/underline/
+    /// strikeout); empty for notes and text boxes.
+    pub fn markup_rects(&self) -> &[PageRect] {
+        match self {
+            AnnotationKind::Highlight { rects, .. }
+            | AnnotationKind::Underline { rects, .. }
+            | AnnotationKind::Strikeout { rects, .. } => rects,
+            _ => &[],
+        }
+    }
+    pub fn color(&self) -> Option<HighlightColor> {
+        match self {
+            AnnotationKind::Highlight { color, .. }
+            | AnnotationKind::Underline { color, .. }
+            | AnnotationKind::Strikeout { color, .. }
+            | AnnotationKind::FreeText { color, .. } => Some(*color),
+            AnnotationKind::Note { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,16 +169,28 @@ pub struct Annotation {
     pub created_unix: u64,
     /// Selected text the highlight covers, when known.
     pub quote: Option<String>,
+    /// Who made it (PDF `/T`); `None` for legacy sidecars.
+    pub author: Option<String>,
+    /// Unix seconds last edited (0 = unknown).
+    pub modified_unix: u64,
+    /// Review workflow: resolved annotations stay in the file
+    /// but drop out of the open-comments count.
+    pub resolved: bool,
 }
 
 impl Annotation {
     pub fn is_highlight(&self) -> bool {
         matches!(self.kind, AnnotationKind::Highlight { .. })
     }
+    pub fn is_open(&self) -> bool {
+        !self.resolved
+    }
     /// Short label for the annotations sidebar.
     pub fn label(&self) -> String {
         match &self.kind {
-            AnnotationKind::Highlight { .. } => match &self.quote {
+            AnnotationKind::Highlight { .. }
+            | AnnotationKind::Underline { .. }
+            | AnnotationKind::Strikeout { .. } => match &self.quote {
                 Some(q) if !q.trim().is_empty() => {
                     let q = q.trim();
                     if q.chars().count() > 48 {
@@ -141,12 +199,12 @@ impl Annotation {
                         q.to_string()
                     }
                 }
-                _ => "Highlight".into(),
+                _ => self.kind.name().into(),
             },
-            AnnotationKind::Note { text, .. } => {
+            AnnotationKind::FreeText { text, .. } | AnnotationKind::Note { text, .. } => {
                 let t = text.trim();
                 if t.is_empty() {
-                    "Note".into()
+                    self.kind.name().into()
                 } else if t.chars().count() > 48 {
                     format!("{}...", t.chars().take(48).collect::<String>())
                 } else {
@@ -165,6 +223,15 @@ impl Annotation {
         if let Some(q) = &self.quote {
             pairs.push(("quote", Json::Str(q.clone())));
         }
+        if let Some(a) = &self.author {
+            pairs.push(("author", Json::Str(a.clone())));
+        }
+        if self.modified_unix > 0 {
+            pairs.push(("modified_unix", Json::Num(self.modified_unix as f64)));
+        }
+        if self.resolved {
+            pairs.push(("resolved", Json::Bool(true)));
+        }
         match &self.kind {
             AnnotationKind::Highlight { rects, color } => {
                 pairs.push(("kind", Json::Str("highlight".into())));
@@ -173,6 +240,26 @@ impl Annotation {
                     "rects",
                     Json::Arr(rects.iter().map(|r| r.to_json()).collect()),
                 ));
+            }
+            AnnotationKind::Underline { rects, color }
+            | AnnotationKind::Strikeout { rects, color } => {
+                let kind = if matches!(self.kind, AnnotationKind::Underline { .. }) {
+                    "underline"
+                } else {
+                    "strikeout"
+                };
+                pairs.push(("kind", Json::Str(kind.into())));
+                pairs.push(("color", Json::Str(color.name().into())));
+                pairs.push((
+                    "rects",
+                    Json::Arr(rects.iter().map(|r| r.to_json()).collect()),
+                ));
+            }
+            AnnotationKind::FreeText { rect, text, color } => {
+                pairs.push(("kind", Json::Str("freetext".into())));
+                pairs.push(("color", Json::Str(color.name().into())));
+                pairs.push(("rect", rect.to_json()));
+                pairs.push(("text", Json::Str(text.clone())));
             }
             AnnotationKind::Note { at, text } => {
                 pairs.push(("kind", Json::Str("note".into())));
@@ -205,6 +292,33 @@ impl Annotation {
                 );
                 AnnotationKind::Highlight { rects, color }
             }
+            "underline" | "strikeout" => {
+                let rects = v
+                    .get("rects")?
+                    .as_arr()?
+                    .iter()
+                    .filter_map(PageRect::from_json)
+                    .collect();
+                let color = HighlightColor::parse(
+                    v.get("color").and_then(|c| c.as_str()).unwrap_or("yellow"),
+                );
+                if v.get("kind")?.as_str()? == "underline" {
+                    AnnotationKind::Underline { rects, color }
+                } else {
+                    AnnotationKind::Strikeout { rects, color }
+                }
+            }
+            "freetext" => AnnotationKind::FreeText {
+                rect: PageRect::from_json(v.get("rect")?)?,
+                text: v
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                color: HighlightColor::parse(
+                    v.get("color").and_then(|c| c.as_str()).unwrap_or("yellow"),
+                ),
+            },
             "note" => AnnotationKind::Note {
                 at: (v.get("x")?.as_f64()? as f32, v.get("y")?.as_f64()? as f32),
                 text: v
@@ -221,6 +335,12 @@ impl Annotation {
             kind,
             created_unix,
             quote,
+            author: v
+                .get("author")
+                .and_then(|a| a.as_str())
+                .map(|s| s.to_string()),
+            modified_unix: v.get("modified_unix").and_then(|n| n.as_u64()).unwrap_or(0),
+            resolved: v.get("resolved").and_then(|b| b.as_bool()).unwrap_or(false),
         })
     }
 }
@@ -256,6 +376,9 @@ impl AnnotationStore {
             kind: AnnotationKind::Highlight { rects, color },
             created_unix,
             quote,
+            author: None,
+            modified_unix: created_unix,
+            resolved: false,
         });
         id
     }
@@ -274,8 +397,109 @@ impl AnnotationStore {
             kind: AnnotationKind::Note { at, text },
             created_unix,
             quote: None,
+            author: None,
+            modified_unix: created_unix,
+            resolved: false,
         });
         id
+    }
+
+    pub fn add_markup(
+        &mut self,
+        page: usize,
+        kind: AnnotationKind,
+        quote: Option<String>,
+        created_unix: u64,
+    ) -> u64 {
+        let id = self.alloc_id();
+        self.items.push(Annotation {
+            id,
+            page,
+            kind,
+            created_unix,
+            quote,
+            author: None,
+            modified_unix: created_unix,
+            resolved: false,
+        });
+        id
+    }
+
+    pub fn add_freetext(
+        &mut self,
+        page: usize,
+        rect: PageRect,
+        text: String,
+        color: HighlightColor,
+        created_unix: u64,
+    ) -> u64 {
+        self.add_markup(
+            page,
+            AnnotationKind::FreeText { rect, text, color },
+            None,
+            created_unix,
+        )
+    }
+
+    pub fn set_resolved(&mut self, id: u64, resolved: bool, now_unix: u64) -> bool {
+        match self.items.iter_mut().find(|a| a.id == id) {
+            Some(item) => {
+                item.resolved = resolved;
+                item.modified_unix = now_unix;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn set_author(&mut self, id: u64, author: Option<String>) -> bool {
+        match self.items.iter_mut().find(|a| a.id == id) {
+            Some(item) => {
+                item.author = author.filter(|a| !a.trim().is_empty());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Open (unresolved) count, optionally for one page.
+    pub fn open_count(&self, page: Option<usize>) -> usize {
+        self.items
+            .iter()
+            .filter(|a| a.is_open() && page.is_none_or(|p| a.page == p))
+            .count()
+    }
+
+    /// Markdown export of the annotation list (review hand-off):
+    /// grouped by page, quote + note text, resolved marked.
+    pub fn export_markdown(&self, document_name: &str) -> String {
+        let mut out = format!("# Annotations: {document_name}\n");
+        let mut current_page: Option<usize> = None;
+        for ann in self.sorted() {
+            if current_page != Some(ann.page) {
+                current_page = Some(ann.page);
+                out.push_str(&format!("\n## Page {}\n\n", ann.page + 1));
+            }
+            let state = if ann.resolved { " [resolved]" } else { "" };
+            let author = ann
+                .author
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- **{}**{state}{author}: {}\n",
+                ann.kind.name(),
+                ann.label()
+            ));
+            if let AnnotationKind::Note { text, .. } | AnnotationKind::FreeText { text, .. } =
+                &ann.kind
+            {
+                if !text.trim().is_empty() && text.trim() != ann.label() {
+                    out.push_str(&format!("  > {}\n", text.trim()));
+                }
+            }
+        }
+        out
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -373,11 +597,17 @@ impl AnnotationStore {
                 at.0 = (at.0 + dx).max(0.0);
                 at.1 = (at.1 + dy).max(0.0);
             }
-            AnnotationKind::Highlight { rects, .. } => {
+            AnnotationKind::Highlight { rects, .. }
+            | AnnotationKind::Underline { rects, .. }
+            | AnnotationKind::Strikeout { rects, .. } => {
                 for r in rects {
                     r.x = (r.x + dx).max(0.0);
                     r.y = (r.y + dy).max(0.0);
                 }
+            }
+            AnnotationKind::FreeText { rect, .. } => {
+                rect.x = (rect.x + dx).max(0.0);
+                rect.y = (rect.y + dy).max(0.0);
             }
         }
         true
@@ -388,7 +618,10 @@ impl AnnotationStore {
             return false;
         };
         match &mut item.kind {
-            AnnotationKind::Highlight { color: c, .. } => {
+            AnnotationKind::Highlight { color: c, .. }
+            | AnnotationKind::Underline { color: c, .. }
+            | AnnotationKind::Strikeout { color: c, .. }
+            | AnnotationKind::FreeText { color: c, .. } => {
                 *c = color;
                 true
             }
@@ -414,13 +647,20 @@ impl AnnotationStore {
                 at.0 += 12.0;
                 at.1 += 12.0;
             }
-            AnnotationKind::Highlight { rects, .. } => {
+            AnnotationKind::Highlight { rects, .. }
+            | AnnotationKind::Underline { rects, .. }
+            | AnnotationKind::Strikeout { rects, .. } => {
                 for r in rects {
                     r.x += 12.0;
                     r.y += 12.0;
                 }
             }
+            AnnotationKind::FreeText { rect, .. } => {
+                rect.x += 12.0;
+                rect.y += 12.0;
+            }
         }
+        copy.resolved = false;
         let new_id = copy.id;
         self.items.push(copy);
         Some(new_id)
@@ -584,5 +824,39 @@ mod tests {
         assert_eq!(redone.items.len(), 2);
         assert!(!store.move_annotation(9999, 1.0, 1.0));
         assert!(!store.set_highlight_color(9999, HighlightColor::Blue));
+    }
+    #[test]
+    fn markup_kinds_author_resolved_and_export() {
+        let mut store = AnnotationStore::new();
+        let under = store.add_markup(
+            0,
+            AnnotationKind::Underline {
+                rects: vec![PageRect::new(10.0, 20.0, 100.0, 12.0)],
+                color: HighlightColor::Blue,
+            },
+            Some("key phrase".into()),
+            100,
+        );
+        let text_box = store.add_freetext(
+            0,
+            PageRect::new(200.0, 20.0, 120.0, 40.0),
+            "Check figure".into(),
+            HighlightColor::Pink,
+            101,
+        );
+        store.set_author(under, Some("Roshan".into()));
+        assert_eq!(store.open_count(None), 2);
+        assert!(store.set_resolved(under, true, 200));
+        assert_eq!(store.open_count(Some(0)), 1);
+        // Move + recolor work for the new kinds.
+        assert!(store.move_annotation(text_box, 5.0, 5.0));
+        assert!(store.set_highlight_color(under, HighlightColor::Green));
+        // Sidecar JSON round-trips everything, incl. legacy fields.
+        let back = AnnotationStore::from_json(&store.to_json("doc.pdf"));
+        assert_eq!(back.items, store.items);
+        let md = store.export_markdown("doc.pdf");
+        assert!(md.contains("## Page 1"));
+        assert!(md.contains("**Underline** [resolved] (Roshan): key phrase"));
+        assert!(md.contains("**Text box**"));
     }
 }

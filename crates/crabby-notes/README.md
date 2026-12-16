@@ -47,13 +47,20 @@ not an image or emoji.
   views, lifecycle, tag normalisation, checklist progress,
   revision history (auto-snapshot before each edit session,
   coalesced over 120 s so typing mints one revision, capped at
-  50 per note; restore snapshots the pre-restore state so it is
-  itself undoable; LCS line diff), seeded `demo_store` (every
-  note labelled demo).
+  50 unpinned per note; labelled + pinned revisions, restore
+  snapshots the pre-restore state so it is itself undoable,
+  restore-as-new-note; LCS line diff), seeded `demo_store`
+  (every note labelled demo).
 - `markdown` — subset parser to structured `Block`/`Span`
-  (headings, paragraphs, bullet/ordered/checkbox lists, fenced
-  code, quotes, rules; bold/italic/code/strike/links inline),
-  plain-text/excerpt/word-count, checkbox toggling in source.
+  (ATX + setext headings, paragraphs, bullet/ordered/checkbox
+  lists, fenced code, quotes, rules, GFM tables with alignment,
+  standalone images; bold/italic/code/strike/links/inline
+  images/autolinks/escapes inline), plain-text/excerpt/
+  word-count, checkbox toggling in source. Tables and image
+  cards render in the editor.
+- `attachments` — SHA-256 integrity verify/backfill, dedupe
+  groups, body-reference scanning, orphan + missing-reference
+  audit, storage accounting, quota check, safe file naming.
 - `search` — inverted index with field-weighted ranking and
   snippets; trashed notes excluded, archived flagged.
 - `persist` — strict line-oriented store format (v2, with

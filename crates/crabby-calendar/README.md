@@ -26,10 +26,21 @@ missing file starts a fresh store with one Personal calendar).
 
 ## Core (`src/lib.rs`, pure std)
 
-- `datetime` — civil date/time math; timezone model: UTC, fixed
-  offsets, floating wall time are exact; named IANA zones imported
-  from ICS are preserved but labelled **offset unresolved** (no tz
-  database / DST rules yet — nothing fakes a conversion).
+- `datetime` + `tz` — civil date/time math; timezone model: UTC,
+  fixed offsets, floating wall time are exact; common named IANA
+  zones (50+ in the embedded table) convert with real DST rules,
+  including spring-forward gaps and fall-back overlaps; named
+  zones outside the table are preserved but labelled **offset
+  unresolved** (nothing fakes a conversion). Historical rule
+  changes are not modelled — current rules only.
+- `reminders` — delivery state machine over the computed
+  triggers: fire-once dedupe per occurrence, snooze presets
+  (incl. tomorrow 9 AM), dismiss, missed-after-grace handling,
+  persisted state.
+- `sync_session` — CalDAV round bookkeeping: ETag/dirty state
+  transitions (edit-during-upload safe), conflict recording and
+  keep-local/keep-remote/keep-both resolution, sync-token
+  advance only on full success, exponential backoff, persisted.
 - `model` — calendars with colours/visibility, events, reminders,
   recurrence (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, COUNT, UNTIL,
   BYDAY incl. ordinal `2TU`/`-1FR`, BYMONTHDAY incl. `-1`, BYMONTH,
@@ -48,7 +59,8 @@ missing file starts a fresh store with one Personal calendar).
   v1`, line-oriented, strict load, atomic write-temp-fsync-rename):
   every calendar/event field round-trips, including recurrence,
   EXDATE/RDATE, reminders, attendees, status and timezone kind
-  (named-unresolved zones stay unresolved, never converted).
+  (named zones round-trip; legacy `named` records re-resolve
+  against the embedded tz table on load).
 - `demo` — labelled sample data; `png` — headless screenshot writer.
 - `exceptions` — detach/cancel/restore a single recurring occurrence
   (EXDATE + standalone edited copy, atomic validation, reminders/
@@ -65,8 +77,9 @@ missing file starts a fresh store with one Personal calendar).
   conflict detection) is implemented and unit-tested; the HTTPS
   transport + credential vault wiring is the host's next step, so
   no live server sync is claimed yet. No Google sync, no invitations
-  sending, no OS notifications for reminders (they are computed and
-  listed in the sidebar), no tz database, no event editing beyond
+  sending, no OS notifications for reminders (the delivery engine
+  decides what is due; posting is the host's job), no full IANA
+  database (embedded common-zone rules only), no event editing beyond
   create/delete-series, week start fixed to Monday in the GUI
   (the view models accept any start day).
 

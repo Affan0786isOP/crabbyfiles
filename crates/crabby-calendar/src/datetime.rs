@@ -1,13 +1,15 @@
 //! Civil date/time primitives (proleptic Gregorian calendar) and the
 //! timezone model.
 //!
-//! Timezone honesty: Crabby Calendar does not ship an IANA tz database
-//! yet, so there is no DST-aware named-zone conversion. A [`TimeZone`]
-//! is one of UTC, a fixed UTC offset, floating (wall-clock) time, or a
-//! named zone imported from ICS whose `TZID` is preserved verbatim but
-//! whose offset is *unresolved* (labelled as such everywhere it is
-//! shown, and treated as wall time for display). Nothing here silently
-//! pretends a named zone was converted correctly.
+//! Timezone honesty: [`crate::tz`] embeds current DST rules for the
+//! common IANA zones, so those convert exactly (including gap and
+//! fall-back-overlap wall times). A [`TimeZone`] is one of UTC, a
+//! fixed UTC offset, floating (wall-clock) time, a named zone with
+//! embedded rules, or a named zone outside the embedded table whose
+//! `TZID` is preserved verbatim but whose offset is *unresolved*
+//! (labelled as such everywhere it is shown, and treated as wall
+//! time for display). Nothing here silently pretends an unknown
+//! named zone was converted correctly.
 
 use std::fmt;
 
@@ -373,18 +375,23 @@ pub enum TzKind {
     Utc,
     FixedOffset,
     Floating,
+    /// Named zone with embedded DST rules (see [`crate::tz`]).
+    NamedResolved,
     NamedUnresolved,
 }
 
 /// A timezone as Crabby Calendar can currently represent it: UTC, a
-/// fixed offset, floating wall time, or a preserved-but-unresolved
-/// named zone (no tz database / DST rules yet).
+/// fixed offset, floating wall time, a named zone with embedded
+/// DST rules, or a preserved-but-unresolved named zone outside the
+/// embedded table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TimeZone {
     /// `UTC`, `UTC+05:30`, `Floating`, or an IANA-style name.
     pub id: String,
-    /// Minutes east of UTC. Meaningless (0) for Floating and
-    /// NamedUnresolved; see [`TimeZone::offset_is_known`].
+    /// Minutes east of UTC. For NamedResolved this is the standard
+    /// offset only — the offset in force depends on the instant,
+    /// see [`TimeZone::offset_at_utc`]. Meaningless (0) for Floating
+    /// and NamedUnresolved.
     pub offset_minutes: i32,
     pub kind: TzKind,
 }
@@ -414,17 +421,27 @@ impl TimeZone {
         }
     }
 
-    /// A named zone (e.g. from an ICS `TZID=America/New_York`) whose
-    /// offset we cannot resolve without a tz database. The name is
-    /// kept so export round-trips; times display as wall time.
-    pub fn named_unresolved(id: impl Into<String>) -> TimeZone {
+    /// A named zone (e.g. from an ICS `TZID=America/New_York`).
+    /// Zones in the embedded rule table ([`crate::tz`]) resolve to
+    /// [`TzKind::NamedResolved`] and convert with real DST rules;
+    /// anything else is preserved verbatim as
+    /// [`TzKind::NamedUnresolved`] so export round-trips and times
+    /// display as wall time, honestly labelled.
+    pub fn named(id: impl Into<String>) -> TimeZone {
         let id = id.into();
         // `UTC+05:30` / `UTC-04:00` style ids ARE resolvable.
         if let Some(off) = parse_offset_id(&id) {
             return TimeZone::fixed(off);
         }
-        if id == "UTC" || id == "Etc/UTC" || id == "GMT" {
+        if id == "UTC" || id == "Etc/UTC" {
             return TimeZone::utc();
+        }
+        if let Some(rule) = crate::tz::zone_rule(&id) {
+            return TimeZone {
+                id: rule.id.to_string(),
+                offset_minutes: rule.std_offset_minutes,
+                kind: TzKind::NamedResolved,
+            };
         }
         TimeZone {
             id,
@@ -433,8 +450,55 @@ impl TimeZone {
         }
     }
 
+    /// Back-compat alias: historically every named zone was
+    /// unresolved; now known zones resolve (see [`TimeZone::named`]).
+    pub fn named_unresolved(id: impl Into<String>) -> TimeZone {
+        TimeZone::named(id)
+    }
+
+    /// True when wall <-> UTC conversion is possible. For
+    /// NamedResolved the offset varies by instant; use
+    /// [`TimeZone::offset_at_utc`] rather than `offset_minutes`.
     pub fn offset_is_known(&self) -> bool {
-        matches!(self.kind, TzKind::Utc | TzKind::FixedOffset)
+        matches!(
+            self.kind,
+            TzKind::Utc | TzKind::FixedOffset | TzKind::NamedResolved
+        )
+    }
+
+    /// Offset in force at a UTC instant (abbreviation + DST flag
+    /// for named zones). `None` for floating / unresolved.
+    pub fn offset_at_utc(&self, utc: DateTime) -> Option<crate::tz::ZoneOffset> {
+        match self.kind {
+            TzKind::Utc => Some(crate::tz::ZoneOffset {
+                minutes: 0,
+                abbr: "UTC",
+                is_dst: false,
+            }),
+            TzKind::FixedOffset => Some(crate::tz::ZoneOffset {
+                minutes: self.offset_minutes,
+                abbr: "",
+                is_dst: false,
+            }),
+            TzKind::NamedResolved => crate::tz::offset_at_utc(&self.id, utc),
+            TzKind::Floating | TzKind::NamedUnresolved => None,
+        }
+    }
+
+    /// Full wall-time resolution for named zones: distinguishes
+    /// unique, fall-back-ambiguous and spring-forward-gap times.
+    pub fn resolve_wall(&self, wall: DateTime) -> Option<crate::tz::WallResolution> {
+        match self.kind {
+            TzKind::NamedResolved => crate::tz::resolve_wall(&self.id, wall),
+            TzKind::Utc | TzKind::FixedOffset => {
+                let off = self.offset_at_utc(wall)?;
+                Some(crate::tz::WallResolution::Unique {
+                    utc: wall.add_minutes(-(off.minutes as i64)),
+                    offset: off,
+                })
+            }
+            TzKind::Floating | TzKind::NamedUnresolved => None,
+        }
     }
 
     /// Human label, honest about unresolved zones.
@@ -443,23 +507,48 @@ impl TimeZone {
             TzKind::Utc => "UTC".into(),
             TzKind::FixedOffset => format!("{} (fixed offset)", self.id),
             TzKind::Floating => "Floating (local wall time)".into(),
+            TzKind::NamedResolved => match crate::tz::zone_rule(&self.id) {
+                Some(rule) => match &rule.dst {
+                    Some(dst) => format!(
+                        "{} ({}/{}, embedded DST rules)",
+                        self.id, rule.std_abbr, dst.dst_abbr
+                    ),
+                    None => format!("{} ({}, fixed)", self.id, rule.std_abbr),
+                },
+                None => self.id.clone(),
+            },
             TzKind::NamedUnresolved => {
-                format!("{} (offset unresolved, no tz database yet)", self.id)
+                format!("{} (offset unresolved, not in embedded tz table)", self.id)
             }
         }
     }
 
-    /// Wall time in this zone -> UTC instant, when the offset is
-    /// known. `None` for floating / unresolved zones.
+    /// Wall time in this zone -> UTC instant, when convertible.
+    /// Ambiguous fall-back times resolve to the earlier (daylight)
+    /// occurrence and gap times shift forward past the gap; use
+    /// [`TimeZone::resolve_wall`] to see which case applied.
     pub fn wall_to_utc(&self, wall: DateTime) -> Option<DateTime> {
-        self.offset_is_known()
-            .then(|| wall.add_minutes(-(self.offset_minutes as i64)))
+        self.resolve_wall(wall).map(|r| r.utc())
     }
 
     /// UTC instant -> wall time in this zone, when known.
     pub fn utc_to_wall(&self, utc: DateTime) -> Option<DateTime> {
-        self.offset_is_known()
-            .then(|| utc.add_minutes(self.offset_minutes as i64))
+        let off = self.offset_at_utc(utc)?;
+        Some(utc.add_minutes(off.minutes as i64))
+    }
+
+    /// `America/New_York (EDT, UTC-04:00)` at a UTC instant;
+    /// falls back to [`TimeZone::label`] when not convertible.
+    pub fn label_at_utc(&self, utc: DateTime) -> String {
+        match self.offset_at_utc(utc) {
+            Some(off) if !off.abbr.is_empty() => format!(
+                "{} ({}, {})",
+                self.id,
+                off.abbr,
+                format_offset_id(off.minutes)
+            ),
+            _ => self.label(),
+        }
     }
 
     /// Convert a wall time from this zone to `other`'s wall time.
@@ -587,10 +676,23 @@ mod tests {
             ist.convert_wall(wall, &est).unwrap().iso(),
             "2026-12-14 22:30"
         );
-        let ny = TimeZone::named_unresolved("America/New_York");
-        assert!(!ny.offset_is_known());
-        assert!(ny.wall_to_utc(wall).is_none());
-        assert!(ny.label().contains("unresolved"));
+        // Known named zones now resolve with DST rules: Dec 15 is EST.
+        let ny = TimeZone::named("America/New_York");
+        assert_eq!(ny.kind, TzKind::NamedResolved);
+        assert!(ny.offset_is_known());
+        assert_eq!(ny.wall_to_utc(wall).unwrap().iso(), "2026-12-15 14:00");
+        let summer = DateTime::at(Date::new(2026, 7, 15).unwrap(), 9, 0);
+        assert_eq!(ny.wall_to_utc(summer).unwrap().iso(), "2026-07-15 13:00");
+        assert!(ny.label().contains("EST/EDT"));
+        assert!(ny
+            .label_at_utc(DateTime::at(Date::new(2026, 7, 15).unwrap(), 13, 0))
+            .contains("EDT, UTC-04:00"));
+        // Unknown named zones stay honestly unresolved.
+        let mars = TimeZone::named("Mars/Olympus_Mons");
+        assert_eq!(mars.kind, TzKind::NamedUnresolved);
+        assert!(!mars.offset_is_known());
+        assert!(mars.wall_to_utc(wall).is_none());
+        assert!(mars.label().contains("unresolved"));
         assert_eq!(TimeZone::named_unresolved("UTC-04:00").offset_minutes, -240);
         assert_eq!(parse_offset_id("+05:30"), Some(330));
     }

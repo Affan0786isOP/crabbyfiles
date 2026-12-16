@@ -48,9 +48,21 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
 - Annotations: highlight by dragging, sticky notes with editor
   dialog, sidebar list, page+rect in PDF points, persisted to a
   human-readable sidecar (`report.pdf.crabby.json`) next to the PDF.
+  Model also carries underline/strikeout/free-text kinds, author
+  and resolved review state, and markdown export; bake/import
+  round-trips all kinds as real /Annots.
 - Print setup model: paper, orientation, copies, page ranges
-  (`1-3,5`, reversed ranges), fit/actual scale, color, duplex,
-  sheet-count summary, validation errors.
+  (`1-3,5`, reversed ranges), odd/even subsets, reverse order,
+  collated/grouped copies, booklet imposition, N-up, fit/actual
+  scale, color, duplex, full sheet-side job plan, validation.
+- Forms (`src/forms.rs`): AcroForm parsing (text/button/choice/
+  signature, flags, options, widgets+pages, hierarchy), validated
+  filling, required-field check, XFDF/FDF export, XFDF import.
+  XFA detected, not filled; writing values back into PDF bytes
+  (appearance regeneration) is a later slice.
+- Layout extraction (`src/extract.rs`): positioned text runs
+  (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading
+  order, paragraph gaps, dehyphenation.
 - Light / Dark / Glass themes (navy/crab/paper brand), opaque
   dialogs in every theme.
 
@@ -70,7 +82,9 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
   yet (model is shaped for baking real `/Annots` later).
 - Print is a validated setup model; OS spooler output (GDI/CUPS/
   macOS) is a later platform slice.
-- No form filling, signatures, or text editing in P1.
+- No signatures or text editing; form filling is model + XFDF/FDF
+  hand-off until appearance-stream write-back lands. Form field
+  objects hidden in object streams are reported, not guessed.
 
 ## Layout
 
@@ -102,10 +116,11 @@ authentication exists.
 
 ## Annotation editing + bake-in
 
-Highlights/notes support move, recolor, quote edit, duplicate and
+Annotations support move, recolor, quote edit, duplicate and
 snapshot undo/redo (`EditHistory`). **Bake** (toolbar / Ctrl+B)
 writes annotations into `<name>.annotated.pdf` as real
-`/Highlight` + `/Text` /Annots via a PDF incremental update
+`/Highlight` + `/Underline` + `/StrikeOut` + `/FreeText` + `/Text`
+/Annots via a PDF incremental update
 (original bytes preserved as a prefix, never overwritten).
 Existing /Annots from other tools import back into the editable
 model; `BakeMode::ReplaceExisting` makes that a true edit

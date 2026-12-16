@@ -405,6 +405,22 @@ impl App {
             "Remember to check print setup".into(),
             now_unix(),
         );
+        self.annotations.add_markup(
+            0,
+            AnnotationKind::Underline {
+                rects: vec![PageRect::new(72.0, 380.0, 118.0, 16.0)],
+                color: HighlightColor::Blue,
+            },
+            Some("Underlined passage".into()),
+            now_unix(),
+        );
+        self.annotations.add_freetext(
+            0,
+            PageRect::new(392.0, 470.0, 164.0, 44.0),
+            "Margin thought".into(),
+            HighlightColor::Pink,
+            now_unix(),
+        );
         self.annotations_dirty = false;
         self.search_open = true;
         self.search_query = "crabby".into();
@@ -930,12 +946,12 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 if rect.contains(app.hover) {
                     p.rounded_rect(rect, 6.0, t.surface_hover);
                 }
-                let (dot, kind_label) = match &item.kind {
-                    AnnotationKind::Highlight { color, .. } => {
+                let (dot, kind_label) = match item.kind.color() {
+                    Some(color) => {
                         let (r, g, b) = color.rgb();
-                        (Color::rgb(r, g, b), "Highlight")
+                        (Color::rgb(r, g, b), item.kind.name())
                     }
-                    AnnotationKind::Note { .. } => (CRAB, "Note"),
+                    None => (CRAB, item.kind.name()),
                 };
                 p.circle(Point::new(rect.x() + 14.0, rect.y() + 16.0), 6.0, dot);
                 let label = text.fit(&item.label(), 13.0, SIDEBAR_W - 48.0);
@@ -1039,6 +1055,43 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
                     p.fill_rect(screen, Color::rgba(r, g, b, 110));
                     p.border(screen, 2.0, 1.0, Color::rgba(r, g, b, 200));
                 }
+            }
+            AnnotationKind::Underline { rects, color }
+            | AnnotationKind::Strikeout { rects, color } => {
+                let (r, g, b) = color.rgb();
+                let strike = matches!(ann.kind, AnnotationKind::Strikeout { .. });
+                for rect in rects {
+                    let rr = rotate_rect(*rect, pw, ph, app.view.rotation);
+                    let sx = disp.x() + rr.x * scale;
+                    let sy = disp.y() + rr.y * scale;
+                    let line_y = if strike {
+                        sy + rr.h * scale * 0.55
+                    } else {
+                        sy + rr.h * scale - 1.5
+                    };
+                    p.fill_rect(
+                        Rect::new(sx, line_y, rr.w * scale, 2.0),
+                        Color::rgba(r, g, b, 230),
+                    );
+                }
+            }
+            AnnotationKind::FreeText {
+                rect,
+                text: box_text,
+                color,
+            } => {
+                let (r, g, b) = color.rgb();
+                let rr = rotate_rect(*rect, pw, ph, app.view.rotation);
+                let screen = Rect::new(
+                    disp.x() + rr.x * scale,
+                    disp.y() + rr.y * scale,
+                    rr.w * scale,
+                    rr.h * scale,
+                );
+                p.fill_rect(screen, Color::rgba(r, g, b, 60));
+                p.border(screen, 4.0, 1.2, Color::rgba(r, g, b, 220));
+                let label = text.fit(box_text, 12.0, (screen.width() - 12.0).max(10.0));
+                text.draw(p, &label, screen.x() + 6.0, screen.y() + 17.0, 12.0, t.text);
             }
             AnnotationKind::Note { at, .. } => {
                 let rr = rotate_rect(
