@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -613,6 +613,8 @@ const LAYOUT_DEMO_HTML: &str = include_str!("../tests/fixtures/layout.html");
 const LAYOUT_DEMO_URL: &str = "https://example.com/layout.html";
 const POSFLOAT_DEMO_HTML: &str = include_str!("../tests/fixtures/posfloat.html");
 const CSSMEDIA_DEMO_HTML: &str = include_str!("../tests/fixtures/cssmedia.html");
+const OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/overflow.html");
+const OVERFLOW_DEMO_URL: &str = "https://example.com/overflow.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -934,6 +936,11 @@ impl App {
     /// Selectors/@media/destructuring fixture for screenshot QA.
     fn load_cssmedia_demo_page(&mut self) {
         self.load_fixture_page(CSSMEDIA_DEMO_HTML, CSSMEDIA_DEMO_URL);
+    }
+
+    /// Overflow-clipping fixture for screenshot QA.
+    fn load_overflow_demo_page(&mut self) {
+        self.load_fixture_page(OVERFLOW_DEMO_HTML, OVERFLOW_DEMO_URL);
     }
 
     /// Point a document's `@media`/`matchMedia` environment at
@@ -3806,13 +3813,27 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let oy = canvas.y() - scroll;
     p.push_clip(canvas);
     for item in &layout.items {
+        // Viewport culling first (text baselines get slack),
+        // then the item's overflow clip, if any: descendants of
+        // an overflow:hidden/auto/scroll/clip box rasterize
+        // only inside its padding box. push_clip intersects
+        // with the canvas clip above.
+        let culled = match item {
+            Paint::Fill { y, h, .. } | Paint::Image { y, h, .. } | Paint::Control { y, h, .. } => {
+                *y + *h < scroll || *y > scroll + canvas.height()
+            }
+            Paint::Text { y, .. } => *y < scroll - 40.0 || *y > scroll + canvas.height() + 40.0,
+        };
+        if culled {
+            continue;
+        }
+        if let Some(clip) = item.clip() {
+            p.push_clip(Rect::new(ox + clip.x, oy + clip.y, clip.w, clip.h));
+        }
         match item {
             Paint::Fill {
                 x, y, w, h, color, ..
             } => {
-                if *y + *h < scroll || *y > scroll + canvas.height() {
-                    continue;
-                }
                 p.fill_rect(Rect::new(ox + x, oy + y, *w, *h), css_color(*color));
             }
             Paint::Text {
@@ -3826,9 +3847,6 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 webfont,
                 ..
             } => {
-                if *y < scroll - 40.0 || *y > scroll + canvas.height() + 40.0 {
-                    continue;
-                }
                 let c = css_color(*color);
                 let loaded = webfont.and_then(|i| webfonts.get(i));
                 let face = loaded.map(|l| l.font.as_ref());
@@ -3858,9 +3876,6 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 image,
                 ..
             } => {
-                if *y + *h < scroll || *y > scroll + canvas.height() {
-                    continue;
-                }
                 let rect = Rect::new(ox + x, oy + y, *w, *h);
                 match image {
                     Some(img) => p.image_rect(img, rect),
@@ -3898,14 +3913,14 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 focused,
                 ..
             } => {
-                if *y + *h < scroll || *y > scroll + canvas.height() {
-                    continue;
-                }
                 let rect = Rect::new(ox + x, oy + y, *w, *h);
                 draw_control(
                     text, p, rect, kind, label, value, *checked, *disabled, *focused,
                 );
             }
+        }
+        if item.clip().is_some() {
+            p.pop_clip();
         }
     }
     // Link hits + hover URL tooltip (opaque).
@@ -5407,6 +5422,7 @@ fn apply_page(app: &mut App, page: &str) {
         "layout" => app.load_layout_demo_page(),
         "posfloat" => app.load_posfloat_demo_page(),
         "cssmedia" => app.load_cssmedia_demo_page(),
+        "overflow" => app.load_overflow_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
