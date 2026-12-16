@@ -30,7 +30,7 @@ pub use media::{
     format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
 };
 pub use model::{
-    Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
+    Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
     BOARD_COLUMNS, MAX_WIDGETS,
 };
 pub use persist::{

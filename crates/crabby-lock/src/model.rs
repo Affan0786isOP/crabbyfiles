@@ -330,6 +330,56 @@ pub enum SubmitResult {
     EntryTooShort,
 }
 
+// ---------- entry feedback (wrong attempt / caps / shake) ----------
+
+/// What the credential field should communicate right now.
+/// Derived purely from the per-user lockout counters, so the
+/// UI, the announcement line and tests all agree. This is
+/// feedback about a preview entry only: nothing here verifies
+/// a real credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryFeedback {
+    /// No recent failure for the selected user.
+    Ready,
+    /// The last entry was rejected. `attempts_before_lockout`
+    /// counts further failures before throttling starts (0
+    /// once the free allowance is used up).
+    WrongEntry {
+        failures: u32,
+        attempts_before_lockout: u32,
+    },
+    /// Throttled: entry is refused until the countdown ends.
+    LockedOut { remaining_secs: i64 },
+}
+
+/// Horizontal shake offset (px) for the credential field
+/// `elapsed_ms` after a rejected entry: a short decaying
+/// oscillation, exactly 0 when reduced motion is on or the
+/// animation has finished. Pure and deterministic for tests
+/// and frozen-frame screenshots.
+pub fn shake_offset_ms(elapsed_ms: u64, reduce_motion: bool) -> f32 {
+    if reduce_motion || elapsed_ms >= 360 {
+        return 0.0;
+    }
+    let t = elapsed_ms as f32 / 360.0;
+    let decay = 1.0 - t;
+    // Three half-cycles across the animation.
+    (t * std::f32::consts::PI * 6.0).sin() * 9.0 * decay * decay
+}
+
+/// Caps-Lock hint text, shown only when it can actually bite:
+/// password entry with Caps Lock on. PIN entry is digits, so
+/// Caps Lock is irrelevant there and no hint is shown. The
+/// preview cannot read the real Caps Lock state on every
+/// platform, so the UI toggles this as a labelled simulation.
+pub fn caps_lock_hint(caps_lock_on: bool, kind: CredentialKind) -> Option<&'static str> {
+    if caps_lock_on && kind == CredentialKind::Password {
+        Some("Caps Lock is on")
+    } else {
+        None
+    }
+}
+
 /// Owns the selected user, the masked entry and per-user lockout
 /// counters. Switching users clears the entry but preserves each
 /// user's lockout state, so switching away and back cannot reset
@@ -397,6 +447,25 @@ impl LockController {
         match self.current_user() {
             Some(u) => self.lockout_state(&u.id.clone()),
             None => LockoutState::default(),
+        }
+    }
+
+    /// Current wrong-attempt feedback for the selected user.
+    pub fn feedback(&self, now_unix: i64) -> EntryFeedback {
+        let state = self.current_lockout();
+        let remaining = state.remaining_secs(now_unix);
+        if remaining > 0 {
+            return EntryFeedback::LockedOut {
+                remaining_secs: remaining,
+            };
+        }
+        if state.consecutive_failures == 0 {
+            return EntryFeedback::Ready;
+        }
+        EntryFeedback::WrongEntry {
+            failures: state.consecutive_failures,
+            attempts_before_lockout: (self.policy.free_attempts + 1)
+                .saturating_sub(state.consecutive_failures),
         }
     }
 
@@ -922,5 +991,67 @@ mod tests {
         assert_eq!(a.text_scale(), 1.25);
         assert_eq!(users()[0].initials(), "RK");
         assert_eq!(users()[1].initials(), "G");
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    #[test]
+    fn shake_is_zero_for_reduce_motion_and_after_animation() {
+        assert_eq!(shake_offset_ms(0, true), 0.0);
+        assert_eq!(shake_offset_ms(90, true), 0.0);
+        assert_eq!(shake_offset_ms(360, false), 0.0);
+        assert_eq!(shake_offset_ms(10_000, false), 0.0);
+        // Mid-animation it actually moves, and decays.
+        assert!(shake_offset_ms(30, false).abs() > 1.0);
+        assert!(shake_offset_ms(300, false).abs() < shake_offset_ms(30, false).abs());
+    }
+
+    #[test]
+    fn caps_hint_only_for_password_entry() {
+        assert_eq!(
+            caps_lock_hint(true, CredentialKind::Password),
+            Some("Caps Lock is on")
+        );
+        assert_eq!(caps_lock_hint(true, CredentialKind::Pin), None);
+        assert_eq!(caps_lock_hint(false, CredentialKind::Password), None);
+    }
+}
+
+#[cfg(test)]
+mod feedback_controller_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_tracks_failures_then_lockout() {
+        let users = vec![
+            UserAccount::new("a", "A", "signed in", true),
+            UserAccount::new("b", "B", "signed in", true),
+        ];
+        let mut c = LockController::new(users, CredentialKind::Pin);
+        assert_eq!(c.feedback(1_000), EntryFeedback::Ready);
+        let mut auth = DemoAuthenticator::new(true, "demo");
+        for d in "1234".chars() {
+            c.entry.push(d);
+        }
+        c.submit(&mut auth, 1_000);
+        assert_eq!(
+            c.feedback(1_000),
+            EntryFeedback::WrongEntry {
+                failures: 1,
+                attempts_before_lockout: 3
+            }
+        );
+        for i in 0..3 {
+            for d in "1234".chars() {
+                c.entry.push(d);
+            }
+            c.submit(&mut auth, 1_001 + i);
+        }
+        assert!(matches!(c.feedback(1_004), EntryFeedback::LockedOut { .. }));
+        assert!(c.select_user(1));
+        assert_eq!(c.feedback(1_004), EntryFeedback::Ready);
     }
 }
