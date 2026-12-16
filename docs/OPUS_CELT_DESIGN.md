@@ -1,21 +1,31 @@
 # Opus CELT decoder design (crabby-media)
 
-Status: **milestones 0–3 implemented, no CELT PCM synthesis
-yet.** Packet framing (`opus.rs`) and the CELT range decoder,
+Status: **milestones 0–4 implemented (first PCM), gate not
+met.** Packet framing (`opus.rs`), the CELT range decoder,
 header, coarse/fine energies, TF/spread and bit allocation
-(`celt.rs`) decode real CELT frames up to the PVQ residual.
-Opus streams are still demuxed/indexed for playback
-(OpusHead/OpusTags, TOC accounting, pre-skip, exact granule
-duration in `crates/crabby-media/src/ogg.rs`), `read_frames`
-returns an honest `Unsupported`, and `decodable()` stays
-false. Two verification debts remain before milestone 3's
-gate can be called passed: per-band allocation caps are a
-computed required-bits estimate rather than the reference
-cap table, and no reference-trace comparison of energies/
-allocations has been run yet (tests so far are hand-derived
-range-decoder vectors, allocation invariants, corrupt-input
-robustness, and energy-peak sanity on a real libopus CELT
-frame). This document is the implementation plan
+(`celt.rs`), and PVQ shape decoding, spreading, TF
+recombination, denormalisation, IMDCT synthesis, a first
+recursive pitch post-filter and de-emphasis
+(`celt_synth.rs`) decode real CELT frames to PCM. Measured
+2026-12-16 against FFmpeg decode of libopus low-delay CBR
+two-tone fixtures (440 Hz + 1244 Hz, 1 s, 48 kHz): mono
+48 kbit/s 2.5 ms correlation 0.97 / SNR 12.6 dB, mono
+24 kbit/s 10 ms 0.93 / 7.9 dB, mono 48 kbit/s 10 ms
+0.57 / 1.3 dB, mono 16 kbit/s 20 ms 0.36 / -0.3 dB, stereo
+128 kbit/s 20 ms 0.43 / -0.6 dB. Low/mid-rate mono tracks
+the reference; high-rate boosted/split bands and 20 ms
+(LM3) frames decorrelate, so some stage of allocation /
+pulse-cache / partition / TF / spreading is still inexact
+and bit-exactness is **not** claimed. Opus streams are
+still demuxed/indexed for playback (OpusHead/OpusTags, TOC
+accounting, pre-skip, exact granule duration in
+`crates/crabby-media/src/ogg.rs`), `read_frames` returns an
+honest `Unsupported`, and `decodable()` stays false until
+the milestone 4 gate (>40 dB) passes. Per-band allocation
+caps are derived from the pulse-cache/split-angle cost
+recursion rather than transcribed from the reference cap
+table, and no reference-trace comparison of energies/
+allocations has been run yet. This document is the implementation plan
 for the CELT half of Opus, written so the work can land in
 reviewable, individually-verified increments. Nothing here may
 be described to users as "Opus support" until the milestone
@@ -191,7 +201,7 @@ false for Opus, and is verified before the next starts:
    interpolation, band skipping, intensity/dual stereo and
    the fine/shape split implemented, with invariant tests
    across configs/channels/rates. This remains the go/no-go
-   gate: caps are estimated (see status) and per-band
+   gate: caps are derived (see status) and per-band
    allocations have not yet been asserted equal to the
    reference, so bit-exactness is **not** claimed. If
    allocation cannot be made bit-exact, stop and say so
