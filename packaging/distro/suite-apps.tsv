@@ -42,4 +42,4 @@ crabby-quicksettings|crabby-quicksettings|Crabby Quick Settings|Quick Settings|Q
 crabby-search|crabby-search|Crabby Search|Search Overlay|Unified search overlay for apps, files, settings and actions|System;Utility;||search;spotlight;find;||true
 crabby-widgets|crabby-widgets|Crabby Widgets|Widget Board|Widget dashboard: clock, calendar, weather, system, notes, media|System;Utility;||widgets;dashboard;clock;weather;||true
 crabby-login|crabby-login|Crabby Login|Login Screen|Greeter/login-screen preview and auth model (preview only)|System;Utility;||login;greeter;sign in;||true
-crabby-wm|crabby-wm|Crabby Window Management|Window Manager|Tiling layouts, snap zones, workspaces and Alt-Tab switcher|System;Utility;||windows;tiling;workspaces;alt-tab;||true
+crabby-wm|crabby-wm|Crabby Window Management|Window Manager|Tiling layouts, snap zones, workspaces, Alt-Tab and read-only EWMH window listing|System;Utility;||windows;tiling;workspaces;alt-tab;||true

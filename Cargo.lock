@@ -425,6 +425,7 @@ name = "crabby-shell"
 version = "0.1.3"
 dependencies = [
  "crabby-text",
+ "crabby-wm",
  "foundation",
  "platform",
  "render",

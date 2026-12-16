@@ -831,6 +831,27 @@ fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Color)
                 color,
             );
         }
+        IconGlyph::Windows => {
+            // Tiled panes: master left, stack right.
+            p.border(
+                Rect::new(x - s * 0.95, y - s * 0.8, s * 1.05, s * 1.6),
+                3.0,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.25, y - s * 0.8, s * 0.7, s * 0.72),
+                3.0,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x + s * 0.25, y + s * 0.08, s * 0.7, s * 0.72),
+                3.0,
+                w,
+                color,
+            );
+        }
         IconGlyph::Generic => {
             p.border(
                 Rect::new(x - s * 0.85, y - s * 0.85, s * 1.7, s * 1.7),
