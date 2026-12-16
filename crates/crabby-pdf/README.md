@@ -40,7 +40,11 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
   rects rotate together).
 - Outline/bookmarks sidebar with page numbers and depth indent.
 - Text search: find all, next/prev with wrap, case/whole-word
-  options in the model, snippets, status count.
+  options in the model, snippets, status count. Extraction
+  applies each font's `/ToUnicode` CMap (bfchar/bfrange,
+  codespaces, ligature/surrogate destinations), so CID-keyed
+  subset fonts search as real Unicode; font resources resolve
+  inline/referenced and inherit from page-tree parents.
 - Annotations: highlight by dragging, sticky notes with editor
   dialog, sidebar list, page+rect in PDF points, persisted to a
   human-readable sidecar (`report.pdf.crabby.json`) next to the PDF.
@@ -56,8 +60,9 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
   objects. PDFs hiding catalog/outline/page objects in object
   streams still render fully, but may show no outline and no
   searchable text (the UI says so instead of faking it).
-- Text extraction does not apply ToUnicode CMaps, so CID-keyed
-  fonts can extract as gibberish; standard WinAnsi text is clean.
+- Fonts without a ToUnicode CMap fall back to WinAnsi-ish byte
+  decoding (clean for standard fonts, approximate otherwise),
+  and text inside Form XObjects (`Do`) is not extracted yet.
   Search hits jump to the page; on-page match rectangles need
   glyph positions the render crate does not expose yet.
 - Annotations live in the sidecar; the PDF itself is not rewritten
@@ -70,6 +75,7 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
 
 - `src/document.rs` — open model over `render::PdfDocument`
 - `src/scan.rs` — outline/metadata/text scan (scope above)
+- `src/cmap.rs` — ToUnicode CMap parser/decoder (entry-capped)
 - `src/view.rs` — navigation, zoom/fit, rotation
 - `src/search.rs`, `src/annotations.rs`, `src/recent.rs`,
   `src/print.rs` — feature models, all unit-tested
