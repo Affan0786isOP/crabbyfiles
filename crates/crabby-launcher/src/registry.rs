@@ -319,6 +319,16 @@ const SUITE_APPS: &[SuiteApp] = &[
         note: "",
     },
     SuiteApp {
+        slug: "office",
+        name: "Office",
+        description: "Writer, Sheets and Slides; imports DOCX/ODT read-only",
+        category: C::Productivity,
+        keywords: "office writer sheets slides documents spreadsheet presentation docx xlsx pptx odt ods odp word excel powerpoint",
+        argv: &["crabby-office"],
+        icon: G::Office,
+        note: "Office-format import is read-only; saving writes Crabby formats.",
+    },
+    SuiteApp {
         slug: "archive",
         name: "Archive",
         description: "ZIP, TAR, gzip, xz, bzip2, zstd, 7z and RAR5 archives",
@@ -909,6 +919,7 @@ mod tests {
         "notes",
         "media",
         "pdf",
+        "office",
         "archive",
         "backup",
         "store",
@@ -985,6 +996,11 @@ mod tests {
         let reg = Registry::with_suite();
         // Exact / prefix name wins.
         assert_eq!(reg.search("clock", None)[0].id, "suite:clock");
+        assert_eq!(reg.search("office", None)[0].id, "suite:office");
+        assert!(reg
+            .search("docx", None)
+            .iter()
+            .any(|a| a.id == "suite:office"));
         assert_eq!(reg.search("cal", None)[0].id, "suite:calendar");
         // Keyword hit finds the file explorer by its job.
         let hits = reg.search("explorer", None);

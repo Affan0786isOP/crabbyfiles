@@ -83,6 +83,7 @@ pub enum SuiteIcon {
     Notes,
     Media,
     Pdf,
+    Office,
     Archive,
     Backup,
     Store,
@@ -119,6 +120,7 @@ impl SuiteIcon {
             SuiteIcon::Notes => "crabby-notes",
             SuiteIcon::Media => "crabby-media",
             SuiteIcon::Pdf => "crabby-pdf",
+            SuiteIcon::Office => "crabby-office",
             SuiteIcon::Archive => "crabby-archive",
             SuiteIcon::Backup => "crabby-backup",
             SuiteIcon::Store => "crabby-store",
@@ -224,6 +226,19 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         tile_rgb: 0xb91c1c,
         category: Productivity,
         keywords: "pdf document reader annotations forms print",
+        pinned_default: false,
+        fallback: None,
+    },
+    SuiteApp {
+        id: "crabby-office",
+        name: "Office",
+        short_name: "Office",
+        description: "Writer, Sheets and Slides; imports DOCX and ODT read-only",
+        exec: "crabby-office",
+        icon: I::Office,
+        tile_rgb: 0xc2410c,
+        category: Productivity,
+        keywords: "office writer sheets slides documents spreadsheet presentation docx xlsx pptx odt ods odp word excel powerpoint",
         pinned_default: false,
         fallback: None,
     },
@@ -839,7 +854,7 @@ pub fn exe_dir() -> Option<PathBuf> {
 pub fn desktop_entry(app: &SuiteApp) -> String {
     let exec = if app.exec.starts_with('@') {
         format!("crabby-shell --view={}", &app.exec[1..])
-    } else if app.id == "crabbyfiles" {
+    } else if app.id == "crabbyfiles" || app.id == "crabby-office" {
         format!("{} %F", app.exec)
     } else {
         app.exec.to_string()
@@ -910,6 +925,7 @@ mod tests {
             "crabby-notes",
             "crabby-media",
             "crabby-pdf",
+            "crabby-office",
             "crabby-archive",
             "crabby-backup",
             "crabby-store",
@@ -1133,6 +1149,25 @@ mod tests {
             // Windows checkouts may convert to CRLF.
             let text = text.replace("\r\n", "\n");
             assert_eq!(text, desktop_entry(a), "{} is stale", path.display());
+        }
+    }
+
+    #[test]
+    fn office_registered_searchable_and_opens_files() {
+        let a = suite_app_by_id("crabby-office").expect("office in SUITE_APPS");
+        assert_eq!(a.exec, "crabby-office");
+        assert_eq!(a.category, SuiteCategory::Productivity);
+        assert_eq!(a.icon.icon_name(), "crabby-office");
+        // .desktop passes the clicked document as a file argument.
+        assert!(desktop_entry(a).contains("Exec=crabby-office %F"));
+        let apps = merge_launcher_apps(&[]);
+        for q in ["office", "docx", "writer", "spreadsheet"] {
+            assert!(
+                launcher_apps(&apps, LauncherFilter::All, q)
+                    .iter()
+                    .any(|x| x.exec == "crabby-office"),
+                "search {q} finds Office"
+            );
         }
     }
 

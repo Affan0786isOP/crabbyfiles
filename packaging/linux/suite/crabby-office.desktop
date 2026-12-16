@@ -2,11 +2,11 @@
 Type=Application
 Version=1.0
 Name=Crabby Office
-GenericName=Office Suite
-Comment=Writer, Sheets and Slides office suite (early, demo data)
+GenericName=Office
+Comment=Writer, Sheets and Slides; imports DOCX and ODT read-only
 Exec=crabby-office %F
 Icon=crabby-office
 Terminal=false
-Categories=Office;WordProcessor;Spreadsheet;Presentation;
-Keywords=crabby;office;writer;sheets;slides;documents;spreadsheet;presentation;
+Categories=Office;
+Keywords=crabby;office;writer;sheets;slides;documents;spreadsheet;presentation;docx;xlsx;pptx;odt;ods;odp;word;excel;powerpoint;
 StartupNotify=true

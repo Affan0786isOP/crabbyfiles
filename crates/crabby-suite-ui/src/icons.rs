@@ -35,6 +35,7 @@ pub enum IconGlyph {
     Note,
     Play,
     Document,
+    Office,
     Archive,
     Backup,
     Store,
@@ -62,7 +63,7 @@ pub enum IconGlyph {
 }
 
 impl IconGlyph {
-    pub const ALL: [IconGlyph; 36] = [
+    pub const ALL: [IconGlyph; 37] = [
         IconGlyph::Crab,
         IconGlyph::Folder,
         IconGlyph::Gauge,
@@ -75,6 +76,7 @@ impl IconGlyph {
         IconGlyph::Note,
         IconGlyph::Play,
         IconGlyph::Document,
+        IconGlyph::Office,
         IconGlyph::Archive,
         IconGlyph::Backup,
         IconGlyph::Store,
@@ -117,6 +119,7 @@ impl IconGlyph {
             IconGlyph::Note => "note",
             IconGlyph::Play => "play",
             IconGlyph::Document => "document",
+            IconGlyph::Office => "office",
             IconGlyph::Archive => "archive",
             IconGlyph::Backup => "backup",
             IconGlyph::Store => "store",
@@ -262,6 +265,12 @@ pub const SUITE_ICONS: &[SuiteIcon] = &[
         name: "PDF Reader",
         category: "Productivity",
         glyph: IconGlyph::Document,
+    },
+    SuiteIcon {
+        slug: "office",
+        name: "Office",
+        category: "Productivity",
+        glyph: IconGlyph::Office,
     },
     SuiteIcon {
         slug: "archive",
@@ -589,6 +598,39 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
             p.line(
                 Point::new(x - s * 0.4, y + s * 0.4),
                 Point::new(x + s * 0.15, y + s * 0.4),
+                w * 0.85,
+                color,
+            );
+        }
+        IconGlyph::Office => {
+            // Briefcase: handle, body, seam and clasp.
+            p.border(
+                Rect::new(x - s * 0.38, y - s * 0.92, s * 0.76, s * 0.42),
+                s * 0.12,
+                w,
+                color,
+            );
+            p.border(
+                Rect::new(x - s * 0.95, y - s * 0.5, s * 1.9, s * 1.35),
+                s * 0.14,
+                w,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.95, y - s * 0.05),
+                Point::new(x - s * 0.24, y - s * 0.05),
+                w * 0.85,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.24, y - s * 0.05),
+                Point::new(x + s * 0.95, y - s * 0.05),
+                w * 0.85,
+                color,
+            );
+            p.border(
+                Rect::new(x - s * 0.24, y - s * 0.24, s * 0.48, s * 0.38),
+                s * 0.08,
                 w * 0.85,
                 color,
             );
@@ -1147,6 +1189,7 @@ fn svg_glyph(g: IconGlyph) -> &'static str {
         G::Note => "<rect x=\"18\" y=\"11\" width=\"28\" height=\"42\" rx=\"3\"/><path d=\"M25 23h14M25 32h14M25 41h9\"/>",
         G::Play => "<circle cx=\"32\" cy=\"32\" r=\"19\"/><path d=\"M27 23l14 9-14 9z\" fill=\"#ffffff\"/>",
         G::Document => "<path d=\"M20 10h16l9 9v35H20z\"/><path d=\"M36 10v9h9M26 30h13M26 39h13\"/>",
+        G::Office => "<rect x=\"22\" y=\"10\" width=\"20\" height=\"10\" rx=\"3\"/><rect x=\"10\" y=\"20\" width=\"44\" height=\"30\" rx=\"4\"/><path d=\"M10 32h16M38 32h16\"/><rect x=\"26\" y=\"28\" width=\"12\" height=\"9\" rx=\"2\"/>",
         G::Archive => "<rect x=\"12\" y=\"15\" width=\"40\" height=\"11\" rx=\"2\"/><path d=\"M16 26v24h32V26M27 35h10\"/>",
         G::Backup => "<path d=\"M20 44a10 10 0 1 1 3-19 13 13 0 0 1 24 4 9 9 0 0 1-3 15z\"/><path d=\"M32 30v14M26 38l6 6 6-6\"/>",
         G::Store => "<path d=\"M14 24l4-11h28l4 11a7 7 0 0 1-14 0 7 7 0 0 1-14 0 7 7 0 0 1-8-2z\"/><path d=\"M17 34v17h30V34M26 51V40h12v11\"/>",
@@ -1202,7 +1245,7 @@ mod tests {
             );
             assert_ne!(icon.glyph, IconGlyph::Generic, "{}", icon.slug);
         }
-        assert_eq!(SUITE_ICONS.len(), 32);
+        assert_eq!(SUITE_ICONS.len(), 33);
     }
 
     #[test]

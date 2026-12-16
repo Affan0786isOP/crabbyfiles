@@ -9,7 +9,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
-use crate::import::ImportedOffice;
+use crate::import::{import_path, ImportedOffice};
 use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -60,6 +60,17 @@ pub struct OfficeApp {
     pub selected_shape: Option<u64>,
     /// Writer caret block (typing appends there).
     pub writer_block: usize,
+    /// File name the current surface was imported from, if any.
+    /// Import is read-only: edits save to the Crabby own format,
+    /// never back over the Office file.
+    pub source_name: Option<String>,
+    /// In-window Open prompt buffer (`Some` while the prompt is
+    /// up). There is no native file dialog yet, so File > Open /
+    /// Ctrl+O asks for a path in-window and imports it read-only.
+    pub open_prompt: Option<String>,
+    /// Last open failure, shown as an in-window error state
+    /// instead of exiting; the current document is untouched.
+    pub open_error: Option<String>,
 }
 
 impl OfficeApp {
@@ -92,6 +103,9 @@ impl OfficeApp {
             sheet_edit: None,
             selected_shape: None,
             writer_block: 1,
+            source_name: None,
+            open_prompt: None,
+            open_error: None,
         }
     }
 
@@ -121,6 +135,9 @@ impl OfficeApp {
             }
         }
         self.demo = false;
+        self.source_name = Some(source_name.to_string());
+        self.open_error = None;
+        self.open_prompt = None;
         self.status = if self.extra_sheets.is_empty() {
             format!("{source_name}: {summary}")
         } else {
@@ -130,6 +147,60 @@ impl OfficeApp {
                 self.extra_sheets.len()
             )
         };
+    }
+
+    /// Open an Office file from disk into the matching surface
+    /// (read-only import). On failure the current document is
+    /// left untouched and the error is kept for the in-window
+    /// error state; returns whether the import succeeded.
+    pub fn open_path(&mut self, path: &std::path::Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match import_path(path) {
+            Ok(imported) => {
+                self.load_imported(imported, &name);
+                true
+            }
+            Err(e) => {
+                self.open_prompt = None;
+                self.status = format!("Could not open {name}. Current document unchanged.");
+                self.open_error = Some(format!("{name}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// File > Open / Ctrl+O: raise the in-window path prompt.
+    pub fn begin_open(&mut self) {
+        self.open_error = None;
+        self.open_prompt = Some(String::new());
+        self.status =
+            "Type a path to a .docx/.xlsx/.pptx/.odt/.ods/.odp file, Enter to open, Esc to cancel."
+                .into();
+    }
+
+    /// Confirm the Open prompt (Enter while it is up).
+    pub fn confirm_open(&mut self) {
+        let Some(raw) = self.open_prompt.take() else {
+            return;
+        };
+        let path = raw.trim().trim_matches('"');
+        if path.is_empty() {
+            self.status = "Open cancelled: no path typed.".into();
+            return;
+        }
+        self.open_path(std::path::Path::new(path));
+    }
+
+    /// Esc: cancel the Open prompt or dismiss the error state.
+    pub fn escape(&mut self) {
+        if self.open_prompt.take().is_some() {
+            self.status = "Open cancelled.".into();
+        } else if self.open_error.take().is_some() {
+            self.status = "Dismissed. Current document unchanged.".into();
+        }
     }
 
     pub fn title(&self) -> String {
@@ -420,8 +491,16 @@ impl OfficeApp {
                 self.deck.current = 0;
                 self.status = "Back to slide 1. Arrow keys move through the deck.".into();
             }
+            (_, "open") => self.begin_open(),
+            (_, "open-confirm") => self.confirm_open(),
+            (_, "open-cancel") | (_, "dismiss-error") => self.escape(),
             (_, "save") => {
-                self.status = "Use Ctrl+S in the window to save the Crabby format file.".into();
+                self.status = match &self.source_name {
+                    Some(src) => format!(
+                        "Use Ctrl+S to save a Crabby format copy. {src} itself is never overwritten (import is read-only)."
+                    ),
+                    None => "Use Ctrl+S in the window to save the Crabby format file.".into(),
+                };
             }
             _ => {
                 self.status = format!("{action} is not wired for {} yet.", self.mode.name());
@@ -439,6 +518,10 @@ impl OfficeApp {
     }
 
     pub fn type_text(&mut self, s: &str) {
+        if let Some(buf) = &mut self.open_prompt {
+            buf.push_str(s);
+            return;
+        }
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -472,6 +555,10 @@ impl OfficeApp {
     }
 
     pub fn backspace(&mut self) {
+        if let Some(buf) = &mut self.open_prompt {
+            buf.pop();
+            return;
+        }
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -510,6 +597,10 @@ impl OfficeApp {
     }
 
     pub fn enter(&mut self) {
+        if self.open_prompt.is_some() {
+            self.confirm_open();
+            return;
+        }
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -557,16 +648,44 @@ impl OfficeApp {
         }
     }
 
-    /// Serialised current surface for Ctrl+S.
+    /// Serialised current surface for Ctrl+S. An imported file
+    /// saves beside its own stem with the Crabby extension
+    /// (`launch-brief.docx` -> `launch-brief.crabdoc`); the
+    /// Office source itself is never overwritten.
     pub fn save_payload(&self) -> (String, String) {
+        let stem = self
+            .source_name
+            .as_deref()
+            .and_then(|n| n.rsplit_once('.').map(|(s, _)| s))
+            .map(|s| {
+                s.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
         match self.mode {
             AppMode::Writer => (
-                "harbor-launch-brief.crabdoc".into(),
+                format!(
+                    "{}.crabdoc",
+                    stem.as_deref().unwrap_or("harbor-launch-brief")
+                ),
                 self.doc.to_own_format(),
             ),
-            AppMode::Sheets => ("harbor-budget.crabsheet".into(), self.sheet.to_own_format()),
+            AppMode::Sheets => (
+                format!("{}.crabsheet", stem.as_deref().unwrap_or("harbor-budget")),
+                self.sheet.to_own_format(),
+            ),
             AppMode::Slides => (
-                "crabby-office-launch.crabdeck".into(),
+                format!(
+                    "{}.crabdeck",
+                    stem.as_deref().unwrap_or("crabby-office-launch")
+                ),
                 self.deck.to_own_format(),
             ),
         }
@@ -608,11 +727,13 @@ const fn b(id: &'static str, label: &'static str, glyph: &'static str) -> Ribbon
 fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
-    // (File's Save explains Ctrl+S rather than faking a dialog).
+    // (File > Open is the in-window path prompt; Save explains
+    // Ctrl+S rather than faking a native dialog.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
             label: "File",
             buttons: vec![
+                b("act:open", "Open", "open"),
                 b("act:save", "Save", "save"),
                 b("act:undo", "Undo", "undo"),
                 b("act:redo", "Redo", "redo"),
@@ -820,6 +941,33 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     Point::new(cx - dir * 4.0, cy + 3.0),
                 ],
                 ink,
+            );
+        }
+        "open" => {
+            p.polygon(
+                &[
+                    Point::new(cx - 11.0, cy - 6.0),
+                    Point::new(cx - 4.0, cy - 6.0),
+                    Point::new(cx - 1.5, cy - 3.0),
+                    Point::new(cx + 11.0, cy - 3.0),
+                    Point::new(cx + 11.0, cy + 8.0),
+                    Point::new(cx - 11.0, cy + 8.0),
+                ],
+                ink.with_alpha(210),
+            );
+            p.line(
+                Point::new(cx, cy + 5.0),
+                Point::new(cx, cy - 4.0),
+                2.2,
+                CRAB,
+            );
+            p.polygon(
+                &[
+                    Point::new(cx, cy - 8.0),
+                    Point::new(cx - 4.5, cy - 3.0),
+                    Point::new(cx + 4.5, cy - 3.0),
+                ],
+                CRAB,
             );
         }
         "save" => {
@@ -1181,8 +1329,14 @@ fn draw_ribbon(
         tx += bw + 4.0;
     }
 
-    if app.demo {
-        let label = "DEMO DATA";
+    let badge = if app.demo {
+        Some("DEMO DATA")
+    } else if app.source_name.is_some() {
+        Some("READ-ONLY IMPORT")
+    } else {
+        None
+    };
+    if let Some(label) = badge {
         let cw = text.width(label, 11.0) + 26.0;
         let r = Rect::new(panel.right() - cw - 14.0, tab_y + 5.0, cw, 22.0);
         p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
@@ -1457,10 +1611,12 @@ fn draw_writer(
     );
     p.rounded_rect(page, 10.0, pal.paper);
     p.border(page, 10.0, 1.0, pal.border);
-    // Header/footer hints.
+    // Header/footer hints (the document's own title, not a
+    // hard-coded demo string: imported files show their title).
+    let header = text.fit(&app.doc.title, 10.5, page_w * 0.5);
     text.draw(
         p,
-        "Harbor Launch Brief",
+        &header,
         page.x() + margin,
         page.y() + 30.0,
         10.5,
@@ -2751,6 +2907,173 @@ fn draw_slides(
     }
 }
 
+/// In-window Open prompt / open-error state. There is no native
+/// file dialog yet, so File > Open (Ctrl+O) asks for a path here;
+/// a failed import shows the honest error over the untouched
+/// document instead of exiting or faking an empty document.
+fn draw_open_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.open_prompt.is_none() && app.open_error.is_none() {
+        return;
+    }
+    // Dim the document behind the card (opaque card in Glass too,
+    // so text never sits on a translucent surface).
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 560.0f32.min(w - 48.0);
+    let card = Rect::new((w - card_w) / 2.0, h * 0.30, card_w, 208.0);
+    chrome::card(p, card, pal, glass);
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    if let Some(buf) = app.open_prompt.clone() {
+        chrome::heading(text, p, "Open document", x, card.y() + 34.0, pal);
+        for (i, line) in text
+            .wrap(
+                "Import a Word, Excel, PowerPoint or OpenDocument file read-only.                  Unsupported features are reported in the status line; macros never run,                  and saving writes a Crabby format copy, never the original.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        // Show the tail of a long path so the file name stays visible.
+        let shown = if buf.is_empty() {
+            "/path/to/document.docx".to_string()
+        } else {
+            let mut tail: Vec<char> = buf.chars().collect();
+            while tail.len() > 8
+                && text.width(&tail.iter().collect::<String>(), 13.0) > inner_w - 36.0
+            {
+                tail.remove(0);
+            }
+            tail.into_iter().collect()
+        };
+        text.draw(
+            p,
+            &shown,
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        // Caret after the typed text.
+        let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+        if !buf.is_empty() && caret_x < field.right() - 8.0 {
+            p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[("act:open-cancel", "Cancel"), ("act:open-confirm", "Open")],
+        );
+    } else if let Some(err) = app.open_error.clone() {
+        // Warning mark: triangle with a bar, drawn not emoji.
+        let (mx, my) = (x + 11.0, card.y() + 30.0);
+        p.polygon(
+            &[
+                Point::new(mx, my - 12.0),
+                Point::new(mx + 13.0, my + 10.0),
+                Point::new(mx - 13.0, my + 10.0),
+            ],
+            CRAB,
+        );
+        p.fill_rect(Rect::new(mx - 1.2, my - 4.0, 2.4, 8.0), Color::WHITE);
+        p.circle(Point::new(mx, my + 7.0), 1.6, Color::WHITE);
+        chrome::heading(
+            text,
+            p,
+            "Could not open that file",
+            x + 34.0,
+            card.y() + 36.0,
+            pal,
+        );
+        for (i, line) in text.wrap(&err, 12.5, inner_w, 4).iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                x,
+                card.y() + 64.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
+        }
+        text.draw(
+            p,
+            "Your current document is unchanged.",
+            x,
+            card.y() + 140.0,
+            12.5,
+            pal.ink,
+        );
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:dismiss-error", "Dismiss"),
+                ("act:open", "Try another path"),
+            ],
+        );
+    }
+}
+
+fn draw_overlay_buttons(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    card: Rect,
+    pal: &Pal,
+    buttons: &[(&str, &str)],
+) {
+    let mut bx = card.right() - 24.0;
+    for (i, (id, label)) in buttons.iter().enumerate().rev() {
+        let bw = text.width(label, 13.0) + 36.0;
+        bx -= bw;
+        let r = Rect::new(bx, card.bottom() - 54.0, bw, 36.0);
+        let primary = i == buttons.len() - 1;
+        if primary {
+            p.rounded_rect_gradient(r, 9.0, pal.accent_top, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 9.0, pal.hover);
+            p.border(r, 9.0, 1.0, pal.border);
+        } else {
+            p.rounded_rect(r, 9.0, pal.chip);
+            p.border(r, 9.0, 1.0, pal.border);
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            13.0,
+            if primary { Color::WHITE } else { pal.ink },
+            primary,
+        );
+        app.hits.push(r, *id);
+        bx -= 10.0;
+    }
+}
+
 // ---------------- top-level draw ----------------
 
 pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -2785,7 +3108,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     }
     let right = match app.mode {
         AppMode::Writer => format!(
-            "{} words  ·  Ctrl+S save  ·  Ctrl+Z undo",
+            "{} words  ·  Ctrl+O open  ·  Ctrl+S save",
             app.doc.word_count()
         ),
         AppMode::Sheets => {
@@ -2803,6 +3126,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
             app.deck.word_count()
         ),
     };
+    draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     let _ = Btn::Normal;
@@ -2860,5 +3184,91 @@ mod tests {
         let words = app.doc.word_count();
         app.type_text(" extra");
         assert_eq!(app.doc.word_count(), words + 1);
+    }
+    fn zip_bytes(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = crabby_core::archive::ZipWriter::new();
+        for (name, body) in parts {
+            writer.add_file(name, body.as_bytes(), false);
+        }
+        writer.finish()
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-office-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn open_prompt_imports_docx_and_odt_read_only() {
+        let docx = zip_bytes(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            (
+                "word/document.xml",
+                r#"<w:document xmlns:w="urn:x"><w:body>
+                <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Quarterly Plan</w:t></w:r></w:p>
+                <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+                </w:body></w:document>"#,
+            ),
+        ]);
+        let path = temp_file("quarterly-plan.docx", &docx);
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        // File > Open prompt: typing goes to the path, Enter imports.
+        app.activate("act:open");
+        assert!(app.open_prompt.is_some());
+        app.type_text(&path.to_string_lossy());
+        app.enter();
+        assert!(app.open_prompt.is_none());
+        assert!(app.open_error.is_none(), "{:?}", app.open_error);
+        assert_eq!(app.mode, AppMode::Writer);
+        assert_eq!(app.doc.para(0).unwrap().style, ParaStyle::Title);
+        assert_eq!(app.doc.para(0).unwrap().text(), "Quarterly Plan");
+        assert!(matches!(app.doc.blocks[1], Block::Table(_)));
+        assert_eq!(app.source_name.as_deref(), Some("quarterly-plan.docx"));
+        assert!(!app.demo);
+        // Ctrl+S payload is a Crabby copy, never the .docx itself.
+        let (name, _) = app.save_payload();
+        assert_eq!(name, "quarterly-plan.crabdoc");
+
+        let odt = zip_bytes(&[
+            ("mimetype", "application/vnd.oasis.opendocument.text"),
+            (
+                "content.xml",
+                r#"<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"><office:body><office:text><text:h text:outline-level="1">Field Notes</text:h><text:p>From ODT.</text:p></office:text></office:body></office:document-content>"#,
+            ),
+        ]);
+        let path = temp_file("field-notes.odt", &odt);
+        assert!(app.open_path(&path));
+        assert_eq!(app.doc.para(0).unwrap().style, ParaStyle::Heading1);
+        assert_eq!(app.doc.para(0).unwrap().text(), "Field Notes");
+        assert_eq!(app.source_name.as_deref(), Some("field-notes.odt"));
+    }
+
+    #[test]
+    fn failed_open_is_error_state_and_keeps_document() {
+        let mut app = OfficeApp::new(ThemeKind::Dark, AppMode::Writer, true);
+        let before = app.doc.word_count();
+        let bad = temp_file("broken.docx", b"not a zip at all");
+        assert!(!app.open_path(&bad));
+        assert!(app.open_error.as_deref().unwrap().contains("broken.docx"));
+        assert_eq!(app.doc.word_count(), before, "document untouched");
+        assert!(app.source_name.is_none());
+        // Missing file likewise, then Esc dismisses.
+        assert!(!app.open_path(std::path::Path::new("/nonexistent/nope.odt")));
+        assert!(app.open_error.is_some());
+        app.escape();
+        assert!(app.open_error.is_none());
+        // Prompt cancel via Esc does not touch the document either.
+        app.activate("act:open");
+        app.type_text("/some/path.docx");
+        app.backspace();
+        app.escape();
+        assert!(app.open_prompt.is_none());
+        assert_eq!(app.doc.word_count(), before);
     }
 }
