@@ -509,6 +509,17 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "id_ed25519",
         "id_ecdsa_sk",
         "id_ed25519_sk",
+        // Credential directories: callers check every path
+        // component, so `notes.txt -> ../.ssh/config` and a
+        // tree copy containing `.aws/` are judged by the
+        // directory even when the leaf name is benign.
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".azure",
+        ".password-store",
     ];
     if EXACT.contains(&lower.as_str()) {
         return true;
@@ -592,6 +603,9 @@ mod tests {
             "id_ed25519.bak",
             "credentials.json",
             "Credentials",
+            ".ssh",
+            ".aws",
+            ".gnupg",
             ".npmrc",
             "key.p12",
         ] {

@@ -185,6 +185,7 @@ version = "0.2.0"
 name = "crabby-archive"
 version = "0.2.0"
 dependencies = [
+ "crabby-agent-types",
  "crabby-core",
  "crabby-suite-ui",
  "crabby-text",
