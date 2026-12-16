@@ -1,7 +1,50 @@
 # Crabby Linux — distro spin plan & prototype
 
-Status: **prototype / feasibility**, 2026-12-14. Not a released distro.
+Status: **prototype / feasibility**. Not a released distro.
 No ISO is published yet; nothing here is a support commitment.
+
+<!-- current-state:start -->
+## Current state (2026-12-16)
+
+This block is the current truth; the dated sections below are a
+build log whose counts and claims were true when written.
+`packaging/distro/check-doc-drift.py` (run by
+`validate-distro.sh`) fails if this block, the distro README,
+`PERSISTENCE.md` or the `build-iso.sh` header drift from the
+tree (catalog count, installer test count, hook/probe/harness
+markers, workflow, package list).
+
+- Debian trixie live-build profile shipping the full suite:
+  `packaging/suite-apps.tsv` is the single catalog, 40 binaries,
+  staged by `stage-suite.sh` with generated desktop entries;
+  LightDM autologins the live user into the Crabby xsessions
+  entry, Openbox is the WM underneath, Crabby Shell is the
+  desktop. No xterm/Firefox in the image; Crabby Terminal and
+  Browser are the defaults.
+- Installer: `crabby-installer`, a Calamares-style prototype,
+  **dry-run only** — it never writes a disk
+  (`docs/DISTRO_INSTALLER.md`). First-boot is the OS-level
+  `crabby-installer --first-boot` wizard, once per home.
+- Persistence: opt-in home-only LUKS boot entry derived by the
+  boot-menu hook, default entry non-persistent; destructive
+  setup refused (no `--yes`). The three-boot QEMU harness
+  `packaging/distro/qemu-persistence-test.sh` (write/check/
+  absent, labelled ext4 fixture image from
+  `packaging/distro/fixtures/`) is implemented and its guest
+  probe and dry-run image construction are validator-tested;
+  a green run against a built ISO, the LUKS variant and
+  real-USB proof are still owed (`packaging/distro/PERSISTENCE.md`).
+- CI: `.github/workflows/distro-iso.yml` is manual-dispatch
+  only; it validates, builds the ISO in a Debian trixie
+  container and QEMU-boot-tests it, with the persistence
+  three-boot test behind the explicit `run_persistence`
+  dispatch input. A green run of this exact profile has not
+  been observed yet.
+- Still honest gaps: no real install, no Crabby update
+  channel, no secure lock/greeter (login/lock/WM are NoDisplay
+  previews), shared icon for all apps, GRUB theme rendering on
+  real UEFI firmware unverified.
+<!-- current-state:end -->
 
 ## Why a spin
 
@@ -26,44 +69,56 @@ default file manager in a live session, no install" — if it boots.
 Prototype decision: **Debian stable (trixie, glibc 2.41 — bookworm 2.36 is too old for binaries built on current Ubuntu) + live-build**, minimal
 X11 session (Openbox) because CrabbyFiles' Linux backend is X11-first
 (Wayland client exists but real-compositor verification is pending).
-XFCE/GNOME would bury the point and add ~500 MB; Openbox + tint2-style
-minimal chrome keeps the ISO small and CrabbyFiles front-and-center.
-When the Crabby shell layer exists, it replaces Openbox.
+XFCE/GNOME would bury the point and add ~500 MB; Openbox as the
+WM underneath Crabby Shell keeps the ISO small and the suite
+front-and-center. (The shell layer now exists and is the
+session desktop; Openbox remains only the WM.)
 
 ## Prototype profile (`packaging/distro/`)
 
-- `build-iso.sh` — builds CrabbyFiles release binary, stages it into the
-  live-build tree, runs `lb config` + `lb build`, prints ISO size/sha256.
-- `live-build/config/package-lists/crabby.list.chroot` — minimal packages:
-  Xorg, Openbox, LightDM (autologin live user), NetworkManager, Firefox
-  ESR (optional, size), fonts, `libx11-6`.
-- `includes.chroot/` — CrabbyFiles binary + `.desktop` (default
-  `inode/directory` handler via `mimeapps.list`), Openbox autostart
-  launching CrabbyFiles, branding (hostname `crabby`, os-release overlay
-  hook, wallpaper placeholder).
-- Boot: BIOS + UEFI (live-build default), live user `crabby` autologin.
-- Installer: **not in prototype**. Calamares is the planned installer
-  (Debian archive package); adding it is step 2 after live boot proof.
+- `build-iso.sh` — builds every catalog package, stages the suite
+  into the live-build tree via `stage-suite.sh`, runs `lb config`
+  + `lb build`, prints ISO size/sha256.
+- `live-build/config/package-lists/crabby.list.chroot` — minimal
+  packages: Xorg, Openbox, LightDM (autologin live user),
+  NetworkManager, fonts, `libx11-6`, `live-boot`. No xterm and
+  no Firefox: Crabby Terminal/Browser are the defaults.
+- `includes.chroot/` — suite binaries + generated `.desktop`
+  entries, skel `mimeapps.list` defaults, Crabby xsessions
+  entry, Openbox autostart launching Crabby Shell and the
+  first-boot hook, boot-smoke/persistence-setup wrappers,
+  branding (hostname `crabby`, os-release overlay hook).
+- Boot: BIOS + UEFI (live-build default), live user `crabby`
+  autologin; isolinux splash + GRUB theme wired by the guarded
+  0910 hook, which also derives the opt-in persistent entry.
+- Installer: `crabby-installer`, Calamares-style and dry-run
+  only (not Calamares itself; see `docs/DISTRO_INSTALLER.md`
+  for why). Real install is gated on the helper/QEMU/hardware
+  proofs listed there.
 
 ## Size estimate
 
 Minimal Debian live + Xorg/Openbox/LightDM/NetworkManager ≈ 700 MB–1 GB
-ISO; +Firefox ESR ≈ +200 MB; CrabbyFiles itself ≈ 5 MB. Target < 1.2 GB
-for the prototype, < 2 GB with installer + suite.
+ISO; the suite itself is tens of MB. Target < 1.2 GB for the
+prototype, < 2 GB with a real installer + suite.
 
-## CI draft
+## CI
 
-`.github/workflows/distro-iso.yml` is **not** added yet (workflow files
-need care + ISO artifacts are large). Draft job: ubuntu runner, install
-live-build/xorriso/squashfs-tools, run `packaging/distro/build-iso.sh`,
-upload ISO as artifact with 7-day retention, manual `workflow_dispatch`
-only. Add when prototype boots locally.
+`.github/workflows/distro-iso.yml` exists: manual
+`workflow_dispatch` only (ISO artifacts are large, 7-day
+retention). It validates the profile, builds the suite, builds
+the ISO in a Debian trixie container (Ubuntu's live-build is
+too old for trixie), QEMU-boot-tests it headless asserting
+`CRABBY_BOOT_OK`, and runs the persistence three-boot test
+only when the dispatcher sets `run_persistence`. A green run
+of this exact profile has not been observed yet.
 
 ## Gates before publishing an ISO on crabbyfiles.com
 
 1. Boots BIOS + UEFI in VM and on one real machine; live session reaches
    CrabbyFiles without manual steps.
-2. Installer (Calamares) installs to disk, installed system boots,
+2. Installer installs to disk (real helper behind the dry-run
+   prototype), installed system boots,
    updates work (`apt upgrade` from Debian + our repo/PPA for Crabby).
 3. Security update story documented; base release EOL tracked.
 4. Trademark/branding check: "Crabby Linux" name, Debian trademark
@@ -72,8 +127,9 @@ only. Add when prototype boots locally.
 
 ## Honest limits
 
-- Prototype ≠ distro. No own package repo, no installer, no update
-  channel for CrabbyFiles inside the image yet.
+- Prototype ≠ distro. No own package repo, installer is
+  dry-run only, no update channel for Crabby inside the image
+  yet.
 - X11 session only; Wayland session waits on real-compositor proof.
 - Signing: ISO checksums published; Secure Boot shim signing is Debian's
   (inherited), our binary inside is unsigned like other downloads.
@@ -89,7 +145,8 @@ configuration fails (`chown /var/mail: Operation not permitted`) and
 live-build cannot mount proc/dev. User-namespace workaround also denied.
 Conclusion: ISO build needs a real VM/CI runner (GitHub Actions ubuntu
 runner has the needed privileges) — see
-`packaging/distro/ci-distro-iso.yml.draft`. Scripts are validated to the
+`packaging/distro/README.md` for the CI that now exists. Scripts
+were validated to the
 debootstrap stage; bootability is **unproven**.
 
 ## Crabby Shell v1 (2026-12-14)

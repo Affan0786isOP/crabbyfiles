@@ -633,11 +633,21 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
     app.settings.dual = false;
     app.view = ViewMode::List;
     app.settings.theme_pref = match theme_name {
-        "dark" => crate::settings::ThemePref::Dark,
+        "dark" | "high-contrast" => crate::settings::ThemePref::Dark,
         "glass" => crate::settings::ThemePref::Glass,
         _ => crate::settings::ThemePref::Light,
     };
+    // Accessibility screenshot variants: deterministic settings
+    // regardless of the persisted record.
+    app.settings.high_contrast = theme_name == "high-contrast";
+    app.settings.focus_highlight = theme_name == "high-contrast";
+    app.settings.reduce_motion = true;
+    if theme_name == "large-text" {
+        app.settings.text_scale_pct = 150;
+    }
     app.theme = app.settings.theme();
+    app.sync_a11y_surface();
+    app.apply_reduce_motion();
     // Reload the main pane after the dual reset above (a persisted
     // dual setting may have loaded pane B instead) and clear the
     // stale "dual pane on" status.
@@ -664,6 +674,27 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
     let (w, h) = (1280.0f32, 820.0f32);
     app.win_w = w;
     match scene {
+        "explorer-home" => {
+            // The everyday list view: preview pane open, one file
+            // selected so the selected row + preview card show.
+            // Prefer an image entry (richer preview) when present.
+            app.preview_open = true;
+            let pick = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).cloned())
+                .filter(|e| !e.is_dir)
+                .max_by_key(|e| e.name.to_lowercase().contains("mockup"));
+            if let Some(entry) = pick {
+                app.tab().selected = HashSet::from([entry.path]);
+                app.ensure_preview();
+                let started = Instant::now();
+                while app.preview_cache.borrow().is_none()
+                    && started.elapsed() < Duration::from_secs(5)
+                {
+                    app.poll_thumbs();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         "search-filters" => {
             // Wait for the background index (CRABBY_INDEX_ROOT).
             let started = Instant::now();
@@ -761,6 +792,16 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 session,
                 crash_log: None,
             });
+        }
+        "a11y-focus" => {
+            // Keyboard focus on the search field via its Alt+E
+            // access key, first row selected: the focus ring,
+            // selection and status bar are the shot.
+            if let Some(first) = app.visible_entry(0).cloned() {
+                app.tab().selected = HashSet::from([first.path]);
+            }
+            app.handle_access_key('e', w, h);
+            app.tab().status = "Keyboard focus: Search (Alt+E)".to_string();
         }
         _ => return false,
     }

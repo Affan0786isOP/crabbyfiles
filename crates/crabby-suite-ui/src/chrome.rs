@@ -518,17 +518,107 @@ pub fn theme_for(kind: ThemeKind) -> ui::Theme {
 }
 
 // ---------- hit registry ----------
+/// Semantic metadata for one hit: what keyboard focus and
+/// assistive technology see for the same control the pointer
+/// hits. `Hits::push` fills a plain button labelled by its id
+/// (existing call sites keep working, and the semantics audit
+/// will flag ids that read like code); `push_semantic` is the
+/// accessible path every new control should take.
+#[derive(Clone, Debug)]
+pub struct HitMeta {
+    pub label: String,
+    pub role: ui::Role,
+    pub checked: bool,
+    pub selected: bool,
+    pub disabled: bool,
+    /// Alt+letter mnemonic, when the control has one.
+    pub access_key: Option<char>,
+    /// Roving-group name (tab list, toolbar, list): members share
+    /// one Tab stop, arrows move inside.
+    pub group: Option<String>,
+    /// Keyboard shortcut text for AT ("Ctrl+F"), when any.
+    pub shortcut: Option<String>,
+}
+
+impl HitMeta {
+    pub fn button(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            role: ui::Role::Button,
+            checked: false,
+            selected: false,
+            disabled: false,
+            access_key: None,
+            group: None,
+            shortcut: None,
+        }
+    }
+    pub fn role(mut self, role: ui::Role) -> Self {
+        self.role = role;
+        self
+    }
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = Some(key);
+        self
+    }
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct Hits {
     items: Vec<(Rect, String)>,
+    meta: Vec<HitMeta>,
 }
 
 impl Hits {
     pub fn clear(&mut self) {
         self.items.clear();
+        self.meta.clear();
     }
     pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
+        let id = id.into();
+        self.meta.push(HitMeta::button(id.clone()));
+        self.items.push((rect, id));
+    }
+    /// Register a hit with its accessible name/role/state. This
+    /// is what makes the control reachable by Tab, arrows,
+    /// Alt+letter and screen readers, not just the pointer.
+    pub fn push_semantic(&mut self, rect: Rect, id: impl Into<String>, meta: HitMeta) {
+        self.meta.push(meta);
         self.items.push((rect, id.into()));
+    }
+    /// Every hit with its metadata, in registration (document)
+    /// order: the shared source for pointer, keyboard and AT.
+    pub fn entries(&self) -> impl Iterator<Item = (Rect, &str, &HitMeta)> {
+        self.items
+            .iter()
+            .zip(self.meta.iter())
+            .map(|((r, id), m)| (*r, id.as_str(), m))
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
     /// Current hit count, for later `clip_from`.
     pub fn mark(&self) -> usize {
@@ -541,9 +631,13 @@ impl Hits {
     /// (Ported from crabby-widgets, its last local chrome copy.)
     pub fn clip_from(&mut self, mark: usize, view: Rect) {
         let mut kept = Vec::with_capacity(self.items.len());
-        for (i, (r, id)) in self.items.drain(..).enumerate() {
+        let mut kept_meta = Vec::with_capacity(self.meta.len());
+        let items = std::mem::take(&mut self.items);
+        let meta = std::mem::take(&mut self.meta);
+        for (i, ((r, id), m)) in items.into_iter().zip(meta).enumerate() {
             if i < mark {
                 kept.push((r, id));
+                kept_meta.push(m);
                 continue;
             }
             let x0 = r.x().max(view.x());
@@ -552,9 +646,11 @@ impl Hits {
             let y1 = (r.y() + r.height()).min(view.y() + view.height());
             if x1 > x0 && y1 > y0 {
                 kept.push((Rect::new(x0, y0, x1 - x0, y1 - y0), id));
+                kept_meta.push(m);
             }
         }
         self.items = kept;
+        self.meta = kept_meta;
     }
     /// Topmost (last pushed) hit wins.
     pub fn hit(&self, pt: Point) -> Option<&str> {

@@ -93,10 +93,13 @@ unless the exception is written next to it.
       crabby_shell.dll + LICENSE; macOS zip = .app +
       INSTALL-MACOS.md + LICENSE), honest known-limits +
       unsigned-build note in release notes.
-- [ ] `SHA256SUMS.txt` has one line per published asset, hashes
-      recomputed from the exact uploaded files (packaging scripts
-      print their line), and verification commands for each OS
-      are in the release notes.
+- [ ] `SHA256SUMS.txt` has one line per published asset, generated
+      from the exact uploaded files with
+      `tools/signing/generate-sha256sums.py --dir dist` (never
+      hand-copied hash lines), verified with `--check` /
+      `tools/signing/verify-release.sh dist`, and verification
+      commands for each OS are in the release notes. See
+      `docs/INSTALLER_VERIFICATION.md`.
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
 - [ ] winget (first submission still pending): only after the

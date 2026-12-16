@@ -2,18 +2,18 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**674 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**707 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk.
 
 ## Index
 
-- [accessibility-i18n](#accessibilityi18n) — 15 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
+- [accessibility-i18n](#accessibilityi18n) — 20 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
-- [apps/archive](#appsarchive) — 6 shots. Crabby Archive manager
+- [apps/archive](#appsarchive) — 7 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 6 shots. Crabby Backup
 - [apps/browser](#appsbrowser) — 41 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 9 shots. Crabby Calculator
-- [apps/calendar](#appscalendar) — 6 shots. Crabby Calendar
+- [apps/calendar](#appscalendar) — 9 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 9 shots. Crabby Clipboard history
 - [apps/clock](#appsclock) — 6 shots. Crabby Clock
 - [apps/devmgr](#appsdevmgr) — 6 shots. Crabby Device Manager
@@ -27,11 +27,11 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 13 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 19 shots. Crabby Media player
-- [apps/notes](#appsnotes) — 6 shots. Crabby Notes
+- [apps/notes](#appsnotes) — 9 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 9 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 18 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 3 shots. Crabby Paint
-- [apps/pdf](#appspdf) — 6 shots. Crabby PDF reader
+- [apps/pdf](#appspdf) — 9 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
 - [apps/recovery](#appsrecovery) — 6 shots. Crabby Recovery
 - [apps/search](#appssearch) — 3 shots. Crabby Search
@@ -41,8 +41,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/store](#appsstore) — 9 shots. Crabby Store
 - [apps/system-tools](#appssystemtools) — 15 shots. Apps System Tools screenshots (Light/Dark/Glass where captured)
 - [apps/task-manager](#appstaskmanager) — 3 shots. Crabby Task Manager
-- [apps/terminal](#appsterminal) — 12 shots. Crabby Terminal
-- [apps/text-editor](#appstexteditor) — 10 shots. Crabby Text Editor
+- [apps/terminal](#appsterminal) — 15 shots. Crabby Terminal
+- [apps/text-editor](#appstexteditor) — 13 shots. Crabby Text Editor
 - [apps/widgets](#appswidgets) — 3 shots. Crabby Widgets board
 - [apps/wm](#appswm) — 3 shots. Crabby Window Management
 - [compatibility](#compatibility) — 6 shots. Proton/Wine detection, learned launch plan, seamless VM (Light/Dark/Glass)
@@ -60,7 +60,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [file-explorer/search](#fileexplorersearch) — 3 shots. File search, content search and command palette
 - [file-explorer/tags-collections](#fileexplorertagscollections) — 6 shots. Tags, collections, shelf and pinned items
 - [file-explorer/updates-recovery](#fileexplorerupdatesrecovery) — 3 shots. Update prompts and crash recovery
-- [file-explorer/views-themes](#fileexplorerviewsthemes) — 16 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
+- [file-explorer/views-themes](#fileexplorerviewsthemes) — 19 shots. File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
 - [qa-contact-sheets](#qacontactsheets) — 4 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 78 shots. Settings / Control Center categories and confirmations
@@ -92,6 +92,21 @@ Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portugues
 
 ### a11y-settings-light.png
 <img src="accessibility-i18n/a11y-settings-light.png" width="720" alt="a11y-settings-light.png">
+
+### a11y-wiring-dark.png
+<img src="accessibility-i18n/a11y-wiring-dark.png" width="720" alt="a11y-wiring-dark.png">
+
+### a11y-wiring-glass.png
+<img src="accessibility-i18n/a11y-wiring-glass.png" width="720" alt="a11y-wiring-glass.png">
+
+### a11y-wiring-high-contrast.png
+<img src="accessibility-i18n/a11y-wiring-high-contrast.png" width="720" alt="a11y-wiring-high-contrast.png">
+
+### a11y-wiring-large-text.png
+<img src="accessibility-i18n/a11y-wiring-large-text.png" width="720" alt="a11y-wiring-large-text.png">
+
+### a11y-wiring-light.png
+<img src="accessibility-i18n/a11y-wiring-light.png" width="720" alt="a11y-wiring-light.png">
 
 ### dark.png
 <img src="accessibility-i18n/dark.png" width="720" alt="dark.png">
@@ -182,6 +197,9 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 
 ### overnight4-archive-light.png
 <img src="apps/archive/overnight4-archive-light.png" width="720" alt="overnight4-archive-light.png">
+
+### archive-tar-probe-light.png
+<img src="apps/archive/archive-tar-probe-light.png" width="720" alt="archive-tar-probe-light.png">
 
 ## apps/backup
 
@@ -384,6 +402,15 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 
 ### overnight4-calendar-light.png
 <img src="apps/calendar/overnight4-calendar-light.png" width="720" alt="overnight4-calendar-light.png">
+
+### depth-calendar-dark.png
+<img src="apps/calendar/depth-calendar-dark.png" width="720" alt="depth-calendar-dark.png">
+
+### depth-calendar-glass.png
+<img src="apps/calendar/depth-calendar-glass.png" width="720" alt="depth-calendar-glass.png">
+
+### depth-calendar-light.png
+<img src="apps/calendar/depth-calendar-light.png" width="720" alt="depth-calendar-light.png">
 
 ## apps/clipboard
 
@@ -736,6 +763,15 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 ### overnight4-notes-light.png
 <img src="apps/notes/overnight4-notes-light.png" width="720" alt="overnight4-notes-light.png">
 
+### depth-notes-dark.png
+<img src="apps/notes/depth-notes-dark.png" width="720" alt="depth-notes-dark.png">
+
+### depth-notes-glass.png
+<img src="apps/notes/depth-notes-glass.png" width="720" alt="depth-notes-glass.png">
+
+### depth-notes-light.png
+<img src="apps/notes/depth-notes-light.png" width="720" alt="depth-notes-light.png">
+
 ## apps/notifications
 
 Crabby Notifications center. Suite polish round 2: `notifications-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh notifications`.
@@ -789,6 +825,33 @@ Apps Office screenshots.
 ### office-writer-light.png
 <img src="apps/office/office-writer-light.png" width="720" alt="office-writer-light.png">
 
+### office-import-sheets-dark.png
+<img src="apps/office/office-import-sheets-dark.png" width="720" alt="office-import-sheets-dark.png">
+
+### office-import-sheets-glass.png
+<img src="apps/office/office-import-sheets-glass.png" width="720" alt="office-import-sheets-glass.png">
+
+### office-import-sheets-light.png
+<img src="apps/office/office-import-sheets-light.png" width="720" alt="office-import-sheets-light.png">
+
+### office-import-slides-dark.png
+<img src="apps/office/office-import-slides-dark.png" width="720" alt="office-import-slides-dark.png">
+
+### office-import-slides-glass.png
+<img src="apps/office/office-import-slides-glass.png" width="720" alt="office-import-slides-glass.png">
+
+### office-import-slides-light.png
+<img src="apps/office/office-import-slides-light.png" width="720" alt="office-import-slides-light.png">
+
+### office-import-writer-dark.png
+<img src="apps/office/office-import-writer-dark.png" width="720" alt="office-import-writer-dark.png">
+
+### office-import-writer-glass.png
+<img src="apps/office/office-import-writer-glass.png" width="720" alt="office-import-writer-glass.png">
+
+### office-import-writer-light.png
+<img src="apps/office/office-import-writer-light.png" width="720" alt="office-import-writer-light.png">
+
 ## apps/paint
 
 Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh paint`.
@@ -823,6 +886,15 @@ Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate w
 
 ### pdf-light.png
 <img src="apps/pdf/pdf-light.png" width="720" alt="pdf-light.png">
+
+### depth-pdf-dark.png
+<img src="apps/pdf/depth-pdf-dark.png" width="720" alt="depth-pdf-dark.png">
+
+### depth-pdf-glass.png
+<img src="apps/pdf/depth-pdf-glass.png" width="720" alt="depth-pdf-glass.png">
+
+### depth-pdf-light.png
+<img src="apps/pdf/depth-pdf-light.png" width="720" alt="depth-pdf-light.png">
 
 ## apps/quicksettings
 
@@ -1062,6 +1134,15 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 ### terminal.png
 <img src="apps/terminal/terminal.png" width="720" alt="terminal.png">
 
+### terminal-links-marks-dark.png
+<img src="apps/terminal/terminal-links-marks-dark.png" width="720" alt="terminal-links-marks-dark.png">
+
+### terminal-links-marks-glass.png
+<img src="apps/terminal/terminal-links-marks-glass.png" width="720" alt="terminal-links-marks-glass.png">
+
+### terminal-links-marks-light.png
+<img src="apps/terminal/terminal-links-marks-light.png" width="720" alt="terminal-links-marks-light.png">
+
 ## apps/text-editor
 
 Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh text-editor`.
@@ -1095,6 +1176,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### text-editor.png
 <img src="apps/text-editor/text-editor.png" width="720" alt="text-editor.png">
+
+### editor-multicursor-fold-dark.png
+<img src="apps/text-editor/editor-multicursor-fold-dark.png" width="720" alt="editor-multicursor-fold-dark.png">
+
+### editor-multicursor-fold-glass.png
+<img src="apps/text-editor/editor-multicursor-fold-glass.png" width="720" alt="editor-multicursor-fold-glass.png">
+
+### editor-multicursor-fold-light.png
+<img src="apps/text-editor/editor-multicursor-fold-light.png" width="720" alt="editor-multicursor-fold-light.png">
 
 ## apps/widgets
 
@@ -1439,7 +1529,7 @@ Update prompts and crash recovery
 
 ## file-explorer/views-themes
 
-File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus
+File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handlers, gallery, columns, selection and menus. `explorer-home-{light,dark,glass}.png` regenerate with `CRABBY_RENDER_SCENE=explorer-home CRABBY_THEME=<theme> CRABBY_RENDER=<out.ppm> EXPLORER_START_DIR=<demo-folder> crabbyfiles` (palette-quantize the PPM to PNG like the suite shots).
 
 ### app2.png
 <img src="file-explorer/views-themes/app2.png" width="720" alt="app2.png">
@@ -1452,6 +1542,15 @@ File Explorer views, themes (Light/Dark/Glass), grid thumbnails, preview handler
 
 ### dark.png
 <img src="file-explorer/views-themes/dark.png" width="720" alt="dark.png">
+
+### explorer-home-dark.png
+<img src="file-explorer/views-themes/explorer-home-dark.png" width="720" alt="explorer-home-dark.png">
+
+### explorer-home-glass.png
+<img src="file-explorer/views-themes/explorer-home-glass.png" width="720" alt="explorer-home-glass.png">
+
+### explorer-home-light.png
+<img src="file-explorer/views-themes/explorer-home-light.png" width="720" alt="explorer-home-light.png">
 
 ### focus.png
 <img src="file-explorer/views-themes/focus.png" width="720" alt="focus.png">

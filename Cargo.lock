@@ -662,6 +662,7 @@ name = "crabbyfiles"
 version = "0.2.0"
 dependencies = [
  "crabby-core",
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",

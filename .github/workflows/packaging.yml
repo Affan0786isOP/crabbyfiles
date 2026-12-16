@@ -1,7 +1,10 @@
 # Packaging drift + functional install tests, plus the Windows
 # installer compile. The Linux job is fast (stub binaries, no
-# cargo build): catalog checker, distro profile validator, and
-# temp-prefix Linux install/uninstall + macOS bundle tests. The
+# cargo build): catalog checker, static .iss validation
+# (packaging/windows/validate-iss.py -- structure/paths/refs;
+# explicitly NOT an ISCC compile), SHA256SUMS/winget generator
+# tests, distro profile validator, and temp-prefix Linux
+# install/uninstall + macOS bundle tests. The
 # Windows job compiles crabbyfiles.iss with ISCC against stub
 # binaries and silent install/uninstall-smokes it; a full
 # release-binary installer build is the workflow_dispatch
@@ -28,6 +31,8 @@ on:
       - "docs/USER_GUIDE.md"
       - "docs/SHELL_INTEGRATION.md"
       - ".github/workflows/packaging.yml"
+      - "tools/signing/**"
+      - "docs/INSTALLER_VERIFICATION.md"
       - ".github/workflows/distro-iso.yml"
   pull_request:
     paths:
@@ -42,6 +47,8 @@ on:
       - "docs/USER_GUIDE.md"
       - "docs/SHELL_INTEGRATION.md"
       - ".github/workflows/packaging.yml"
+      - "tools/signing/**"
+      - "docs/INSTALLER_VERIFICATION.md"
       - ".github/workflows/distro-iso.yml"
   workflow_dispatch:
     inputs:
@@ -57,6 +64,14 @@ jobs:
       - uses: actions/checkout@v5
       - name: Suite catalog agrees across installers
         run: python3 packaging/check-suite-catalog.py
+      - name: Inno script static validation (not an ISCC compile)
+        run: |
+          python3 packaging/windows/validate-iss.py
+          python3 packaging/windows/test_validate_iss.py
+      - name: SHA256SUMS + winget generator tests
+        run: |
+          python3 tools/signing/test_generate_sha256sums.py
+          python3 tools/signing/test_generate_winget.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
@@ -93,7 +108,7 @@ jobs:
 
   windows-installer-full:
     name: Windows installer (full suite build)
-    # Manual only: building 39 release binaries is the slow path.
+    # Manual only: building 40 release binaries is the slow path.
     # Produces the real setup.exe artifact (unsigned; publishing
     # it as a release asset + SHA256SUMS line is a human step,
     # see packaging/windows/installer-notes.md).
