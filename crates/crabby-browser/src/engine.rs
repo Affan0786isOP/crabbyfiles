@@ -47,9 +47,17 @@
 //! with ETag/Last-Modified. Forms ([`crate::forms`]) submit real
 //! GET/POST requests through the same path.
 //!
+//! * Webfonts: `@font-face` WOFF/TTF/OTF fetched as
+//!   subresources, decoded, measured and rasterized as the
+//!   serving face (`Document::load_webfonts`, WEBFONTS.md).
+//! * Floats/positioning: float/clear with line-box shortening
+//!   and BFC containment; relative/absolute/fixed/sticky with
+//!   z-index paint order.
+//!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
-//! webfonts are parsed (`@font-face`) but not fetched yet
-//! (WEBFONTS.md), no floats/positioning/transforms, flex
+//! WOFF2 webfonts need Brotli and `local()` faces are
+//! unresolved (WEBFONTS.md); service workers are designed but
+//! not wired (SERVICE_WORKER.md); no transforms; flex
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
 //! synchronous fetch. SVG images decode via the render crate's
@@ -291,6 +299,14 @@ pub struct Document {
     /// Images that were attempted and failed (resolved URL ->
     /// short reason), so placeholders/notes can say why.
     pub image_errors: HashMap<String, String>,
+    /// Fetched+decoded webfonts, filled by
+    /// [`Document::load_webfonts`]. `Paint::Text` carries an
+    /// index into this vec. Document-scoped, never persisted.
+    pub webfonts: Vec<crate::webfonts::LoadedFace>,
+    /// Webfont faces that were attempted and failed (family ->
+    /// short reason), so the page note can say why text fell
+    /// back. WOFF2-only and `local()`-only faces land here.
+    pub webfont_errors: Vec<(String, String)>,
 }
 
 impl Document {
@@ -303,17 +319,66 @@ impl Document {
     }
 
     fn refresh_font_note(&mut self) {
-        self.notes.retain(|note| !note.contains("@font-face"));
-        let count: usize = self
+        self.notes
+            .retain(|note| !note.contains("@font-face") && !note.contains("webfont(s)"));
+        let declared: usize = self
             .stylesheets
             .iter()
             .map(|sheet| sheet.font_faces.len())
             .sum();
-        if count > 0 {
+        if declared == 0 {
+            return;
+        }
+        let loaded = self.webfonts.len();
+        let failed = self.webfont_errors.len();
+        if loaded == 0 && failed == 0 {
             self.notes.push(format!(
-                "{count} @font-face webfont(s) declared: parsed, not fetched yet (fallback font stack used)"
+                "{declared} @font-face webfont(s) declared: fetched on load (fallback font stack until then)"
+            ));
+        } else if failed == 0 {
+            self.notes
+                .push(format!("{loaded} webfont(s) loaded and decoded"));
+        } else {
+            let reasons: Vec<String> = self
+                .webfont_errors
+                .iter()
+                .take(3)
+                .map(|(family, why)| format!("{family}: {why}"))
+                .collect();
+            self.notes.push(format!(
+                "{loaded} webfont(s) loaded, {failed} could not be loaded (fallback stack used; {})",
+                reasons.join("; ")
             ));
         }
+    }
+
+    /// Best loaded webfont for a computed style + codepoint:
+    /// first family in the stack with a matching loaded face
+    /// (weight/style/unicode-range scoring), returned as an
+    /// index into [`Document::webfonts`].
+    pub fn loaded_face_for(
+        &self,
+        families: &[String],
+        bold: bool,
+        italic: bool,
+        ch: char,
+    ) -> Option<usize> {
+        if self.webfonts.is_empty() || families.is_empty() {
+            return None;
+        }
+        let weight = if bold { 700 } else { 400 };
+        for family in families {
+            let best = self
+                .webfonts
+                .iter()
+                .enumerate()
+                .filter(|(_, loaded)| loaded.face.matches(family, weight, italic, ch))
+                .min_by_key(|(_, loaded)| loaded.face.score(weight, italic));
+            if let Some((index, _)) = best {
+                return Some(index);
+            }
+        }
+        None
     }
 
     pub fn body(&self) -> &Element {
@@ -391,7 +456,12 @@ impl Document {
                     }
                     match fetch_subresource_from(&url, &self.source_url.clone()) {
                         Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
-                            sheets.push(parse_css(&fetched.body));
+                            let mut sheet = parse_css(&fetched.body);
+                            // Relative @font-face sources resolve
+                            // against the sheet URL (final URL
+                            // after redirects), not the document.
+                            sheet.base_url = Some(fetched.final_url.clone());
+                            sheets.push(sheet);
                             loaded += 1;
                         }
                         _ => failed += 1,
@@ -474,6 +544,129 @@ impl Document {
                 "{failed} image(s) could not be loaded (alt text shown)"
             ));
         }
+        (loaded, failed)
+    }
+
+    /// Fetch and decode `@font-face` webfonts (WOFF/TTF/OTF).
+    /// Sources are tried in decodable-first rank order
+    /// (`FontFace::sources_by_preference`) through the binary
+    /// subresource path, so cookies, HTTP cache and third-party
+    /// rules apply exactly as for images. Relative sources
+    /// resolve against their stylesheet's URL. Caps: 16 faces,
+    /// 2 MiB encoded each (decoded cap in `webfonts`).
+    /// `local(...)`-only and WOFF2-only faces fail honestly
+    /// into `webfont_errors`; text keeps the fallback stack.
+    /// Call after `load_external_stylesheets`. Returns
+    /// (loaded, failed). Idempotent: already-loaded faces and
+    /// recorded failures are not retried.
+    pub fn load_webfonts(&mut self) -> (usize, usize) {
+        use crate::webfonts::{decode_to_sfnt, LoadedFace, MAX_WEBFONTS, MAX_WEBFONT_BYTES};
+        // (face, base) pairs in declaration order.
+        let declared: Vec<(crate::webfonts::FontFace, String)> = self
+            .stylesheets
+            .iter()
+            .flat_map(|sheet| {
+                let base = sheet
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| self.base_url.clone());
+                sheet
+                    .font_faces
+                    .iter()
+                    .cloned()
+                    .map(move |face| (face, base.clone()))
+            })
+            .collect();
+        let (mut loaded, mut failed) = (0usize, 0usize);
+        for (face, base) in declared {
+            let already = self.webfonts.iter().any(|l| l.face == face)
+                || self
+                    .webfont_errors
+                    .iter()
+                    .any(|(family, _)| family == &face.family);
+            if already {
+                continue;
+            }
+            if loaded + failed >= MAX_WEBFONTS {
+                self.webfont_errors.push((
+                    face.family.clone(),
+                    format!("webfont cap ({MAX_WEBFONTS}) reached"),
+                ));
+                failed += 1;
+                continue;
+            }
+            let mut last_error = "no usable source".to_string();
+            let mut done = false;
+            for source in face.sources_by_preference() {
+                if let Some(local) = &source.local {
+                    last_error = format!("local({local}) is not resolved against system fonts yet");
+                    continue;
+                }
+                let Some(raw_url) = &source.url else { continue };
+                let url_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+                if source.format.as_deref() == Some("woff2")
+                    || url_path.to_ascii_lowercase().ends_with(".woff2")
+                {
+                    last_error =
+                        "WOFF2 needs a Brotli decoder, which the engine does not have yet (WEBFONTS.md)"
+                            .into();
+                    continue;
+                }
+                let Some(url) = resolve_url(&base, raw_url) else {
+                    last_error = format!("source URL {raw_url} is not loadable");
+                    continue;
+                };
+                let lower = url.to_ascii_lowercase();
+                if !(lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("file://")
+                    || lower.starts_with("data:"))
+                {
+                    last_error = "only http/https/file/data font sources load".into();
+                    continue;
+                }
+                match fetch_binary_from(&url, Some(&self.source_url.clone())) {
+                    Ok((final_url, _mime, bytes)) => {
+                        if bytes.len() > MAX_WEBFONT_BYTES {
+                            last_error = format!(
+                                "font is {} bytes, over the {MAX_WEBFONT_BYTES}-byte cap",
+                                bytes.len()
+                            );
+                            continue;
+                        }
+                        match decode_to_sfnt(&bytes).and_then(|(sfnt, format)| {
+                            crabby_text::Font::load(sfnt)
+                                .map(|font| (font, format))
+                                .map_err(|e| format!("font parse failed: {e:?}"))
+                        }) {
+                            Ok((font, format)) => {
+                                let shown_url = if final_url.len() > 120 {
+                                    format!("{}...", &final_url[..120])
+                                } else {
+                                    final_url
+                                };
+                                self.webfonts.push(LoadedFace {
+                                    face: face.clone(),
+                                    font: Arc::new(font),
+                                    source_url: shown_url,
+                                    format,
+                                });
+                                loaded += 1;
+                                done = true;
+                                break;
+                            }
+                            Err(e) => last_error = e,
+                        }
+                    }
+                    Err(e) => last_error = e.to_string(),
+                }
+            }
+            if !done {
+                self.webfont_errors.push((face.family.clone(), last_error));
+                failed += 1;
+            }
+        }
+        self.refresh_font_note();
         (loaded, failed)
     }
 
@@ -850,7 +1043,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
     let font_face_count: usize = stylesheets.iter().map(|sheet| sheet.font_faces.len()).sum();
     if font_face_count > 0 {
         notes.push(format!(
-            "{font_face_count} @font-face webfont(s) declared: parsed, not fetched yet (fallback font stack used)"
+            "{font_face_count} @font-face webfont(s) declared: fetched on load (fallback font stack until then)"
         ));
     }
     if root.count_tag("form") > 0 {
@@ -869,6 +1062,8 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         image_count,
         images: HashMap::new(),
         image_errors: HashMap::new(),
+        webfonts: Vec::new(),
+        webfont_errors: Vec::new(),
     }
 }
 
@@ -1122,9 +1317,13 @@ impl Selector {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
     pub rules: Vec<(Selector, Vec<(String, String)>)>,
-    /// `@font-face` rules declared in this sheet (parsed, not
-    /// fetched yet -- see `crate::webfonts` / WEBFONTS.md).
+    /// `@font-face` rules declared in this sheet (fetched by
+    /// `Document::load_webfonts` -- see `crate::webfonts`).
     pub font_faces: Vec<crate::webfonts::FontFace>,
+    /// URL this sheet was fetched from, for resolving relative
+    /// `@font-face` sources against the sheet (not the
+    /// document). `None` for inline `<style>` (document base).
+    pub base_url: Option<String>,
 }
 
 pub fn parse_css(css: &str) -> StyleSheet {
@@ -1235,7 +1434,34 @@ pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
 }
 
 pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
-    text.split(';')
+    // Split on ';' at paren depth 0 outside quotes, so
+    // url(data:font/woff;base64,...) values survive intact.
+    let mut decls: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ';' if depth <= 0 => {
+                    decls.push(&text[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    decls.push(&text[start..]);
+    decls
+        .into_iter()
         .filter_map(|decl| {
             let (name, value) = decl.split_once(':')?;
             let name = name.trim().to_ascii_lowercase();
@@ -1305,6 +1531,48 @@ pub enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatSide {
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+/// A `top`/`right`/`bottom`/`left` offset. Percentages resolve
+/// against the containing block (width for left/right, height
+/// for top/bottom) at layout time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offset {
+    Px(f32),
+    Pct(f32),
+}
+
+impl Offset {
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            Offset::Px(px) => *px,
+            Offset::Pct(pct) => basis * pct / 100.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ComputedStyle {
     pub color: CssColor,
@@ -1346,6 +1614,17 @@ pub struct ComputedStyle {
     pub grid_rows: Vec<TrackSize>,
     pub grid_col_span: usize,
     pub grid_row_span: usize,
+    // Positioning / floats (subset; see layout_children).
+    pub position: Position,
+    pub float: FloatSide,
+    pub clear: Clear,
+    /// top, right, bottom, left.
+    pub offsets: [Option<Offset>; 4],
+    pub z_index: Option<i32>,
+    /// `overflow: hidden|auto|scroll` -- establishes a block
+    /// formatting context (contains floats, narrows beside
+    /// them). Clipping itself is not implemented yet.
+    pub overflow_bfc: bool,
     pub line_height: f32,
     pub border_width: f32,
     pub border_color: Option<CssColor>,
@@ -1390,6 +1669,12 @@ impl Default for ComputedStyle {
             grid_rows: Vec::new(),
             grid_col_span: 1,
             grid_row_span: 1,
+            position: Position::Static,
+            float: FloatSide::None,
+            clear: Clear::None,
+            offsets: [None; 4],
+            z_index: None,
+            overflow_bfc: false,
             line_height: 1.35,
             border_width: 0.0,
             border_color: None,
@@ -1534,8 +1819,39 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
     }
     if let Some(align) = el.attr("align") {
         s.align = parse_align(align).unwrap_or(s.align);
+        // Legacy presentational float: <img align="left">.
+        if matches!(tag, "img" | "table") {
+            s.float = match align.trim().to_ascii_lowercase().as_str() {
+                "left" => FloatSide::Left,
+                "right" => FloatSide::Right,
+                _ => s.float,
+            };
+        }
+    }
+    if let Some(clear) = el.attr("clear") {
+        // Legacy <br clear="all|left|right">.
+        s.clear = match clear.trim().to_ascii_lowercase().as_str() {
+            "left" => Clear::Left,
+            "right" => Clear::Right,
+            "all" | "both" => Clear::Both,
+            _ => s.clear,
+        };
     }
     s
+}
+
+fn parse_offset(v: &str, font_size: f32) -> Option<Offset> {
+    let t = v.trim().to_ascii_lowercase();
+    if t == "auto" {
+        return None;
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        return pct
+            .parse::<f32>()
+            .ok()
+            .map(|p| Offset::Pct(p.clamp(-400.0, 400.0)));
+    }
+    parse_length(&t, font_size).map(|px| Offset::Px(px.clamp(-4000.0, 4000.0)))
 }
 
 fn parse_align(v: &str) -> Option<Align> {
@@ -1883,6 +2199,65 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                     style.grid_col_span = span;
                 }
             }
+            "position" => {
+                style.position = match v.trim().to_ascii_lowercase().as_str() {
+                    "relative" => Position::Relative,
+                    "absolute" => Position::Absolute,
+                    "fixed" => Position::Fixed,
+                    "sticky" => Position::Sticky,
+                    _ => Position::Static,
+                };
+            }
+            "float" => {
+                style.float = match v.trim().to_ascii_lowercase().as_str() {
+                    "left" | "inline-start" => FloatSide::Left,
+                    "right" | "inline-end" => FloatSide::Right,
+                    _ => FloatSide::None,
+                };
+            }
+            "clear" => {
+                style.clear = match v.trim().to_ascii_lowercase().as_str() {
+                    "left" | "inline-start" => Clear::Left,
+                    "right" | "inline-end" => Clear::Right,
+                    "both" => Clear::Both,
+                    _ => Clear::None,
+                };
+            }
+            "top" => style.offsets[0] = parse_offset(v, style.font_size),
+            "right" => style.offsets[1] = parse_offset(v, style.font_size),
+            "bottom" => style.offsets[2] = parse_offset(v, style.font_size),
+            "left" => style.offsets[3] = parse_offset(v, style.font_size),
+            "inset" => {
+                let parts: Vec<Option<Offset>> = v
+                    .split_whitespace()
+                    .map(|p| parse_offset(p, style.font_size))
+                    .collect();
+                style.offsets = match parts.len() {
+                    1 => [parts[0]; 4],
+                    2 => [parts[0], parts[1], parts[0], parts[1]],
+                    3 => [parts[0], parts[1], parts[2], parts[1]],
+                    4.. => [parts[0], parts[1], parts[2], parts[3]],
+                    _ => style.offsets,
+                };
+            }
+            "z-index" => {
+                let t = v.trim().to_ascii_lowercase();
+                style.z_index = if t == "auto" {
+                    None
+                } else {
+                    t.parse::<i32>().ok().map(|z| z.clamp(-1000, 1000))
+                };
+            }
+            "overflow" | "overflow-x" | "overflow-y" => {
+                if v.split_whitespace().any(|p| {
+                    matches!(
+                        p.to_ascii_lowercase().as_str(),
+                        "hidden" | "auto" | "scroll" | "clip"
+                    )
+                }) {
+                    style.overflow_bfc = true;
+                }
+            }
             _ => {}
         }
     }
@@ -2153,6 +2528,8 @@ pub struct ControlHit {
     pub checked: bool,
     pub disabled: bool,
     pub form: Option<FormInfo>,
+    /// Stacking key (see Paint::z); hit tests run topmost first.
+    pub z: i32,
 }
 
 impl ControlHit {
@@ -2199,6 +2576,12 @@ pub enum Paint {
         w: f32,
         h: f32,
         color: CssColor,
+        /// Stacking key: layout stable-sorts paint by this, so
+        /// floats/positioned boxes layer over in-flow content
+        /// and z-index orders positioned siblings. Approximates
+        /// CSS painting order (see WEBFONTS.md sibling notes in
+        /// engine docs); 0 = ordinary in-flow fill.
+        z: i32,
     },
     Text {
         x: f32,
@@ -2211,11 +2594,15 @@ pub enum Paint {
         italic: bool,
         underline: bool,
         monospace: bool,
-        /// Authored `font-family` stack for this run (webfont
-        /// matching input; rendering still uses the fallback
-        /// stack until fonts are fetched -- WEBFONTS.md).
+        /// Authored `font-family` stack for this run.
         font_family: Vec<String>,
+        /// Index into `Document::webfonts` when a loaded
+        /// webfont serves this run (layout measured with it;
+        /// the shell rasterizes with the same face, falling
+        /// back per-codepoint for uncovered glyphs).
+        webfont: Option<usize>,
         link: Option<String>,
+        z: i32,
     },
     /// Decoded image (or alt placeholder when `image` is None).
     Image {
@@ -2225,6 +2612,7 @@ pub enum Paint {
         h: f32,
         alt: String,
         image: Option<Arc<render::Image>>,
+        z: i32,
     },
     /// Form widget. The shell draws chrome + label/value and
     /// registers the matching [`ControlHit`] for interaction.
@@ -2239,7 +2627,19 @@ pub enum Paint {
         checked: bool,
         disabled: bool,
         focused: bool,
+        z: i32,
     },
+}
+
+impl Paint {
+    pub fn z(&self) -> i32 {
+        match self {
+            Paint::Fill { z, .. }
+            | Paint::Text { z, .. }
+            | Paint::Image { z, .. }
+            | Paint::Control { z, .. } => *z,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2249,6 +2649,7 @@ pub struct LinkHit {
     pub w: f32,
     pub h: f32,
     pub url: String,
+    pub z: i32,
 }
 
 impl LinkHit {
@@ -2289,12 +2690,23 @@ impl Layout {
     }
 }
 
-/// Measure callback: (text, font size px, bold) -> width px.
-/// The GUI passes real font metrics; tests pass an approximation.
-pub type Measure<'a> = &'a dyn Fn(&str, f32, bool) -> f32;
+/// Measure callback: (text, font size px, bold, webfont) ->
+/// width px. When a loaded webfont serves the run the engine
+/// passes it so layout measures with the same face paint will
+/// rasterize; the GUI applies its text-density scaling inside
+/// the callback either way. Tests pass approx_measure.
+pub type Measure<'a> = &'a dyn Fn(&str, f32, bool, Option<&crabby_text::Font>) -> f32;
 
-pub fn approx_measure(text: &str, size: f32, bold: bool) -> f32 {
-    text.chars().count() as f32 * size * if bold { 0.58 } else { 0.54 }
+pub fn approx_measure(
+    text: &str,
+    size: f32,
+    bold: bool,
+    webfont: Option<&crabby_text::Font>,
+) -> f32 {
+    match webfont {
+        Some(font) => font.measure(text, size),
+        None => text.chars().count() as f32 * size * if bold { 0.58 } else { 0.54 },
+    }
 }
 
 /// Atomic inline box: image or form control with a preferred
@@ -2326,6 +2738,39 @@ struct InlineWord {
     atomic: Option<Atomic>,
 }
 
+/// A placed float's margin box, in unzoomed document coords.
+/// Line boxes shorten around these; `clear` drops below them.
+#[derive(Clone, Copy)]
+struct FloatBox {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    side: FloatSide,
+}
+
+/// An absolutely-positioned (or fixed) element waiting for its
+/// containing block's final height. Elements are referenced by
+/// document-order index so no lifetimes leak into the queue.
+struct Deferred {
+    index: usize,
+    path: Vec<usize>,
+    parent: ComputedStyle,
+    static_x: f32,
+    static_y: f32,
+    static_w: f32,
+}
+
+/// One containing block for abspos descendants: the padding box
+/// of a positioned ancestor, or the initial containing block
+/// (root frame, viewport-sized) at the bottom of the stack.
+struct CbFrame {
+    x: f32,
+    y: f32,
+    w: f32,
+    deferred: Vec<Deferred>,
+}
+
 struct Ctx<'a> {
     doc: &'a Document,
     measure: Measure<'a>,
@@ -2336,8 +2781,21 @@ struct Ctx<'a> {
     form_state: &'a FormState,
     /// Element pointer -> document-order index (stable control keys).
     element_index: HashMap<usize, usize>,
+    /// Document-order index -> element (deferred abspos lookup).
+    elements: Vec<&'a Element>,
     /// Enclosing forms, innermost last.
     form_stack: Vec<FormInfo>,
+    floats: Vec<FloatBox>,
+    cb_stack: Vec<CbFrame>,
+    /// Stacking-key stack: each block pushes parent + delta
+    /// (float +1, positioned auto +3, z-index scaled), paint
+    /// emits key + kind offset (fill 0, image/control 1,
+    /// text 2) and layout stable-sorts by it at the end. This
+    /// approximates CSS painting order without a display-list
+    /// tree; nested stacking contexts compare additively.
+    z_stack: Vec<i32>,
+    viewport_w: f32,
+    viewport_h: f32,
 }
 
 /// Lay the document out at `viewport_width` CSS px. Coordinates in
@@ -2354,18 +2812,46 @@ pub fn layout_document_with_state(
     measure: Measure,
     form_state: &FormState,
 ) -> Layout {
+    // No viewport height known: fixed/bottom offsets resolve
+    // against a nominal 800px viewport. The shell passes the
+    // real canvas height via layout_document_viewport.
+    layout_document_viewport(doc, viewport_width, 800.0 * zoom, zoom, measure, form_state)
+}
+
+/// Full layout entry: viewport width+height in device px
+/// (pre-zoom division happens inside, matching how the shell
+/// passes canvas size). Viewport height is the containing
+/// block height for `position: fixed` and root abspos boxes.
+/// Fixed boxes are placed against the viewport at scroll 0;
+/// they scroll with the document in this slice (the display
+/// list has no scroll offset -- labeled limit).
+pub fn layout_document_viewport(
+    doc: &Document,
+    viewport_width: f32,
+    viewport_height: f32,
+    zoom: f32,
+    measure: Measure,
+    form_state: &FormState,
+) -> Layout {
     let zoom = zoom.clamp(0.25, 5.0);
-    fn index_elements(el: &Element, map: &mut HashMap<usize, usize>) {
-        let next = map.len();
-        map.insert(el as *const Element as usize, next);
+    fn index_elements<'a>(
+        el: &'a Element,
+        map: &mut HashMap<usize, usize>,
+        elements: &mut Vec<&'a Element>,
+    ) {
+        map.insert(el as *const Element as usize, elements.len());
+        elements.push(el);
         for child in &el.children {
             if let Node::Element(e) = child {
-                index_elements(e, map);
+                index_elements(e, map, elements);
             }
         }
     }
     let mut element_index = HashMap::new();
-    index_elements(&doc.root, &mut element_index);
+    let mut elements = Vec::new();
+    index_elements(&doc.root, &mut element_index, &mut elements);
+    let width = (viewport_width / zoom).max(80.0);
+    let height_vp = (viewport_height / zoom).max(80.0);
     let mut ctx = Ctx {
         doc,
         measure,
@@ -2375,7 +2861,19 @@ pub fn layout_document_with_state(
         controls: Vec::new(),
         form_state,
         element_index,
+        elements,
         form_stack: Vec::new(),
+        floats: Vec::new(),
+        // Initial containing block: viewport-sized, origin 0,0.
+        cb_stack: vec![CbFrame {
+            x: 0.0,
+            y: 0.0,
+            w: width,
+            deferred: Vec::new(),
+        }],
+        z_stack: vec![0],
+        viewport_w: width,
+        viewport_h: height_vp,
     };
     let body = doc.body();
     let root_style = ComputedStyle::default();
@@ -2386,8 +2884,29 @@ pub fn layout_document_with_state(
             .find_first("html")
             .and_then(|html| computed_style(doc, &[html], &root_style).background)
     });
-    let width = (viewport_width / zoom).max(80.0);
     let height = ctx.layout_block(body, &path, &root_style, 0.0, 0.0, width, None);
+    // Root abspos/fixed boxes deferred to the initial
+    // containing block, whose height is the viewport height.
+    let root_frame = ctx.cb_stack.pop().expect("root cb frame");
+    ctx.process_deferred(root_frame, height_vp);
+    // Abspos overflow extends the scrollable height.
+    let paint_bottom = ctx
+        .items
+        .iter()
+        .map(|item| match item {
+            Paint::Fill { y, h, .. } | Paint::Image { y, h, .. } | Paint::Control { y, h, .. } => {
+                (y + h) / zoom
+            }
+            Paint::Text { y, size, .. } => (y + size * 0.35) / zoom,
+        })
+        .fold(0.0f32, f32::max);
+    let height = height.max(paint_bottom);
+    // Painting order: stable sort by stacking key. Links and
+    // controls sort the same way so hit tests (reverse scan)
+    // find the topmost box first.
+    ctx.items.sort_by_key(|item| item.z());
+    ctx.links.sort_by_key(|link| link.z);
+    ctx.controls.sort_by_key(|control| control.z);
     Layout {
         items: ctx.items,
         links: ctx.links,
@@ -2398,11 +2917,288 @@ pub fn layout_document_with_state(
 }
 
 impl Ctx<'_> {
-    fn scaled_style(&self, style: &ComputedStyle) -> ComputedStyle {
-        // Font sizes stay in CSS px here; zoom is applied when
-        // emitting paint items / measuring, via self.zoom in
-        // emit helpers. Layout math is unzoomed.
-        style.clone()
+    /// Current stacking key plus a paint-kind offset
+    /// (fill 0, image/control 1, text 2).
+    fn z_key(&self, kind_offset: i32) -> i32 {
+        self.z_stack.last().copied().unwrap_or(0) + kind_offset
+    }
+
+    /// Stacking delta a block contributes for itself and its
+    /// subtree. Floats layer above block backgrounds but below
+    /// inline text; positioned boxes above both, ordered by
+    /// z-index (auto/0 in the positioned layer, negative
+    /// behind in-flow content).
+    fn stacking_delta(style: &ComputedStyle) -> i32 {
+        if style.position != Position::Static {
+            match style.z_index {
+                None | Some(0) => 3,
+                Some(z) if z > 0 => 3 + z.min(900),
+                Some(z) => z - 1,
+            }
+        } else if style.float != FloatSide::None {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Unzoomed width of text in a computed style. When a
+    /// loaded webfont serves the run, covered codepoints
+    /// measure with that face and uncovered ones fall back
+    /// per-codepoint -- the same split paint rasterizes.
+    fn measure_str(&self, text: &str, style: &ComputedStyle) -> f32 {
+        let size = style.font_size * self.zoom;
+        let first = text.chars().find(|c| !c.is_whitespace()).unwrap_or('x');
+        let face = self
+            .doc
+            .loaded_face_for(&style.font_family, style.bold, style.italic, first);
+        let width = match face {
+            Some(index) => {
+                let font = &self.doc.webfonts[index].font;
+                let mut total = 0.0f32;
+                let mut buf = [0u8; 4];
+                for ch in text.chars() {
+                    let one = ch.encode_utf8(&mut buf);
+                    total += if font.has_glyph(ch) {
+                        (self.measure)(one, size, false, Some(font))
+                    } else {
+                        (self.measure)(one, size, style.bold, None)
+                    };
+                }
+                total
+            }
+            None => (self.measure)(text, size, style.bold, None),
+        };
+        width / self.zoom
+    }
+
+    /// Unzoomed width in the UI font (form-control labels,
+    /// which the shell always draws with the UI font).
+    fn measure_plain(&self, text: &str, size: f32, bold: bool) -> f32 {
+        (self.measure)(text, size * self.zoom, bold, None) / self.zoom
+    }
+
+    /// Queue an abspos/fixed element on its containing block:
+    /// nearest positioned ancestor's frame, or the root frame
+    /// for fixed (viewport) and root-level abspos.
+    fn defer(
+        &mut self,
+        el: &Element,
+        path: &[&Element],
+        parent: &ComputedStyle,
+        style: &ComputedStyle,
+        static_x: f32,
+        static_y: f32,
+        static_w: f32,
+    ) {
+        let index_of = |e: &Element| {
+            self.element_index
+                .get(&(e as *const Element as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let deferred = Deferred {
+            index: index_of(el),
+            path: path.iter().map(|e| index_of(e)).collect(),
+            parent: parent.clone(),
+            static_x,
+            static_y,
+            static_w,
+        };
+        if style.position == Position::Fixed {
+            self.cb_stack[0].deferred.push(deferred);
+        } else if let Some(frame) = self.cb_stack.last_mut() {
+            frame.deferred.push(deferred);
+        }
+    }
+
+    /// Lay out abspos boxes deferred to a containing block
+    /// whose padding-box height is now known. Width: explicit,
+    /// left+right stretch, else shrink-to-fit capped at the
+    /// containing block. Bottom-anchored boxes lay out at
+    /// their static y then shift into place.
+    fn process_deferred(&mut self, frame: CbFrame, cb_h: f32) {
+        for deferred in frame.deferred {
+            let Some(el) = self.elements.get(deferred.index).copied() else {
+                continue;
+            };
+            let path: Vec<&Element> = deferred
+                .path
+                .iter()
+                .filter_map(|i| self.elements.get(*i).copied())
+                .collect();
+            if path.is_empty() {
+                continue;
+            }
+            let style = computed_style(self.doc, &path, &deferred.parent);
+            if style.display == Display::None {
+                continue;
+            }
+            let (cb_x, cb_y, cb_w) = if style.position == Position::Fixed {
+                (0.0, 0.0, self.viewport_w)
+            } else {
+                (frame.x, frame.y, frame.w)
+            };
+            let cb_h = if style.position == Position::Fixed {
+                self.viewport_h
+            } else {
+                cb_h
+            };
+            let left = style.offsets[3].map(|o| o.resolve(cb_w));
+            let right = style.offsets[1].map(|o| o.resolve(cb_w));
+            let top = style.offsets[0].map(|o| o.resolve(cb_h));
+            let bottom = style.offsets[2].map(|o| o.resolve(cb_h));
+            let margins_lr = style.margin[1] + style.margin[3];
+            let padding_lr = style.padding[1] + style.padding[3] + style.border_width * 2.0;
+            // Desired content-box width; avail_w stays the
+            // containing-block width so percentage widths and
+            // offsets inside resolve against it.
+            let content_w = if let Some(w) = style.width {
+                w
+            } else if let Some(pct) = style.width_pct {
+                cb_w * pct / 100.0
+            } else if let (Some(l), Some(r)) = (left, right) {
+                (cb_w - l - r - margins_lr - padding_lr).max(20.0)
+            } else {
+                (self.intrinsic_width(el, &path, &deferred.parent, cb_w) - padding_lr).max(20.0)
+            }
+            .clamp(20.0, (cb_w - margins_lr - padding_lr).max(20.0));
+            let margin_box_w = content_w + padding_lr + margins_lr;
+            let x = if let Some(l) = left {
+                cb_x + l
+            } else if let Some(r) = right {
+                cb_x + cb_w - r - margin_box_w
+            } else {
+                deferred.static_x
+            };
+            let y = if let Some(t) = top {
+                cb_y + t
+            } else {
+                deferred.static_y
+            };
+            let forced_h = match (top, bottom, style.height) {
+                (Some(t), Some(b), None) => Some(
+                    (cb_h
+                        - t
+                        - b
+                        - style.margin[0]
+                        - style.margin[2]
+                        - style.padding[0]
+                        - style.padding[2]
+                        - style.border_width * 2.0)
+                        .max(0.0),
+                ),
+                _ => None,
+            };
+            let marks = self.marks();
+            let h = self.layout_block_forced(
+                el,
+                &path,
+                &deferred.parent,
+                x,
+                y,
+                cb_w,
+                None,
+                forced_h,
+                Some(content_w),
+            );
+            if top.is_none() {
+                if let Some(b) = bottom {
+                    let target_y = cb_y + cb_h - b - h;
+                    let end = self.marks();
+                    self.shift_slices(marks, end, 0.0, target_y - y);
+                }
+            }
+            let _ = deferred.static_w;
+        }
+    }
+
+    /// Left/right intrusion of placed floats into the band
+    /// [y, y+h) of a container spanning [x, x+w). Geometric:
+    /// a float only intrudes where it actually overlaps.
+    fn float_intrusions(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+        let (mut left, mut right) = (0.0f32, 0.0f32);
+        for float in &self.floats {
+            if float.y >= y + h || float.y + float.h <= y {
+                continue;
+            }
+            match float.side {
+                FloatSide::Left if float.x < x + w => {
+                    left = left.max((float.x + float.w - x).clamp(0.0, w));
+                }
+                FloatSide::Right if float.x + float.w > x => {
+                    right = right.max((x + w - float.x).clamp(0.0, w));
+                }
+                _ => {}
+            }
+        }
+        (left, right)
+    }
+
+    /// Smallest float bottom strictly below y among floats
+    /// overlapping the container's x-range (line-box push-down
+    /// and float stacking).
+    fn next_float_bottom(&self, x: f32, y: f32, w: f32) -> Option<f32> {
+        self.floats
+            .iter()
+            .filter(|f| f.x < x + w && f.x + f.w > x && f.y + f.h > y + 0.5)
+            .map(|f| f.y + f.h)
+            .fold(None, |acc: Option<f32>, bottom| {
+                Some(acc.map_or(bottom, |a| a.min(bottom)))
+            })
+    }
+
+    /// Y a cleared box must drop to: bottom of floats on the
+    /// cleared side(s) overlapping the container x-range.
+    fn clear_bottom(&self, clear: Clear, x: f32, w: f32) -> f32 {
+        self.floats
+            .iter()
+            .filter(|f| f.x < x + w && f.x + f.w > x)
+            .filter(|f| match clear {
+                Clear::Left => f.side == FloatSide::Left,
+                Clear::Right => f.side == FloatSide::Right,
+                Clear::Both => true,
+                Clear::None => false,
+            })
+            .map(|f| f.y + f.h)
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Relative-position shift: left/top win over right/bottom.
+    /// Percentage top/bottom resolve against container width in
+    /// this slice (containing-block height is not known when
+    /// the shift is applied in block flow; labeled limit).
+    fn relative_offset(style: &ComputedStyle, container_w: f32) -> (f32, f32) {
+        let dx = if let Some(left) = style.offsets[3] {
+            left.resolve(container_w)
+        } else if let Some(right) = style.offsets[1] {
+            -right.resolve(container_w)
+        } else {
+            0.0
+        };
+        let dy = if let Some(top) = style.offsets[0] {
+            top.resolve(container_w)
+        } else if let Some(bottom) = style.offsets[2] {
+            -bottom.resolve(container_w)
+        } else {
+            0.0
+        };
+        (dx, dy)
+    }
+
+    /// Apply a relative-position shift to the slice emitted
+    /// since marks (flex/grid items, floats).
+    fn shift_relative(
+        &mut self,
+        marks: (usize, usize, usize),
+        style: &ComputedStyle,
+        container_w: f32,
+    ) {
+        if style.position == Position::Relative {
+            let (dx, dy) = Self::relative_offset(style, container_w);
+            let end = self.marks();
+            self.shift_slices(marks, end, dx, dy);
+        }
     }
 
     /// Lay out a block element. Returns its margin-box height.
@@ -2417,11 +3213,12 @@ impl Ctx<'_> {
         avail_w: f32,
         marker: Option<&str>,
     ) -> f32 {
-        self.layout_block_forced(el, path, parent, x, y, avail_w, marker, None)
+        self.layout_block_forced(el, path, parent, x, y, avail_w, marker, None, None)
     }
 
-    /// `forced_h`: content-box height imposed by flex/grid
-    /// stretch or grow (overrides natural content height).
+    /// `forced_h`/`forced_w`: content-box size imposed by
+    /// flex/grid stretch, float shrink-to-fit, or abspos
+    /// sizing (overrides natural content size).
     #[allow(clippy::too_many_arguments)]
     fn layout_block_forced(
         &mut self,
@@ -2433,11 +3230,37 @@ impl Ctx<'_> {
         avail_w: f32,
         marker: Option<&str>,
         forced_h: Option<f32>,
+        forced_w: Option<f32>,
     ) -> f32 {
-        let style = self.scaled_style(&computed_style(self.doc, path, parent));
+        let style = computed_style(self.doc, path, parent);
         if style.display == Display::None {
             return 0.0;
         }
+        let parent_z = self.z_stack.last().copied().unwrap_or(0);
+        self.z_stack.push(parent_z + Self::stacking_delta(&style));
+        let h = self.layout_block_inner(
+            el, path, parent, &style, x, y, avail_w, marker, forced_h, forced_w,
+        );
+        self.z_stack.pop();
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_block_inner(
+        &mut self,
+        el: &Element,
+        path: &[&Element],
+        parent: &ComputedStyle,
+        style: &ComputedStyle,
+        x: f32,
+        y: f32,
+        avail_w: f32,
+        marker: Option<&str>,
+        forced_h: Option<f32>,
+        forced_w: Option<f32>,
+    ) -> f32 {
+        let style = style.clone();
+        let _ = parent;
         if el.tag == "hr" {
             let line_y = y + style.margin[0] + 1.0;
             self.fill(x, line_y, avail_w, 1.5, CssColor::rgb(0xbb, 0xbb, 0xbb));
@@ -2461,9 +3284,22 @@ impl Ctx<'_> {
         if let Some(min_w) = style.min_width {
             content_w = content_w.max(min_w.min(avail_w.max(20.0)));
         }
+        if let Some(forced) = forced_w {
+            content_w = forced;
+            if let Some(max) = style.max_width {
+                content_w = content_w.min(max);
+            }
+            if let Some(min_w) = style.min_width {
+                content_w = content_w.max(min_w);
+            }
+        }
         content_w = content_w.max(20.0);
         let box_w = content_w + style.padding[1] + style.padding[3] + style.border_width * 2.0;
-        let box_x = if style.margin_auto_lr && box_w < avail_w {
+        let box_x = if style.margin_auto_lr
+            && box_w < avail_w
+            && forced_w.is_none()
+            && style.float == FloatSide::None
+        {
             x + (avail_w - box_w) / 2.0
         } else {
             x + style.margin[3]
@@ -2483,6 +3319,19 @@ impl Ctx<'_> {
                 None,
             );
         }
+        // Positioned boxes are containing blocks for abspos
+        // descendants (padding box). The frame collects them
+        // until this box's height is final.
+        let pushed_cb = style.position != Position::Static;
+        if pushed_cb {
+            self.cb_stack.push(CbFrame {
+                x: box_x + style.border_width,
+                y: box_y + style.border_width,
+                w: (box_w - style.border_width * 2.0).max(0.0),
+                deferred: Vec::new(),
+            });
+        }
+        let floats_before = self.floats.len();
         if el.tag == "form" {
             self.form_stack.push(FormInfo {
                 action: el
@@ -2532,7 +3381,15 @@ impl Ctx<'_> {
         } else if style.display == Display::Grid {
             self.layout_grid(el, path, &style, content_x, content_y, content_w)
         } else {
-            self.layout_children(el, path, &style, content_x, content_y, content_w)
+            self.layout_children(
+                el,
+                path,
+                &style,
+                content_x,
+                content_y,
+                content_w,
+                style.height,
+            )
         };
         if el.tag == "form" {
             self.form_stack.pop();
@@ -2545,7 +3402,34 @@ impl Ctx<'_> {
             Some(min_h) => content_h.max(min_h),
             None => content_h,
         };
+        // Block formatting contexts contain their floats:
+        // overflow != visible, floats themselves, abspos boxes,
+        // flex/grid containers. Other blocks let floats
+        // overflow into following content, per CSS.
+        let is_bfc = style.overflow_bfc
+            || style.float != FloatSide::None
+            || matches!(style.position, Position::Absolute | Position::Fixed)
+            || matches!(style.display, Display::Flex | Display::Grid);
+        let content_h = if is_bfc && forced_h.is_none() && style.height.is_none() {
+            let float_bottom = self.floats[floats_before..]
+                .iter()
+                .map(|f| f.y + f.h - content_y)
+                .fold(0.0f32, f32::max);
+            content_h.max(float_bottom)
+        } else {
+            content_h
+        };
         let box_h = content_h + style.padding[0] + style.padding[2] + style.border_width * 2.0;
+        if pushed_cb {
+            let frame = self.cb_stack.pop().expect("cb frame");
+            let cb_h = (box_h - style.border_width * 2.0).max(0.0);
+            self.process_deferred(frame, cb_h);
+        }
+        if is_bfc {
+            // Floats inside a BFC do not intrude on content
+            // outside it.
+            self.floats.truncate(floats_before);
+        }
         if let Some(bg) = style.background {
             self.items.insert(
                 insert_at,
@@ -2555,6 +3439,7 @@ impl Ctx<'_> {
                     w: box_w * self.zoom,
                     h: box_h * self.zoom,
                     color: bg,
+                    z: self.z_key(0),
                 },
             );
         }
@@ -2584,6 +3469,14 @@ impl Ctx<'_> {
         style.margin[0] + box_h + style.margin[2]
     }
 
+    /// Block container layout: in-flow blocks and inline runs,
+    /// plus floats (out of flow, line boxes shorten around
+    /// them), clear, abspos deferral to the containing block,
+    /// and relative/sticky shifts. Floats only take effect as
+    /// children of a block container (the common case); a
+    /// float nested inside inline content stays inline, and
+    /// float/clear on flex/grid items is ignored per CSS.
+    #[allow(clippy::too_many_arguments)]
     fn layout_children(
         &mut self,
         el: &Element,
@@ -2592,10 +3485,14 @@ impl Ctx<'_> {
         x: f32,
         y: f32,
         w: f32,
+        container_h: Option<f32>,
     ) -> f32 {
         let mut cursor = y;
         let mut inline: Vec<InlineWord> = Vec::new();
         let mut list_index = 0usize;
+        // (slice start, slice end, desired dy, natural y, height)
+        let mut sticky: Vec<((usize, usize, usize), (usize, usize, usize), f32, f32, f32)> =
+            Vec::new();
         for child in &el.children {
             match child {
                 Node::Text(text) => {
@@ -2608,6 +3505,98 @@ impl Ctx<'_> {
                     if child_style.display == Display::None {
                         continue;
                     }
+                    // Abspos/fixed: out of flow entirely. Inline
+                    // content around it keeps flowing (static
+                    // position is approximated by the current
+                    // cursor, which only matters when no offsets
+                    // are given).
+                    if matches!(child_style.position, Position::Absolute | Position::Fixed) {
+                        self.defer(child_el, &child_path, style, &child_style, x, cursor, w);
+                        continue;
+                    }
+                    // <br clear=...>: flush, then drop below floats.
+                    if child_el.tag == "br" && child_style.clear != Clear::None {
+                        if !inline.is_empty() {
+                            cursor += self.layout_inline(&inline, style, x, cursor, w);
+                            inline.clear();
+                        }
+                        cursor = cursor.max(self.clear_bottom(child_style.clear, x, w));
+                        continue;
+                    }
+                    // Float: shrink-to-fit (or explicit width),
+                    // placed against the container edge beside
+                    // earlier floats, registered for line-box
+                    // shortening. Cursor does not advance.
+                    if child_style.float != FloatSide::None {
+                        if !inline.is_empty() {
+                            cursor += self.layout_inline(&inline, style, x, cursor, w);
+                            inline.clear();
+                        }
+                        let mut fy = cursor.max(self.clear_bottom(child_style.clear, x, w));
+                        let padding_lr = child_style.padding[1]
+                            + child_style.padding[3]
+                            + child_style.border_width * 2.0;
+                        let margins_lr = child_style.margin[1] + child_style.margin[3];
+                        let content_w = if let Some(cw) = child_style.width {
+                            cw
+                        } else if let Some(pct) = child_style.width_pct {
+                            w * pct / 100.0
+                        } else if child_el.tag == "img" {
+                            self.image_atomic(child_el, &child_style).w
+                        } else {
+                            (self.intrinsic_width(child_el, &child_path, style, w) - padding_lr)
+                                .max(20.0)
+                        }
+                        .clamp(20.0, (w - padding_lr - margins_lr).max(20.0));
+                        let margin_box_w = content_w + padding_lr + margins_lr;
+                        // Stack beside earlier floats; drop below
+                        // them when the row is full.
+                        let fx = loop {
+                            let (li, ri) = self.float_intrusions(x, fy, w, 1.0);
+                            let fits =
+                                margin_box_w <= w - li - ri + 0.5 || (li == 0.0 && ri == 0.0);
+                            if fits {
+                                break match child_style.float {
+                                    FloatSide::Left => x + li,
+                                    _ => x + w - ri - margin_box_w,
+                                };
+                            }
+                            match self.next_float_bottom(x, fy, w) {
+                                Some(next) if next > fy => fy = next,
+                                _ => {
+                                    break match child_style.float {
+                                        FloatSide::Left => x,
+                                        _ => x + w - margin_box_w,
+                                    }
+                                }
+                            }
+                        };
+                        let marks = self.marks();
+                        let h = self.layout_block_forced(
+                            child_el,
+                            &child_path,
+                            style,
+                            fx,
+                            fy,
+                            w,
+                            None,
+                            None,
+                            Some(content_w),
+                        );
+                        if child_style.position == Position::Relative {
+                            let (dx, dy) = Self::relative_offset(&child_style, w);
+                            let end = self.marks();
+                            self.shift_slices(marks, end, dx, dy);
+                        }
+                        self.floats.push(FloatBox {
+                            x: fx,
+                            y: fy,
+                            w: margin_box_w,
+                            h,
+                            side: child_style.float,
+                        });
+                        continue;
+                    }
                     if matches!(
                         child_style.display,
                         Display::Block | Display::Flex | Display::Grid
@@ -2618,17 +3607,8 @@ impl Ctx<'_> {
                             cursor += self.layout_inline(&inline, style, x, cursor, w);
                             inline.clear();
                         }
-                        if child_el.tag == "img" && child_style.display == Display::Inline {
-                            let mut words = Vec::new();
-                            self.collect_inline_element(
-                                child_el,
-                                &child_path,
-                                style,
-                                None,
-                                &mut words,
-                            );
-                            cursor += self.layout_inline(&words, style, x, cursor, w);
-                            continue;
+                        if child_style.clear != Clear::None {
+                            cursor = cursor.max(self.clear_bottom(child_style.clear, x, w));
                         }
                         let marker = if child_el.tag == "li" {
                             list_index += 1;
@@ -2640,21 +3620,58 @@ impl Ctx<'_> {
                         } else {
                             None
                         };
-                        cursor += self.layout_block(
+                        // A BFC block narrows beside floats
+                        // instead of sliding under them.
+                        let (bx, bw) = if child_style.overflow_bfc {
+                            let (li, ri) = self.float_intrusions(x, cursor, w, 1.0);
+                            (x + li, (w - li - ri).max(40.0))
+                        } else {
+                            (x, w)
+                        };
+                        let marks = self.marks();
+                        let natural_y = cursor;
+                        let h = self.layout_block(
                             child_el,
                             &child_path,
                             style,
-                            x,
+                            bx,
                             cursor,
-                            w,
+                            bw,
                             marker.as_deref(),
                         );
+                        match child_style.position {
+                            Position::Relative => {
+                                let (dx, dy) = Self::relative_offset(&child_style, w);
+                                let end = self.marks();
+                                self.shift_slices(marks, end, dx, dy);
+                            }
+                            Position::Sticky => {
+                                // At scroll 0 a sticky box with a
+                                // top offset is pushed down to
+                                // that offset if it would start
+                                // above it, capped by the
+                                // container bottom (applied after
+                                // the container height is known).
+                                // Scroll-aware sticking needs a
+                                // scroll offset in the display
+                                // list; labeled limit.
+                                if let Some(top) = child_style.offsets[0] {
+                                    let dy = (top.resolve(w) - natural_y).max(0.0);
+                                    if dy > 0.0 {
+                                        sticky.push((marks, self.marks(), dy, natural_y, h));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        cursor += h;
                     } else {
                         self.collect_inline_element(
                             child_el,
                             &child_path,
                             style,
                             None,
+                            (x, cursor),
                             &mut inline,
                         );
                     }
@@ -2663,6 +3680,11 @@ impl Ctx<'_> {
         }
         if !inline.is_empty() {
             cursor += self.layout_inline(&inline, style, x, cursor, w);
+        }
+        let container_bottom = y + container_h.unwrap_or(cursor - y).max(cursor - y);
+        for (start, end, dy, natural_y, h) in sticky {
+            let max_dy = (container_bottom - h - natural_y).max(0.0);
+            self.shift_slices(start, end, 0.0, dy.min(max_dy));
         }
         cursor - y
     }
@@ -2771,7 +3793,7 @@ impl Ctx<'_> {
         let mut est = if text.is_empty() {
             0.0
         } else {
-            (self.measure)(&text, style.font_size * self.zoom, style.bold) / self.zoom
+            self.measure_str(&text, &style)
         };
         // Block children: widest child wins (flex row: sum).
         let mut child_max = 0.0f32;
@@ -2805,9 +3827,7 @@ impl Ctx<'_> {
                     Node::Text(t) => {
                         let t = collapse_ws(t);
                         if !t.is_empty() {
-                            sum += (self.measure)(&t, style.font_size * self.zoom, style.bold)
-                                / self.zoom
-                                + style.font_size * 0.3;
+                            sum += self.measure_str(&t, &style) + style.font_size * 0.3;
                         }
                     }
                     Node::Element(child_el) => {
@@ -2889,6 +3909,12 @@ impl Ctx<'_> {
                     {
                         continue; // hidden input
                     }
+                    if matches!(child_style.position, Position::Absolute | Position::Fixed) {
+                        // Abspos children of a flex container are
+                        // out of flow (float/clear ignored here).
+                        self.defer(child_el, &child_path, style, &child_style, x, y, w);
+                        continue;
+                    }
                     items.push(Item {
                         el: Some(child_el),
                         path: child_path,
@@ -2955,6 +3981,7 @@ impl Ctx<'_> {
                     }
                     _ => 0.0,
                 };
+                self.shift_relative(marks, &item.style, w);
                 placed.push((marks.0, marks.1, marks.2, cursor, h));
                 cursor += h + style.gap_row;
             }
@@ -3009,9 +4036,7 @@ impl Ctx<'_> {
                         Some(child_el) => self.intrinsic_width(child_el, &item.path, style, w),
                         None => {
                             let text = item.text.as_deref().unwrap_or("");
-                            ((self.measure)(text, style.font_size * self.zoom, style.bold)
-                                / self.zoom)
-                                .clamp(24.0, w.max(24.0))
+                            self.measure_str(text, style).clamp(24.0, w.max(24.0))
                         }
                     }
                 };
@@ -3184,6 +4209,10 @@ impl Ctx<'_> {
                     }
                     AlignItems::Start => {}
                 }
+                if item.style.position == Position::Relative {
+                    let (dx, dy) = Self::relative_offset(&item.style, w);
+                    self.shift_slices(marks, end, dx, dy);
+                }
             }
             cursor_y += line_h + style.gap_row;
         }
@@ -3236,6 +4265,10 @@ impl Ctx<'_> {
             if Self::is_control_tag(&child_el.tag)
                 && self.control_atomic(child_el, &child_style).is_none()
             {
+                continue;
+            }
+            if matches!(child_style.position, Position::Absolute | Position::Fixed) {
+                self.defer(child_el, &child_path, style, &child_style, x, y, w);
                 continue;
             }
             let col_span = child_style.grid_col_span.min(ncols).max(1);
@@ -3437,6 +4470,10 @@ impl Ctx<'_> {
                 _ => 0.0,
             };
             self.shift_slices(p.marks, end, 0.0, (row_y[item.row] - y) + dy.max(0.0));
+            if item.style.position == Position::Relative {
+                let (dx, rdy) = Self::relative_offset(&item.style, w);
+                self.shift_slices(p.marks, end, dx, rdy);
+            }
             if align == AlignItems::Stretch && p.h < cell_h && item.style.height.is_none() {
                 self.stretch_slice(p.marks, end, p.h, cell_h);
             }
@@ -3458,7 +4495,7 @@ impl Ctx<'_> {
         let mut rows: Vec<&Element> = Vec::new();
         collect_rows(el, &mut rows);
         if rows.is_empty() {
-            return self.layout_children(el, path, style, x, y, w);
+            return self.layout_children(el, path, style, x, y, w, style.height);
         }
         let cols = rows
             .iter()
@@ -3509,9 +4546,7 @@ impl Ctx<'_> {
         for line in text.trim_end_matches('\n').split('\n') {
             let mut shown = line.replace('\t', "    ");
             // Hard-clip very long lines instead of overflowing.
-            while !shown.is_empty()
-                && (self.measure)(&shown, style.font_size * self.zoom, style.bold) > w * self.zoom
-            {
+            while !shown.is_empty() && self.measure_str(&shown, style) > w {
                 shown.pop();
             }
             if !shown.is_empty() {
@@ -3647,7 +4682,7 @@ impl Ctx<'_> {
                 }
                 let longest = options
                     .iter()
-                    .map(|o| (self.measure)(o, style.font_size * self.zoom, false) / self.zoom)
+                    .map(|o| self.measure_plain(o, style.font_size, false))
                     .fold(0.0f32, f32::max);
                 let value = options.get(selected).cloned().unwrap_or_default();
                 (
@@ -3667,7 +4702,7 @@ impl Ctx<'_> {
                         t
                     }
                 };
-                let text_w = (self.measure)(&label, style.font_size * self.zoom, true) / self.zoom;
+                let text_w = self.measure_plain(&label, style.font_size, true);
                 (
                     ControlKind::Button {
                         submit: input_type == "submit",
@@ -3768,8 +4803,7 @@ impl Ctx<'_> {
                                 "image" => el.attr("alt").unwrap_or("Submit").into(),
                                 _ => "Button".into(),
                             });
-                        let text_w =
-                            (self.measure)(&label, style.font_size * self.zoom, true) / self.zoom;
+                        let text_w = self.measure_plain(&label, style.font_size, true);
                         (
                             ControlKind::Button {
                                 submit: input_type == "submit" || input_type == "image",
@@ -3842,6 +4876,7 @@ impl Ctx<'_> {
                     checked,
                     disabled,
                     form: self.form_stack.last().cloned(),
+                    z: 0,
                 },
                 label,
                 focused,
@@ -3868,6 +4903,7 @@ impl Ctx<'_> {
                     h: h * self.zoom,
                     alt: alt.clone(),
                     image: image.clone(),
+                    z: self.z_key(1),
                 });
             }
             AtomicKind::Control {
@@ -3886,8 +4922,10 @@ impl Ctx<'_> {
                     checked: hit.checked,
                     disabled: hit.disabled,
                     focused: *focused,
+                    z: self.z_key(1),
                 });
                 let mut hit = hit.clone();
+                hit.z = self.z_key(1);
                 hit.x = x * self.zoom;
                 hit.y = y * self.zoom;
                 hit.w = w * self.zoom;
@@ -3915,15 +4953,23 @@ impl Ctx<'_> {
     }
 
     fn collect_inline_element(
-        &self,
+        &mut self,
         el: &Element,
         path: &[&Element],
         parent: &ComputedStyle,
         link: Option<&str>,
+        static_pos: (f32, f32),
         out: &mut Vec<InlineWord>,
     ) {
         let style = computed_style(self.doc, path, parent);
         if style.display == Display::None {
+            return;
+        }
+        // Abspos/fixed inside inline content (the badge-in-a-
+        // card pattern): out of flow, deferred to its
+        // containing block; surrounding text keeps flowing.
+        if matches!(style.position, Position::Absolute | Position::Fixed) {
+            self.defer(el, path, parent, &style, static_pos.0, static_pos.1, 0.0);
             return;
         }
         match el.tag.as_str() {
@@ -3956,7 +5002,14 @@ impl Ctx<'_> {
                         if child_el.tag == "img" {
                             let mut child_path: Vec<&Element> = path.to_vec();
                             child_path.push(child_el);
-                            self.collect_inline_element(child_el, &child_path, &style, link, out);
+                            self.collect_inline_element(
+                                child_el,
+                                &child_path,
+                                &style,
+                                link,
+                                static_pos,
+                                out,
+                            );
                         }
                     }
                 }
@@ -3996,7 +5049,14 @@ impl Ctx<'_> {
                             child_path.push(child_el);
                             // Block children inside inline context
                             // flatten to their text (approximation).
-                            self.collect_inline_element(child_el, &child_path, &style, link, out);
+                            self.collect_inline_element(
+                                child_el,
+                                &child_path,
+                                &style,
+                                link,
+                                static_pos,
+                                out,
+                            );
                         }
                     }
                 }
@@ -4004,7 +5064,11 @@ impl Ctx<'_> {
         }
     }
 
-    /// Word-wrap inline words; returns height consumed.
+    /// Word-wrap inline words; returns height consumed. Line
+    /// boxes shorten around placed floats: each line's
+    /// available width and left edge come from the float
+    /// intrusions at that line's y, and a line that would be
+    /// squeezed under 48px drops below the float instead.
     fn layout_inline(
         &mut self,
         words: &[InlineWord],
@@ -4013,58 +5077,63 @@ impl Ctx<'_> {
         y: f32,
         w: f32,
     ) -> f32 {
-        // Split into lines of (word index, x offset, width).
         struct Placed {
             idx: usize,
             dx: f32,
             width: f32,
         }
-        let mut lines: Vec<Vec<Placed>> = Vec::new();
-        let mut line: Vec<Placed> = Vec::new();
-        let mut line_w = 0.0f32;
-        let space_w = |style: &ComputedStyle| {
-            (self.measure)(" ", style.font_size * self.zoom, style.bold) / self.zoom
-        };
-        for (idx, word) in words.iter().enumerate() {
-            if word.text == "\n" {
-                lines.push(std::mem::take(&mut line));
-                line_w = 0.0;
+        if words.is_empty() {
+            return block_style.font_size * block_style.line_height * 0.6;
+        }
+        let empty_h = block_style.font_size * block_style.line_height * 0.6;
+        let mut cursor = y;
+        let mut i = 0usize;
+        while i < words.len() {
+            if words[i].text == "\n" {
+                cursor += empty_h;
+                i += 1;
                 continue;
             }
-            let width = match &word.atomic {
-                Some(atomic) => atomic.w.min(w.max(24.0)),
-                None => {
-                    (self.measure)(
-                        &word.text,
-                        word.style.font_size * self.zoom,
-                        word.style.bold,
-                    ) / self.zoom
+            let probe_h = block_style.font_size * block_style.line_height.max(1.15);
+            let (mut li, mut ri) = self.float_intrusions(x, cursor, w, probe_h);
+            while w - li - ri < 48.0 {
+                match self.next_float_bottom(x, cursor, w) {
+                    Some(next) if next > cursor => {
+                        cursor = next;
+                        let intrusions = self.float_intrusions(x, cursor, w, probe_h);
+                        li = intrusions.0;
+                        ri = intrusions.1;
+                    }
+                    _ => break,
                 }
-            };
-            let gap = if line.is_empty() {
-                0.0
-            } else {
-                space_w(&word.style)
-            };
-            if !line.is_empty() && line_w + gap + width > w {
-                lines.push(std::mem::take(&mut line));
-                line_w = 0.0;
             }
-            let dx = if line.is_empty() {
-                0.0
-            } else {
-                line_w + space_w(&word.style)
-            };
-            line_w = dx + width;
-            line.push(Placed { idx, dx, width });
-        }
-        if !line.is_empty() || lines.is_empty() {
-            lines.push(line);
-        }
-        let mut cursor = y;
-        for line in &lines {
+            let avail = (w - li - ri).max(24.0);
+            let mut line: Vec<Placed> = Vec::new();
+            let mut line_w = 0.0f32;
+            while i < words.len() && words[i].text != "\n" {
+                let word = &words[i];
+                let width = match &word.atomic {
+                    Some(atomic) => atomic.w.min(avail.max(24.0)),
+                    None => self.measure_str(&word.text, &word.style),
+                };
+                let gap = if line.is_empty() {
+                    0.0
+                } else {
+                    self.measure_str(" ", &word.style)
+                };
+                if !line.is_empty() && line_w + gap + width > avail {
+                    break;
+                }
+                let dx = if line.is_empty() { 0.0 } else { line_w + gap };
+                line_w = dx + width;
+                line.push(Placed { idx: i, dx, width });
+                i += 1;
+            }
+            if i < words.len() && words[i].text == "\n" {
+                i += 1;
+            }
             if line.is_empty() {
-                cursor += block_style.font_size * block_style.line_height * 0.6;
+                cursor += empty_h;
                 continue;
             }
             let max_size = line
@@ -4076,10 +5145,8 @@ impl Ctx<'_> {
                 .iter()
                 .filter_map(|p| {
                     words[p.idx].atomic.as_ref().map(|a| {
-                        // Scale image height when width was clamped.
-                        let placed_w = p.width;
-                        if a.w > 0.0 && placed_w < a.w {
-                            a.h * placed_w / a.w
+                        if a.w > 0.0 && p.width < a.w {
+                            a.h * p.width / a.w
                         } else {
                             a.h
                         }
@@ -4090,12 +5157,12 @@ impl Ctx<'_> {
             let total_w = line.last().map(|p| p.dx + p.width).unwrap_or(0.0);
             let align_dx = match block_style.align {
                 Align::Left => 0.0,
-                Align::Center => ((w - total_w) / 2.0).max(0.0),
-                Align::Right => (w - total_w).max(0.0),
+                Align::Center => ((avail - total_w) / 2.0).max(0.0),
+                Align::Right => (avail - total_w).max(0.0),
             };
-            for placed in line {
+            for placed in &line {
                 let word = &words[placed.idx];
-                let wx = x + align_dx + placed.dx;
+                let wx = x + li + align_dx + placed.dx;
                 let baseline = cursor + max_size;
                 if let Some(atomic) = &word.atomic {
                     let ah = if atomic.w > 0.0 && placed.width < atomic.w {
@@ -4121,6 +5188,7 @@ impl Ctx<'_> {
                         w: placed.width * self.zoom,
                         h: line_h * self.zoom,
                         url: url.clone(),
+                        z: self.z_key(2),
                     });
                 }
             }
@@ -4139,6 +5207,7 @@ impl Ctx<'_> {
             w: w * self.zoom,
             h: h * self.zoom,
             color,
+            z: self.z_key(0),
         });
     }
 
@@ -4150,6 +5219,10 @@ impl Ctx<'_> {
         style: &ComputedStyle,
         link: Option<String>,
     ) {
+        let webfont = text.chars().find(|c| !c.is_whitespace()).and_then(|ch| {
+            self.doc
+                .loaded_face_for(&style.font_family, style.bold, style.italic, ch)
+        });
         self.items.push(Paint::Text {
             x: x * self.zoom,
             y: baseline * self.zoom,
@@ -4161,7 +5234,9 @@ impl Ctx<'_> {
             underline: style.underline,
             monospace: style.monospace,
             font_family: style.font_family.clone(),
+            webfont,
             link,
+            z: self.z_key(2),
         });
     }
 }
@@ -4361,8 +5436,10 @@ enum FetchKind {
     Document,
     /// Stylesheet/script/fetch() subresource: text payloads only.
     Subresource,
-    /// Image subresource: binary payload, larger cap.
-    Image,
+    /// Binary subresource (images, webfonts): larger cap,
+    /// payload returned as bytes, content type sniffed by the
+    /// decoder (image/font magic), not trusted from headers.
+    Binary,
 }
 
 /// Process-wide cookie jar + HTTP cache. In-memory by default;
@@ -4551,7 +5628,7 @@ pub fn fetch_binary_from(
 ) -> FetchResult<(String, String, Vec<u8>)> {
     let fetched = fetch_kind(
         url,
-        FetchKind::Image,
+        FetchKind::Binary,
         &HttpRequest::get(),
         &RequestContext::subresource(top_level_url),
     )?;
@@ -4593,6 +5670,26 @@ fn fetch_kind(
     }
 }
 
+/// Content types the binary subresource path accepts. The
+/// payload is still magic-sniffed by its decoder; this only
+/// stops obviously-wrong types (HTML error pages served as
+/// fonts/images) at the fetch layer.
+fn is_binary_mime(mime: &str) -> bool {
+    mime.starts_with("image/")
+        || mime.starts_with("font/")
+        || matches!(
+            mime,
+            "application/octet-stream"
+                | "application/font-woff"
+                | "application/font-woff2"
+                | "application/x-font-woff"
+                | "application/x-font-ttf"
+                | "application/x-font-otf"
+                | "application/x-font-truetype"
+                | "application/x-font-opentype"
+        )
+}
+
 fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     let rest = &url[5..];
     let (meta, data) = rest
@@ -4603,7 +5700,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     let is_html = match mime {
         "" | "text/plain" => false,
         "text/html" | "application/xhtml+xml" => true,
-        other if kind == FetchKind::Image && other.starts_with("image/") => false,
+        other if kind == FetchKind::Binary && is_binary_mime(other) => false,
         other
             if kind == FetchKind::Subresource
                 && (other.starts_with("text/")
@@ -4614,9 +5711,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         {
             false
         }
-        other if kind == FetchKind::Image && (other.starts_with("image/") || other.is_empty()) => {
-            false
-        }
+        other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         other => {
             return Err(FetchError::Unsupported(format!(
                 "data:{other} cannot be rendered; only text/html and text/plain data URLs"
@@ -4629,7 +5724,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     } else {
         percent_decode_bytes(data)
     };
-    let cap = if kind == FetchKind::Image {
+    let cap = if kind == FetchKind::Binary {
         MAX_IMAGE_BYTES
     } else {
         MAX_BODY_BYTES
@@ -4645,7 +5740,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Image {
+        body: if kind == FetchKind::Binary {
             String::new()
         } else {
             decode_body(&bytes, charset_of(&meta_lower))
@@ -4713,7 +5808,7 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
         });
     }
     let bytes = std::fs::read(&path).map_err(io_err)?;
-    let cap = if kind == FetchKind::Image {
+    let cap = if kind == FetchKind::Binary {
         MAX_IMAGE_BYTES
     } else {
         MAX_BODY_BYTES
@@ -4749,7 +5844,7 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             "text/plain"
         }
         .into(),
-        body: if kind == FetchKind::Image {
+        body: if kind == FetchKind::Binary {
             String::new()
         } else {
             decode_body(bytes, None)
@@ -5040,16 +6135,14 @@ fn fetched_from_parts(
         {
             false
         }
-        other if kind == FetchKind::Image && (other.starts_with("image/") || other.is_empty()) => {
-            false
-        }
+        other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         other => {
             return Err(FetchError::Unsupported(format!(
                 "content type {other} cannot be rendered by the engine slice yet"
             )))
         }
     };
-    let cap = if kind == FetchKind::Image {
+    let cap = if kind == FetchKind::Binary {
         MAX_IMAGE_BYTES
     } else {
         MAX_BODY_BYTES
@@ -5064,7 +6157,7 @@ fn fetched_from_parts(
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Image {
+        body: if kind == FetchKind::Binary {
             String::new()
         } else {
             decode_body(body_bytes, charset_of(&content_type))
@@ -5139,7 +6232,7 @@ fn fetch_http_via_ctx(
     let accept = match kind {
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Image => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,*/*;q=0.1",
+        FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
     };
     let cookie_header = {
         let state = lock_net();
@@ -5304,7 +6397,7 @@ fn fetch_http_via_ctx(
 }
 
 fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
-    let cap = if kind == FetchKind::Image {
+    let cap = if kind == FetchKind::Binary {
         MAX_IMAGE_BYTES
     } else {
         MAX_BODY_BYTES
@@ -6046,10 +7139,19 @@ mod tests {
         assert!(
             doc.notes
                 .iter()
-                .any(|n| n.contains("@font-face") && n.contains("not fetched yet")),
+                .any(|n| n.contains("@font-face") && n.contains("fetched on load")),
             "{:?}",
             doc.notes
         );
+        // WOFF2-only: fetch is attempted, decode fails
+        // honestly (no Brotli yet), fallback stack stays.
+        assert_eq!(doc.load_webfonts(), (0, 1));
+        assert!(
+            doc.webfont_errors[0].1.contains("Brotli"),
+            "{:?}",
+            doc.webfont_errors
+        );
+        assert!(doc.notes.iter().any(|n| n.contains("could not be loaded")));
         assert_eq!(doc.load_images(), (1, 0), "errors {:?}", doc.image_errors);
         let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
         let decoded = layout
@@ -6364,5 +7466,303 @@ mod tests {
             doc.plain_text()
         );
         assert!(document_cookie("https://cookies.example.com/").contains("crabby_js_pref=dark"));
+    }
+
+    fn text_paint<'a>(layout: &'a Layout, word: &str) -> (f32, f32, i32, Option<usize>) {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Text {
+                    x,
+                    y,
+                    text,
+                    z,
+                    webfont,
+                    ..
+                } if text == word => Some((*x, *y, *z, *webfont)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text paint {word:?} in {:?}", layout.text_runs()))
+    }
+
+    fn fill_paint(layout: &Layout, color: CssColor) -> (f32, f32, f32, f32, i32) {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Fill {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color: c,
+                    z,
+                } if *c == color => Some((*x, *y, *w, *h, *z)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fill {color:?}"))
+    }
+
+    #[test]
+    fn webfonts_fetch_decode_and_measure_data_woff_and_ttf() {
+        let woff64 = base64_encode(crate::webfonts::TEST_WOFF);
+        let ttf64 = base64_encode(crate::webfonts::TEST_TTF);
+        let html = format!(
+            "<html><head><style>\
+             @font-face {{ font-family: CrabWoff; src: url(data:font/woff;base64,{woff64}) format('woff'); }}\
+             @font-face {{ font-family: CrabTtf; src: url(data:font/ttf;base64,{ttf64}) format('truetype'); }}\
+             @font-face {{ font-family: OnlyLocal; src: local('Crab Local'); }}\
+             body {{ margin: 0; }} .w {{ font-family: CrabWoff, sans-serif; }}\
+             .t {{ font-family: CrabTtf, sans-serif; }}\
+             </style></head><body>\
+             <p class=\"w\">Hello world</p><p class=\"t\">Hello world</p>\
+             </body></html>"
+        );
+        let mut doc = parse_html(&html, "https://example.com/page.html");
+        // Measure before loading: fallback approximation.
+        let before = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        let (_, _, _, before_face) = text_paint(&before, "Hello");
+        assert_eq!(before_face, None);
+        let before_world_x = text_paint(&before, "world").0;
+
+        assert_eq!(doc.load_webfonts(), (2, 1), "{:?}", doc.webfont_errors);
+        assert_eq!(doc.webfonts[0].format, "woff");
+        assert_eq!(doc.webfonts[1].format, "truetype");
+        assert!(doc.webfont_errors[0].1.contains("local("));
+        assert!(doc.notes.iter().any(|n| n.contains("2 webfont(s) loaded")));
+        // Idempotent second call.
+        assert_eq!(doc.load_webfonts(), (0, 0));
+
+        let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        let hellos: Vec<Option<usize>> = layout
+            .items
+            .iter()
+            .filter_map(|p| match p {
+                Paint::Text { text, webfont, .. } if text == "Hello" => Some(*webfont),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hellos, vec![Some(0), Some(1)]);
+        // Layout measured with the real face, not the fallback
+        // approximation, so the second word moved.
+        let after_world_x = text_paint(&layout, "world").0;
+        assert!(
+            (after_world_x - before_world_x).abs() > 1.0,
+            "world x before {before_world_x} after {after_world_x}"
+        );
+    }
+
+    #[test]
+    fn webfont_relative_to_external_stylesheet_and_http() {
+        // External sheet in a subdir; the font URL is relative
+        // to the sheet, not the document. Served over local
+        // HTTP with a font content type.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if request.contains("/css/site.css") {
+                    let body = "@font-face { font-family: CrabHttp; \
+                                src: url(../fonts/crab.woff) format('woff'); } \
+                                p { font-family: CrabHttp, sans-serif; }";
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n\
+                                 Content-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                } else {
+                    assert!(request.contains("/fonts/crab.woff"), "{request}");
+                    let body = crate::webfonts::TEST_WOFF;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: font/woff\r\n\
+                         Content-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                }
+            }
+        });
+        let html = format!(
+            "<html><head><link rel=\"stylesheet\" href=\"css/site.css\"></head>\
+             <body><p>Httpfont</p></body></html>"
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/index.html"));
+        assert_eq!(doc.load_external_stylesheets(), (1, 0));
+        assert_eq!(doc.load_webfonts(), (1, 0), "{:?}", doc.webfont_errors);
+        assert_eq!(doc.webfonts[0].format, "woff");
+        assert!(doc.webfonts[0].source_url.contains("/fonts/crab.woff"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn float_left_shortens_lines_and_clear_drops_below() {
+        let words = "crab ".repeat(60);
+        let html = format!(
+            "<html><head><style>body{{margin:0}} .wrap{{width:600px}}\
+             .side{{float:left;width:150px;height:80px;background:red}}\
+             p{{margin:0}} .after{{clear:both}}</style></head><body>\
+             <div class=\"wrap\"><div class=\"side\"></div><p>{words}</p>\
+             <div class=\"after\">After</div></div></body></html>"
+        );
+        let (_doc, layout) = laid_out(&html, "https://example.com/");
+        let (fx, fy, fw, fh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!((fx, fy, fw, fh), (0.0, 0.0, 150.0, 80.0));
+        // First line starts beside the float, not under it.
+        let (first_x, first_y, _, _) = text_paint(&layout, "crab");
+        assert!(first_x >= 150.0, "first word x {first_x}");
+        assert!(first_y < 80.0);
+        // Cleared content starts below the float.
+        let (_, after_y, _, _) = text_paint(&layout, "After");
+        assert!(after_y >= 80.0, "after baseline {after_y}");
+    }
+
+    #[test]
+    fn float_right_and_clear_side_and_bfc_containment() {
+        let html = "<html><head><style>body{margin:0} .wrap{width:600px}\
+            .side{float:right;width:150px;height:90px;background:blue}\
+            p{margin:0}</style></head><body><div class=\"wrap\">\
+            <div class=\"side\"></div><p>Beside the float</p>\
+            <div style=\"clear:left\">ClearLeft</div>\
+            <div style=\"clear:both\">ClearBoth</div></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (fx, _, fw, _, _) = fill_paint(&layout, CssColor::rgb(0, 0, 255));
+        assert_eq!((fx, fw), (450.0, 150.0));
+        let (beside_x, _, _, _) = text_paint(&layout, "Beside");
+        assert!(beside_x < 450.0);
+        // clear:left does not clear a right float; clear:both does.
+        let (_, left_y, _, _) = text_paint(&layout, "ClearLeft");
+        let (_, both_y, _, _) = text_paint(&layout, "ClearBoth");
+        assert!(left_y < 90.0, "clear-left baseline {left_y}");
+        assert!(both_y >= 90.0, "clear-both baseline {both_y}");
+
+        // BFC (overflow:hidden) contains its float; a plain
+        // block lets it overflow over following content.
+        let html = "<html><head><style>body{margin:0}\
+            .f{float:left;width:100px;height:80px;background:red}\
+            .bfc{overflow:hidden}</style></head><body>\
+            <div class=\"bfc\"><div class=\"f\"></div><p>Inside</p></div>\
+            <div>BelowBfc</div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (_, below_y, _, _) = text_paint(&layout, "BelowBfc");
+        assert!(below_y >= 80.0, "below BFC baseline {below_y}");
+    }
+
+    #[test]
+    fn floats_stack_side_by_side_then_drop() {
+        let html = "<html><head><style>body{margin:0} .wrap{width:600px}\
+            .a{float:left;width:200px;height:50px;background:red}\
+            .b{float:left;width:200px;height:50px;background:green}\
+            .c{float:left;width:250px;height:50px;background:blue}\
+            </style></head><body><div class=\"wrap\">\
+            <div class=\"a\"></div><div class=\"b\"></div><div class=\"c\"></div>\
+            </div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).0, 0.0);
+        assert_eq!(fill_paint(&layout, CssColor::rgb(0, 128, 0)).0, 200.0);
+        let (cx, cy, _, _, _) = fill_paint(&layout, CssColor::rgb(0, 0, 255));
+        assert_eq!((cx, cy), (0.0, 50.0), "third float drops to next row");
+    }
+
+    #[test]
+    fn relative_shift_does_not_move_siblings() {
+        let html = "<html><head><style>body{margin:0} p{margin:0}\
+            .rel{position:relative;left:30px;top:10px}</style></head><body>\
+            <p class=\"rel\">Shifted</p><p>Sibling</p></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (sx, sy, _, _) = text_paint(&layout, "Shifted");
+        let (bx, by, _, _) = text_paint(&layout, "Sibling");
+        assert_eq!(sx, 30.0);
+        assert_eq!(bx, 0.0);
+        // Sibling baseline is one line below the unshifted
+        // position (16px font, 1.35 line height).
+        assert!((by - 16.0 - 21.6).abs() < 0.6, "sibling baseline {by}");
+        assert!((sy - 26.0).abs() < 0.6, "shifted baseline {sy}");
+    }
+
+    #[test]
+    fn absolute_against_relative_ancestor_and_stretch() {
+        let html = "<html><head><style>body{margin:0}\
+            .card{position:relative;width:400px;height:200px;background:yellow}\
+            .badge{position:absolute;right:10px;bottom:10px;width:80px;height:30px;background:red}\
+            .bar{position:absolute;left:10px;right:10px;top:5px;height:20px;background:blue}\
+            </style></head><body><div class=\"card\">\
+            <span class=\"badge\"></span><div class=\"bar\"></div><p>CardText</p></div>\
+            <div>AfterCard</div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        let (bx, by, bw, bh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!((bx, by, bw, bh), (310.0, 160.0, 80.0, 30.0));
+        let (bar_x, bar_y, bar_w, _, _) = fill_paint(&layout, CssColor::rgb(0, 0, 255));
+        assert_eq!((bar_x, bar_y, bar_w), (10.0, 5.0, 380.0));
+        // Abspos children do not add to card height.
+        let (_, after_y, _, _) = text_paint(&layout, "AfterCard");
+        assert!((after_y - 216.0).abs() < 0.6, "after baseline {after_y}");
+    }
+
+    #[test]
+    fn fixed_against_viewport_and_z_index_paint_order() {
+        let html = "<html><head><style>body{margin:0}\
+            .dock{position:fixed;right:0;bottom:0;width:100px;height:40px;background:red}\
+            .hi{position:absolute;left:0;top:0;width:50px;height:50px;background:blue;z-index:2}\
+            .lo{position:absolute;left:0;top:0;width:50px;height:50px;background:green;z-index:1}\
+            .under{position:absolute;left:0;top:60px;width:50px;height:20px;background:yellow;z-index:-1}\
+            </style></head><body><div class=\"hi\"></div><div class=\"lo\"></div>\
+            <div class=\"under\"></div><p>StaticText</p><div class=\"dock\"></div>\
+            </body></html>";
+        let doc = parse_html(html, "https://example.com/");
+        let layout = layout_document_viewport(
+            &doc,
+            900.0,
+            600.0,
+            1.0,
+            &approx_measure,
+            &FormState::default(),
+        );
+        let (dx, dy, dw, dh, _) = fill_paint(&layout, CssColor::rgb(255, 0, 0));
+        assert_eq!((dx, dy, dw, dh), (800.0, 560.0, 100.0, 40.0));
+        // z-index wins over document order: blue (z2, first in
+        // DOM) paints after green (z1).
+        let index_of = |color: CssColor| {
+            layout
+                .items
+                .iter()
+                .position(|p| matches!(p, Paint::Fill { color: c, .. } if *c == color))
+                .unwrap()
+        };
+        assert!(index_of(CssColor::rgb(0, 0, 255)) > index_of(CssColor::rgb(0, 128, 0)));
+        // Negative z paints behind in-flow text.
+        let text_index = layout
+            .items
+            .iter()
+            .position(|p| matches!(p, Paint::Text { text, .. } if text == "StaticText"))
+            .unwrap();
+        assert!(index_of(CssColor::rgb(255, 255, 0)) < text_index);
+    }
+
+    #[test]
+    fn sticky_top_offset_capped_by_container() {
+        let html = "<html><head><style>body{margin:0}\
+            .wrap{height:300px} .stick{position:sticky;top:20px;height:30px;background:red}\
+            </style></head><body><div class=\"wrap\"><div class=\"stick\"></div>\
+            <p>Content</p></div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 20.0);
+        // Short container caps the shift.
+        let html = "<html><head><style>body{margin:0}\
+            .wrap{height:40px} .stick{position:sticky;top:20px;height:30px;background:red}\
+            </style></head><body><div class=\"wrap\"><div class=\"stick\"></div>\
+            </div></body></html>";
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 10.0);
     }
 }

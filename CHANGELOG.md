@@ -30,6 +30,21 @@ version (currently 0.1.3, pre-release).
   `crates/core/src/archive.rs`).
 
 ### Added
+- **Crabby Browser webfonts, floats, positioning; service
+  worker design.** `@font-face` WOFF/TTF/OTF sources now fetch
+  as subresources (stylesheet-relative resolution, caps,
+  cookies/cache rules), WOFF unwraps via the own zlib inflate
+  with checksum verification, and text is measured and
+  rasterized with the serving face (per-codepoint fallback);
+  WOFF2 (Brotli) and `local()`-only faces fail honestly in the
+  page banner. CSS floats with line-box shortening, stacking,
+  `clear`, and BFC containment; `position:
+  relative/absolute/fixed/sticky` with offsets/`inset` and
+  `z-index` paint order; `--page posfloat` screenshot fixture
+  in Light/Dark/Glass. Service workers get a tested
+  registry/lifecycle/cache model plus `SERVICE_WORKER.md`
+  wiring plan, explicitly not wired yet
+  (`navigator.serviceWorker` absent).
 - **Distro installer prototype, persistence enable design,
   first-boot wizard** (`crates/crabby-installer`, catalog tools/
   NoDisplay, suite 38 binaries): Calamares-style GUI steps and
