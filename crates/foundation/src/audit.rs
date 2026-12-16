@@ -785,6 +785,28 @@ pub fn anchor_path_for(log_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn lock_path_for(log_path: &Path) -> PathBuf {
+    let mut name = log_path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Acquire the one-writer lock on a sidecar `<log>.lock` file.
+/// Locking the data file itself is wrong on Windows: LockFileEx
+/// byte-range locks block reads through other handles (error 33),
+/// unlike advisory flock. The sidecar is never read or renamed.
+fn acquire_lock_file(log_path: &Path) -> AuditResult<File> {
+    let lock_path = lock_path_for(log_path);
+    refuse_symlink(&lock_path)?;
+    let mut opts = secure_options();
+    opts.read(true).write(true).create(true);
+    let file = opts
+        .open(&lock_path)
+        .map_err(io_err(format!("open audit lock {}", lock_path.display())))?;
+    lock_exclusive(&file, log_path)?;
+    Ok(file)
+}
+
 fn staging_path_for(log_path: &Path) -> PathBuf {
     let mut name = log_path.as_os_str().to_os_string();
     name.push(".new");
@@ -968,6 +990,8 @@ pub struct PersistentAuditLog {
     path: PathBuf,
     anchor_path: PathBuf,
     file: File,
+    /// Held for the handle lifetime; drop releases the lock.
+    _lock_file: File,
     config: AuditConfig,
     session: String,
     /// Seq of the last entry (0 = empty log).
@@ -998,6 +1022,11 @@ impl PersistentAuditLog {
         }
         refuse_symlink(&path)?;
         refuse_symlink(&anchor_path)?;
+        // One live writer per log, claimed before any recovery or
+        // mutation. Cooperating handles serialize by refusal;
+        // append() also checks file size so a non-cooperating
+        // writer is detected, not silently merged.
+        let lock_file = acquire_lock_file(&path)?;
         Self::recover_rotation_staging(&path, &anchor_path)?;
 
         // Create-or-open. create_new first so a fresh log is born
@@ -1017,11 +1046,6 @@ impl PersistentAuditLog {
             }
             Err(e) => return Err(io_err(format!("create audit log {}", path.display()))(e)),
         };
-        // One live writer per log. try_lock is advisory (flock /
-        // LockFileEx): cooperating handles serialize by refusal,
-        // and append() additionally checks the file size so a
-        // non-cooperating writer is detected, not silently merged.
-        lock_exclusive(&file, &path)?;
         tighten_perms(&file, &path)?;
         if created && config.fsync {
             sync_dir(&dir)?;
@@ -1109,6 +1133,7 @@ impl PersistentAuditLog {
             path,
             anchor_path,
             file,
+            _lock_file: lock_file,
             config,
             session: new_session_id(),
             seq,
@@ -1320,6 +1345,14 @@ impl PersistentAuditLog {
         if self.config.fsync {
             self.file.sync_all().map_err(io_err("fsync audit log"))?;
         }
+        // Close the data handle before renaming: Windows refuses
+        // to rename a file with an open handle. The sidecar lock
+        // stays held throughout, so no other writer can slip in.
+        // Placeholder handle on the anchor, dropped below when the
+        // new segment is opened (before write_anchor).
+        let placeholder = File::open(&self.anchor_path)
+            .map_err(io_err("open anchor placeholder for rotation"))?;
+        drop(std::mem::replace(&mut self.file, placeholder));
         fs::rename(&self.path, &archive).map_err(io_err(format!(
             "archive audit segment to {}",
             archive.display()
@@ -1331,15 +1364,14 @@ impl PersistentAuditLog {
         if self.config.fsync {
             sync_dir(&parent_dir(&self.path)?)?;
         }
-        // Reopen + relock the new segment (the old handle now
-        // points at the archive inode).
+        // Reopen the new segment (the sidecar lock was held
+        // throughout; assigning drops the anchor placeholder).
         let mut opts = secure_options();
         opts.read(true).append(true);
         let file = opts.open(&self.path).map_err(io_err(format!(
             "open new audit segment {}",
             self.path.display()
         )))?;
-        lock_exclusive(&file, &self.path)?;
         self.file = file;
         self.seq = genesis.seq;
         self.head = genesis.hash;
