@@ -651,13 +651,14 @@ impl RemoteSession {
             Client::Dav(dav) => dav
                 .delete(rel)
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
-            Client::Ftp(ftp) => {
-                if is_dir {
-                    return Err(i18n::t("net.ftp_rmd_unsupported"));
-                }
+            Client::Ftp(ftp) => if is_dir {
+                // RMD only removes empty folders; a non-empty one
+                // comes back as the server's error, surfaced as-is.
+                ftp.remove_dir(&format!("/{}", full))
+            } else {
                 ftp.delete(&format!("/{}", full))
-                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
             }
+            .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Smb(smb) => smb
                 .delete_path(&full.replace('/', "\\"), is_dir)
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
@@ -691,7 +692,7 @@ impl RemoteSession {
     }
     /// Rename `rel` to `new_name` in the same directory. WebDAV
     /// MOVE and SMB SET_INFO rename are server-side (no download);
-    /// SFTP rename likewise. FTP has no rename in the core client.
+    /// SFTP rename and FTP RNFR/RNTO likewise.
     fn rename(&mut self, rel: &str, new_name: &str) -> Result<(), String> {
         if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
             return Err(i18n::tf(
@@ -717,7 +718,9 @@ impl RemoteSession {
             Client::Sftp(sftp) => sftp
                 .rename(&full_from, &full_to)
                 .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
-            Client::Ftp(_) => Err(i18n::t("net.ftp_rename_unsupported")),
+            Client::Ftp(ftp) => ftp
+                .rename(&format!("/{}", full_from), &format!("/{}", full_to))
+                .map_err(|e| i18n::tf("net.rename_failed", &[("error", &e.to_string())])),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
