@@ -239,7 +239,7 @@ pub fn unavailable_provider() -> SharedAuthStatusProvider {
 
 fn lock_provider(
     provider: &SharedAuthStatusProvider,
-) -> MutexGuard<'_, dyn AuthStatusProvider + Send> {
+) -> MutexGuard<'_, dyn AuthStatusProvider + Send + '_> {
     provider.lock().unwrap_or_else(|e| e.into_inner())
 }
 

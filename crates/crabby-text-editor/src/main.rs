@@ -1044,7 +1044,7 @@ fn draw(
     // ---- go-to-line card
     if app.goto_open {
         let cw = 380.0f32.min(w - 24.0);
-        let card = Rect::new((w - cw) / 2.0, TAB_H + TOOL_H + 14.0, cw, 76.0);
+        let card = Rect::new((w - cw) / 2.0, tab_h() + tool_h() + 14.0, cw, 76.0);
         let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
         p.shadow(
             card,
