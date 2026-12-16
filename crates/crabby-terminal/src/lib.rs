@@ -9,10 +9,14 @@
 //! embedded pane's fixed-shell spawn is not.
 
 pub mod agent;
+pub mod links;
 pub mod panes;
+pub mod persistence;
+pub mod profile_import;
 pub mod profiles;
 pub mod search;
 pub mod session;
+pub mod shell_integration;
 pub mod tabs;
 
 pub use agent::{
