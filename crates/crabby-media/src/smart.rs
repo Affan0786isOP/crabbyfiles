@@ -240,9 +240,7 @@ impl Rule {
     pub fn describe(&self) -> String {
         let value = match (&self.value, self.field) {
             (RuleValue::Text(t), _) => format!("\"{t}\""),
-            (RuleValue::Number(n), RuleField::DurationSecs) => {
-                format_duration(Some(*n))
-            }
+            (RuleValue::Number(n), RuleField::DurationSecs) => format_duration(Some(*n)),
             (RuleValue::Number(n), RuleField::Rating) => format!("{} stars", *n as u32),
             (RuleValue::Number(n), _) => {
                 if n.fract() == 0.0 {
@@ -324,12 +322,8 @@ impl SmartPlaylist {
                     return true;
                 }
                 match self.mode {
-                    MatchMode::All => {
-                        self.rules.iter().all(|r| r.matches(track, s, now_secs))
-                    }
-                    MatchMode::Any => {
-                        self.rules.iter().any(|r| r.matches(track, s, now_secs))
-                    }
+                    MatchMode::All => self.rules.iter().all(|r| r.matches(track, s, now_secs)),
+                    MatchMode::Any => self.rules.iter().any(|r| r.matches(track, s, now_secs)),
                 }
             })
             .collect();
@@ -344,19 +338,14 @@ impl SmartPlaylist {
                 SmartSort::Album => ci(a.display_album())
                     .cmp(&ci(b.display_album()))
                     .then(a.track_no.cmp(&b.track_no)),
-                SmartSort::Year => a
-                    .year
-                    .unwrap_or(u32::MAX)
-                    .cmp(&b.year.unwrap_or(u32::MAX)),
+                SmartSort::Year => a.year.unwrap_or(u32::MAX).cmp(&b.year.unwrap_or(u32::MAX)),
                 SmartSort::Duration => a
                     .duration_secs
                     .unwrap_or(f64::INFINITY)
                     .partial_cmp(&b.duration_secs.unwrap_or(f64::INFINITY))
                     .unwrap_or(std::cmp::Ordering::Equal),
                 SmartSort::PlayCount => stat(a).play_count.cmp(&stat(b).play_count),
-                SmartSort::LastPlayed => {
-                    stat(a).last_played_secs.cmp(&stat(b).last_played_secs)
-                }
+                SmartSort::LastPlayed => stat(a).last_played_secs.cmp(&stat(b).last_played_secs),
                 SmartSort::RecentlyAdded => stat(a).added_seq.cmp(&stat(b).added_seq),
                 SmartSort::Rating => stat(a).rating.cmp(&stat(b).rating),
             };

@@ -3,7 +3,7 @@
 ; Expects EVERY suite binary at target\release\<binary>.exe plus
 ; target\release\crabby_shell.dll (the Explorer thumbnail COM
 ; server; it must install beside crabbyfiles.exe):
-;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-installer -p crabby-agent -p crabby-agent-host -p crabby-compat -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll -p crabby-archive -p crabby-browser -p crabby-calculator -p crabby-calendar -p crabby-clipboard -p crabby-clock -p crabby-image-viewer -p crabby-mail -p crabby-media -p crabby-notes -p crabby-office -p crabby-paint -p crabby-pdf -p crabby-terminal -p crabby-text-editor -p crabby-backup -p crabby-devmgr -p crabby-diskmgr -p crabby-eventviewer -p crabby-firewall -p crabby-recovery -p crabby-security -p crabby-services -p crabby-store -p crabby-task-manager -p crabby-installer -p crabby-agent -p crabby-agent-host -p crabby-compat -p crabby-shell -p crabby-launcher -p crabby-notifications -p crabby-quicksettings -p crabby-search -p crabby-widgets -p crabby-wm -p crabby-lock -p crabby-login
 ; (native on Windows, or the windows-gnu cross target with the
 ; outputs copied to target\release\). ISCC compiles every
 ; [Files] entry into the installer even if its component is
@@ -98,6 +98,7 @@ Name: "apps\image_viewer"; Description: "Crabby Image Viewer: Photo viewer with 
 Name: "apps\mail"; Description: "Crabby Mail: Local-first mail client (sync is still stubbed)"; Types: full
 Name: "apps\media"; Description: "Crabby Media: Music and video player and library"; Types: full
 Name: "apps\notes"; Description: "Crabby Notes: Notebooks, tags and markdown notes"; Types: full
+Name: "apps\office"; Description: "Crabby Office: Writer, Sheets and Slides office suite (early, demo data)"; Types: full
 Name: "apps\paint"; Description: "Crabby Paint: Lightweight raster drawing"; Types: full
 Name: "apps\pdf"; Description: "Crabby PDF: PDF reader and editor-lite"; Types: full
 Name: "apps\terminal"; Description: "Crabby Terminal: Tabbed terminal"; Types: full
@@ -149,6 +150,7 @@ Source: "{#RepoRoot}\target\release\crabby-image-viewer.exe"; DestDir: "{app}"; 
 Source: "{#RepoRoot}\target\release\crabby-mail.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\mail
 Source: "{#RepoRoot}\target\release\crabby-media.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\media
 Source: "{#RepoRoot}\target\release\crabby-notes.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\notes
+Source: "{#RepoRoot}\target\release\crabby-office.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\office
 Source: "{#RepoRoot}\target\release\crabby-paint.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\paint
 Source: "{#RepoRoot}\target\release\crabby-pdf.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\pdf
 Source: "{#RepoRoot}\target\release\crabby-terminal.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: apps\terminal
@@ -194,6 +196,7 @@ Name: "{group}\Crabby Image Viewer"; Filename: "{app}\crabby-image-viewer.exe"; 
 Name: "{group}\Crabby Mail"; Filename: "{app}\crabby-mail.exe"; WorkingDir: "{app}"; Comment: "Local-first mail client (sync is still stubbed)"; Components: apps\mail
 Name: "{group}\Crabby Media"; Filename: "{app}\crabby-media.exe"; WorkingDir: "{app}"; Comment: "Music and video player and library"; Components: apps\media
 Name: "{group}\Crabby Notes"; Filename: "{app}\crabby-notes.exe"; WorkingDir: "{app}"; Comment: "Notebooks, tags and markdown notes"; Components: apps\notes
+Name: "{group}\Crabby Office"; Filename: "{app}\crabby-office.exe"; WorkingDir: "{app}"; Comment: "Writer, Sheets and Slides office suite (early, demo data)"; Components: apps\office
 Name: "{group}\Crabby Paint"; Filename: "{app}\crabby-paint.exe"; WorkingDir: "{app}"; Comment: "Lightweight raster drawing"; Components: apps\paint
 Name: "{group}\Crabby PDF"; Filename: "{app}\crabby-pdf.exe"; WorkingDir: "{app}"; Comment: "PDF reader and editor-lite"; Components: apps\pdf
 Name: "{group}\Crabby Terminal"; Filename: "{app}\crabby-terminal.exe"; WorkingDir: "{app}"; Comment: "Tabbed terminal"; Components: apps\terminal
@@ -270,6 +273,7 @@ begin
     RemoveIfDeselected('apps\mail', 'crabby-mail.exe', 'Crabby Mail');
     RemoveIfDeselected('apps\media', 'crabby-media.exe', 'Crabby Media');
     RemoveIfDeselected('apps\notes', 'crabby-notes.exe', 'Crabby Notes');
+    RemoveIfDeselected('apps\office', 'crabby-office.exe', 'Crabby Office');
     RemoveIfDeselected('apps\paint', 'crabby-paint.exe', 'Crabby Paint');
     RemoveIfDeselected('apps\pdf', 'crabby-pdf.exe', 'Crabby PDF');
     RemoveIfDeselected('apps\terminal', 'crabby-terminal.exe', 'Crabby Terminal');

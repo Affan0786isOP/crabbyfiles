@@ -1317,10 +1317,14 @@ fn main() {
                         Key::Tab if modifiers.ctrl => {
                             app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
                         }
-                        Key::Char(c) if modifiers.alt && modifiers.shift && (c == '=' || c == '+') => {
+                        Key::Char(c)
+                            if modifiers.alt && modifiers.shift && (c == '=' || c == '+') =>
+                        {
                             app.toggle_split(SplitOrientation::SideBySide, cols, rows);
                         }
-                        Key::Char(c) if modifiers.alt && modifiers.shift && (c == '-' || c == '_') => {
+                        Key::Char(c)
+                            if modifiers.alt && modifiers.shift && (c == '-' || c == '_') =>
+                        {
                             app.toggle_split(SplitOrientation::Stacked, cols, rows);
                         }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'x') => {

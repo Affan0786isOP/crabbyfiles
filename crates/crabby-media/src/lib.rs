@@ -71,6 +71,10 @@ pub mod track;
 pub mod vorbis;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use analysis::{
+    dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
+    synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
+};
 pub use celt::{
     celt_end_band, finalise_energies, CeltAllocation, CeltEnergyState, CeltFrameAnalysis,
     CeltHeader, RangeDecoder,
@@ -87,10 +91,6 @@ pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacke
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
-pub use analysis::{
-    dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
-    synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
-};
 pub use resample::Resampler;
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,

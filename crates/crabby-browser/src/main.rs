@@ -4127,23 +4127,69 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     // Dim the page so the panel reads as a modal sheet; the card
     // itself is opaque in every theme, Glass included.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
-    let rect = Rect::new(w - 462.0, chrome_h() + 18.0, 430.0, (h - chrome_h() - 64.0).min(584.0));
-    p.shadow(rect, 16.0, Point::new(0.0, 6.0), 22.0, Color::rgba(5, 10, 20, 110));
+    let rect = Rect::new(
+        w - 462.0,
+        chrome_h() + 18.0,
+        430.0,
+        (h - chrome_h() - 64.0).min(584.0),
+    );
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
     // Navy identity band (suite chrome), clipped to the card top.
     p.push_clip(Rect::new(rect.x(), rect.y(), rect.width(), 84.0));
-    p.rounded_rect(Rect::new(rect.x(), rect.y(), rect.width(), 100.0), 16.0, NAVY);
+    p.rounded_rect(
+        Rect::new(rect.x(), rect.y(), rect.width(), 100.0),
+        16.0,
+        NAVY,
+    );
     p.pop_clip();
-    p.fill_rect(Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0), CRAB);
+    p.fill_rect(
+        Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0),
+        CRAB,
+    );
     draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
-    text.draw(p, "Autofill profile", rect.x() + 66.0, rect.y() + 38.0, 19.0, Color::rgb(0xe8, 0xef, 0xf7));
+    text.draw(
+        p,
+        "Autofill profile",
+        rect.x() + 66.0,
+        rect.y() + 38.0,
+        19.0,
+        Color::rgb(0xe8, 0xef, 0xf7),
+    );
     let preview = text.fit(&app.autofill.masked_preview(), 12.5, rect.width() - 96.0);
-    text.draw(p, &preview, rect.x() + 66.0, rect.y() + 60.0, 12.5, Color::rgb(0xa8, 0xbd, 0xd6));
-    text.draw(p, "FILLED ONLY WHEN YOU CONFIRM", rect.x() + 28.0, rect.y() + 116.0, 11.0, CRAB);
+    text.draw(
+        p,
+        &preview,
+        rect.x() + 66.0,
+        rect.y() + 60.0,
+        12.5,
+        Color::rgb(0xa8, 0xbd, 0xd6),
+    );
+    text.draw(
+        p,
+        "FILLED ONLY WHEN YOU CONFIRM",
+        rect.x() + 28.0,
+        rect.y() + 116.0,
+        11.0,
+        CRAB,
+    );
     let a = &app.autofill;
     let rows: [(&str, &str); 6] = [
-        ("Name", if a.full_name().is_empty() { "Not saved" } else { "" }),
+        (
+            "Name",
+            if a.full_name().is_empty() {
+                "Not saved"
+            } else {
+                ""
+            },
+        ),
         ("Email", &a.email),
         ("Phone", &a.phone),
         ("Street", &a.street),
@@ -4151,23 +4197,64 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         ("Country", &a.country),
     ];
     let name = a.full_name();
-    let city_postal = if a.city.is_empty() { String::new() } else { format!("{} {}", a.city, a.postal_code).trim().to_string() };
-    let values: [&str; 6] = [&name, &a.email, &a.phone, &a.street, &city_postal, &a.country];
+    let city_postal = if a.city.is_empty() {
+        String::new()
+    } else {
+        format!("{} {}", a.city, a.postal_code).trim().to_string()
+    };
+    let values: [&str; 6] = [
+        &name,
+        &a.email,
+        &a.phone,
+        &a.street,
+        &city_postal,
+        &a.country,
+    ];
     for (i, (label, _)) in rows.iter().enumerate() {
-        let row = Rect::new(rect.x() + 20.0, rect.y() + 128.0 + i as f32 * 44.0, rect.width() - 40.0, 44.0);
+        let row = Rect::new(
+            rect.x() + 20.0,
+            rect.y() + 128.0 + i as f32 * 44.0,
+            rect.width() - 40.0,
+            44.0,
+        );
         if i % 2 == 0 {
             p.rounded_rect(row, 9.0, t.surface_hover);
         }
         // Status dot: green when a value is saved, faint otherwise.
         let saved = !values[i].trim().is_empty();
-        p.circle(Point::new(row.x() + 16.0, row.center().y), 4.5, if saved { GREEN } else { t.text_faint });
-        text.draw(p, label, row.x() + 32.0, row.center().y + 4.5, 13.0, t.text_muted);
+        p.circle(
+            Point::new(row.x() + 16.0, row.center().y),
+            4.5,
+            if saved { GREEN } else { t.text_faint },
+        );
+        text.draw(
+            p,
+            label,
+            row.x() + 32.0,
+            row.center().y + 4.5,
+            13.0,
+            t.text_muted,
+        );
         let shown = if saved { values[i] } else { "Not saved" };
         let shown = text.fit(shown, 13.5, 210.0);
-        text.draw_right(p, &shown, row.right() - 14.0, row.center().y + 4.5, 13.5, if saved { t.text } else { t.text_faint });
+        text.draw_right(
+            p,
+            &shown,
+            row.right() - 14.0,
+            row.center().y + 4.5,
+            13.5,
+            if saved { t.text } else { t.text_faint },
+        );
     }
     let never_y = rect.y() + 128.0 + 6.0 * 44.0 + 16.0;
-    text.draw(p, "NEVER STORED OR FILLED", rect.x() + 28.0, never_y, 11.0, CRAB);
+    text.draw(
+        p,
+        "NEVER STORED OR FILLED",
+        rect.x() + 28.0,
+        never_y,
+        11.0,
+        CRAB,
+    );
     let never = ["Passwords", "One-time codes", "Payment cards"];
     for (i, label) in never.iter().enumerate() {
         let x = rect.x() + 28.0 + i as f32 * 132.0;
@@ -4176,11 +4263,32 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         p.border(chip, 17.0, 1.0, t.border);
         icon_shield(p, Point::new(chip.x() + 18.0, chip.center().y), 7.0, CRAB);
         let label = text.fit(label, 11.5, 88.0);
-        text.draw(p, &label, chip.x() + 30.0, chip.center().y + 4.0, 11.5, t.text);
+        text.draw(
+            p,
+            &label,
+            chip.x() + 30.0,
+            chip.center().y + 4.0,
+            11.5,
+            t.text,
+        );
     }
     let note_y = never_y + 64.0;
-    text.draw(p, "No credential vault yet, so Crabby cannot fill secrets.", rect.x() + 28.0, note_y, 12.5, t.text_muted);
-    text.draw(p, "Nothing is filled on plaintext http pages or hidden fields.", rect.x() + 28.0, note_y + 19.0, 12.5, t.text_muted);
+    text.draw(
+        p,
+        "No credential vault yet, so Crabby cannot fill secrets.",
+        rect.x() + 28.0,
+        note_y,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "Nothing is filled on plaintext http pages or hidden fields.",
+        rect.x() + 28.0,
+        note_y + 19.0,
+        12.5,
+        t.text_muted,
+    );
     let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
     button(app, text, p, done, "Done", true, Action::AutofillClose);
 }

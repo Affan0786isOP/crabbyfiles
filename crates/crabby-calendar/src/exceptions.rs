@@ -257,7 +257,13 @@ mod tests {
     fn standup_store() -> CalendarStore {
         let mut store = CalendarStore::new();
         store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
-        let mut e = Event::new("standup", "work", "Team standup", dt(14, 9, 30), dt(14, 9, 45));
+        let mut e = Event::new(
+            "standup",
+            "work",
+            "Team standup",
+            dt(14, 9, 30),
+            dt(14, 9, 45),
+        );
         e.location = "Room 4".into();
         e.reminders = vec![Reminder::display(10)];
         e.attendees = vec!["sam@example.com".into()];
@@ -270,7 +276,10 @@ mod tests {
 
     fn starts(store: &CalendarStore) -> Vec<String> {
         store
-            .occurrences_between(dt(1, 0, 0), DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0))
+            .occurrences_between(
+                dt(1, 0, 0),
+                DateTime::at(Date::new(2027, 2, 1).unwrap(), 0, 0),
+            )
             .iter()
             .map(|o| format!("{} {}", o.title, o.start.iso()))
             .collect()
@@ -341,15 +350,33 @@ mod tests {
         let before = store.clone();
         // Not an occurrence (Tuesday), past COUNT, taken id, bad edit.
         assert!(matches!(
-            detach_occurrence(&mut store, "standup", dt(22, 9, 30), "x", Default::default()),
+            detach_occurrence(
+                &mut store,
+                "standup",
+                dt(22, 9, 30),
+                "x",
+                Default::default()
+            ),
             Err(ExceptionError::NoSuchOccurrence(_))
         ));
         assert!(matches!(
-            detach_occurrence(&mut store, "standup", dt(11, 9, 30), "x", Default::default()),
+            detach_occurrence(
+                &mut store,
+                "standup",
+                dt(11, 9, 30),
+                "x",
+                Default::default()
+            ),
             Err(ExceptionError::NoSuchOccurrence(_))
         ));
         assert_eq!(
-            detach_occurrence(&mut store, "standup", dt(21, 9, 30), "standup", Default::default()),
+            detach_occurrence(
+                &mut store,
+                "standup",
+                dt(21, 9, 30),
+                "standup",
+                Default::default()
+            ),
             Err(ExceptionError::NewIdTaken("standup".into()))
         );
         assert!(matches!(
@@ -375,7 +402,13 @@ mod tests {
     #[test]
     fn non_recurring_and_summary() {
         let mut store = standup_store();
-        store.add_event(Event::new("once", "work", "Dentist", dt(18, 8, 0), dt(18, 9, 0)));
+        store.add_event(Event::new(
+            "once",
+            "work",
+            "Dentist",
+            dt(18, 8, 0),
+            dt(18, 9, 0),
+        ));
         assert_eq!(
             cancel_occurrence(&mut store, "once", dt(18, 8, 0)),
             Err(ExceptionError::NotRecurring("once".into()))

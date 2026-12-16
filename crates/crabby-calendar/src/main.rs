@@ -1010,13 +1010,27 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let card = Rect::new(sb.x() + 12.0, sb.bottom() - 104.0, sb.width() - 24.0, 66.0);
         p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(16));
         p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(36));
-        p.fill_rect(Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0), BRAND);
-        text.draw(p, "RECURRENCE", card.x() + 14.0, card.y() + 22.0, 11.0, faint);
+        p.fill_rect(
+            Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
+            BRAND,
+        );
+        text.draw(
+            p,
+            "RECURRENCE",
+            card.x() + 14.0,
+            card.y() + 22.0,
+            11.0,
+            faint,
+        );
         let line = format!(
             "{} recurring series · {} exception{}",
             summary.recurring_series,
             summary.excluded_occurrences,
-            if summary.excluded_occurrences == 1 { "" } else { "s" }
+            if summary.excluded_occurrences == 1 {
+                ""
+            } else {
+                "s"
+            }
         );
         text.draw(
             p,

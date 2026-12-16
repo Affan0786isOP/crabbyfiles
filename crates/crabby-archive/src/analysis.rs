@@ -57,10 +57,9 @@ impl ListingHealth {
     pub fn summary(&self) -> String {
         if self.is_clean() && self.encrypted == 0 {
             return match self.savings_ratio {
-                Some(r) if self.total_unpacked > 0 => format!(
-                    "Clean · {:.0}% smaller packed",
-                    r * 100.0
-                ),
+                Some(r) if self.total_unpacked > 0 => {
+                    format!("Clean · {:.0}% smaller packed", r * 100.0)
+                }
                 _ => "Clean listing".into(),
             };
         }
@@ -72,10 +71,7 @@ impl ListingHealth {
             parts.push(format!("{} duplicate(s)", self.duplicate_names.len()));
         }
         if !self.case_collisions.is_empty() {
-            parts.push(format!(
-                "{} case collision(s)",
-                self.case_collisions.len()
-            ));
+            parts.push(format!("{} case collision(s)", self.case_collisions.len()));
         }
         if self.links > 0 {
             parts.push(format!("{} link(s)", self.links));
@@ -157,10 +153,10 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         .collect();
     h.case_collisions = folded.into_values().filter(|g| g.len() > 1).collect();
     if known_unpacked > 0 {
-        h.savings_ratio =
-            Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);
+        h.savings_ratio = Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);
     }
-    h.largest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    h.largest
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     h.largest.truncate(5);
     h
 }
@@ -187,7 +183,10 @@ impl std::fmt::Display for CreateProblem {
             Self::UnsafeName(n) => write!(f, "unsafe entry name: {n}"),
             Self::DuplicateName(n) => write!(f, "duplicate entry name: {n}"),
             Self::CaseCollision(a, b) => {
-                write!(f, "names collide on case-insensitive filesystems: {a} / {b}")
+                write!(
+                    f,
+                    "names collide on case-insensitive filesystems: {a} / {b}"
+                )
             }
             Self::FileIsParent(n) => {
                 write!(f, "{n} is both a file and a parent directory")
@@ -234,16 +233,17 @@ impl CreatePreflight {
 
 fn windows_hostile(name: &str) -> bool {
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
-        "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     name.split('/').any(|comp| {
         let stem = comp.split('.').next().unwrap_or(comp);
         RESERVED.contains(&stem.to_ascii_uppercase().as_str())
             || comp.ends_with('.')
             || comp.ends_with(' ')
-            || comp.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            || comp
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
     })
 }
 
@@ -375,10 +375,7 @@ mod tests {
 
     #[test]
     fn create_preflight_catches_what_writer_must_refuse() {
-        assert_eq!(
-            preflight_create(&[]).problems,
-            vec![CreateProblem::Empty]
-        );
+        assert_eq!(preflight_create(&[]).problems, vec![CreateProblem::Empty]);
         let ok = preflight_create(&[item("a.txt", b"hi", false), item("dir", b"", true)]);
         assert!(ok.is_ready(), "{}", ok.summary());
         assert_eq!(ok.total_bytes, 2);

@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crabby_image_viewer::edit::{auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram};
+use crabby_image_viewer::edit::{
+    auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
+};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary};
 use crabby_image_viewer::{
     apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
@@ -536,7 +538,10 @@ impl App {
                 let folder = demo_folders[(seed as usize) % demo_folders.len()];
                 // Spread demo shots over recent months (fixed dates).
                 let taken = 1_767_225_600i64 - (seed as i64) * 2_592_000;
-                (PathBuf::from(format!("/demo/{folder}/{}", item.name)), taken)
+                (
+                    PathBuf::from(format!("/demo/{folder}/{}", item.name)),
+                    taken,
+                )
             } else if let Some(path) = &item.path {
                 let taken = std::fs::metadata(path)
                     .and_then(|m| m.modified())
@@ -584,7 +589,9 @@ impl App {
         }
         let src = self.image.as_ref()?;
         let small = if src.width > 960 {
-            let h = (src.height as f32 * 960.0 / src.width as f32).round().max(1.0) as u32;
+            let h = (src.height as f32 * 960.0 / src.width as f32)
+                .round()
+                .max(1.0) as u32;
             src.scale_bilinear(960, h)
         } else {
             src.clone()
@@ -673,7 +680,11 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
     if !app.chrome {
         return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
-    let film = if app.items.len() > 1 && !app.albums_open { FILM_H } else { 0.0 };
+    let film = if app.items.len() > 1 && !app.albums_open {
+        FILM_H
+    } else {
+        0.0
+    };
     let info = right_w(app);
     Rect::new(
         0.0,
@@ -753,7 +764,11 @@ fn grid_cols(w: f32) -> usize {
 }
 fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
     let cols = grid_cols(w);
-    let header = if app.album_title.is_empty() { 0.0 } else { 44.0 };
+    let header = if app.album_title.is_empty() {
+        0.0
+    } else {
+        44.0
+    };
     Rect::new(
         16.0 + (i % cols) as f32 * GRID_CELL_W,
         top_h() + 14.0 + header + (i / cols) as f32 * GRID_CELL_H - app.grid_scroll,
@@ -945,10 +960,24 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
             for i in 1..3 {
                 let gx = rect.x() + rect.width() * i as f32 / 3.0;
                 let gy = rect.y() + rect.height() * i as f32 / 3.0;
-                p2.line(Point::new(gx, rect.y()), Point::new(gx, rect.bottom()), 1.0, Color::WHITE.with_alpha(70));
-                p2.line(Point::new(rect.x(), gy), Point::new(rect.right(), gy), 1.0, Color::WHITE.with_alpha(70));
+                p2.line(
+                    Point::new(gx, rect.y()),
+                    Point::new(gx, rect.bottom()),
+                    1.0,
+                    Color::WHITE.with_alpha(70),
+                );
+                p2.line(
+                    Point::new(rect.x(), gy),
+                    Point::new(rect.right(), gy),
+                    1.0,
+                    Color::WHITE.with_alpha(70),
+                );
             }
-            let label = if app.compare_before { "BEFORE" } else { "AFTER" };
+            let label = if app.compare_before {
+                "BEFORE"
+            } else {
+                "AFTER"
+            };
             let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
             p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(165));
             text.centered(&mut p2, label, pill, 12.0, Color::WHITE);
@@ -1098,12 +1127,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
     p_owned.set_scale(scale);
     let p = &mut p_owned;
     let theme = app.theme;
-    let area = Rect::new(
-        0.0,
-        top_h(),
-        w - right_w(app),
-        h - top_h() - status_h(),
-    );
+    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
     p.fill_rect(
         area,
         if theme.is_glass() {
@@ -1117,7 +1141,14 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         return;
     }
     if !app.album_title.is_empty() {
-        text.draw(p, &app.album_title.clone(), 20.0, area.y() + 30.0, 20.0, theme.text);
+        text.draw(
+            p,
+            &app.album_title.clone(),
+            20.0,
+            area.y() + 30.0,
+            20.0,
+            theme.text,
+        );
     }
     let mut cells: Vec<(usize, Rect, Option<Image>, String)> = Vec::new();
     for (pos, i) in app.display_indices().into_iter().enumerate() {
@@ -1172,7 +1203,11 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
 // ---------- albums + editor surfaces ----------
 
 fn album_card_rect(area: Rect, i: usize) -> Rect {
-    let cols = if area.width() > 1000.0 { 4usize } else { 3usize };
+    let cols = if area.width() > 1000.0 {
+        4usize
+    } else {
+        3usize
+    };
     let gap = 14.0;
     let cw = (area.width() - gap * (cols as f32 + 1.0)) / cols as f32;
     let ch = 140.0;
@@ -1264,8 +1299,22 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         p.rounded_rect(pill, 10.0, ACCENT);
         text.centered(&mut p, kind_label, pill, 10.0, Color::WHITE);
         let name = text.fit(&name, 15.0, r.width() - 20.0);
-        text.draw(&mut p, &name, r.x() + 12.0, r.bottom() - 30.0, 15.0, theme.text);
-        text.draw(&mut p, &count, r.x() + 12.0, r.bottom() - 11.0, 12.0, theme.text_muted);
+        text.draw(
+            &mut p,
+            &name,
+            r.x() + 12.0,
+            r.bottom() - 30.0,
+            15.0,
+            theme.text,
+        );
+        text.draw(
+            &mut p,
+            &count,
+            r.x() + 12.0,
+            r.bottom() - 11.0,
+            12.0,
+            theme.text_muted,
+        );
     }
 }
 
@@ -1336,7 +1385,11 @@ fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
                 28.0,
             ),
             EditBtn::Aspect(i),
-            if *preset == AspectPreset::Original { "Orig".to_string() } else { preset.label().to_string() },
+            if *preset == AspectPreset::Original {
+                "Orig".to_string()
+            } else {
+                preset.label().to_string()
+            },
         ));
     }
     let row3 = [
@@ -1346,7 +1399,12 @@ fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
     ];
     for (i, (btn, label)) in row3.iter().enumerate() {
         out.push((
-            Rect::new(x + i as f32 * (inner / 3.0), y + 80.0, inner / 3.0 - 6.0, 32.0),
+            Rect::new(
+                x + i as f32 * (inner / 3.0),
+                y + 80.0,
+                inner / 3.0 - 6.0,
+                32.0,
+            ),
             *btn,
             label.to_string(),
         ));
@@ -1364,7 +1422,12 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     let layout = edit_layout(w, h);
     let panel = layout.panel;
     if theme.is_glass() {
-        p.glass_panel(panel, 0.0, Color::rgb(0x16, 0x2c, 0x47).with_alpha(242), 8.0);
+        p.glass_panel(
+            panel,
+            0.0,
+            Color::rgb(0x16, 0x2c, 0x47).with_alpha(242),
+            8.0,
+        );
     } else {
         p.fill_rect(panel, theme.surface);
     }
@@ -1380,7 +1443,15 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     let state = if stack.is_identity() {
         "Original · no edits".to_string()
     } else {
-        format!("{} edit step{} · non-destructive", app.history.labels().len(), if app.history.labels().len() == 1 { "" } else { "s" })
+        format!(
+            "{} edit step{} · non-destructive",
+            app.history.labels().len(),
+            if app.history.labels().len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
     };
     text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
 
@@ -1408,7 +1479,14 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             black * 100.0,
             white * 100.0
         );
-        text.draw(p, &clip, hist_rect.x() + 10.0, hist_rect.bottom() - 7.0, 11.0, Color::WHITE.with_alpha(190));
+        text.draw(
+            p,
+            &clip,
+            hist_rect.x() + 10.0,
+            hist_rect.bottom() - 7.0,
+            11.0,
+            Color::WHITE.with_alpha(190),
+        );
     }
 
     // Sliders.
@@ -1427,21 +1505,42 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         // Center tick for bipolar sliders.
         if min < 0.0 {
             let cx = track.x() + track.width() / 2.0;
-            p.line(Point::new(cx, track.y() - 3.0), Point::new(cx, track.bottom() + 3.0), 1.0, theme.text_faint);
+            p.line(
+                Point::new(cx, track.y() - 3.0),
+                Point::new(cx, track.bottom() + 3.0),
+                1.0,
+                theme.text_faint,
+            );
         }
         if min < 0.0 {
             let cx = track.x() + track.width() / 2.0;
             let kx = track.x() + track.width() * frac;
-            let (fx, fw) = if kx >= cx { (cx, kx - cx) } else { (kx, cx - kx) };
+            let (fx, fw) = if kx >= cx {
+                (cx, kx - cx)
+            } else {
+                (kx, cx - kx)
+            };
             if fw > 1.0 {
                 p.rounded_rect(Rect::new(fx, track.y(), fw, track.height()), 3.0, ACCENT);
             }
         } else {
             let fill_w = (track.width() * frac).max(6.0);
-            p.rounded_rect(Rect::new(track.x(), track.y(), fill_w, track.height()), 3.0, ACCENT);
+            p.rounded_rect(
+                Rect::new(track.x(), track.y(), fill_w, track.height()),
+                3.0,
+                ACCENT,
+            );
         }
-        p.circle(Point::new(track.x() + track.width() * frac, track.center().y), 8.0, Color::WHITE);
-        p.circle(Point::new(track.x() + track.width() * frac, track.center().y), 8.0, ACCENT.with_alpha(0));
+        p.circle(
+            Point::new(track.x() + track.width() * frac, track.center().y),
+            8.0,
+            Color::WHITE,
+        );
+        p.circle(
+            Point::new(track.x() + track.width() * frac, track.center().y),
+            8.0,
+            ACCENT.with_alpha(0),
+        );
         let shown = if i == 0 {
             format!("{value:+.2}")
         } else if i == 9 {
@@ -1449,7 +1548,14 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         } else {
             format!("{:+.0}", value * 100.0)
         };
-        text.draw(p, &shown, track.right() + 8.0, row_y + 14.0, 12.0, theme.text_muted);
+        text.draw(
+            p,
+            &shown,
+            track.right() + 8.0,
+            row_y + 14.0,
+            12.0,
+            theme.text_muted,
+        );
     }
 
     // Buttons.
@@ -1754,7 +1860,9 @@ fn edit_slider_value(app: &mut App, index: usize, frac: f32) {
     let mut stack = app.history.current();
     if index < 9 {
         let (_, _, min, max) = stack.adj.sliders()[index];
-        stack.adj.set_slider(index, min + frac.clamp(0.0, 1.0) * (max - min));
+        stack
+            .adj
+            .set_slider(index, min + frac.clamp(0.0, 1.0) * (max - min));
     } else {
         stack.straighten_deg = -15.0 + frac.clamp(0.0, 1.0) * 30.0;
     }
@@ -1781,7 +1889,12 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let layout = edit_layout(w, h);
     for i in 0..10 {
         let track = edit_slider_track(&layout, i);
-        let hit = Rect::new(track.x() - 6.0, track.y() - 10.0, track.width() + 12.0, 26.0);
+        let hit = Rect::new(
+            track.x() - 6.0,
+            track.y() - 10.0,
+            track.width() + 12.0,
+            26.0,
+        );
         if hit.contains(pt) {
             let start = app.history.current();
             let frac = (pt.x - track.x()) / track.width();
@@ -1843,7 +1956,9 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                     let preset = AspectPreset::ALL[i];
                     let mut next = stack;
                     next.crop = match preset.ratio(img.width, img.height) {
-                        Some(ratio) => CropRect::centered_aspect(img.width, img.height, Some(ratio)),
+                        Some(ratio) => {
+                            CropRect::centered_aspect(img.width, img.height, Some(ratio))
+                        }
                         None => CropRect::FULL,
                     };
                     if app.history.apply(format!("Crop {}", preset.label()), next) {
@@ -2166,7 +2281,12 @@ fn main() {
                     let layout = edit_layout(w as f32, h as f32);
                     for i in 0..10 {
                         let track = edit_slider_track(&layout, i);
-                        let hit = Rect::new(track.x() - 6.0, track.y() - 10.0, track.width() + 12.0, 26.0);
+                        let hit = Rect::new(
+                            track.x() - 6.0,
+                            track.y() - 10.0,
+                            track.width() + 12.0,
+                            26.0,
+                        );
                         if hit.contains(Point::new(x as f32, y as f32)) {
                             app.edit_drag = Some((i, app.history.current()));
                             let frac = (x as f32 - track.x()) / track.width();

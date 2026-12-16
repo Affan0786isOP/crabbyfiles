@@ -865,11 +865,7 @@ mod tests {
             ..Adjustments::default()
         };
         let gray = stack.render(&src).pixel(0, 0);
-        let (r, g, b) = (
-            (gray >> 16) & 0xff,
-            (gray >> 8) & 0xff,
-            gray & 0xff,
-        );
+        let (r, g, b) = ((gray >> 16) & 0xff, (gray >> 8) & 0xff, gray & 0xff);
         assert_eq!(r, g);
         assert_eq!(g, b);
 

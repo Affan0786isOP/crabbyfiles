@@ -135,13 +135,8 @@ impl PhotoQuery {
                 return false;
             }
         }
-        let haystack = format!(
-            "{} {} {}",
-            photo.name,
-            photo.folder(),
-            photo.tags.join(" ")
-        )
-        .to_ascii_lowercase();
+        let haystack = format!("{} {} {}", photo.name, photo.folder(), photo.tags.join(" "))
+            .to_ascii_lowercase();
         self.text
             .split_whitespace()
             .all(|token| haystack.contains(&token.to_ascii_lowercase()))
@@ -246,27 +241,20 @@ impl PhotoLibrary {
     }
 
     pub fn search<'a>(&'a self, query: &PhotoQuery) -> Vec<&'a PhotoEntry> {
-        let mut out: Vec<&PhotoEntry> =
-            self.photos.iter().filter(|p| query.matches(p)).collect();
+        let mut out: Vec<&PhotoEntry> = self.photos.iter().filter(|p| query.matches(p)).collect();
         match query.sort {
-            PhotoSort::NewestFirst => out.sort_by(|a, b| {
-                b.taken_secs
-                    .cmp(&a.taken_secs)
-                    .then(a.name.cmp(&b.name))
-            }),
-            PhotoSort::OldestFirst => out.sort_by(|a, b| {
-                a.taken_secs
-                    .cmp(&b.taken_secs)
-                    .then(a.name.cmp(&b.name))
-            }),
+            PhotoSort::NewestFirst => {
+                out.sort_by(|a, b| b.taken_secs.cmp(&a.taken_secs).then(a.name.cmp(&b.name)))
+            }
+            PhotoSort::OldestFirst => {
+                out.sort_by(|a, b| a.taken_secs.cmp(&b.taken_secs).then(a.name.cmp(&b.name)))
+            }
             PhotoSort::Name => out.sort_by(|a, b| {
                 a.name
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase())
             }),
-            PhotoSort::LargestFirst => {
-                out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes))
-            }
+            PhotoSort::LargestFirst => out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
             PhotoSort::Rating => out.sort_by(|a, b| {
                 b.rating
                     .cmp(&a.rating)
@@ -284,12 +272,7 @@ impl PhotoLibrary {
         let taken: std::collections::HashMap<u64, i64> =
             self.photos.iter().map(|p| (p.id, p.taken_secs)).collect();
         let by_newest = |ids: &mut Vec<u64>, _photos: &[PhotoEntry]| {
-            ids.sort_by(|a, b| {
-                taken
-                    .get(b)
-                    .unwrap_or(&0)
-                    .cmp(taken.get(a).unwrap_or(&0))
-            });
+            ids.sort_by(|a, b| taken.get(b).unwrap_or(&0).cmp(taken.get(a).unwrap_or(&0)));
         };
         let mut all: Vec<u64> = self.photos.iter().map(|p| p.id).collect();
         by_newest(&mut all, &self.photos);
@@ -346,7 +329,10 @@ impl PhotoLibrary {
             if p.taken_secs <= 0 {
                 undated.push(p.id);
             } else {
-                months.entry(year_month(p.taken_secs)).or_default().push(p.id);
+                months
+                    .entry(year_month(p.taken_secs))
+                    .or_default()
+                    .push(p.id);
             }
         }
         for ((year, month), mut ids) in months.into_iter().rev() {

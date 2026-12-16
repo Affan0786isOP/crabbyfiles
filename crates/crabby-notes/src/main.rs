@@ -1622,7 +1622,12 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 
     // Link strip: outgoing/backlink counts + top related note.
     {
-        let strip = Rect::new(x, l.editor.bottom() - attach_h - link_h + 4.0, content_w, 30.0);
+        let strip = Rect::new(
+            x,
+            l.editor.bottom() - attach_h - link_h + 4.0,
+            content_w,
+            30.0,
+        );
         p.rounded_rect(strip, 8.0, pal.chip);
         p.fill_rect(Rect::new(strip.x(), strip.y() + 6.0, 3.0, 18.0), CRAB);
         let mut label = link_summary(&app.store, note.id);
@@ -1630,7 +1635,14 @@ fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
             label += &format!("  ·  Related: {}", rel.title);
         }
         let label = text.fit(&label, 12.0, strip.width() - 28.0);
-        text.draw(p, &label, strip.x() + 14.0, strip.center().y + 4.0, 12.0, pal.ink);
+        text.draw(
+            p,
+            &label,
+            strip.x() + 14.0,
+            strip.center().y + 4.0,
+            12.0,
+            pal.ink,
+        );
     }
 
     // Attachments footer (metadata model; files live beside the store).

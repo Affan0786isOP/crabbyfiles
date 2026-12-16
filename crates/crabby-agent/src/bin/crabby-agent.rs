@@ -37,9 +37,9 @@ use crabby_agent::audit_export;
 use crabby_agent::bus::AuditOutcome;
 use crabby_agent::bus::CallOptions;
 use crabby_agent::{
-    approval_prompt_text, export_audit_file, now_unix, usage,
-    ApprovalDecision, ApproverAssumption, AuditFilter, ExportFormat, ExportOptions, HostOptions,
-    Json, Registry, SimulationContext, TokenAssumption, APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
+    approval_prompt_text, export_audit_file, now_unix, usage, ApprovalDecision, ApproverAssumption,
+    AuditFilter, ExportFormat, ExportOptions, HostOptions, Json, Registry, SimulationContext,
+    TokenAssumption, APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
 };
 
 fn main() {

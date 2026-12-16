@@ -19,22 +19,22 @@
 
 pub mod agent;
 pub mod edit;
-pub mod library;
 pub mod exif;
 pub mod gallery;
+pub mod library;
 pub mod view;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     ExifReport, ImageSummary, ViewState,
 };
-pub use exif::{
-    apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
-    parse_orientation,
-};
 pub use edit::{
     auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,
     EditStack, ExportFormat, Histogram,
+};
+pub use exif::{
+    apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
+    parse_orientation,
 };
 pub use gallery::{is_image_path, scan_gallery, Gallery};
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};

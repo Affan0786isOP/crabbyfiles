@@ -23,8 +23,8 @@
 
 use std::path::{Path, PathBuf};
 
-pub mod retention;
 pub mod analytics;
+pub mod retention;
 
 pub use analytics::{
     collapse_consecutive, crabby_log_dirs, crabby_sources, discover_crabby_logs_in,

@@ -192,7 +192,10 @@ pub fn backlinks(store: &Store, note_id: Id) -> Vec<Backlink> {
             ));
         }
     }
-    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.from_title.cmp(&b.1.from_title)));
+    out.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.from_title.cmp(&b.1.from_title))
+    });
     out.into_iter().map(|(_, b)| b).collect()
 }
 

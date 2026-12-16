@@ -861,12 +861,8 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             CreateProblem::CaseCollision(..) => {
                 "entry names collide on case-insensitive filesystems"
             }
-            CreateProblem::FileIsParent(_) => {
-                "archive entry is both a file and a parent directory"
-            }
-            CreateProblem::WindowsHostile(_) => {
-                "entry name Windows cannot extract as-is"
-            }
+            CreateProblem::FileIsParent(_) => "archive entry is both a file and a parent directory",
+            CreateProblem::WindowsHostile(_) => "entry name Windows cannot extract as-is",
         }));
     }
     for item in items {
