@@ -7,10 +7,12 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! renders the model on the shared Crabby UI engine.
 //!
-//! Honest limits: this crate does not control real windows on
-//! any compositor yet. `ewmh` lists real windows read-only
-//! from an X11/EWMH window manager and syncs them into the
-//! model; `probe` reads real session/DRM/process
+//! Honest limits: `ewmh` lists real windows read-only from an
+//! X11/EWMH window manager and syncs them into the model;
+//! `ewmh_control` can ask that WM to focus/move/restate/close
+//! them, but only behind a deny-by-default gate plus per-call
+//! confirmation for close, and the GUI does not drive it yet.
+//! `probe` reads real session/DRM/process
 //! state on Linux and documents the Wayland
 //! foreign-toplevel, Win32 and macOS Accessibility paths that
 //! would apply placements; until one is wired, windows here
@@ -19,6 +21,7 @@
 
 pub mod agent;
 pub mod ewmh;
+pub mod ewmh_control;
 pub mod model;
 pub use crabby_suite_ui::png;
 pub mod probe;
@@ -29,6 +32,10 @@ pub use agent::{
 };
 pub use ewmh::{
     list_windows as ewmh_list_windows, sync_into as ewmh_sync_into, EwmhSnapshot, EwmhWindow,
+};
+pub use ewmh_control::{
+    execute as ewmh_execute, parse_cli_spec as ewmh_parse_cli_spec, plan as ewmh_plan, ControlGate,
+    ControlRequest, PlannedMessage, StateAction, WmState,
 };
 pub use model::{
     cascade_rect, demo_wm, layout_rects, remap_rect, snap_rect, snap_zone_at, AltTabSession,

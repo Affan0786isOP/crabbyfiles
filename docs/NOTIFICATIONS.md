@@ -73,14 +73,16 @@ Note the deliberate asymmetry: app posting is default-allow
 (OS convention, tightened per app in the Apps tab), agent
 access is deny-by-default.
 
-## Platform bridges (honest stubs)
+## Platform bridges
 
-No OS notification system is wired yet. The Platform tab in
-the window says so, and the stub entry points return errors.
-What exists is the conversion layer, unit-tested, so wiring
-the transport does not change the model:
+Update (branch `feat/shell-wm-control-ewmh-layer-notify-portal`,
+see `docs/SHELL_WM_CONTROL.md`): the Linux D-Bus server is wired
+(`src/dbus_server.rs`, `--serve-dbus`, polite opt-in name
+ownership, `ActionInvoked`/`NotificationClosed`); Windows/macOS
+remain stubs. The GUI and server centers are not merged yet.
+The text below predates the transport landing.
 
-### Linux: freedesktop D-Bus server (stub)
+### Linux: freedesktop D-Bus server (wired, opt-in)
 
 Target: own `org.freedesktop.Notifications` at
 `/org/freedesktop/Notifications` on the session bus,
@@ -100,15 +102,12 @@ Already real in `src/platform_bridge.rs`:
   `persistence`) and server identity constants.
 - `DBUS_SESSION_BUS_ADDRESS` parsing (path and abstract).
 
-Not wired: the wire transport. Crabby's dependency policy
-allows only audited pure-Rust crates; no D-Bus crate has
-passed that audit yet, and hand-writing the D-Bus wire
-protocol (auth, marshalling, name ownership, signal
-emission) is a deliberate future slice. `DBusServer::start`
-returns an error until then. Integration steps: audit a
-pure-Rust D-Bus crate or write the protocol in-tree, own the
-bus name, dispatch Notify into `Center::post`, emit signals
-on close/action, handle icons and the `transient` hint.
+Wire transport: Crabby's own pure-Rust D-Bus codec
+(`platform::dbus`/`dbus_client`, no external crate) now carries
+auth, marshalling, name ownership and signal emission;
+`dbus_server` dispatches Notify into `Center::post` and emits
+signals on close/action/expire. Remaining: icons/image-data,
+merging the GUI center with the server center.
 
 ### Windows: WinRT toast (stub)
 

@@ -21,6 +21,7 @@ pub mod dbus;
 pub mod dbus_client;
 pub mod dnd;
 pub mod ime;
+pub mod layer_shell;
 pub mod shell;
 pub mod single_instance;
 pub mod wayland;

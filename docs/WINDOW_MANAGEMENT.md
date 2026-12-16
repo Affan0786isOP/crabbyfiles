@@ -106,7 +106,10 @@ with no EWMH WM (Xvfb) the snapshot honestly reports
 invents windows. This is the channel the distro's Openbox
 session answers.
 
-Not wired: any compositor **control** channel. The windows on
+Update (branch `feat/shell-wm-control-ewmh-layer-notify-portal`, see
+`docs/SHELL_WM_CONTROL.md`): gated X11/EWMH control writes and a
+Wayland layer-shell codec subset landed there; the text below
+predates them. Not wired in the GUI: any compositor **control** channel. The windows on
 the canvas are model windows and are labelled MODEL; listing
 real windows does not move them. Control paths, shortest
 first:

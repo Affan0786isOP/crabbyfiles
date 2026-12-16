@@ -56,6 +56,7 @@ fn parse_opt(s: &str) -> Option<String> {
 fn reason_tag(r: &CloseReason) -> String {
     match r {
         CloseReason::Dismissed => "dismissed".into(),
+        CloseReason::ClosedByCall => "closed-by-call".into(),
         CloseReason::Expired => "expired".into(),
         CloseReason::Cleared => "cleared".into(),
         CloseReason::Replaced => "replaced".into(),
@@ -73,6 +74,7 @@ fn parse_reason(s: &str) -> CloseReason {
         match s {
             "expired" => CloseReason::Expired,
             "cleared" => CloseReason::Cleared,
+            "closed-by-call" => CloseReason::ClosedByCall,
             "replaced" => CloseReason::Replaced,
             _ => CloseReason::Dismissed,
         }

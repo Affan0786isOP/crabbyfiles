@@ -71,7 +71,7 @@ impl App {
         let mut status: String;
         if demo {
             seed_demo(&mut center, DEMO_NOW_UNIX);
-            status = "Demo data: seeded notifications. OS bridges are stubs - see Platform.".into();
+            status = "Demo data: seeded notifications. Linux D-Bus wired opt-in - see Platform.".into();
         } else if let Some(path) = &store_path {
             match crabby_notifications::load(path) {
                 Ok(loaded) => {
@@ -604,7 +604,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "OS bridges are stubs - see Platform tab",
+        "Linux D-Bus wired opt-in - see Platform tab",
         app.kind,
         &pal,
     );
@@ -1292,8 +1292,8 @@ fn draw_platform(
     glass: bool,
 ) {
     chrome::heading(text, p, "Platform bridges", x, y + 16.0, pal);
-    let note = "Honest status: the model, permissions, focus modes and history in this \
-                window are real. No OS notification system is wired yet.";
+    let note = "Honest status: Linux D-Bus is wired opt-in (--serve-dbus owns the name \
+                politely; GUI and server centers not merged yet). Windows/macOS are stubs.";
     text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
     let mut cy = y + 54.0;
     for bridge in all_bridges() {
@@ -1726,6 +1726,7 @@ fn confirm_dialog(
 // ---------- args + main ----------
 
 struct Args {
+    serve_dbus: bool,
     theme: Option<ThemeKind>,
     render: Option<String>,
     demo: bool,
@@ -1738,6 +1739,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
+        serve_dbus: false,
         theme: None,
         render: None,
         demo: false,
@@ -1762,6 +1764,7 @@ fn parse_args() -> Result<Args, String> {
             };
         match key.as_str() {
             "--help" | "-h" => a.help = true,
+            "--serve-dbus" => a.serve_dbus = true,
             "--demo" => a.demo = true,
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
@@ -1810,6 +1813,7 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                             [--tab inbox|history|apps|platform]
                             [--dialog details|clear]
                             [--render out.png]
+                            [--serve-dbus]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_NOTIFICATIONS_THEME works too)
@@ -1821,12 +1825,121 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --dialog <name>  Open the details or clear-all dialog (QA)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_NOTIFICATIONS_RENDER)
+  --serve-dbus     Serve org.freedesktop.Notifications on the
+                   session bus (headless; Ctrl-C stops). Owns
+                   the name politely: if another daemon has it,
+                   exits instead of stealing it. ActionInvoked
+                   is emitted when actions are invoked through
+                   the server API; this headless mode logs
+                   Notify/close/expire events.
   --help           This text
 
-Honest limits: no OS notification system is wired yet. Linux
-D-Bus, Windows toast and macOS bridges are designed stubs with
-tested payload conversion; see the Platform tab.
+Honest limits: the D-Bus server center is not merged with the
+GUI center yet. Windows toast and macOS bridges are designed
+stubs with tested payload conversion; see the Platform tab.
 ";
+
+/// `--serve-dbus`: headless freedesktop notification server.
+#[cfg(unix)]
+fn run_serve_dbus() -> i32 {
+    use crabby_notifications::dbus_server::transport;
+    let mut conn = match transport::connect_and_own() {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "serving org.freedesktop.Notifications as {} (Ctrl-C stops)",
+        conn.unique_name()
+    );
+    println!("stdin commands: action <id> <action-key> | dismiss <id>");
+    // Stdin commands stand in for UI clicks in headless mode, so
+    // ActionInvoked is reachable end to end without the GUI.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut server = crabby_notifications::NotificationServer::default();
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let now = crabby_notifications::now_unix();
+            let result = match parts.as_slice() {
+                ["action", id, key] => id
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad id {id:?}"))
+                    .and_then(|id| server.invoke_action(id, key, now)),
+                ["dismiss", id] => id
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad id {id:?}"))
+                    .and_then(|id| {
+                        if server.dismiss(id, now) {
+                            Ok(())
+                        } else {
+                            Err(format!("no live notification {id}"))
+                        }
+                    }),
+                [] => Ok(()),
+                _ => Err(format!(
+                    "unknown command {line:?} (action <id> <key> | dismiss <id>)"
+                )),
+            };
+            if let Err(e) = result {
+                eprintln!("crabby-notifications: {e}");
+            }
+            for line in server.event_log.drain(..) {
+                println!("{line}");
+            }
+            // Flush queued signals promptly, not on next bus call.
+            for signal in server.drain_signals() {
+                if let Err(e) = conn.send_signal(
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    signal.member,
+                    &signal.args,
+                ) {
+                    eprintln!("crabby-notifications: signal send failed: {e}");
+                    return 1;
+                }
+            }
+        }
+        let now = crabby_notifications::now_unix();
+        match transport::serve_once(
+            &mut server,
+            &mut conn,
+            std::time::Duration::from_millis(500),
+            now,
+        ) {
+            Ok(_) => {
+                for line in server.event_log.drain(..) {
+                    println!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_serve_dbus() -> i32 {
+    eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
+    1
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -1840,6 +1953,9 @@ fn main() {
     if args.help {
         print!("{HELP}");
         return;
+    }
+    if args.serve_dbus {
+        std::process::exit(run_serve_dbus());
     }
     let kind = args
         .theme
