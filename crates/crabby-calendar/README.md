@@ -50,6 +50,10 @@ missing file starts a fresh store with one Personal calendar).
   EXDATE/RDATE, reminders, attendees, status and timezone kind
   (named-unresolved zones stay unresolved, never converted).
 - `demo` — labelled sample data; `png` — headless screenshot writer.
+- `exceptions` — detach/cancel/restore a single recurring occurrence
+  (EXDATE + standalone edited copy, atomic validation, reminders/
+  attendees/timezone preserved); recurrence summary in the sidebar.
+  No persisted series-to-detached linkage field yet.
 
 ## Not yet (honest stubs)
 

@@ -1,0 +1,324 @@
+//! Outline navigation model: breadcrumb path for the current
+//! page, active-section detection, section page spans, next /
+//! previous section jumps, outline text search, and search-hit
+//! grouping for the results panel.
+//!
+//! Honest scope: this works on the outline the scan layer could
+//! read (see [`crate::scan`]); items whose destination did not
+//! resolve (`page: None`) are listed and searchable but never
+//! become the active section and are skipped by section jumps.
+//! Search grouping segments the *extracted-text snippet* into
+//! before/match/after for highlighting in the results list; it
+//! does not invent on-page glyph rectangles, which the render
+//! crate does not expose yet.
+
+use crate::scan::OutlineItem;
+use crate::search::SearchHit;
+use std::collections::BTreeSet;
+
+/// One flattened outline row with its ancestor path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineRow {
+    pub title: String,
+    pub page: Option<usize>,
+    pub depth: usize,
+    /// Titles from the root down to (and including) this item.
+    pub path: Vec<String>,
+    pub has_children: bool,
+    /// Last page of this section (inclusive), when computable:
+    /// the page before the next item at the same or shallower
+    /// depth, or the document's last page.
+    pub end_page: Option<usize>,
+}
+
+impl OutlineRow {
+    pub fn page_span_label(&self) -> Option<String> {
+        let start = self.page? + 1;
+        match self.end_page {
+            Some(end) if end + 1 > start => Some(format!("pp. {start}–{}", end + 1)),
+            _ => Some(format!("p. {start}")),
+        }
+    }
+}
+
+/// Flatten the outline depth-first, computing ancestor paths and
+/// section end pages against `page_count`.
+pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRow> {
+    fn walk(items: &[OutlineItem], path: &mut Vec<String>, out: &mut Vec<OutlineRow>) {
+        for item in items {
+            path.push(item.title.clone());
+            out.push(OutlineRow {
+                title: item.title.clone(),
+                page: item.page,
+                depth: item.depth,
+                path: path.clone(),
+                has_children: !item.children.is_empty(),
+                end_page: None,
+            });
+            walk(&item.children, path, out);
+            path.pop();
+        }
+    }
+    let mut rows = Vec::new();
+    walk(outline, &mut Vec::new(), &mut rows);
+    for i in 0..rows.len() {
+        let Some(start) = rows[i].page else { continue };
+        let depth = rows[i].depth;
+        let mut end = page_count.saturating_sub(1);
+        for next in &rows[i + 1..] {
+            if next.depth <= depth {
+                // Unresolved destinations do not end a section;
+                // keep looking for the next resolved peer/ancestor.
+                if let Some(next_page) = next.page {
+                    end = next_page.saturating_sub(1).max(start);
+                    break;
+                }
+            }
+        }
+        rows[i].end_page = Some(end.max(start));
+    }
+    rows
+}
+
+/// The deepest outline row whose section contains `page`:
+/// the last row (in document order) starting at or before it,
+/// preferring greater depth on ties. `None` before the first
+/// bookmark or when the outline is empty/unresolved.
+pub fn active_row<'a>(rows: &'a [OutlineRow], page: usize) -> Option<&'a OutlineRow> {
+    let mut best: Option<&OutlineRow> = None;
+    for row in rows {
+        let Some(start) = row.page else { continue };
+        if start > page {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(b) => {
+                let b_start = b.page.unwrap_or(0);
+                start > b_start || (start == b_start && row.depth >= b.depth)
+            }
+        };
+        if better {
+            best = Some(row);
+        }
+    }
+    best
+}
+
+/// `Chapter 2 › Methods › Setup` for the status/breadcrumb bar.
+pub fn breadcrumb(rows: &[OutlineRow], page: usize) -> Option<String> {
+    active_row(rows, page).map(|r| r.path.join(" › "))
+}
+
+/// Progress through the active section: `(pages_in, section_pages)`,
+/// 1-based. `None` when there is no active section.
+pub fn section_progress(rows: &[OutlineRow], page: usize) -> Option<(usize, usize)> {
+    let row = active_row(rows, page)?;
+    let start = row.page?;
+    let end = row.end_page.unwrap_or(start);
+    Some((page.saturating_sub(start) + 1, end.saturating_sub(start) + 1))
+}
+
+/// Start page of the next section after `page` (strictly greater),
+/// for Ctrl+Down-style section jumps. Unresolved items skipped.
+pub fn next_section_page(rows: &[OutlineRow], page: usize) -> Option<usize> {
+    rows.iter()
+        .filter_map(|r| r.page)
+        .filter(|p| *p > page)
+        .min()
+}
+
+/// Start page of the section before the one containing `page`:
+/// if `page` is mid-section, that section's start; if exactly at
+/// a section start, the previous section's start.
+pub fn prev_section_page(rows: &[OutlineRow], page: usize) -> Option<usize> {
+    let mut starts: Vec<usize> = rows.iter().filter_map(|r| r.page).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts.into_iter().filter(|p| *p < page).max()
+}
+
+/// Case-insensitive substring search over outline titles; returns
+/// rows with their full path so same-named sections stay distinct.
+pub fn search_outline<'a>(rows: &'a [OutlineRow], query: &str) -> Vec<&'a OutlineRow> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    rows.iter()
+        .filter(|r| r.title.to_lowercase().contains(&q))
+        .collect()
+}
+
+/// Rows visible when some parents are collapsed. `collapsed`
+/// holds paths (joined with `\u{1f}`) of collapsed rows; a row is
+/// hidden when any ancestor path is collapsed.
+pub fn visible_rows<'a>(
+    rows: &'a [OutlineRow],
+    collapsed: &BTreeSet<String>,
+) -> Vec<&'a OutlineRow> {
+    rows.iter()
+        .filter(|row| {
+            (1..row.path.len()).all(|n| !collapsed.contains(&row.path[..n].join("\u{1f}")))
+        })
+        .collect()
+}
+
+pub fn collapse_key(row: &OutlineRow) -> String {
+    row.path.join("\u{1f}")
+}
+
+/// Search hits grouped by page for the results panel, pages in
+/// ascending order, hits in document order within a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HitGroup {
+    pub page: usize,
+    /// Indices into the original hits slice.
+    pub hit_indices: Vec<usize>,
+}
+
+pub fn group_hits_by_page(hits: &[SearchHit]) -> Vec<HitGroup> {
+    let mut groups: Vec<HitGroup> = Vec::new();
+    for (i, hit) in hits.iter().enumerate() {
+        match groups.iter_mut().find(|g| g.page == hit.page) {
+            Some(g) => g.hit_indices.push(i),
+            None => groups.push(HitGroup {
+                page: hit.page,
+                hit_indices: vec![i],
+            }),
+        }
+    }
+    groups.sort_by_key(|g| g.page);
+    groups
+}
+
+/// Split a hit snippet into (before, matched, after) for
+/// highlighted rendering in the results list. The match is found
+/// case-insensitively when `case_sensitive` is false; when it
+/// cannot be located verbatim (whitespace-collapsed extraction),
+/// the whole snippet is `before` and the match segment is empty —
+/// never a fabricated highlight.
+pub fn highlight_segments(snippet: &str, query: &str, case_sensitive: bool) -> (String, String, String) {
+    let query = query.trim();
+    if query.is_empty() {
+        return (snippet.to_string(), String::new(), String::new());
+    }
+    let hay: Vec<char> = snippet.chars().collect();
+    let needle: Vec<char> = query.chars().collect();
+    let eq = |a: char, b: char| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.to_lowercase().eq(b.to_lowercase())
+        }
+    };
+    if needle.len() <= hay.len() {
+        for i in 0..=hay.len() - needle.len() {
+            if hay[i..i + needle.len()]
+                .iter()
+                .zip(&needle)
+                .all(|(a, b)| eq(*a, *b))
+            {
+                return (
+                    hay[..i].iter().collect(),
+                    hay[i..i + needle.len()].iter().collect(),
+                    hay[i + needle.len()..].iter().collect(),
+                );
+            }
+        }
+    }
+    (snippet.to_string(), String::new(), String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{find_all, SearchOptions};
+
+    fn item(title: &str, page: Option<usize>, depth: usize, children: Vec<OutlineItem>) -> OutlineItem {
+        OutlineItem {
+            title: title.into(),
+            page,
+            depth,
+            children,
+        }
+    }
+
+    fn outline() -> Vec<OutlineItem> {
+        vec![
+            item("Welcome", Some(0), 0, vec![]),
+            item(
+                "Guide",
+                Some(1),
+                0,
+                vec![
+                    item("Setup", Some(1), 1, vec![]),
+                    item("Advanced", Some(4), 1, vec![]),
+                    item("Named dest", None, 1, vec![]),
+                ],
+            ),
+            item("Appendix", Some(7), 0, vec![]),
+        ]
+    }
+
+    #[test]
+    fn rows_paths_spans_and_breadcrumb() {
+        let rows = outline_rows(&outline(), 10);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[2].path, vec!["Guide", "Setup"]);
+        assert_eq!(rows[1].end_page, Some(6), "Guide ends before Appendix");
+        assert_eq!(rows[2].end_page, Some(3), "Setup ends before Advanced");
+        assert_eq!(rows[5].end_page, Some(9), "Appendix runs to doc end");
+        assert_eq!(rows[1].page_span_label().as_deref(), Some("pp. 2–7"));
+        assert_eq!(breadcrumb(&rows, 0).as_deref(), Some("Welcome"));
+        assert_eq!(breadcrumb(&rows, 2).as_deref(), Some("Guide › Setup"));
+        assert_eq!(breadcrumb(&rows, 5).as_deref(), Some("Guide › Advanced"));
+        assert_eq!(section_progress(&rows, 5), Some((2, 3)));
+    }
+
+    #[test]
+    fn section_jumps_skip_unresolved() {
+        let rows = outline_rows(&outline(), 10);
+        assert_eq!(next_section_page(&rows, 0), Some(1));
+        assert_eq!(next_section_page(&rows, 1), Some(4));
+        assert_eq!(next_section_page(&rows, 9), None);
+        assert_eq!(prev_section_page(&rows, 5), Some(4), "mid-section: its start");
+        assert_eq!(prev_section_page(&rows, 4), Some(1), "at start: previous");
+        assert_eq!(prev_section_page(&rows, 0), None);
+        assert_eq!(search_outline(&rows, "setup").len(), 1);
+        assert_eq!(search_outline(&rows, "  ").len(), 0);
+    }
+
+    #[test]
+    fn collapsed_parents_hide_children() {
+        let rows = outline_rows(&outline(), 10);
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(collapse_key(&rows[1])); // Guide
+        let visible: Vec<&str> = visible_rows(&rows, &collapsed)
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(visible, vec!["Welcome", "Guide", "Appendix"]);
+    }
+
+    #[test]
+    fn hit_grouping_and_highlight_segments() {
+        let pages = vec![
+            "Crabby PDF reader".to_string(),
+            "nothing here".to_string(),
+            "crabby again, Crabby twice".to_string(),
+        ];
+        let hits = find_all(&pages, "crabby", SearchOptions::default());
+        let groups = group_hits_by_page(&hits);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].page, 0);
+        assert_eq!(groups[1].hit_indices.len(), 2);
+        let (before, matched, after) =
+            highlight_segments("the Crabby suite", "crabby", false);
+        assert_eq!((before.as_str(), matched.as_str(), after.as_str()), ("the ", "Crabby", " suite"));
+        // No verbatim match: no fabricated highlight.
+        let (before, matched, _) = highlight_segments("line one two", "one  two", false);
+        assert_eq!(before, "line one two");
+        assert!(matched.is_empty());
+    }
+}

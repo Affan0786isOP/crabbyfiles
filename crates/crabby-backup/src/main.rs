@@ -671,7 +671,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .map(|s| s.display().to_string())
         .collect::<Vec<_>>()
         .join("   ");
-    let rows: [(&str, String); 6] = [
+    let rows: [(&str, String); 7] = [
         ("Sources", sources),
         ("Destination", demo.job.destination.display().to_string()),
         ("Schedule", demo.job.schedule.label()),
@@ -688,6 +688,15 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "SHA-256 manifest - verify re-hashes every file".to_string(),
         ),
         (
+            "Compare",
+            format!(
+                "vs previous snapshot: +{} added, ~{} changed, -{} deleted · selective restore estimates first",
+                demo.diff.added.len(),
+                demo.diff.changed.len(),
+                demo.diff.deleted.len()
+            ),
+        ),
+        (
             "Next run",
             demo.job
                 .schedule
@@ -697,7 +706,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
-        let y = r.y() + 70.0 + i as f32 * 25.0;
+        let y = r.y() + 62.0 + i as f32 * 21.0;
         text.draw(p, label, x, y, 12.5, pal.faint);
         text.draw(
             p,
