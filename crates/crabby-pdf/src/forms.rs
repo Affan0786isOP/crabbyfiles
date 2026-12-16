@@ -193,7 +193,7 @@ impl Form {
             }
             FieldKind::Signature => {
                 return err(format!(
-                    "field {name:?} is a signature; signing needs the vault-backed signer"
+                    "field {name:?} is a signature; sign with crate::sign::sign_pdf and a caller-supplied key, not by filling"
                 ))
             }
             FieldKind::Unknown => return err(format!("field {name:?} has an unknown type")),

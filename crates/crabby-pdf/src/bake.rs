@@ -62,7 +62,7 @@ pub enum BakeMode {
 
 /// Indirect objects with uncompressed dict text: num -> dict/body
 /// text (stream bodies excluded). Later revisions win.
-fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
+pub(crate) fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
     let text = String::from_utf8_lossy(data);
     let mut objects = BTreeMap::new();
     let bytes = text.as_bytes();
@@ -103,7 +103,7 @@ fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
     objects
 }
 
-fn trailer_value(data: &[u8], key: &str) -> Option<String> {
+pub(crate) fn trailer_value(data: &[u8], key: &str) -> Option<String> {
     let text = String::from_utf8_lossy(data);
     // Search from the end: latest trailer / xref-stream dict wins.
     let needle = format!("/{key}");
@@ -124,7 +124,7 @@ fn trailer_value(data: &[u8], key: &str) -> Option<String> {
     }
 }
 
-fn parse_ref(s: &str) -> Option<u32> {
+pub(crate) fn parse_ref(s: &str) -> Option<u32> {
     let mut it = s.split_whitespace();
     let num: u32 = it.next()?.parse().ok()?;
     let _gen: u32 = it.next()?.parse().ok()?;
@@ -135,7 +135,7 @@ fn parse_ref(s: &str) -> Option<u32> {
     }
 }
 
-fn dict_ref(dict: &str, key: &str) -> Option<u32> {
+pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
     let needle = format!("/{key}");
     let mut rest = dict;
     loop {
@@ -153,7 +153,7 @@ fn dict_ref(dict: &str, key: &str) -> Option<u32> {
     }
 }
 
-fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
+pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
     let needle = format!("/{key}");
     let at = dict.find(&needle)?;
     let after = &dict[at + needle.len()..];
@@ -168,7 +168,7 @@ fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
         .collect()
 }
 
-fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
+pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
     let mut current = Some(page);
     let mut hops = 0;
     while let Some(num) = current {
@@ -188,7 +188,7 @@ fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
 }
 
 /// Existing /Annots refs on a page dict (array or single ref).
-fn existing_annots(dict: &str) -> Result<Vec<u32>> {
+pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
     let Some(at) = dict.find("/Annots") else {
         return Ok(Vec::new());
     };
@@ -219,7 +219,7 @@ fn existing_annots(dict: &str) -> Result<Vec<u32>> {
 }
 
 /// Remove the /Annots entry (array or ref form) from a page dict.
-fn strip_annots(dict: &str) -> Result<String> {
+pub(crate) fn strip_annots(dict: &str) -> Result<String> {
     let Some(at) = dict.find("/Annots") else {
         return Ok(dict.to_string());
     };
@@ -245,7 +245,7 @@ fn strip_annots(dict: &str) -> Result<String> {
     Ok(format!("{}{}", &dict[..at], &dict[value_end..]))
 }
 
-fn pdf_string(s: &str) -> String {
+pub(crate) fn pdf_string(s: &str) -> String {
     // UTF-16BE with BOM when non-ASCII, else escaped literal.
     if s.is_ascii() {
         let mut out = String::from("(");
@@ -462,7 +462,7 @@ fn nearest_color(c: Option<Vec<f32>>) -> HighlightColor {
 
 // ---------------------------------------------------------------- bake
 
-fn fmt_num(v: f32) -> String {
+pub(crate) fn fmt_num(v: f32) -> String {
     if v == v.trunc() {
         format!("{}", v as i64)
     } else {
