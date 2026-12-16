@@ -454,6 +454,7 @@ dependencies = [
 name = "crabby-office"
 version = "0.1.3"
 dependencies = [
+ "crabby-core",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",

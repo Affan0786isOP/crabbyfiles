@@ -1,7 +1,8 @@
 //! Crabby Sheets model: sparse cells plus a real formula
 //! lexer/parser/evaluator (refs, ranges, operators, common
 //! functions, cycle detection), number formats, CSV and
-//! own-format (`CRABSHEET 1`) IO. No .xlsx claim (see GAPS.md).
+//! own-format (`CRABSHEET 1`) IO, plus read-only .xlsx/.ods
+//! import via `crate::import` (no .xlsx writing; see GAPS.md).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1415,6 +1416,12 @@ impl Sheet {
 }
 
 fn literal_value(input: &str) -> CellValue {
+    // A leading apostrophe is the text marker (as in Excel): the rest
+    // is literal text even when it looks like a number, a boolean or
+    // a formula. OOXML/ODF import uses it to preserve string cells.
+    if let Some(text) = input.strip_prefix('\'') {
+        return CellValue::Text(text.to_string());
+    }
     let t = input.trim();
     if t.is_empty() {
         return CellValue::Empty;
