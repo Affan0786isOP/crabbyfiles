@@ -1,0 +1,404 @@
+//! Driver registry model: bus/device/driver matching with
+//! deny-by-default capabilities.
+//!
+//! This is the *design, expressed as testable code*, not a working
+//! driver subsystem: no hardware is probed here, no interrupts are
+//! routed, no DMA is mapped. What it pins down, so later hardware
+//! work does not re-litigate it:
+//!
+//! * Drivers declare what they match (PCI ID/class rules, or a
+//!   platform/ACPI name) and what capabilities they require.
+//! * Devices are registered by bus enumeration (PCI, ACPI, platform).
+//! * Binding picks the highest-scoring matching driver, and only if
+//!   policy grants every capability the driver requires. Denied
+//!   bindings are recorded as denied, never silently bound.
+//!   (Same deny-by-default posture as the agent semantic API.)
+//! * Fixed-capacity tables, no allocation: early boot registers the
+//!   console/serial drivers before a heap exists.
+//!
+//! The full design rationale, per-driver roadmap, and honest
+//! difficulty assessment live in `../../docs/DRIVERS.md`.
+
+use crate::pci::{MatchRule, PciId};
+
+/// Capabilities a driver may require. Granted by policy, never
+/// assumed: a driver that asks for DMA on a system whose IOMMU is
+/// not yet configured gets denied, not a free pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities(pub u32);
+
+impl Capabilities {
+    pub const NONE: Self = Capabilities(0);
+    /// Memory-mapped register access (BARs).
+    pub const MMIO: Self = Capabilities(1 << 0);
+    /// Legacy port I/O (x86 in/out).
+    pub const PORT_IO: Self = Capabilities(1 << 1);
+    /// Interrupt delivery (MSI/MSI-X or IOAPIC line).
+    pub const IRQ: Self = Capabilities(1 << 2);
+    /// DMA into system memory (requires IOMMU domain; see DRIVERS.md).
+    pub const DMA: Self = Capabilities(1 << 3);
+    /// Firmware interaction (ACPI AML, UEFI runtime, SMM-adjacent).
+    pub const FIRMWARE: Self = Capabilities(1 << 4);
+    /// Can keep the machine awake / veto suspend (power management).
+    pub const POWER: Self = Capabilities(1 << 5);
+
+    pub const fn union(self, other: Self) -> Self {
+        Capabilities(self.0 | other.0)
+    }
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bus {
+    Pci,
+    /// ACPI-enumerated devices (identified by _HID/_CID string).
+    Acpi,
+    /// Fixed platform devices known by construction (COM1 serial,
+    /// GOP framebuffer, PS/2 controller).
+    Platform,
+}
+
+/// Implementation stage of a driver, for honest status reporting.
+/// A driver registered as `DesignOnly` participates in matching
+/// tests but must never be reported as working hardware support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverStage {
+    /// Exists only as a descriptor + design doc entry.
+    DesignOnly,
+    /// Probes/identifies hardware, does not operate it.
+    ProbeOnly,
+    /// Operates hardware in the prototype (QEMU-verified at most).
+    Prototype,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DriverDescriptor {
+    pub name: &'static str,
+    pub bus: Bus,
+    /// PCI match rules (empty for non-PCI buses).
+    pub pci_rules: &'static [MatchRule],
+    /// ACPI _HID or platform name (empty for PCI).
+    pub named_id: &'static str,
+    pub requires: Capabilities,
+    pub stage: DriverStage,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceDescriptor {
+    pub bus: Bus,
+    /// PCI identity when `bus == Bus::Pci`.
+    pub pci_id: Option<PciId>,
+    /// ACPI _HID or platform name otherwise.
+    pub named_id: &'static str,
+    /// Human label for logs, e.g. "0000:00:1f.2".
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingState {
+    Bound {
+        driver: usize,
+        score: u32,
+    },
+    /// A driver matched but policy denied its capabilities.
+    Denied {
+        driver: usize,
+        missing: Capabilities,
+    },
+    /// No driver matched.
+    Unmatched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryError {
+    Full,
+    DuplicateDriver(&'static str),
+}
+
+pub struct Registry<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> {
+    drivers: [Option<DriverDescriptor>; MAX_DRIVERS],
+    devices: [Option<DeviceDescriptor>; MAX_DEVICES],
+    driver_count: usize,
+    device_count: usize,
+}
+
+impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, MAX_DEVICES> {
+    pub const fn new() -> Self {
+        Registry {
+            drivers: [None; MAX_DRIVERS],
+            devices: [None; MAX_DEVICES],
+            driver_count: 0,
+            device_count: 0,
+        }
+    }
+
+    pub fn register_driver(&mut self, d: DriverDescriptor) -> Result<usize, RegistryError> {
+        if self
+            .drivers
+            .iter()
+            .flatten()
+            .any(|existing| existing.name == d.name)
+        {
+            return Err(RegistryError::DuplicateDriver(d.name));
+        }
+        if self.driver_count >= MAX_DRIVERS {
+            return Err(RegistryError::Full);
+        }
+        let idx = self.driver_count;
+        self.drivers[idx] = Some(d);
+        self.driver_count += 1;
+        Ok(idx)
+    }
+
+    pub fn register_device(&mut self, d: DeviceDescriptor) -> Result<usize, RegistryError> {
+        if self.device_count >= MAX_DEVICES {
+            return Err(RegistryError::Full);
+        }
+        let idx = self.device_count;
+        self.devices[idx] = Some(d);
+        self.device_count += 1;
+        Ok(idx)
+    }
+
+    pub fn driver_count(&self) -> usize {
+        self.driver_count
+    }
+    pub fn device_count(&self) -> usize {
+        self.device_count
+    }
+    pub fn driver(&self, idx: usize) -> Option<&DriverDescriptor> {
+        self.drivers.get(idx).and_then(|d| d.as_ref())
+    }
+
+    fn match_score(driver: &DriverDescriptor, device: &DeviceDescriptor) -> Option<u32> {
+        if driver.bus != device.bus {
+            return None;
+        }
+        match device.bus {
+            Bus::Pci => {
+                let id = device.pci_id?;
+                driver.pci_rules.iter().filter_map(|r| r.score(&id)).max()
+            }
+            Bus::Acpi | Bus::Platform => {
+                if !driver.named_id.is_empty() && driver.named_id == device.named_id {
+                    Some(50)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Decide the binding for one device under a capability policy.
+    /// `granted` is the set of capabilities policy allows *any*
+    /// driver to hold right now (e.g. DMA withheld until the IOMMU
+    /// is configured).
+    pub fn bind(&self, device_idx: usize, granted: Capabilities) -> BindingState {
+        let device = match self.devices.get(device_idx).and_then(|d| d.as_ref()) {
+            Some(d) => d,
+            None => return BindingState::Unmatched,
+        };
+        let mut best: Option<(usize, u32)> = None;
+        for (i, driver) in self.drivers.iter().enumerate() {
+            let driver = match driver {
+                Some(d) => d,
+                None => continue,
+            };
+            if let Some(score) = Self::match_score(driver, device) {
+                if best.map_or(true, |(_, s)| score > s) {
+                    best = Some((i, score));
+                }
+            }
+        }
+        match best {
+            None => BindingState::Unmatched,
+            Some((i, score)) => {
+                let driver = self.drivers[i].unwrap();
+                if granted.contains(driver.requires) {
+                    BindingState::Bound { driver: i, score }
+                } else {
+                    BindingState::Denied {
+                        driver: i,
+                        missing: Capabilities(driver.requires.0 & !granted.0),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Default
+    for Registry<MAX_DRIVERS, MAX_DEVICES>
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The prototype's built-in driver descriptors: two that actually
+/// operate hardware today (serial + GOP, both in the boot crate) and
+/// the roadmap drivers as design-only entries so matching/policy
+/// behavior is exercised against the real intended set.
+/// Keep in sync with docs/DRIVERS.md status table.
+pub mod builtin {
+    use super::*;
+    use crate::pci::MatchRule;
+
+    pub const SERIAL_16550: DriverDescriptor = DriverDescriptor {
+        name: "serial-16550",
+        bus: Bus::Platform,
+        pci_rules: &[],
+        named_id: "COM1",
+        requires: Capabilities::PORT_IO,
+        stage: DriverStage::Prototype,
+    };
+
+    pub const GOP_FRAMEBUFFER: DriverDescriptor = DriverDescriptor {
+        name: "gop-framebuffer",
+        bus: Bus::Platform,
+        pci_rules: &[],
+        named_id: "GOP",
+        requires: Capabilities::MMIO,
+        stage: DriverStage::Prototype,
+    };
+
+    static NVME_RULES: &[MatchRule] = &[MatchRule::class(0x01, 0x08, 0x02)];
+    pub const NVME: DriverDescriptor = DriverDescriptor {
+        name: "nvme",
+        bus: Bus::Pci,
+        pci_rules: NVME_RULES,
+        named_id: "",
+        requires: Capabilities::MMIO
+            .union(Capabilities::IRQ)
+            .union(Capabilities::DMA),
+        stage: DriverStage::DesignOnly,
+    };
+
+    static XHCI_RULES: &[MatchRule] = &[MatchRule::class(0x0C, 0x03, 0x30)];
+    pub const XHCI: DriverDescriptor = DriverDescriptor {
+        name: "xhci",
+        bus: Bus::Pci,
+        pci_rules: XHCI_RULES,
+        named_id: "",
+        requires: Capabilities::MMIO
+            .union(Capabilities::IRQ)
+            .union(Capabilities::DMA),
+        stage: DriverStage::DesignOnly,
+    };
+
+    static VIRTIO_NET_RULES: &[MatchRule] = &[MatchRule::exact(0x1AF4, 0x1000)];
+    pub const VIRTIO_NET: DriverDescriptor = DriverDescriptor {
+        name: "virtio-net",
+        bus: Bus::Pci,
+        pci_rules: VIRTIO_NET_RULES,
+        named_id: "",
+        requires: Capabilities::MMIO
+            .union(Capabilities::IRQ)
+            .union(Capabilities::DMA),
+        stage: DriverStage::DesignOnly,
+    };
+
+    pub const PS2_KEYBOARD: DriverDescriptor = DriverDescriptor {
+        name: "ps2-keyboard",
+        bus: Bus::Platform,
+        pci_rules: &[],
+        named_id: "PS2KBD",
+        requires: Capabilities::PORT_IO.union(Capabilities::IRQ),
+        stage: DriverStage::DesignOnly,
+    };
+
+    pub const ALL: &[DriverDescriptor] = &[
+        SERIAL_16550,
+        GOP_FRAMEBUFFER,
+        NVME,
+        XHCI,
+        VIRTIO_NET,
+        PS2_KEYBOARD,
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry_with_builtins() -> Registry<16, 16> {
+        let mut r = Registry::new();
+        for d in builtin::ALL {
+            r.register_driver(*d).unwrap();
+        }
+        r
+    }
+
+    fn pci_device(d0: u32, d8: u32, label: &'static str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: PciId::from_config_dwords(d0, d8),
+            named_id: "",
+            label,
+        }
+    }
+
+    #[test]
+    fn binds_platform_serial() {
+        let mut r = registry_with_builtins();
+        let dev = r
+            .register_device(DeviceDescriptor {
+                bus: Bus::Platform,
+                pci_id: None,
+                named_id: "COM1",
+                label: "com1",
+            })
+            .unwrap();
+        match r.bind(dev, Capabilities::PORT_IO) {
+            BindingState::Bound { driver, .. } => {
+                assert_eq!(r.driver(driver).unwrap().name, "serial-16550")
+            }
+            other => panic!("expected Bound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dma_driver_denied_until_iommu_policy_grants_dma() {
+        let mut r = registry_with_builtins();
+        // Samsung NVMe: class 01/08 prog-if 02.
+        let dev = r
+            .register_device(pci_device(0xA804_144D, 0x0108_0200, "nvme0"))
+            .unwrap();
+        // Policy before IOMMU bring-up: MMIO+IRQ only.
+        let early = Capabilities::MMIO.union(Capabilities::IRQ);
+        match r.bind(dev, early) {
+            BindingState::Denied { driver, missing } => {
+                assert_eq!(r.driver(driver).unwrap().name, "nvme");
+                assert_eq!(missing, Capabilities::DMA);
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        // After IOMMU policy grants DMA, the same device binds.
+        let full = early.union(Capabilities::DMA);
+        assert!(matches!(r.bind(dev, full), BindingState::Bound { .. }));
+    }
+
+    #[test]
+    fn unmatched_device_stays_unmatched() {
+        let mut r = registry_with_builtins();
+        // Audio device: no driver in the set claims class 04.
+        let dev = r
+            .register_device(pci_device(0x2668_8086, 0x0403_0000, "audio"))
+            .unwrap();
+        assert_eq!(
+            r.bind(dev, Capabilities(0xFFFF_FFFF)),
+            BindingState::Unmatched
+        );
+    }
+
+    #[test]
+    fn duplicate_driver_rejected() {
+        let mut r = registry_with_builtins();
+        assert_eq!(
+            r.register_driver(builtin::SERIAL_16550),
+            Err(RegistryError::DuplicateDriver("serial-16550"))
+        );
+    }
+}

@@ -1,0 +1,27 @@
+# Isolated research workspace: Crabby kernel prototype.
+#
+# This is its OWN Cargo workspace (note the [workspace] table below),
+# quarantined from the shipped CrabbyFiles workspace the same way
+# crates/tls-rustls is: the root Cargo.toml lists research/kernel in
+# `exclude`, no shipped crate depends on anything here, and nothing
+# here is built by the default `cargo build` / CI of the app.
+#
+# Zero external dependencies, deliberately: the shipped product's
+# dependency policy (pure-Rust audited crates only, justification +
+# pin + cargo-audit per dep) applies a fortiori to ring-0 code.
+# The UEFI bindings in crabby-boot-uefi are hand-written raw structs
+# for exactly this reason; see README.md "Dependency decision".
+[workspace]
+resolver = "2"
+members = [
+    "crates/crabby-kernel-core",
+    "crates/crabby-boot-uefi",
+]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+# UEFI images are PE/COFF; stripping is fine and keeps the .efi small.
+strip = true

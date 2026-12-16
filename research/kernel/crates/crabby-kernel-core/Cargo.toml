@@ -1,0 +1,10 @@
+[package]
+name = "crabby-kernel-core"
+version = "0.1.0"
+edition = "2021"
+description = "Host-testable no_std core logic for the Crabby kernel research prototype (boot info, memory map, framebuffer console, PCI/ACPI decode, driver registry model)"
+license = "MIT"
+publish = false
+
+[dependencies]
+# None. See ../../Cargo.toml.
