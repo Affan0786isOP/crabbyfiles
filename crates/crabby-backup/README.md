@@ -47,6 +47,17 @@ temp directories:
   subset restore by exact paths or source prefixes with a
   bytes/overwrite/conflict estimate and unmatched-selection
   reporting, classified by the same `plan_restore` safety rules.
+- **Scheduling decisions + GFS retention** (`src/planning.rs`) —
+  `assess_job`/`assess_jobs` classify each job Disabled / Manual /
+  NeverRun / Due / Overdue / NotDue from its schedule and last
+  *successful* run in the history log, counting missed occurrences
+  (capped) with a grace window and a catch-up policy (run once vs
+  skip missed; replaying each missed snapshot is deliberately not
+  offered). `plan_gfs_retention` thins snapshots by
+  daily/weekly/monthly buckets plus keep-last, with a reason per
+  kept snapshot; the newest and future-dated snapshots are never
+  pruned. Pure planning only — still no daemon, and pruning still
+  goes through the existing apply step.
 - **History log** — append-only `history.log` per job (backup /
   failed / verified / restored / pruned).
 - **Retention pruning** — pure decision function plus an apply step
