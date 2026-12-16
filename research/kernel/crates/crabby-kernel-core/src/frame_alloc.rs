@@ -1,0 +1,768 @@
+//! Buddy physical-frame allocator with explicit memory reclaim.
+//!
+//! The bump allocator in [`crate::memmap`] is enough to get page
+//! tables and stacks built, but it can never give a frame back, and
+//! it cannot promise a physically contiguous, naturally aligned run
+//! (the boot crate currently fakes contiguity by allocating frames
+//! one at a time and checking they happen to be adjacent). This
+//! module is the allocator that replaces it once wired into the boot
+//! path: a classic binary buddy allocator over one power-of-two span
+//! of 4 KiB frames.
+//!
+//! Design constraints, matching the rest of this crate:
+//!
+//! * `no_std`, allocation-free, `forbid(unsafe_code)`. The buddy tree
+//!   metadata (2 bits per tree node) lives in caller-provided storage
+//!   (`&mut [u64]`), because at the point a kernel needs a frame
+//!   allocator it cannot allocate its own metadata, and writing free
+//!   lists into the frames themselves would need raw pointers. The
+//!   caller decides where the storage lives (a static array in BSS is
+//!   the expected early-boot answer).
+//! * Host-testable: every operation is pure arithmetic over the
+//!   metadata words, so the fragmentation/coalescing behaviour is
+//!   unit-tested on the host. Nothing here has been boot-tested yet;
+//!   the boot crate still uses the bump allocator. See
+//!   `../../docs/FRAME_ALLOC.md` for what is proven vs. not.
+//!
+//! Honest limitations of this slice:
+//!
+//! * **One span.** The allocator manages a single naturally aligned
+//!   power-of-two span carved from the largest suitable memory-map
+//!   region. RAM in other regions is not managed (the bump allocator
+//!   does walk every usable region, so wiring this in as a wholesale
+//!   replacement needs either a forest of spans or a span+holes
+//!   layout; that is follow-up work, not done here).
+//! * **No locking.** Single-CPU prototype; interrupt-context
+//!   allocation would need a lock or a per-CPU cache first.
+//! * **Metadata cost** is 2 bits per tree node, i.e. roughly 4 bits
+//!   per managed frame (~0.012% of RAM): a 256 MiB span (order 16)
+//!   needs 32 KiB of storage, a 1 GiB span (order 18, the maximum)
+//!   needs 128 KiB.
+
+use crate::memmap::{align_up, MemoryKind, MemoryRegion, LOW_MEMORY_RESERVE_END, PAGE_SIZE};
+
+/// Largest buddy order: a block of `2^MAX_ORDER` frames = 1 GiB.
+/// Larger spans need a forest of allocators, not a bigger tree.
+pub const MAX_ORDER: u32 = 18;
+
+/// Number of `u64` storage words needed to manage a span of
+/// `2^order` frames. Returns 0 for `order > MAX_ORDER`.
+pub const fn storage_words(order: u32) -> usize {
+    if order > MAX_ORDER {
+        return 0;
+    }
+    // Nodes in a full binary tree of depth `order`: 2^(order+1) - 1.
+    // Two bits per node, 32 nodes per word.
+    let nodes = (1usize << (order + 1)) - 1;
+    nodes.div_ceil(32)
+}
+
+/// Which memory-map kinds the caller asserts are safe to reclaim.
+///
+/// Reclaiming is a *caller assertion*, not something this module can
+/// verify: `ReclaimableAfterBoot` regions (Loader/BootServices
+/// code+data) are only safe once `ExitBootServices` has succeeded
+/// **and** everything the kernel still needs (its own image, the
+/// memory-map buffer, boot info) has been copied out of them;
+/// `AcpiReclaimable` regions are only safe once ACPI tables have
+/// been parsed and copied. Getting that ordering wrong corrupts the
+/// kernel image, so both default to off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReclaimPolicy {
+    pub reclaim_after_boot: bool,
+    pub reclaim_acpi: bool,
+}
+
+impl ReclaimPolicy {
+    fn includes(&self, kind: MemoryKind) -> bool {
+        match kind {
+            MemoryKind::Usable => true,
+            MemoryKind::ReclaimableAfterBoot => self.reclaim_after_boot,
+            MemoryKind::AcpiReclaimable => self.reclaim_acpi,
+            MemoryKind::ReservedRuntime | MemoryKind::Mmio | MemoryKind::Reserved => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuddyError {
+    /// Order above [`MAX_ORDER`].
+    OrderTooLarge { order: u32 },
+    /// Caller storage smaller than [`storage_words`] for the span.
+    StorageTooSmall { needed_words: usize },
+    /// Span base is not aligned to the span size, so block alignment
+    /// guarantees (e.g. for DMA) would not hold.
+    BaseMisaligned { base: u64 },
+    /// No region can hold an aligned span of at least one frame.
+    NoSuitableRegion,
+    /// `reserve_range` overlapped a live allocation.
+    ReserveOverlapsAllocation { start: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreeError {
+    /// Address is not 4 KiB aligned, or not aligned to the block
+    /// size implied by `order`.
+    Misaligned { addr: u64 },
+    /// Address (or the whole block) lies outside the managed span.
+    OutOfSpan { addr: u64 },
+    /// The block is not currently allocated as one block of this
+    /// order: double free, freeing a sub-block of a larger
+    /// allocation, freeing reserved frames, or freeing memory that
+    /// was never allocated. All are caller bugs; none mutate state.
+    NotAllocated { addr: u64 },
+    /// Order above the span order.
+    OrderTooLarge { order: u32 },
+}
+
+// Node states, 2 bits each in the storage words.
+const FREE: u64 = 0;
+const SPLIT: u64 = 1;
+const ALLOCATED: u64 = 2;
+const RESERVED: u64 = 3;
+
+/// A buddy allocator over `[base, base + 2^order * PAGE_SIZE)`.
+#[derive(Debug)]
+pub struct BuddyFrameAllocator<'a> {
+    base: u64,
+    order: u32,
+    /// 2 bits per tree node, heap indexing: node 0 is the root,
+    /// children of `i` are `2i+1` and `2i+2`.
+    bits: &'a mut [u64],
+}
+
+impl<'a> BuddyFrameAllocator<'a> {
+    /// Create an allocator over an explicit span. `base` must be
+    /// aligned to the span size. All frames start free; use
+    /// [`Self::reserve_range`] to carve out holes (framebuffer,
+    /// kernel image, MMIO) before allocating.
+    pub fn new(storage: &'a mut [u64], base: u64, order: u32) -> Result<Self, BuddyError> {
+        if order > MAX_ORDER {
+            return Err(BuddyError::OrderTooLarge { order });
+        }
+        let needed = storage_words(order);
+        if storage.len() < needed {
+            return Err(BuddyError::StorageTooSmall {
+                needed_words: needed,
+            });
+        }
+        let span_bytes = PAGE_SIZE << order;
+        if !base.is_multiple_of(span_bytes) {
+            return Err(BuddyError::BaseMisaligned { base });
+        }
+        let bits = &mut storage[..needed];
+        bits.fill(0); // every node FREE
+        Ok(BuddyFrameAllocator { base, order, bits })
+    }
+
+    /// Carve the largest aligned span (up to `max_order`) out of the
+    /// sanitized memory map and reserve every part of that span the
+    /// map does not vouch for.
+    ///
+    /// The span is chosen inside a single included region (see
+    /// [`ReclaimPolicy`]); frames below
+    /// [`LOW_MEMORY_RESERVE_END`] are never included. Because the
+    /// span lies inside one included region, no hole-reservation
+    /// pass is needed for map coverage — but callers must still
+    /// [`Self::reserve_range`] anything *inside* that region the map
+    /// does not know about (e.g. a framebuffer the firmware placed
+    /// in conventional memory, or the kernel image if reclaiming
+    /// LoaderData).
+    ///
+    /// `regions` must already be sanitized
+    /// ([`crate::memmap::sanitize`]). The span order is also capped
+    /// by what `storage` can hold, so a caller can pass a fixed
+    /// static array and get the largest span that fits both the map
+    /// and the metadata budget.
+    pub fn from_regions(
+        storage: &'a mut [u64],
+        regions: &[MemoryRegion],
+        max_order: u32,
+        policy: ReclaimPolicy,
+    ) -> Result<Self, BuddyError> {
+        if max_order > MAX_ORDER {
+            return Err(BuddyError::OrderTooLarge { order: max_order });
+        }
+        if storage.is_empty() {
+            return Err(BuddyError::StorageTooSmall { needed_words: 1 });
+        }
+        let max_order = (0..=max_order)
+            .rev()
+            .find(|&o| storage_words(o) <= storage.len())
+            .unwrap_or(0);
+        // Largest order first; within an order, the lowest base, so
+        // the choice is deterministic for a given map.
+        for order in (0..=max_order).rev() {
+            let span_bytes = PAGE_SIZE << order;
+            let mut best: Option<u64> = None;
+            for r in regions.iter().filter(|r| policy.includes(r.kind)) {
+                let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), span_bytes);
+                if start
+                    .checked_add(span_bytes)
+                    .is_some_and(|end| end <= r.end())
+                {
+                    best = Some(best.map_or(start, |b| b.min(start)));
+                }
+            }
+            if let Some(base) = best {
+                return Self::new(storage, base, order);
+            }
+        }
+        Err(BuddyError::NoSuitableRegion)
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn order(&self) -> u32 {
+        self.order
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        1u64 << self.order
+    }
+
+    // --- tree helpers -------------------------------------------------
+
+    fn node_order(&self, node: usize) -> u32 {
+        // Level of `node` is floor(log2(node+1)); root is level 0.
+        let level = usize::BITS - 1 - (node + 1).leading_zeros();
+        self.order - level
+    }
+
+    fn node_offset_frames(&self, node: usize) -> u64 {
+        let level = usize::BITS - 1 - (node + 1).leading_zeros();
+        let index_in_level = (node + 1) - (1usize << level);
+        (index_in_level as u64) << self.node_order(node)
+    }
+
+    fn state(&self, node: usize) -> u64 {
+        (self.bits[node / 32] >> ((node % 32) * 2)) & 0b11
+    }
+
+    fn set_state(&mut self, node: usize, state: u64) {
+        let shift = (node % 32) * 2;
+        self.bits[node / 32] = (self.bits[node / 32] & !(0b11u64 << shift)) | (state << shift);
+    }
+
+    /// Node index for the block starting at frame offset `offset`
+    /// with the given order. Caller guarantees alignment/range.
+    fn node_at(&self, offset_frames: u64, order: u32) -> usize {
+        let level = self.order - order;
+        ((1usize << level) - 1) + (offset_frames >> order) as usize
+    }
+
+    // --- allocation ---------------------------------------------------
+
+    /// Allocate one block of `2^order` contiguous frames. The
+    /// returned physical address is aligned to the block size.
+    /// Returns `None` if no free block of that order exists
+    /// (exhaustion or fragmentation); a failed allocation does not
+    /// fragment the tree further.
+    pub fn allocate(&mut self, order: u32) -> Option<u64> {
+        if order > self.order {
+            return None;
+        }
+        // Read-only feasibility check first, so a doomed allocation
+        // does not split free blocks on its way down.
+        if !self.has_free_block(0, order) {
+            return None;
+        }
+        let node = self.alloc_from(0, order)?;
+        Some(self.base + self.node_offset_frames(node) * PAGE_SIZE)
+    }
+
+    /// Allocate at least `frames` contiguous frames (rounded up to a
+    /// power of two). Returns the base address and the order
+    /// actually allocated, which is what [`Self::free`] needs.
+    pub fn allocate_frames(&mut self, frames: u64) -> Option<(u64, u32)> {
+        if frames == 0 {
+            return None;
+        }
+        let order = frames.next_power_of_two().trailing_zeros();
+        self.allocate(order).map(|addr| (addr, order))
+    }
+
+    fn has_free_block(&self, node: usize, order: u32) -> bool {
+        match self.state(node) {
+            FREE => self.node_order(node) >= order,
+            SPLIT => {
+                self.node_order(node) > order
+                    && (self.has_free_block(2 * node + 1, order)
+                        || self.has_free_block(2 * node + 2, order))
+            }
+            _ => false,
+        }
+    }
+
+    fn alloc_from(&mut self, node: usize, order: u32) -> Option<usize> {
+        match self.state(node) {
+            FREE => {
+                if self.node_order(node) < order {
+                    None // free, but too small for this request
+                } else if self.node_order(node) == order {
+                    self.set_state(node, ALLOCATED);
+                    Some(node)
+                } else {
+                    // Split and take from the left (lowest address)
+                    // child first, keeping allocations deterministic.
+                    self.set_state(node, SPLIT);
+                    self.set_state(2 * node + 1, FREE);
+                    self.set_state(2 * node + 2, FREE);
+                    self.alloc_from(2 * node + 1, order)
+                        .or_else(|| self.alloc_from(2 * node + 2, order))
+                }
+            }
+            SPLIT => self
+                .alloc_from(2 * node + 1, order)
+                .or_else(|| self.alloc_from(2 * node + 2, order)),
+            _ => None,
+        }
+    }
+
+    /// Free a block previously returned by [`Self::allocate`] with
+    /// the same order. Coalesces with its buddy when the buddy is
+    /// entirely free. Invalid frees are errors and mutate nothing.
+    pub fn free(&mut self, addr: u64, order: u32) -> Result<(), FreeError> {
+        if order > self.order {
+            return Err(FreeError::OrderTooLarge { order });
+        }
+        let block_bytes = PAGE_SIZE << order;
+        if !addr.is_multiple_of(block_bytes) {
+            return Err(FreeError::Misaligned { addr });
+        }
+        let span_bytes = PAGE_SIZE << self.order;
+        if addr < self.base || addr - self.base >= span_bytes {
+            return Err(FreeError::OutOfSpan { addr });
+        }
+        let offset = (addr - self.base) / PAGE_SIZE;
+        let mut node = self.node_at(offset, order);
+        if self.state(node) != ALLOCATED {
+            return Err(FreeError::NotAllocated { addr });
+        }
+        self.set_state(node, FREE);
+        // Coalesce upward while the buddy is entirely free.
+        while node > 0 {
+            let parent = (node - 1) / 2;
+            let buddy = if node % 2 == 1 { node + 1 } else { node - 1 };
+            if self.state(buddy) != FREE {
+                break;
+            }
+            self.set_state(parent, FREE);
+            node = parent;
+        }
+        Ok(())
+    }
+
+    /// Mark `[start, start+len)` as never allocatable (framebuffer,
+    /// kernel image, MMIO hole inside the span). The range is
+    /// rounded outward to frame boundaries and clipped to the span;
+    /// ranges entirely outside the span are a no-op. Reserving over
+    /// a live allocation is an error and changes nothing.
+    pub fn reserve_range(&mut self, start: u64, len: u64) -> Result<(), BuddyError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let span_end = self.base + (PAGE_SIZE << self.order);
+        let lo = start.max(self.base);
+        let hi = start.saturating_add(len).min(span_end);
+        if lo >= hi {
+            return Ok(());
+        }
+        // Round outward to frames, relative to the span base (which
+        // is span-aligned, hence frame-aligned).
+        let first = (lo - self.base) / PAGE_SIZE;
+        let last_excl = (hi - self.base).div_ceil(PAGE_SIZE);
+        // Pre-check so an error leaves the tree untouched.
+        if self.range_has_allocation(0, first, last_excl) {
+            return Err(BuddyError::ReserveOverlapsAllocation { start: lo });
+        }
+        self.reserve_node(0, first, last_excl)
+    }
+
+    fn reserve_node(&mut self, node: usize, first: u64, last_excl: u64) -> Result<(), BuddyError> {
+        let node_first = self.node_offset_frames(node);
+        let node_last = node_first + (1u64 << self.node_order(node));
+        if last_excl <= node_first || first >= node_last {
+            return Ok(()); // no overlap
+        }
+        let state = self.state(node);
+        if state == ALLOCATED {
+            return Err(BuddyError::ReserveOverlapsAllocation {
+                start: self.base + node_first * PAGE_SIZE,
+            });
+        }
+        if first <= node_first && node_last <= last_excl {
+            // Fully covered: reserve the whole subtree in one mark.
+            // (Descendant states become stale but unreachable: every
+            // walk stops at a non-SPLIT node.)
+            if state == SPLIT && self.subtree_has_allocation(node) {
+                return Err(BuddyError::ReserveOverlapsAllocation {
+                    start: self.base + node_first * PAGE_SIZE,
+                });
+            }
+            self.set_state(node, RESERVED);
+            return Ok(());
+        }
+        // Partial overlap: must descend. A FREE node splits into two
+        // FREE children; a RESERVED node is already fully reserved.
+        match state {
+            RESERVED => Ok(()),
+            FREE | SPLIT => {
+                if state == FREE {
+                    self.set_state(2 * node + 1, FREE);
+                    self.set_state(2 * node + 2, FREE);
+                }
+                self.set_state(node, SPLIT);
+                self.reserve_node(2 * node + 1, first, last_excl)?;
+                self.reserve_node(2 * node + 2, first, last_excl)?;
+                // Propagate: both children reserved => reserved.
+                if self.state(2 * node + 1) == RESERVED && self.state(2 * node + 2) == RESERVED {
+                    self.set_state(node, RESERVED);
+                }
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn range_has_allocation(&self, node: usize, first: u64, last_excl: u64) -> bool {
+        let node_first = self.node_offset_frames(node);
+        let node_last = node_first + (1u64 << self.node_order(node));
+        if last_excl <= node_first || first >= node_last {
+            return false;
+        }
+        match self.state(node) {
+            ALLOCATED => true,
+            SPLIT => {
+                self.range_has_allocation(2 * node + 1, first, last_excl)
+                    || self.range_has_allocation(2 * node + 2, first, last_excl)
+            }
+            _ => false,
+        }
+    }
+
+    fn subtree_has_allocation(&self, node: usize) -> bool {
+        match self.state(node) {
+            ALLOCATED => true,
+            SPLIT => {
+                self.subtree_has_allocation(2 * node + 1)
+                    || self.subtree_has_allocation(2 * node + 2)
+            }
+            _ => false,
+        }
+    }
+
+    // --- accounting ---------------------------------------------------
+
+    fn count_frames(&self, node: usize, wanted: u64) -> u64 {
+        match self.state(node) {
+            SPLIT => {
+                self.count_frames(2 * node + 1, wanted) + self.count_frames(2 * node + 2, wanted)
+            }
+            s if s == wanted => 1u64 << self.node_order(node),
+            _ => 0,
+        }
+    }
+
+    pub fn free_frames(&self) -> u64 {
+        self.count_frames(0, FREE)
+    }
+
+    pub fn allocated_frames(&self) -> u64 {
+        self.count_frames(0, ALLOCATED)
+    }
+
+    pub fn reserved_frames(&self) -> u64 {
+        self.count_frames(0, RESERVED)
+    }
+
+    /// Largest order that could currently be allocated, if any.
+    /// This is the fragmentation gauge: free frames can be plentiful
+    /// while this is `Some(0)`.
+    pub fn largest_free_order(&self) -> Option<u32> {
+        (0..=self.order).rev().find(|&o| self.has_free_block(0, o))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memmap::sanitize;
+
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+
+    // Order-4 span: 16 frames at 0x10_0000 (span-aligned).
+    fn small() -> ([u64; 4], u64, u32) {
+        ([0; 4], 0x10_0000, 4)
+    }
+
+    #[test]
+    fn storage_sizing() {
+        assert_eq!(storage_words(0), 1); // 1 node
+        assert_eq!(storage_words(4), 1); // 31 nodes fit one word
+        assert_eq!(storage_words(5), 2); // 63 nodes
+        assert_eq!(storage_words(MAX_ORDER), 16_384); // 128 KiB
+        assert_eq!(storage_words(MAX_ORDER + 1), 0);
+    }
+
+    #[test]
+    fn new_rejects_bad_inputs() {
+        let mut tiny = [0u64; 1];
+        assert_eq!(
+            BuddyFrameAllocator::new(&mut tiny, 0x10_0000, MAX_ORDER + 1).err(),
+            Some(BuddyError::OrderTooLarge {
+                order: MAX_ORDER + 1
+            })
+        );
+        assert_eq!(
+            BuddyFrameAllocator::new(&mut tiny, 0x10_0000, 10).err(),
+            Some(BuddyError::StorageTooSmall {
+                needed_words: storage_words(10)
+            })
+        );
+        let mut buf = [0u64; 4];
+        // Span is 64 KiB; base must be 64 KiB aligned.
+        assert_eq!(
+            BuddyFrameAllocator::new(&mut buf, 0x10_1000, 4).err(),
+            Some(BuddyError::BaseMisaligned { base: 0x10_1000 })
+        );
+    }
+
+    #[test]
+    fn alloc_free_coalesce_roundtrip() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        assert_eq!(a.free_frames(), 16);
+        let x = a.allocate(2).unwrap(); // 4 frames
+        let y = a.allocate(2).unwrap();
+        assert_eq!(x, base);
+        assert_eq!(y, base + 4 * PAGE_SIZE);
+        assert_eq!(a.allocated_frames(), 8);
+        a.free(x, 2).unwrap();
+        // Freed block is reused before untouched space (lowest first).
+        assert_eq!(a.allocate(2), Some(x));
+        a.free(x, 2).unwrap();
+        a.free(y, 2).unwrap();
+        // Buddies coalesced all the way: whole span allocatable.
+        assert_eq!(a.largest_free_order(), Some(4));
+        assert_eq!(a.allocate(4), Some(base));
+        assert_eq!(a.allocate(0), None);
+        a.free(base, 4).unwrap();
+        assert_eq!(a.free_frames(), 16);
+    }
+
+    #[test]
+    fn block_alignment_guaranteed() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        let _ = a.allocate(0).unwrap(); // occupy frame 0
+        let big = a.allocate(3).unwrap(); // 8 frames = 32 KiB
+        assert_eq!(big % (8 * PAGE_SIZE), 0);
+        assert_eq!(big, base + 8 * PAGE_SIZE);
+    }
+
+    #[test]
+    fn fragmentation_blocks_large_alloc_until_coalesced() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        let mut frames = [0u64; 16];
+        for f in &mut frames {
+            *f = a.allocate(0).unwrap();
+        }
+        assert_eq!(a.allocate(0), None);
+        // Free every other frame: 8 free, but no adjacent pair.
+        for f in frames.iter().step_by(2) {
+            a.free(*f, 0).unwrap();
+        }
+        assert_eq!(a.free_frames(), 8);
+        assert_eq!(a.largest_free_order(), Some(0));
+        assert_eq!(a.allocate(1), None);
+        // The failed allocation must not have fragmented anything.
+        assert_eq!(a.free_frames(), 8);
+        assert_eq!(a.largest_free_order(), Some(0));
+        for f in frames.iter().skip(1).step_by(2) {
+            a.free(*f, 0).unwrap();
+        }
+        assert_eq!(a.allocate(4), Some(base));
+    }
+
+    #[test]
+    fn invalid_frees_are_errors_and_mutate_nothing() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        let x = a.allocate(2).unwrap();
+        // Sub-block of a larger allocation.
+        assert_eq!(a.free(x, 0), Err(FreeError::NotAllocated { addr: x }));
+        // Never allocated.
+        assert!(matches!(
+            a.free(base + 8 * PAGE_SIZE, 0),
+            Err(FreeError::NotAllocated { .. })
+        ));
+        // Misaligned for the order, and not frame-aligned at all.
+        assert!(matches!(
+            a.free(base + PAGE_SIZE, 2),
+            Err(FreeError::Misaligned { .. })
+        ));
+        assert!(matches!(
+            a.free(base + 1, 0),
+            Err(FreeError::Misaligned { .. })
+        ));
+        // Outside the span (aligned, so not Misaligned).
+        assert!(matches!(
+            a.free(base + 16 * PAGE_SIZE, 0),
+            Err(FreeError::OutOfSpan { .. })
+        ));
+        assert!(matches!(
+            a.free(base - PAGE_SIZE, 0),
+            Err(FreeError::OutOfSpan { .. })
+        ));
+        assert!(matches!(
+            a.free(x, order + 1),
+            Err(FreeError::OrderTooLarge { .. })
+        ));
+        // Real free, then double free.
+        a.free(x, 2).unwrap();
+        assert!(matches!(a.free(x, 2), Err(FreeError::NotAllocated { .. })));
+        assert_eq!(a.free_frames(), 16);
+    }
+
+    #[test]
+    fn reserve_range_carves_holes() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        // Reserve frames 4..6 (e.g. a framebuffer), unaligned len
+        // rounds outward to whole frames: 0x1800 bytes => 2 frames.
+        a.reserve_range(base + 4 * PAGE_SIZE, 0x1800).unwrap();
+        assert_eq!(a.reserved_frames(), 2);
+        assert_eq!(a.free_frames(), 14);
+        // Reserved frames are never handed out.
+        let mut got = [0u64; 14];
+        for g in &mut got {
+            *g = a.allocate(0).unwrap();
+            assert!(!(base + 4 * PAGE_SIZE..base + 6 * PAGE_SIZE).contains(g));
+        }
+        assert_eq!(a.allocate(0), None);
+        // Freeing a reserved frame is NotAllocated, not a free.
+        assert!(matches!(
+            a.free(base + 4 * PAGE_SIZE, 0),
+            Err(FreeError::NotAllocated { .. })
+        ));
+        // Reserving outside the span is a no-op; reserving over a
+        // live allocation is an error.
+        a.reserve_range(0, 0x10_0000).unwrap();
+        assert!(matches!(
+            a.reserve_range(got[0], PAGE_SIZE),
+            Err(BuddyError::ReserveOverlapsAllocation { .. })
+        ));
+    }
+
+    #[test]
+    fn allocate_frames_rounds_up() {
+        let (mut buf, base, order) = small();
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, order).unwrap();
+        assert_eq!(a.allocate_frames(0), None);
+        assert_eq!(a.allocate_frames(1), Some((base, 0)));
+        let (addr, o) = a.allocate_frames(3).unwrap();
+        assert_eq!(o, 2);
+        assert_eq!(addr, base + 4 * PAGE_SIZE);
+        a.free(addr, o).unwrap();
+        assert_eq!(a.allocate_frames(17), None); // exceeds span
+    }
+
+    #[test]
+    fn from_regions_picks_largest_aligned_span_above_low_memory() {
+        // 3 MiB usable starting at 0: low 1 MiB is off limits, the
+        // largest aligned span inside [1 MiB, 3 MiB) is 1 MiB at
+        // 1 MiB (order 8) — a 2 MiB span would need 2 MiB alignment
+        // and would end at 4 MiB.
+        let mut regions = [
+            region(0, 0x30_0000, MemoryKind::Usable),
+            region(0x30_0000, 0x10_0000, MemoryKind::ReservedRuntime),
+        ];
+        let n = sanitize(&mut regions).unwrap();
+        let mut buf = [0u64; 64];
+        let a = BuddyFrameAllocator::from_regions(
+            &mut buf,
+            &regions[..n],
+            MAX_ORDER,
+            ReclaimPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(a.base(), 0x10_0000);
+        assert_eq!(a.order(), 8);
+        assert_eq!(a.free_frames(), 256);
+    }
+
+    #[test]
+    fn reclaim_policy_is_opt_in() {
+        // Only reclaimable memory exists. Without the policy flags
+        // there is nothing to allocate from; with them, the span
+        // comes from the reclaimable region.
+        let mut regions = [
+            region(0x10_0000, 0x40_0000, MemoryKind::ReclaimableAfterBoot),
+            region(0x50_0000, 0x10_0000, MemoryKind::AcpiReclaimable),
+            region(0x60_0000, 0x10_0000, MemoryKind::Mmio),
+        ];
+        let n = sanitize(&mut regions).unwrap();
+        let mut buf = [0u64; 64];
+        assert_eq!(
+            BuddyFrameAllocator::from_regions(
+                &mut buf,
+                &regions[..n],
+                MAX_ORDER,
+                ReclaimPolicy::default()
+            )
+            .err(),
+            Some(BuddyError::NoSuitableRegion)
+        );
+        let policy = ReclaimPolicy {
+            reclaim_after_boot: true,
+            reclaim_acpi: false,
+        };
+        let a =
+            BuddyFrameAllocator::from_regions(&mut buf, &regions[..n], MAX_ORDER, policy).unwrap();
+        // The region is 4 MiB but starts at 1 MiB, so the largest
+        // naturally aligned span inside it is 2 MiB at 2 MiB: the
+        // alignment requirement is the price of block-alignment
+        // guarantees, and it wastes the unaligned head/tail.
+        assert_eq!(a.base(), 0x20_0000);
+        assert_eq!(a.order(), 9);
+    }
+
+    #[test]
+    fn from_regions_respects_max_order_and_storage() {
+        let mut regions = [region(0x10_0000, 0x400_0000, MemoryKind::Usable)];
+        let n = sanitize(&mut regions).unwrap();
+        let mut buf = [0u64; 64];
+        let a =
+            BuddyFrameAllocator::from_regions(&mut buf, &regions[..n], 6, ReclaimPolicy::default())
+                .unwrap();
+        assert_eq!(a.order(), 6);
+        // One word of storage caps the span at order 4 (31 nodes),
+        // however much RAM the map offers.
+        let mut tiny = [0u64; 1];
+        let a = BuddyFrameAllocator::from_regions(
+            &mut tiny,
+            &regions[..n],
+            10,
+            ReclaimPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(a.order(), 4);
+        // No storage at all is the only StorageTooSmall case here.
+        let mut none: [u64; 0] = [];
+        assert!(matches!(
+            BuddyFrameAllocator::from_regions(
+                &mut none,
+                &regions[..n],
+                10,
+                ReclaimPolicy::default()
+            ),
+            Err(BuddyError::StorageTooSmall { needed_words: 1 })
+        ));
+    }
+}
