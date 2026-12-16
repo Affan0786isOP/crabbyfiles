@@ -63,8 +63,8 @@ pub use encryption::{
 };
 pub mod compare;
 pub use compare::{
-    compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore,
-    RestoreEstimate, RestoreSelection, SnapshotDiff,
+    compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore, RestoreEstimate,
+    RestoreSelection, SnapshotDiff,
 };
 pub mod integrity;
 

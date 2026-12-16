@@ -34,11 +34,11 @@ pub use caldav::{
     parse_multistatus, plan_sync, CalDavRequest, LocalState, MultiStatus, RemoteResource,
     ResponseClass, ServerUrl, SyncAction,
 };
+pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
-pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use ics::{parse_ics, write_ics, IcsError, IcsImport};
 pub use model::{
     Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,

@@ -39,7 +39,9 @@ pub fn waveform_buckets(pcm: &[f32], buckets: usize) -> Vec<WaveBucket> {
     let mut out = Vec::with_capacity(buckets);
     for i in 0..buckets {
         let start = i * pcm.len() / buckets;
-        let end = ((i + 1) * pcm.len() / buckets).max(start + 1).min(pcm.len());
+        let end = ((i + 1) * pcm.len() / buckets)
+            .max(start + 1)
+            .min(pcm.len());
         let span = &pcm[start..end];
         let mut min = f32::INFINITY;
         let mut max = f32::NEG_INFINITY;
@@ -111,7 +113,11 @@ pub fn loudness(pcm: &[f32]) -> Loudness {
         peak_db: to_db(peak),
         rms,
         rms_db: to_db(rms),
-        crest_db: if rms > 0.0 { to_db(peak) - to_db(rms) } else { 0.0 },
+        crest_db: if rms > 0.0 {
+            to_db(peak) - to_db(rms)
+        } else {
+            0.0
+        },
         clipped_fraction: clipped as f32 / pcm.len() as f32,
     }
 }
@@ -292,7 +298,15 @@ pub fn spectrogram(
         let mut start = 0usize;
         while start + fft_size <= pcm.len() {
             let mags = fft_magnitudes(&pcm[start..start + fft_size]);
-            frames.push(log_bands(&mags, fft_size, sample_rate, min_hz, max_hz, bands, floor_db));
+            frames.push(log_bands(
+                &mags,
+                fft_size,
+                sample_rate,
+                min_hz,
+                max_hz,
+                bands,
+                floor_db,
+            ));
             start += hop;
             if max_frames > 0 && frames.len() >= max_frames {
                 break;
@@ -342,7 +356,9 @@ fn log_bands(
 /// structure. Labeled synthetic wherever it is displayed.
 pub fn synthetic_pcm(seconds: f32, sample_rate: u32) -> Vec<f32> {
     let total = (seconds.max(0.0) * sample_rate as f32) as usize;
-    let notes = [220.0f32, 261.63, 329.63, 440.0, 523.25, 659.25, 880.0, 659.25];
+    let notes = [
+        220.0f32, 261.63, 329.63, 440.0, 523.25, 659.25, 880.0, 659.25,
+    ];
     let mut out = Vec::with_capacity(total);
     let mut phase = 0.0f32;
     for i in 0..total {
@@ -350,7 +366,12 @@ pub fn synthetic_pcm(seconds: f32, sample_rate: u32) -> Vec<f32> {
         let note = notes[((t * 2.0) as usize) % notes.len()];
         phase += 2.0 * std::f32::consts::PI * note / sample_rate as f32;
         let env = 0.55 + 0.35 * (2.0 * std::f32::consts::PI * 0.5 * t).sin();
-        let s = env * (phase.sin() * 0.62 + (phase * 2.0).sin() * 0.2 + (phase * 3.0).sin() * 0.1 + (phase * 5.0).sin() * 0.05 + (phase * 8.0).sin() * 0.03);
+        let s = env
+            * (phase.sin() * 0.62
+                + (phase * 2.0).sin() * 0.2
+                + (phase * 3.0).sin() * 0.1
+                + (phase * 5.0).sin() * 0.05
+                + (phase * 8.0).sin() * 0.03);
         out.push(s.clamp(-1.0, 1.0));
     }
     out
@@ -420,7 +441,11 @@ mod tests {
         };
         let early = strongest(&spec.frames[1]);
         let late = strongest(spec.frames.last().unwrap());
-        assert!(spec.band_hz(early) < 1000.0, "early {}", spec.band_hz(early));
+        assert!(
+            spec.band_hz(early) < 1000.0,
+            "early {}",
+            spec.band_hz(early)
+        );
         assert!(spec.band_hz(late) > 2500.0, "late {}", spec.band_hz(late));
         assert!(spec.intensity(1, early) > 0.8);
         // Frame cap honored on long input.

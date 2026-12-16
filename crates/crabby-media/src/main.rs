@@ -24,9 +24,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_media::analysis::{
+    downmix, loudness, spectrogram, synthetic_pcm, waveform_buckets, Loudness, Spectrogram,
+    WaveBucket,
+};
 use crabby_media::demo::demo_library;
-use crabby_media::analysis::{downmix, loudness, spectrogram, synthetic_pcm, waveform_buckets, Loudness, Spectrogram, WaveBucket};
-use crabby_media::smart::{presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats};
+use crabby_media::smart::{
+    presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
+};
 use crabby_media::{
     format_duration, open_decoder, AudioOutput, Library, MediaKind, PlaybackState, Player,
     Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
@@ -391,7 +396,9 @@ impl App {
                 self.library.search(&query).into_iter().cloned().collect()
             }
         };
-        if self.query.is_empty() || !matches!(self.view, View::Playlists | View::Recent | View::Smart) {
+        if self.query.is_empty()
+            || !matches!(self.view, View::Playlists | View::Recent | View::Smart)
+        {
             return base;
         }
         let q = Query::text(self.query.clone());
@@ -1225,10 +1232,30 @@ fn draw_smart(
                 NAVY.with_alpha(10)
             },
         );
-        p.border(r, 12.0, if selected { 2.0 } else { 1.0 }, if selected { CRAB } else { line_c });
+        p.border(
+            r,
+            12.0,
+            if selected { 2.0 } else { 1.0 },
+            if selected { CRAB } else { line_c },
+        );
         let count = playlist.evaluate(&app.library, &stats, now).len();
-        text.draw_fit(p, &playlist.name, r.x() + 14.0, r.y() + 26.0, 15.0, r.width() - 70.0, ink);
-        text.draw_right(p, &count.to_string(), r.right() - 14.0, r.y() + 26.0, 16.0, CRAB);
+        text.draw_fit(
+            p,
+            &playlist.name,
+            r.x() + 14.0,
+            r.y() + 26.0,
+            15.0,
+            r.width() - 70.0,
+            ink,
+        );
+        text.draw_right(
+            p,
+            &count.to_string(),
+            r.right() - 14.0,
+            r.y() + 26.0,
+            16.0,
+            CRAB,
+        );
         // Rule summary, wrapped by hand into two fitted lines.
         let desc = playlist.describe();
         let (line1, line2) = match desc.char_indices().nth(36) {
@@ -1238,9 +1265,25 @@ fn draw_smart(
             }
             _ => (desc, String::new()),
         };
-        text.draw_fit(p, &line1, r.x() + 14.0, r.y() + 48.0, 11.5, r.width() - 28.0, muted);
+        text.draw_fit(
+            p,
+            &line1,
+            r.x() + 14.0,
+            r.y() + 48.0,
+            11.5,
+            r.width() - 28.0,
+            muted,
+        );
         if !line2.is_empty() {
-            text.draw_fit(p, &line2, r.x() + 14.0, r.y() + 64.0, 11.5, r.width() - 28.0, muted);
+            text.draw_fit(
+                p,
+                &line2,
+                r.x() + 14.0,
+                r.y() + 64.0,
+                11.5,
+                r.width() - 28.0,
+                muted,
+            );
         }
     }
 
@@ -1276,7 +1319,15 @@ fn draw_smart(
             current == Some(track.id),
         );
         icon_note(p, x + 10.0, ry + 15.0, 9.0, muted);
-        text.draw_fit(p, &track.title, x + 30.0, ry + 20.0, 13.5, main.width() * 0.36, ink);
+        text.draw_fit(
+            p,
+            &track.title,
+            x + 30.0,
+            ry + 20.0,
+            13.5,
+            main.width() * 0.36,
+            ink,
+        );
         text.draw_fit(
             p,
             track.display_artist(),
@@ -1293,25 +1344,64 @@ fn draw_smart(
             "never played".to_string()
         };
         text.draw_right(p, &meta, main.right() - 92.0, ry + 20.0, 12.0, muted);
-        text.draw_right(p, &track.duration_label(), main.right() - 24.0, ry + 20.0, 12.5, muted);
+        text.draw_right(
+            p,
+            &track.duration_label(),
+            main.right() - 24.0,
+            ry + 20.0,
+            12.5,
+            muted,
+        );
     }
     if visible.is_empty() {
-        text.draw(p, "No tracks match these rules yet.", x, list_top + 36.0, 13.0, muted);
+        text.draw(
+            p,
+            "No tracks match these rules yet.",
+            x,
+            list_top + 36.0,
+            13.0,
+            muted,
+        );
     }
 
     // Analysis strip: spectrogram + waveform + loudness.
-    let strip = Rect::new(x, main.bottom() - spec_h, main.width() - 48.0, spec_h - 12.0);
+    let strip = Rect::new(
+        x,
+        main.bottom() - spec_h,
+        main.width() - 48.0,
+        spec_h - 12.0,
+    );
     p.rounded_rect(strip, 12.0, Color::rgb(0x0d, 0x1f, 0x36));
     let title = format!("Spectrogram · {}", app.spec_label);
-    text.draw_fit(p, &title, strip.x() + 14.0, strip.y() + 22.0, 12.5, strip.width() - 240.0, Color::WHITE);
+    text.draw_fit(
+        p,
+        &title,
+        strip.x() + 14.0,
+        strip.y() + 22.0,
+        12.5,
+        strip.width() - 240.0,
+        Color::WHITE,
+    );
     if let Some(loud) = &app.spec_loud {
         let info = format!(
             "peak {:.1} dBFS · RMS {:.1} dBFS · crest {:.1} dB",
             loud.peak_db, loud.rms_db, loud.crest_db
         );
-        text.draw_right(p, &info, strip.right() - 14.0, strip.y() + 22.0, 11.5, Color::WHITE.with_alpha(200));
+        text.draw_right(
+            p,
+            &info,
+            strip.right() - 14.0,
+            strip.y() + 22.0,
+            11.5,
+            Color::WHITE.with_alpha(200),
+        );
     }
-    let plot = Rect::new(strip.x() + 14.0, strip.y() + 32.0, strip.width() - 28.0, strip.height() - 46.0);
+    let plot = Rect::new(
+        strip.x() + 14.0,
+        strip.y() + 32.0,
+        strip.width() - 28.0,
+        strip.height() - 46.0,
+    );
     if let Some(spec) = &app.spec {
         if !spec.frames.is_empty() {
             let cell_w = plot.width() / spec.frames.len() as f32;
@@ -1341,12 +1431,24 @@ fn draw_smart(
                 let top = mid - bucket.max.clamp(0.0, 1.0) * plot.height() * 0.42;
                 let bottom = mid - bucket.min.clamp(-1.0, 0.0) * plot.height() * 0.42;
                 p.fill_rect(
-                    Rect::new(plot.x() + i as f32 * bw, top, (bw * 0.7).max(1.0), (bottom - top).max(1.0)),
+                    Rect::new(
+                        plot.x() + i as f32 * bw,
+                        top,
+                        (bw * 0.7).max(1.0),
+                        (bottom - top).max(1.0),
+                    ),
                     Color::WHITE.with_alpha(95),
                 );
             }
         }
-        text.draw(p, "30 Hz", plot.x(), plot.bottom() + 12.0, 10.0, Color::WHITE.with_alpha(160));
+        text.draw(
+            p,
+            "30 Hz",
+            plot.x(),
+            plot.bottom() + 12.0,
+            10.0,
+            Color::WHITE.with_alpha(160),
+        );
         text.draw_right(
             p,
             &format!("{:.0} kHz", spec.max_hz / 1000.0),

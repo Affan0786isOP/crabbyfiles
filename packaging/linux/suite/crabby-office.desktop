@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Office
+GenericName=Office Suite
+Comment=Writer, Sheets and Slides office suite (early, demo data)
+Exec=crabby-office %F
+Icon=crabby-office
+Terminal=false
+Categories=Office;WordProcessor;Spreadsheet;Presentation;
+Keywords=crabby;office;writer;sheets;slides;documents;spreadsheet;presentation;
+StartupNotify=true

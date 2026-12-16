@@ -1501,14 +1501,16 @@ fn main() {
     platform::enable_dpi_awareness();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Crabby Text Editor
+        println!(
+            "Crabby Text Editor
 
 Usage: crabby-text-editor [FILE...]
 
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
 Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
-Ctrl+=/- font size. Outline + minimap: click to jump/scroll.");
+Ctrl+=/- font size. Outline + minimap: click to jump/scroll."
+        );
         return;
     }
     if args.iter().any(|a| a == "--version") {

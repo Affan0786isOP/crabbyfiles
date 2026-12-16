@@ -79,9 +79,7 @@ impl SnapshotDiff {
         for p in &self.deleted {
             map.entry(top(p)).or_default().2 += 1;
         }
-        map.into_iter()
-            .map(|(k, (a, c, d))| (k, a, c, d))
-            .collect()
+        map.into_iter().map(|(k, (a, c, d))| (k, a, c, d)).collect()
     }
 }
 
@@ -340,10 +338,8 @@ mod tests {
 
     #[test]
     fn selective_restore_writes_only_selection_and_reports_unmatched() {
-        let root = std::env::temp_dir().join(format!(
-            "crabby-backup-compare-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("crabby-backup-compare-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let snap = root.join("snapshot");
         let target = root.join("restore");

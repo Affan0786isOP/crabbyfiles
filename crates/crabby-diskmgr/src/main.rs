@@ -800,11 +800,13 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text,
     );
     let health_line = if let Some(d) = attention {
-        format!("read / write · health attention: {} ({})", d.name, d.health.label())
-    } else if with_signals > 0 {
         format!(
-            "read/write · signals on {with_signals} disks, no SMART"
+            "read / write · health attention: {} ({})",
+            d.name,
+            d.health.label()
         )
+    } else if with_signals > 0 {
+        format!("read/write · signals on {with_signals} disks, no SMART")
     } else {
         "read / write · health unknown; SMART/NVMe logs not read".to_string()
     };

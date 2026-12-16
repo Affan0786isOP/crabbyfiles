@@ -12,15 +12,30 @@ pub mod agent;
 pub mod resource;
 
 pub use resource::{
-    filter_disks, filter_net, group_by_name, human_rate, parse_diskstats, parse_net_dev,
+    filter_disks,
+    filter_net,
+    group_by_name,
+    human_rate,
+    parse_diskstats,
+    parse_net_dev,
     parse_pressure,
     // Aliased: this crate root already has `parse_proc_io` (Option
     // pair, per-process) and `Pressure` (per-resource PSI summary)
     // from the system-tools round; the resource module's versions
     // (full counters / single PSI file) keep distinct names.
-    parse_proc_io as parse_proc_io_counters, sample_resources, sort_disk_rates, sort_net_rates,
-    DiskRate, DiskStat, NetDev, NetRate, Pressure as ResourcePressure, ProcIo, ResourceSnapshot,
-    ResourceTracker, RingBuffer,
+    parse_proc_io as parse_proc_io_counters,
+    sample_resources,
+    sort_disk_rates,
+    sort_net_rates,
+    DiskRate,
+    DiskStat,
+    NetDev,
+    NetRate,
+    Pressure as ResourcePressure,
+    ProcIo,
+    ResourceSnapshot,
+    ResourceTracker,
+    RingBuffer,
 };
 
 pub use agent::{

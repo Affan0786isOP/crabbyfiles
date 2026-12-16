@@ -2464,18 +2464,52 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let card = Rect::new((w - 760.0) / 2.0, (h - 516.0) / 2.0, 760.0, 516.0);
-    p.shadow(card, 16.0, Point::new(0.0, 10.0), 24.0, Color::BLACK.with_alpha(120));
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
     p.rounded_rect(card, 16.0, t.dialog_surface());
     p.border(card, 16.0, 1.0, t.border);
     // Navy identity band, clipped to the card top.
     p.push_clip(Rect::new(card.x(), card.y(), card.width(), 78.0));
-    p.rounded_rect(Rect::new(card.x(), card.y(), card.width(), 96.0), 16.0, NAVY);
+    p.rounded_rect(
+        Rect::new(card.x(), card.y(), card.width(), 96.0),
+        16.0,
+        NAVY,
+    );
     p.pop_clip();
-    p.fill_rect(Rect::new(card.x(), card.y() + 78.0, card.width(), 3.0), BRAND);
+    p.fill_rect(
+        Rect::new(card.x(), card.y() + 78.0, card.width(), 3.0),
+        BRAND,
+    );
     crab_mark(p, card.x() + 40.0, card.y() + 38.0, 14.0);
-    text.draw_bold(p, "Smart folders & snooze", card.x() + 70.0, card.y() + 36.0, 20.0, NAVY_TEXT);
-    text.draw(p, "Local rules over this mailbox - nothing is sent anywhere", card.x() + 70.0, card.y() + 58.0, 12.5, NAVY_MUTED);
-    text.draw_right(p, "Esc to close", card.right() - 28.0, card.y() + 36.0, 12.0, NAVY_MUTED);
+    text.draw_bold(
+        p,
+        "Smart folders & snooze",
+        card.x() + 70.0,
+        card.y() + 36.0,
+        20.0,
+        NAVY_TEXT,
+    );
+    text.draw(
+        p,
+        "Local rules over this mailbox - nothing is sent anywhere",
+        card.x() + 70.0,
+        card.y() + 58.0,
+        12.5,
+        NAVY_MUTED,
+    );
+    text.draw_right(
+        p,
+        "Esc to close",
+        card.right() - 28.0,
+        card.y() + 36.0,
+        12.0,
+        NAVY_MUTED,
+    );
 
     // Left column: smart folders with live counts.
     let lx = card.x() + 28.0;
@@ -2485,17 +2519,52 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p.rounded_rect(row, 11.0, t.dialog_card());
         p.border(row, 11.0, 1.0, t.border);
         p.circle(Point::new(row.x() + 24.0, row.center().y), 5.0, BRAND);
-        text.draw_bold(p, &search.name, row.x() + 42.0, row.center().y - 2.0, 14.5, t.text);
+        text.draw_bold(
+            p,
+            &search.name,
+            row.x() + 42.0,
+            row.center().y - 2.0,
+            14.5,
+            t.text,
+        );
         let desc = text.fit(&format!("Matches: {}", search.describe()), 12.0, 220.0);
-        text.draw(p, &desc, row.x() + 42.0, row.center().y + 17.0, 12.0, t.text_muted);
+        text.draw(
+            p,
+            &desc,
+            row.x() + 42.0,
+            row.center().y + 17.0,
+            12.0,
+            t.text_muted,
+        );
         // Count pill.
         let count = search.count(&app.store).to_string();
         let pill = Rect::new(row.right() - 56.0, row.center().y - 14.0, 40.0, 28.0);
         p.rounded_rect(pill, 14.0, NAVY);
-        text.draw_center(p, &count, pill.center().x, pill.center().y + 5.0, 13.0, NAVY_TEXT);
+        text.draw_center(
+            p,
+            &count,
+            pill.center().x,
+            pill.center().y + 5.0,
+            13.0,
+            NAVY_TEXT,
+        );
     }
-    text.draw(p, "Saved searches are plain queries -", lx, card.y() + 126.0 + 3.0 * 62.0 + 18.0, 12.5, t.text_muted);
-    text.draw(p, "no hidden ranking, no server round-trip.", lx, card.y() + 126.0 + 3.0 * 62.0 + 38.0, 12.5, t.text_muted);
+    text.draw(
+        p,
+        "Saved searches are plain queries -",
+        lx,
+        card.y() + 126.0 + 3.0 * 62.0 + 18.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "no hidden ranking, no server round-trip.",
+        lx,
+        card.y() + 126.0 + 3.0 * 62.0 + 38.0,
+        12.5,
+        t.text_muted,
+    );
 
     // Right column: snooze presets + undo-send + templates.
     let rx = card.x() + 392.0;
@@ -2505,17 +2574,45 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         let row = Rect::new(rx, card.y() + 126.0 + i as f32 * 50.0, 340.0, 42.0);
         p.rounded_rect(row, 10.0, t.dialog_card());
         p.border(row, 10.0, 1.0, t.border);
-        text.draw_bold(p, preset.label(), row.x() + 16.0, row.center().y + 5.0, 13.5, t.text);
+        text.draw_bold(
+            p,
+            preset.label(),
+            row.x() + 16.0,
+            row.center().y + 5.0,
+            13.5,
+            t.text,
+        );
         let until = snooze_until(*preset, now, 0);
         let when = format_date_label(until, now);
-        text.draw_right(p, &when, row.right() - 16.0, row.center().y + 5.0, 12.5, t.text_muted);
+        text.draw_right(
+            p,
+            &when,
+            row.right() - 16.0,
+            row.center().y + 5.0,
+            12.5,
+            t.text_muted,
+        );
     }
     let undo_y = card.y() + 126.0 + 3.0 * 50.0 + 26.0;
     text.draw(p, "UNDO SEND", rx, undo_y, 11.0, BRAND);
     let undo = Rect::new(rx, undo_y + 14.0, 340.0, 58.0);
     p.rounded_rect(undo, 11.0, NAVY);
-    text.draw_bold(p, &format!("{} seconds to take it back", UNDO_SEND_WINDOW_SECS), undo.x() + 16.0, undo.y() + 24.0, 13.5, NAVY_TEXT);
-    text.draw(p, "Then it joins the Outbox queue for real.", undo.x() + 16.0, undo.y() + 44.0, 12.0, NAVY_MUTED);
+    text.draw_bold(
+        p,
+        &format!("{} seconds to take it back", UNDO_SEND_WINDOW_SECS),
+        undo.x() + 16.0,
+        undo.y() + 24.0,
+        13.5,
+        NAVY_TEXT,
+    );
+    text.draw(
+        p,
+        "Then it joins the Outbox queue for real.",
+        undo.x() + 16.0,
+        undo.y() + 44.0,
+        12.0,
+        NAVY_MUTED,
+    );
     let tpl_y = undo.bottom() + 26.0;
     text.draw(p, "REPLY TEMPLATES", rx, tpl_y, 11.0, BRAND);
     for (i, tpl) in ReplyTemplate::builtins().iter().enumerate() {
@@ -2523,7 +2620,14 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p.circle(Point::new(rx + 5.0, y - 4.0), 3.5, BRAND);
         text.draw(p, &tpl.name, rx + 18.0, y, 13.0, t.text);
     }
-    text.draw(p, "Signatures append once, with the -- separator.", lx, card.bottom() - 28.0, 12.5, t.text_muted);
+    text.draw(
+        p,
+        "Signatures append once, with the -- separator.",
+        lx,
+        card.bottom() - 28.0,
+        12.5,
+        t.text_muted,
+    );
 }
 
 fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {

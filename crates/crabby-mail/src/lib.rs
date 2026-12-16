@@ -3215,7 +3215,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                 a.render = Some(it.next().ok_or("--render needs a .png path")?);
             }
             "--view" => {
-                let v = it.next().ok_or("--view needs inbox|compose|account|smart")?;
+                let v = it
+                    .next()
+                    .ok_or("--view needs inbox|compose|account|smart")?;
                 a.view = match v.as_str() {
                     "inbox" => ViewChoice::Inbox,
                     "compose" => ViewChoice::Compose,

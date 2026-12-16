@@ -116,7 +116,10 @@ pub fn section_progress(rows: &[OutlineRow], page: usize) -> Option<(usize, usiz
     let row = active_row(rows, page)?;
     let start = row.page?;
     let end = row.end_page.unwrap_or(start);
-    Some((page.saturating_sub(start) + 1, end.saturating_sub(start) + 1))
+    Some((
+        page.saturating_sub(start) + 1,
+        end.saturating_sub(start) + 1,
+    ))
 }
 
 /// Start page of the next section after `page` (strictly greater),
@@ -198,7 +201,11 @@ pub fn group_hits_by_page(hits: &[SearchHit]) -> Vec<HitGroup> {
 /// cannot be located verbatim (whitespace-collapsed extraction),
 /// the whole snippet is `before` and the match segment is empty —
 /// never a fabricated highlight.
-pub fn highlight_segments(snippet: &str, query: &str, case_sensitive: bool) -> (String, String, String) {
+pub fn highlight_segments(
+    snippet: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> (String, String, String) {
     let query = query.trim();
     if query.is_empty() {
         return (snippet.to_string(), String::new(), String::new());
@@ -235,7 +242,12 @@ mod tests {
     use super::*;
     use crate::search::{find_all, SearchOptions};
 
-    fn item(title: &str, page: Option<usize>, depth: usize, children: Vec<OutlineItem>) -> OutlineItem {
+    fn item(
+        title: &str,
+        page: Option<usize>,
+        depth: usize,
+        children: Vec<OutlineItem>,
+    ) -> OutlineItem {
         OutlineItem {
             title: title.into(),
             page,
@@ -282,7 +294,11 @@ mod tests {
         assert_eq!(next_section_page(&rows, 0), Some(1));
         assert_eq!(next_section_page(&rows, 1), Some(4));
         assert_eq!(next_section_page(&rows, 9), None);
-        assert_eq!(prev_section_page(&rows, 5), Some(4), "mid-section: its start");
+        assert_eq!(
+            prev_section_page(&rows, 5),
+            Some(4),
+            "mid-section: its start"
+        );
         assert_eq!(prev_section_page(&rows, 4), Some(1), "at start: previous");
         assert_eq!(prev_section_page(&rows, 0), None);
         assert_eq!(search_outline(&rows, "setup").len(), 1);
@@ -313,9 +329,11 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].page, 0);
         assert_eq!(groups[1].hit_indices.len(), 2);
-        let (before, matched, after) =
-            highlight_segments("the Crabby suite", "crabby", false);
-        assert_eq!((before.as_str(), matched.as_str(), after.as_str()), ("the ", "Crabby", " suite"));
+        let (before, matched, after) = highlight_segments("the Crabby suite", "crabby", false);
+        assert_eq!(
+            (before.as_str(), matched.as_str(), after.as_str()),
+            ("the ", "Crabby", " suite")
+        );
         // No verbatim match: no fabricated highlight.
         let (before, matched, _) = highlight_segments("line one two", "one  two", false);
         assert_eq!(before, "line one two");
