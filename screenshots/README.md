@@ -384,6 +384,14 @@ Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regener
 
 ### login-light.png
 <img src="apps/login/login-light.png" width="720" alt="login-light.png">
+### viewer-exif-dark.png
+<img src="apps/image-viewer/viewer-exif-dark.png" width="720" alt="viewer-exif-dark.png">
+
+### viewer-exif-glass.png
+<img src="apps/image-viewer/viewer-exif-glass.png" width="720" alt="viewer-exif-glass.png">
+
+### viewer-exif-light.png
+<img src="apps/image-viewer/viewer-exif-light.png" width="720" alt="viewer-exif-light.png">
 
 ## apps/mail
 
@@ -630,6 +638,14 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 
 ### terminal-light.png
 <img src="apps/terminal/terminal-light.png" width="720" alt="terminal-light.png">
+### terminal-find-dark.png
+<img src="apps/terminal/terminal-find-dark.png" width="720" alt="terminal-find-dark.png">
+
+### terminal-find-glass.png
+<img src="apps/terminal/terminal-find-glass.png" width="720" alt="terminal-find-glass.png">
+
+### terminal-find-light.png
+<img src="apps/terminal/terminal-find-light.png" width="720" alt="terminal-find-light.png">
 
 ### terminal.png
 <img src="apps/terminal/terminal.png" width="720" alt="terminal.png">
@@ -646,6 +662,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### text-editor-light.png
 <img src="apps/text-editor/text-editor-light.png" width="720" alt="text-editor-light.png">
+
+### editor-goto-dark.png
+<img src="apps/text-editor/editor-goto-dark.png" width="720" alt="editor-goto-dark.png">
+
+### editor-goto-glass.png
+<img src="apps/text-editor/editor-goto-glass.png" width="720" alt="editor-goto-glass.png">
+
+### editor-goto-light.png
+<img src="apps/text-editor/editor-goto-light.png" width="720" alt="editor-goto-light.png">
 
 ### text-editor.png
 <img src="apps/text-editor/text-editor.png" width="720" alt="text-editor.png">

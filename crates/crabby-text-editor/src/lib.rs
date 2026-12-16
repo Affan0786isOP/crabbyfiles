@@ -1006,6 +1006,38 @@ impl Document {
         self.break_coalesce();
     }
 
+    /// Go to a 1-based `line` (and optional 1-based column in
+    /// chars), clamped to the document. Returns the (line, col)
+    /// actually landed on, 0-based. Clears the selection and
+    /// breaks undo coalescing, like any other jump.
+    pub fn goto_line_col(&mut self, line: usize, col: Option<usize>) -> (usize, usize) {
+        let line = line.saturating_sub(1).min(self.line_count() - 1);
+        let col = col.unwrap_or(1).saturating_sub(1);
+        let off = self.offset_of(line, col);
+        self.cursor = off;
+        self.anchor = off;
+        self.goal_col = None;
+        self.break_coalesce();
+        self.line_col(off)
+    }
+
+    /// Parse a Go-to-Line entry: `42`, `42:7`, `42,7` or `42 7`
+    /// (1-based line, optional column). `None` for anything else,
+    /// including 0 and overflowing numbers.
+    pub fn parse_goto(text: &str) -> Option<(usize, Option<usize>)> {
+        let text = text.trim();
+        let (line, col) = match text.split_once([':', ',', ' ']) {
+            Some((l, c)) => (l.trim(), Some(c.trim())),
+            None => (text, None),
+        };
+        let line: usize = line.parse().ok().filter(|n| *n >= 1)?;
+        let col = match col {
+            Some(c) if !c.is_empty() => Some(c.parse().ok().filter(|n| *n >= 1)?),
+            _ => None,
+        };
+        Some((line, col))
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
@@ -1599,6 +1631,26 @@ mod tests {
         e.anchor = e.cursor;
         e.delete_word_back();
         assert_eq!(e.text, "hello ");
+    }
+
+    #[test]
+    fn goto_line_col_clamps_and_parses() {
+        let mut d = doc("one\ntwo three\nfour");
+        assert_eq!(d.goto_line_col(2, Some(5)), (1, 4));
+        assert_eq!(&d.text[d.cursor..], "three\nfour");
+        assert!(!d.has_selection());
+        // Past-the-end line/column clamp instead of panicking.
+        assert_eq!(d.goto_line_col(999, Some(999)), (2, 4));
+        assert_eq!(d.goto_line_col(0, None), (0, 0));
+        assert_eq!(Document::parse_goto("42"), Some((42, None)));
+        assert_eq!(Document::parse_goto(" 42:7 "), Some((42, Some(7))));
+        assert_eq!(Document::parse_goto("42,7"), Some((42, Some(7))));
+        assert_eq!(Document::parse_goto("42 7"), Some((42, Some(7))));
+        assert_eq!(Document::parse_goto(""), None);
+        assert_eq!(Document::parse_goto("0"), None);
+        assert_eq!(Document::parse_goto("abc"), None);
+        assert_eq!(Document::parse_goto("1:0"), None);
+        assert_eq!(Document::parse_goto("99999999999999999999"), None);
     }
 
     #[test]
