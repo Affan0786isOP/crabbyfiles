@@ -16,7 +16,7 @@
 //! only calculator copy, clipboard copy, theme switching and
 //! clear-recents actually act today (see docs/SEARCH_OVERLAY.md).
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -338,6 +338,44 @@ fn search_icon(p: &mut Painter, c: Point, color: Color) {
     );
 }
 
+/// Result icon: suite apps get their shared per-app tile icon
+/// (same glyph+tint as the launcher), everything else keeps the
+/// category disc glyph.
+fn item_icon(
+    text: &Text,
+    p: &mut Painter,
+    item: &crabby_search::model::SearchItem,
+    c: Point,
+    size: f32,
+    pal: &Pal,
+    selected: bool,
+) {
+    if let Some(slug) = item.id.strip_prefix("apps:") {
+        if let Some(icon) = crabby_suite_ui::SUITE_ICONS.iter().find(|i| i.slug == slug) {
+            crabby_suite_ui::icons::draw_app_tile_icon(
+                text,
+                p,
+                icon.glyph,
+                None,
+                icon.tint(),
+                c,
+                size,
+            );
+            return;
+        }
+    }
+    p.circle(
+        c,
+        size / 2.0,
+        if selected {
+            CRAB.with_alpha(40)
+        } else {
+            pal.chip
+        },
+    );
+    category_icon(p, item.category, c, CRAB);
+}
+
 fn status_color(status: SourceStatus, pal: &Pal) -> Color {
     match status {
         SourceStatus::Live => pal.good,
@@ -609,16 +647,7 @@ fn draw_list(
             );
         }
         let disc = Point::new(x + 52.0, cy + 26.0);
-        p.circle(
-            disc,
-            17.0,
-            if selected {
-                CRAB.with_alpha(40)
-            } else {
-                pal.chip
-            },
-        );
-        category_icon(p, item.category, disc, CRAB);
+        item_icon(text, p, item, disc, 34.0, pal, selected);
         // Title with matched-letter highlighting.
         let title = text.fit(&item.title, 15.5, w - 300.0);
         draw_highlighted(
@@ -763,8 +792,7 @@ fn draw_preview(
     let item = &scored.item;
     // Header: icon disc + heading + chips.
     let disc = Point::new(x + 42.0, y + 44.0);
-    p.circle(disc, 24.0, pal.chip);
-    category_icon(p, item.category, disc, CRAB);
+    item_icon(text, p, item, disc, 48.0, pal, false);
     let heading = text.fit(&item.preview.heading, 19.0, w - 110.0);
     text.draw_bold(p, &heading, x + 80.0, y + 42.0, 19.0, pal.ink);
     text.draw(

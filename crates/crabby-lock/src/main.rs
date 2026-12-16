@@ -17,7 +17,7 @@
 //! are discarded at the input boundary; only entry length is
 //! tracked for the masked dots. See docs/LOCK_SCREEN.md.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

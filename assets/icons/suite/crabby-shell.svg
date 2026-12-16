@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Crabby Shell">
+<title>Crabby Shell</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<ellipse cx="32" cy="37" rx="13" ry="9" fill="#f06423" stroke="none"/><circle cx="14" cy="25" r="6" fill="#f06423" stroke="none"/><circle cx="50" cy="25" r="6" fill="#f06423" stroke="none"/><circle cx="27" cy="27" r="2.6" fill="#ffffff" stroke="none"/><circle cx="37" cy="27" r="2.6" fill="#ffffff" stroke="none"/><path d="M20 44l-7 6M26 46l-4 7M44 44l7 6M38 46l4 7"/></g>
+</svg>

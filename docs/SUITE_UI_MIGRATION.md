@@ -4,8 +4,12 @@
 window chrome and PNG encoder. It was extracted from the
 byte-identical `chrome.rs` (637 lines) and `png.rs` copies in
 Calculator, Clock, Clipboard and Paint, plus the PNG-only copies
-in Notes, Calendar and Browser. Those seven crates are migrated;
-this guide is for the rest. Pure Rust, no external dependencies,
+in Notes, Calendar and Browser. Those seven crates are migrated, and Recipe A is now complete:
+Launcher, Lock, Login, Notifications, Quick Settings, Search,
+Widgets and WM followed (Widgets' local `Hits::mark/clip_from`
+was ported into the shared chrome first). No crate carries its
+own `chrome.rs`/`png.rs` file any more. This guide remains for
+Recipes B and C. Pure Rust, no external dependencies,
 no emojis (icons are drawn vector shapes).
 
 ## What the crate provides
@@ -107,3 +111,10 @@ Migrate one app at a time and screenshot-diff all three themes:
   adopted by at least one app in the same change.
 - App-specific drawing (canvas, charts, message lists) stays in
   the app; suite-ui is chrome, not a widget framework.
+- App icons come from `crabby_suite_ui::icons` (`IconGlyph`,
+  `draw_app_tile_icon`, `SUITE_ICONS`): one distinct glyph+tint
+  per suite app, never an emoji. Generated SVGs for installers
+  and `.desktop` files live in `assets/icons/suite/`; regenerate
+  with `cargo run -p crabby-suite-ui --example gen-suite-icons`
+  after changing the catalog (a launcher test cross-checks the
+  catalog against the suite registry).

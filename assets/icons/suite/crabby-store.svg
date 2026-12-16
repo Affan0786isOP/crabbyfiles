@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Store">
+<title>Store</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M14 24l4-11h28l4 11a7 7 0 0 1-14 0 7 7 0 0 1-14 0 7 7 0 0 1-8-2z"/><path d="M17 34v17h30V34M26 51V40h12v11"/></g>
+</svg>

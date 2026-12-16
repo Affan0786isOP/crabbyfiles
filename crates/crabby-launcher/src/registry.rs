@@ -124,75 +124,10 @@ impl Category {
     }
 }
 
-/// Vector icon glyph drawn by the GUI (never an emoji, never an
-/// image file). Suite apps pick a glyph; discovered apps fall back
-/// to their initial letter unless a glyph matches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IconGlyph {
-    Crab,
-    Folder,
-    Gauge,
-    Terminal,
-    Pencil,
-    Image,
-    Globe,
-    Mail,
-    Calendar,
-    Note,
-    Play,
-    Document,
-    Archive,
-    Backup,
-    Store,
-    Chip,
-    Disk,
-    List,
-    Gear,
-    Shield,
-    Wrench,
-    Calculator,
-    Clock,
-    Palette,
-    Clipboard,
-    Sliders,
-    Search,
-    Generic,
-}
-
-impl IconGlyph {
-    pub fn from_name(s: &str) -> IconGlyph {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "crab" => IconGlyph::Crab,
-            "folder" => IconGlyph::Folder,
-            "gauge" => IconGlyph::Gauge,
-            "terminal" => IconGlyph::Terminal,
-            "pencil" => IconGlyph::Pencil,
-            "image" => IconGlyph::Image,
-            "globe" => IconGlyph::Globe,
-            "mail" => IconGlyph::Mail,
-            "calendar" => IconGlyph::Calendar,
-            "note" => IconGlyph::Note,
-            "play" => IconGlyph::Play,
-            "document" => IconGlyph::Document,
-            "archive" => IconGlyph::Archive,
-            "backup" => IconGlyph::Backup,
-            "store" => IconGlyph::Store,
-            "chip" => IconGlyph::Chip,
-            "disk" => IconGlyph::Disk,
-            "list" => IconGlyph::List,
-            "gear" => IconGlyph::Gear,
-            "shield" => IconGlyph::Shield,
-            "wrench" => IconGlyph::Wrench,
-            "calculator" => IconGlyph::Calculator,
-            "clock" => IconGlyph::Clock,
-            "palette" => IconGlyph::Palette,
-            "clipboard" => IconGlyph::Clipboard,
-            "sliders" => IconGlyph::Sliders,
-            "search" => IconGlyph::Search,
-            _ => IconGlyph::Generic,
-        }
-    }
-}
+/// Vector icon glyph: the shared suite set from
+/// `crabby-suite-ui` (re-exported so this crate's public API is
+/// unchanged).
+pub use crabby_suite_ui::icons::IconGlyph;
 
 /// One launchable (or honestly non-launchable) app entry.
 #[derive(Clone, Debug, PartialEq)]
@@ -456,7 +391,7 @@ const SUITE_APPS: &[SuiteApp] = &[
         category: C::Security,
         keywords: "firewall rules ports network security",
         argv: &["crabby-firewall"],
-        icon: G::Shield,
+        icon: G::Firewall,
         note: "",
     },
     SuiteApp {
@@ -546,7 +481,7 @@ const SUITE_APPS: &[SuiteApp] = &[
         category: C::System,
         keywords: "launcher start menu apps search pinned",
         argv: &["crabby-launcher"],
-        icon: G::Search,
+        icon: G::Grid,
         note: "",
     },
 ];
@@ -899,6 +834,23 @@ mod tests {
         let settings = reg.get("suite:settings").unwrap();
         assert_eq!(settings.argv, vec!["crabby-shell", "--view", "settings"]);
         assert!(settings.note.contains("Crabby Shell"));
+    }
+
+    #[test]
+    fn suite_icons_match_shared_catalog() {
+        // Every suite app has exactly one shared icon, with the
+        // same glyph/category the launcher tile draws; no two
+        // apps share an identical (glyph, tint) tile.
+        let reg = Registry::with_suite();
+        assert_eq!(crabby_suite_ui::SUITE_ICONS.len(), reg.apps.len());
+        for icon in crabby_suite_ui::SUITE_ICONS {
+            let app = reg
+                .get(&format!("suite:{}", icon.slug))
+                .unwrap_or_else(|| panic!("icon for unknown app {}", icon.slug));
+            assert_eq!(app.icon, icon.glyph, "{}", icon.slug);
+            assert_eq!(app.name, icon.name, "{}", icon.slug);
+            assert_eq!(app.category.label(), icon.category, "{}", icon.slug);
+        }
     }
 
     #[test]

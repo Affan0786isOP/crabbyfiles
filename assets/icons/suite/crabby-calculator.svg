@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Calculator">
+<title>Calculator</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#5d6b7a"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="18" y="10" width="28" height="44" rx="4"/><path d="M24 20h16"/><circle cx="25" cy="31" r="2" fill="#ffffff"/><circle cx="32" cy="31" r="2" fill="#ffffff"/><circle cx="39" cy="31" r="2" fill="#ffffff"/><circle cx="25" cy="40" r="2" fill="#ffffff"/><circle cx="32" cy="40" r="2" fill="#ffffff"/><circle cx="39" cy="40" r="2" fill="#ffffff"/></g>
+</svg>

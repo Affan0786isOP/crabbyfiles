@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Image Viewer">
+<title>Image Viewer</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#d14f7a"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="12" y="16" width="40" height="32" rx="4"/><circle cx="23" cy="26" r="3.5"/><path d="M14 44l12-11 8 7 6-5 10 9"/></g>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Paint">
+<title>Paint</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#d14f7a"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<circle cx="32" cy="32" r="19"/><circle cx="24" cy="25" r="3" fill="#ffffff"/><circle cx="38" cy="23" r="3" fill="#ffffff"/><circle cx="22" cy="38" r="3" fill="#ffffff"/><circle cx="40" cy="40" r="4"/></g>
+</svg>

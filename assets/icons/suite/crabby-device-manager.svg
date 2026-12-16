@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Device Manager">
+<title>Device Manager</title>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="#3d5a80"/>
+<g fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+<rect x="20" y="20" width="24" height="24" rx="3"/><rect x="28" y="28" width="8" height="8"/><path d="M26 20v-7M38 20v-7M26 51v-7M38 51v-7M20 26h-7M20 38h-7M51 26h-7M51 38h-7"/></g>
+</svg>

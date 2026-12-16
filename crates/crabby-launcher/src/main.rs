@@ -17,7 +17,7 @@
 //! spawns argv directly, never through a shell; in demo mode
 //! launches are dry runs and say so.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,7 +26,9 @@ use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_launcher::discover::{
     demo_discovered_fixtures, discover_desktop_apps, discover_start_menu_apps,
 };
-use crabby_launcher::launch::{execute, plan_for};
+use crabby_launcher::launch::{
+    execute, live_process_names, plan_for, running_ids_from_process_names,
+};
 use crabby_launcher::persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
 use crabby_launcher::registry::{AppEntry, AppSource, Category, IconGlyph, Registry};
 use crabby_launcher::{encode_png_argb, now_unix};
@@ -88,6 +90,10 @@ struct App {
     /// App ids in on-screen order from the last draw, for
     /// arrow-key navigation.
     visible: Vec<String>,
+    /// App ids believed running: probed from live processes at
+    /// startup (Linux /proc; other platforms start empty) plus
+    /// everything launched from this session.
+    running: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -125,6 +131,16 @@ impl App {
             registry.add_discovered(menu);
             discovered_note = format!("{dn} .desktop + {mn} Start Menu discovered");
         }
+        let running = if demo {
+            // Seeded so screenshot QA shows the running dot;
+            // demo status text already labels all data as demo.
+            ["suite:files", "suite:terminal", "suite:browser"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            running_ids_from_process_names(registry.apps.iter(), &live_process_names())
+        };
         let mut app = Self {
             kind,
             style,
@@ -140,6 +156,7 @@ impl App {
             store_path,
             discovered_note,
             visible: Vec::new(),
+            running,
         };
         if demo {
             app.status =
@@ -258,6 +275,22 @@ impl App {
             self.menu_open = true;
             return;
         }
+        if let Some(app_id) = id.strip_prefix("pin:") {
+            self.selected = Some(app_id.to_string());
+            let pinned = self.registry.toggle_pin(app_id);
+            let name = self
+                .registry
+                .get(app_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            self.status = if pinned {
+                format!("Pinned {name} to Start.")
+            } else {
+                format!("Unpinned {name} from Start.")
+            };
+            self.persist();
+            return;
+        }
         if let Some(app_id) = id.strip_prefix("app:") {
             self.selected = Some(app_id.to_string());
             return;
@@ -299,6 +332,7 @@ impl App {
         match plan_for(&app, &[]) {
             Ok(plan) => {
                 if self.demo {
+                    self.running.insert(app_id.clone());
                     self.registry.record_launch(&app_id, self.now());
                     self.status = format!(
                         "Demo dry run: would launch {} (argv, no shell).",
@@ -307,6 +341,7 @@ impl App {
                 } else {
                     match execute(&plan) {
                         Ok(outcome) => {
+                            self.running.insert(app_id.clone());
                             self.registry.record_launch(&app_id, self.now());
                             self.status = format!(
                                 "Launched {}: {} (pid {}).",
@@ -342,537 +377,66 @@ impl App {
     }
 }
 
-// ---------- icons (drawn vector glyphs, never emojis) ----------
+// ---------- icons (shared suite-ui glyphs, never emojis) ----------
 
-fn category_color(cat: Category) -> Color {
-    chrome::hex(match cat {
-        Category::Productivity => 0x2e6fb8,
-        Category::Internet => 0x1f9d8a,
-        Category::Media => 0x8a4fb8,
-        Category::Graphics => 0xd14f7a,
-        Category::Files => 0xe8a33d,
-        Category::System => 0x3d5a80,
-        Category::Security => 0x1f7a4d,
-        Category::Utilities => 0x5d6b7a,
-        Category::Development => 0x243b53,
-        Category::Other => 0x7d90a6,
-    })
-}
-
-/// Draw one glyph centered at `c`, half-size `s`, in `color`.
-fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Color) {
-    let (x, y) = (c.x, c.y);
-    let w = (s * 0.16).max(1.6);
-    match glyph {
-        IconGlyph::Crab => chrome::crab_mark(p, c, s * 0.92, color),
-        IconGlyph::Folder => {
-            p.rounded_rect(
-                Rect::new(x - s, y - s * 0.55, s * 2.0, s * 1.35),
-                s * 0.22,
-                color,
-            );
-            p.rounded_rect(
-                Rect::new(x - s, y - s * 0.85, s * 0.95, s * 0.45),
-                s * 0.18,
-                color,
-            );
-        }
-        IconGlyph::Gauge => {
-            p.circle_border(c, s * 0.9, w, color);
-            p.line(c, Point::new(x + s * 0.55, y - s * 0.55), w, color);
-            p.circle(c, s * 0.16, color);
-        }
-        IconGlyph::Terminal => {
-            p.rounded_rect(
-                Rect::new(x - s, y - s * 0.8, s * 2.0, s * 1.6),
-                s * 0.2,
-                color,
-            );
-            let ink = chrome::hex(0x10243e);
-            p.line(
-                Point::new(x - s * 0.6, y - s * 0.35),
-                Point::new(x - s * 0.15, y),
-                w,
-                ink,
-            );
-            p.line(
-                Point::new(x - s * 0.15, y),
-                Point::new(x - s * 0.6, y + s * 0.35),
-                w,
-                ink,
-            );
-            p.line(
-                Point::new(x + s * 0.05, y + s * 0.42),
-                Point::new(x + s * 0.62, y + s * 0.42),
-                w,
-                ink,
-            );
-        }
-        IconGlyph::Pencil => {
-            p.line(
-                Point::new(x - s * 0.7, y + s * 0.7),
-                Point::new(x + s * 0.55, y - s * 0.55),
-                s * 0.42,
-                color,
-            );
-            p.circle(Point::new(x + s * 0.72, y - s * 0.72), s * 0.24, color);
-            p.line(
-                Point::new(x - s * 0.85, y + s * 0.9),
-                Point::new(x - s * 0.1, y + s * 0.9),
-                w,
-                color,
-            );
-        }
-        IconGlyph::Image => {
-            p.border(
-                Rect::new(x - s, y - s * 0.8, s * 2.0, s * 1.6),
-                s * 0.15,
-                w,
-                color,
-            );
-            p.circle(Point::new(x - s * 0.45, y - s * 0.3), s * 0.22, color);
-            p.line(
-                Point::new(x - s * 0.85, y + s * 0.65),
-                Point::new(x - s * 0.1, y - s * 0.05),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.1, y - s * 0.05),
-                Point::new(x + s * 0.45, y + s * 0.45),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s * 0.45, y + s * 0.45),
-                Point::new(x + s * 0.85, y + s * 0.65),
-                w,
-                color,
-            );
-        }
-        IconGlyph::Globe => {
-            p.circle_border(c, s * 0.92, w, color);
-            p.line(
-                Point::new(x - s * 0.92, y),
-                Point::new(x + s * 0.92, y),
-                w * 0.8,
-                color,
-            );
-            p.circle_border(c, s * 0.45, w * 0.8, color);
-        }
-        IconGlyph::Mail => {
-            p.border(
-                Rect::new(x - s, y - s * 0.7, s * 2.0, s * 1.4),
-                s * 0.15,
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s, y - s * 0.7),
-                Point::new(x, y + s * 0.15),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s, y - s * 0.7),
-                Point::new(x, y + s * 0.15),
-                w,
-                color,
-            );
-        }
-        IconGlyph::Calendar => {
-            p.border(
-                Rect::new(x - s * 0.9, y - s * 0.75, s * 1.8, s * 1.65),
-                s * 0.15,
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.9, y - s * 0.3),
-                Point::new(x + s * 0.9, y - s * 0.3),
-                w,
-                color,
-            );
-            for dx in [-0.45, 0.0, 0.45] {
-                p.circle(Point::new(x + dx * s, y + s * 0.28), s * 0.13, color);
-            }
-        }
-        IconGlyph::Note => {
-            p.border(
-                Rect::new(x - s * 0.75, y - s * 0.95, s * 1.5, s * 1.9),
-                s * 0.12,
-                w,
-                color,
-            );
-            for i in 0..3 {
-                let ly = y - s * 0.45 + i as f32 * s * 0.45;
-                p.line(
-                    Point::new(x - s * 0.45, ly),
-                    Point::new(x + s * 0.45, ly),
-                    w * 0.85,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Play => {
-            p.circle_border(c, s * 0.92, w, color);
-            p.line(
-                Point::new(x - s * 0.28, y - s * 0.45),
-                Point::new(x - s * 0.28, y + s * 0.45),
-                s * 0.3,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.28, y - s * 0.45),
-                Point::new(x + s * 0.55, y),
-                s * 0.3,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.28, y + s * 0.45),
-                Point::new(x + s * 0.55, y),
-                s * 0.3,
-                color,
-            );
-        }
-        IconGlyph::Document => {
-            p.border(
-                Rect::new(x - s * 0.7, y - s * 0.95, s * 1.4, s * 1.9),
-                s * 0.12,
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.4, y - s * 0.4),
-                Point::new(x + s * 0.4, y - s * 0.4),
-                w * 0.85,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.4, y),
-                Point::new(x + s * 0.4, y),
-                w * 0.85,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.4, y + s * 0.4),
-                Point::new(x + s * 0.15, y + s * 0.4),
-                w * 0.85,
-                color,
-            );
-        }
-        IconGlyph::Archive => {
-            p.border(
-                Rect::new(x - s * 0.9, y - s * 0.85, s * 1.8, s * 1.7),
-                s * 0.12,
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.9, y - s * 0.35),
-                Point::new(x + s * 0.9, y - s * 0.35),
-                w,
-                color,
-            );
-            p.rounded_rect(
-                Rect::new(x - s * 0.3, y + s * 0.05, s * 0.6, s * 0.28),
-                s * 0.1,
-                color,
-            );
-        }
-        IconGlyph::Backup => {
-            p.circle_border(c, s * 0.85, w, color);
-            p.line(
-                Point::new(x + s * 0.85, y - s * 0.25),
-                Point::new(x + s * 0.45, y - s * 0.55),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s * 0.85, y - s * 0.25),
-                Point::new(x + s * 0.5, y + s * 0.12),
-                w,
-                color,
-            );
-            p.line(c, Point::new(x, y - s * 0.45), w, color);
-            p.line(c, Point::new(x + s * 0.35, y + s * 0.1), w, color);
-        }
-        IconGlyph::Store => {
-            p.line(
-                Point::new(x - s, y - s * 0.35),
-                Point::new(x - s * 0.7, y - s * 0.9),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s, y - s * 0.35),
-                Point::new(x + s * 0.7, y - s * 0.9),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.7, y - s * 0.9),
-                Point::new(x + s * 0.7, y - s * 0.9),
-                w,
-                color,
-            );
-            p.border(
-                Rect::new(x - s * 0.8, y - s * 0.35, s * 1.6, s * 1.25),
-                s * 0.1,
-                w,
-                color,
-            );
-            p.circle(Point::new(x - s * 0.45, y - s * 0.35), s * 0.2, color);
-            p.circle(Point::new(x + s * 0.45, y - s * 0.35), s * 0.2, color);
-        }
-        IconGlyph::Chip => {
-            p.border(
-                Rect::new(x - s * 0.6, y - s * 0.6, s * 1.2, s * 1.2),
-                s * 0.12,
-                w,
-                color,
-            );
-            p.rounded_rect(
-                Rect::new(x - s * 0.28, y - s * 0.28, s * 0.56, s * 0.56),
-                s * 0.08,
-                color,
-            );
-            for i in -1..=1 {
-                let d = i as f32 * s * 0.45;
-                p.line(
-                    Point::new(x + d, y - s * 0.6),
-                    Point::new(x + d, y - s * 0.95),
-                    w * 0.85,
-                    color,
-                );
-                p.line(
-                    Point::new(x + d, y + s * 0.6),
-                    Point::new(x + d, y + s * 0.95),
-                    w * 0.85,
-                    color,
-                );
-                p.line(
-                    Point::new(x - s * 0.6, y + d),
-                    Point::new(x - s * 0.95, y + d),
-                    w * 0.85,
-                    color,
-                );
-                p.line(
-                    Point::new(x + s * 0.6, y + d),
-                    Point::new(x + s * 0.95, y + d),
-                    w * 0.85,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Disk => {
-            p.circle_border(c, s * 0.92, w, color);
-            p.circle_border(c, s * 0.34, w * 0.85, color);
-            p.circle(c, s * 0.12, color);
-        }
-        IconGlyph::List => {
-            for i in 0..3 {
-                let ly = y - s * 0.55 + i as f32 * s * 0.55;
-                p.circle(Point::new(x - s * 0.75, ly), s * 0.14, color);
-                p.line(
-                    Point::new(x - s * 0.4, ly),
-                    Point::new(x + s * 0.85, ly),
-                    w,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Gear => {
-            p.circle_border(c, s * 0.55, w, color);
-            p.circle(c, s * 0.18, color);
-            for i in 0..8 {
-                let a = i as f32 / 8.0 * std::f32::consts::TAU;
-                p.line(
-                    Point::new(x + a.cos() * s * 0.68, y + a.sin() * s * 0.68),
-                    Point::new(x + a.cos() * s * 0.98, y + a.sin() * s * 0.98),
-                    w,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Shield => {
-            p.line(
-                Point::new(x - s * 0.75, y - s * 0.85),
-                Point::new(x + s * 0.75, y - s * 0.85),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.75, y - s * 0.85),
-                Point::new(x - s * 0.75, y + s * 0.1),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s * 0.75, y - s * 0.85),
-                Point::new(x + s * 0.75, y + s * 0.1),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.75, y + s * 0.1),
-                Point::new(x, y + s * 0.95),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x + s * 0.75, y + s * 0.1),
-                Point::new(x, y + s * 0.95),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.32, y - s * 0.05),
-                Point::new(x - s * 0.05, y + s * 0.28),
-                w,
-                color,
-            );
-            p.line(
-                Point::new(x - s * 0.05, y + s * 0.28),
-                Point::new(x + s * 0.42, y - s * 0.38),
-                w,
-                color,
-            );
-        }
-        IconGlyph::Wrench => {
-            p.line(
-                Point::new(x - s * 0.65, y + s * 0.75),
-                Point::new(x + s * 0.35, y - s * 0.25),
-                s * 0.34,
-                color,
-            );
-            p.circle_border(Point::new(x + s * 0.55, y - s * 0.5), s * 0.42, w, color);
-        }
-        IconGlyph::Calculator => {
-            p.border(
-                Rect::new(x - s * 0.65, y - s * 0.95, s * 1.3, s * 1.9),
-                s * 0.12,
-                w,
-                color,
-            );
-            p.rounded_rect(
-                Rect::new(x - s * 0.42, y - s * 0.72, s * 0.84, s * 0.4),
-                s * 0.06,
-                color,
-            );
-            for row in 0..3 {
-                for col in 0..3 {
-                    p.circle(
-                        Point::new(
-                            x - s * 0.38 + col as f32 * s * 0.38,
-                            y + s * 0.05 + row as f32 * s * 0.38,
-                        ),
-                        s * 0.11,
-                        color,
-                    );
-                }
-            }
-        }
-        IconGlyph::Clock => {
-            p.circle_border(c, s * 0.92, w, color);
-            p.line(c, Point::new(x, y - s * 0.55), w, color);
-            p.line(c, Point::new(x + s * 0.42, y + s * 0.18), w, color);
-        }
-        IconGlyph::Palette => {
-            p.circle_border(c, s * 0.92, w, color);
-            for (dx, dy) in [(-0.4, -0.35), (0.15, -0.5), (0.5, -0.05), (-0.15, 0.35)] {
-                p.circle(Point::new(x + dx * s, y + dy * s), s * 0.16, color);
-            }
-        }
-        IconGlyph::Clipboard => {
-            p.border(
-                Rect::new(x - s * 0.7, y - s * 0.8, s * 1.4, s * 1.75),
-                s * 0.12,
-                w,
-                color,
-            );
-            p.rounded_rect(
-                Rect::new(x - s * 0.32, y - s * 1.0, s * 0.64, s * 0.4),
-                s * 0.1,
-                color,
-            );
-            for i in 0..3 {
-                let ly = y - s * 0.25 + i as f32 * s * 0.42;
-                p.line(
-                    Point::new(x - s * 0.42, ly),
-                    Point::new(x + s * 0.42, ly),
-                    w * 0.85,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Sliders => {
-            for (i, frac) in [0.3f32, 0.7, 0.45].iter().enumerate() {
-                let ly = y - s * 0.55 + i as f32 * s * 0.55;
-                p.line(
-                    Point::new(x - s * 0.85, ly),
-                    Point::new(x + s * 0.85, ly),
-                    w,
-                    color,
-                );
-                p.circle(
-                    Point::new(x - s * 0.85 + frac * s * 1.7, ly),
-                    s * 0.2,
-                    color,
-                );
-            }
-        }
-        IconGlyph::Search => {
-            p.circle_border(Point::new(x - s * 0.18, y - s * 0.18), s * 0.62, w, color);
-            p.line(
-                Point::new(x + s * 0.28, y + s * 0.28),
-                Point::new(x + s * 0.85, y + s * 0.85),
-                w * 1.3,
-                color,
-            );
-        }
-        IconGlyph::Generic => {
-            p.border(
-                Rect::new(x - s * 0.85, y - s * 0.85, s * 1.7, s * 1.7),
-                s * 0.25,
-                w,
-                color,
-            );
-            p.circle(c, s * 0.22, color);
-        }
-    }
-}
-
-/// App icon: category-tinted rounded square with a white glyph.
-/// Discovered apps without a glyph show their initial letter.
+/// App icon: category-tinted rounded square with a white glyph
+/// from `crabby_suite_ui::icons`. Discovered apps without a
+/// glyph show their initial letter.
 fn draw_app_icon(text: &Text, p: &mut Painter, app: &AppEntry, center: Point, size: f32) {
-    let r = Rect::new(center.x - size / 2.0, center.y - size / 2.0, size, size);
-    let fill = if app.source == AppSource::Suite {
-        category_color(app.category)
+    let (tint, initial) = if app.source == AppSource::Suite {
+        (
+            crabby_suite_ui::icons::category_tint(app.category.label()),
+            None,
+        )
+    } else if app.icon == IconGlyph::Generic {
+        (
+            crabby_suite_ui::icons::DISCOVERED_TINT,
+            app.name.chars().next(),
+        )
     } else {
-        chrome::hex(0x5d6b7a)
+        (crabby_suite_ui::icons::DISCOVERED_TINT, None)
     };
-    p.rounded_rect(r, size * 0.24, fill);
-    if app.icon == IconGlyph::Generic && app.source != AppSource::Suite {
-        let initial = app
-            .name
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        text.draw_center(
-            p,
-            &initial,
-            center.x,
-            center.y + size * 0.19,
-            size * 0.52,
-            Color::WHITE,
-            true,
+    crabby_suite_ui::icons::draw_app_tile_icon(text, p, app.icon, initial, tint, center, size);
+}
+
+/// Pin toggle button (top-right of a tile/row): filled crab pin
+/// when pinned, quiet outline pin otherwise. Hit id `pin:<id>`
+/// is pushed after the tile hit so it wins the click.
+fn draw_pin_button(app: &mut App, p: &mut Painter, entry: &AppEntry, r: Rect, pal: &Pal) {
+    let pinned = app.registry.is_pinned(&entry.id);
+    let hover = r.contains(app.hover);
+    if pinned || hover {
+        p.circle(
+            Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
+            r.width() / 2.0,
+            if pinned { CRAB } else { pal.card_sel },
         );
-    } else {
-        draw_glyph(p, app.icon, center, size * 0.32, Color::WHITE);
+        p.border(
+            r,
+            r.width() / 2.0,
+            1.0,
+            if pinned { CRAB } else { pal.border },
+        );
     }
+    crabby_suite_ui::icons::draw_glyph(
+        p,
+        IconGlyph::Pin,
+        Point::new(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
+        r.width() * 0.30,
+        if pinned {
+            foundation::Color::WHITE
+        } else {
+            pal.muted
+        },
+    );
+    app.hits.push(r, format!("pin:{}", entry.id));
+}
+
+/// Running indicator: green dot with a paper ring so it reads
+/// on Light, Dark and Glass alike.
+fn draw_running_dot(p: &mut Painter, c: Point, pal: &Pal) {
+    p.circle(c, 5.0, pal.paper);
+    p.circle(c, 3.6, pal.good);
 }
 
 // ---------- drawing ----------
@@ -984,7 +548,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
     let field = Rect::new(16.0, y, 430.0, 40.0);
     p.rounded_rect(field, 10.0, pal.field);
     p.border(field, 10.0, 1.6, CRAB);
-    draw_glyph(
+    crabby_suite_ui::icons::draw_glyph(
         p,
         IconGlyph::Search,
         Point::new(field.x() + 22.0, y + 20.0),
@@ -1155,12 +719,8 @@ fn draw_tile(
         pal.ink,
         selected,
     );
-    if app.registry.is_pinned(&entry.id) {
-        p.circle(
-            Point::new(r.x() + r.width() - 11.0, r.y() + 11.0),
-            4.0,
-            CRAB,
-        );
+    if app.running.contains(&entry.id) {
+        draw_running_dot(p, Point::new(r.x() + 12.0, r.y() + 12.0), pal);
     }
     if !entry.launchable {
         text.draw_center(
@@ -1175,6 +735,8 @@ fn draw_tile(
     }
     app.hits.push(r, format!("app:{}", entry.id));
     app.visible.push(entry.id.clone());
+    let pin_r = Rect::new(r.x() + r.width() - 28.0, r.y() + 4.0, 24.0, 24.0);
+    draw_pin_button(app, p, entry, pin_r, pal);
 }
 
 /// Grid of tiles; returns how many were shown (rest are counted
@@ -1243,7 +805,7 @@ fn draw_row(
     );
     text.draw_bold(
         p,
-        &text.fit(&entry.name, 13.5, r.width() - 70.0),
+        &text.fit(&entry.name, 13.5, r.width() - 92.0),
         r.x() + 48.0,
         r.y()
             + if show_desc {
@@ -1257,15 +819,29 @@ fn draw_row(
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, 11.5, r.width() - 70.0),
+            &text.fit(&entry.description, 11.5, r.width() - 92.0),
             r.x() + 48.0,
             r.y() + 38.0,
             11.5,
             pal.muted,
         );
     }
+    if app.running.contains(&entry.id) {
+        draw_running_dot(
+            p,
+            Point::new(r.x() + 38.0, r.y() + r.height() / 2.0 + 13.0),
+            pal,
+        );
+    }
     app.hits.push(r, format!("app:{}", entry.id));
     app.visible.push(entry.id.clone());
+    let pin_r = Rect::new(
+        r.x() + r.width() - 32.0,
+        r.y() + r.height() / 2.0 - 12.0,
+        24.0,
+        24.0,
+    );
+    draw_pin_button(app, p, entry, pin_r, pal);
 }
 
 fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y: f32, pal: &Pal) {
@@ -1556,7 +1132,7 @@ fn draw_linux_home(
     chrome::heading(text, p, "All apps", gx, y + 18.0, pal);
     text.draw_right(
         p,
-        "Pinned apps carry an orange dot",
+        "Click the pin to pin/unpin - green dot = running",
         x + w,
         y + 18.0,
         12.0,
@@ -2043,6 +1619,11 @@ Usage: crabby-launcher [--theme light|dark|glass]
 
 Keys: type to search, Enter launches the selection, arrows move,
 Esc clears the search, F1/F2/F3 switch the Start style.
+
+Pin/unpin: click the pin on any tile or row (or in the detail
+bar). A green dot marks running apps: probed from live
+processes at startup on Linux, plus apps launched from this
+session (on Windows/macOS the dot is session-launched only).
 
 Honest limits: binary .lnk shortcut targets are listed but not
 launchable yet, and URL shortcuts open through the OS handler.
