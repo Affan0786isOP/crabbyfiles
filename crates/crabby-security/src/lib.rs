@@ -26,7 +26,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod depth;
 mod winmac;
+pub use depth::{
+    check_from_path_entries, check_from_ssh_key_perms, check_from_sshd_config, check_from_sudoers,
+    extra_checks_linux, state_dir, PersistedState,
+};
 pub use winmac::{
     check_from_bitlocker_status, check_from_csrutil, check_from_defender_status,
     check_from_fdesetup, check_from_hotfix, check_from_netsh_profiles, check_from_socketfilterfw,
@@ -881,6 +886,9 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         checks.push(probe_malware_scan(engine));
+        if std::env::consts::OS == "linux" {
+            checks.extend(extra_checks_linux());
+        }
     }
     ProtectionReport::from_checks(checks)
 }
@@ -1693,6 +1701,42 @@ impl AgentPolicy {
             self.permissions.push(AgentPermission { scope, granted });
         }
         Ok(())
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-security agent-policy v1\n");
+        for scope in AgentScope::ALL {
+            out.push_str(&format!(
+                "{}={}\n",
+                scope.id(),
+                if self.is_granted(scope) { 1 } else { 0 }
+            ));
+        }
+        out
+    }
+    /// Parse persisted grants. Unknown scopes and any attempt to
+    /// persist the non-delegable permissions scope as granted are
+    /// errors: a hand-edited file must not widen agent access
+    /// beyond what the UI can grant.
+    pub fn parse_serialized(text: &str) -> Result<Self, String> {
+        let mut policy = Self::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (id, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("bad agent-policy line {line:?}"))?;
+            let scope = AgentScope::from_id(id.trim())
+                .ok_or_else(|| format!("unknown agent scope {id:?}"))?;
+            let granted = match v.trim() {
+                "1" => true,
+                "0" => false,
+                other => return Err(format!("bad grant value {other:?} for {id}")),
+            };
+            policy.set_granted(scope, granted)?;
+        }
+        Ok(policy)
     }
     /// The single decision point every agent action goes through.
     /// `agent_api_enabled` is the master privacy toggle.
@@ -2695,10 +2739,13 @@ mod tests {
         // Whatever this machine is, the report must be complete and
         // every check must name its evidence.
         let report = probe_all(&AgentPolicy::new(), &ScanEngine::Unavailable);
-        // 6 base + malware; macOS adds FileVault/Gatekeeper checks.
+        // 6 base + malware; macOS adds FileVault/Gatekeeper,
+        // Linux adds SSH/sudo/PATH depth probes.
         #[cfg(target_os = "macos")]
         assert_eq!(report.checks.len(), 9);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        assert_eq!(report.checks.len(), 11);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(report.checks.len(), 7);
         for c in &report.checks {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);

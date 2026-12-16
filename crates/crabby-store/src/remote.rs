@@ -46,8 +46,10 @@ use std::path::{Component, Path, PathBuf};
 use crabby_core::net::{HttpClient, Url};
 
 use crate::{
-    check_updates, hex_decode, hex_encode, DownloadProgress, Manifest, ManifestEntry,
-    ManifestError, SignedManifest, UpdateOffer, Version, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    assess_manifest_freshness, check_updates, delta, generated_at_epoch, hex_decode, hex_encode,
+    DeltaEntry, DownloadProgress, Manifest, ManifestEntry, ManifestError, ManifestFreshness,
+    SignedManifest, UpdateOffer, Version, DEFAULT_MANIFEST_MAX_AGE_SECS, MAX_ARTIFACT_BYTES,
+    MAX_MANIFEST_BYTES,
 };
 
 /// Pinned Ed25519 public key for store manifests. `None` until the
@@ -293,6 +295,17 @@ pub fn fetch_remote_manifest(
     manifest_url: &str,
     public_key: &[u8; 32],
 ) -> Result<Manifest> {
+    Ok(fetch_remote_signed_manifest(client, manifest_url, public_key)?.manifest)
+}
+
+/// Like [`fetch_remote_manifest`] but keeps the signed envelope,
+/// so the caller can cache the exact verified bytes for offline
+/// use ([`save_cached_manifest`]) instead of re-serializing.
+pub fn fetch_remote_signed_manifest(
+    client: &HttpClient,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+) -> Result<SignedManifest> {
     if manifest_url.trim().is_empty() {
         return Err(RemoteError::NotConfigured);
     }
@@ -301,7 +314,7 @@ pub fn fetch_remote_manifest(
         .map_err(|_| RemoteError::Invalid("manifest is not UTF-8".into()))?;
     let signed = SignedManifest::parse(text)?;
     signed.verify(public_key)?;
-    Ok(signed.manifest)
+    Ok(signed)
 }
 
 /// Fetch the remote manifest and compute update offers for the
@@ -661,6 +674,187 @@ fn read_file_with_progress(
     Ok(out)
 }
 
+// ------------------------------------------------- delta download plan
+
+/// Which bytes to fetch for an update. `Delta` is chosen only
+/// when the signed manifest carries a delta from exactly the
+/// installed version *and* artifact hash; anything else is the
+/// full artifact. There is no "try the delta and hope" state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadPlan {
+    Full,
+    Delta(DeltaEntry),
+}
+
+impl DownloadPlan {
+    pub fn download_size_bytes(&self, entry: &ManifestEntry) -> u64 {
+        match self {
+            DownloadPlan::Full => entry.size_bytes,
+            DownloadPlan::Delta(d) => d.size_bytes,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            DownloadPlan::Full => "full download",
+            DownloadPlan::Delta(_) => "delta update",
+        }
+    }
+}
+
+pub fn plan_download(
+    entry: &ManifestEntry,
+    installed_version: Option<&Version>,
+    installed_sha256_hex: Option<&str>,
+) -> DownloadPlan {
+    match (installed_version, installed_sha256_hex) {
+        (Some(version), Some(sha)) => match entry.delta_for(version, sha) {
+            Some(d) => DownloadPlan::Delta(d.clone()),
+            None => DownloadPlan::Full,
+        },
+        _ => DownloadPlan::Full,
+    }
+}
+
+/// Download the signed delta for `entry`, apply it to the
+/// installed artifact bytes, and stage the reconstructed target.
+/// Every layer is verified: delta size+SHA-256 against the signed
+/// descriptor, base hash inside the delta header, and the
+/// reconstructed target against the signed entry (via
+/// [`stage_artifact_bytes`]). On any failure nothing is staged
+/// and the caller falls back to [`download_and_stage`].
+pub fn download_delta_and_stage(
+    client: &HttpClient,
+    entry: &ManifestEntry,
+    delta_entry: &DeltaEntry,
+    base_bytes: &[u8],
+    stage_root: &Path,
+    base_dir: Option<&Path>,
+    progress: &mut dyn FnMut(DownloadProgress) -> bool,
+) -> Result<StagedInstall> {
+    // Refuse before any network traffic when the installed bytes
+    // are not the base this delta was signed for.
+    let base_sha = hex_encode(&foundation::crypto::sha256(base_bytes));
+    if !base_sha.eq_ignore_ascii_case(&delta_entry.from_sha256_hex) {
+        return Err(RemoteError::HashMismatch {
+            expected: delta_entry.from_sha256_hex.to_ascii_lowercase(),
+            actual: base_sha,
+        });
+    }
+    let pseudo_entry = ManifestEntry {
+        app_id: entry.app_id.clone(),
+        version: entry.version.clone(),
+        size_bytes: delta_entry.size_bytes,
+        sha256_hex: delta_entry.sha256_hex.clone(),
+        url: delta_entry.url.clone(),
+        release_notes: String::new(),
+        deltas: Vec::new(),
+    };
+    let mut prog = DownloadProgress::new(delta_entry.size_bytes);
+    if !progress(prog) {
+        return Err(RemoteError::Cancelled);
+    }
+    let delta_bytes = if delta_entry.url.contains("://") {
+        let body = fetch_bytes(client, &delta_entry.url, MAX_ARTIFACT_BYTES)?;
+        prog.advance_to(body.len() as u64);
+        if !progress(prog) {
+            return Err(RemoteError::Cancelled);
+        }
+        body
+    } else {
+        let base = base_dir.ok_or_else(|| {
+            RemoteError::Invalid(format!(
+                "delta for {} uses a relative path but no base directory was given",
+                entry.app_id
+            ))
+        })?;
+        let path = resolve_relative(base, &delta_entry.url)?;
+        read_file_with_progress(&path, delta_entry.size_bytes, progress)?
+    };
+    verify_bytes(&pseudo_entry, &delta_bytes)?;
+    let target = delta::apply_delta(base_bytes, &delta_bytes)
+        .map_err(|e| RemoteError::Invalid(e.to_string()))?;
+    stage_artifact_bytes(entry, &target, stage_root, &delta_entry.url)
+}
+
+// ------------------------------------------------------ manifest cache
+
+/// A signature-verified manifest loaded from the on-disk cache,
+/// with its freshness verdict. Stale is returned (labeled) for
+/// offline catalog display; rollback/future caches are errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedManifest {
+    pub manifest: Manifest,
+    pub freshness: ManifestFreshness,
+}
+
+const CACHE_FILE: &str = "manifest-cache.txt";
+
+/// Persist the exact signed manifest text atomically (0600 on
+/// unix). Callers must only pass text that already verified —
+/// loading re-verifies anyway, so a tampered cache is refused
+/// there rather than trusted here.
+pub fn save_cached_manifest(cache_dir: &Path, signed: &SignedManifest) -> Result<PathBuf> {
+    fs::create_dir_all(cache_dir)?;
+    let path = cache_dir.join(CACHE_FILE);
+    write_atomic(&path, signed.to_text().as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+/// Load + re-verify the cached manifest. `Ok(None)` = no cache
+/// yet. A cache that fails signature, is future-dated, or is
+/// older than `last_seen_generated_at_epoch` is an error, never
+/// silently used or silently discarded.
+pub fn load_cached_manifest(
+    cache_dir: &Path,
+    public_key: &[u8; 32],
+    now_epoch: i64,
+    last_seen_generated_at_epoch: Option<i64>,
+) -> Result<Option<CachedManifest>> {
+    let path = cache_dir.join(CACHE_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let manifest =
+        crate::load_signed_manifest_file(&path, public_key).map_err(RemoteError::from)?;
+    let freshness = assess_manifest_freshness(
+        &manifest,
+        now_epoch,
+        last_seen_generated_at_epoch,
+        DEFAULT_MANIFEST_MAX_AGE_SECS,
+    );
+    if !freshness.acceptable() {
+        return invalid(format!("cached manifest refused: {}", freshness.label()));
+    }
+    Ok(Some(CachedManifest {
+        manifest,
+        freshness,
+    }))
+}
+
+/// Anti-rollback gate for a freshly fetched manifest against the
+/// cache: returns the epoch to record as last-seen on success.
+/// A replayed older signed manifest is refused even though its
+/// signature verifies.
+pub fn accept_fetched_manifest(
+    fetched: &Manifest,
+    cached: Option<&Manifest>,
+    now_epoch: i64,
+) -> Result<i64> {
+    let last_seen = cached.and_then(|m| generated_at_epoch(&m.generated_at));
+    let freshness =
+        assess_manifest_freshness(fetched, now_epoch, last_seen, DEFAULT_MANIFEST_MAX_AGE_SECS);
+    if !freshness.acceptable() {
+        return invalid(format!("remote manifest refused: {}", freshness.label()));
+    }
+    generated_at_epoch(&fetched.generated_at)
+        .ok_or_else(|| RemoteError::Invalid("manifest generated-at unparseable".into()))
+}
+
 // -------------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -685,6 +879,7 @@ mod tests {
             sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
             url,
             release_notes: "fixture".into(),
+            deltas: Vec::new(),
         }
     }
 
@@ -1032,6 +1227,119 @@ mod tests {
         // Tampering with the staged file is caught on read-back.
         fs::write(&staged.staged_path, b"tampered").unwrap();
         assert!(pending_staged(&dir.join("stage"), &entry.app_id, &entry.version).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn delta_download_stages_target_and_wrong_base_refused() {
+        // Base/target with a small edit so the delta is worthwhile.
+        let mut base = vec![0u8; 128 * 1024];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) >> 3) as u8;
+        }
+        let mut target = base.clone();
+        target[50_000..50_040].copy_from_slice(&[0xEE; 40]);
+        let delta_bytes = delta::create_delta(&base, &target);
+        assert!(delta::is_worthwhile(
+            delta_bytes.len() as u64,
+            target.len() as u64
+        ));
+        let fx = fixture(1);
+        let mut entry = entry_for(format!("{}/full.bin", fx.base), &target);
+        entry.deltas.push(crate::DeltaEntry {
+            from_version: Version::parse("0.1.3").unwrap(),
+            from_sha256_hex: hex_encode(&foundation::crypto::sha256(&base)),
+            size_bytes: delta_bytes.len() as u64,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(&delta_bytes)),
+            url: format!("{}/update.crabdlt", fx.base),
+        });
+        fx.routes
+            .lock()
+            .unwrap()
+            .push(("/update.crabdlt".into(), 200, delta_bytes.clone(), None));
+        // Plan selection demands version + hash.
+        let base_sha = hex_encode(&foundation::crypto::sha256(&base));
+        assert!(matches!(
+            plan_download(
+                &entry,
+                Some(&Version::parse("0.1.3").unwrap()),
+                Some(&base_sha)
+            ),
+            DownloadPlan::Delta(_)
+        ));
+        assert_eq!(
+            plan_download(&entry, Some(&Version::parse("0.1.3").unwrap()), Some("00")),
+            DownloadPlan::Full
+        );
+        assert_eq!(plan_download(&entry, None, None), DownloadPlan::Full);
+
+        let dir = temp_dir("delta");
+        let stage_root = dir.join("stage");
+        let delta_entry = entry.deltas[0].clone();
+        let staged = download_delta_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            &base,
+            &stage_root,
+            None,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged.staged_path).unwrap(), target);
+        // Wrong installed bytes: refused before staging.
+        let err = download_delta_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &delta_entry,
+            b"not the installed artifact",
+            &dir.join("stage2"),
+            None,
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::HashMismatch { .. }), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_cache_roundtrip_tamper_and_rollback() {
+        let dir = temp_dir("cache");
+        let signed = SignedManifest::sign(
+            Manifest {
+                channel: "stable".into(),
+                generated_at: "2026-12-15T00:00:00Z".into(),
+                entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
+            },
+            &SEED,
+        )
+        .unwrap();
+        let gen = generated_at_epoch("2026-12-15T00:00:00Z").unwrap();
+        assert!(load_cached_manifest(&dir, &pubkey(), gen + 60, None)
+            .unwrap()
+            .is_none());
+        save_cached_manifest(&dir, &signed).unwrap();
+        let cached = load_cached_manifest(&dir, &pubkey(), gen + 60, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.manifest, signed.manifest);
+        assert!(matches!(cached.freshness, ManifestFreshness::Fresh { .. }));
+        // Stale cache still loads, labeled.
+        let stale = load_cached_manifest(&dir, &pubkey(), gen + 90 * 86_400, None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stale.freshness, ManifestFreshness::Stale { .. }));
+        // Rollback gate: fetched older than cache is refused.
+        let mut older = signed.manifest.clone();
+        older.generated_at = "2026-12-01T00:00:00Z".into();
+        assert!(accept_fetched_manifest(&older, Some(&signed.manifest), gen + 60).is_err());
+        assert_eq!(
+            accept_fetched_manifest(&signed.manifest, Some(&signed.manifest), gen + 60).unwrap(),
+            gen
+        );
+        // Tampered cache file fails re-verification.
+        let path = dir.join(CACHE_FILE);
+        fs::write(&path, signed.to_text().replace("0.1.4", "9.9.9")).unwrap();
+        assert!(load_cached_manifest(&dir, &pubkey(), gen + 60, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
