@@ -7,6 +7,33 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (morning5 integration, 2026-12-16)
+- **CI portability fixes**: case-insensitive rename conflicts are
+  now detected honestly (no silent overwrite on case-insensitive
+  filesystems) and Windows-prefix compat tests are gated
+  `cfg(unix)` where the behavior is Unix-only.
+- **Vault Argon2id (format v2)**: new vaults derive keys with
+  Argon2id (`argon2` 0.6.0, pinned, pure Rust); PBKDF2 v1 vaults
+  migrate on unlock. No formal audit of the crate is claimed;
+  see `docs/DEPENDENCY_AUDIT.md` / `docs/SECURITY_CENTER.md`.
+- **Wayland layer taskbar (opt-in)**: the shell taskbar can run
+  as a layer-shell surface when explicitly enabled. Headless/
+  unit-verified only; no real-compositor proof yet.
+- **Agent facades**: 7 previously unavailable verbs wired to live
+  facades; registry stays 311 actions, available 269 -> 276,
+  unavailable 42 -> 35, still deny-by-default.
+- **Accessibility input wiring**: sticky/slow/bounce keys are
+  wired into the Explorer input path (not just modeled), with
+  Light/Dark/Glass screenshots. No Orca/screen-reader or
+  real-Windows/macOS verification yet.
+- **Visual OS round 5**: Firewall, Event Viewer, Services, Disk
+  Management and Task Manager share the navy OS header band +
+  wallpaper; 15 new Light/Dark/Glass screenshots.
+- Screenshots gallery: 725 -> 743 (3 a11y-input + 15 visual-os5),
+  recounted against disk, index updated, no exact duplicates.
+- Honest limits: VM/CI/headless evidence only for this round;
+  real Windows/macOS/compositor/Orca verification still owed.
+
 ### Added (Crabby Mail OAuth/keychain/live-sync depth)
 - **Mail OAuth2 end to end**: loopback redirect listener, HTTPS
   token exchange/refresh/revocation, XOAUTH2 wired into sync,
