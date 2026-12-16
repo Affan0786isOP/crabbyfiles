@@ -152,6 +152,14 @@ pub fn serialize_store(store: &Store) -> String {
         for tag in &revision.tags {
             out.push_str(&format!("revision-tag\t{}\t{}\n", revision.id, escape(tag)));
         }
+        if revision.pinned || revision.label.is_some() {
+            out.push_str(&format!(
+                "revision-meta\t{}\t{}\t{}\n",
+                revision.id,
+                revision.pinned as u8,
+                escape(revision.label.as_deref().unwrap_or("-")),
+            ));
+        }
     }
     out
 }
@@ -308,6 +316,8 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     title: unescape(fields[5])?,
                     body: unescape(fields[6])?,
                     tags: Vec::new(),
+                    label: None,
+                    pinned: false,
                 });
             }
             "revision-tag" if fields.len() == 3 => {
@@ -319,6 +329,17 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     .find(|r| r.id == id)
                     .ok_or_else(|| at(format!("revision-tag for unknown revision {id}")))?;
                 revision.tags.push(tag);
+            }
+            "revision-meta" if fields.len() == 4 => {
+                let id = parse_u64(fields[1], "revision-meta revision id")?;
+                let revision = store
+                    .revisions
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| at(format!("revision-meta for unknown revision {id}")))?;
+                revision.pinned = parse_flag(fields[2])?;
+                let label = unescape(fields[3])?;
+                revision.label = (label != "-").then_some(label);
             }
             other => return Err(at(format!("unknown or malformed record {other:?}"))),
         }

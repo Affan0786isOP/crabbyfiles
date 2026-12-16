@@ -25,7 +25,8 @@
 //!   xref stream dict text.
 //!
 //! Reading (`import_pdf_annotations`) parses uncompressed
-//! Highlight/Text annotation objects into the sidecar model so
+//! Highlight/Underline/StrikeOut/FreeText/Text annotation objects
+//! into the sidecar model so
 //! annotations made by other tools can be edited here; baking
 //! with [`BakeMode::ReplaceExisting`] then swaps the page's
 //! `/Annots` to exactly the edited set instead of duplicating.
@@ -274,7 +275,17 @@ fn pdf_string(s: &str) -> String {
 
 fn parse_pdf_string_value(dict: &str, key: &str) -> Option<String> {
     let needle = format!("/{key}");
-    let at = dict.find(&needle)?;
+    // Whole-name token only: /T must not match /Type.
+    let mut search = 0;
+    let at = loop {
+        let at = dict[search..].find(&needle)? + search;
+        let next = dict[at + needle.len()..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            search = at + needle.len();
+            continue;
+        }
+        break at;
+    };
     let after = dict[at + needle.len()..].trim_start();
     if let Some(hex) = after.strip_prefix('<') {
         if hex.starts_with('<') {
@@ -348,11 +359,11 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             let Some(adict) = objects.get(&annot_ref) else {
                 continue;
             };
-            let subtype = if adict.contains("/Highlight") {
-                "Highlight"
-            } else if adict.contains("/Text") {
-                "Text"
-            } else {
+            let subtype = ["Highlight", "Underline", "StrikeOut", "FreeText", "Text"]
+                .iter()
+                .find(|name| adict.contains(&format!("/Subtype /{name}")))
+                .copied();
+            let Some(subtype) = subtype else {
                 continue;
             };
             let rect = dict_numbers(adict, "Rect").unwrap_or_default();
@@ -360,10 +371,33 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                 continue;
             }
             let contents = parse_pdf_string_value(adict, "Contents").unwrap_or_default();
+            let author = parse_pdf_string_value(adict, "T");
+            let resolved = adict.contains("/CrabbyResolved true");
             if subtype == "Text" {
                 let x = rect[0].min(rect[2]);
                 let top = height - rect[1].max(rect[3]);
-                store.add_note(page_idx, (x, top), contents, 0);
+                let id = store.add_note(page_idx, (x, top), contents, 0);
+                store.set_author(id, author);
+                if resolved {
+                    store.set_resolved(id, true, 0);
+                }
+            } else if subtype == "FreeText" {
+                let x0 = rect[0].min(rect[2]);
+                let x1 = rect[0].max(rect[2]);
+                let y1 = rect[1].max(rect[3]);
+                let y0 = rect[1].min(rect[3]);
+                let color = nearest_color(dict_numbers(adict, "C"));
+                let id = store.add_freetext(
+                    page_idx,
+                    PageRect::new(x0, height - y1, x1 - x0, y1 - y0),
+                    contents,
+                    color,
+                    0,
+                );
+                store.set_author(id, author);
+                if resolved {
+                    store.set_resolved(id, true, 0);
+                }
             } else {
                 let quads = dict_numbers(adict, "QuadPoints").unwrap_or_default();
                 let mut rects = Vec::new();
@@ -385,7 +419,16 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                 }
                 let color = nearest_color(dict_numbers(adict, "C"));
                 let quote = (!contents.is_empty()).then_some(contents);
-                store.add_highlight(page_idx, rects, color, quote, 0);
+                let kind = match subtype {
+                    "Underline" => AnnotationKind::Underline { rects, color },
+                    "StrikeOut" => AnnotationKind::Strikeout { rects, color },
+                    _ => AnnotationKind::Highlight { rects, color },
+                };
+                let id = store.add_markup(page_idx, kind, quote, 0);
+                store.set_author(id, author);
+                if resolved {
+                    store.set_resolved(id, true, 0);
+                }
             }
         }
     }
@@ -504,8 +547,21 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
             for ann in anns {
                 let num = next_obj;
                 next_obj += 1;
+                let author = ann.author.as_deref().unwrap_or("Crabby PDF");
+                let resolved = if ann.resolved {
+                    " /CrabbyResolved true"
+                } else {
+                    ""
+                };
                 let body = match &ann.kind {
-                    AnnotationKind::Highlight { rects, color } => {
+                    AnnotationKind::Highlight { rects, color }
+                    | AnnotationKind::Underline { rects, color }
+                    | AnnotationKind::Strikeout { rects, color } => {
+                        let subtype = match &ann.kind {
+                            AnnotationKind::Underline { .. } => "Underline",
+                            AnnotationKind::Strikeout { .. } => "StrikeOut",
+                            _ => "Highlight",
+                        };
                         let (r, g, b) = color.rgb();
                         let mut quads = String::new();
                         let (mut x0, mut y0, mut x1, mut y1) =
@@ -538,9 +594,9 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                             y1 = 0.0;
                         }
                         format!(
-                            "<< /Type /Annot /Subtype /Highlight /Rect [{} {} {} {}] \
+                            "<< /Type /Annot /Subtype /{subtype} /Rect [{} {} {} {}] \
                              /QuadPoints [{}] /C [{:.3} {:.3} {:.3}] /CA 0.45 /F 4 \
-                             /Contents {} /T (Crabby PDF) >>",
+                             /Contents {} /T {}{resolved} >>",
                             fmt_num(x0),
                             fmt_num(y0),
                             fmt_num(x1),
@@ -550,18 +606,39 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
                             g as f32 / 255.0,
                             b as f32 / 255.0,
                             pdf_string(ann.quote.as_deref().unwrap_or("")),
+                            pdf_string(author),
+                        )
+                    }
+                    AnnotationKind::FreeText { rect, text, color } => {
+                        let (r, g, b) = color.rgb();
+                        let top = height - rect.y;
+                        let bottom = height - (rect.y + rect.h);
+                        format!(
+                            "<< /Type /Annot /Subtype /FreeText /Rect [{} {} {} {}] \
+                             /Contents {} /T {}{resolved} /DA (0 0 0 rg /Helv 11 Tf) \
+                             /C [{:.3} {:.3} {:.3}] /F 4 >>",
+                            fmt_num(rect.x),
+                            fmt_num(bottom),
+                            fmt_num(rect.x + rect.w),
+                            fmt_num(top),
+                            pdf_string(text),
+                            pdf_string(author),
+                            r as f32 / 255.0,
+                            g as f32 / 255.0,
+                            b as f32 / 255.0,
                         )
                     }
                     AnnotationKind::Note { at, text } => {
                         let top = height - at.1;
                         format!(
                             "<< /Type /Annot /Subtype /Text /Rect [{} {} {} {}] \
-                             /Contents {} /T (Crabby PDF) /Name /Comment /F 4 >>",
+                             /Contents {} /T {}{resolved} /Name /Comment /F 4 >>",
                             fmt_num(at.0),
                             fmt_num(top - 20.0),
                             fmt_num(at.0 + 20.0),
                             fmt_num(top),
                             pdf_string(text),
+                            pdf_string(author),
                         )
                     }
                 };
@@ -628,6 +705,24 @@ mod tests {
             100,
         );
         store.add_note(1, (72.0, 100.0), "Check this (carefully) \\ ok".into(), 101);
+        let under = store.add_markup(
+            0,
+            AnnotationKind::Underline {
+                rects: vec![PageRect::new(56.0, 340.0, 200.0, 14.0)],
+                color: HighlightColor::Blue,
+            },
+            Some("underlined".into()),
+            102,
+        );
+        store.set_author(under, Some("Roshan".into()));
+        store.set_resolved(under, true, 103);
+        store.add_freetext(
+            2,
+            PageRect::new(72.0, 72.0, 180.0, 40.0),
+            "Margin thought".into(),
+            HighlightColor::Pink,
+            104,
+        );
         store
     }
 
@@ -645,8 +740,24 @@ mod tests {
         // Still scans as the same 3 pages, and annotations import back.
         assert_eq!(scan(&baked).page_objects.len(), 3);
         let imported = import_pdf_annotations(&baked).unwrap();
-        assert_eq!(imported.items.len(), 2);
-        let hl = imported.for_page(0);
+        assert_eq!(imported.items.len(), 4);
+        let under = imported
+            .items
+            .iter()
+            .find(|a| matches!(a.kind, AnnotationKind::Underline { .. }))
+            .expect("underline round-trips");
+        assert_eq!(under.author.as_deref(), Some("Roshan"));
+        assert!(under.resolved);
+        assert_eq!(imported.open_count(None), 3);
+        assert!(imported
+            .items
+            .iter()
+            .any(|a| matches!(a.kind, AnnotationKind::FreeText { .. })));
+        let hl: Vec<_> = imported
+            .for_page(0)
+            .into_iter()
+            .filter(|a| a.is_highlight())
+            .collect();
         assert_eq!(hl.len(), 1);
         assert_eq!(hl[0].quote.as_deref(), Some("Highlighted passage"));
         match &hl[0].kind {
@@ -673,8 +784,8 @@ mod tests {
         let reimported = import_pdf_annotations(&rebaked).unwrap();
         assert_eq!(
             reimported.items.len(),
-            1,
-            "note deleted, highlight kept once"
+            3,
+            "note deleted, other annotations kept once"
         );
         assert!(reimported.for_page(1).is_empty());
     }

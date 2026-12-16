@@ -105,6 +105,7 @@ fn tz_kind_name(kind: TzKind) -> &'static str {
         TzKind::Utc => "utc",
         TzKind::FixedOffset => "fixed",
         TzKind::Floating => "floating",
+        TzKind::NamedResolved => "named-resolved",
         TzKind::NamedUnresolved => "named",
     }
 }
@@ -257,11 +258,14 @@ pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
                     "CANCELLED" => EventStatus::Cancelled,
                     other => return Err(at(fmt_err(format!("bad status {other:?}")))),
                 };
+                // Legacy "named" records predate the embedded tz
+                // table: re-resolve the id so known zones upgrade.
                 let kind = match fields[7] {
                     "utc" => TzKind::Utc,
                     "fixed" => TzKind::FixedOffset,
                     "floating" => TzKind::Floating,
-                    "named" => TzKind::NamedUnresolved,
+                    "named-resolved" => TzKind::NamedResolved,
+                    "named" => TimeZone::named(unescape(fields[9]).map_err(&at)?).kind,
                     other => return Err(at(fmt_err(format!("bad timezone kind {other:?}")))),
                 };
                 let offset_minutes = parse_i64(fields[8], "timezone offset").map_err(&at)?;
@@ -447,10 +451,11 @@ mod tests {
 
         let back = deserialize_store(&serialize_store(&store)).unwrap();
         assert_eq!(back, store);
-        // The named zone is still honestly unresolved after reload.
+        // The named zone resolves via the embedded table and
+        // survives reload as NamedResolved.
         let loaded = back.event("ev\\1").unwrap();
-        assert_eq!(loaded.timezone.kind, TzKind::NamedUnresolved);
-        assert!(!loaded.timezone.offset_is_known());
+        assert_eq!(loaded.timezone.kind, TzKind::NamedResolved);
+        assert!(loaded.timezone.offset_is_known());
     }
 
     #[test]
