@@ -25,8 +25,11 @@
 //!   directory fields itself — including the DOS date/time, so
 //!   ZIP entries carry `modified_unix` like TAR/7z/RAR entries);
 //!   RAR5 uses
-//!   core's encryption-extra-record flag; 7z AES surfaces as core's
-//!   `Unsupported` error at open time and is reported as such.
+//!   core's encryption-extra-record flag; 7z listing now carries
+//!   the real coder chain (LZMA2, Delta+LZMA, AES-256+...), exact
+//!   packed size for non-solid folders, solid-folder marking and
+//!   per-entry AES detection from core, so encrypted 7z entries
+//!   list as password-protected instead of "unknown".
 
 use std::collections::HashSet;
 use std::fs;
@@ -79,6 +82,14 @@ pub struct EntryView {
     pub encryption: Encryption,
     /// Link entries are refused at extract time (targets can escape).
     pub is_link: bool,
+    /// Stored CRC-32 when the format carries one (ZIP/7z/RAR).
+    pub crc32: Option<u32>,
+    /// Entry lives in a solid block/folder (7z solid, RAR solid).
+    pub solid: bool,
+    /// Entry continues across volumes (RAR split); refused on read.
+    pub split: bool,
+    /// Extra listing detail for the properties pane.
+    pub detail: String,
 }
 
 impl EntryView {
@@ -285,6 +296,45 @@ impl ArchiveDoc {
     }
     pub fn has_encrypted(&self) -> bool {
         self.encrypted_count() > 0
+    }
+
+    /// One-line listing summary for the status bar, e.g.
+    /// `7z: 12 files, 3.1 MB unpacked, methods LZMA2 (10), Copy (2), 4 solid`.
+    pub fn listing_summary(&self) -> String {
+        let mut methods: Vec<(String, usize)> = Vec::new();
+        for e in self.entries.iter().filter(|e| !e.is_dir) {
+            match methods.iter_mut().find(|(m, _)| *m == e.method) {
+                Some((_, n)) => *n += 1,
+                None => methods.push((e.method.clone(), 1)),
+            }
+        }
+        methods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let method_text = methods
+            .iter()
+            .map(|(m, n)| format!("{m} ({n})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut out = format!(
+            "{}: {} files, {} unpacked",
+            format_label(self.format),
+            self.file_count(),
+            format_size(self.total_unpacked())
+        );
+        if !method_text.is_empty() {
+            out.push_str(&format!(", methods {method_text}"));
+        }
+        let solid = self.entries.iter().filter(|e| e.solid).count();
+        if solid > 0 {
+            out.push_str(&format!(", {solid} solid"));
+        }
+        let split = self.entries.iter().filter(|e| e.split).count();
+        if split > 0 {
+            out.push_str(&format!(", {split} split across volumes"));
+        }
+        if self.has_encrypted() {
+            out.push_str(&format!(", {} password-protected", self.encrypted_count()));
+        }
+        out
     }
 
     pub fn visible_entries(&self, query: &str, sort: SortKey) -> Vec<EntryView> {
@@ -560,6 +610,10 @@ fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
                         method: zip_method_label(e.method),
                         encryption,
                         is_link: unix_mode & 0o170000 == 0o120000,
+                        crc32: Some(e.crc32),
+                        solid: false,
+                        split: false,
+                        detail: format!("CRC-32 {:08x}", e.crc32),
                     }
                 })
                 .collect())
@@ -567,43 +621,106 @@ fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
         ArchiveFormat::Rar => Ok(crabby_core::rar::list_rar(data)?
             .into_iter()
             .enumerate()
-            .map(|(index, e)| EntryView {
-                index,
-                name: e.name,
-                size: e.size,
-                packed_size: Some(e.packed_size),
-                is_dir: e.is_dir,
-                modified_unix: e.mtime_unix,
-                method: if e.method == 0 {
-                    "Stored".into()
-                } else {
-                    format!("RAR method {}", e.method)
-                },
-                encryption: if e.encrypted {
-                    Encryption::Yes
-                } else {
-                    Encryption::No
-                },
-                is_link: e.link_target.is_some(),
+            .map(|(index, e)| {
+                let method = match e.method {
+                    0 => "Stored".to_string(),
+                    1 => "RAR fastest".to_string(),
+                    2 => "RAR fast".to_string(),
+                    3 => "RAR normal".to_string(),
+                    4 => "RAR good".to_string(),
+                    5 => "RAR best".to_string(),
+                    other => format!("RAR method {other}"),
+                };
+                let mut detail = format!(
+                    "RAR {}, {} host",
+                    if e.algorithm_version == 0 {
+                        "5.0"
+                    } else {
+                        "7.0"
+                    },
+                    if e.host_os == 1 { "Unix" } else { "Windows" }
+                );
+                if e.solid {
+                    detail.push_str(", solid");
+                }
+                if e.split {
+                    detail.push_str(", split across volumes (list only)");
+                }
+                if e.method != 0 {
+                    detail.push_str(", compressed entries list only");
+                }
+                if let Some(target) = &e.link_target {
+                    detail.push_str(&format!(", link to {target}"));
+                }
+                EntryView {
+                    index,
+                    name: e.name.clone(),
+                    size: e.size,
+                    packed_size: Some(e.packed_size),
+                    is_dir: e.is_dir,
+                    modified_unix: e.mtime_unix,
+                    method,
+                    encryption: if e.encrypted {
+                        Encryption::Yes
+                    } else {
+                        Encryption::No
+                    },
+                    is_link: e.link_target.is_some(),
+                    crc32: e.crc32(),
+                    solid: e.solid,
+                    split: e.split,
+                    detail,
+                }
             })
             .collect()),
         ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z(data)?
             .into_iter()
             .enumerate()
-            .map(|(index, e)| EntryView {
-                index,
-                name: e.name,
-                size: e.size,
-                packed_size: None,
-                is_dir: e.is_dir,
-                modified_unix: e.mtime_unix,
-                method: "7z".into(),
-                // An AES coder makes core's parser fail at open with
-                // Unsupported("AES-256 encrypted 7z"), so a listed
-                // archive has no encrypted folder we know of;
-                // per-entry state is not exposed by core.
-                encryption: Encryption::Unknown("7z per-entry state not exposed by core"),
-                is_link: false,
+            .map(|(index, e)| {
+                let mut detail = String::new();
+                if e.solid {
+                    detail.push_str("solid folder");
+                    if let Some(folder_packed) = e.folder_packed_size {
+                        detail.push_str(&format!(
+                            ", {} packed total (per-entry size not stored)",
+                            format_size(folder_packed)
+                        ));
+                    }
+                }
+                if e.is_anti {
+                    if !detail.is_empty() {
+                        detail.push_str(", ");
+                    }
+                    detail.push_str("anti item (deletion marker)");
+                }
+                if let Some(crc) = e.crc32 {
+                    if !detail.is_empty() {
+                        detail.push_str(", ");
+                    }
+                    detail.push_str(&format!("CRC-32 {crc:08x}"));
+                }
+                EntryView {
+                    index,
+                    name: e.name.clone(),
+                    size: e.size,
+                    packed_size: e.packed_size,
+                    is_dir: e.is_dir,
+                    modified_unix: e.mtime_unix,
+                    method: e.method.clone(),
+                    encryption: if e.encrypted {
+                        Encryption::Yes
+                    } else {
+                        Encryption::No
+                    },
+                    is_link: e
+                        .attrib
+                        .map(|a| (a >> 16) & 0o170000 == 0o120000)
+                        .unwrap_or(false),
+                    crc32: e.crc32,
+                    solid: e.solid,
+                    split: false,
+                    detail,
+                }
             })
             .collect()),
         // TAR and the single-file wrappers have no password feature.
@@ -620,6 +737,10 @@ fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
                 method: format_label(format).into(),
                 encryption: Encryption::No,
                 is_link: e.mode.is_some_and(|m| m & 0o170000 == 0o120000),
+                crc32: None,
+                solid: false,
+                split: false,
+                detail: String::new(),
             })
             .collect()),
     }
@@ -1377,5 +1498,26 @@ mod agent_audit_tests {
         assert!(queue.create_file(CreateSpec::default(), &out).is_err());
         assert_eq!(fs::read(&out).unwrap(), b"precious");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenzip_listing_depth_and_summary() {
+        let hex = include_str!("../../core/src/sevenzip_fixture_lzma2_stored.hex");
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let data: Vec<u8> = digits
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+        let doc = ArchiveDoc::open_bytes("solid.7z".into(), data).unwrap();
+        assert_eq!(doc.entries.len(), 2);
+        assert!(doc.entries.iter().all(|e| e.method == "LZMA2" && e.solid));
+        assert!(doc.entries.iter().all(|e| e.packed_size.is_none()));
+        assert!(doc.entries.iter().all(|e| e.crc32.is_some()));
+        assert!(doc.entries[0].detail.contains("solid folder"));
+        let summary = doc.listing_summary();
+        assert!(summary.contains("7z: 2 files"), "{summary}");
+        assert!(summary.contains("LZMA2 (2)"), "{summary}");
+        assert!(summary.contains("2 solid"), "{summary}");
+        assert!(!doc.has_encrypted());
     }
 }

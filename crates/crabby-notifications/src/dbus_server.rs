@@ -1,0 +1,689 @@
+//! Real freedesktop.org notification server (`org.freedesktop.Notifications`)
+//! over Crabby's own pure-Rust D-Bus wire codec (`platform::dbus` /
+//! `platform::dbus_client`) — the transport `platform_bridge`
+//! used to call a stub.
+//!
+//! Implemented: `Notify` (actions as flat key/label pairs,
+//! `replaces_id`, urgency/category/desktop-entry/transient/resident
+//! hints, expire_timeout semantics), `CloseNotification`,
+//! `GetCapabilities`, `GetServerInformation`, standard
+//! `Introspectable.Introspect` + `Properties.GetAll`, and the two
+//! signals clients actually wait on: `ActionInvoked(id, action_key)`
+//! and `NotificationClosed(id, reason)` (1 expired, 2 dismissed,
+//! 3 closed by call / action, 4 undefined).
+//!
+//! Honest limits:
+//! - Owning the name is opt-in and polite: [`serve`] requests it
+//!   with `DO_NOT_QUEUE` and never `REPLACE_EXISTING`, so a running
+//!   GNOME/KDE/mako daemon keeps the name and we report that
+//!   instead of stealing notifications from the user's desktop.
+//! - Icons/image-data hints are accepted and ignored; capabilities
+//!   do not advertise `icon-static`/`body-markup`/sound.
+//! - A suppressed notification (per-app permission) returns id 0;
+//!   there is no live notification to close or invoke.
+//! - `resident` notifications stay live after a non-default action
+//!   (signal only); other actions close into history, per spec.
+//! - The GUI binary does not serve yet (its center is separate);
+//!   `crabby-notifications --serve-dbus` runs this server headless
+//!   so the wire path is exercised end to end. Merging the GUI
+//!   center and the server center is the next slice.
+
+use crate::model::{Center, CloseReason};
+use crate::platform_bridge::{
+    dbus_capabilities, dbus_notify_to_new, DBusNotifyParams, DBUS_INTERFACE, DBUS_OBJECT_PATH,
+    SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
+};
+use platform::dbus::{Message, MessageType, Value};
+use std::collections::HashSet;
+
+pub const INTROSPECTION_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="Notify">
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{sv}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg name="id" type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <method name="GetCapabilities">
+      <arg name="capabilities" type="as" direction="out"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml_data" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+</node>
+"#;
+
+/// A signal the transport must emit, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutgoingSignal {
+    pub member: &'static str,
+    pub args: Vec<Value>,
+}
+
+/// What to reply to one method call. The transport assigns the
+/// outgoing serial; dispatch stays pure and unit-testable.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Return(Vec<Value>),
+    Error {
+        name: &'static str,
+        message: String,
+    },
+    /// Not a method call for us (signal, stray reply, other path
+    /// with no-reply semantics handled by the caller).
+    None,
+}
+
+fn invalid_args(message: impl Into<String>) -> Reply {
+    Reply::Error {
+        name: "org.freedesktop.DBus.Error.InvalidArgs",
+        message: message.into(),
+    }
+}
+
+fn as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
+    hints.iter().find_map(|item| match item {
+        Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
+            Value::Variant { value, .. } => Some(&**value),
+            other => Some(other),
+        },
+        _ => None,
+    })
+}
+
+pub struct NotificationServer {
+    pub center: Center,
+    pending_signals: Vec<OutgoingSignal>,
+    resident_ids: HashSet<u64>,
+    /// Human log lines (Notify/close/action) for the headless
+    /// `--serve-dbus` CLI; drained by the caller.
+    pub event_log: Vec<String>,
+}
+
+impl Default for NotificationServer {
+    fn default() -> Self {
+        NotificationServer {
+            center: Center::default(),
+            pending_signals: Vec::new(),
+            resident_ids: HashSet::new(),
+            event_log: Vec::new(),
+        }
+    }
+}
+
+impl NotificationServer {
+    pub fn new(center: Center) -> Self {
+        NotificationServer {
+            center,
+            ..Default::default()
+        }
+    }
+
+    pub fn drain_signals(&mut self) -> Vec<OutgoingSignal> {
+        std::mem::take(&mut self.pending_signals)
+    }
+
+    fn queue_closed(&mut self, id: u64, reason: &CloseReason) {
+        self.resident_ids.remove(&id);
+        self.pending_signals.push(OutgoingSignal {
+            member: "NotificationClosed",
+            args: vec![Value::UInt32(id as u32), Value::UInt32(reason.dbus_code())],
+        });
+    }
+
+    /// User clicked an action in the UI. Emits `ActionInvoked`
+    /// first, then `NotificationClosed` unless the notification
+    /// is resident and the action is not `default`.
+    pub fn invoke_action(&mut self, id: u64, action_id: &str, now_unix: i64) -> Result<(), String> {
+        let exists = self
+            .center
+            .get(id)
+            .ok_or_else(|| format!("no live notification with id {id}"))?
+            .actions
+            .iter()
+            .any(|a| a.id == action_id);
+        if !exists {
+            return Err(format!("notification {id} has no action {action_id:?}"));
+        }
+        self.pending_signals.push(OutgoingSignal {
+            member: "ActionInvoked",
+            args: vec![
+                Value::UInt32(id as u32),
+                Value::String(action_id.to_string()),
+            ],
+        });
+        self.event_log
+            .push(format!("action {action_id:?} invoked on notification {id}"));
+        if self.resident_ids.contains(&id) && action_id != "default" {
+            return Ok(()); // resident: stays live, signal only
+        }
+        self.center.invoke_action(id, action_id, now_unix)?;
+        self.queue_closed(id, &CloseReason::ActionInvoked(action_id.to_string()));
+        Ok(())
+    }
+
+    /// User dismissed it in the UI: reason 2.
+    pub fn dismiss(&mut self, id: u64, now_unix: i64) -> bool {
+        let closed = self.center.dismiss(id, now_unix);
+        if closed {
+            self.queue_closed(id, &CloseReason::Dismissed);
+            self.event_log.push(format!("notification {id} dismissed"));
+        }
+        closed
+    }
+
+    /// Expire due notifications: reason 1 each. Returns count.
+    pub fn expire_due(&mut self, now_unix: i64) -> usize {
+        let ids = self.center.expire_due_ids(now_unix);
+        for id in &ids {
+            self.queue_closed(*id, &CloseReason::Expired);
+            self.event_log.push(format!("notification {id} expired"));
+        }
+        ids.len()
+    }
+
+    fn notify(&mut self, args: &[Value], now_unix: i64) -> Reply {
+        if args.len() != 8 {
+            return invalid_args(format!("Notify takes 8 arguments, got {}", args.len()));
+        }
+        let (Some(app_name), Some(replaces_id), Some(app_icon), Some(summary), Some(body)) = (
+            as_str(&args[0]),
+            match &args[1] {
+                Value::UInt32(v) => Some(*v),
+                _ => None,
+            },
+            as_str(&args[2]),
+            as_str(&args[3]),
+            as_str(&args[4]),
+        ) else {
+            return invalid_args("Notify signature must be susssasa{sv}i");
+        };
+        let action_pairs: Vec<String> = match &args[5] {
+            Value::Array { items, .. } => {
+                let mut out = Vec::new();
+                for item in items {
+                    match as_str(item) {
+                        Some(s) => out.push(s.to_string()),
+                        None => return invalid_args("Notify actions must be strings"),
+                    }
+                }
+                out
+            }
+            _ => return invalid_args("Notify actions must be an array of strings"),
+        };
+        let hints: &[Value] = match &args[6] {
+            Value::Array { items, .. } => items,
+            _ => return invalid_args("Notify hints must be a{sv}"),
+        };
+        let expire_timeout_ms = match &args[7] {
+            Value::Int32(v) => *v,
+            _ => return invalid_args("Notify expire_timeout must be int32"),
+        };
+        let params = DBusNotifyParams {
+            app_name: app_name.to_string(),
+            replaces_id,
+            app_icon: app_icon.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            action_pairs,
+            urgency_hint: match hint(hints, "urgency") {
+                Some(Value::Byte(b)) => Some(*b),
+                _ => None,
+            },
+            category_hint: hint(hints, "category").and_then(as_str).map(str::to_string),
+            expire_timeout_ms,
+        };
+        let mut new = dbus_notify_to_new(&params);
+        // desktop-entry is the stable app identity when present;
+        // app_name is display text that may be localized.
+        if let Some(entry) = hint(hints, "desktop-entry").and_then(as_str) {
+            if !entry.trim().is_empty() {
+                new.app_id = crate::platform_bridge::slugify_app_id(entry);
+            }
+        }
+        let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
+        let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
+        match self.center.post(new, now_unix) {
+            Ok(outcome) => {
+                let id = outcome.id.unwrap_or(0);
+                if id != 0 {
+                    if resident {
+                        self.resident_ids.insert(id);
+                    } else {
+                        self.resident_ids.remove(&id);
+                    }
+                    self.event_log.push(format!(
+                        "notify id={id} app={:?} summary={:?} delivery={}{}",
+                        params.app_name,
+                        params.summary,
+                        outcome.delivery.label(),
+                        if transient { " transient" } else { "" }
+                    ));
+                } else {
+                    self.event_log.push(format!(
+                        "notify suppressed app={:?} summary={:?}",
+                        params.app_name, params.summary
+                    ));
+                }
+                Reply::Return(vec![Value::UInt32(id as u32)])
+            }
+            Err(e) => invalid_args(e),
+        }
+    }
+
+    /// Dispatch one incoming message. Only method calls to our
+    /// object path get replies; everything else is `Reply::None`.
+    pub fn handle_message(&mut self, msg: &Message, now_unix: i64) -> Reply {
+        if msg.message_type != MessageType::MethodCall {
+            return Reply::None;
+        }
+        if msg.fields.path.as_deref() != Some(DBUS_OBJECT_PATH) {
+            return Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownObject",
+                message: format!(
+                    "no object at {}",
+                    msg.fields.path.as_deref().unwrap_or("<none>")
+                ),
+            };
+        }
+        let interface = msg.fields.interface.as_deref().unwrap_or(DBUS_INTERFACE);
+        let member = msg.fields.member.as_deref().unwrap_or("");
+        let args = match msg.body_values() {
+            Ok(values) => values,
+            Err(e) => return invalid_args(format!("undecodable body: {e}")),
+        };
+        match (interface, member) {
+            (DBUS_INTERFACE, "Notify") => self.notify(&args, now_unix),
+            (DBUS_INTERFACE, "CloseNotification") => match args.first() {
+                Some(Value::UInt32(id)) => {
+                    let id = u64::from(*id);
+                    if self.center.close_by_call(id, now_unix) {
+                        self.queue_closed(id, &CloseReason::ClosedByCall);
+                        self.event_log
+                            .push(format!("notification {id} closed by app"));
+                    }
+                    Reply::Return(vec![])
+                }
+                _ => invalid_args("CloseNotification takes one uint32 id"),
+            },
+            (DBUS_INTERFACE, "GetCapabilities") => Reply::Return(vec![Value::array(
+                "s",
+                dbus_capabilities()
+                    .into_iter()
+                    .map(|c| Value::String(c.to_string()))
+                    .collect(),
+            )]),
+            (DBUS_INTERFACE, "GetServerInformation") => Reply::Return(vec![
+                Value::String(SERVER_NAME.into()),
+                Value::String(SERVER_VENDOR.into()),
+                Value::String(SERVER_VERSION.into()),
+                Value::String(SPEC_VERSION.into()),
+            ]),
+            ("org.freedesktop.DBus.Introspectable", "Introspect") => {
+                Reply::Return(vec![Value::String(INTROSPECTION_XML.into())])
+            }
+            ("org.freedesktop.DBus.Properties", "GetAll") => {
+                Reply::Return(vec![Value::dict("s", "v", vec![])])
+            }
+            ("org.freedesktop.DBus.Properties", "Get") => Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                message: "org.freedesktop.Notifications has no properties".into(),
+            },
+            _ => Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownMethod",
+                message: format!("no method {interface}.{member}"),
+            },
+        }
+    }
+}
+
+// ---------- session-bus transport (Unix) ----------
+
+#[cfg(unix)]
+pub mod transport {
+    use super::*;
+    use platform::dbus_client::{session_bus_addresses, Connection};
+    use std::time::Duration;
+
+    /// RequestName flag: fail instead of queueing behind the
+    /// current owner. We never pass REPLACE_EXISTING.
+    pub const NAME_FLAG_DO_NOT_QUEUE: u32 = 4;
+
+    /// Connect to the session bus and politely own
+    /// `org.freedesktop.Notifications`. Errors (naming the likely
+    /// incumbent) when another daemon already owns it.
+    pub fn connect_and_own() -> Result<Connection, String> {
+        let addresses = session_bus_addresses().map_err(|e| e.to_string())?;
+        let mut conn =
+            Connection::connect_any(&addresses).map_err(|e| format!("no session bus ({e})"))?;
+        let code = conn
+            .request_name(DBUS_INTERFACE, NAME_FLAG_DO_NOT_QUEUE)
+            .map_err(|e| format!("RequestName failed: {e}"))?;
+        match code {
+            1 | 4 => Ok(conn), // primary owner / already owner
+            3 => Err(
+                "org.freedesktop.Notifications is already owned by another daemon; \
+                 not stealing it (stop that daemon or run in a private session bus)"
+                    .into(),
+            ),
+            other => Err(format!("RequestName returned unexpected code {other}")),
+        }
+    }
+
+    /// One serve iteration: wait up to `timeout` for a call,
+    /// reply, emit queued signals, expire due notifications.
+    /// Returns true if a message was handled.
+    pub fn serve_once(
+        server: &mut NotificationServer,
+        conn: &mut Connection,
+        timeout: Duration,
+        now_unix: i64,
+    ) -> Result<bool, String> {
+        let msg = conn
+            .recv_message(timeout)
+            .map_err(|e| format!("session bus read failed: {e}"))?;
+        let mut handled = false;
+        if let Some(msg) = msg {
+            handled = true;
+            let reply = server.handle_message(&msg, now_unix);
+            // FLAG_NO_REPLY_EXPECTED = 1.
+            if msg.flags & 1 == 0 {
+                let outgoing = match reply {
+                    Reply::Return(values) => Some(
+                        Message::method_return(
+                            conn.next_serial(),
+                            msg.serial,
+                            msg.fields.sender.as_deref(),
+                            &values,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
+                    Reply::Error { name, message } => Some(
+                        Message::error(
+                            conn.next_serial(),
+                            msg.serial,
+                            msg.fields.sender.as_deref(),
+                            name,
+                            &message,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
+                    Reply::None => None,
+                };
+                if let Some(outgoing) = outgoing {
+                    conn.send(&outgoing)
+                        .map_err(|e| format!("reply send failed: {e}"))?;
+                }
+            }
+        }
+        server.expire_due(now_unix);
+        for signal in server.drain_signals() {
+            conn.send_signal(
+                DBUS_OBJECT_PATH,
+                DBUS_INTERFACE,
+                signal.member,
+                &signal.args,
+            )
+            .map_err(|e| format!("signal send failed: {e}"))?;
+        }
+        Ok(handled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(member: &str, args: Vec<Value>) -> Message {
+        Message::method_call(
+            7,
+            Some(DBUS_INTERFACE),
+            DBUS_OBJECT_PATH,
+            Some(DBUS_INTERFACE),
+            member,
+            &args,
+        )
+        .unwrap()
+    }
+
+    fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
+        vec![
+            Value::String("Firefox".into()),
+            Value::UInt32(0),
+            Value::String(String::new()),
+            Value::String("Download complete".into()),
+            Value::String("<b>file.zip</b> done".into()),
+            Value::array(
+                "s",
+                actions
+                    .into_iter()
+                    .map(|a| Value::String(a.into()))
+                    .collect(),
+            ),
+            Value::dict("s", "v", hints),
+            Value::Int32(-1),
+        ]
+    }
+
+    fn hint_pair(key: &str, value: Value) -> (Value, Value) {
+        (Value::String(key.into()), Value::variant(value).unwrap())
+    }
+
+    #[test]
+    fn notify_round_trip_with_actions_and_hints() {
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(
+                    vec!["default", "Open", "show", "Show in folder"],
+                    vec![
+                        hint_pair("urgency", Value::Byte(2)),
+                        hint_pair("category", Value::String("transfer.complete".into())),
+                        hint_pair("desktop-entry", Value::String("firefox".into())),
+                    ],
+                ),
+            ),
+            1000,
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        let n = server.center.get(1).unwrap();
+        assert_eq!(n.app_id, "firefox");
+        assert_eq!(n.body, "file.zip done");
+        assert_eq!(n.actions.len(), 2);
+        assert_eq!(n.urgency, crate::model::Urgency::Critical);
+
+        // ActionInvoked precedes NotificationClosed(reason 3).
+        server.invoke_action(1, "show", 1010).unwrap();
+        let signals = server.drain_signals();
+        assert_eq!(signals.len(), 2);
+        assert_eq!(signals[0].member, "ActionInvoked");
+        assert_eq!(
+            signals[0].args,
+            vec![Value::UInt32(1), Value::String("show".into())]
+        );
+        assert_eq!(signals[1].member, "NotificationClosed");
+        assert_eq!(signals[1].args, vec![Value::UInt32(1), Value::UInt32(3)]);
+        assert!(server.center.get(1).is_none());
+        assert!(server.invoke_action(1, "show", 1011).is_err());
+    }
+
+    #[test]
+    fn replace_close_expire_and_dismiss_signals() {
+        let mut server = NotificationServer::default();
+        let mut args = notify_args(vec![], vec![]);
+        server.handle_message(&call("Notify", args.clone()), 1000);
+        args[1] = Value::UInt32(1); // replaces_id
+        args[3] = Value::String("Updated".into());
+        let reply = server.handle_message(&call("Notify", args), 1005);
+        assert_eq!(
+            reply,
+            Reply::Return(vec![Value::UInt32(1)]),
+            "replace keeps id"
+        );
+        assert_eq!(server.center.items().len(), 1);
+        assert_eq!(server.center.get(1).unwrap().title, "Updated");
+
+        // CloseNotification: reason 3, history records closed-by-call.
+        let reply = server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1010);
+        assert_eq!(reply, Reply::Return(vec![]));
+        assert_eq!(
+            server.drain_signals()[0].args,
+            vec![Value::UInt32(1), Value::UInt32(3)]
+        );
+        assert_eq!(server.center.history()[0].reason, CloseReason::ClosedByCall);
+        // Closing again is a no-op with no second signal.
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1011);
+        assert!(server.drain_signals().is_empty());
+
+        // Expiry: reason 1. Dismiss: reason 2.
+        let mut args = notify_args(vec![], vec![]);
+        args[7] = Value::Int32(1000); // 1s
+        server.handle_message(&call("Notify", args), 2000);
+        assert_eq!(server.expire_due(2002), 1);
+        assert_eq!(server.drain_signals()[0].args[1], Value::UInt32(1));
+        server.handle_message(&call("Notify", notify_args(vec![], vec![])), 3000);
+        let id = server.center.items()[0].id;
+        assert!(server.dismiss(id, 3001));
+        assert_eq!(server.drain_signals()[0].args[1], Value::UInt32(2));
+    }
+
+    #[test]
+    fn resident_action_stays_live_except_default() {
+        let mut server = NotificationServer::default();
+        server.handle_message(
+            &call(
+                "Notify",
+                notify_args(
+                    vec!["default", "Open", "snooze", "Snooze"],
+                    vec![hint_pair("resident", Value::Bool(true))],
+                ),
+            ),
+            1000,
+        );
+        server.invoke_action(1, "snooze", 1001).unwrap();
+        assert!(server.center.get(1).is_some(), "resident stays live");
+        assert_eq!(server.drain_signals().len(), 1, "ActionInvoked only");
+        server.invoke_action(1, "default", 1002).unwrap();
+        assert!(
+            server.center.get(1).is_none(),
+            "default closes even resident"
+        );
+    }
+
+    #[test]
+    fn capabilities_server_info_introspection_and_errors() {
+        let mut server = NotificationServer::default();
+        match server.handle_message(&call("GetCapabilities", vec![]), 0) {
+            Reply::Return(values) => match &values[0] {
+                Value::Array { items, .. } => {
+                    let caps: Vec<&str> = items.iter().filter_map(as_str).collect();
+                    assert!(caps.contains(&"actions") && caps.contains(&"body"));
+                    assert!(!caps.contains(&"body-markup"), "do not over-advertise");
+                }
+                other => panic!("capabilities not an array: {other:?}"),
+            },
+            other => panic!("unexpected reply {other:?}"),
+        }
+        match server.handle_message(&call("GetServerInformation", vec![]), 0) {
+            Reply::Return(values) => {
+                assert_eq!(values.len(), 4);
+                assert_eq!(as_str(&values[3]), Some(SPEC_VERSION));
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+        let introspect = Message::method_call(
+            1,
+            Some(DBUS_INTERFACE),
+            DBUS_OBJECT_PATH,
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &[],
+        )
+        .unwrap();
+        match server.handle_message(&introspect, 0) {
+            Reply::Return(values) => {
+                let xml = as_str(&values[0]).unwrap();
+                assert!(xml.contains("ActionInvoked") && xml.contains("Notify"));
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+        // Unknown method / bad args / wrong path are D-Bus errors,
+        // never panics or silent drops.
+        assert!(matches!(
+            server.handle_message(&call("Explode", vec![]), 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownMethod",
+                ..
+            }
+        ));
+        assert!(matches!(
+            server.handle_message(&call("Notify", vec![Value::String("x".into())]), 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        let wrong_path = Message::method_call(
+            1,
+            Some(DBUS_INTERFACE),
+            "/org/example/Nope",
+            Some(DBUS_INTERFACE),
+            "Notify",
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            server.handle_message(&wrong_path, 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownObject",
+                ..
+            }
+        ));
+    }
+}

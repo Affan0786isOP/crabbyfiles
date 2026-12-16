@@ -137,17 +137,7 @@ impl App {
     fn open(&mut self, path: PathBuf) {
         match ArchiveDoc::open_path(&path) {
             Ok(doc) => {
-                self.status =
-                    if doc.has_encrypted() {
-                        format!(
-                        "Opened {} — {} password-protected entr{} (decryption not supported yet)",
-                        doc.display_name,
-                        doc.encrypted_count(),
-                        if doc.encrypted_count() == 1 { "y" } else { "ies" }
-                    )
-                    } else {
-                        format!("Opened {} — {} files", doc.display_name, doc.file_count())
-                    };
+                self.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
                 self.doc = doc;
                 self.is_sample = false;
                 self.selected = None;
@@ -723,9 +713,15 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if let Some(entry) = entries.get(app.scroll + vi) {
             app.selected = Some(entry.index);
             app.status = format!(
-                "{} — {}{}",
+                "{} — {} · {}{}{}",
                 entry.name,
                 format_size(entry.size),
+                entry.method,
+                if entry.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", entry.detail)
+                },
                 if entry.encryption.is_encrypted() {
                     " — password-protected (decryption not supported yet)"
                 } else {

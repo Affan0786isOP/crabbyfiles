@@ -15,7 +15,10 @@
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
 //! - [`search`] — find-all / next / prev over extracted text
 //! - [`annotations`] — highlights + notes (page + rect in
-//!   points) persisted to a sidecar JSON next to the PDF
+//!   points) persisted to a sidecar JSON next to the PDF,
+//!   with move/recolor/duplicate/undo editing
+//! - [`bake`] — write annotations into the PDF as real /Annots
+//!   (incremental update) and import existing /Annots for editing
 //! - [`recent`] — recent files with last-read page
 //! - [`print`] — print settings model + page-range parsing
 //!   (spooler integration is a later platform slice)
@@ -25,6 +28,7 @@
 
 pub mod agent;
 pub mod annotations;
+pub mod bake;
 pub mod cmap;
 pub mod document;
 pub mod json;
@@ -36,7 +40,10 @@ pub mod search;
 pub mod view;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
-pub use annotations::{Annotation, AnnotationKind, AnnotationStore, HighlightColor, PageRect};
+pub use annotations::{
+    Annotation, AnnotationKind, AnnotationStore, EditHistory, HighlightColor, PageRect,
+};
+pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use document::{Document, OpenError};
 pub use print::PrintSettings;
 pub use recent::{RecentEntry, RecentFiles};

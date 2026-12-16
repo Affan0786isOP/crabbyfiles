@@ -1333,6 +1333,8 @@ struct Args {
     dialog: bool,
     render: Option<String>,
     list_windows: bool,
+    control: Option<String>,
+    yes: bool,
     display: Option<String>,
     help: bool,
 }
@@ -1344,6 +1346,8 @@ fn parse_args() -> Result<Args, String> {
         dialog: false,
         render: None,
         list_windows: false,
+        control: None,
+        yes: false,
         display: None,
         help: false,
     };
@@ -1382,6 +1386,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--list-windows" => a.list_windows = true,
+            "--control" => a.control = Some(value(&mut it, "--control")?),
+            "--yes" => a.yes = true,
             "--display" => a.display = Some(value(&mut it, "--display")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
@@ -1396,6 +1402,7 @@ Usage: crabby-wm [--theme light|dark|glass]
                  [--view tiling|overview|alttab|snap|dialog]
                  [--render out.png]
                  [--list-windows [--display :0]]
+                 [--control SPEC [--yes] [--display :0]]
 
   --theme <name>   Light, Dark or Glass (default: light;
                    env CRABBY_WM_THEME works too)
@@ -1405,15 +1412,78 @@ Usage: crabby-wm [--theme light|dark|glass]
                    (env CRABBY_WM_RENDER too)
   --list-windows   List real windows read-only from the
                    X11/EWMH window manager and exit
-  --display <name> X display for --list-windows ($DISPLAY)
+  --display <name> X display for --list-windows/--control
+  --control <spec> EWMH control request, DRY RUN unless --yes:
+                   activate:ID | minimize:ID | close:ID |
+                   moveresize:ID:x,y,w,h |
+                   state:ID:add|remove|toggle:STATE |
+                   desktop:ID:N|sticky | switch:N
+                   (ID decimal or 0xHEX, desktops 1-based).
+                   Sending also needs the capability opted in
+                   via CRABBY_WM_EWMH_CONTROL=focus,move,state,
+                   workspace,close (deny by default; 'all'
+                   never includes close). Close is a polite
+                   request, never a kill.
+  --yes            Actually send --control (and confirm close)
   --help           This text
 
 The canvas windows are a model desktop. The host probe in
 the sidebar reads the real session/DRM/compositor state on
-Linux and --list-windows reads the real EWMH window list;
-no control channel is wired, so nothing here moves real
-windows. Closing always asks first; there is no kill action.
+Linux, --list-windows reads the real EWMH window list, and
+--control (gated, dry-run by default) can ask the host WM to
+focus/move/restate/close real windows. The GUI itself does
+not drive control yet. Closing always asks first.
 ";
+
+/// `--control`: dry-run by default. Sending requires `--yes`
+/// (which is also the per-call close confirmation) *and* the
+/// capability opted in via `CRABBY_WM_EWMH_CONTROL`.
+fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
+    let req = match crabby_wm::ewmh_parse_cli_spec(spec) {
+        Ok(req) => req,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    let gate = match crabby_wm::ControlGate::from_env() {
+        Ok(gate) => gate,
+        Err(e) => {
+            eprintln!("crabby-wm: {e}");
+            return 2;
+        }
+    };
+    if !yes {
+        // Plan against a live snapshot when reachable so stale
+        // ids/desktops are caught in the dry run too.
+        let snap = crabby_wm::ewmh_list_windows(display).ok();
+        match crabby_wm::ewmh_plan(&req, &gate, true, snap.as_ref()) {
+            Ok(planned) => {
+                println!(
+                    "DRY RUN (nothing sent): {} [{} data={:?}]",
+                    planned.description, planned.message_type, planned.data
+                );
+                println!("re-run with --yes to send (capability must stay opted in)");
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    } else {
+        match crabby_wm::ewmh_execute(display, &req, &gate, true) {
+            Ok(description) => {
+                println!("sent: {description} (the WM may still adjust or ignore it; verify with --list-windows)");
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                1
+            }
+        }
+    }
+}
 
 fn main() {
     platform::enable_dpi_awareness();
@@ -1487,6 +1557,10 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(spec) = &args.control {
+        let code = run_control(spec, args.yes, args.display.as_deref());
+        std::process::exit(code);
     }
     let kind = args
         .theme

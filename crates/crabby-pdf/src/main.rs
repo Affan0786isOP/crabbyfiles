@@ -8,7 +8,8 @@
 //! a PDF onto the window to open it.
 //! Keys: PageUp/PageDown/arrows navigate, Ctrl+F search,
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
-//! annotations sidecar, R rotate view, Esc close dialog/search.
+//! annotations sidecar, Ctrl+B bake annotations into a copy of
+//! the PDF (<name>.annotated.pdf, original untouched), R rotate.
 //! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_PDF_DEMO=1 seeds a highlight + note and
 //! opens search; CRABBY_PDF_THEME=light|dark|glass.
@@ -22,8 +23,8 @@ use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    AnnotationStore, Document, HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions,
-    SearchSession, ViewState, ZoomMode,
+    bake_annotations, AnnotationStore, BakeMode, Document, HighlightColor, PageRect, PrintSettings,
+    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -145,6 +146,7 @@ enum Action {
     HighlightTool,
     NoteTool,
     Save,
+    Bake,
     Print,
     ThemeCycle,
 }
@@ -294,6 +296,45 @@ impl App {
         }
     }
 
+    /// Bake annotations into `<name>.annotated.pdf` next to the
+    /// original (incremental update; original bytes untouched).
+    fn bake_annotations(&mut self) {
+        let Some(path) = self.doc.path.clone() else {
+            self.status =
+                "Sample document: open a PDF file to bake annotations into a copy.".into();
+            return;
+        };
+        if self.annotations.items.is_empty() {
+            self.status = "No annotations to bake yet.".into();
+            return;
+        }
+        let result = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                bake_annotations(&bytes, &self.annotations, BakeMode::Append)
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|baked| {
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                let out = path.with_file_name(format!("{stem}.annotated.pdf"));
+                std::fs::write(&out, &baked).map_err(|e| e.to_string())?;
+                Ok(out)
+            });
+        self.status = match result {
+            Ok(out) => format!(
+                "Baked {} annotation(s) into {} (original untouched)",
+                self.annotations.items.len(),
+                out.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            Err(e) => format!("Bake failed: {e}"),
+        };
+    }
+
     fn run_search(&mut self) {
         let texts: Vec<String> = self.doc.page_texts().to_vec();
         self.search
@@ -408,6 +449,13 @@ fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)>
     );
     push!(56.0, Action::NoteTool, "Note", true, app.tool == Tool::Note,);
     push!(56.0, Action::Save, "Save", app.annotations_dirty, false,);
+    push!(
+        52.0,
+        Action::Bake,
+        "Bake",
+        !app.annotations.items.is_empty(),
+        false,
+    );
     push!(58.0, Action::Print, "Print", true, false);
     let _ = x;
     // Theme button pinned right.
@@ -1311,6 +1359,7 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
             }
         }
         Action::Save => app.save_annotations(),
+        Action::Bake => app.bake_annotations(),
         Action::Print => app.dialog = Dialog::Print,
         Action::ThemeCycle => app.cycle_theme(),
     }
@@ -1865,6 +1914,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             }
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
             Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'b') => app.bake_annotations(),
             Key::Char('+') | Key::Char('=') => handle_action(app, Action::ZoomIn, w, h),
             Key::Char('-') => handle_action(app, Action::ZoomOut, w, h),
             Key::Char('0') => app.view.zoom = ZoomMode::ActualSize,

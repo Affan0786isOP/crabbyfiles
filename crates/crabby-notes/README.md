@@ -92,3 +92,11 @@ exists.
 ```sh
 cargo test --manifest-path crates/crabby-notes/Cargo.toml
 ```
+
+## Sync design
+
+`SYNC_DESIGN.md` + `src/sync.rs`: local-first manifest/blob sync
+(stable sync ids, SHA-256 content addressing, vector clocks,
+three-way merge with conflict copies, 90-day tombstones). Core
+logic is implemented and unit-tested; no transport is wired yet
+and no live sync service is claimed.

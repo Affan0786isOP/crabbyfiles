@@ -26,9 +26,17 @@ new dependencies). Container/codec work is reused read-only from
   and compression-level selection. Store really stores; Fast /
   Normal / Maximum currently map onto core's single deflate encoder
   (documented in `src/lib.rs`, not faked).
+- Listing depth: 7z entries show the real coder chain (Copy /
+  LZMA / LZMA2 / Delta+LZMA / AES-256+...), exact packed size for
+  non-solid folders, solid-folder marking with folder packed total
+  (per-entry packed size is not stored in solid 7z and is never
+  invented), CRC-32 and anti-item flags. RAR entries show method
+  level (stored/fastest/.../best), RAR 5.0/7.0, host OS, solid and
+  split-across-volumes state, link targets and CRC-32. The status
+  bar summarises the listing (`listing_summary`).
 - Password-protected entries are detected (ZIP central-directory
-  flag bit 0 / AES method, RAR5 encryption record; 7z AES surfaces
-  as an honest open error) and flagged in the table. Decryption is
+  flag bit 0 / AES method, RAR5 encryption record, 7z AES coder in
+  the folder chain) and flagged in the table. Decryption is
   **not** supported yet; encrypted entries are refused for extract
   and skipped-with-note in tests. No password prompt is faked.
 - Light / Dark / Glass themes, Windows-familiar toolbar + table +

@@ -1,7 +1,8 @@
-//! Pure-Rust audio decoding: WAV/PCM, FLAC, and Ogg FLAC decode to
-//! interleaved f32 PCM; MP3 and Ogg Vorbis/Opus are parsed/indexed
-//! (exact duration, seek map, tags) but not synthesized yet — that
-//! limit is reported precisely, never faked with silence.
+//! Pure-Rust audio decoding: WAV/PCM, FLAC, Ogg FLAC, and MPEG
+//! Layers I/II decode to interleaved f32 PCM; MP3 (Layer III)
+//! and Ogg Vorbis/Opus are parsed/indexed (duration + tags +
+//! seek map) but not synthesized yet — that limit is reported,
+//! never faked.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -85,7 +86,7 @@ pub trait Decoder: Send {
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()>;
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize>;
     /// True when PCM synthesis is implemented for this stream.
-    /// Indexed-only codecs (MP3, Vorbis, Opus) return false and
+    /// Indexed-only codecs (MP3 Layer III, Vorbis, Opus) return false and
     /// name the missing stage in `unsupported_reason`.
     fn decodable(&self) -> bool {
         true
@@ -145,7 +146,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         ));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV, FLAC and Ogg FLAC decode; MP3 and Ogg Vorbis/Opus are indexed only)",
+        "no decoder for {} (WAV, FLAC, Ogg FLAC and MPEG Layers I/II decode; MP3 and Ogg Vorbis/Opus are indexed only)",
         path.display()
     )))
 }
