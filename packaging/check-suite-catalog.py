@@ -238,6 +238,7 @@ def main() -> int:
         err("packaging/distro/suite-apps.tsv exists: the distro must "
             "read packaging/suite-apps.tsv, not a second manifest")
     for rel in ("packaging/distro/build-iso.sh",
+                "packaging/distro/stage-suite.sh",
                 "packaging/distro/validate-distro.sh",
                 "packaging/linux/install.sh",
                 "packaging/macos/make-app.sh"):

@@ -15,12 +15,16 @@ yet (Calamares is step 2), no update channel.**
   layer (Crabby Shell plus launcher, notifications, quick
   settings, search, widgets, window management, lock and login
   surfaces, all `NoDisplay`). There is no distro-local manifest
-  anymore. `build-iso.sh` builds every
-  package, installs binaries to `/usr/local/bin`, and generates a
-  `.desktop` entry per app in `/usr/share/applications`, so the Crabby
-  Shell launcher (which discovers `.desktop` files) and any other
-  freedesktop launcher see the whole suite. Crabby Shell's own entry
-  is `NoDisplay` (it is the session, not a launchable app).
+  anymore. `build-iso.sh` builds every package (deduplicated:
+  `crabby-agent` ships two binaries) and `stage-suite.sh` installs
+  binaries to `/usr/local/bin` and generates a `.desktop` entry per
+  binary in `/usr/share/applications`, so the Crabby Shell launcher
+  (which discovers `.desktop` files) and any other freedesktop
+  launcher see the whole suite. Crabby Shell's own entry is
+  `NoDisplay` (it is the session, not a launchable app).
+  Login/Lock/WM are previews only — not the greeter, not a secure
+  lock, not the session WM (Openbox still is) — and the validator
+  fails if anything wires them up as such.
 - **Session**: LightDM autologins the live user into the registered
   `Crabby` xsessions entry (`openbox-session`; Openbox is only the WM
   underneath). The skel Openbox autostart starts `crabby-shell`
@@ -48,8 +52,9 @@ yet (Calamares is step 2), no update channel.**
 ## Build / validate / test
 
 ```sh
-packaging/distro/validate-distro.sh   # no root: manifest vs crates,
-                                      # mime/pinned refs, syntax, splash
+packaging/distro/validate-distro.sh   # no root: catalog vs every
+                                      # binary target, mime/pinned refs,
+                                      # dry-run staging, first-boot test
 apt install live-build xorriso squashfs-tools debootstrap
 sudo packaging/distro/build-iso.sh    # ISO in target/distro-build/*.iso
 qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
@@ -62,8 +67,9 @@ Debian trixie container.
 ## Honest gaps
 
 - No installer, no persistence setup, no Crabby update channel inside
-  the image. The login/lock binaries ship in the image but are
-  previews, not the session greeter/lock (live autologin only).
+  the image. Login/lock/WM ship as NoDisplay previews only: live
+  autologin via LightDM is still the only login path, there is no
+  secure session lock, and Openbox is still the session WM.
 - Per-app icons do not exist yet: every desktop entry uses the shared
   CrabbyFiles icon.
 - Crabby Browser is a browser shell (own web engine is long-term) and

@@ -17,7 +17,7 @@ desktop-file-utils
 hicolor-icon-theme
 xdg-utils
 procps
-xterm
+# no xterm/firefox: Crabby Terminal/Browser are the session defaults
 sudo
 live-boot
 live-config
