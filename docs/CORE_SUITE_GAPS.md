@@ -691,6 +691,26 @@ nothing here claims real-Windows/Mac proof.
   fixtures validated with poppler. Limits: hint-stream
   contents are not decoded or validated (placeholder hint
   tables warn), producer corpus still owed (see Remaining).
+- PDF: LibreOffice producer corpus fixture. A real
+  LibreOffice 24.2.7.2 Writer PDF 1.7 (tagged, subset
+  TrueType fonts with ToUnicode, outline, link annotation,
+  structure tree, UTF-16BE metadata; headings, table,
+  hyperlink, Unicode, page break) is pinned at
+  `crates/crabby-pdf/tests/fixtures/libreoffice-producer.pdf`
+  and cross-checked against poppler 24.02
+  (`pdfinfo`/`pdftotext`): title/author, 2 pages, A4,
+  outline titles with page destinations, per-page text
+  (table cells, link text, café/€42), and non-blank
+  rendering of both pages. It exposed two real scan-layer
+  bugs, both fixed: indirect references butt-joined to the
+  next token (`61 0 R/Last`, `/Contents 2 0 R>>`) parsed as
+  no reference (empty outline, no page text), and an
+  indirect `/Length 3 0 R` treated as a 3-byte stream
+  length. Limits: one producer, unencrypted, classic xref
+  table (no object/xref streams), no form fields; Acrobat/
+  qpdf corpus, AES-256 R6 producer file, and hint-stream
+  decoding remain in Remaining #3. No UI surface changed,
+  so no screenshots.
 
 ## Remaining, ranked
 
@@ -712,12 +732,13 @@ nothing here claims real-Windows/Mac proof.
    (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream, Standard-handler decryption,
-   password prompt UI, hybrid /XRefStm precedence and
-   linearized validation landed; Ghostscript encrypted
-   fixtures are committed, but an Acrobat/qpdf producer
-   corpus — AES-256 R6, linearized, hybrid — hint-stream
-   decoding/validation, and third-party-reader checks of
-   Crabby-written updates are still owed).
+   password prompt UI, hybrid /XRefStm precedence,
+   linearized validation, Ghostscript encrypted fixtures
+   and a LibreOffice 24.2 producer fixture landed; but an
+   Acrobat/qpdf producer corpus — AES-256 R6, linearized,
+   hybrid — hint-stream decoding/validation, and
+   third-party-reader checks of Crabby-written updates are
+   still owed).
 4. Explorer: real-Windows proof of the OLE drag-out path
    and the NTFS ACL read/apply path (both landed,
    compile-checked for windows-gnu, model/UI unit-tested
