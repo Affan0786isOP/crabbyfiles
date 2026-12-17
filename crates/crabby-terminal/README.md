@@ -111,10 +111,15 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - **Split panes** (two panes max, honest scope): `Split right` /
   `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
   pane is its own PTY session in the active tab's profile. Click a
-  pane or Alt+arrows to focus (unfocused pane dims, cursor only in
-  the focused pane), drag the divider to resize (20–80% clamp),
-  wheel scrolls the pane under the cursor, × in the pane header or
-  Ctrl+Shift+X closes the pane. Layout model: `src/panes.rs`.
+  pane or Alt+arrows to focus — arrows move only along the split
+  axis and never wrap past the edge pane (unfocused pane dims,
+  cursor only in the focused pane), drag the divider to resize
+  (20–80% clamp; a corrupt/non-finite stored ratio sanitises to an
+  even split), wheel scrolls the pane under the cursor, × in the
+  pane header or Ctrl+Shift+X closes the pane. Layout model:
+  `src/panes.rs` (directional focus, swap-sides mirroring). Tab
+  model (`src/tabs.rs`): move/insert keep activation on the same
+  tab; close-others/close-to-right return removed tabs in order.
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
