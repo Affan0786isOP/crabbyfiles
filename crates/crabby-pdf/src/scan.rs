@@ -491,9 +491,20 @@ fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
                     }
                 }
                 if let Some(key) = pending_key.take() {
-                    pairs.push((key, None, Some(arr[i + 2..j.saturating_sub(2)].to_string())));
+                    // Only a balanced, closed dict resolves; a
+                    // truncated `<<` is reported missing rather
+                    // than slicing out of bounds. Slice by chars:
+                    // `bytes` is one entry per char, so byte
+                    // indices into `arr` diverge on non-ASCII.
+                    let inline = if depth == 0 && j >= i + 4 {
+                        let chars: Vec<char> = arr.chars().collect();
+                        Some(chars[i + 2..j - 2].iter().collect())
+                    } else {
+                        None
+                    };
+                    pairs.push((key, None, inline));
                 }
-                i = j;
+                i = j.max(i + 2);
             }
             b'0'..=b'9' => {
                 if let Some((num, used)) = parse_ref_len(&arr[i..]) {
@@ -2785,6 +2796,24 @@ fn enter_form(
 mod tests {
     use super::*;
     use crate::sample::sample_pdf;
+
+    #[test]
+    fn name_tree_truncated_inline_filespec_no_panic() {
+        let pairs = name_tree_pairs("(a.txt) <<");
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].2.is_none(), "{pairs:?}");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)");
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].2.is_none(), "{pairs:?}");
+    }
+
+    #[test]
+    fn name_tree_inline_filespec_non_ascii() {
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>");
+        assert_eq!(pairs.len(), 1);
+        let inline = pairs[0].2.as_deref().unwrap();
+        assert!(inline.contains("caf\u{e9}.txt"), "{inline}");
+    }
 
     #[test]
     fn refs_may_butt_against_delimiters() {

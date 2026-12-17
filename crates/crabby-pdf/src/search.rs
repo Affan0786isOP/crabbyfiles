@@ -197,6 +197,9 @@ pub fn match_rects(
         let Some(&page_h) = page_heights.get(page) else {
             continue;
         };
+        if !page_h.is_finite() {
+            continue;
+        }
         // Group adjacent same-line runs so phrases split across
         // runs still get rectangles (one per run portion).
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -259,6 +262,13 @@ pub fn match_rects(
                             k += 1;
                         }
                         let run = &runs[ri];
+                        if ![run.x, run.y, run.width, run.font_size]
+                            .iter()
+                            .all(|v| v.is_finite())
+                        {
+                            j = k;
+                            continue;
+                        }
                         let run_chars: Vec<char> = run.text.chars().collect();
                         let run_w = if run.width > 0.0 {
                             run.width
@@ -471,5 +481,25 @@ mod tests {
         }]];
         let r = match_rects(&runs2, &[792.0], "i", SearchOptions::default());
         assert!(r[0].w < 10.0, "{r:?}");
+    }
+
+    #[test]
+    fn match_rects_skip_non_finite_geometry() {
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "hello".into(),
+            x: f32::NAN,
+            y: 700.0,
+            width: 30.0,
+            font_size: 10.0,
+        }]];
+        assert!(match_rects(&runs, &[792.0], "hello", SearchOptions::default()).is_empty());
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "hello".into(),
+            x: 10.0,
+            y: 700.0,
+            width: f32::INFINITY,
+            font_size: 10.0,
+        }]];
+        assert!(match_rects(&runs, &[f32::NAN], "hello", SearchOptions::default()).is_empty());
     }
 }
