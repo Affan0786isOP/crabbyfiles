@@ -1567,11 +1567,12 @@ fn write_ics_method(
             // REPEAT + DURATION always together (RFC 5545), and
             // only for a schedule that actually re-fires as
             // modelled: the count is capped to what expansion
-            // will do, and an invalid interval (fires once,
-            // validate() reports it) exports as a plain alarm
-            // rather than invalid ICS.
+            // will do, and an invalid interval — non-positive or
+            // past the cap (fires once, validate() reports it) —
+            // exports as a plain alarm rather than ICS that
+            // re-import would warn about and drop.
             if let Some(repeat) = reminder.repeat {
-                if repeat.interval_seconds > 0 {
+                if ReminderRepeat::interval_in_range(repeat.interval_seconds) {
                     push_prop(
                         &mut out,
                         format!("REPEAT:{}", repeat.count.min(MAX_REMINDER_REPEATS)),
@@ -2392,6 +2393,79 @@ END:VCALENDAR\r\n";
                 imp.warnings
             );
         }
+    }
+
+    #[test]
+    fn valarm_repeat_related_end_and_duration_forms() {
+        // RELATED=END composes with REPEAT: the initial firing is
+        // end-relative (15 min before the 16:00 end), repeats
+        // follow at DURATION intervals from there.
+        let imp = import_alarm("TRIGGER;RELATED=END:-PT15M\nREPEAT:2\nDURATION:PT5M");
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let due = store_of(&imp).reminders_between(
+            DateTime::at(d(2026, 12, 16), 0, 0),
+            DateTime::at(d(2026, 12, 17), 0, 0),
+        );
+        assert_eq!(
+            due.iter().map(|r| r.trigger.iso()).collect::<Vec<_>>(),
+            vec!["2026-12-16 15:45", "2026-12-16 15:50", "2026-12-16 15:55"]
+        );
+        // Week and combined date+time DURATION forms import as
+        // exact second intervals and round-trip.
+        for (duration, seconds) in [("P1W", 7 * 86_400), ("P1DT2H30M", 95_400)] {
+            let imp = import_alarm(&format!("TRIGGER:-PT15M\nREPEAT:1\nDURATION:{duration}"));
+            assert!(imp.warnings.is_empty(), "{duration}: {:?}", imp.warnings);
+            assert_eq!(
+                imp.events[0].reminders[0].repeat,
+                Some(ReminderRepeat {
+                    count: 1,
+                    interval_seconds: seconds
+                }),
+                "{duration}"
+            );
+            let text = write_ics(
+                &imp.calendar,
+                &imp.events,
+                DateTime::at(d(2026, 12, 15), 12, 0),
+            );
+            let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+            assert_eq!(imp2.events[0].reminders, imp.events[0].reminders);
+            assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
+        }
+    }
+
+    #[test]
+    fn valarm_repeat_over_cap_interval_warns_and_exports_plain() {
+        // Import: an interval past the cap warns and fires once,
+        // like the other invalid combos.
+        let imp = import_alarm("TRIGGER:-PT15M\nREPEAT:2\nDURATION:P9999D");
+        assert_eq!(imp.events[0].reminders[0].repeat, None);
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("maximum repeat interval")),
+            "{:?}",
+            imp.warnings
+        );
+        // Export: a programmatically-built over-cap interval
+        // (validate() reports it, expansion fires once) must not
+        // write a REPEAT/DURATION pair that re-import would warn
+        // about and drop; it exports as a plain alarm.
+        let mut imp = import_alarm("TRIGGER:-PT15M\nREPEAT:2\nDURATION:PT5M");
+        imp.events[0].reminders[0].repeat = Some(ReminderRepeat {
+            count: 2,
+            interval_seconds: MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1,
+        });
+        let text = write_ics(
+            &imp.calendar,
+            &imp.events,
+            DateTime::at(d(2026, 12, 15), 12, 0),
+        );
+        assert!(!text.contains("REPEAT:"), "{text}");
+        assert!(!text.contains("DURATION:"), "{text}");
+        let imp2 = parse_ics(&text, "c", "Cal", "#2563EB").unwrap();
+        assert_eq!(imp2.events[0].reminders[0].repeat, None);
+        assert!(imp2.warnings.is_empty(), "{:?}", imp2.warnings);
     }
 
     #[test]

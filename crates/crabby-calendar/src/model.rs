@@ -129,10 +129,7 @@ impl ReminderRepeat {
     /// interval. Callers that import untrusted values warn on
     /// `None` instead of guessing.
     pub fn new(count: u32, interval_seconds: i64) -> Option<ReminderRepeat> {
-        if count > MAX_REMINDER_REPEATS
-            || interval_seconds <= 0
-            || interval_seconds > MAX_REMINDER_REPEAT_INTERVAL_SECONDS
-        {
+        if count > MAX_REMINDER_REPEATS || !Self::interval_in_range(interval_seconds) {
             return None;
         }
         Some(ReminderRepeat {
@@ -141,10 +138,19 @@ impl ReminderRepeat {
         })
     }
 
+    /// Whether an interval can be a firing schedule at all:
+    /// positive and within the cap. This is the one predicate
+    /// every surface (expansion, labels, ICS export, validation)
+    /// agrees on, so an out-of-range interval fires once
+    /// everywhere instead of only where a check remembered it.
+    pub fn interval_in_range(interval_seconds: i64) -> bool {
+        interval_seconds > 0 && interval_seconds <= MAX_REMINDER_REPEAT_INTERVAL_SECONDS
+    }
+
     /// Seconds from the initial trigger to the last repeat
     /// (0 when `count` is 0 or the interval is invalid).
     pub fn span_seconds(&self) -> i64 {
-        if self.interval_seconds <= 0 {
+        if !Self::interval_in_range(self.interval_seconds) {
             return 0;
         }
         i64::from(self.count.min(MAX_REMINDER_REPEATS)).saturating_mul(self.interval_seconds)
@@ -155,13 +161,16 @@ impl ReminderRepeat {
     /// interval), so labels never promise firings that will not
     /// happen.
     pub fn describe(&self) -> String {
-        if self.count == 0 || self.interval_seconds <= 0 {
+        if self.count == 0 || !Self::interval_in_range(self.interval_seconds) {
             return String::new();
         }
+        // Expansion caps an over-cap count; the label must not
+        // promise firings past the cap.
+        let count = self.count.min(MAX_REMINDER_REPEATS);
         format!(
             "repeats {} more time{} every {}",
-            self.count,
-            if self.count == 1 { "" } else { "s" },
+            count,
+            if count == 1 { "" } else { "s" },
             format_interval_seconds(self.interval_seconds)
         )
     }
@@ -236,7 +245,9 @@ impl Reminder {
     /// `Event::validate` reports it).
     pub fn repeat_count(&self) -> u32 {
         match self.repeat {
-            Some(r) if r.interval_seconds > 0 => r.count.min(MAX_REMINDER_REPEATS),
+            Some(r) if ReminderRepeat::interval_in_range(r.interval_seconds) => {
+                r.count.min(MAX_REMINDER_REPEATS)
+            }
             _ => 0,
         }
     }
@@ -2444,11 +2455,36 @@ mod tests {
         assert!(e.validate().iter().any(|p| p.contains("positive")));
         let mut store = CalendarStore::new();
         store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
-        store.add_event(e);
+        store.add_event(e.clone());
         let due = store.reminders_between(dt(2026, 12, 14, 0, 0), dt(2026, 12, 15, 0, 0));
         assert_eq!(due.len(), 1, "{due:?}");
+        // Over-cap interval: validate() says "will fire once", so
+        // expansion, span and label must agree — previously
+        // repeat_count only checked positivity, so such a repeat
+        // still fired (and widened the occurrence window by its
+        // enormous span) despite the validation message.
+        e.reminders[0].repeat = Some(ReminderRepeat {
+            count: 3,
+            interval_seconds: MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1,
+        });
+        assert_eq!(e.reminders[0].repeat_count(), 0);
+        assert_eq!(e.reminders[0].repeat.unwrap().span_seconds(), 0);
+        assert_eq!(e.reminders[0].repeat.unwrap().describe(), "");
+        assert_eq!(e.reminders[0].label(), "15 minutes before");
+        assert_eq!(
+            e.reminders[0].firing_times(dt(2026, 12, 14, 14, 45)).len(),
+            1
+        );
+        assert!(e.validate().iter().any(|p| p.contains("positive")));
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#1E3A5F"));
+        store.add_event(e.clone());
+        let due = store.reminders_between(dt(2026, 12, 14, 0, 0), dt(2026, 12, 15, 0, 0));
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].repeat_count, 0);
         // The checked constructor refuses invalid pairs outright.
         assert!(ReminderRepeat::new(2, 0).is_none());
+        assert!(ReminderRepeat::new(2, MAX_REMINDER_REPEAT_INTERVAL_SECONDS + 1).is_none());
         assert!(ReminderRepeat::new(2, -60).is_none());
         assert!(ReminderRepeat::new(MAX_REMINDER_REPEATS + 1, 60).is_none());
         assert!(ReminderRepeat::new(0, 60).is_some());
