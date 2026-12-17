@@ -3005,6 +3005,19 @@ fn main() {
             "Keyboard focus on the keypad. Tab moves, arrows move in groups, Enter activates."
                 .into();
     }
+    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("tangent") {
+        // Tangential touch: (x-1.373)^2+1 kisses y=1 without
+        // crossing; the intersection marker/list must show it
+        // even though no grid point lands on x=1.373.
+        app.tab = 4;
+        app.graph.functions = vec![GraphFunction::new("(x-1.373)^2+1"), GraphFunction::new("1")];
+        app.graph.selected = 0;
+        app.graph.range = 5.0;
+        app.graph_cache = None;
+        app.status =
+            "Tangential touch: curves that kiss without crossing are listed as intersections."
+                .into();
+    }
     if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("multi-arg") {
         app.tab = 1;
         app.calc.set_expression("hypot(3,4)+min(9,4,7)");
