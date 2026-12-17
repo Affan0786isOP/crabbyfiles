@@ -117,6 +117,32 @@ pub struct Scan {
     /// layer text is already excluded from `page_texts` and
     /// `page_runs`. See [`crate::optional_content`].
     pub optional_content: crate::optional_content::OptionalContent,
+    /// Embedded-file attachments from the catalog
+    /// `/Names /EmbeddedFiles` name tree (ISO 32000
+    /// §7.11.4), in name-tree order. Decoded bytes are
+    /// carried only when the stream decoded cleanly and
+    /// under the size cap; otherwise `error` names why and
+    /// `data` is empty -- never a partial fake file.
+    pub embedded_files: Vec<EmbeddedFile>,
+}
+
+/// One embedded-file attachment (filespec + EF stream).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmbeddedFile {
+    /// Display name (`/UF` preferred, else `/F`, else the
+    /// name-tree key).
+    pub name: String,
+    pub description: Option<String>,
+    /// `/Subtype` of the EF stream, `#xx` escapes decoded
+    /// (e.g. `text/plain`), when present.
+    pub mime: Option<String>,
+    /// Declared `/Params /Size`, when present.
+    pub declared_size: Option<usize>,
+    /// `/Params /ModDate` verbatim, when present.
+    pub modified: Option<String>,
+    /// Decoded bytes (empty when `error` is set).
+    pub data: Vec<u8>,
+    pub error: Option<String>,
 }
 
 struct Object {
@@ -226,6 +252,8 @@ fn scan_inner(
         }
     }
 
+    out.embedded_files = embedded_files(&catalog.dict, objects);
+
     // Take the model out while pages accumulate evaluation
     // warnings into it, then put it back.
     let optional_content = std::mem::take(&mut out.optional_content);
@@ -239,6 +267,230 @@ fn scan_inner(
     }
     out.optional_content = optional_content;
     out
+}
+
+/// Embedded files from catalog `/Names /EmbeddedFiles`.
+/// Name-tree `/Kids` are walked depth-first with cycle and
+/// count caps; `/Names` pairs are (key, filespec ref).
+/// Inline filespecs and non-Flate EF filters are reported
+/// per-file in `error`, never silently dropped or faked.
+fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<EmbeddedFile> {
+    const MAX_FILES: usize = 256;
+    const MAX_DATA: usize = 64 * 1024 * 1024;
+    let Some(names) = subdict(catalog, "Names", objects) else {
+        return Vec::new();
+    };
+    let Some(tree) = subdict(&names, "EmbeddedFiles", objects) else {
+        return Vec::new();
+    };
+    let mut pairs: Vec<(String, u32)> = Vec::new();
+    fn walk(
+        dict: &str,
+        objects: &HashMap<u32, Object>,
+        visited: &mut HashSet<u32>,
+        pairs: &mut Vec<(String, u32)>,
+        depth: usize,
+    ) {
+        if depth > 16 || pairs.len() >= 256 {
+            return;
+        }
+        if let Some(arr) = array_text(dict, "Names") {
+            pairs.extend(name_tree_pairs(&arr));
+        }
+        for kid in dict_ref_list(dict, "Kids") {
+            if visited.insert(kid) {
+                if let Some(obj) = objects.get(&kid) {
+                    walk(&obj.dict, objects, visited, pairs, depth + 1);
+                }
+            }
+        }
+    }
+    walk(&tree, objects, &mut HashSet::new(), &mut pairs, 0);
+    pairs.truncate(MAX_FILES);
+    pairs
+        .into_iter()
+        .map(|(key, spec_ref)| {
+            let mut file = EmbeddedFile {
+                name: key.clone(),
+                ..EmbeddedFile::default()
+            };
+            let Some(spec) = objects.get(&spec_ref) else {
+                file.error = Some("filespec object missing".into());
+                return file;
+            };
+            file.name = dict_string(&spec.dict, "UF")
+                .or_else(|| dict_string(&spec.dict, "F"))
+                .unwrap_or(key);
+            file.description = dict_string(&spec.dict, "Desc");
+            let Some(ef) = subdict(&spec.dict, "EF", objects) else {
+                file.error = Some("filespec has no /EF stream".into());
+                return file;
+            };
+            let Some(stream_ref) = dict_ref(&ef, "UF").or_else(|| dict_ref(&ef, "F")) else {
+                file.error = Some("filespec /EF has no stream reference".into());
+                return file;
+            };
+            let Some(stream_obj) = objects.get(&stream_ref) else {
+                file.error = Some("embedded-file stream object missing".into());
+                return file;
+            };
+            file.mime = dict_name(&stream_obj.dict, "Subtype");
+            if let Some(params) = subdict(&stream_obj.dict, "Params", objects) {
+                file.declared_size = dict_number(&params, "Size");
+                file.modified = dict_string(&params, "ModDate");
+            }
+            let Some(raw) = &stream_obj.stream else {
+                file.error = Some("embedded-file object has no stream".into());
+                return file;
+            };
+            match decode_stream_strict(&stream_obj.dict, raw) {
+                Ok(data) if data.len() <= MAX_DATA => file.data = data,
+                Ok(data) => {
+                    file.error = Some(format!(
+                        "embedded file is {} bytes, over the {MAX_DATA}-byte cap",
+                        data.len()
+                    ))
+                }
+                Err(e) => file.error = Some(e),
+            }
+            file
+        })
+        .collect()
+}
+
+/// `/Key << ... >>` inline sub-dictionary text, or the
+/// referenced object's dictionary for `/Key N G R`.
+fn subdict(dict: &str, key: &str, objects: &HashMap<u32, Object>) -> Option<String> {
+    if let Some(r) = dict_ref(dict, key) {
+        return objects.get(&r).map(|o| o.dict.clone());
+    }
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let inner = rest.strip_prefix("<<")?;
+    // Balanced << >> scan, literal strings skipped.
+    let bytes = inner.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'(', _) => {
+                let (_, used) = read_literal(bytes, i + 1);
+                i += 1 + used;
+                continue;
+            }
+            (b'<', b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            (b'>', b'>') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(inner[..i].to_string());
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// `/Key [ ... ]` array text (balanced brackets, literal
+/// strings skipped).
+fn array_text(dict: &str, key: &str) -> Option<String> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let inner = rest.strip_prefix('[')?;
+    let bytes = inner.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let (_, used) = read_literal(bytes, i + 1);
+                i += 1 + used;
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(inner[..i].to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Name-tree `/Names` pairs: alternating string keys and
+/// filespec refs. Non-ref values are skipped honestly
+/// (inline filespecs are not resolved).
+fn name_tree_pairs(arr: &str) -> Vec<(String, u32)> {
+    let bytes: Vec<u8> = arr.chars().map(|c| c as u32 as u8).collect();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    let mut pending_key: Option<String> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let (raw, used) = read_literal(&bytes, i + 1);
+                pending_key = Some(decode_pdf_string(&raw));
+                i += 1 + used;
+            }
+            b'<' if bytes.get(i + 1) != Some(&b'<') => {
+                if let Some(end) = arr[i..].find('>') {
+                    pending_key = Some(decode_pdf_string(&decode_hex(&arr[i + 1..i + end])));
+                    i += end + 1;
+                } else {
+                    break;
+                }
+            }
+            b'0'..=b'9' => {
+                if let Some((num, used)) = parse_ref_len(&arr[i..]) {
+                    if let Some(key) = pending_key.take() {
+                        pairs.push((key, num));
+                    }
+                    i += used;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    pairs
+}
+
+/// `/Key /Name` value with `#xx` escapes decoded.
+fn dict_name(dict: &str, key: &str) -> Option<String> {
+    let pos = find_key(dict, &format!("/{key}"))?;
+    let rest = dict[pos + key.len() + 1..].trim_start();
+    let name = rest.strip_prefix('/')?;
+    let token: String = name
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')'))
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&token[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn collect_pages(
