@@ -863,6 +863,32 @@ mod tests {
     }
 
     #[test]
+    fn by_year_day_rule_survives_store_round_trip() {
+        // The store shares the ICS RRULE text, so a BYYEARDAY
+        // yearly rule persists losslessly (incl. BYSETPOS
+        // selecting from the year-day set).
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut event = Event::new(
+            "yd",
+            "work",
+            "Year markers",
+            dt(2027, 4, 10, 9, 0),
+            dt(2027, 4, 10, 10, 0),
+        );
+        let mut rule = RecurrenceRule::new(Frequency::Yearly);
+        rule.count = Some(4);
+        rule.by_year_day = vec![1, 100, 200, 300];
+        rule.by_set_pos = vec![2, -1];
+        event.recurrence = Some(rule);
+        store.add_event(event);
+        let text = serialize_store(&store);
+        assert!(text.contains("BYYEARDAY=1,100,200,300"), "{text}");
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+    }
+
+    #[test]
     fn reminder_repeat_suffix_and_old_shape() {
         // Plain alarms keep the original v1 record shape; a
         // repeating alarm appends count + interval seconds.
