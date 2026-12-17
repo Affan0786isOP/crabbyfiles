@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Notes hardening (2026-12-17)
+- **Store**: atomic private save (unique `create_new` temp,
+  0600, fsync + rename + parent fsync; planted temp/destination
+  symlinks never followed), bounded load (128 MiB, regular
+  files only), record/field caps, duplicate `next-id`/`body`/
+  `revision-meta` rejection, attachment path/hash/mime/size
+  validation, linear-time record indexing.
+- **Import/export**: import folder entry/file/per-file/total
+  caps enforced before any note is inserted, symlinked
+  markdown refused, attachment count/per-file/total caps;
+  export markdown is `create_new` 0600 with slug suffixing past
+  existing files/symlinks, attachment copy is symlink-safe on
+  both sides, capped, and never overwrites.
+- **Sync**: manifest byte/record/clock/hash caps, sync-id
+  grammar (traversal ids rejected), exactly one device record
+  before records, duplicate attachment-hash rejection,
+  saturating vector-clock/retention arithmetic, remote-note
+  validation before apply, fresh local attachment ids on
+  pull/conflict, idempotent conflict re-apply. Re-verified
+  against the landed #254 folder transport at merge.
+
 ### Office Leap-1 finalization (chief, 2026-12-17)
 - Manifest MIME associations completed (docx/xlsx/pptx/odt/ods/
   odp/csv) and `apps/office/generated/` listing/website JSON
@@ -73,6 +94,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   (`--locale`); AVIF/HEIC explicit open is a named refusal;
   `apps/viewer/app.toml` finalized (associations, honest
   limits, hand-written long description in crate README).
+
 ### Security persistence + quarantine hardening (2026-12-17)
 - **Atomic private writes**: vault and durable state
   (privacy/policy/quarantine/audit) now stage through a unique
@@ -122,7 +144,6 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-
 ### Tasks Leap-1 finalization (2026-12-17)
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
