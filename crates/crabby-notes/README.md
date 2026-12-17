@@ -18,8 +18,9 @@ cargo run --manifest-path crates/crabby-notes/Cargo.toml -- --theme glass --rend
 
 With no `--store`, seeded demo notes are shown (labelled
 "DEMO DATA") and nothing is saved. With `--store PATH`, notes
-persist to that local file (atomic write-temp-then-rename) and
-autosave on change.
+persist to that local file (atomic unique-temp create_new 0600
+write, fsync, rename; bounded 128 MiB load) and autosave on
+change.
 
 ## Window
 
@@ -88,10 +89,14 @@ not an image or emoji.
   snippets; trashed notes excluded, archived flagged.
 - `persist` — strict line-oriented store format (v2, with
   revision records and exact per-tag records; v1 files still
-  load) with atomic save/load; markdown export with front
-  matter and import that
+  load) with atomic private save / bounded load, record and
+  field caps, duplicate-record and unsafe-attachment
+  rejection; markdown export with front matter (`create_new`
+  0600, never overwrites or follows planted symlinks,
+  attachment copy symlink-safe and capped) and import that
   also accepts plain markdown (first `# heading` or file name
-  as title), single-note and whole-directory.
+  as title), single-note and whole-directory, with folder
+  entry/file/byte caps and symlinked markdown refused.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
   behind permissions + confirmation, and revision history
@@ -152,5 +157,8 @@ cargo test --manifest-path crates/crabby-notes/Cargo.toml
 `SYNC_DESIGN.md` + `src/sync.rs`: local-first manifest/blob sync
 (stable sync ids, SHA-256 content addressing, vector clocks,
 three-way merge with conflict copies, 90-day tombstones). Core
-logic is implemented and unit-tested; no transport is wired yet
-and no live sync service is claimed.
+logic is implemented and unit-tested, with hostile-manifest
+caps, sync-id grammar, remote-note validation and idempotent
+conflict apply; no transport is wired yet in this branch
+(folder transport is PR #254) and no live sync service is
+claimed. Revision snapshots do not carry attachment records.
