@@ -704,7 +704,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn extreme_and_malformed_inputs_do_not_panic_or_wrap() {
         assert_eq!(parse_offset_hhmm("+1400"), Some(840));
         assert_eq!(parse_offset_hhmm("+1401"), None);

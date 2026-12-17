@@ -513,21 +513,14 @@ fn clamp_boundary(text: &str, offset: usize) -> usize {
     o
 }
 
+/// Multi-cursor horizontal steps are grapheme steps, like
+/// single-cursor movement.
 fn prev_boundary(text: &str, offset: usize) -> usize {
-    text[..offset.min(text.len())]
-        .char_indices()
-        .next_back()
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    crate::grapheme::prev_grapheme(text, offset)
 }
 
 fn next_boundary(text: &str, offset: usize) -> usize {
-    let o = offset.min(text.len());
-    text[o..]
-        .chars()
-        .next()
-        .map(|c| o + c.len_utf8())
-        .unwrap_or(o)
+    crate::grapheme::next_grapheme(text, offset)
 }
 
 fn step_boundary(text: &str, offset: usize, delta: isize) -> usize {
