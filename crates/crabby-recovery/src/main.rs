@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -194,10 +195,12 @@ struct App {
     create_admin: bool,
     focus: Field,
     dialog_result: Option<String>,
+    locale: Locale,
+    a11y: SuiteA11y,
 }
 
 impl App {
-    fn new(theme: Theme, demo: bool, section: Section) -> Self {
+    fn new(theme: Theme, demo: bool, section: Section, locale: Locale) -> Self {
         let state = if demo {
             sample_state(now_unix())
         } else {
@@ -215,11 +218,15 @@ impl App {
         );
         Self {
             theme,
-            status: if demo {
-                "Sample data (--demo): not read from this machine. Destructive actions stay disabled.".into()
-            } else {
-                "Read-only scan complete. Restore, reset and drive writes are disabled in this build.".into()
-            },
+            status: tr(
+                locale,
+                if demo {
+                    I18nKey::SampleData
+                } else {
+                    I18nKey::ReadOnlyScan
+                },
+            )
+            .into(),
             state,
             section,
             selected,
@@ -232,6 +239,8 @@ impl App {
             create_admin: false,
             focus: Field::Label,
             dialog_result: None,
+            locale,
+            a11y: SuiteA11y::load(),
         }
     }
 
@@ -730,7 +739,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         l.theme_btns,
         l.theme_btns[0].x(),
         Some((
-            "Refresh",
+            tr(app.locale, I18nKey::Refresh),
             l.refresh_btn,
             l.refresh_btn.contains(app.hover),
             false,
@@ -766,6 +775,41 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
     }
+    app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
+}
+
+fn section_key(section: Section) -> I18nKey {
+    match section {
+        Section::Points => I18nKey::Points,
+        Section::Backup => I18nKey::Backup,
+        Section::Startup => I18nKey::Startup,
+        Section::Reset => I18nKey::Reset,
+        Section::Drive => I18nKey::Drive,
+    }
+}
+
+/// Semantic hits for keyboard/AT: nav, theme, refresh, footer.
+/// Activation reuses click() at the rect centre, so pointer,
+/// keyboard and AT cannot drift apart.
+fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
+    let l = layout(w, h);
+    let mut hits = Hits::default();
+    let mut rects = Vec::new();
+    let push = |hits: &mut Hits, rects: &mut Vec<(String, Rect)>, r: Rect, id: &str, label: &str, selected: bool| {
+        hits.push_semantic(r, id, HitMeta::button(label.to_string()).selected(selected));
+        rects.push((id.to_string(), r));
+    };
+    for (i, section) in Section::ALL.iter().enumerate() {
+        push(&mut hits, &mut rects, l.nav[i], &format!("nav:{i}"),
+             tr(app.locale, section_key(*section)), app.section == *section);
+    }
+    for (i, name) in ["Light", "Dark", "Glass"].iter().enumerate() {
+        push(&mut hits, &mut rects, l.theme_btns[i], &format!("theme:{i}"), name, false);
+    }
+    push(&mut hits, &mut rects, l.refresh_btn, "refresh", tr(app.locale, I18nKey::Refresh), false);
+    push(&mut hits, &mut rects, l.primary_btn, "primary", tr(app.locale, I18nKey::CreatePoint), false);
+    push(&mut hits, &mut rects, l.secondary_btn, "secondary", tr(app.locale, I18nKey::RestoreSelected), false);
+    (hits, rects)
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -787,7 +831,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         draw_icon(p, *section, r.x() + 26.0, r.center().y, icon_color);
         text.draw(
             p,
-            section.label(),
+            tr(app.locale, section_key(*section)),
             r.x() + 48.0,
             r.center().y + 5.0,
             14.0,
@@ -798,7 +842,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 app,
                 text,
                 p,
-                "DISABLED",
+                tr(app.locale, I18nKey::Disabled),
                 r.right() - 8.0,
                 r.center().y,
                 t.danger,
@@ -810,7 +854,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let base = l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * 34.0 - 28.0;
     text.draw(
         p,
-        "PROVIDERS",
+        tr(app.locale, I18nKey::Providers),
         l.sidebar.x() + 20.0,
         base,
         11.5,
@@ -1784,7 +1828,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.secondary_btn,
-                "Restore selected",
+                tr(app.locale, I18nKey::RestoreSelected),
                 ButtonStyle::DangerDisabled,
             );
             button(
@@ -1792,7 +1836,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.primary_btn,
-                "Create restore point…",
+                tr(app.locale, I18nKey::CreatePoint),
                 ButtonStyle::Primary,
             );
         }
@@ -1802,7 +1846,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.secondary_btn,
-                "Write drive",
+                tr(app.locale, I18nKey::WriteDrive),
                 ButtonStyle::DangerDisabled,
             );
             button(
@@ -1810,7 +1854,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.primary_btn,
-                "Plan recovery drive…",
+                tr(app.locale, I18nKey::PlanDrive),
                 ButtonStyle::Primary,
             );
         }
@@ -1820,7 +1864,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.primary_btn,
-                "Reset (disabled)",
+                tr(app.locale, I18nKey::ResetDisabled),
                 ButtonStyle::DangerDisabled,
             );
         }
@@ -1830,7 +1874,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 l.primary_btn,
-                "Create restore point…",
+                tr(app.locale, I18nKey::CreatePoint),
                 ButtonStyle::Primary,
             );
         }
@@ -2240,7 +2284,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text,
                 p,
                 dl.primary_btn,
-                "Reset (disabled)",
+                tr(app.locale, I18nKey::ResetDisabled),
                 ButtonStyle::DangerDisabled,
             );
         }
@@ -2474,6 +2518,15 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    if args.export_csv {
+        let state = if args.demo {
+            sample_state(now_unix())
+        } else {
+            scan_system()
+        };
+        print!("{}", export_inventory_csv(&state));
+        return;
+    }
     if args.once || args.json {
         let state = if args.demo {
             sample_state(now_unix())
@@ -2496,6 +2549,7 @@ fn main() {
         }
         return;
     }
+    let prefs = Prefs::load();
     let choice = args
         .theme
         .or_else(|| {
@@ -2503,11 +2557,19 @@ fn main() {
                 .ok()
                 .and_then(|v| parse_theme(&v))
         })
-        .unwrap_or(ThemeChoice::Glass);
+        .unwrap_or(prefs.theme);
+    let locale = args.locale.unwrap_or_else(|| {
+        if std::env::var_os("CRABBY_RECOVERY_LOCALE").is_some() {
+            Locale::from_env()
+        } else {
+            prefs.locale
+        }
+    });
     let mut app = App::new(
         theme_from(choice),
         args.demo,
-        args.section.unwrap_or(Section::Points),
+        args.section.unwrap_or(prefs.section),
+        locale,
     );
     if let Some(dialog) = &args.dialog {
         match dialog.as_str() {
@@ -2557,7 +2619,19 @@ fn main() {
     loop {
         let mut dirty = true;
         match window.next_event(Duration::from_millis(250)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                let _ = Prefs {
+                    theme: match app.theme.kind {
+                        ThemeKind::Light => ThemeChoice::Light,
+                        ThemeKind::Dark => ThemeChoice::Dark,
+                        ThemeKind::Glass => ThemeChoice::Glass,
+                    },
+                    section: app.section,
+                    locale: app.locale,
+                }
+                .save();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -2605,6 +2679,15 @@ fn main() {
                             Field::Label => Field::Phrase,
                             Field::Phrase => Field::Label,
                         };
+                    } else if app.dialog.is_none() {
+                        let (hits, _) = build_hits(&app, w as f32, h as f32);
+                        app.a11y.sync_hits(&hits);
+                        let key = if modifiers.shift {
+                            A11yKey::ShiftTab
+                        } else {
+                            A11yKey::Tab
+                        };
+                        let _ = app.a11y.handle_key(key);
                     }
                 }
                 Key::Backspace => {
@@ -2623,6 +2706,16 @@ fn main() {
                 Key::Enter => {
                     if matches!(app.dialog, Some(Dialog::Create)) {
                         app.review_create_plan();
+                    } else if app.dialog.is_none() {
+                        if let A11yKeyOutcome::Activate(id) =
+                            app.a11y.handle_key(A11yKey::Enter)
+                        {
+                            let (_, rects) = build_hits(&app, w as f32, h as f32);
+                            if let Some((_, r)) = rects.iter().find(|(i, _)| *i == id) {
+                                let c = r.center();
+                                click(&mut app, c.x, c.y, w as f32, h as f32);
+                            }
+                        }
                     }
                 }
                 Key::Down => {
@@ -2649,6 +2742,8 @@ fn main() {
             _ => {}
         }
         if dirty {
+            let (hits, _) = build_hits(&app, w as f32, h as f32);
+            app.a11y.sync_hits(&hits);
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));

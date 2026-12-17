@@ -473,3 +473,81 @@ bundle anyway and note the generator hookup as an honest limit.
   never a custom-domain address (Resend daily limit).
 - No spending, no secrets in chat/files/logs/email, no personal
   identifiers in public posts or commits.
+
+## Pruned scope and huge leaps (Roshan, 2026-12-17 — supersedes the 53,280 checklist)
+
+Roshan directed: audit and prune everything; we do need a nice OS
+eventually, kernel, shell and everything, but the inflated checklist
+delays development; huge scopes for each leap. Audit result: the old
+53,280 was template arithmetic (296 components x 180 identical items:
+24 API verbs + 12 dimensions x 13 sub-checks for every component),
+at 12.03%. It double-counted duplicates, applied irrelevant
+verbs/dimensions per component, and put own-kernel research in the
+same denominator as launch apps. Nothing Roshan wants is deleted:
+shell, Settings, compatibility and kernel all remain, sequenced as
+leaps instead of one denominator.
+
+Realistic pruned scope: **8,428 items**, 27 duplicates pruned
+(one owner each now).
+
+| Scope | Items | Done est. | Meaning |
+|---|---:|---:|---|
+| Launch | 4,836 | ~26% (~1,266) | 19 apps + system tools, core shell, core Settings, shared platform, release/website/hardware/distro/security |
+| Later complete OS | 2,648 | ~2% | Remaining apps/settings/shell/shared for a complete nice OS |
+| Later compatibility | 320 | ~4% | Proton/Wine, VM fallback, loaders, Win32/POSIX surfaces |
+| Research kernel | 624 | ~1% | Own Rust kernel/drivers; Linux kernel used meanwhile, never a launch blocker |
+
+- Settings launch scope is **42 core pages** (840 items), not
+  93 pages x 180. 44 later pages (704) are complete-OS scope;
+  7 Settings duplicates pruned. Quality dimensions
+  (a11y/i18n/security/perf/visual/testing/docs/recovery) are gates
+  inside each bundle, not 13 items x 12 dimensions per component.
+- Launch breakdown: apps/system tools 1,552 (~41% done), shared
+  platform 1,152 (~21%), Settings core 840 (~10%), shell core 792
+  (~24%), cross-cutting release/website/hardware/distro/security
+  500 (~24% est.). Core 19 apps alone ~57% average.
+
+### The leaps (unit of work from now)
+
+Each subagent run = one huge vertical bundle inside a leap, testing
+once at the end, owed tests in `docs/TESTING_BACKLOG.md`, checkpoint
+commits, self-review plus cross-review, no self-merge, equal
+authority with no waiting for permission, Discussion coordination
+(all threads; new topics get new threads), PRs code review only,
+30-minute check-ins. Lanes unchanged: chief 7 / Tejaswi 6 / Remy 6.
+
+1. **Leap 1 (now):** finish launch apps/system tools + Clipboard,
+   manifest/standalone packaging per app.
+2. **Leap 2:** shell core complete (desktop/taskbar/Start/launcher/
+   search/quick settings/notifications/Alt-Tab/workspaces/
+   login-lock/agent approvals) as a few huge bundles, not
+   22 surfaces one by one.
+3. **Leap 3:** Settings core complete — 42 pages wired to real
+   backends, in category bundles (System, Devices, Network,
+   Personalization, Apps, Accounts, Time/Language, Accessibility,
+   Privacy, Update).
+4. **Leap 4:** shared platform hardening (agent API/permissions/
+   audit/undo, search, sync, update/package, identity/vault,
+   notifications) + security review.
+5. **Leap 5:** release — signing/Store, installers per app + suite,
+   website hub + 19 app pages, real Windows/Mac/Linux/LAN hardware
+   QA, CI green, v0.2 launch waves.
+6. **Leap 6:** distro — ISO/installer/persistence/recovery/OOBE on
+   the Linux kernel, Crabby shell default.
+7. **Leap 7:** complete OS — later apps/settings/shell/shared
+   (2,648 items).
+8. **Leap 8:** compatibility — Proton/Wine execution, VM fallback,
+   per-app fixes (320 items).
+9. **Leap 9:** kernel research — Rust kernel/drivers/personalities
+   (624 items), only after the OS is nice. This supersedes the
+   earlier "kernel/compat/distro paused" wording: they are sequenced
+   leaps 6-9, not deleted and not launch blockers.
+
+### Dashboard rule
+
+Report three numbers, never one inflated single percentage:
+**Launch %** (of 4,836), **Complete-OS %** (of 8,428 incl.
+compat/kernel research, or 7,804 excl. kernel — say which), and
+**Core apps %**. The old 53,280 is kept only as history. Pure Rust,
+own UI engine, audited pure-Rust deps, honest stubs, no outreach,
+no spending, no secrets — unchanged for every agent.
