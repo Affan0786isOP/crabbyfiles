@@ -14,6 +14,8 @@
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
 //!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
+//!       Ctrl+, or the Settings button opens the settings panel
+//!       (font size -/+/reset, Esc closes) ·
 //!       Ctrl+Up/Down jump between shell-integration prompts ·
 //!       URLs/paths in output are underlined; Ctrl+click opens
 //!       them (http/https/mailto via the OS handler, file paths
@@ -54,7 +56,8 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|
-//! shell-exited|truecolor|block-selection|xtwinops seeds chrome focus / those
+//! shell-exited|truecolor|block-selection|settings|xtwinops seeds
+//! chrome focus / those
 //! screenshot-QA states (issue #11);
 
 //! CRABBY_TERMINAL_KITTY=1 seeds a kitty-graphics pattern
@@ -77,7 +80,8 @@ use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{
-    clamp_font_size, default_session_path, SessionState, SplitState, TabState,
+    clamp_font_size, default_session_path, SessionState, SplitState, TabState, MAX_FONT_SIZE,
+    MIN_FONT_SIZE,
 };
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
@@ -223,6 +227,11 @@ struct App {
     selection: Option<Selection>,
     /// Terminal font size (Ctrl+=/-/0 zoom), points.
     font_size: f32,
+    /// Settings panel (font size) open.
+    settings_open: bool,
+    /// Font size changed; the main loop (which owns the
+    /// session path) persists it, whichever control changed it.
+    font_save_pending: bool,
     /// Transient status-bar notice (copy/paste/link feedback).
     notice: Option<String>,
     /// Text waiting to be put on the OS clipboard by the main
@@ -263,6 +272,8 @@ impl App {
             find_tab: 0,
             selection: None,
             font_size: FONT_SIZE,
+            settings_open: false,
+            font_save_pending: false,
             notice: None,
             pending_copy: None,
             last_click: None,
@@ -412,6 +423,19 @@ impl App {
                 self.blink_on = true;
                 true
             }
+            "settings" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ crabby-terminal\r\nSettings panel: font size, persisted in the session file\r\nCtrl+= / Ctrl+- / Ctrl+0 do the same from the keyboard\r\n$ ",
+                    );
+                }
+                // Non-default size so Reset is enabled in the
+                // shot; direct field set, no save/notice.
+                self.font_size = clamp_font_size(16.0);
+                self.settings_open = true;
+                self.blink_on = true;
+                true
+            }
             "xtwinops" => {
                 // Real XTWINOPS queries through the grid; the
                 // replies are captured (probe_responses) and
@@ -443,6 +467,24 @@ impl App {
             }
             _ => false,
         }
+    }
+    /// The one font-zoom path: keyboard (Ctrl+=/-/0), the
+    /// settings panel buttons and AT activation all land here,
+    /// so clamp, notice and persistence cannot drift. Geometry
+    /// follows automatically (the loop recomputes pane sizes
+    /// from `font_size` every frame). The main loop saves the
+    /// session when `font_save_pending` is set.
+    fn set_font_size(&mut self, size: f32) {
+        self.font_size = clamp_font_size(size);
+        self.font_save_pending = true;
+        self.notice = Some(if self.font_size == FONT_SIZE {
+            format!("Font size {:.0}pt (saved)", self.font_size)
+        } else {
+            format!(
+                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
+                self.font_size
+            )
+        });
     }
     fn cycle_theme(&mut self) {
         let kind = match self.theme.kind {
@@ -501,6 +543,11 @@ impl App {
                 self.find_open = true;
                 self.refresh_find(true);
             }
+            "settings" => self.settings_open = !self.settings_open,
+            "settings-close" => self.settings_open = false,
+            "settings-font-decrease" => self.set_font_size(self.font_size - 1.0),
+            "settings-font-increase" => self.set_font_size(self.font_size + 1.0),
+            "settings-font-reset" => self.set_font_size(FONT_SIZE),
             _ => {}
         }
     }
@@ -535,6 +582,11 @@ impl App {
             return false;
         }
         if key == Key::Escape {
+            if self.settings_open {
+                self.settings_open = false;
+                self.notice = Some("Settings closed".into());
+                return true;
+            }
             self.chrome_focus = false;
             self.notice = Some("Terminal focus".into());
             return true;
@@ -581,7 +633,10 @@ impl App {
                 self.activate(&id, cols, rows);
                 // Landing in a tab/pane/profile returns typing
                 // focus to the terminal; find stepping stays.
-                if !id.starts_with("find-") && !id.starts_with("tab-close:") {
+                if !id.starts_with("find-")
+                    && !id.starts_with("settings")
+                    && !id.starts_with("tab-close:")
+                {
                     self.chrome_focus = false;
                 }
             }
@@ -822,7 +877,7 @@ impl App {
 
 // ---------- layout ----------
 fn tab_width(w: f32, count: usize) -> f32 {
-    let avail = (w - 580.0).max(200.0);
+    let avail = (w - 664.0).max(200.0);
     (avail / count.max(1) as f32).clamp(120.0, 220.0)
 }
 fn tab_rect(i: usize, w: f32, count: usize) -> Rect {
@@ -873,8 +928,24 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect) {
 }
 
 fn split_rect(i: usize, w: f32) -> Rect {
-    // Split buttons sit left of the profile launchers.
-    Rect::new(w - 472.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
+    // Split buttons sit left of Settings + the profile launchers.
+    Rect::new(w - 556.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
+}
+fn settings_button_rect(w: f32) -> Rect {
+    Rect::new(w - 336.0, 8.0, 76.0, 32.0)
+}
+
+/// Settings card geometry: (card, decrease, increase, reset,
+/// close). Top-right under the tab bar, like the find card.
+fn settings_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect) {
+    let cw = 360.0f32.min(w - 24.0);
+    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 150.0);
+    let btn_y = card.y() + 62.0;
+    let decrease = Rect::new(card.x() + 16.0, btn_y, 44.0, 36.0);
+    let increase = Rect::new(card.x() + 68.0, btn_y, 44.0, 36.0);
+    let reset = Rect::new(card.x() + 120.0, btn_y, 76.0, 36.0);
+    let close = Rect::new(card.right() - 44.0, card.y() + 10.0, 32.0, 32.0);
+    (card, decrease, increase, reset, close)
 }
 const PANE_HEADER_H: f32 = 28.0;
 fn body_area(w: f32, h: f32) -> Rect {
@@ -1018,7 +1089,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     // New-tab (+ = default profile) and profile launchers.
     let nr = new_tab_rect(w, count);
-    if nr.right() < w - 482.0 {
+    if nr.right() < w - 566.0 {
         app.hits.push_semantic(
             nr,
             "new-tab",
@@ -1092,6 +1163,45 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().y + 4.5,
             13.0,
             if active_split { Color::WHITE } else { t.text },
+        );
+    }
+    {
+        let r = settings_button_rect(w);
+        suite::button_surface(
+            &mut p,
+            r,
+            if app.settings_open {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: r.contains(app.hover),
+                focused: app.settings_open,
+                ..Default::default()
+            },
+        );
+        app.hits.push_semantic(
+            r,
+            "settings",
+            HitMeta::button("Settings")
+                .role(Role::ToggleButton)
+                .checked(app.settings_open)
+                .access_key('s')
+                .shortcut("Ctrl+,"),
+        );
+        text.draw(
+            &mut p,
+            "Settings",
+            r.center().x - text.width("Settings", 13.0) / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            if app.settings_open {
+                Color::WHITE
+            } else {
+                t.text
+            },
         );
     }
     for (i, kind) in ProfileKind::all().iter().enumerate() {
@@ -1356,6 +1466,122 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     t.text,
                 );
             }
+        }
+        // Settings card: font size only — the one persisted
+        // setting with no other UI. Buttons route through
+        // App::activate -> set_font_size, the Ctrl+=/-/0 path.
+        if app.settings_open {
+            let (card, decrease, increase, reset, close) = settings_layout(w);
+            p.shadow(
+                card,
+                10.0,
+                Point::new(0.0, 4.0),
+                14.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect(card, 10.0, t.dialog_surface());
+            p.border(card, 10.0, 1.0, t.border);
+            app.hits.push_semantic(
+                card,
+                "settings-dialog",
+                HitMeta::button(format!(
+                    "Terminal settings: font size {:.0} points",
+                    app.font_size
+                ))
+                .role(Role::Dialog)
+                .disabled(true),
+            );
+            text.draw(
+                &mut p,
+                "Settings",
+                card.x() + 16.0,
+                card.y() + 28.0,
+                16.0,
+                t.text,
+            );
+            let size_label = format!(
+                "Font size: {:.0}pt  ({:.0}\u{2013}{:.0}pt, default {:.0}pt)",
+                app.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE, FONT_SIZE
+            );
+            text.draw(
+                &mut p,
+                &size_label,
+                card.x() + 16.0,
+                card.y() + 52.0,
+                13.5,
+                t.text,
+            );
+            for (r, id, name, label, shortcut) in [
+                (
+                    decrease,
+                    "settings-font-decrease",
+                    "Decrease font size",
+                    "-",
+                    "Ctrl+-",
+                ),
+                (
+                    increase,
+                    "settings-font-increase",
+                    "Increase font size",
+                    "+",
+                    "Ctrl+=",
+                ),
+                (
+                    reset,
+                    "settings-font-reset",
+                    "Reset font size",
+                    "Reset",
+                    "Ctrl+0",
+                ),
+                (close, "settings-close", "Close settings", "\u{d7}", "Esc"),
+            ] {
+                let at_limit = (id == "settings-font-decrease" && app.font_size <= MIN_FONT_SIZE)
+                    || (id == "settings-font-increase" && app.font_size >= MAX_FONT_SIZE)
+                    || (id == "settings-font-reset" && app.font_size == FONT_SIZE);
+                suite::button_surface(
+                    &mut p,
+                    r,
+                    if at_limit {
+                        suite::Btn::Disabled
+                    } else {
+                        suite::Btn::Normal
+                    },
+                    &suite::palette(t.kind),
+                    suite::BtnState {
+                        hover: r.contains(app.hover) && !at_limit,
+                        ..Default::default()
+                    },
+                );
+                app.hits.push_semantic(
+                    r,
+                    id,
+                    HitMeta::button(name).shortcut(shortcut).disabled(at_limit),
+                );
+                text.draw(
+                    &mut p,
+                    label,
+                    r.center().x - text.width(label, 14.0) / 2.0,
+                    r.center().y + 5.0,
+                    14.0,
+                    if at_limit { t.text_faint } else { t.text },
+                );
+            }
+            text.draw(
+                &mut p,
+                "Saved in the session file on change, restored on start.",
+                card.x() + 16.0,
+                card.y() + 122.0,
+                12.0,
+                t.text_muted,
+            );
+            text.draw(
+                &mut p,
+                "CRABBY_TERMINAL_SESSION=off disables persistence.",
+                card.x() + 16.0,
+                card.y() + 140.0,
+                12.0,
+                t.text_muted,
+            );
         }
         // Status bar: navy chrome, focused pane's session.
         suite::panel_gradient(
@@ -1906,6 +2132,29 @@ fn click(
     modifiers: Modifiers,
 ) -> bool {
     let pt = Point::new(x, y);
+    if app.settings_open {
+        let (card, decrease, increase, reset, close) = settings_layout(w);
+        for (r, id) in [
+            (decrease, "settings-font-decrease"),
+            (increase, "settings-font-increase"),
+            (reset, "settings-font-reset"),
+            (close, "settings-close"),
+        ] {
+            if r.contains(pt) {
+                app.a11y.pointer_focus(id);
+                app.activate(id, cols, rows);
+                return true;
+            }
+        }
+        if card.contains(pt) {
+            return true;
+        }
+    }
+    if settings_button_rect(w).contains(pt) {
+        app.a11y.pointer_focus("settings");
+        app.activate("settings", cols, rows);
+        return true;
+    }
     if app.find_open {
         let (card, prev, next, close) = find_layout(w);
         if prev.contains(pt) {
@@ -1944,7 +2193,7 @@ fn click(
             return true;
         }
     }
-    if new_tab_rect(w, count).contains(pt) && new_tab_rect(w, count).right() < w - 482.0 {
+    if new_tab_rect(w, count).contains(pt) && new_tab_rect(w, count).right() < w - 566.0 {
         app.a11y.pointer_focus("new-tab");
         app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
         return true;
@@ -2802,6 +3051,10 @@ fn main() {
         if app.poll_a11y_commands(cols, rows) {
             dirty = true;
         }
+        if app.font_save_pending {
+            app.font_save_pending = false;
+            save_session(&app, &session_path);
+        }
         if app.quit {
             save_session(&app, &session_path);
             break;
@@ -2878,6 +3131,10 @@ fn main() {
                     save_session(&app, &session_path);
                     break;
                 }
+                if app.font_save_pending {
+                    app.font_save_pending = false;
+                    save_session(&app, &session_path);
+                }
                 dirty = true;
             }
             Some(Event::PasteText(pasted)) => {
@@ -2920,7 +3177,10 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                if app.chrome_focus && app.a11y.focused_id() != Some("find-query") {
+                if app.settings_open {
+                    // Panel is modal for typing: +/-/0/Esc are
+                    // handled as keys, text does not reach shell.
+                } else if app.chrome_focus && app.a11y.focused_id() != Some("find-query") {
                     // Chrome-focus mode: typing does not reach
                     // the shell (Esc/F6 returns).
                 } else if app.find_open {
@@ -2948,6 +3208,30 @@ fn main() {
                 if app.quit {
                     save_session(&app, &session_path);
                     break;
+                }
+                if app.settings_open && !handled && !shortcut {
+                    match key {
+                        Key::Escape => {
+                            app.settings_open = false;
+                            app.notice = Some("Settings closed".into());
+                            handled = true;
+                        }
+                        Key::Char(c)
+                            if !modifiers.ctrl && !modifiers.alt && (c == '+' || c == '=') =>
+                        {
+                            app.set_font_size(app.font_size + 1.0);
+                            handled = true;
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && c == '-' => {
+                            app.set_font_size(app.font_size - 1.0);
+                            handled = true;
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && c == '0' => {
+                            app.set_font_size(FONT_SIZE);
+                            handled = true;
+                        }
+                        _ => {}
+                    }
                 }
                 if app.find_open && !shortcut {
                     match key {
@@ -2987,25 +3271,16 @@ fn main() {
                         Key::Char(c)
                             if modifiers.ctrl && !modifiers.alt && (c == '=' || c == '+') =>
                         {
-                            app.font_size = clamp_font_size(app.font_size + 1.0);
-                            save_session(&app, &session_path);
-                            app.notice = Some(format!(
-                                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
-                                app.font_size
-                            ));
+                            app.set_font_size(app.font_size + 1.0);
                         }
                         Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '-' => {
-                            app.font_size = clamp_font_size(app.font_size - 1.0);
-                            save_session(&app, &session_path);
-                            app.notice = Some(format!(
-                                "Font size {:.0}pt (saved) \u{b7} Ctrl+0 resets",
-                                app.font_size
-                            ));
+                            app.set_font_size(app.font_size - 1.0);
                         }
                         Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '0' => {
-                            app.font_size = FONT_SIZE;
-                            save_session(&app, &session_path);
-                            app.notice = Some(format!("Font size {:.0}pt (saved)", app.font_size));
+                            app.set_font_size(FONT_SIZE);
+                        }
+                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == ',' => {
+                            app.settings_open = !app.settings_open;
                         }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'f') => {
                             app.find_open = !app.find_open;
@@ -3071,6 +3346,10 @@ fn main() {
                             }
                         }
                     }
+                }
+                if app.font_save_pending {
+                    app.font_save_pending = false;
+                    save_session(&app, &session_path);
                 }
                 dirty = true;
             }
@@ -3239,6 +3518,8 @@ mod tests {
             find_tab: 0,
             selection: None,
             font_size: FONT_SIZE,
+            settings_open: false,
+            font_save_pending: false,
             notice: None,
             pending_copy: None,
             last_click: None,
@@ -3291,6 +3572,77 @@ mod tests {
             Some(" 4096\n  512\n65536\n 8192")
         );
         assert!(app.notice.as_deref().unwrap().contains("Copied block"));
+    }
+
+    #[test]
+    fn settings_panel_shares_the_keyboard_zoom_path() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("settings"));
+        assert!(app.settings_open);
+        assert_eq!(app.font_size, 16.0);
+        // Panel buttons: same clamp/notice/persist flag as
+        // Ctrl+=/-/0 (all funnel through set_font_size).
+        app.activate("settings-font-increase", 100, 30);
+        assert_eq!(app.font_size, 17.0);
+        assert!(app.font_save_pending);
+        assert!(app.notice.as_deref().unwrap().contains("Ctrl+0 resets"));
+        app.font_save_pending = false;
+        app.activate("settings-font-decrease", 100, 30);
+        app.activate("settings-font-decrease", 100, 30);
+        assert_eq!(app.font_size, 15.0);
+        app.activate("settings-font-reset", 100, 30);
+        assert_eq!(app.font_size, FONT_SIZE);
+        assert!(app.font_save_pending);
+        // Clamp at both ends, never past 9-28pt.
+        app.set_font_size(100.0);
+        assert_eq!(app.font_size, MAX_FONT_SIZE);
+        app.activate("settings-font-increase", 100, 30);
+        assert_eq!(app.font_size, MAX_FONT_SIZE);
+        app.set_font_size(1.0);
+        assert_eq!(app.font_size, MIN_FONT_SIZE);
+        app.activate("settings-font-decrease", 100, 30);
+        assert_eq!(app.font_size, MIN_FONT_SIZE);
+        // Snapshot (what save_session writes) carries the size.
+        app.set_font_size(18.0);
+        assert_eq!(app.snapshot_state().font_size, 18.0);
+        // Toggle/close ids.
+        app.activate("settings-close", 100, 30);
+        assert!(!app.settings_open);
+        app.activate("settings", 100, 30);
+        assert!(app.settings_open);
+        app.activate("settings", 100, 30);
+        assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn settings_controls_register_semantics() {
+        let mut app = test_app();
+        app.settings_open = true;
+        app.font_size = MAX_FONT_SIZE;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        let meta = |id: &str| {
+            app.hits
+                .entries()
+                .find(|(_, i, _)| *i == id)
+                .map(|(_, _, m)| m.clone())
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        assert_eq!(meta("settings").role, Role::ToggleButton);
+        assert!(meta("settings").checked);
+        assert_eq!(meta("settings-dialog").role, Role::Dialog);
+        assert!(meta("settings-dialog").label.contains("28 points"));
+        assert_eq!(meta("settings-font-increase").label, "Increase font size");
+        assert!(meta("settings-font-increase").disabled, "at max");
+        assert!(!meta("settings-font-decrease").disabled);
+        assert!(!meta("settings-font-reset").disabled);
+        assert_eq!(meta("settings-close").label, "Close settings");
+        // Esc in chrome focus closes the panel first.
+        app.chrome_focus = true;
+        assert!(app.handle_a11y_key(Key::Escape, Modifiers::NONE, 100, 30));
+        assert!(!app.settings_open);
+        assert!(app.chrome_focus);
     }
 
     #[test]
