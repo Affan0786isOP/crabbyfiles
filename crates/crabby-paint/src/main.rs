@@ -22,7 +22,12 @@
 //! rectangular selection with copy/cut/paste/crop and
 //! content transforms (flip/rotate/scale/nudge on the
 //! active layer, refused rather than clipped at the
-//! canvas edge), spray,
+//! canvas edge), non-destructive adjustment layers (Adjust
+//! panel "As layer" toggle: invert/gray/sepia/bright/
+//! contrast/saturate/hue as a layer over the composite
+//! beneath, gated by visibility/opacity/mask, retuned by
+//! clicking another kind while it is active, baked by
+//! merge-down), spray,
 //! linear/radial gradient and shape tools. The Brush panel
 //! (toolbar / D) wires paint_ops brush dynamics (opacity,
 //! velocity thinning, taper, stabilizer, spacing) plus fill
@@ -36,9 +41,11 @@
 //! text only), colour-bitmap
 //! fonts are omitted from the picker because they rasterize
 //! empty, brush/eraser paint beneath text objects and
-//! adjustments do not affect them (merge-down bakes text
-//! into pixels), adjustments are
-//! destructive (undoable), PNG/BMP
+//! destructive adjustments do not affect them (an adjustment
+//! layer above text does adjust its glyphs in the composite;
+//! merge-down bakes text into pixels), blur/sharpen are
+//! destructive-only and an adjustment layer's blend mode is
+//! ignored (opacity/mask gate the effect), PNG/BMP
 //! export flattens layers via the shared suite-ui encoder,
 //! mouse pressure is 1.0 (no stylus pressure from platform).
 //!
@@ -66,7 +73,7 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{
     decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas, SelectionTransform,
 };
-use crabby_paint::document::{DocHistory, Document, Selection};
+use crabby_paint::document::{Adjustment, DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
 use crabby_paint::font_picker::{FontCatalog, FontPicker};
 use crabby_paint::paint_ops::{
@@ -246,6 +253,9 @@ struct App {
     /// Mask painting: `None` paints pixels; `Some(0)` brush
     /// strokes hide, `Some(255)` strokes reveal (layer mask).
     mask_paint: Option<u8>,
+    /// Adjust panel mode: false = destructive on the active
+    /// layer, true = add/retune an adjustment layer.
+    adjust_as_layer: bool,
     gradient_radial: bool,
     fill_shapes: bool,
     zoom: f32, // multiplier on fit scale
@@ -347,6 +357,7 @@ impl App {
             brush_radius: 7.0,
             soft_brush: true,
             mask_paint: None,
+            adjust_as_layer: false,
             gradient_radial: false,
             fill_shapes: false,
             zoom: 1.0,
@@ -611,6 +622,11 @@ impl App {
     /// and the old entry is still open.
     fn start_text_entry(&mut self, cx: f32, cy: f32) -> bool {
         if self.text_entry.is_some() && !self.commit_text_entry() {
+            return false;
+        }
+        if self.doc.active_layer().is_adjustment() {
+            self.status =
+                "Adjustment layers hold no text. Select a pixel layer to add text.".into();
             return false;
         }
         self.focus_path = false;
@@ -1033,6 +1049,21 @@ impl App {
             }
         }
         if let Some((cx, cy)) = self.to_canvas(pt) {
+            // Adjustment layers hold no pixels: painting tools
+            // refuse honestly instead of painting a placeholder
+            // nobody sees. Mask painting still works (the mask
+            // gates the effect), as do Select/Picker/Text
+            // hit-testing of layers beneath.
+            if self.doc.active_layer().is_adjustment()
+                && self.mask_paint.is_none()
+                && !matches!(self.tool, Tool::Select | Tool::Picker | Tool::Text)
+            {
+                self.status = format!(
+                    "{} is an adjustment layer: paint its mask (M), tune it in Adjust, or select a pixel layer to draw.",
+                    self.doc.active_layer().name
+                );
+                return;
+            }
             self.a11y.pointer_focus("canvas");
             self.focus_path = false;
             self.focus_hex = false;
@@ -1854,6 +1885,12 @@ impl App {
                 self.status = format!("New blank canvas {w} x {h} (undo restores the old one).");
             }
             "clear" => {
+                if self.doc.active_layer().is_adjustment() {
+                    self.status =
+                        "Adjustment layers have no pixels to clear. Delete the layer to remove the effect."
+                            .into();
+                    return;
+                }
                 self.cancel_text_entry();
                 self.history.push(&self.doc);
                 let fill = if self.doc.active == 0 { BACKGROUND } else { 0 };
@@ -1867,18 +1904,55 @@ impl App {
             "flip-h" => self.doc_filter("Flipped horizontally", |d| d.flip_horizontal()),
             "flip-v" => self.doc_filter("Flipped vertically", |d| d.flip_vertical()),
             "rotate" => self.doc_filter("Rotated 90 degrees", |d| d.rotate_90_cw()),
-            "invert" => self.filter("Colours inverted", |c| c.invert()),
-            "gray" => self.filter("Converted to grayscale", |c| c.grayscale()),
-            "blur" => self.filter("Blur applied", |c| c.blur()),
-            "sepia" => self.filter("Sepia applied", |c| c.sepia()),
-            "sharpen" => self.filter("Sharpened", |c| c.sharpen()),
-            "bright" => self.filter("Brightness raised", |c| {
-                c.adjust_brightness_contrast(0.08, 1.0)
+            "adjust-as-layer" => {
+                self.adjust_as_layer = !self.adjust_as_layer;
+                self.status = if self.adjust_as_layer {
+                    "Adjust as layer: Invert/Gray/Sepia/Bright/Contrast/Saturate/Hue add a non-destructive adjustment layer (or retune the active one)."
+                        .into()
+                } else {
+                    "Adjust destructive: buttons rewrite the active layer's pixels (undoable)."
+                        .into()
+                };
+            }
+            "invert" => {
+                self.adjust_or_layer(Adjustment::Invert, "Colours inverted", |c| c.invert())
+            }
+            "gray" => self.adjust_or_layer(Adjustment::Grayscale, "Converted to grayscale", |c| {
+                c.grayscale()
             }),
-            "contrast" => self.filter("Contrast raised", |c| {
-                c.adjust_brightness_contrast(0.0, 1.15)
-            }),
-            "saturate" => self.filter("Saturation raised", |c| c.adjust_saturation(1.25)),
+            "blur" => self.neighbourhood_filter("Blur", |c| c.blur()),
+            "sepia" => self.adjust_or_layer(Adjustment::Sepia, "Sepia applied", |c| c.sepia()),
+            "sharpen" => self.neighbourhood_filter("Sharpen", |c| c.sharpen()),
+            "bright" => self.adjust_or_layer(
+                Adjustment::BrightnessContrast {
+                    brightness: 0.08,
+                    contrast: 1.0,
+                },
+                "Brightness raised",
+                |c| c.adjust_brightness_contrast(0.08, 1.0),
+            ),
+            "contrast" => self.adjust_or_layer(
+                Adjustment::BrightnessContrast {
+                    brightness: 0.0,
+                    contrast: 1.15,
+                },
+                "Contrast raised",
+                |c| c.adjust_brightness_contrast(0.0, 1.15),
+            ),
+            "saturate" => self.adjust_or_layer(
+                Adjustment::Saturation { scale: 1.25 },
+                "Saturation raised",
+                |c| c.adjust_saturation(1.25),
+            ),
+            "hue" => self.adjust_or_layer(
+                Adjustment::HueShift { degrees: 30.0 },
+                "Hue shifted 30 degrees",
+                |c| {
+                    // No destructive Canvas hue op: reuse the
+                    // adjustment math so both paths agree.
+                    Adjustment::HueShift { degrees: 30.0 }.apply_to_canvas(c)
+                },
+            ),
             "swap-colors" => {
                 std::mem::swap(&mut self.color, &mut self.color2);
                 self.status = "Primary and secondary colours swapped.".into();
@@ -1952,10 +2026,60 @@ impl App {
     }
 
     fn filter(&mut self, done: &str, f: impl FnOnce(&mut Canvas)) {
+        if self.doc.active_layer().is_adjustment() {
+            self.status =
+                "Adjustment layers have no pixels to rewrite. Use Adjust with As layer on to retune the effect."
+                    .into();
+            return;
+        }
         self.history.push(&self.doc);
         f(self.doc.active_canvas_mut());
         self.refresh();
         self.status = format!("{done} on active layer (undoable).");
+    }
+
+    /// One Adjust button, two modes: destructive on the active
+    /// pixel layer, or (As layer on) a non-destructive
+    /// adjustment layer added above it / retuning the active
+    /// adjustment layer in place. One undo step either way.
+    fn adjust_or_layer(&mut self, adjustment: Adjustment, done: &str, f: impl FnOnce(&mut Canvas)) {
+        if !self.adjust_as_layer {
+            self.filter(done, f);
+            return;
+        }
+        if self.text_entry.is_some() && !self.commit_text_entry() {
+            return;
+        }
+        self.history.push(&self.doc);
+        if self.doc.active_layer().is_adjustment() {
+            self.doc.set_active_adjustment(adjustment);
+            self.refresh();
+            self.status = format!(
+                "Adjustment layer retuned to {} (undoable). Opacity/mask gate the effect.",
+                adjustment.label()
+            );
+        } else if self.doc.add_adjustment_layer(adjustment) {
+            self.selected_text = None;
+            self.refresh();
+            self.status = format!(
+                "{} added above the active layer: hide, mask, reorder or delete it without touching pixels below (undoable).",
+                self.doc.active_layer().name
+            );
+        } else {
+            self.status = "Layer limit reached; no adjustment layer added.".into();
+        }
+    }
+
+    /// Blur/sharpen are neighbourhood filters, not per-pixel
+    /// adjustments, so they have no adjustment-layer form.
+    fn neighbourhood_filter(&mut self, name: &str, f: impl FnOnce(&mut Canvas)) {
+        if self.adjust_as_layer {
+            self.status = format!(
+                "{name} is destructive-only (no adjustment-layer form). Turn As layer off to apply it to the active layer."
+            );
+            return;
+        }
+        self.filter(&format!("{name} applied"), f);
     }
 
     fn doc_filter(&mut self, done: &str, f: impl FnOnce(&mut Document)) {
@@ -2011,7 +2135,11 @@ impl App {
                 }
             }
             "blend" => {
-                if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
+                if self.doc.active_layer().is_adjustment() {
+                    self.status =
+                        "Blend mode is ignored on adjustment layers; opacity and mask gate the effect."
+                            .into();
+                } else if let Some(i) = index.filter(|i| *i < self.doc.layers.len()) {
                     self.doc.layers[i].blend = self.doc.layers[i].blend.next();
                     self.refresh();
                     self.status = format!(
@@ -2067,6 +2195,12 @@ impl App {
                     } else {
                         "Merged into the layer below (undoable).".into()
                     };
+                } else if self.doc.active > 0
+                    && self.doc.layers[self.doc.active - 1].is_adjustment()
+                {
+                    self.status =
+                        "Cannot merge into an adjustment layer. Merge the adjustment down, or delete/reorder it first."
+                            .into();
                 } else {
                     self.status = "Nothing below to merge into.".into();
                 }
@@ -2095,6 +2229,10 @@ impl App {
                     self.mask_paint = None;
                     self.refresh();
                     self.status = "Mask applied into layer alpha and removed (undoable).".into();
+                } else if self.doc.active_layer().is_adjustment() {
+                    self.status =
+                        "An adjustment layer's mask gates the effect and stays live; it cannot be applied into alpha."
+                            .into();
                 } else {
                     self.status = "No mask on the active layer to apply.".into();
                 }
@@ -2174,13 +2312,25 @@ impl App {
                 );
             }
             None => {
-                self.status =
-                    "Transform refused: the result would leave the canvas; nothing changed.".into();
+                self.status = if self.doc.active_layer().is_adjustment() {
+                    "Adjustment layers have no selection contents to transform; paint the mask instead."
+                        .into()
+                } else {
+                    "Transform refused: the result would leave the canvas; nothing changed.".into()
+                };
             }
         }
     }
 
     fn selection_action(&mut self, action: &str) {
+        if self.doc.active_layer().is_adjustment()
+            && matches!(action, "copy" | "cut" | "paste" | "delete")
+        {
+            self.status =
+                "Adjustment layers hold no pixels to copy/cut/paste/delete. Select a pixel layer first."
+                    .into();
+            return;
+        }
         match action {
             "all" => {
                 self.selection = Some(Selection {
@@ -4477,13 +4627,13 @@ fn draw_palette(
     // Palette grid.
     let cols = 6;
     let cell = (w - 32.0 - (cols as f32 - 1.0) * 7.0) / cols as f32;
-    let gy = y + 122.0;
+    let gy = y + 118.0;
     for (i, color) in PALETTE.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
         let r = Rect::new(
             x + 16.0 + col as f32 * (cell + 7.0),
-            gy + row as f32 * 22.0,
+            gy + row as f32 * 21.0,
             cell,
             19.0,
         );
@@ -4503,11 +4653,11 @@ fn draw_palette(
                 .group("Palette colours"),
         );
     }
-    let mut cy = gy + 5.0 * 22.0 + 2.0;
+    let mut cy = gy + 5.0 * 21.0 + 2.0;
     // Harmonies of the current colour.
     text.draw(p, "Harmonies", x + 16.0, cy + 12.0, 12.0, pal.muted);
     for (i, color) in harmonies(app.color).iter().enumerate() {
-        let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 22.0);
+        let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 20.0);
         p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
         p.border(r, 6.0, 1.0, pal.border);
         app.hits.push_semantic(
@@ -4517,7 +4667,7 @@ fn draw_palette(
                 .group("Harmony colours"),
         );
     }
-    cy += 26.0;
+    cy += 23.0;
     // Recent colours.
     text.draw(p, "Recent", x + 16.0, cy + 12.0, 12.0, pal.muted);
     if app.recent.is_empty() {
@@ -4531,7 +4681,7 @@ fn draw_palette(
         );
     } else {
         for (i, color) in app.recent.iter().take(5).enumerate() {
-            let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 22.0);
+            let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 20.0);
             if r.x() + cell > x + w - 12.0 {
                 break;
             }
@@ -4545,7 +4695,7 @@ fn draw_palette(
             );
         }
     }
-    cy += 26.0;
+    cy += 23.0;
 
     // Layers (top layer first).
     chrome::heading(text, p, "Layers", x + 16.0, cy + 14.0, pal);
@@ -4572,12 +4722,15 @@ fn draw_palette(
         app.hits
             .push_semantic(r, *id, HitMeta::button(a11y_label).group("Layer actions"));
     }
-    cy += 50.0;
-    let max_rows = 4usize;
+    cy += 48.0;
+    // Fewer layer rows on short panels so the Adjust section
+    // below (incl. the adjustment-layer toggle) stays reachable
+    // instead of vanishing once a third/fourth layer exists.
+    let max_rows = if h < 720.0 { 3usize } else { 4usize };
     let total = app.doc.layers.len();
     for (row, idx) in (0..total).rev().take(max_rows).enumerate() {
         let layer = &app.doc.layers[idx];
-        let r = Rect::new(x + 16.0, cy + row as f32 * 33.0, w - 32.0, 30.0);
+        let r = Rect::new(x + 16.0, cy + row as f32 * 32.0, w - 32.0, 30.0);
         let active = idx == app.doc.active;
         if active {
             p.rounded_rect(r, 9.0, pal.card_sel);
@@ -4608,14 +4761,19 @@ fn draw_palette(
             } else {
                 format!(" {}", layer.blend.label())
             },
-            if layer.has_mask() { " · mask" } else { "" }
+            if layer.has_mask() { " · mask" } else { "" },
         );
+        let meta = if layer.is_adjustment() {
+            format!("{meta} · adj")
+        } else {
+            meta
+        };
         text.draw(
             p,
             &text.fit(
                 &layer.name,
                 13.0,
-                (w - 72.0 - text.width(&meta, 11.5)).max(36.0),
+                (w - 90.0 - text.width(&meta, 11.5)).max(36.0),
             ),
             r.x() + 38.0,
             r.y() + 21.0,
@@ -4651,7 +4809,7 @@ fn draw_palette(
             .checked(layer.visible),
         );
     }
-    cy += max_rows.min(total) as f32 * 33.0 + 2.0;
+    cy += max_rows.min(total) as f32 * 32.0 + 2.0;
     if total > max_rows {
         text.draw(
             p,
@@ -4661,7 +4819,7 @@ fn draw_palette(
             11.5,
             pal.faint,
         );
-        cy += 20.0;
+        cy += 16.0;
     }
     // Opacity + blend for the active layer. Row height follows
     // the shared density tokens (clamped so the panel still fits).
@@ -4669,7 +4827,11 @@ fn draw_palette(
         .control_h
         .clamp(26.0, 28.0);
     let third = (w - 32.0 - 16.0) / 3.0;
-    let blend_label = app.doc.active_layer().blend.label();
+    let blend_label = if app.doc.active_layer().is_adjustment() {
+        "No blend"
+    } else {
+        app.doc.active_layer().blend.label()
+    };
     for (i, (label, id)) in [
         ("Opacity -".to_string(), "layer:opacity-down".to_string()),
         ("Opacity +".to_string(), "layer:opacity-up".to_string()),
@@ -4694,7 +4856,7 @@ fn draw_palette(
             .group("Layer properties"),
         );
     }
-    cy += row_h + 8.0;
+    cy += row_h + 6.0;
     // Layer mask panel: real mask engine (add/invert/apply/
     // remove + paint hide/reveal). Disabled states are honest:
     // invert/apply/remove need a mask on the active layer.
@@ -4726,7 +4888,12 @@ fn draw_palette(
         ),
         ("Add", "layer:mask-add", true, false),
         ("Invert", "layer:mask-invert", has_mask, false),
-        ("Apply", "layer:mask-apply", has_mask, false),
+        (
+            "Apply",
+            "layer:mask-apply",
+            has_mask && !app.doc.active_layer().is_adjustment(),
+            false,
+        ),
         ("Remove", "layer:mask-remove", has_mask, false),
         (
             if app.gradient_radial {
@@ -4744,7 +4911,7 @@ fn draw_palette(
         let row = i / 3;
         let r = Rect::new(
             x + 16.0 + col as f32 * (third + 8.0),
-            cy + row as f32 * (row_h + 6.0),
+            cy + row as f32 * (row_h + 5.0),
             third,
             row_h,
         );
@@ -4777,11 +4944,55 @@ fn draw_palette(
             .group("Layer mask"),
         );
     }
-    cy += 2.0 * (row_h + 6.0) + 2.0;
+    cy += 2.0 * (row_h + 5.0) + 2.0;
 
-    // Adjustments (active layer) + whole-document transforms.
+    // Adjustments (active layer, or adjustment layers with
+    // the As layer toggle) + whole-document transforms.
     if cy + 112.0 < y + h {
         chrome::heading(text, p, "Adjust", x + 16.0, cy + 14.0, pal);
+        // Heading-row controls: Hue (no grid slot left) and
+        // the destructive / adjustment-layer mode toggle.
+        let hue_r = Rect::new(x + w - 16.0 - 150.0, cy - 4.0, 62.0, 24.0);
+        small_button(
+            text,
+            p,
+            hue_r,
+            "Hue+30",
+            Btn::Ghost,
+            pal,
+            hue_r.contains(app.hover),
+        );
+        app.hits.push_semantic(
+            hue_r,
+            "hue",
+            HitMeta::button("Adjust Hue+30").group("Adjustments"),
+        );
+        let toggle_r = Rect::new(x + w - 16.0 - 82.0, cy - 4.0, 82.0, 24.0);
+        small_button(
+            text,
+            p,
+            toggle_r,
+            if app.adjust_as_layer {
+                "As layer: on"
+            } else {
+                "As layer: off"
+            },
+            if app.adjust_as_layer {
+                Btn::Selected
+            } else {
+                Btn::Normal
+            },
+            pal,
+            toggle_r.contains(app.hover),
+        );
+        app.hits.push_semantic(
+            toggle_r,
+            "adjust-as-layer",
+            HitMeta::button("Adjustments as non-destructive layers")
+                .role(ui::Role::ToggleButton)
+                .checked(app.adjust_as_layer)
+                .group("Adjustments"),
+        );
         cy += 24.0;
         let actions: [(&str, &str); 12] = [
             ("Invert", "invert"),
@@ -4803,9 +5014,9 @@ fn draw_palette(
             let cell_w = (w - 32.0 - 18.0) / 4.0;
             let r = Rect::new(
                 x + 16.0 + col as f32 * (cell_w + 6.0),
-                cy + row as f32 * 32.0,
+                cy + row as f32 * 31.0,
                 cell_w,
-                30.0,
+                29.0,
             );
             small_button(text, p, r, label, Btn::Ghost, pal, r.contains(app.hover));
             app.hits.push_semantic(
@@ -4915,9 +5126,12 @@ sits at the entry caret in the chosen face only (no
 mid-text caret or per-glyph fallback; path/hex/font-search
 fields take committed text only), colour-bitmap fonts
 omitted from the picker,
-brush/eraser paint beneath text objects and adjustments
-do not affect them (merge-down bakes text into pixels),
-adjustments are destructive (undoable),
+brush/eraser paint beneath text objects and destructive
+adjustments do not affect them (merge-down bakes text into
+pixels). Adjust panel As layer adds non-destructive
+adjustment layers over everything beneath (opacity/mask
+gate them; blend mode ignored; blur/sharpen stay
+destructive-only),
 PNG/BMP export flattens layers (text included), mouse
 pressure is 1.0.
 ";
@@ -4928,6 +5142,20 @@ pressure is 1.0.
 /// Returns false for unknown names (inert).
 fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
     match view {
+        "adjustment" => {
+            // Sepia adjustment layer added through the same
+            // Adjust-panel path a user takes (As layer toggle
+            // on, then Sepia), at 85% so the layer meta and
+            // partial effect both show.
+            app.adjust_as_layer = true;
+            app.activate("sepia");
+            app.doc.active_layer_mut().opacity = 0.85;
+            app.refresh();
+            app.status =
+                "Sepia adjustment layer at 85%: pixels below untouched, hide/mask/delete to undo the effect."
+                    .into();
+            true
+        }
         "layers" => {
             app.doc.add_layer();
             let top = app.doc.active;
@@ -6180,5 +6408,72 @@ mod gui_wiring_tests {
         assert!(matches!(app.tool, Tool::Picker));
         assert_eq!(app.recent.first(), Some(&0xfff7_c948));
         assert!(!apply_screenshot_view(&mut app, "nope"));
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "adjustment"));
+        assert!(app.adjust_as_layer);
+        assert!(app.doc.active_layer().is_adjustment());
+        assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+    }
+
+    #[test]
+    fn adjustment_layer_panel_flow_and_refusals() {
+        let mut app = App::new(ThemeKind::Light, true);
+        let layers_before = app.doc.layers.len();
+        let below_before = app.doc.layers[app.doc.active].canvas.pixels.clone();
+        // As layer on, then Invert: a new adjustment layer,
+        // pixels below untouched, composite inverted.
+        app.activate("adjust-as-layer");
+        assert!(app.adjust_as_layer);
+        app.activate("invert");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert!(app.doc.active_layer().is_adjustment());
+        assert_eq!(app.doc.active_layer().name, "Invert adjustment");
+        assert_eq!(
+            app.doc.layers[app.doc.active - 1].canvas.pixels,
+            below_before
+        );
+        // Clicking another kind retunes in place, no new layer.
+        app.activate("sepia");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+        assert!(app.status.contains("retuned"), "{}", app.status);
+        // Blur has no adjustment form and says so.
+        app.activate("blur");
+        assert!(app.status.contains("destructive-only"), "{}", app.status);
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        // Destructive mode on an adjustment layer refuses
+        // instead of rewriting its placeholder pixels.
+        app.activate("adjust-as-layer");
+        assert!(!app.adjust_as_layer);
+        app.activate("invert");
+        assert!(
+            app.status.contains("no pixels to rewrite"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+        // Clear / selection copy refuse honestly too.
+        app.activate("clear");
+        assert!(app.status.contains("no pixels to clear"), "{}", app.status);
+        app.selection = Some(Selection::from_corners(0, 0, 10, 10));
+        app.activate("sel-copy");
+        assert!(app.clipboard.is_none());
+        assert!(app.status.contains("no pixels"), "{}", app.status);
+        // Text entry refuses to start on the adjustment layer.
+        assert!(!app.start_text_entry(50.0, 50.0));
+        assert!(app.text_entry.is_none());
+        // Merge down bakes the sepia into Highlights and the
+        // adjustment layer is gone; undo brings it back.
+        app.activate("layer:merge");
+        assert_eq!(app.doc.layers.len(), layers_before);
+        assert!(!app.doc.active_layer().is_adjustment());
+        app.activate("undo");
+        assert_eq!(app.doc.layers.len(), layers_before + 1);
+        assert!(app.doc.active_layer().is_adjustment());
+        // Hue works in both modes through the same math.
+        app.activate("adjust-as-layer");
+        app.activate("hue");
+        assert_eq!(app.doc.active_layer().name, "Hue Shift adjustment");
     }
 }

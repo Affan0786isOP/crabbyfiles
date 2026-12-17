@@ -9,8 +9,9 @@
 //!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
-//! app runs, and the agent API is a library facade, not a
-//! network endpoint.
+//! app runs, a focus phase that ends while the app is closed
+//! completes only that one phase (no cascading breaks), and
+//! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
 pub mod dst;

@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrated (chief round 11 + worker PRs #64-#67, 2026-12-17)
+- **Chief integration**: ten round-11 depth branches plus
+  worker PRs #64 Store a11y, #66 Media SILK LSF
+  interpolation and #67 Archive RAR refusals union-merged;
+  #65 Calculator a11y superseded by the landed chief-side
+  Calculator a11y (same adoption, plus round-11 strip).
+  Calculator multi-argument keypad strip with gated comma
+  key; Clipboard last-good backup store with automatic
+  recovery; Clock focus phase survives restart (store
+  v4); Text Editor LSP find-all-references (Shift+F12)
+  panel; Media SILK LSF interpolation state (RFC 6716
+  4.2.7.5.5, stateless `silk_lsf_halves` from PR #66 on
+  top); Paint non-destructive adjustment layers (project
+  v3); Store persisted pin/skip/hold update policy wired
+  end to end, registered in the PR #64 a11y registry
+  with Library verify/reclaim; Task Manager Startup tab
+  (XDG autostart scan + enable/disable overrides);
+  Terminal Alt+drag block selection; Image Viewer
+  baseline TIFF decoding (LZW/PackBits, strips/tiles,
+  palette/CMYK). Archive: `RarEntry::unsupported_reason`
+  names header-detectable refusals up front (solid,
+  unknown/reserved method/version/flags, archive-level
+  solid marking) consistently across list/read/integrity/
+  extract with no partial output; PPMd/VM refuse by name
+  in-stream. Gallery 1324 to 1354 PNGs (round-11 trios,
+  Store a11y-focus trio, Paint adjustment trio rendered
+  chief-side), index recounted refs == disk. No new
+  dependencies, no telemetry, no real-Windows/Mac/
+  screen-reader claim.
+
 ### Integrated (chief round 10 + worker PR #63, 2026-12-17)
 - **Chief integration**: ten round-10 depth branches plus
   worker PR #63 Terminal find-no-matches/shell-exited/

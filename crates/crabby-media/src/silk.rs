@@ -1,21 +1,25 @@
 //! Opus SILK/Hybrid LP-layer parsing, stages 1-2 (RFC 6716
-//! §4.2.2–§4.2.7.7) plus normalized-LSF reconstruction and
-//! stabilization (§4.2.7.5.3–§4.2.7.5.4): config derivation,
-//! header bits (VAD + LBRR flags), per-frame LBRR flags,
-//! stereo prediction weights and mid-only flag, and the
-//! first SILK frame's indices through frame type, subframe
-//! gains, normalized-LSF stage-1 + stage-2 residuals (with
-//! backwards-prediction residual dequantization), the
-//! reconstructed stabilized NLSF vector in Q15, LSF
-//! interpolation factor, pitch lag/contour, LTP
+//! §4.2.2–§4.2.7.7) plus normalized-LSF reconstruction,
+//! stabilization, and interpolation (§4.2.7.5.3–§4.2.7.5.5):
+//! config derivation, header bits (VAD + LBRR flags),
+//! per-frame LBRR flags, stereo prediction weights and
+//! mid-only flag, and the first SILK frame's indices through
+//! frame type, subframe gains, normalized-LSF stage-1 +
+//! stage-2 residuals (with backwards-prediction residual
+//! dequantization), the reconstructed stabilized NLSF vector
+//! in Q15, LSF interpolation factor, pitch lag/contour, LTP
 //! periodicity/filter indices and taps, LTP scaling, and
-//! the LCG seed.
+//! the LCG seed. [`SilkLsfState`] carries the previous coded
+//! frame's NLSF vector across frames and produces the
+//! interpolated first-half vector for 20 ms frames; it is
+//! not yet wired into a streaming decoder, because only the
+//! first frame of each packet is reachable (see below), so
+//! no packet sequence is interpolated here.
 //!
-//! What is not here: LSF interpolation against the previous
-//! frame (§4.2.7.5.5, needs cross-frame state),
-//! LSF-to-LPC conversion, excitation (shell) decoding,
-//! LPC/LTP synthesis, stereo unmixing, resampling, and the
-//! Hybrid CELT high band. Only the first SILK frame's indices are
+//! What is not here: LSF-to-LPC conversion (§4.2.7.5.6,
+//! Tables 27-28), excitation (shell) decoding, LPC/LTP
+//! synthesis, stereo unmixing, resampling, and the Hybrid
+//! CELT high band. Only the first SILK frame's indices are
 //! reachable without excitation decoding, because every
 //! later frame's indices follow the previous frame's
 //! excitation in the range-coded stream. Nothing here makes
@@ -722,11 +726,14 @@ pub struct SilkFirstFrame {
     /// stabilized (RFC §4.2.7.5.3–§4.2.7.5.4): strictly
     /// increasing, each gap (including to 0 and to 32768)
     /// at least the Table 25 minimum for the bandwidth.
-    /// Not yet interpolated against the previous frame or
-    /// converted to LPC coefficients.
+    /// Feed it (with `lsf_interp_q2`) to [`SilkLsfState`] for
+    /// first-half interpolation; not yet converted to LPC
+    /// coefficients.
     pub lsf_q15: Vec<i32>,
     /// LSF interpolation factor w_Q2, 0..=4 (20 ms frames
-    /// only; `None` for 10 ms).
+    /// only; `None` for 10 ms). The raw decoded value:
+    /// [`SilkLsfState`] forces it to 4 after a reset or an
+    /// uncoded side-channel frame (RFC §4.2.7.5.5).
     pub lsf_interp_q2: Option<usize>,
     /// Pitch/LTP parameters (voiced frames only).
     pub pitch: Option<SilkPitch>,
@@ -882,6 +889,268 @@ pub fn reconstruct_lsf_q15(
         .collect();
     stabilize_lsf_q15(&mut nlsf_q15, delta_min_q15);
     Some(nlsf_q15)
+}
+
+/// True when `lsf_q15` is a stabilized normalized-LSF
+/// vector: order 10 or 16 and every gap (including to 0 and
+/// to 32768) at least the Table 25 minimum for that order.
+/// This is the invariant [`reconstruct_lsf_q15`] output
+/// satisfies and interpolation inputs must satisfy.
+fn valid_stabilized_lsf_q15(lsf_q15: &[i32]) -> bool {
+    let delta_min_q15: &[i32] = match lsf_q15.len() {
+        10 => &LSF_DELTA_MIN_NB_Q15,
+        16 => &LSF_DELTA_MIN_WB_Q15,
+        _ => return false,
+    };
+    let mut prev = 0i32;
+    for (k, value) in lsf_q15.iter().enumerate() {
+        if value - prev < delta_min_q15[k] {
+            return false;
+        }
+        prev = *value;
+    }
+    32768 - prev >= delta_min_q15[lsf_q15.len()]
+}
+
+/// Interpolate normalized LSF coefficients for the first
+/// half of a 20 ms SILK frame (RFC 6716 §4.2.7.5.5):
+/// `n1[k] = n0[k] + (w_Q2 * (n2[k] - n0[k]) >> 2)`, where
+/// `n0` is the previous coded frame's stabilized vector in
+/// the same channel, `n2` the current frame's, and `w_Q2`
+/// the decoded factor, 0..=4 (4 = no interpolation, so the
+/// result is `n2`; 0 = the result is `n0`). The shift is
+/// arithmetic, so negative differences round toward
+/// negative infinity exactly as the RFC formula states.
+///
+/// Both vectors must be stabilized (see
+/// [`reconstruct_lsf_q15`]) and the same order; anything
+/// else, or a factor past 4, returns `None`. The result
+/// needs no re-stabilization: each of its gaps exceeds the
+/// corresponding weighted average of the two input gaps
+/// minus one, and both input gaps are at least the Table 25
+/// minimum, so every result gap still meets that minimum
+/// (asserted over all codebook-vector pairs in tests).
+pub fn interpolate_lsf_q15(
+    previous_q15: &[i32],
+    current_q15: &[i32],
+    w_q2: usize,
+) -> Option<Vec<i32>> {
+    if w_q2 > 4
+        || previous_q15.len() != current_q15.len()
+        || !valid_stabilized_lsf_q15(previous_q15)
+        || !valid_stabilized_lsf_q15(current_q15)
+    {
+        return None;
+    }
+    let w = w_q2 as i32;
+    Some(
+        previous_q15
+            .iter()
+            .zip(current_q15)
+            .map(|(n0, n2)| n0 + ((w * (n2 - n0)) >> 2))
+            .collect(),
+    )
+}
+
+/// The two normalized-LSF vectors a 20 ms SILK frame is
+/// reconstructed with: the interpolated vector for the
+/// first two subframes and the current frame's own vector
+/// for the last two (RFC 6716 §4.2.7.5.5, §4.2.7.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SilkLsfHalves {
+    /// First-half coefficients n1_Q15.
+    pub first_half_q15: Vec<i32>,
+    /// Second-half coefficients: the current frame's
+    /// stabilized vector n2_Q15, unchanged.
+    pub second_half_q15: Vec<i32>,
+    /// Factor actually applied: the decoded `w_Q2`, or 4
+    /// when it was forced (no previous coded frame, i.e.
+    /// after a decoder reset or an uncoded side-channel
+    /// frame).
+    pub effective_w_q2: usize,
+}
+
+/// Stateless form of the RFC 6716 §4.2.7.5.5 halves rule
+/// (worker PR #66), for callers that track the previous
+/// vector themselves instead of using [`SilkLsfState`]:
+/// given the previous coded frame's stabilized LSFs (`None`
+/// after a reset / first frame, when the decoded factor is
+/// ignored and the current LSFs are used throughout), the
+/// current frame's stabilized LSFs, the decoded factor
+/// (`Some` for 20 ms frames, `None` for 10 ms) and the
+/// subframe count (2 for 10 ms, 4 for 20 ms), resolve both
+/// halves. Frame-shape combinations the bitstream cannot
+/// produce, a factor past 4, an order mismatch, or a
+/// non-stabilized vector are honest `Invalid` errors,
+/// never clamped.
+pub fn silk_lsf_halves(
+    prev_q15: Option<&[i32]>,
+    curr_q15: &[i32],
+    interp_q2: Option<usize>,
+    subframes: usize,
+) -> DecodeResult<SilkLsfHalves> {
+    if !valid_stabilized_lsf_q15(curr_q15) {
+        return Err(DecodeError::Invalid(
+            "current LSF vector is not a stabilized order-10/16 Q15 vector".into(),
+        ));
+    }
+    if let Some(prev) = prev_q15 {
+        if !valid_stabilized_lsf_q15(prev) {
+            return Err(DecodeError::Invalid(
+                "previous LSF vector is not a stabilized order-10/16 Q15 vector".into(),
+            ));
+        }
+        if prev.len() != curr_q15.len() {
+            return Err(DecodeError::Invalid(format!(
+                "LSF order mismatch: previous {} vs current {}",
+                prev.len(),
+                curr_q15.len()
+            )));
+        }
+    }
+    let (first_half_q15, effective_w_q2) = match (subframes, interp_q2) {
+        (2, None) => (curr_q15.to_vec(), 4),
+        (2, Some(_)) => {
+            return Err(DecodeError::Invalid(
+                "10 ms SILK frames carry no LSF interpolation factor".into(),
+            ))
+        }
+        (4, None) => {
+            return Err(DecodeError::Invalid(
+                "20 ms SILK frames require an LSF interpolation factor".into(),
+            ))
+        }
+        (4, Some(w_q2)) => {
+            if w_q2 > 4 {
+                return Err(DecodeError::Invalid(format!(
+                    "LSF interpolation factor {w_q2} is not in 0..=4"
+                )));
+            }
+            match prev_q15 {
+                None => (curr_q15.to_vec(), 4),
+                Some(prev) => (
+                    interpolate_lsf_q15(prev, curr_q15, w_q2).expect("validated LSF inputs"),
+                    w_q2,
+                ),
+            }
+        }
+        _ => {
+            return Err(DecodeError::Invalid(format!(
+                "SILK subframe count {subframes} is not 2 or 4"
+            )))
+        }
+    };
+    Ok(SilkLsfHalves {
+        first_half_q15,
+        second_half_q15: curr_q15.to_vec(),
+        effective_w_q2,
+    })
+}
+
+/// Cross-frame normalized-LSF state for one channel
+/// (RFC 6716 §4.2.7.5.5): the most recent coded frame's
+/// stabilized vector, against which the next 20 ms frame's
+/// first half interpolates.
+///
+/// Advance it once per coded frame in decode order. A
+/// fresh or reset state has no previous vector, so the
+/// first 20 ms frame's decoded factor is ignored and 4 is
+/// used, as the RFC requires after a decoder reset or an
+/// uncoded regular side-channel frame; call
+/// [`SilkLsfState::note_uncoded_side_frame`] for the latter
+/// and [`SilkLsfState::reset`] on any configuration or
+/// bandwidth switch (RFC §4.5.2 resets the decoder there,
+/// which also covers an LPC-order change). 10 ms frames
+/// store no factor but still become the previous vector
+/// for the next frame.
+///
+/// This is state machinery for the future streaming
+/// decoder, not a claim about any packet sequence: the
+/// parser above reaches only each packet's first frame, so
+/// nothing here is fed from real packets yet, and LBRR/FEC
+/// frames must not be advanced through it until excitation
+/// decoding defines their place in decode order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SilkLsfState {
+    previous_q15: Option<Vec<i32>>,
+}
+
+impl SilkLsfState {
+    /// State after a decoder reset: no previous vector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget the previous vector (decoder reset or
+    /// configuration/bandwidth switch).
+    pub fn reset(&mut self) {
+        self.previous_q15 = None;
+    }
+
+    /// Record an uncoded regular side-channel frame: the
+    /// next coded frame in this channel ignores its decoded
+    /// interpolation factor and uses 4.
+    pub fn note_uncoded_side_frame(&mut self) {
+        self.previous_q15 = None;
+    }
+
+    /// The previous coded frame's stabilized vector, if any.
+    pub fn previous_q15(&self) -> Option<&[i32]> {
+        self.previous_q15.as_deref()
+    }
+
+    /// Advance with a 20 ms frame's stabilized vector and
+    /// decoded factor `w_q2` (0..=4), returning both
+    /// halves. The stored previous vector becomes the
+    /// current frame's own vector, never the interpolated
+    /// one. Returns `None`, leaving the state unchanged,
+    /// for a factor past 4, a non-stabilized vector, or an
+    /// order change without a reset.
+    pub fn advance_20ms(&mut self, current_q15: &[i32], w_q2: usize) -> Option<SilkLsfHalves> {
+        if w_q2 > 4 || !valid_stabilized_lsf_q15(current_q15) {
+            return None;
+        }
+        let (first_half_q15, effective_w_q2) = match &self.previous_q15 {
+            Some(previous) => {
+                if previous.len() != current_q15.len() {
+                    return None;
+                }
+                // Both vectors are stabilized and w_q2 <= 4,
+                // so the helper's preconditions hold.
+                let first = interpolate_lsf_q15(previous, current_q15, w_q2)
+                    .expect("validated LSF interpolation inputs");
+                (first, w_q2)
+            }
+            None => (current_q15.to_vec(), 4),
+        };
+        let halves = SilkLsfHalves {
+            first_half_q15,
+            second_half_q15: current_q15.to_vec(),
+            effective_w_q2,
+        };
+        self.previous_q15 = Some(current_q15.to_vec());
+        Some(halves)
+    }
+
+    /// Advance with a 10 ms frame's stabilized vector,
+    /// which stores no interpolation factor: the whole
+    /// frame uses its own vector, returned here, and it
+    /// becomes the previous vector for the next frame.
+    /// Returns `None`, leaving the state unchanged, for a
+    /// non-stabilized vector or an order change without a
+    /// reset.
+    pub fn advance_10ms(&mut self, current_q15: &[i32]) -> Option<Vec<i32>> {
+        if !valid_stabilized_lsf_q15(current_q15) {
+            return None;
+        }
+        if let Some(previous) = &self.previous_q15 {
+            if previous.len() != current_q15.len() {
+                return None;
+            }
+        }
+        self.previous_q15 = Some(current_q15.to_vec());
+        Some(current_q15.to_vec())
+    }
 }
 
 /// Parse the LP layer of one SILK or Hybrid Opus frame.
@@ -1576,6 +1845,202 @@ mod tests {
         assert!(reconstruct_lsf_q15(12, 0, &[0; 12]).is_none());
         assert!(reconstruct_lsf_q15(10, 32, &[0; 10]).is_none());
         assert!(reconstruct_lsf_q15(16, 0, &[0; 10]).is_none());
+    }
+
+    #[test]
+    fn lsf_interpolation_spec_formula() {
+        // Hand-derived from RFC §4.2.7.5.5:
+        // n1 = n0 + (w_Q2 * (n2 - n0) >> 2).
+        let prev: Vec<i32> = (1..=10).map(|k| k * 1000).collect();
+        let plus400: Vec<i32> = prev.iter().map(|v| v + 400).collect();
+        for (w, offset) in [(0, 0), (1, 100), (2, 200), (3, 300), (4, 400)] {
+            assert_eq!(
+                interpolate_lsf_q15(&prev, &plus400, w).unwrap(),
+                prev.iter().map(|v| v + offset).collect::<Vec<_>>(),
+                "w {w}"
+            );
+        }
+        // Rounding: the arithmetic shift floors, so negative
+        // differences move further than positive ones of the
+        // same magnitude (e.g. w=1, diff -1 -> -1 but
+        // diff +1 -> 0).
+        let diffs = [-1, -3, 1, 3, -5, 5, -7, 7, 0, -9];
+        let current: Vec<i32> = prev.iter().zip(diffs).map(|(v, d)| v + d).collect();
+        assert_eq!(
+            interpolate_lsf_q15(&prev, &current, 1).unwrap(),
+            [999, 1999, 3000, 4000, 4998, 6001, 6998, 8001, 9000, 9997]
+        );
+        assert_eq!(
+            interpolate_lsf_q15(&prev, &current, 2).unwrap(),
+            [999, 1998, 3000, 4001, 4997, 6002, 6996, 8003, 9000, 9995]
+        );
+        assert_eq!(
+            interpolate_lsf_q15(&prev, &current, 3).unwrap(),
+            [999, 1997, 3000, 4002, 4996, 6003, 6994, 8005, 9000, 9993]
+        );
+        // Invalid inputs are rejected, never clamped.
+        assert!(interpolate_lsf_q15(&prev, &plus400, 5).is_none());
+        assert!(interpolate_lsf_q15(&prev, &plus400[..9], 2).is_none());
+        assert!(interpolate_lsf_q15(&[0; 10], &plus400, 2).is_none());
+        assert!(interpolate_lsf_q15(&prev, &[32767; 10], 2).is_none());
+        assert!(interpolate_lsf_q15(&[1000; 12], &[2000; 12], 2).is_none());
+    }
+
+    #[test]
+    fn lsf_interpolation_preserves_spacing_and_betweenness() {
+        // Every pair of stage-1 codebook vectors (zero
+        // residual), both orders, every factor: the result
+        // stays Table 25-spaced without re-stabilization and
+        // each coefficient lies between its two inputs.
+        for order in [10, 16] {
+            let vectors: Vec<Vec<i32>> = (0..32)
+                .map(|stage1| reconstruct_lsf_q15(order, stage1, &vec![0; order]).unwrap())
+                .collect();
+            for prev in &vectors {
+                for current in &vectors {
+                    for w in 0..=4 {
+                        let n1 = interpolate_lsf_q15(prev, current, w).unwrap();
+                        assert_lsf_spacing(&n1);
+                        for k in 0..order {
+                            let (lo, hi) = (prev[k].min(current[k]), prev[k].max(current[k]));
+                            assert!((lo..=hi).contains(&n1[k]), "w {w} k {k}");
+                        }
+                        if w == 0 {
+                            assert_eq!(&n1, prev);
+                        }
+                        if w == 4 {
+                            assert_eq!(&n1, current);
+                        }
+                    }
+                }
+            }
+        }
+        // Same properties over pairs of real reconstructed
+        // vectors from the NB and WB-stereo fixtures. These
+        // are consecutive packets' first frames used purely
+        // as vector pairs: LBRR/regular frames between them
+        // are unreachable without excitation decoding, so
+        // this asserts the interpolation properties on real
+        // vectors, not a decoded stream sequence.
+        for data in [
+            &include_bytes!("../tests/fixtures/tone-silk-nb.opus")[..],
+            &include_bytes!("../tests/fixtures/tone-silk-wb-stereo.opus")[..],
+        ] {
+            let frames = fixture_frames(data);
+            assert!(frames.len() > 50);
+            for pair in frames.windows(2) {
+                let prev = &pair[0].first_frame.lsf_q15;
+                let current = &pair[1].first_frame.lsf_q15;
+                for w in 0..=4 {
+                    let n1 = interpolate_lsf_q15(prev, current, w).unwrap();
+                    assert_lsf_spacing(&n1);
+                    for k in 0..current.len() {
+                        let (lo, hi) = (prev[k].min(current[k]), prev[k].max(current[k]));
+                        assert!((lo..=hi).contains(&n1[k]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lsf_halves_stateless_frame_semantics() {
+        // Worker PR #66 semantics on synthetic stabilized
+        // vectors (strictly increasing Q15, Table 25 gaps).
+        const PREV10: [i32; 10] = [
+            1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000, 19000,
+        ];
+        const CURR10: [i32; 10] = [
+            2000, 3200, 5600, 6800, 9800, 10400, 14200, 14800, 17800, 18600,
+        ];
+        let halves = silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 4).unwrap();
+        assert_eq!(
+            halves.first_half_q15,
+            [1500, 3100, 5300, 6900, 9400, 10700, 13600, 14900, 17400, 18800]
+        );
+        assert_eq!(halves.second_half_q15, CURR10);
+        assert_eq!(halves.effective_w_q2, 2);
+        for w in 0..=4 {
+            let halves = silk_lsf_halves(None, &CURR10, Some(w), 4).unwrap();
+            assert_eq!(halves.first_half_q15, CURR10);
+            assert_eq!(halves.effective_w_q2, 4);
+        }
+        for prev in [None, Some(&PREV10[..])] {
+            let halves = silk_lsf_halves(prev, &CURR10, None, 2).unwrap();
+            assert_eq!(halves.first_half_q15, CURR10);
+            assert_eq!(halves.second_half_q15, CURR10);
+        }
+        // Invalid inputs refuse, never clamp.
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(5), 4).is_err());
+        assert!(silk_lsf_halves(None, &CURR10, Some(5), 4).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, None, 4).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 2).is_err());
+        assert!(silk_lsf_halves(Some(&PREV10), &CURR10, Some(2), 3).is_err());
+        let curr16: Vec<i32> = (0..16).map(|k| 1000 + k * 1900).collect();
+        assert!(silk_lsf_halves(Some(&curr16), &CURR10, Some(2), 4).is_err());
+        let mut bad = CURR10;
+        bad[3] = bad[2];
+        assert!(silk_lsf_halves(Some(&PREV10), &bad, Some(2), 4).is_err());
+    }
+
+    #[test]
+    fn lsf_state_reset_uncoded_and_10ms_semantics() {
+        let a: Vec<i32> = (1..=10).map(|k| k * 1000 + 400).collect();
+        let b: Vec<i32> = (1..=10).map(|k| k * 1000 + 800).collect();
+        let mut state = SilkLsfState::new();
+        assert_eq!(state.previous_q15(), None);
+        // No previous vector (reset state): decoded factor
+        // 0 is ignored, effective 4, first half = current.
+        let halves = state.advance_20ms(&a, 0).unwrap();
+        assert_eq!(halves.effective_w_q2, 4);
+        assert_eq!(halves.first_half_q15, a);
+        assert_eq!(halves.second_half_q15, a);
+        assert_eq!(state.previous_q15(), Some(&a[..]));
+        // Next frame interpolates from a; w=2 is halfway.
+        let halves = state.advance_20ms(&b, 2).unwrap();
+        assert_eq!(halves.effective_w_q2, 2);
+        assert_eq!(
+            halves.first_half_q15,
+            a.iter().map(|v| v + 200).collect::<Vec<_>>()
+        );
+        assert_eq!(halves.second_half_q15, b);
+        // The stored previous vector is b itself, not the
+        // interpolated half: w=0 reproduces b exactly.
+        let halves = state.advance_20ms(&a, 0).unwrap();
+        assert_eq!(halves.first_half_q15, b);
+        // Reset forces 4 again.
+        state.reset();
+        let halves = state.advance_20ms(&a, 1).unwrap();
+        assert_eq!(halves.effective_w_q2, 4);
+        assert_eq!(halves.first_half_q15, a);
+        // Uncoded side-channel frame forces 4 for the next
+        // coded frame, which then becomes the previous.
+        state.note_uncoded_side_frame();
+        let halves = state.advance_20ms(&b, 1).unwrap();
+        assert_eq!(halves.effective_w_q2, 4);
+        assert_eq!(halves.first_half_q15, b);
+        // A 10 ms frame stores no factor, uses its own
+        // vector, and becomes the previous vector.
+        assert_eq!(state.advance_10ms(&a).unwrap(), a);
+        let halves = state.advance_20ms(&b, 2).unwrap();
+        assert_eq!(halves.effective_w_q2, 2);
+        assert_eq!(
+            halves.first_half_q15,
+            a.iter().map(|v| v + 200).collect::<Vec<_>>()
+        );
+        // Rejections leave the state unchanged: factor past
+        // 4, non-stabilized vector, order change w/o reset.
+        let wb = reconstruct_lsf_q15(16, 0, &vec![0; 16]).unwrap();
+        assert!(state.advance_20ms(&a, 5).is_none());
+        assert!(state.advance_20ms(&[0; 10], 2).is_none());
+        assert!(state.advance_20ms(&wb, 2).is_none());
+        assert!(state.advance_10ms(&wb).is_none());
+        assert_eq!(state.previous_q15(), Some(&b[..]));
+        // After a reset the other order is accepted.
+        state.reset();
+        let halves = state.advance_20ms(&wb, 3).unwrap();
+        assert_eq!(halves.effective_w_q2, 4);
+        assert_eq!(halves.first_half_q15, wb);
     }
 
     #[test]

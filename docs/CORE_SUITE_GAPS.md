@@ -1395,6 +1395,29 @@ nothing here claims real-Windows/Mac proof.
   no real Windows/Mac/server/screen-reader proof; Linux
   VM + CI only.
 
+## Closed 2026-12-17 (chief integration round 11 + worker PRs #64-#67)
+
+- Worker PRs union-merged: #64 Store keyboard/AT-SPI a11y
+  (round-11 policy row + Library verify/reclaim registered
+  chief-side), #66 Media SILK LSF interpolation (stateless
+  `silk_lsf_halves`; r11 state machinery already landed),
+  #67 Archive RAR solid/PPMd/VM-filter honest refusals
+  (`unsupported_reason` up front, archive-level solid
+  marking, no partial extract output; encryption paths
+  preserved). #65 Calculator a11y superseded by the landed
+  chief-side Calculator a11y implementation.
+- Calculator multi-argument keypad strip + gated comma;
+  Clipboard last-good backup/recovery; Clock focus phase
+  persistence (store v4); Text Editor LSP references
+  panel; Paint adjustment layers (project v3); Store
+  pin/skip/hold policy end to end; Task Manager Startup
+  tab (XDG); Terminal block selection; Image Viewer TIFF.
+- Gallery 1324 to 1354 PNGs; index recounted against
+  disk, refs == PNGs. Honest limits unchanged: PPMd/VM/
+  solid RAR still refuse (now by name up front), SILK
+  excitation/LPC/PCM still missing, no real Windows/Mac/
+  screen-reader proof; Linux VM + CI only.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
@@ -1403,8 +1426,8 @@ nothing here claims real-Windows/Mac proof.
    residuals/interpolation/pitch/LTP/LCG seed on libopus
    NB/MB/WB/Hybrid fixtures; normalized-LSF
    reconstruction + stabilization landed round 10;
-   LSF interpolation, excitation, LPC synthesis still
-   missing), HE-AAC SBR
+   LSF interpolation landed round 11; excitation, LPC
+   synthesis still missing), HE-AAC SBR
    envelope/noise Huffman decoding, master band-table
    derivation, QMF HF reconstruction and PS (stage-1
    header/grid/dtdf parsing landed PR #48; no HE-AAC

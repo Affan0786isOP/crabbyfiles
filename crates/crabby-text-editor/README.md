@@ -80,6 +80,16 @@ cargo run -p crabby-text-editor -- [FILE...]
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change
   and keep your edits (Save overwrites).
+- **Language server** (`src/lsp.rs`, opt-in via
+  `CRABBY_EDIT_LSP_CMD="rust-analyzer"`; nothing spawned by
+  default, no server bundled): diagnostics squiggles + Problems
+  panel, Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 go to
+  definition, Shift+F12 find all references (bottom panel with
+  file:line + source preview per row, sorted/de-duplicated,
+  Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
+  format selection/document as one undo step. Only capabilities
+  the server actually offers are used; rename/code actions/
+  semantic tokens are not implemented and not advertised.
 
 ## Agent API
 

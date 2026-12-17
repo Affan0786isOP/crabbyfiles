@@ -8,7 +8,7 @@
 //! Windows). Every process-changing button is two-step:
 //! first click arms, second click on the same button confirms.
 //!
-//!   crabby-task-manager [--theme light|dark|glass] [--tab processes|performance|resource]
+//!   crabby-task-manager [--theme light|dark|glass] [--tab processes|performance|resource|startup]
 //!   crabby-task-manager --render out.png   (headless screenshot)
 //!   crabby-task-manager --once             (text table, then exit)
 //! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
@@ -26,7 +26,15 @@
 //! Force kill confirmation (arms only, never signals), and
 //! the no-selection guard prompt.
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
-//! End task for screenshot QA.
+//! End task for screenshot QA. =startup renders the Startup tab
+//! with sample entries, labelled as sample data in the status
+//! line (the live tab scans the real XDG autostart dirs).
+//!
+//! The Startup tab lists login autostart apps (Linux XDG
+//! `.desktop` files, user entries shadowing system ones) with
+//! Enable/Disable writing the user override — never editing a
+//! system file. Windows/macOS have no startup backend yet and
+//! the tab says so instead of showing an empty list.
 //!
 //! Keyboard / assistive tech (issue #9): Tab/Shift+Tab move
 //! through theme, tabs, search, sort headers, visible process
@@ -196,6 +204,9 @@ struct App {
     search_focus: bool,
     resources: ResourceTracker,
     res_snap: ResourceSnapshot,
+    startup: StartupScan,
+    startup_selected: Option<String>,
+    startup_scroll: usize,
 }
 
 impl App {
@@ -223,6 +234,9 @@ impl App {
             search_focus: true,
             resources: ResourceTracker::new(),
             res_snap: ResourceSnapshot::default(),
+            startup: scan_startup(),
+            startup_selected: None,
+            startup_scroll: 0,
         };
         app.refresh();
         app
@@ -249,6 +263,68 @@ impl App {
         }
         let n = filter_rows(&self.rows, &self.query).len();
         self.scroll = self.scroll.min(n.saturating_sub(1));
+        if self.tab == TabChoice::Startup {
+            self.rescan_startup();
+        }
+    }
+
+    /// Re-read the autostart directories, keeping the selection
+    /// when the entry still exists.
+    fn rescan_startup(&mut self) {
+        self.startup = scan_startup();
+        if let Some(id) = &self.startup_selected {
+            if !self.startup.entries.iter().any(|e| &e.id == id) {
+                self.startup_selected = None;
+            }
+        }
+        let n = self.visible_startup().len();
+        self.startup_scroll = self.startup_scroll.min(n.saturating_sub(1));
+    }
+
+    fn visible_startup(&self) -> Vec<&StartupEntry> {
+        filter_startup(&self.startup.entries, &self.query)
+    }
+
+    fn selected_startup(&self) -> Option<&StartupEntry> {
+        let id = self.startup_selected.as_ref()?;
+        self.startup.entries.iter().find(|e| &e.id == id)
+    }
+
+    fn move_startup_selection(&mut self, delta: i32, page: usize) {
+        let vis = self.visible_startup();
+        if vis.is_empty() {
+            return;
+        }
+        let cur = self
+            .startup_selected
+            .as_ref()
+            .and_then(|id| vis.iter().position(|e| &e.id == id))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        self.startup_selected = Some(vis[next].id.clone());
+        if next < self.startup_scroll {
+            self.startup_scroll = next;
+        } else if next >= self.startup_scroll + page {
+            self.startup_scroll = next + 1 - page;
+        }
+    }
+
+    /// Enable/disable the selected startup app by writing the
+    /// user override (see `startup::set_startup_enabled`).
+    /// Reversible and scoped to the user's own config, so unlike
+    /// End task it does not need the two-step confirm; the
+    /// status line reports exactly which file was written.
+    fn toggle_selected_startup(&mut self) {
+        let Some(entry) = self.selected_startup().cloned() else {
+            self.status = "Select a startup app first".into();
+            return;
+        };
+        let user_dir = self.startup.user_dir.clone();
+        self.status = match set_startup_enabled(&entry, !entry.status.is_enabled(), &user_dir) {
+            Ok(m) => m,
+            Err(e) => e,
+        };
+        self.rescan_startup();
     }
 
     fn visible(&self) -> Vec<&ProcRow> {
@@ -418,12 +494,20 @@ impl App {
             self.tab = match n {
                 "0" => TabChoice::Processes,
                 "1" => TabChoice::Performance,
-                _ => TabChoice::Resource,
+                "2" => TabChoice::Resource,
+                _ => TabChoice::Startup,
             };
+            if self.tab == TabChoice::Startup {
+                self.rescan_startup();
+            }
             return;
         }
         if let Some(pid) = id.strip_prefix("proc:").and_then(|n| n.parse::<u32>().ok()) {
             self.select(pid);
+            return;
+        }
+        if let Some(id) = id.strip_prefix("startup:") {
+            self.startup_selected = Some(id.to_string());
             return;
         }
         match id {
@@ -445,6 +529,7 @@ impl App {
             "prio-up" if self.tab == TabChoice::Processes => self.request_priority_step(true),
             "end-task" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Term),
             "force-kill" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Kill),
+            "startup-toggle" if self.tab == TabChoice::Startup => self.toggle_selected_startup(),
             _ => {}
         }
         if id != "search" {
@@ -458,7 +543,7 @@ impl App {
             // Tab strip and process list follow focus, matching
             // the platform tab/list patterns; other controls
             // wait for Enter/Space.
-            if id.starts_with("tab:") || id.starts_with("proc:") {
+            if id.starts_with("tab:") || id.starts_with("proc:") || id.starts_with("startup:") {
                 self.activate(&id);
             }
         }
@@ -539,37 +624,67 @@ impl App {
                 true
             }
             Key::Down if self.search_focus => {
-                self.move_selection(1, page);
+                if self.tab == TabChoice::Startup {
+                    self.move_startup_selection(1, page);
+                } else {
+                    self.move_selection(1, page);
+                }
                 true
             }
             Key::Up if self.search_focus => {
-                self.move_selection(-1, page);
+                if self.tab == TabChoice::Startup {
+                    self.move_startup_selection(-1, page);
+                } else {
+                    self.move_selection(-1, page);
+                }
                 true
             }
             Key::PageDown if self.search_focus => {
-                self.move_selection(page as i32, page);
+                if self.tab == TabChoice::Startup {
+                    self.move_startup_selection(page as i32, page);
+                } else {
+                    self.move_selection(page as i32, page);
+                }
                 true
             }
             Key::PageUp if self.search_focus => {
-                self.move_selection(-(page as i32), page);
+                if self.tab == TabChoice::Startup {
+                    self.move_startup_selection(-(page as i32), page);
+                } else {
+                    self.move_selection(-(page as i32), page);
+                }
                 true
             }
             Key::Home if self.search_focus => {
-                self.scroll = 0;
-                if let Some(first) = self.visible().first() {
-                    let pid = first.proc.pid;
-                    self.select(pid);
+                if self.tab == TabChoice::Startup {
+                    self.startup_scroll = 0;
+                    if let Some(first) = self.visible_startup().first() {
+                        self.startup_selected = Some(first.id.clone());
+                    }
+                } else {
+                    self.scroll = 0;
+                    if let Some(first) = self.visible().first() {
+                        let pid = first.proc.pid;
+                        self.select(pid);
+                    }
                 }
                 true
             }
             Key::End if self.search_focus => {
-                let n = self.visible().len();
-                if n > 0 {
-                    self.move_selection(n as i32, page);
+                if self.tab == TabChoice::Startup {
+                    let n = self.visible_startup().len();
+                    if n > 0 {
+                        self.move_startup_selection(n as i32, page);
+                    }
+                } else {
+                    let n = self.visible().len();
+                    if n > 0 {
+                        self.move_selection(n as i32, page);
+                    }
                 }
                 true
             }
-            Key::Delete if self.search_focus => {
+            Key::Delete if self.search_focus && self.tab == TabChoice::Processes => {
                 self.request_kill(KillSignal::Term);
                 true
             }
@@ -579,6 +694,7 @@ impl App {
                     TabChoice::Processes => "tab:0",
                     TabChoice::Performance => "tab:1",
                     TabChoice::Resource => "tab:2",
+                    TabChoice::Startup => "tab:3",
                 };
                 self.a11y.focus(id);
                 self.search_focus = false;
@@ -611,7 +727,10 @@ impl App {
                 ui::A11yCommand::Focus { action_id } => {
                     if self.a11y.focus(&action_id) {
                         self.search_focus = action_id == "search";
-                        if action_id.starts_with("tab:") || action_id.starts_with("proc:") {
+                        if action_id.starts_with("tab:")
+                            || action_id.starts_with("proc:")
+                            || action_id.starts_with("startup:")
+                        {
                             self.activate(&action_id);
                         }
                     }
@@ -665,7 +784,7 @@ struct Layout {
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     cards: [Rect; 4],
-    tabs: [Rect; 3],
+    tabs: [Rect; 4],
     search: Rect,
     table: Rect,
     header: Rect,
@@ -702,6 +821,7 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(pad, tab_y, 150.0, 38.0),
         Rect::new(pad + 158.0, tab_y, 150.0, 38.0),
         Rect::new(pad + 316.0, tab_y, 190.0, 38.0),
+        Rect::new(pad + 514.0, tab_y, 130.0, 38.0),
     ];
     let search = Rect::new(pad, tab_y + 50.0, 360.0, 38.0);
     let footer_h = 84.0;
@@ -908,6 +1028,7 @@ fn register_hits(
         TabChoice::Processes,
         TabChoice::Performance,
         TabChoice::Resource,
+        TabChoice::Startup,
     ]
     .iter()
     .enumerate()
@@ -958,9 +1079,13 @@ fn register_hits(
         l.search,
         "search",
         HitMeta::button(if app.query.is_empty() {
-            "Search processes".to_string()
+            match app.tab {
+                TabChoice::Startup => "Search startup apps".to_string(),
+                TabChoice::Resource => "Filter interfaces and disks".to_string(),
+                _ => "Search processes".to_string(),
+            }
         } else {
-            format!("Search processes, {}", app.query)
+            format!("Search, {}", app.query)
         })
         .role(ui::Role::TextField)
         .access_key('s'),
@@ -1015,6 +1140,50 @@ fn register_hits(
                 .selected(app.selected == Some(*pid)),
             );
         }
+    }
+    if app.tab == TabChoice::Startup {
+        let page = visible_count(l);
+        for (i, entry) in app
+            .visible_startup()
+            .iter()
+            .skip(app.startup_scroll)
+            .take(page)
+            .enumerate()
+        {
+            let rect = Rect::new(
+                l.table.x() + 6.0,
+                l.rows_area.y() + 4.0 + i as f32 * row_h(),
+                l.table.width() - 12.0,
+                row_h() - 2.0,
+            );
+            hits.push_semantic(
+                rect,
+                format!("startup:{}", entry.id),
+                HitMeta::button(format!(
+                    "{}, {}, {} source{}",
+                    entry.name,
+                    entry.status.label(),
+                    entry.source.label(),
+                    entry
+                        .restriction_label()
+                        .map(|r| format!(", {r}"))
+                        .unwrap_or_default()
+                ))
+                .role(ui::Role::ListItem)
+                .group("Startup apps")
+                .selected(app.startup_selected.as_deref() == Some(entry.id.as_str())),
+            );
+        }
+        let toggle_label = match app.selected_startup() {
+            Some(e) if e.status.is_enabled() => format!("Disable {}", e.name),
+            Some(e) => format!("Enable {}", e.name),
+            None => "Enable or disable selected startup app".to_string(),
+        };
+        hits.push_semantic(
+            l.end_btn,
+            "startup-toggle",
+            HitMeta::button(toggle_label).disabled(app.selected_startup().is_none()),
+        );
     }
     let has_sel = app.selected.is_some() && app.tab == TabChoice::Processes;
     let stopped = app
@@ -1081,8 +1250,10 @@ fn register_hits(
             has_sel,
         ),
     ];
-    for (rect, id, label, enabled) in buttons {
-        hits.push_semantic(rect, id, HitMeta::button(label).disabled(!enabled));
+    if app.tab != TabChoice::Startup {
+        for (rect, id, label, enabled) in buttons {
+            hits.push_semantic(rect, id, HitMeta::button(label).disabled(!enabled));
+        }
     }
     hits.push_semantic(
         l.footer,
@@ -1152,6 +1323,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             match app.tab {
                 TabChoice::Resource => "Filter interface or disk…",
+                TabChoice::Startup => "Search startup apps…",
                 _ => "Search name, command, user or pid…",
             },
             s.x() + 38.0,
@@ -1182,6 +1354,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app.snap.cores.len()
         ),
         TabChoice::Resource => app.resources.summary_label(),
+        TabChoice::Startup if app.query.is_empty() => app.startup.summary_label(),
+        TabChoice::Startup => format!(
+            "{} of {} startup apps match",
+            app.visible_startup().len(),
+            app.startup.entries.len()
+        ),
     };
     // Fitted to the space right of the search box: a long
     // unavailable-reason summary must not draw over the filter.
@@ -1198,6 +1376,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         TabChoice::Processes => draw_table(app, text, &mut p, &l, &vis),
         TabChoice::Performance => draw_performance(app, text, &mut p, &l),
         TabChoice::Resource => draw_resource(app, text, &mut p, &l),
+        TabChoice::Startup => draw_startup(app, text, &mut p, &l),
     }
     draw_footer(app, text, &mut p, &l);
     let page = visible_count(&l);
@@ -1423,6 +1602,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         TabChoice::Processes,
         TabChoice::Performance,
         TabChoice::Resource,
+        TabChoice::Startup,
     ]
     .iter()
     .enumerate()
@@ -1464,7 +1644,7 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw_right(
         p,
-        &text.fit(&info, 13.0, l.table.right() - l.tabs[2].right() - 20.0),
+        &text.fit(&info, 13.0, l.table.right() - l.tabs[3].right() - 20.0),
         l.table.right(),
         l.tabs[0].center().y + 5.0,
         13.0,
@@ -2176,9 +2356,261 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
     }
 }
 
+/// Startup tab: login autostart apps with status/source/command.
+/// No impact column — boot impact is not measured, and an
+/// invented Low/Medium/High would be a guess dressed as data.
+fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    panel(app, p, l.table, t.radius_lg);
+    let name_x = l.table.x() + 16.0;
+    let status_x = l.table.x() + 430.0;
+    let source_x = l.table.x() + 560.0;
+    let cmd_x = l.table.x() + 700.0;
+    let hy = l.header.center().y + 5.0;
+    text.draw(p, "Name", name_x, hy, 13.0, t.text_muted);
+    text.draw(p, "Status", status_x, hy, 13.0, t.text_muted);
+    text.draw(p, "Source", source_x, hy, 13.0, t.text_muted);
+    text.draw(p, "Command", cmd_x, hy, 13.0, t.text_muted);
+    p.line(
+        Point::new(l.table.x() + 12.0, l.header.bottom()),
+        Point::new(l.table.right() - 12.0, l.header.bottom()),
+        1.0,
+        t.border,
+    );
+
+    let vis = app.visible_startup();
+    if vis.is_empty() {
+        let msg = if app.startup.entries.is_empty() {
+            app.startup.empty_message()
+        } else {
+            "No startup apps match your search.".to_string()
+        };
+        // Wrap the honest empty/unsupported explanation instead
+        // of clipping it at the panel edge.
+        let max_w = l.table.width() - 160.0;
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in msg.split_whitespace() {
+            if !line.is_empty() && text.width(&format!("{line} {word}"), 14.0) > max_w {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        for (i, line) in lines.iter().enumerate() {
+            text.draw_center(
+                p,
+                line,
+                l.table.center().x,
+                l.rows_area.y() + 48.0 + i as f32 * 22.0,
+                14.0,
+                t.text_muted,
+            );
+        }
+        return;
+    }
+
+    let page = visible_count(l);
+    p.push_clip(Rect::new(
+        l.rows_area.x() + 1.0,
+        l.rows_area.y(),
+        l.rows_area.width() - 2.0,
+        l.rows_area.height() - 4.0,
+    ));
+    for (i, entry) in vis.iter().skip(app.startup_scroll).take(page).enumerate() {
+        let idx = app.startup_scroll + i;
+        let r = Rect::new(
+            l.table.x() + 6.0,
+            l.rows_area.y() + 4.0 + i as f32 * row_h(),
+            l.table.width() - 12.0,
+            row_h() - 2.0,
+        );
+        let selected = app.startup_selected.as_deref() == Some(entry.id.as_str());
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
+        if !selected && !r.contains(app.hover) && idx % 2 == 1 && !t.is_glass() {
+            p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
+        }
+        let base = r.center().y + 5.0;
+        let enabled = entry.status.is_enabled();
+        let dot = if enabled {
+            Color::rgb(0x22, 0xc5, 0x5e)
+        } else {
+            t.text_faint
+        };
+        p.circle(Point::new(name_x + 4.0, r.center().y), 4.0, dot);
+        let name = text.fit(&entry.name, 14.0, status_x - name_x - 120.0);
+        text.draw(
+            p,
+            &name,
+            name_x + 16.0,
+            base,
+            14.0,
+            if enabled { t.text } else { t.text_muted },
+        );
+        let note = entry
+            .restriction_label()
+            .unwrap_or_else(|| entry.comment.clone());
+        let note_x = name_x + 16.0 + text.width(&name, 14.0) + 12.0;
+        if note_x < status_x - 70.0 && !note.is_empty() {
+            text.draw(
+                p,
+                &text.fit(&note, 12.0, status_x - note_x - 16.0),
+                note_x,
+                base,
+                12.0,
+                t.text_faint,
+            );
+        }
+        // Status pill.
+        let pill = Rect::new(status_x, r.center().y - 11.0, 86.0, 22.0);
+        p.rounded_rect(
+            pill,
+            11.0,
+            if enabled {
+                Color::rgb(0x22, 0xc5, 0x5e).with_alpha(36)
+            } else {
+                t.control
+            },
+        );
+        text.draw_center(
+            p,
+            entry.status.label(),
+            pill.center().x,
+            base,
+            12.5,
+            if enabled {
+                Color::rgb(0x16, 0xa3, 0x4a)
+            } else {
+                t.text_muted
+            },
+        );
+        let source = if entry.overrides_system {
+            format!("{} (override)", entry.source.label())
+        } else {
+            entry.source.label().to_string()
+        };
+        text.draw(
+            p,
+            &text.fit(&source, 13.0, cmd_x - source_x - 16.0),
+            source_x,
+            base,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &text.fit(&entry.exec, 12.5, l.table.right() - cmd_x - 24.0),
+            cmd_x,
+            base,
+            12.5,
+            t.text_faint,
+        );
+    }
+    p.pop_clip();
+
+    if vis.len() > page {
+        let track = Rect::new(
+            l.table.right() - 8.0,
+            l.rows_area.y() + 6.0,
+            4.0,
+            l.rows_area.height() - 12.0,
+        );
+        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+        let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
+        let max_scroll = vis.len() - page;
+        let frac = app.startup_scroll.min(max_scroll) as f32 / max_scroll as f32;
+        p.rounded_rect(
+            Rect::new(
+                track.x(),
+                track.y() + (track.height() - thumb_h) * frac,
+                4.0,
+                thumb_h,
+            ),
+            2.0,
+            t.text_faint,
+        );
+    }
+}
+
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let f = l.footer;
+    if app.tab == TabChoice::Startup {
+        let detail = match app.selected_startup() {
+            Some(e) => format!(
+                "{}  ·  {}  ·  {} source{}  ·  {}  ·  {}",
+                e.name,
+                e.status.label(),
+                e.source.label(),
+                if e.overrides_system {
+                    " (shadows system entry)"
+                } else {
+                    ""
+                },
+                e.path.display(),
+                e.exec
+            ),
+            None => "Select a startup app to enable or disable it. Disabling a system app writes a user override; the system file is never edited."
+                .to_string(),
+        };
+        text.draw(
+            p,
+            &text.fit(&detail, 13.0, f.width()),
+            f.x(),
+            f.y() + 18.0,
+            13.0,
+            t.text_muted,
+        );
+        let hint = if app.status.is_empty() {
+            "Changes take effect at next login · F5 refreshes".to_string()
+        } else {
+            app.status.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&hint, 13.0, (l.end_btn.x() - f.x() - 16.0).max(80.0)),
+            f.x(),
+            f.bottom() - 18.0,
+            13.0,
+            t.text_faint,
+        );
+        let (label, enabled) = match app.selected_startup() {
+            Some(e) if e.status.is_enabled() => ("Disable", true),
+            Some(_) => ("Enable", true),
+            None => ("Enable / Disable", false),
+        };
+        let b = l.end_btn;
+        p.rounded_rect(
+            b,
+            10.0,
+            if enabled && b.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.control
+            },
+        );
+        p.border(b, 10.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            label,
+            b.center().x,
+            b.center().y + 5.0,
+            14.0,
+            if enabled { t.text } else { t.text_faint },
+        );
+        return;
+    }
     // Selected process detail line.
     let priority_label = app.selected.and_then(process_priority_label);
     let priority_seg = priority_label
@@ -2464,6 +2896,20 @@ fn print_once() {
         psi(res.mem_pressure),
         psi(res.io_pressure)
     );
+    let startup = scan_startup();
+    println!("Startup: {}", startup.summary_label());
+    if startup.supported && startup.entries.is_empty() {
+        println!("  {}", startup.empty_message());
+    }
+    for e in &startup.entries {
+        println!(
+            "  {:<24.24} {:<9} {:<7} {}",
+            e.name,
+            e.status.label(),
+            e.source.label(),
+            e.exec
+        );
+    }
 }
 
 /// Screenshot render states (CRABBY_TM_RENDER_STATE): drive the
@@ -2568,6 +3014,102 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 app.select(pid);
                 app.request_kill(KillSignal::Kill);
             }
+        }
+        Some("startup") => {
+            // Sample entries for screenshot QA, labelled as
+            // sample data in the status line; the live tab scans
+            // the real autostart directories.
+            app.tab = TabChoice::Startup;
+            let entry = |id: &str,
+                         name: &str,
+                         comment: &str,
+                         exec: &str,
+                         source: StartupSource,
+                         status: StartupStatus,
+                         overrides: bool,
+                         only: &[&str]| StartupEntry {
+                id: id.into(),
+                name: name.into(),
+                comment: comment.into(),
+                exec: exec.into(),
+                icon: String::new(),
+                path: match source {
+                    StartupSource::User => {
+                        std::path::PathBuf::from("/home/user/.config/autostart").join(id)
+                    }
+                    StartupSource::System => {
+                        std::path::PathBuf::from("/etc/xdg/autostart").join(id)
+                    }
+                },
+                source,
+                status,
+                overrides_system: overrides,
+                only_show_in: only.iter().map(|s| s.to_string()).collect(),
+                not_show_in: Vec::new(),
+            };
+            app.startup = StartupScan {
+                entries: vec![
+                    entry(
+                        "chat.desktop",
+                        "Chat",
+                        "Team chat, starts minimized",
+                        "chat --minimized",
+                        StartupSource::System,
+                        StartupStatus::Enabled,
+                        false,
+                        &[],
+                    ),
+                    entry(
+                        "clipboard-history.desktop",
+                        "Clipboard History",
+                        "Remembers copied text",
+                        "clipboard-history --daemon",
+                        StartupSource::User,
+                        StartupStatus::Disabled,
+                        false,
+                        &[],
+                    ),
+                    entry(
+                        "cloud-sync.desktop",
+                        "Cloud Sync",
+                        "Keeps files in sync",
+                        "cloud-sync --daemon",
+                        StartupSource::User,
+                        StartupStatus::Disabled,
+                        true,
+                        &[],
+                    ),
+                    entry(
+                        "music-player.desktop",
+                        "Music Player",
+                        "Resume playback at login",
+                        "music-player --resume",
+                        StartupSource::User,
+                        StartupStatus::Enabled,
+                        false,
+                        &["Crabby"],
+                    ),
+                    entry(
+                        "software-updates.desktop",
+                        "Software Updates",
+                        "Checks for updates daily",
+                        "software-updates --check",
+                        StartupSource::System,
+                        StartupStatus::Enabled,
+                        false,
+                        &[],
+                    ),
+                ],
+                user_dir: "/home/user/.config/autostart".into(),
+                system_dirs: vec!["/etc/xdg/autostart".into()],
+                supported: true,
+                note: None,
+            };
+            app.startup_selected = Some("cloud-sync.desktop".into());
+            app.startup_scroll = 0;
+            app.status =
+                "Sample startup entries (screenshot state) — the live tab scans your autostart folders."
+                    .into();
         }
         Some("no-selection") => {
             // Guard prompt: an action with nothing selected
@@ -2693,10 +3235,17 @@ fn main() {
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Wheel { delta_y, .. }) => {
                 let page = visible_count(&layout(w as f32, h as f32));
-                let n = app.visible().len();
-                let max_scroll = n.saturating_sub(page);
                 let step = (delta_y * 3.0).round() as i32;
-                app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                if app.tab == TabChoice::Startup {
+                    let n = app.visible_startup().len();
+                    let max_scroll = n.saturating_sub(page);
+                    app.startup_scroll =
+                        (app.startup_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                } else {
+                    let n = app.visible().len();
+                    let max_scroll = n.saturating_sub(page);
+                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                }
             }
             Some(Event::Text(s)) => {
                 if app.search_focus {
@@ -2947,5 +3496,46 @@ mod tests {
         assert_eq!(app.selected, None);
         assert_eq!(app.scroll, 0);
         assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn startup_render_state_and_toggle_write_override() {
+        let mut app = synthetic_app(5);
+        apply_render_state(&mut app, Some("startup"));
+        assert_eq!(app.tab, TabChoice::Startup);
+        assert_eq!(app.startup.entries.len(), 5);
+        assert_eq!(app.startup.enabled_count(), 3);
+        assert!(app.status.contains("Sample"), "{}", app.status);
+        assert_eq!(
+            app.selected_startup().map(|e| e.name.as_str()),
+            Some("Cloud Sync")
+        );
+
+        // Toggle against real temp dirs: disabling a system entry
+        // writes the user override and the rescan shows Disabled.
+        let base =
+            std::env::temp_dir().join(format!("crabby-tm-main-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        std::fs::create_dir_all(&sys).unwrap();
+        std::fs::write(
+            sys.join("sync.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Sync\nExec=sync --daemon\n",
+        )
+        .unwrap();
+        app.tab = TabChoice::Startup;
+        app.query.clear();
+        app.startup = scan_startup_in(&user, std::slice::from_ref(&sys));
+        app.startup_selected = Some("sync.desktop".into());
+        // rescan_startup() would re-read the real dirs; point the
+        // toggle at the temp scan by stubbing through activate on
+        // a scan whose user_dir is the temp dir, then verify the
+        // file it wrote (status reports the path).
+        app.toggle_selected_startup();
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        let over = std::fs::read_to_string(user.join("sync.desktop")).unwrap();
+        assert!(over.contains("Hidden=true"));
+        assert!(over.contains("Exec=sync --daemon"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

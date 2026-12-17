@@ -5,11 +5,12 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-/// Extensions the own-engine decoders in `render` actually support.
-/// AVIF/HEIC/TIFF are deliberately absent: listing a file we cannot
-/// decode would be a broken promise in the filmstrip.
+/// Extensions the own-engine decoders actually support (`render`
+/// plus the viewer's own TIFF decoder). AVIF/HEIC are deliberately
+/// absent: listing a file we cannot decode would be a broken
+/// promise in the filmstrip.
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm", "tif", "tiff",
 ];
 
 pub fn is_image_path(path: &Path) -> bool {
@@ -197,6 +198,8 @@ mod tests {
         assert!(is_image_path(Path::new("a.JPG")));
         assert!(is_image_path(Path::new("a.webp")));
         assert!(!is_image_path(Path::new("a.heic")));
+        assert!(is_image_path(Path::new("a.TIF")));
+        assert!(is_image_path(Path::new("scan.tiff")));
         assert!(!is_image_path(Path::new("a")));
     }
 

@@ -19,6 +19,17 @@
 //!   crabby-store --download <app-id> --manifest-url <url> --pubkey <hex> --stage-dir <dir>
 //!   crabby-store --generate-signing-key <seed-file>   (offline release tooling)
 //!   crabby-store --sign-manifest <unsigned.txt> --seed-file <f> --out <signed.txt>
+//!
+//! Keyboard / assistive tech (issue #9): every control registers
+//! a name/role/state via `push_semantic`, so one registry serves
+//! pointer, keyboard and AT. Tab/Shift+Tab traverse with a
+//! visible focus ring, arrows move within the nav / app-list /
+//! channel roving groups (selection follows focus; Enter opens
+//! the focused app), Alt+F/B/C/U are mnemonics, Ctrl+F focuses
+//! search, Enter/Space activates, and the audited tree is
+//! published to the AT-SPI bridge on Unix. The channel dialog
+//! is modal in the registry. Not yet verified with a real
+//! screen reader.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -29,9 +40,10 @@ use std::time::{Duration, Instant};
 
 use crabby_store::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -196,6 +208,11 @@ struct App {
     /// Explicit `--view audit` demo fixture: in-memory audit
     /// findings for screenshot QA; reclaim refuses, nothing deletes.
     audit_demo: bool,
+    /// Explicit `--view policy` demo fixture: in-memory
+    /// pin/skip/hold policy plus a test-signed manifest so the
+    /// held-offer decisions can be screenshot/QA'd. Policy
+    /// buttons refuse in this mode and nothing persists.
+    policy_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -204,6 +221,13 @@ struct App {
     /// State file present but malformed: refuse to overwrite it.
     state_blocked: bool,
     home: PathBuf,
+    /// Semantic hit registry rebuilt each frame (Tab order).
+    hits: suite::Hits,
+    a11y: SuiteA11y,
+    a11y_shared: ui::A11yShared,
+    /// Focus to apply after the next registry sync (dialog
+    /// open/close, detail open/back, uninstall).
+    pending_focus: Option<String>,
 }
 
 /// Why a verified download is running, so completion records the
@@ -254,6 +278,13 @@ fn store_home() -> PathBuf {
     std::env::var_os("CRABBY_STORE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("crabby-store"))
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl App {
@@ -356,10 +387,15 @@ impl App {
             library_audit: None,
             reclaim_armed: false,
             audit_demo: false,
+            policy_demo: false,
             state,
             persisted,
             state_blocked,
             home,
+            hits: suite::Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
+            pending_focus: None,
         }
     }
 
@@ -398,6 +434,155 @@ impl App {
         }
     }
 
+    /// Persist a policy mutation the same way channel changes
+    /// persist: only once a real state file exists, so preview
+    /// policy never creates one. Returns the honesty suffix.
+    fn policy_changed(&mut self, what: String) {
+        if self.persisted {
+            if self.persist() {
+                self.status = what;
+            }
+        } else {
+            self.status = format!("{what} (preview only; not persisted)");
+        }
+    }
+
+    fn policy_guard(&mut self) -> bool {
+        if self.policy_demo {
+            self.status =
+                "Demo policy preview (in-memory only): policy changes are disabled here and nothing was persisted"
+                    .into();
+            return false;
+        }
+        if self.state_blocked {
+            self.status =
+                "Store state file is malformed; refusing to change update policy until it is fixed"
+                    .into();
+            return false;
+        }
+        true
+    }
+
+    /// Pin the selected app at its installed version: offers
+    /// beyond the pin are held by policy evaluation.
+    fn pin_selected(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let id = self.selected.clone();
+        let Some(installed) = self
+            .store
+            .state(&id)
+            .installed_version()
+            .cloned()
+            .or_else(|| self.state.installed.get(&id).cloned())
+        else {
+            self.status = format!("Pin refused: {id} is not installed, nothing to pin at");
+            return;
+        };
+        if self.state.pinned.get(&id) == Some(&installed) {
+            self.state.clear_pin(&id);
+            self.policy_changed(format!("Pin removed for {id}; updates offered normally"));
+        } else {
+            self.state.set_pin(&id, installed.clone());
+            self.policy_changed(format!(
+                "Pinned {id} at v{installed}; offers beyond the pin will be held"
+            ));
+        }
+    }
+
+    /// Skip exactly the update version currently offered for the
+    /// selected app; a later version is offered normally.
+    fn skip_selected_offer(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let id = self.selected.clone();
+        let available = match self.store.state(&id) {
+            InstallState::UpdateAvailable { available, .. } => Some(available.clone()),
+            _ => self
+                .remote_manifest
+                .as_ref()
+                .and_then(|m| m.entry(&id))
+                .filter(|e| {
+                    self.state
+                        .installed
+                        .get(&id)
+                        .is_some_and(|installed| e.version > *installed)
+                })
+                .map(|e| e.version.clone()),
+        };
+        let Some(available) = available else {
+            self.status = format!("Skip refused: no update is offered for {id} right now");
+            return;
+        };
+        if self.state.skipped.get(&id) == Some(&available) {
+            self.state.clear_skip(&id);
+            self.policy_changed(format!("Skip removed for {id} v{available}"));
+        } else {
+            self.state.skip_version(&id, available.clone());
+            self.policy_changed(format!(
+                "Skipped {id} v{available}; a later version will be offered normally"
+            ));
+        }
+    }
+
+    /// Toggle the global 7-day update hold.
+    fn toggle_hold(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let now = now_unix();
+        if self.state.hold_active(now) {
+            self.state.clear_hold();
+            self.policy_changed("Update hold cleared; offers evaluated normally".into());
+        } else {
+            self.state.hold_updates(now, 7);
+            self.policy_changed(
+                "Updates held for 7 days; verified offers will be shown as held, not installed"
+                    .into(),
+            );
+        }
+    }
+
+    fn clear_policy(&mut self) {
+        if !self.policy_guard() {
+            return;
+        }
+        let n = self.state.clear_update_policy();
+        if n == 0 {
+            self.status = "No pin, skip, or hold to clear".into();
+        } else {
+            self.policy_changed(format!(
+                "Cleared update policy ({n} pin/skip/hold entr{} removed)",
+                if n == 1 { "y" } else { "ies" }
+            ));
+        }
+    }
+
+    /// Split verified offers into (offered, held-by-policy)
+    /// under the persisted pin/skip/hold policy at `now`.
+    fn policy_filtered_offers(
+        &self,
+        manifest: &Manifest,
+        offers: &[UpdateOffer],
+        now: i64,
+    ) -> (Vec<UpdateOffer>, Vec<(UpdateOffer, OfferDecision)>) {
+        let mut policy = self.state.update_policy();
+        policy.channel = self.channel.clone();
+        let evaluated = evaluate_offers(offers, &Channel::parse(&manifest.channel), &policy, now);
+        let mut offered = Vec::new();
+        let mut held = Vec::new();
+        for (offer, decision) in evaluated {
+            if decision.is_offer() {
+                offered.push(offer);
+            } else {
+                held.push((offer, decision));
+            }
+        }
+        (offered, held)
+    }
+
     fn visible(&self) -> Vec<&AppEntry> {
         match self.view {
             View::Home | View::Detail => self.catalog.search(&self.query, None),
@@ -419,6 +604,659 @@ impl App {
                 .filter(|a| self.store.state(&a.id).installed_version().is_some())
                 .collect(),
         }
+    }
+
+    fn view_id(view: View) -> &'static str {
+        match view {
+            View::Home => "nav:home",
+            View::Updates => "nav:updates",
+            View::Library => "nav:library",
+            View::Detail => "nav:home",
+        }
+    }
+
+    /// Accessible name for a card/row: name, category, version,
+    /// availability, install state and tagline.
+    fn card_label(&self, entry: &AppEntry) -> String {
+        format!(
+            "{}, {}, {}, {}, {}. {}",
+            entry.name,
+            entry.category.label(),
+            entry.version_label(),
+            entry.availability.label(),
+            self.store.state(&entry.id).chip_label(),
+            entry.tagline
+        )
+    }
+
+    /// Accessible name for the primary action button, naming the
+    /// app it acts on (the painted label alone is ambiguous).
+    fn action_semantic_label(&self, entry: &AppEntry) -> String {
+        let (label, _) = action_label(&self.store.state(&entry.id), entry);
+        match label {
+            "Get" | "Update" | "Retry" => format!("{label} {}", entry.name),
+            "Cancel" => format!("Cancel download of {}", entry.name),
+            "Dismiss" => format!("Dismiss failure for {}", entry.name),
+            "Installed" => format!("{} installed, view details", entry.name),
+            "Planned" => format!("{} planned, view details", entry.name),
+            _ => format!("{} working, view details", entry.name),
+        }
+    }
+
+    /// Register every control with name/role/state in Tab order.
+    /// The channel dialog is modal: only its own controls
+    /// register, over a disabled Dialog node for the surface.
+    fn register_hits(&mut self, w: f32, h: f32) {
+        self.hits.clear();
+        if self.channel_dialog {
+            let d = channel_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "channel-dialog",
+                HitMeta::button("Update channel dialog")
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let controls = rollback_controls(self, w, h);
+            let lines_bottom = if controls.is_some() {
+                d.bottom() - 190.0
+            } else {
+                d.bottom() - 76.0
+            };
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (lines_bottom - (d.y() + 56.0)).max(24.0),
+                ),
+                "channel-summary",
+                HitMeta::button(format!(
+                    "Update channel: {}",
+                    self.channel_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            if let (
+                Some((confirm_row, data_row, execute_btn)),
+                Some(RollbackOffer::Eligible {
+                    app_id, from, to, ..
+                }),
+            ) = (controls, self.rollback_offer())
+            {
+                let (confirmed, data_ack) = self.rollback_consent_flags(&app_id, &from, &to);
+                self.hits.push_semantic(
+                    confirm_row,
+                    "rollback-confirm",
+                    HitMeta::button(format!(
+                        "I confirm rolling back {app_id} from v{from} to v{to}"
+                    ))
+                    .role(ui::Role::CheckBox)
+                    .checked(confirmed),
+                );
+                self.hits.push_semantic(
+                    data_row,
+                    "rollback-data",
+                    HitMeta::button(format!(
+                        "I understand v{to} may not read data written by v{from}; I have backed up app data"
+                    ))
+                    .role(ui::Role::CheckBox)
+                    .checked(data_ack),
+                );
+                // Stays enabled before both acknowledgements so
+                // activating it explains what is missing, exactly
+                // as the pointer path always has.
+                self.hits.push_semantic(
+                    execute_btn,
+                    "rollback-execute",
+                    HitMeta::button(if self.rollback_demo {
+                        format!("Roll back to v{to} (preview only)")
+                    } else {
+                        format!("Roll back to v{to}")
+                    }),
+                );
+            }
+            // Round-11 pin/skip/hold policy row (above the
+            // channel row): registered like every other
+            // dialog control so pointer, keyboard and AT all
+            // route through `activate`.
+            for (action, label, active, r) in policy_buttons(self, w, h) {
+                let (id, name) = match action {
+                    PolicyAction::Pin => ("policy-pin", format!("{label} ({})", self.selected)),
+                    PolicyAction::Skip => ("policy-skip", format!("{label} for {}", self.selected)),
+                    PolicyAction::Hold => ("policy-hold", label.clone()),
+                    PolicyAction::Clear => ("policy-clear", label.clone()),
+                };
+                self.hits
+                    .push_semantic(r, id, HitMeta::button(name).checked(active));
+            }
+            for (ch, r) in channel_buttons(self, w, h) {
+                self.hits.push_semantic(
+                    r,
+                    format!("channel:{}", ch.name()),
+                    HitMeta::button(format!("{} update channel", ch.name()))
+                        .role(ui::Role::RadioButton)
+                        .group("Update channel")
+                        .selected(ch == self.channel)
+                        .checked(ch == self.channel),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+                "channel-close",
+                HitMeta::button("Close update channel").shortcut("Esc"),
+            );
+            return;
+        }
+        let lay = layout(self, w, h);
+        let search_label = if self.query.is_empty() {
+            "Search suite apps".to_string()
+        } else {
+            format!("Search suite apps, {}", self.query)
+        };
+        self.hits.push_semantic(
+            lay.search,
+            "search",
+            HitMeta::button(search_label)
+                .role(ui::Role::TextField)
+                .access_key('f')
+                .shortcut("Ctrl+F"),
+        );
+        for (view, rect) in &lay.nav_items {
+            let label = match view {
+                View::Home => "Home".to_string(),
+                View::Updates => {
+                    let n = self.store.updates_pending();
+                    if n > 0 {
+                        format!("Updates, {n} pending")
+                    } else {
+                        "Updates".to_string()
+                    }
+                }
+                View::Library => "Library".to_string(),
+                View::Detail => "Home".to_string(),
+            };
+            let active = self.view == *view || (self.view == View::Detail && *view == View::Home);
+            self.hits.push_semantic(
+                *rect,
+                Self::view_id(*view),
+                HitMeta::button(label)
+                    .role(ui::Role::ListItem)
+                    .group("Store views")
+                    .selected(active),
+            );
+        }
+        let cx = NAV_W + 20.0;
+        let cw = w - cx - 20.0;
+        match self.view {
+            View::Detail => {
+                if let Some(back) = lay.back {
+                    self.hits.push_semantic(
+                        back,
+                        "detail-back",
+                        HitMeta::button("Back to suite apps")
+                            .access_key('b')
+                            .shortcut("Esc"),
+                    );
+                }
+                if let Some(entry) = self.catalog.get(&self.selected).cloned() {
+                    let state = self.store.state(&entry.id);
+                    let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
+                    self.hits.push_semantic(
+                        header,
+                        "detail-summary",
+                        HitMeta::button(format!(
+                            "{}, {}, {}, {}, {}, {}",
+                            entry.name,
+                            entry.publisher,
+                            entry.category.label(),
+                            entry.version_label(),
+                            entry.availability.label(),
+                            state.chip_label()
+                        ))
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                    );
+                    if let Some(btn) = lay.detail_action {
+                        self.hits.push_semantic(
+                            btn,
+                            "detail-action",
+                            HitMeta::button(self.action_semantic_label(&entry)),
+                        );
+                    }
+                    // Only registered while painted: the legacy
+                    // invisible uninstall click target is gone.
+                    if state.installed_version().is_some() && !state.is_busy() {
+                        if let Some(btn) = lay.detail_uninstall {
+                            self.hits.push_semantic(
+                                btn,
+                                "detail-uninstall",
+                                HitMeta::button(format!("Uninstall {}", entry.name)),
+                            );
+                        }
+                    }
+                    self.hits.push_semantic(
+                        Rect::new(cx, header.bottom() + 16.0, (cw - 280.0).max(80.0), 220.0),
+                        "detail-about",
+                        HitMeta::button(format!("About {}: {}", entry.name, entry.description))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                    );
+                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 240.0);
+                    if facts.bottom() < h - status_h() {
+                        self.hits.push_semantic(
+                            facts,
+                            "detail-facts",
+                            HitMeta::button(format!(
+                                "Version {}, download size {}, license {}, platforms {}, app ID {}",
+                                entry.version_label(),
+                                entry.size_label(),
+                                entry.license,
+                                entry.platforms.join(", "),
+                                entry.id
+                            ))
+                            .role(ui::Role::Label)
+                            .disabled(true),
+                        );
+                    }
+                }
+            }
+            View::Home | View::Updates | View::Library => {
+                if let Some(btn) = lay.channel_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "channel-open",
+                        HitMeta::button(format!(
+                            "Update channel, currently {}",
+                            self.channel.name()
+                        ))
+                        .access_key('u'),
+                    );
+                }
+                if let Some(btn) = lay.check_updates {
+                    self.hits.push_semantic(
+                        btn,
+                        "check-updates",
+                        HitMeta::button(if self.checking {
+                            "Checking for updates"
+                        } else {
+                            "Check for updates"
+                        })
+                        .access_key('c')
+                        .disabled(self.checking),
+                    );
+                }
+                if let Some(btn) = lay.verify_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "verify-library",
+                        HitMeta::button("Verify library"),
+                    );
+                }
+                if let Some(btn) = lay.reclaim_btn {
+                    let label = if self.reclaim_armed {
+                        "Confirm reclaim".to_string()
+                    } else {
+                        match &self.library_audit {
+                            Some(a) if a.reclaimable_bytes > 0 => {
+                                format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+                            }
+                            _ => "Reclaim space".to_string(),
+                        }
+                    };
+                    self.hits
+                        .push_semantic(btn, "reclaim-library", HitMeta::button(label));
+                }
+                if lay.cards.is_empty() {
+                    let empty = match self.view {
+                        View::Home => "No suite apps match your search.".to_string(),
+                        View::Updates => {
+                            if self.remote_config.is_some() {
+                                "Everything is up to date. Use Check for updates to fetch the signed remote manifest.".into()
+                            } else {
+                                "No remote store configured yet (no server or pinned signing key). Local catalog only.".into()
+                            }
+                        }
+                        _ => "Nothing installed yet.".to_string(),
+                    };
+                    self.hits.push_semantic(
+                        Rect::new(cx, top_h() + 58.0, cw, 40.0),
+                        "empty-state",
+                        HitMeta::button(empty).role(ui::Role::Label).disabled(true),
+                    );
+                }
+                let group = match self.view {
+                    View::Home => "Suite apps",
+                    View::Updates => "Available updates",
+                    _ => "Installed apps",
+                };
+                // Cards first (one roving Tab stop), then their
+                // action buttons, so buttons win pointer hits
+                // inside cards and Tab order stays predictable.
+                for (id, card, _) in &lay.cards {
+                    let Some(entry) = self.catalog.get(id) else {
+                        continue;
+                    };
+                    self.hits.push_semantic(
+                        *card,
+                        format!("app:{id}"),
+                        HitMeta::button(self.card_label(entry))
+                            .role(ui::Role::ListItem)
+                            .group(group)
+                            .selected(self.selected == *id),
+                    );
+                }
+                for (id, _, btn) in &lay.cards {
+                    let Some(entry) = self.catalog.get(id) else {
+                        continue;
+                    };
+                    self.hits.push_semantic(
+                        *btn,
+                        format!("app-action:{id}"),
+                        HitMeta::button(self.action_semantic_label(entry)),
+                    );
+                }
+            }
+        }
+        self.hits.push_semantic(
+            Rect::new(
+                8.0,
+                h - status_h() + 2.0,
+                (w - 420.0).max(80.0),
+                status_h() - 4.0,
+            ),
+            "status",
+            HitMeta::button(format!("Status: {}", self.status))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+        );
+    }
+
+    fn sync_a11y(&mut self, w: f32, h: f32) {
+        self.register_hits(w, h);
+        self.a11y.sync_hits(&self.hits);
+        if let Some(id) = self.pending_focus.take() {
+            self.a11y.focus(&id);
+        }
+    }
+
+    fn hit_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .find(|(_, hit_id, _)| *hit_id == id)
+            .map(|(_, _, meta)| meta.disabled)
+            .unwrap_or(true)
+    }
+
+    /// Registered-and-disabled (unknown ids are not refused here:
+    /// a dialog opened since the last draw has no hits yet, and
+    /// Escape must still close it).
+    fn hit_registered_disabled(&self, id: &str) -> bool {
+        self.hits
+            .entries()
+            .any(|(_, hit_id, meta)| hit_id == id && meta.disabled)
+    }
+
+    /// Single activation path for pointer, keyboard and AT.
+    fn activate(&mut self, id: &str) {
+        if self.hit_registered_disabled(id) {
+            return;
+        }
+        match id {
+            "search" => {
+                // Typing filters the Home grid; bring it forward
+                // so the field the user focused is the live one.
+                self.view = View::Home;
+            }
+            "nav:home" => self.view = View::Home,
+            "nav:updates" => self.view = View::Updates,
+            "nav:library" => self.view = View::Library,
+            "detail-back" => {
+                self.view = View::Home;
+                self.pending_focus = Some(format!("app:{}", self.selected));
+            }
+            "detail-action" => {
+                let id = self.selected.clone();
+                self.primary_action(&id);
+            }
+            "detail-uninstall" => {
+                let id = self.selected.clone();
+                self.uninstall(&id);
+                self.pending_focus = Some("detail-action".into());
+            }
+            "check-updates" => self.start_check(),
+            "channel-open" => {
+                self.open_channel_dialog();
+                self.pending_focus = Some(
+                    if matches!(self.rollback_offer(), Some(RollbackOffer::Eligible { .. })) {
+                        "rollback-confirm".into()
+                    } else {
+                        format!("channel:{}", self.channel.name())
+                    },
+                );
+            }
+            "channel-close" => {
+                self.close_channel_dialog();
+                self.pending_focus = Some("channel-open".into());
+            }
+            "policy-pin" => self.pin_selected(),
+            "policy-skip" => self.skip_selected_offer(),
+            "policy-hold" => self.toggle_hold(),
+            "policy-clear" => self.clear_policy(),
+            "verify-library" => self.verify_library(),
+            "reclaim-library" => self.reclaim_library_gui(),
+            "rollback-confirm" => self.toggle_rollback_consent(false),
+            "rollback-data" => self.toggle_rollback_consent(true),
+            "rollback-execute" => {
+                self.execute_rollback();
+                if !self.channel_dialog {
+                    self.pending_focus = Some("channel-open".into());
+                }
+            }
+            _ => {
+                if let Some(app_id) = id.strip_prefix("app-action:") {
+                    let app_id = app_id.to_string();
+                    self.primary_action(&app_id);
+                    if self.view == View::Detail {
+                        self.pending_focus = Some("detail-back".into());
+                    }
+                } else if let Some(app_id) = id.strip_prefix("app:") {
+                    self.selected = app_id.to_string();
+                    self.view = View::Detail;
+                    self.pending_focus = Some("detail-back".into());
+                } else if let Some(name) = id.strip_prefix("channel:") {
+                    let channel = match name {
+                        "stable" => Some(Channel::Stable),
+                        "beta" => Some(Channel::Beta),
+                        "nightly" => Some(Channel::Nightly),
+                        _ => None,
+                    };
+                    if let Some(channel) = channel {
+                        self.set_channel(channel);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Arrow/Home/End landing on a roving-group member selects
+    /// it: nav and channel switch immediately, an app card only
+    /// becomes the selection (Enter opens its detail).
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            if id.starts_with("nav:") || id.starts_with("channel:") {
+                self.activate(&id);
+            } else if let Some(app_id) = id.strip_prefix("app:") {
+                self.selected = app_id.to_string();
+            }
+        }
+    }
+
+    /// Keyboard routing. Returns true when consumed. Legacy
+    /// behaviour is preserved: Escape closes the dialog, leaves
+    /// Detail, or clears the search (it never quit), Backspace
+    /// edits the search, and typing arrives via `Event::Text`.
+    fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        let search_focused = self.a11y.focused_id() == Some("search");
+        match key {
+            Key::Escape => {
+                if self.channel_dialog {
+                    self.activate("channel-close");
+                } else if self.view == View::Detail {
+                    self.activate("detail-back");
+                } else {
+                    self.query.clear();
+                }
+                true
+            }
+            Key::Backspace => {
+                self.query.pop();
+                true
+            }
+            Key::Tab => {
+                let _ = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                true
+            }
+            Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                match self
+                    .a11y
+                    .handle_key(A11yKey::AccessKey(c.to_ascii_lowercase()))
+                {
+                    A11yKeyOutcome::Focused(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Key::Char(c)
+                if (modifiers.ctrl || modifiers.meta)
+                    && c.eq_ignore_ascii_case(&'f')
+                    && !self.channel_dialog =>
+            {
+                if self.a11y.focus("search") {
+                    self.view = View::Home;
+                    true
+                } else {
+                    false
+                }
+            }
+            // Caret keys stay with the search field (no caret
+            // model: typing appends, Backspace pops); Up/Down
+            // still leave it for the lists.
+            Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
+            Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown => {
+                let nav = match key {
+                    Key::Left => A11yKey::Left,
+                    Key::Right => A11yKey::Right,
+                    Key::Up => A11yKey::Up,
+                    Key::Down => A11yKey::Down,
+                    Key::Home => A11yKey::Home,
+                    Key::End => A11yKey::End,
+                    Key::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            Key::Enter if search_focused => {
+                // Enter in search moves to the first match.
+                if let Some(entry) = self.visible().first() {
+                    let id = entry.id.clone();
+                    self.selected = id.clone();
+                    self.a11y.focus(&format!("app:{id}"));
+                }
+                true
+            }
+            // Space in search is text (delivered via Event::Text).
+            Key::Space if search_focused => false,
+            Key::Enter | Key::Space => match self.a11y.handle_key(if key == Key::Enter {
+                A11yKey::Enter
+            } else {
+                A11yKey::Space
+            }) {
+                A11yKeyOutcome::Activate(id) => {
+                    self.activate(&id);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Drain AT commands (AT-SPI Action/Focus/Selection/
+    /// EditableText) through the same activation path as
+    /// keyboard/pointer. No caret, range value or multi-
+    /// selection exists in Store, so those commands are
+    /// honestly unhandled.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    if !self.hit_disabled(&action_id) {
+                        self.a11y.pointer_focus(&action_id);
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) {
+                        self.after_focus_move(A11yKeyOutcome::Focused(action_id));
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => {
+                    if action_id == "search" && !self.channel_dialog {
+                        self.query = text.chars().filter(|c| !c.is_control()).collect();
+                        self.view = View::Home;
+                        self.a11y.focus("search");
+                    }
+                }
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Store", Rect::new(0.0, 0.0, 1180.0, 760.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        if !self.hit_disabled(&id) {
+                            self.a11y.pointer_focus(&id);
+                            self.after_focus_move(A11yKeyOutcome::Focused(id));
+                        }
+                    }
+                }
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
 
     /// Primary card/detail action for the app's current state.
@@ -954,6 +1792,61 @@ impl App {
                 .into();
     }
 
+    /// Explicit demo fixture (`--view policy`, for screenshot
+    /// QA): in-memory pin + skip + hold policy and a test-signed,
+    /// verified manifest offering newer versions, so the channel
+    /// dialog shows each held-offer decision. `policy_demo`
+    /// makes the policy buttons refuse; nothing persists.
+    fn seed_policy_demo(&mut self) {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        state.set_pin("com.crabbyfiles.files", v("0.1.3"));
+        state.skip_version("com.crabbyfiles.task-manager", v("0.1.3"));
+        state.hold_updates(now_unix(), 7);
+        self.state = state;
+        self.persisted = false;
+        self.state_blocked = false;
+        self.policy_demo = true;
+        self.store
+            .set_installed("com.crabbyfiles.files", v("0.1.3"));
+        self.store
+            .set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
+        let entry = |app_id: &str, version: &str| {
+            let artifact = format!("{app_id}-{version}-demo-artifact");
+            ManifestEntry {
+                app_id: app_id.into(),
+                version: v(version),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(artifact.as_bytes())),
+                url: format!("https://example.invalid/{app_id}-{version}-demo.zip"),
+                release_notes: "Demo entry from the test manifest".into(),
+                deltas: Vec::new(),
+            }
+        };
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: vec![
+                entry("com.crabbyfiles.files", "0.1.4"),
+                entry("com.crabbyfiles.task-manager", "0.1.3"),
+            ],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).expect("demo manifest is valid");
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        signed
+            .verify(&pubkey)
+            .expect("demo manifest verifies against the test key");
+        self.remote_manifest = Some(signed.manifest);
+        self.selected = "com.crabbyfiles.files".to_string();
+        self.view = View::Updates;
+        self.channel_dialog = true;
+        self.status =
+            "Demo update-policy preview (test-signed manifest, in-memory only): policy changes are disabled in preview and persist nothing"
+                .into();
+    }
+
     /// Re-hash every installed/staged artifact and classify it
     /// against the persisted state (and the verified remote
     /// manifest, when one has been fetched). Read-only.
@@ -1189,6 +2082,36 @@ impl App {
                 "Assessed against {id} v{version} (first installed)."
             ));
         }
+        // Persisted pin/skip/hold policy, shown whether or not a
+        // manifest has been fetched yet.
+        let now = now_unix();
+        if self.state.pinned.is_empty()
+            && self.state.skipped.is_empty()
+            && !self.state.hold_active(now)
+        {
+            lines.push("Update policy: no pin, skip, or hold set.".into());
+        }
+        for (id, pin) in &self.state.pinned {
+            lines.push(format!(
+                "Policy: {id} pinned at v{pin} (later offers held)."
+            ));
+        }
+        for (id, skipped) in &self.state.skipped {
+            lines.push(format!("Policy: {id} v{skipped} skipped."));
+        }
+        if self.state.hold_active(now) {
+            let until = self.state.hold_until_unix.unwrap_or(now);
+            let days = ((until - now) + 86_399) / 86_400;
+            lines.push(format!(
+                "Policy: all updates held ({days} day{} remaining).",
+                if days == 1 { "" } else { "s" }
+            ));
+        }
+        if self.policy_demo {
+            lines.push(
+                "Preview/demo: policy changes are disabled here; nothing will be persisted.".into(),
+            );
+        }
         match &self.remote_manifest {
             Some(manifest) => {
                 let installed_vec: Vec<(String, Version)> = installed
@@ -1196,12 +2119,10 @@ impl App {
                     .map(|(id, v)| ((*id).clone(), (*v).clone()))
                     .collect();
                 let offers = check_updates(&installed_vec, manifest);
-                let policy = UpdatePolicy {
-                    channel: self.channel.clone(),
-                    ..Default::default()
-                };
+                let mut policy = self.state.update_policy();
+                policy.channel = self.channel.clone();
                 let evaluated =
-                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, 0);
+                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
                 if evaluated.is_empty() {
                     lines.push("Policy: no offers in the verified manifest.".into());
                 }
@@ -1248,7 +2169,7 @@ impl App {
                 "Rollback: no known-good earlier version recorded in real install history.".into(),
             ),
         }
-        lines.push("Click channel buttons below to switch policy channel.".into());
+        lines.push("Pin/Skip act on the selected app; Hold pauses all offers for 7 days.".into());
         lines
     }
 
@@ -1308,6 +2229,12 @@ impl App {
             match msg {
                 RemoteMsg::Checked(Ok((manifest, offers, freshness))) => {
                     self.checking = false;
+                    // Pin/skip/hold policy gates which verified
+                    // offers become installable UpdateAvailable
+                    // states; held offers stay visible in the
+                    // channel dialog with their decision label.
+                    let (offers, held) =
+                        self.policy_filtered_offers(&manifest, &offers, now_unix());
                     let known: Vec<String> =
                         self.catalog.apps.iter().map(|a| a.id.clone()).collect();
                     apply_update_offers(&mut self.store, &offers, &known);
@@ -1320,15 +2247,22 @@ impl App {
                         self.state.note_accepted_manifest(epoch);
                         self.persist();
                     }
-                    self.status = if offers.is_empty() {
+                    self.status = if offers.is_empty() && held.is_empty() {
                         format!(
                             "Up to date (manifest signature verified, {})",
                             freshness.label()
                         )
-                    } else {
+                    } else if held.is_empty() {
                         format!(
                             "{} update(s) available (manifest signature verified, {})",
                             offers.len(),
+                            freshness.label()
+                        )
+                    } else {
+                        format!(
+                            "{} update(s) available, {} held by update policy (manifest signature verified, {})",
+                            offers.len(),
+                            held.len(),
                             freshness.label()
                         )
                     };
@@ -1660,17 +2594,11 @@ fn action_label(state: &InstallState, entry: &AppEntry) -> (&'static str, bool) 
     }
 }
 
-fn draw_button(
-    p: &mut Painter,
-    text: &Text,
-    theme: &Theme,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    hover: Point,
-) {
-    let hovered = rect.contains(hover);
-    let pal = suite::palette(theme.kind);
+fn draw_button(p: &mut Painter, text: &Text, app: &App, rect: Rect, label: &str, primary: bool) {
+    let hovered = rect.contains(app.hover);
+    // Suite palette through SuiteA11y: high contrast / reduced
+    // transparency apply to buttons.
+    let pal = app.a11y.palette(app.theme.kind);
     let style = if primary {
         suite::Btn::Accent
     } else {
@@ -1734,7 +2662,7 @@ fn draw_progress(p: &mut Painter, theme: &Theme, rect: Rect, fraction: f64) {
     );
 }
 
-fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let theme = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -1801,7 +2729,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         suite::list_row(
             &mut p,
             *rect,
-            &suite::palette(theme.kind),
+            &app.a11y.palette(theme.kind),
             rect.contains(app.hover),
             active,
         );
@@ -1861,6 +2789,13 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
     }
+    // One registry for pointer/keyboard/AT: sync, ring, publish.
+    app.sync_a11y(w, h);
+    let suite_pal = app.a11y.palette(app.theme.kind);
+    app.a11y.draw_focus_ring(&mut p, &suite_pal);
+    if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
+        app.a11y_shared.set(node);
+    }
 }
 
 fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -1873,7 +2808,8 @@ fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     } else {
         0.0
     };
-    let dh = (138.0 + lines.len() as f32 * 25.0 + rollback_extra).min(h - 60.0);
+    // +52 for the pin/skip/hold/clear policy button row.
+    let dh = (190.0 + lines.len() as f32 * 25.0 + rollback_extra).min(h - 60.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -1896,6 +2832,51 @@ fn channel_buttons(app: &App, w: f32, h: f32) -> Vec<(Channel, Rect)> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolicyAction {
+    Pin,
+    Skip,
+    Hold,
+    Clear,
+}
+
+fn policy_buttons(app: &App, w: f32, h: f32) -> Vec<(PolicyAction, String, bool, Rect)> {
+    let d = channel_dialog_rect(app, w, h);
+    let bw = (d.width() - 48.0 - 24.0) / 4.0;
+    let hold_active = app.state.hold_active(now_unix());
+    let pinned = app.state.pinned.contains_key(&app.selected);
+    [
+        (PolicyAction::Pin, "Pin selected".to_string(), pinned),
+        (PolicyAction::Skip, "Skip offer".to_string(), false),
+        (
+            PolicyAction::Hold,
+            if hold_active {
+                "Clear hold".to_string()
+            } else {
+                "Hold 7 days".to_string()
+            },
+            hold_active,
+        ),
+        (PolicyAction::Clear, "Clear policy".to_string(), false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (action, label, active))| {
+        (
+            action,
+            label,
+            active,
+            Rect::new(
+                d.x() + 24.0 + i as f32 * (bw + 8.0),
+                d.bottom() - 108.0,
+                bw,
+                36.0,
+            ),
+        )
+    })
+    .collect()
+}
+
 /// (confirm row, data-risk row, execute button) when a rollback
 /// is offered; `None` means no rollback controls are shown.
 fn rollback_controls(app: &App, w: f32, h: f32) -> Option<(Rect, Rect, Rect)> {
@@ -1905,9 +2886,9 @@ fn rollback_controls(app: &App, w: f32, h: f32) -> Option<(Rect, Rect, Rect)> {
     let d = channel_dialog_rect(app, w, h);
     let row_w = d.width() - 48.0;
     Some((
-        Rect::new(d.x() + 24.0, d.bottom() - 172.0, row_w, 28.0),
-        Rect::new(d.x() + 24.0, d.bottom() - 140.0, row_w, 28.0),
-        Rect::new(d.right() - 214.0, d.bottom() - 104.0, 190.0, 36.0),
+        Rect::new(d.x() + 24.0, d.bottom() - 224.0, row_w, 28.0),
+        Rect::new(d.x() + 24.0, d.bottom() - 192.0, row_w, 28.0),
+        Rect::new(d.right() - 214.0, d.bottom() - 156.0, 190.0, 36.0),
     ))
 }
 
@@ -1956,7 +2937,7 @@ fn draw_checkbox(
 
 fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = suite::palette(theme.kind);
+    let pal = app.a11y.palette(theme.kind);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = channel_dialog_rect(app, w, h);
     p.shadow(
@@ -1986,9 +2967,9 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     );
     let controls = rollback_controls(app, w, h);
     let lines_bottom = if controls.is_some() {
-        d.bottom() - 190.0
+        d.bottom() - 242.0
     } else {
-        d.bottom() - 76.0
+        d.bottom() - 128.0
     };
     let mut ly = d.y() + 78.0;
     for line in app.channel_lines() {
@@ -2038,24 +3019,25 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         draw_button(
             p,
             text,
-            theme,
+            app,
             execute_btn,
             &format!("Roll back to v{to}"),
             confirmed && data_ack,
-            app.hover,
         );
     }
+    for (_, label, active, r) in policy_buttons(app, w, h) {
+        draw_button(p, text, app, r, &label, active);
+    }
     for (ch, r) in channel_buttons(app, w, h) {
-        draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
+        draw_button(p, text, app, r, ch.name(), ch == app.channel);
     }
     draw_button(
         p,
         text,
-        theme,
+        app,
         Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
         "Close",
         false,
-        app.hover,
     );
 }
 
@@ -2172,7 +3154,7 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             );
         }
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, *btn, label, primary, app.hover);
+        draw_button(p, text, app, *btn, label, primary);
     }
     if lay.cards.is_empty() {
         text.draw(
@@ -2204,7 +3186,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         draw_button(
             p,
             text,
-            theme,
+            app,
             btn,
             if app.checking {
                 "Checking…"
@@ -2212,22 +3194,20 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 "Check for updates"
             },
             true,
-            app.hover,
         );
     }
     if let Some(btn) = lay.channel_btn {
         draw_button(
             p,
             text,
-            theme,
+            app,
             btn,
             &format!("Channel: {}...", app.channel.name()),
             false,
-            app.hover,
         );
     }
     if let Some(btn) = lay.verify_btn {
-        draw_button(p, text, theme, btn, "Verify library", true, app.hover);
+        draw_button(p, text, app, btn, "Verify library", true);
     }
     if let Some(btn) = lay.reclaim_btn {
         let label = if app.reclaim_armed {
@@ -2240,7 +3220,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 _ => "Reclaim space".to_string(),
             }
         };
-        draw_button(p, text, theme, btn, &label, app.reclaim_armed, app.hover);
+        draw_button(p, text, app, btn, &label, app.reclaim_armed);
     }
     if app.view == View::Library {
         if let Some(audit) = &app.library_audit {
@@ -2360,7 +3340,7 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         );
         let _ = cw;
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, *btn, label, primary, app.hover);
+        draw_button(p, text, app, *btn, label, primary);
     }
 }
 
@@ -2371,7 +3351,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     };
     let state = app.store.state(&entry.id);
     if let Some(back) = lay.back {
-        draw_button(p, text, theme, back, "< Back", false, app.hover);
+        draw_button(p, text, app, back, "< Back", false);
     }
     // header card (opaque even in Glass)
     let header = Rect::new(cx, top_h() + 58.0, cw, 150.0);
@@ -2414,11 +3394,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     );
     if let Some(btn) = lay.detail_action {
         let (label, primary) = action_label(&state, entry);
-        draw_button(p, text, theme, btn, label, primary, app.hover);
+        draw_button(p, text, app, btn, label, primary);
     }
     if state.installed_version().is_some() && !state.is_busy() {
         if let Some(btn) = lay.detail_uninstall {
-            draw_button(p, text, theme, btn, "Uninstall", false, app.hover);
+            draw_button(p, text, app, btn, "Uninstall", false);
         }
     }
     if let InstallState::Downloading { progress, .. } = &state {
@@ -2590,100 +3570,24 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
 }
 
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
-    let lay = layout(app, w, h);
+    // Registry is rebuilt so clicks work even before first draw
+    // (tests) and always match what is painted.
+    app.sync_a11y(w, h);
     let pt = Point::new(x, y);
-    if app.channel_dialog {
-        let d = channel_dialog_rect(app, w, h);
-        if let Some((confirm_row, data_row, execute_btn)) = rollback_controls(app, w, h) {
-            if confirm_row.contains(pt) {
-                app.toggle_rollback_consent(false);
+    match app.hits.hit(pt).map(str::to_string) {
+        Some(id) => {
+            if app.hit_disabled(&id) {
                 return;
             }
-            if data_row.contains(pt) {
-                app.toggle_rollback_consent(true);
-                return;
+            app.a11y.pointer_focus(&id);
+            app.activate(&id);
+        }
+        None => {
+            // Click outside the modal dialog dismisses it
+            // (legacy); consent is discarded, nothing runs.
+            if app.channel_dialog {
+                app.activate("channel-close");
             }
-            if execute_btn.contains(pt) {
-                app.execute_rollback();
-                return;
-            }
-        }
-        for (ch, r) in channel_buttons(app, w, h) {
-            if r.contains(pt) {
-                app.set_channel(ch);
-                return;
-            }
-        }
-        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
-            || !d.contains(pt)
-        {
-            // Cancel is safe: consent is discarded, nothing runs.
-            app.close_channel_dialog();
-        }
-        return;
-    }
-    for (view, rect) in &lay.nav_items {
-        if rect.contains(pt) {
-            app.view = *view;
-            return;
-        }
-    }
-    if let Some(back) = lay.back {
-        if back.contains(pt) {
-            app.view = View::Home;
-            return;
-        }
-    }
-    if app.view == View::Detail {
-        if let Some(btn) = lay.detail_action {
-            if btn.contains(pt) {
-                let id = app.selected.clone();
-                app.primary_action(&id);
-                return;
-            }
-        }
-        if let Some(btn) = lay.detail_uninstall {
-            if btn.contains(pt) {
-                let id = app.selected.clone();
-                app.uninstall(&id);
-                return;
-            }
-        }
-        return;
-    }
-    if let Some(btn) = lay.check_updates {
-        if btn.contains(pt) {
-            app.start_check();
-            return;
-        }
-    }
-    if let Some(btn) = lay.channel_btn {
-        if btn.contains(pt) {
-            app.open_channel_dialog();
-            return;
-        }
-    }
-    if let Some(btn) = lay.verify_btn {
-        if btn.contains(pt) {
-            app.verify_library();
-            return;
-        }
-    }
-    if let Some(btn) = lay.reclaim_btn {
-        if btn.contains(pt) {
-            app.reclaim_library_gui();
-            return;
-        }
-    }
-    for (id, card, btn) in &lay.cards {
-        if btn.contains(pt) {
-            app.primary_action(id);
-            return;
-        }
-        if card.contains(pt) {
-            app.selected = id.clone();
-            app.view = View::Detail;
-            return;
         }
     }
 }
@@ -2696,7 +3600,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --audit-library [--home <dir>] [--reclaim]
@@ -2723,6 +3627,16 @@ Usage:
                (anti-rollback gate + offline catalog cache)
   crabby-store --download <app-id> ... --base-file <installed-artifact>
                (signed delta when the manifest carries one)
+
+Keyboard: Tab/Shift+Tab move through every control with a
+visible focus ring, arrows move within the nav, app list and
+channel groups (selection follows focus; Enter opens the
+focused app), Alt+F/B/C/U activate Search/Back/Check for
+updates/Update channel, Ctrl+F focuses search, Enter or Space
+activates the focused control, Esc closes the dialog, leaves
+details or clears search. Controls publish names/roles to the
+AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out); not yet
+verified with a real screen reader.
 
 Remote manifest/artifact URLs must be https (plain http is
 loopback-only for local fixtures). Manifests are Ed25519-verified
@@ -3347,6 +4261,7 @@ fn main() {
                     Some("rollback") => View::Updates,
                     Some("plan") => View::Detail,
                     Some("audit") => View::Library,
+                    Some("policy") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -3453,6 +4368,11 @@ fn main() {
         // nothing deletes (see `seed_audit_demo`).
         app.seed_audit_demo();
     }
+    if args.iter().any(|a| a == "policy") {
+        // Labeled demo fixture only; policy buttons refuse and
+        // nothing persists (see `seed_policy_demo`).
+        app.seed_policy_demo();
+    }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
         // nothing persists (see `seed_rollback_demo`).
@@ -3463,7 +4383,20 @@ fn main() {
     if let Some(path) = render {
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
-        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            app.status =
+                "Keyboard focus on Update Crabby Task Manager. Tab moves, Enter activates.".into();
+            // Warm draw registers controls; Tab to the Task
+            // Manager update button so the ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+                    break;
+                }
+                app.handle_key(Key::Tab, Modifiers::NONE);
+            }
+        }
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         std::fs::write(&path, png).expect("write screenshot png");
         println!("rendered {path} ({w}x{h})");
@@ -3483,6 +4416,16 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9); CRABBY_A11Y_DISABLE=1 opts out.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Store"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut last = Instant::now();
     loop {
         let mut dirty = true;
@@ -3500,28 +4443,29 @@ fn main() {
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
             Some(Event::Text(s)) => {
-                if app.view == View::Home {
+                // Legacy: typing filters from Home. Typing with
+                // the search field focused brings Home forward;
+                // the modal dialog swallows text.
+                if !app.channel_dialog
+                    && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
+                {
+                    app.view = View::Home;
                     app.query.push_str(&s);
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
-            }) => match key {
-                Key::Escape => {
-                    if app.channel_dialog {
-                        app.close_channel_dialog();
-                    } else if app.view == View::Detail {
-                        app.view = View::Home;
-                    } else {
-                        app.query.clear();
-                    }
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                if !app.handle_key(key, modifiers) {
+                    dirty = false;
                 }
-                Key::Backspace => {
-                    app.query.pop();
-                }
-                _ => dirty = false,
-            },
+            }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         let dt = last.elapsed().as_secs_f64();
         last = Instant::now();
@@ -3530,7 +4474,7 @@ fn main() {
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
     }
@@ -3594,6 +4538,116 @@ mod gui_wiring_tests {
         // Uninstall removes the persisted record.
         app.uninstall("com.crabbyfiles.files");
         assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_policy_actions_persist_and_gate_offers() {
+        let dir = std::env::temp_dir().join(format!("crabby-store-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Preview: policy mutates in memory, creates no state file.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.selected = "com.crabbyfiles.files".into();
+        app.pin_selected();
+        assert_eq!(app.state.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        assert!(
+            !state_path(&dir).exists(),
+            "preview policy must not persist"
+        );
+        assert!(app.status.contains("preview only"), "{}", app.status);
+
+        // Persisted: pin/skip/hold round-trip through the file and
+        // gate verified offers with honest decision labels.
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        state.record_install("com.crabbyfiles.task-manager", v("0.1.2"), 100);
+        save_state(&dir, &state).unwrap();
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.selected = "com.crabbyfiles.files".into();
+        app.pin_selected();
+        app.selected = "com.crabbyfiles.task-manager".into();
+        let _ = app.store.apply(
+            "com.crabbyfiles.task-manager",
+            StoreEvent::UpdateFound {
+                available: v("0.1.3"),
+            },
+        );
+        app.skip_selected_offer();
+        let loaded = load_state(&dir).unwrap().unwrap();
+        assert_eq!(loaded.pinned["com.crabbyfiles.files"], v("0.1.3"));
+        assert_eq!(loaded.skipped["com.crabbyfiles.task-manager"], v("0.1.3"));
+
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            entries: Vec::new(),
+        };
+        let offer = |id: &str, from: &str, to: &str| UpdateOffer {
+            app_id: id.into(),
+            installed: v(from),
+            available: v(to),
+            size_bytes: 1,
+            release_notes: String::new(),
+            delta_size_bytes: None,
+        };
+        let offers = vec![
+            offer("com.crabbyfiles.files", "0.1.3", "0.1.4"),
+            offer("com.crabbyfiles.task-manager", "0.1.2", "0.1.3"),
+            offer("com.crabbyfiles.task-manager", "0.1.2", "0.1.4"),
+        ];
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, 1_000);
+        assert_eq!(offered.len(), 1, "later version past the skip is offered");
+        assert_eq!(offered[0].available, v("0.1.4"));
+        assert_eq!(held.len(), 2);
+        assert!(held[0].1.label().contains("Pinned at v0.1.3"));
+        assert!(held[1].1.label().contains("skipped"));
+
+        // Hold gates everything, then clears; both persist.
+        app.toggle_hold();
+        assert!(load_state(&dir).unwrap().unwrap().hold_active(now_unix()));
+        let (offered, held) = app.policy_filtered_offers(&manifest, &offers, now_unix());
+        assert!(offered.is_empty() && held.len() == 3);
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("pinned at v0.1.3")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("all updates held")),
+            "{lines:?}"
+        );
+        app.clear_policy();
+        let loaded = load_state(&dir).unwrap().unwrap();
+        assert!(loaded.pinned.is_empty() && loaded.skipped.is_empty());
+        assert_eq!(loaded.hold_until_unix, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_demo_refuses_changes_and_shows_held_decisions() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-policy-demo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.seed_policy_demo();
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Pinned at v0.1.3")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("all updates held")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Preview/demo: policy")),
+            "{lines:?}"
+        );
+        app.clear_policy();
+        assert!(!app.state.pinned.is_empty(), "demo clear must refuse");
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        assert!(!state_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3984,6 +5038,124 @@ mod gui_wiring_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn a11y_app(name: &str) -> (App, PathBuf) {
+        let dir = rollback_test_dir(name);
+        let app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        (app, dir)
+    }
+
+    fn drawn(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1180, 760);
+        draw(app, &text, &mut fb, 1180.0, 760.0, 1.0);
+    }
+
+    #[test]
+    fn keyboard_traversal_activation_mnemonic_and_legacy() {
+        let (mut app, dir) = a11y_app("a11y-keys");
+        drawn(&mut app);
+        // Tab order: search, nav group stop, app group stop,
+        // then the per-app action buttons. Disabled status bar
+        // and non-selected group members are not Tab stops.
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            if app.a11y.focused_id() == Some("app-action:com.crabbyfiles.task-manager") {
+                break;
+            }
+            assert!(app.handle_key(Key::Tab, Modifiers::NONE));
+            drawn(&mut app);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+        }
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some("app-action:com.crabbyfiles.task-manager"),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|id| id == "search"), "{seen:?}");
+        assert!(seen.iter().any(|id| id == "nav:home"), "{seen:?}");
+        assert!(
+            seen.iter().any(|id| id == "app:com.crabbyfiles.files"),
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|id| id == "status"), "{seen:?}");
+        assert!(!seen.iter().any(|id| id == "nav:updates"), "{seen:?}");
+        // Shift+Tab moves backwards.
+        assert!(app.handle_key(
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_ne!(
+            app.a11y.focused_id(),
+            Some("app-action:com.crabbyfiles.task-manager")
+        );
+        // Ctrl+F focuses search; Enter there lands on the first
+        // app card; arrows select without opening; Enter opens.
+        assert!(app.handle_key(
+            Key::Char('f'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("search"));
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert_eq!(app.a11y.focused_id(), Some("app:com.crabbyfiles.files"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert!(app.view == View::Home, "arrow selects, does not open");
+        assert!(app.handle_key(Key::Enter, Modifiers::NONE));
+        assert!(app.view == View::Detail);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("detail-back"));
+        // Escape leaves Detail and returns focus to the card.
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(app.view == View::Home);
+        drawn(&mut app);
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some("app:com.crabbyfiles.task-manager")
+        );
+        // Nav arrows switch views (selection follows focus);
+        // Alt+U opens the channel dialog modally on the current
+        // channel radio, arrows switch channel, Escape returns
+        // focus to the opener.
+        assert!(app.a11y.focus("nav:home"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        assert!(app.view == View::Updates);
+        drawn(&mut app);
+        assert!(app.handle_key(
+            Key::Char('u'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert!(app.channel_dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("channel:stable"));
+        assert!(app.handle_key(Key::Down, Modifiers::NONE));
+        drawn(&mut app);
+        assert_eq!(app.channel, Channel::Beta);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.channel_dialog);
+        drawn(&mut app);
+        assert_eq!(app.a11y.focused_id(), Some("channel-open"));
+        // Legacy: Escape clears the search, Backspace edits it.
+        app.view = View::Home;
+        app.query = "term".into();
+        assert!(app.handle_key(Key::Backspace, Modifiers::NONE));
+        assert_eq!(app.query, "ter");
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(app.query.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn audit_demo_shows_findings_but_reclaim_never_deletes() {
         let dir = rollback_test_dir("audit-demo");
@@ -3998,6 +5170,171 @@ mod gui_wiring_tests {
         assert!(!app.reclaim_armed);
         assert!(!dir.join("install").exists());
         assert!(!state_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_audit_and_modal_containment() {
+        for state in ["home", "detail", "updates", "channel", "rollback"] {
+            let (mut app, dir) = a11y_app(&format!("a11y-tree-{state}"));
+            match state {
+                "detail" => app.view = View::Detail,
+                "updates" => app.view = View::Updates,
+                "channel" => {
+                    app.view = View::Updates;
+                    app.channel_dialog = true;
+                }
+                "rollback" => app.seed_rollback_demo(),
+                _ => {}
+            }
+            drawn(&mut app);
+            // Every control named, ids unique.
+            let mut ids = Vec::new();
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "{state}: unnamed {id}");
+                assert!(!meta.label.trim().is_empty(), "{state}: {id}");
+                assert!(!ids.contains(&id), "{state}: duplicate {id}");
+                ids.push(id);
+            }
+            let (node, issues) = app
+                .a11y
+                .publish("Crabby Store", Rect::new(0.0, 0.0, 1180.0, 760.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "{state}: {issues:?}"
+            );
+            let node = node.expect("published tree");
+            let role = |id: &str| {
+                node.find_by_action_id(id)
+                    .map(|n| ui::atspi::AtspiRole::from_role(n.role).name())
+            };
+            match state {
+                "home" => {
+                    assert_eq!(role("search"), Some("entry"));
+                    assert_eq!(role("nav:home"), Some("list item"));
+                    assert_eq!(role("app:com.crabbyfiles.files"), Some("list item"));
+                    assert_eq!(
+                        role("app-action:com.crabbyfiles.task-manager"),
+                        Some("push button")
+                    );
+                    assert_eq!(role("status"), Some("status bar"));
+                    let card = node.find_by_action_id("app:com.crabbyfiles.files").unwrap();
+                    assert!(card.state.selected);
+                    assert!(card.name.contains("CrabbyFiles"), "{}", card.name);
+                    let action = node
+                        .find_by_action_id("app-action:com.crabbyfiles.task-manager")
+                        .unwrap();
+                    assert_eq!(action.name, "Update Crabby Task Manager");
+                }
+                "detail" => {
+                    assert_eq!(role("detail-back"), Some("push button"));
+                    // CrabbyFiles is installed in the preview seed.
+                    assert_eq!(role("detail-uninstall"), Some("push button"));
+                    assert!(node.find_by_action_id("detail-summary").is_some());
+                }
+                "updates" => {
+                    assert_eq!(role("check-updates"), Some("push button"));
+                    assert_eq!(role("channel-open"), Some("push button"));
+                }
+                "channel" => {
+                    assert_eq!(role("channel-dialog"), Some("dialog"));
+                    assert_eq!(role("channel:stable"), Some("radio button"));
+                    assert!(
+                        node.find_by_action_id("channel:stable")
+                            .unwrap()
+                            .state
+                            .checked
+                    );
+                    // Modal: background controls are not registered.
+                    assert!(node.find_by_action_id("search").is_none());
+                    assert!(node.find_by_action_id("check-updates").is_none());
+                }
+                _ => {
+                    assert_eq!(role("channel-dialog"), Some("dialog"));
+                    assert_eq!(role("rollback-confirm"), Some("check box"));
+                    assert_eq!(role("rollback-data"), Some("check box"));
+                    assert!(
+                        node.find_by_action_id("rollback-confirm")
+                            .unwrap()
+                            .state
+                            .checked
+                    );
+                    assert!(node.find_by_action_id("search").is_none());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn policy_buttons_registered_and_activate() {
+        // Round-11 policy row inside the modal channel dialog:
+        // named, unique, and routed through `activate`.
+        let (mut app, dir) = a11y_app("a11y-policy");
+        app.view = View::Updates;
+        app.channel_dialog = true;
+        drawn(&mut app);
+        for id in ["policy-pin", "policy-skip", "policy-hold", "policy-clear"] {
+            let meta = app
+                .hits
+                .entries()
+                .find(|(_, hit_id, _)| *hit_id == id)
+                .map(|(_, _, meta)| meta.clone())
+                .unwrap_or_else(|| panic!("{id} registered"));
+            assert!(!meta.label.trim().is_empty() && meta.label != id, "{id}");
+        }
+        // Hold toggles through the single activation path and
+        // persists (not a demo app).
+        app.activate("policy-hold");
+        assert!(app.state.hold_active(now_unix()), "{}", app.status);
+        app.activate("policy-clear");
+        assert!(!app.state.hold_active(now_unix()), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let (mut app, dir) = a11y_app("a11y-commands");
+        drawn(&mut app);
+        // Selection on Suite apps selects that app, no detail.
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Suite apps".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.selected, "com.crabbyfiles.task-manager");
+        assert!(app.view == View::Home);
+        // Focus on a nav item switches to that view.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "nav:library".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Library);
+        drawn(&mut app);
+        // EditableText on search sets the query and goes Home.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search".into(),
+            text: "terminal".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.query, "terminal");
+        assert!(app.view == View::Home);
+        drawn(&mut app);
+        // Activate on the filtered card opens its detail;
+        // disabled Activate (status bar) is refused.
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "status".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Home);
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "app:com.crabbyfiles.terminal".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.view == View::Detail);
+        assert_eq!(app.selected, "com.crabbyfiles.terminal");
+        assert!(!app.poll_a11y_commands(), "queue drained");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
