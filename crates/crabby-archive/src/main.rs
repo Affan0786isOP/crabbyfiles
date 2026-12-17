@@ -23,7 +23,7 @@
 //! refused with the reason and never prompts
 //! or fakes success.
 //!
-//! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
+//! Usage: crabby-archive [--theme light|dark|glass] [--locale en|fr|de|es] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
 //! queue them for a new archive. Filter box + Sort cycle the
 //! listing, Preview shows a bounded text/hex preview of the
@@ -74,6 +74,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod i18n;
 use crabby_archive::analysis::preflight_create;
 use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
@@ -88,6 +89,7 @@ use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
+use i18n::{tr, Locale};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
@@ -230,6 +232,7 @@ enum Pending {
 
 struct App {
     theme: Theme,
+    locale: Locale,
     doc: ArchiveDoc,
     is_sample: bool,
     /// Selected entry indices (into `doc.entries`); Ctrl+click
@@ -275,7 +278,8 @@ impl App {
         let theme = a11y.theme(theme.kind);
         // Persisted prefs (format/level/sort/overwrite/recent);
         // demo/screenshot runs stay deterministic on defaults.
-        let prefs = if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some()
+        let prefs = if cfg!(test)
+            || std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some()
             || std::env::var_os("CRABBY_ARCHIVE_RENDER").is_some()
         {
             ArchivePrefs::default()
@@ -285,6 +289,7 @@ impl App {
         let (spec, sort, overwrite) = (prefs.spec, prefs.sort, prefs.overwrite);
         Self {
             theme,
+            locale: Locale::from_env(),
             doc: sample_archive(),
             is_sample: true,
             selected: vec![1],
@@ -294,7 +299,7 @@ impl App {
             queue: DropQueue::new(),
             spec,
             prefs,
-            status: "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.".into(),
+            status: tr(Locale::from_env(), "sample_status").into(),
             inspect: false,
             filter: String::new(),
             filter_focused: false,
@@ -604,11 +609,11 @@ impl App {
 
     fn sort_label(&self) -> &'static str {
         match self.sort {
-            SortKey::ArchiveOrder => "Archive order",
-            SortKey::Name => "Name",
-            SortKey::SizeDesc => "Largest first",
-            SortKey::SizeAsc => "Smallest first",
-            SortKey::ModifiedDesc => "Newest first",
+            SortKey::ArchiveOrder => tr(self.locale, "sort_archive_order"),
+            SortKey::Name => tr(self.locale, "sort_name"),
+            SortKey::SizeDesc => tr(self.locale, "sort_largest"),
+            SortKey::SizeAsc => tr(self.locale, "sort_smallest"),
+            SortKey::ModifiedDesc => tr(self.locale, "sort_newest"),
         }
     }
 
@@ -627,9 +632,9 @@ impl App {
 
     fn overwrite_label(&self) -> &'static str {
         match self.overwrite {
-            Overwrite::Skip => "Skip existing",
-            Overwrite::Replace => "Replace existing",
-            Overwrite::Fail => "Fail if exists",
+            Overwrite::Skip => tr(self.locale, "overwrite_skip"),
+            Overwrite::Replace => tr(self.locale, "overwrite_replace"),
+            Overwrite::Fail => tr(self.locale, "overwrite_fail"),
         }
     }
 
@@ -803,9 +808,9 @@ impl App {
     }
     fn theme_label(&self) -> &'static str {
         match self.theme.kind {
-            ThemeKind::Light => "Light",
-            ThemeKind::Dark => "Dark",
-            ThemeKind::Glass => "Glass",
+            ThemeKind::Light => tr(self.locale, "light"),
+            ThemeKind::Dark => tr(self.locale, "dark"),
+            ThemeKind::Glass => tr(self.locale, "glass"),
         }
     }
 
@@ -1281,7 +1286,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
         };
     push(
         Btn::ExtractAll,
-        "Extract All".into(),
+        tr(app.locale, "extract_all").into(),
         104.0,
         true,
         0.0,
@@ -1289,17 +1294,31 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     );
     push(
         Btn::ExtractSelected,
-        "Extract Selected".into(),
+        tr(app.locale, "extract_selected").into(),
         138.0,
         false,
         0.0,
         &mut out,
     );
-    push(Btn::Test, "Test".into(), 64.0, false, 0.0, &mut out);
-    push(Btn::Inspect, "Inspect".into(), 84.0, false, 14.0, &mut out);
+    push(
+        Btn::Test,
+        tr(app.locale, "test").into(),
+        64.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::Inspect,
+        tr(app.locale, "inspect").into(),
+        84.0,
+        false,
+        14.0,
+        &mut out,
+    );
     push(
         Btn::Format,
-        format!("Format: {}", app.spec.format.label()),
+        format!("{}: {}", tr(app.locale, "format"), app.spec.format.label()),
         118.0,
         false,
         0.0,
@@ -1307,7 +1326,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     );
     push(
         Btn::Level,
-        format!("Level: {}", app.spec.level.label()),
+        format!("{}: {}", tr(app.locale, "level"), app.spec.level.label()),
         168.0,
         false,
         0.0,
@@ -1315,7 +1334,11 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     );
     push(
         Btn::Create,
-        format!("Create Archive ({})", app.queue.ready_count()),
+        format!(
+            "{} ({})",
+            tr(app.locale, "create_archive"),
+            app.queue.ready_count()
+        ),
         168.0,
         app.queue.ready_count() > 0,
         0.0,
@@ -1323,7 +1346,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     );
     push(
         Btn::ClearQueue,
-        "Clear Queue".into(),
+        tr(app.locale, "clear_queue").into(),
         104.0,
         false,
         0.0,
@@ -1337,7 +1360,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
             118.0 * scale_s().sqrt(),
             32.0 * scale_s(),
         ),
-        format!("Theme: {}", app.theme_label()),
+        format!("{}: {}", tr(app.locale, "theme"), app.theme_label()),
         false,
     ));
     out
@@ -2601,9 +2624,10 @@ fn click(app: &mut App, x: f32, y: f32, _w: f32, _h: f32, ctrl: bool) {
     app.activate(&id);
 }
 
-fn parse_args() -> (Theme, Option<PathBuf>) {
+fn parse_args() -> (Theme, Option<PathBuf>, Locale) {
     let mut theme = suite::theme_for(ThemeKind::Light);
     let mut path = None;
+    let mut locale = Locale::from_env();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2616,6 +2640,11 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
                      Ctrl+F filter, Esc closes dialogs / clears filter."
                 );
                 std::process::exit(0);
+            }
+            "--locale" => {
+                if let Some(l) = args.next().as_deref().and_then(Locale::parse) {
+                    locale = l;
+                }
             }
             "--theme" => match args.next().as_deref() {
                 Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
@@ -2633,7 +2662,7 @@ fn parse_args() -> (Theme, Option<PathBuf>) {
             _ => suite::theme_for(ThemeKind::Light),
         };
     }
-    (theme, path)
+    (theme, path, locale)
 }
 
 /// Screenshot-QA listing states (issue #11), driving the same
@@ -2770,9 +2799,13 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
 }
 
 fn main() {
-    let (theme, path) = parse_args();
+    let (theme, path, locale) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme);
+    app.locale = locale;
+    if app.is_sample {
+        app.status = tr(locale, "sample_status").into();
+    }
     if let Some(path) = path {
         app.open(path);
     }
