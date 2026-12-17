@@ -45,11 +45,13 @@
 //!   intensity stereo and TNS ([`aac_spectral`] + normative
 //!   [`aac_tables`], ffmpeg AAC-LC fixtures matching
 //!   reference PCM), and AAC-LC mono/stereo ADTS streams
-//!   play; other AAC profiles/layouts and MP4/M4A AAC stay
-//!   indexed-only; HE-AAC SBR extension payloads are
-//!   parsed and envelope-decoded ([`aac_sbr`]:
-//!   header/grid/dtdf, band tables, envelope/noise
-//!   Huffman data) and flagged unapplied, QMF
+//!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
+//!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
+//!   reference PCM); other AAC profiles/layouts (HE-AAC,
+//!   multichannel, Main/SSR/LTP) stay indexed-only; HE-AAC
+//!   SBR extension payloads are parsed and envelope-decoded
+//!   ([`aac_sbr`]: header/grid/dtdf, band tables,
+//!   envelope/noise Huffman data) and flagged unapplied, QMF
 //!   reconstruction and PS not implemented. ALAC-in-MP4/M4A
 //!   ([`alac`] + [`mp4::index_alac_frames`]) parses the
 //!   full magic cookie, indexes frames from the sample
@@ -170,10 +172,11 @@ pub use matroska::{
 pub use mp4::{
     codec_label as mp4_codec_label,
     embedded_subtitle_codec_supported as mp4_embedded_subtitle_codec_supported,
-    extract_subtitle_cues as extract_mp4_subtitle_cues, index_alac_frames, looks_like_isobmff,
-    parse_mp4, probe_mp4_path, AlacCue, AlacFrameEntry, AlacFrameIndex, EsdsInfo, Mp4Chapter,
-    Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata, Mp4SkippedSubtitleTrack, Mp4SubtitleCue,
-    Mp4SubtitleCues, Mp4SubtitleExtraction, Mp4Track, TrackKind as Mp4TrackKind,
+    extract_subtitle_cues as extract_mp4_subtitle_cues, index_aac_frames, index_alac_frames,
+    looks_like_isobmff, parse_mp4, probe_mp4_path, AacCue, AacFrameEntry, AacFrameIndex, AlacCue,
+    AlacFrameEntry, AlacFrameIndex, EsdsInfo, Mp4AacDecoder, Mp4Chapter, Mp4Cover, Mp4Error,
+    Mp4Info, Mp4Metadata, Mp4SkippedSubtitleTrack, Mp4SubtitleCue, Mp4SubtitleCues,
+    Mp4SubtitleExtraction, Mp4Track, TrackKind as Mp4TrackKind,
 };
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,
