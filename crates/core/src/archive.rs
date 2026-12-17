@@ -486,95 +486,159 @@ fn fixed_lit_code(sym: u16) -> (u32, u32) {
 }
 
 pub fn deflate(data: &[u8]) -> Vec<u8> {
+    deflate_level(data, 6)
+}
+
+/// DEFLATE at a real effort level: 1 = greedy single-candidate
+/// hash lookup, 6 = lazy matching with a 32-deep hash chain,
+/// 9 = lazy matching with a 256-deep chain. Levels between map
+/// onto those effort tiers. Fixed-Huffman blocks throughout
+/// (dynamic Huffman is a separate, larger encoder step); the
+/// tiers differ in match search, which is where most of the
+/// ratio lives on typical text.
+pub fn deflate_level(data: &[u8], level: u8) -> Vec<u8> {
+    let max_chain: usize = match level {
+        0..=2 => 1,
+        3..=6 => 32,
+        _ => 256,
+    };
+    let lazy = level >= 3;
     let mut bw = BitWriter::new();
     bw.bits(1, 1); // BFINAL
     bw.bits(1, 2); // BTYPE = fixed Huffman
-                   // Hash table of last position for 3-byte sequences.
     const HASH_SIZE: usize = 1 << 15;
-    let mut table = vec![usize::MAX; HASH_SIZE];
+    let mut head = vec![usize::MAX; HASH_SIZE];
+    let mut prev = vec![usize::MAX; data.len()];
     let hash = |d: &[u8], i: usize| -> usize {
         let v = (d[i] as usize) << 16 | (d[i + 1] as usize) << 8 | d[i + 2] as usize;
         (v.wrapping_mul(0x9E37_79B1) >> 17) & (HASH_SIZE - 1)
     };
-    let mut i = 0usize;
-    while i < data.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
+    let insert = |head: &mut Vec<usize>, prev: &mut Vec<usize>, i: usize| {
         if i + 3 <= data.len() {
             let h = hash(data, i);
-            let cand = table[h];
-            table[h] = i;
-            if cand != usize::MAX && i - cand <= 32768 {
-                let max_len = (data.len() - i).min(258);
+            prev[i] = head[h];
+            head[h] = i;
+        }
+    };
+    // Longest match at `i` searching up to max_chain candidates.
+    let find_match = |head: &Vec<usize>, prev: &Vec<usize>, i: usize| -> (usize, usize) {
+        if i + 3 > data.len() {
+            return (0, 0);
+        }
+        let max_len = (data.len() - i).min(258);
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let mut cand = head[hash(data, i)];
+        let mut chain = 0;
+        while cand != usize::MAX && i - cand <= 32768 && chain < max_chain {
+            // Cheap reject: a longer match must match at best_len.
+            if best_len == 0 || (best_len < max_len && data[cand + best_len] == data[i + best_len])
+            {
                 let mut len = 0;
                 while len < max_len && data[cand + len] == data[i + len] {
                     len += 1;
                 }
-                if len >= 3 {
+                if len >= 3 && len > best_len {
                     best_len = len;
                     best_dist = i - cand;
+                    if len >= max_len {
+                        break;
+                    }
                 }
+            }
+            cand = prev[cand];
+            chain += 1;
+        }
+        (best_len, best_dist)
+    };
+    let emit_match = |bw: &mut BitWriter, best_len: usize, best_dist: usize| {
+        let mut sym = 285u16;
+        let mut extra_val = 0u32;
+        let mut extra_bits = 0u32;
+        for idx in 0..29 {
+            let base = LENGTH_BASE[idx] as usize;
+            let max = if idx == 28 {
+                258
+            } else {
+                LENGTH_BASE[idx + 1] as usize - 1
+            };
+            if best_len >= base && best_len <= max {
+                sym = 257 + idx as u16;
+                extra_bits = LENGTH_EXTRA[idx];
+                extra_val = (best_len - base) as u32;
+                break;
             }
         }
-        if best_len >= 3 {
-            // length symbol
-            let mut sym = 285u16;
-            let mut extra_val = 0u32;
-            let mut extra_bits = 0u32;
-            for idx in 0..29 {
-                let base = LENGTH_BASE[idx] as usize;
-                let max = if idx == 28 {
-                    258
-                } else {
-                    LENGTH_BASE[idx + 1] as usize - 1
-                };
-                if best_len >= base && best_len <= max {
-                    sym = 257 + idx as u16;
-                    extra_bits = LENGTH_EXTRA[idx];
-                    extra_val = (best_len - base) as u32;
-                    break;
-                }
+        let (code, n) = fixed_lit_code(sym);
+        bw.huff(code, n);
+        if extra_bits > 0 {
+            bw.bits(extra_val, extra_bits);
+        }
+        let mut dsym = 0u32;
+        let mut dextra_val = 0u32;
+        let mut dextra_bits = 0u32;
+        for idx in 0..30 {
+            let base = DIST_BASE[idx] as usize;
+            let max = if idx == 29 {
+                32768
+            } else {
+                DIST_BASE[idx + 1] as usize - 1
+            };
+            if best_dist >= base && best_dist <= max {
+                dsym = idx as u32;
+                dextra_bits = DIST_EXTRA[idx];
+                dextra_val = (best_dist - base) as u32;
+                break;
             }
-            let (code, n) = fixed_lit_code(sym);
-            bw.huff(code, n);
-            if extra_bits > 0 {
-                bw.bits(extra_val, extra_bits);
+        }
+        bw.huff(dsym, 5);
+        if dextra_bits > 0 {
+            bw.bits(dextra_val, dextra_bits);
+        }
+    };
+    let mut i = 0usize;
+    while i < data.len() {
+        let (mut best_len, mut best_dist) = find_match(&head, &prev, i);
+        if lazy && best_len >= 3 && best_len < 258 && i + 1 < data.len() {
+            // Lazy: a longer match starting one byte later wins
+            // over emitting this match now.
+            insert(&mut head, &mut prev, i);
+            let (next_len, _) = find_match(&head, &prev, i + 1);
+            if next_len > best_len {
+                let (code, n) = fixed_lit_code(data[i] as u16);
+                bw.huff(code, n);
+                i += 1;
+                continue;
             }
-            // distance symbol (fixed: 5-bit codes)
-            let mut dsym = 0u32;
-            let mut dextra_val = 0u32;
-            let mut dextra_bits = 0u32;
-            for idx in 0..30 {
-                let base = DIST_BASE[idx] as usize;
-                let max = if idx == 29 {
-                    32768
-                } else {
-                    DIST_BASE[idx + 1] as usize - 1
-                };
-                if best_dist >= base && best_dist <= max {
-                    dsym = idx as u32;
-                    dextra_bits = DIST_EXTRA[idx];
-                    dextra_val = (best_dist - base) as u32;
-                    break;
-                }
-            }
-            bw.huff(dsym, 5);
-            if dextra_bits > 0 {
-                bw.bits(dextra_val, dextra_bits);
-            }
-            // Register positions inside the match sparsely for better ratio.
+            // Keep the match; positions inside it register below.
             let end = i + best_len;
+            emit_match(&mut bw, best_len, best_dist);
             let mut j = i + 1;
-            while j + 3 <= data.len() && j < end {
-                table[hash(data, j)] = j;
+            while j < end {
+                insert(&mut head, &mut prev, j);
+                j += 1;
+            }
+            i = end;
+            continue;
+        }
+        if best_len >= 3 {
+            let end = i + best_len;
+            emit_match(&mut bw, best_len, best_dist);
+            let mut j = i;
+            while j < end {
+                insert(&mut head, &mut prev, j);
                 j += 1;
             }
             i = end;
         } else {
+            insert(&mut head, &mut prev, i);
             let (code, n) = fixed_lit_code(data[i] as u16);
             bw.huff(code, n);
             i += 1;
         }
+        best_len = 0;
+        best_dist = 0;
+        let _ = (best_len, best_dist);
     }
     let (code, n) = fixed_lit_code(256);
     bw.huff(code, n);
@@ -745,6 +809,51 @@ fn u32le(d: &[u8], o: usize) -> Result<u32> {
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or(ArchiveError::Invalid("truncated"))
 }
+fn u64le(d: &[u8], o: usize) -> Result<u64> {
+    d.get(o..o + 8)
+        .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        .ok_or(ArchiveError::Invalid("truncated"))
+}
+
+/// ZIP64 extended-information extra field (0x0001) values in
+/// central-directory order: uncompressed size, compressed size,
+/// local-header offset, disk start — each present only when the
+/// corresponding classic field is saturated. Returns the values
+/// in that order; malformed/truncated fields are `Invalid`.
+fn zip64_extra_values(extra: &[u8], want: [bool; 4]) -> Result<[Option<u64>; 4]> {
+    let mut out = [None; 4];
+    if !want.iter().any(|w| *w) {
+        return Ok(out);
+    }
+    let mut pos = 0;
+    while pos + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let body = extra
+            .get(pos + 4..pos + 4 + size)
+            .ok_or(ArchiveError::Invalid("truncated entry extra field"))?;
+        if id == 0x0001 {
+            let mut off = 0;
+            for (i, needed) in want.iter().enumerate() {
+                if *needed {
+                    let width = if i == 3 { 4 } else { 8 };
+                    let field = body
+                        .get(off..off + width)
+                        .ok_or(ArchiveError::Invalid("truncated zip64 extra field"))?;
+                    out[i] = Some(if width == 8 {
+                        u64::from_le_bytes(field.try_into().unwrap())
+                    } else {
+                        u32::from_le_bytes(field.try_into().unwrap()) as u64
+                    });
+                    off += width;
+                }
+            }
+            return Ok(out);
+        }
+        pos += 4 + size;
+    }
+    Err(ArchiveError::Invalid("missing zip64 extra field"))
+}
 
 pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
     if data.len() < 22 {
@@ -763,10 +872,47 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         }
     }
     let eocd = eocd.ok_or(ArchiveError::Invalid("end of central directory not found"))?;
-    let total = u16le(data, eocd + 10)? as usize;
-    let cd_offset = u32le(data, eocd + 16)? as usize;
-    if total == 0xFFFF || cd_offset == 0xFFFF_FFFF {
-        return Err(ArchiveError::Unsupported("zip64"));
+    let disk = u16le(data, eocd + 4)?;
+    let cd_disk = u16le(data, eocd + 6)?;
+    let mut total = u16le(data, eocd + 10)? as u64;
+    let mut cd_size = u32le(data, eocd + 12)? as u64;
+    let mut cd_offset = u32le(data, eocd + 16)? as u64;
+    // ZIP64: saturated classic fields are resolved through the
+    // locator + ZIP64 end-of-central-directory record that sit
+    // immediately before the classic EOCD.
+    if total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        if eocd < 20 || &data[eocd - 20..eocd - 16] != b"PK\x06\x07" {
+            return Err(ArchiveError::Invalid("zip64 locator not found"));
+        }
+        let locator = eocd - 20;
+        if u32le(data, locator + 4)? != 0 || u32le(data, locator + 16)? != 1 {
+            return Err(ArchiveError::Unsupported("multi-disk zip"));
+        }
+        let record = usize::try_from(u64le(data, locator + 8)?)
+            .map_err(|_| ArchiveError::Invalid("zip64 record offset"))?;
+        if data.get(record..record + 4) != Some(b"PK\x06\x06") {
+            return Err(ArchiveError::Invalid("zip64 record not found"));
+        }
+        if u32le(data, record + 16)? != 0 || u32le(data, record + 20)? != 0 {
+            return Err(ArchiveError::Unsupported("multi-disk zip"));
+        }
+        if total == 0xFFFF {
+            total = u64le(data, record + 32)?;
+        }
+        if cd_size == 0xFFFF_FFFF {
+            cd_size = u64le(data, record + 40)?;
+        }
+        if cd_offset == 0xFFFF_FFFF {
+            cd_offset = u64le(data, record + 48)?;
+        }
+    } else if disk != 0 || cd_disk != 0 {
+        return Err(ArchiveError::Unsupported("multi-disk zip"));
+    }
+    let total = usize::try_from(total).map_err(|_| ArchiveError::Invalid("entry count"))?;
+    let cd_offset =
+        usize::try_from(cd_offset).map_err(|_| ArchiveError::Invalid("directory offset"))?;
+    if cd_offset.checked_add(usize::try_from(cd_size).unwrap_or(usize::MAX)) > Some(data.len()) {
+        return Err(ArchiveError::Invalid("central directory past end"));
     }
     let mut entries = Vec::with_capacity(total);
     let mut pos = cd_offset;
@@ -783,10 +929,10 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         let extra_len = u16le(data, pos + 30)? as usize;
         let comment_len = u16le(data, pos + 32)? as usize;
         let external_attrs = u32le(data, pos + 38)?;
-        let local_offset = u32le(data, pos + 42)? as u64;
-        if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
-            return Err(ArchiveError::Unsupported("zip64"));
-        }
+        let mut compressed = compressed;
+        let mut uncompressed = uncompressed;
+        let mut local_offset = u32le(data, pos + 42)? as u64;
+        let disk_start = u16le(data, pos + 34)?;
         let name_bytes = data
             .get(pos + 46..pos + 46 + name_len)
             .ok_or(ArchiveError::Invalid("truncated entry name"))?;
@@ -794,6 +940,27 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
         let extra = data
             .get(pos + 46 + name_len..pos + 46 + name_len + extra_len)
             .ok_or(ArchiveError::Invalid("truncated entry extra field"))?;
+        let z64 = zip64_extra_values(
+            extra,
+            [
+                uncompressed == 0xFFFF_FFFF,
+                compressed == 0xFFFF_FFFF,
+                local_offset == 0xFFFF_FFFF,
+                disk_start == 0xFFFF,
+            ],
+        )?;
+        if let Some(v) = z64[0] {
+            uncompressed = v;
+        }
+        if let Some(v) = z64[1] {
+            compressed = v;
+        }
+        if let Some(v) = z64[2] {
+            local_offset = v;
+        }
+        if disk_start != 0 && disk_start != 0xFFFF || z64[3].is_some_and(|d| d != 0) {
+            return Err(ArchiveError::Unsupported("multi-disk zip"));
+        }
         let modified_unix = ut_extra_mtime(extra).or_else(|| {
             dos_datetime_to_unix(u16le(data, pos + 12).ok()?, u16le(data, pos + 14).ok()?)
         });
@@ -1799,6 +1966,8 @@ pub fn extract_zip_with_password_and_report(
 pub struct ZipWriter {
     // name, method, crc, payload, uncompressed size, modified (Unix s)
     entries: Vec<(String, u16, u32, Vec<u8>, u64, Option<i64>)>,
+    force_zip64: bool,
+    level: u8,
 }
 impl Default for ZipWriter {
     fn default() -> Self {
@@ -1809,7 +1978,19 @@ impl ZipWriter {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            force_zip64: false,
+            level: 6,
         }
+    }
+    /// Emit ZIP64 structures even when classic fields would fit
+    /// (interop testing / producers that always write ZIP64).
+    pub fn set_force_zip64(&mut self, force: bool) {
+        self.force_zip64 = force;
+    }
+    /// DEFLATE effort for compressed entries (1 fast, 6 normal,
+    /// 9 maximum; see [`deflate_level`]).
+    pub fn set_level(&mut self, level: u8) {
+        self.level = level;
     }
     pub fn add_dir(&mut self, name: &str) {
         self.add_dir_with_mtime(name, None);
@@ -1841,7 +2022,7 @@ impl ZipWriter {
     ) {
         let crc = crc32(data);
         let (method, payload) = if compress && data.len() > 16 {
-            let deflated = deflate(data);
+            let deflated = deflate_level(data, self.level);
             if deflated.len() < data.len() {
                 (8, deflated)
             } else {
@@ -1860,41 +2041,82 @@ impl ZipWriter {
         ));
     }
     pub fn finish(self) -> Vec<u8> {
+        const SAT32: u64 = 0xFFFF_FFFF;
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, method, crc, payload, uncompressed, modified_unix) in &self.entries {
-            let offset = out.len() as u32;
+            let offset = out.len() as u64;
             let name_b = name.as_bytes();
             let (dos_time, dos_date) = unix_to_dos_datetime(*modified_unix);
-            let extra = ut_extra_field(*modified_unix);
+            let compressed = payload.len() as u64;
+            let z64 = self.force_zip64
+                || compressed >= SAT32
+                || *uncompressed >= SAT32
+                || offset >= SAT32;
+            let version: u16 = if z64 { 45 } else { 20 };
+            // ZIP64 extra: local header carries both sizes when
+            // either saturates (or forced); central carries each
+            // saturated field in spec order.
+            let mut local_extra = Vec::new();
+            if z64 {
+                local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                local_extra.extend_from_slice(&16u16.to_le_bytes());
+                local_extra.extend_from_slice(&uncompressed.to_le_bytes());
+                local_extra.extend_from_slice(&compressed.to_le_bytes());
+            }
+            local_extra.extend_from_slice(&ut_extra_field(*modified_unix));
+            let mut central_extra = Vec::new();
+            if z64 {
+                let mut body = Vec::new();
+                if self.force_zip64 || *uncompressed >= SAT32 {
+                    body.extend_from_slice(&uncompressed.to_le_bytes());
+                }
+                if self.force_zip64 || compressed >= SAT32 {
+                    body.extend_from_slice(&compressed.to_le_bytes());
+                }
+                if self.force_zip64 || offset >= SAT32 {
+                    body.extend_from_slice(&offset.to_le_bytes());
+                }
+                central_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                central_extra.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                central_extra.extend_from_slice(&body);
+            }
+            central_extra.extend_from_slice(&ut_extra_field(*modified_unix));
+            let sat = |v: u64| -> u32 {
+                if self.force_zip64 || v >= SAT32 {
+                    0xFFFF_FFFF
+                } else {
+                    v as u32
+                }
+            };
             // Local file header.
             out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&version.to_le_bytes());
             out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
             out.extend_from_slice(&method.to_le_bytes());
             out.extend_from_slice(&dos_time.to_le_bytes());
             out.extend_from_slice(&dos_date.to_le_bytes());
             out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
+            out.extend_from_slice(&sat(compressed).to_le_bytes());
+            out.extend_from_slice(&sat(*uncompressed).to_le_bytes());
             out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
             out.extend_from_slice(name_b);
-            out.extend_from_slice(&extra);
+            out.extend_from_slice(&local_extra);
             out.extend_from_slice(payload);
             // Central directory entry.
             central.extend_from_slice(b"PK\x01\x02");
-            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&version.to_le_bytes()); // version made by
+            central.extend_from_slice(&version.to_le_bytes());
             central.extend_from_slice(&0x0800u16.to_le_bytes());
             central.extend_from_slice(&method.to_le_bytes());
             central.extend_from_slice(&dos_time.to_le_bytes());
             central.extend_from_slice(&dos_date.to_le_bytes());
             central.extend_from_slice(&crc.to_le_bytes());
-            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
+            central.extend_from_slice(&sat(compressed).to_le_bytes());
+            central.extend_from_slice(&sat(*uncompressed).to_le_bytes());
             central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
-            central.extend_from_slice(&(extra.len() as u16).to_le_bytes()); // extra
+            central.extend_from_slice(&(central_extra.len() as u16).to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes()); // comment
             central.extend_from_slice(&0u16.to_le_bytes()); // disk
             central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
@@ -1905,20 +2127,57 @@ impl ZipWriter {
                 0o100644 << 16
             };
             central.extend_from_slice(&ext_attrs.to_le_bytes());
-            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(&sat(offset).to_le_bytes());
             central.extend_from_slice(name_b);
-            central.extend_from_slice(&extra);
+            central.extend_from_slice(&central_extra);
         }
-        let cd_offset = out.len() as u32;
-        let count = self.entries.len() as u16;
+        let cd_offset = out.len() as u64;
+        let cd_size = central.len() as u64;
+        let count = self.entries.len() as u64;
         out.extend_from_slice(&central);
+        let need64 = self.force_zip64 || count >= 0xFFFF || cd_size >= SAT32 || cd_offset >= SAT32;
+        if need64 {
+            let record_offset = out.len() as u64;
+            // ZIP64 end of central directory record (56 bytes).
+            out.extend_from_slice(b"PK\x06\x06");
+            out.extend_from_slice(&44u64.to_le_bytes()); // record size - 12
+            out.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u32.to_le_bytes()); // disk
+            out.extend_from_slice(&0u32.to_le_bytes()); // cd disk
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            // ZIP64 locator (20 bytes).
+            out.extend_from_slice(b"PK\x06\x07");
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&record_offset.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        }
+        // Forced ZIP64 saturates the classic fields too, so
+        // readers must take the ZIP64 path (as entry extras do).
+        let sat16 = |v: u64| -> u16 {
+            if need64 && (self.force_zip64 || v >= 0xFFFF) {
+                0xFFFF
+            } else {
+                v as u16
+            }
+        };
+        let sat32 = |v: u64| -> u32 {
+            if need64 && (self.force_zip64 || v >= SAT32) {
+                0xFFFF_FFFF
+            } else {
+                v as u32
+            }
+        };
         out.extend_from_slice(b"PK\x05\x06");
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&sat16(count).to_le_bytes());
+        out.extend_from_slice(&sat16(count).to_le_bytes());
+        out.extend_from_slice(&sat32(cd_size).to_le_bytes());
+        out.extend_from_slice(&sat32(cd_offset).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
     }
@@ -2319,6 +2578,36 @@ mod tests {
     }
 
     #[test]
+    fn deflate_levels_are_real_and_ordered() {
+        // Corpus with near/far repeats where chain search and
+        // lazy matching measurably help.
+        let mut data = Vec::new();
+        for i in 0..400u32 {
+            data.extend_from_slice(
+                format!("record {i}: the quick brown fox {}\n", i % 37).as_bytes(),
+            );
+        }
+        let fast = deflate_level(&data, 1);
+        let normal = deflate_level(&data, 6);
+        let max = deflate_level(&data, 9);
+        for packed in [&fast, &normal, &max] {
+            assert_eq!(inflate(packed).unwrap(), data);
+        }
+        assert!(
+            normal.len() < fast.len(),
+            "normal {} !< fast {}",
+            normal.len(),
+            fast.len()
+        );
+        assert!(
+            max.len() <= normal.len(),
+            "max {} !<= normal {}",
+            max.len(),
+            normal.len()
+        );
+    }
+
+    #[test]
     fn zip_write_read_extract() {
         let mut w = ZipWriter::new();
         w.add_dir("docs");
@@ -2346,6 +2635,56 @@ mod tests {
             b"hello crabby ".repeat(50)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_forced_write_read_extract() {
+        let mut w = ZipWriter::new();
+        w.set_force_zip64(true);
+        w.add_file("a.txt", b"zip64 hello ".repeat(20).as_slice(), true);
+        w.add_file("b.bin", &[9u8; 64], false);
+        let zip = w.finish();
+        // ZIP64 record + locator present, classic fields saturated.
+        assert!(zip.windows(4).any(|w| w == b"PK\x06\x06"));
+        assert!(zip.windows(4).any(|w| w == b"PK\x06\x07"));
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].uncompressed_size, 240);
+        assert_eq!(
+            read_zip_entry(&zip, &entries[0]).unwrap(),
+            b"zip64 hello ".repeat(20)
+        );
+        assert_eq!(read_zip_entry(&zip, &entries[1]).unwrap(), vec![9u8; 64]);
+        let dir = tempdir("zip64");
+        assert_eq!(extract_zip(&zip, &dir).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_many_entries_saturates_count() {
+        // 65,536 entries saturate the classic count field; the
+        // writer must emit ZIP64 and the reader must resolve it.
+        let mut w = ZipWriter::new();
+        for i in 0..65_536 {
+            w.add_file(&format!("f{i}.txt"), b"", false);
+        }
+        let zip = w.finish();
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 65_536);
+        assert_eq!(entries[65_535].name, "f65535.txt");
+    }
+
+    #[test]
+    fn zip64_missing_locator_is_invalid_not_guessed() {
+        let mut w = ZipWriter::new();
+        w.set_force_zip64(true);
+        w.add_file("a.txt", b"data", false);
+        let mut zip = w.finish();
+        // Corrupt the locator signature: saturated classic fields
+        // with no readable ZIP64 record must refuse, not guess.
+        let loc = zip.windows(4).rposition(|w| w == b"PK\x06\x07").unwrap();
+        zip[loc + 3] = 0x09;
+        assert!(list_zip(&zip).is_err());
     }
 
     #[test]
