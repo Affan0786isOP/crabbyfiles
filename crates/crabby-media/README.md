@@ -48,6 +48,8 @@ missing synthesis stage.
 - **UI** (`src/main.rs`): library + now-playing + up-next on the
   Crabby engine, Light/Dark/Glass, navy/crab/paper identity, vector
   icons (no emoji), click/keyboard transport, live search.
+  Chrome i18n En/Fr/De/Es (`--locale`, `CRABBY_MEDIA_LOCALE`);
+  metadata/codec/status prose stays English.
 
 ## Decoding and output (real, with labeled gaps)
 
@@ -67,8 +69,13 @@ missing synthesis stage.
   JPEG and raw (RGB/YUV) frames decode and render at the
   transport position while a decodable audio track (PCM/
   ADPCM/MP3) plays through the same engine. Inter-frame
-  codecs (H.264/HEVC/VP8/VP9/AV1/MPEG-4/...) and AAC audio
-  are indexed only and named as such; Matroska/WebM demux is
+  codecs (HEVC/VP8/VP9/AV1/MPEG-4/...) are indexed only and
+  named as such; H.264 frames reconstruct (CABAC/CAVLC,
+  prediction, deblocking) and AAC-LC/HE-AAC synthesize,
+  including channel_configuration 0 layouts resolved from a
+  leading program config element in ADTS and MP4/M4A
+  (mono/stereo; multichannel indexed-only, CCE named
+  unsupported). Matroska/WebM demux is
   probe-level (container/tracks/chapters/duration real,
   embedded text subtitle cues extracted from Clusters) with
   video/audio frame extraction not implemented yet.

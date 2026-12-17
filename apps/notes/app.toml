@@ -30,8 +30,8 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "Notebooks, tags and markdown notes that stay local — small, fast, no account, no telemetry."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
-keywords = ["notes", "markdown", "notebook"]
+long_description_status = "hand-written"  # copy in crates/crabby-notes/README.md; schema v1 has no long-copy field
+keywords = ["notes", "markdown", "notebook", "local-first", "folder-sync", "wiki-links"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
 page_url = "https://crabbyfiles.com/apps/notes"
@@ -49,7 +49,7 @@ update_channel = "notes-stable"
 tag_prefix = "notes-v"
 
 [limits]
-honest_limits = ["Local-first; no cloud sync service is offered.", "Not yet released as a standalone download."]
+honest_limits = ["Local-first; folder sync only — no cloud sync service is offered and sync folders are not encrypted by the app.", "Not yet released as a standalone download.", "Chrome localized en/fr/de/es; note content is never translated."]
 
 [owner]
 todo = ["Confirm accent color (proposal)."]

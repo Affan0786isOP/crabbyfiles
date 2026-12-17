@@ -278,11 +278,13 @@ app, the testing still owed before the app can be called done.
 - [ ] WASAPI (Windows) and CoreAudio (macOS) output backends on
       real hardware; A/V sync on real files
 - [ ] AAC coupling channel elements (dependent/independent)
-      against a real encoder fixture; PCE-defined layout
-      (channel_configuration 0) wired into ADTS/MP4 format
-      reporting (PCE syntax itself now parses)
-- [ ] Media i18n (no suite string system yet; UI English-only)
-      and screen-reader semantics proof
+      against a real encoder fixture
+- [x] PCE-defined layout (channel_configuration 0) wired into
+      ADTS/MP4 format reporting + mono/stereo synthesis
+      (Leap-1 bundle; synthetic PCE fixture, real-encoder
+      PCE file still owed)
+- [ ] Media i18n beyond chrome (status/probe prose English,
+      native-speaker review) and screen-reader proof
 
 ### PDF (Tejaswi)
 
@@ -347,9 +349,13 @@ app, the testing still owed before the app can be called done.
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
-- [ ] Sync transport + i18n (#214): real sync transport
-      round-trip/conflict handling between two stores, and
-      localized Notes chrome verified in each shipped locale
+- [x] Sync transport + i18n (#214): folder transport
+      two-store pull/conflict/delete round-trip + tampered-blob
+      refusal unit-tested; En/Fr/De/Es chrome catalog
+      completeness-tested, locale-fr screenshot trio
+      (Leap-1 finalization 2026-12-17). Still owed: real
+      screen-reader check of localized chrome, WebDAV/S3
+      transport, folder encryption
 - [ ] Search (phrase/exclusion) correctness on a large corpus
 - [ ] Accessibility pass with a real screen reader (Orca/UIA/
       VoiceOver as available)
