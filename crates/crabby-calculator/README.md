@@ -132,7 +132,18 @@ right; click an entry to reuse its result.
   derivative/integral, and multi-function state
   (`GraphState`, max 4) with pairwise intersection solving.
 - `persist` — strict line store: history, memory, angle and
-  graph functions (additive v1 records, atomic save).
+  graph functions (additive v1 records, atomic save, private
+  0600 temp file on Unix). Loads are size-capped (256 KiB,
+  enforced while reading), duplicate or trailing-junk
+  singleton records fail the whole load with state untouched,
+  and serializing never writes a store the loader would
+  refuse: history expressions are sanitized on save (no
+  record injection), non-finite/empty/overlong history
+  entries are skipped, history keeps the newest 200, graph
+  expressions truncate at 120 chars, and graph
+  selection/range clamp to loadable values. BOM, CRLF, blank
+  lines, any record order and pre-graph stores still load; a
+  future store version is refused by name.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `history` / `memory` reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, audit trail.
