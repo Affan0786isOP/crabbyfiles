@@ -92,9 +92,9 @@ use crabby_terminal::selection::{
     paste_submits, word_range, CellPos, PaneId, Selection, SelectionMode,
 };
 use crabby_terminal::session::TabSession;
-use crabby_terminal::tabs::{sanitize_tab_title, TabSet, MAX_TABS};
 #[cfg(test)]
 use crabby_terminal::tabs::MAX_TAB_TITLE_CHARS;
+use crabby_terminal::tabs::{sanitize_tab_title, TabSet, MAX_TABS};
 use crabby_terminal::{CELL_H, FONT_SIZE};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
