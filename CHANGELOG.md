@@ -12,6 +12,14 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (Clipboard screenshot states, 2026-12-17)
+- **Clipboard**: three new QA render states
+  (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)
+  through the real filter/watch/reveal paths, with
+  Light/Dark/Glass screenshots (Clipboard 24 to 33, gallery
+  1090 to 1099, visually inspected, palette-quantized).
+  No behaviour change beyond render-state plumbing.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
