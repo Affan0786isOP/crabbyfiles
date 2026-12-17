@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Launcher binary .lnk shortcut parsing, 2026-12-17)
+- **Launcher**: binary `.lnk` Start Menu shortcuts are now
+  parsed instead of listed by name only. New pure-Rust Shell
+  Link parser (`crates/crabby-launcher/src/lnk.rs`, no new
+  dependencies): header/CLSID validation, LinkTargetIDList
+  skipped, LinkInfo local base path / network name plus common
+  path suffix (ANSI and Unicode forms), and StringData name,
+  relative path, working directory, arguments and icon
+  location honouring `IsUnicode`. Every offset/size/count is
+  bounds-checked and capped (4 MiB file, 32k-char strings);
+  malformed or truncated files are refused whole and degrade
+  to the honest name-only placeholder, never a partial guess
+  and never a panic. Parsed entries show their real target in
+  the detail strip and are launchable only when the shell-free
+  spawner can run it directly — a local `.exe`/`.com` after
+  environment expansion and relative-path resolution, with the
+  stored working directory honoured through the launch plan
+  (`Command::current_dir`). Document/folder, batch/installer,
+  network-share and protocol targets, `RunAsUser` elevation
+  requests, advertised MSI shortcuts and unset environment
+  variables stay non-launchable with the reason in the entry
+  note. Windows argument splitting now follows the
+  `CommandLineToArgvW` backslash/quote rules. Fixtures are
+  synthetic, built byte by byte in tests (including every
+  truncation of a valid file); the demo registry gains an
+  Example Shortcut entry parsed through the real parser, and
+  the canonical launcher Light/Dark/Glass screenshots were
+  re-rendered in place. Honest limits: ID-list-only shortcuts
+  have no stored path to show, ANSI strings decode as
+  Windows-1252, ExtraData is not decoded, and the icon
+  location is text only, not a loaded icon.
+
 ### Added / Fixed (Archive RAR split-volume compressed/encrypted, 2026-12-17)
 - **Archive**: split-volume RAR compressed/encrypted depth,
   reconciled with main's RAR encryption. Compressed entries
