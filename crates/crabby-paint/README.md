@@ -72,7 +72,14 @@ tool shortcuts.
   and apply-mask bake text into pixels, as does PNG/BMP
   export flattening. Document flip/rotate reposition text
   objects but keep glyphs upright. The chosen family for
-  new text persists for the session only. Adjustments
+  new text persists across sessions (per-OS config dir,
+  `crabby-paint/settings.txt`; `CRABBY_PAINT_SETTINGS=<path>`
+  relocates it, `=off` disables, demo/render never touch
+  it). Only the family name is stored: it is restored at
+  startup and resolved lazily on first text entry, so
+  launch never waits on the catalog scan; a family that is
+  no longer installed falls back and the status line says
+  so. Adjustments
   apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
