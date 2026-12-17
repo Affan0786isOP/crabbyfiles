@@ -285,10 +285,7 @@ pub enum AgentRequest {
     /// in `skipped`; symlinked dirs are never descended. The
     /// walk is capped by the search-visited policy limit and
     /// reports `truncated` instead of silently undercounting.
-    Usage {
-        path: PathBuf,
-        include_hidden: bool,
-    },
+    Usage { path: PathBuf, include_hidden: bool },
     /// Copy a file or folder tree to the full destination path
     /// (including the new name). The destination parent must exist.
     Copy {
@@ -573,9 +570,7 @@ impl Validated {
                 format!("Read up to {max_bytes} bytes of {}", path.display()),
                 vec![path.clone()],
             ),
-            Validated::Hash { path } => {
-                (format!("Hash {}", path.display()), vec![path.clone()])
-            }
+            Validated::Hash { path } => (format!("Hash {}", path.display()), vec![path.clone()]),
             Validated::Usage { path, .. } => (
                 format!("Measure folder usage under {}", path.display()),
                 vec![path.clone()],
@@ -1789,7 +1784,6 @@ impl Agent {
             }
         }
     }
-
 
     fn run_usage(&self, root: PathBuf, include_hidden: bool) -> AgentResponse {
         let (mut files, mut dirs, mut symlinks, mut bytes, mut skipped) =
@@ -3384,7 +3378,9 @@ mod tests {
         std::fs::write(f.root.join(".hidden"), b"h").unwrap();
         std::fs::write(f.root.join(".env"), b"SECRET=1").unwrap();
         match agent.execute(AgentRequest::Hash { path: file }).unwrap() {
-            AgentResponse::Hashed { sha256_hex, size, .. } => {
+            AgentResponse::Hashed {
+                sha256_hex, size, ..
+            } => {
                 assert_eq!(size, 5);
                 assert_eq!(
                     sha256_hex,
@@ -3394,10 +3390,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(agent
-            .execute(AgentRequest::Hash { path: f.root.join(".env") })
+            .execute(AgentRequest::Hash {
+                path: f.root.join(".env")
+            })
             .is_err());
         assert!(agent
-            .execute(AgentRequest::Hash { path: f.root.clone() })
+            .execute(AgentRequest::Hash {
+                path: f.root.clone()
+            })
             .is_err());
         match agent
             .execute(AgentRequest::Usage {
@@ -3406,7 +3406,14 @@ mod tests {
             })
             .unwrap()
         {
-            AgentResponse::Usage { files, dirs, bytes, skipped, truncated, .. } => {
+            AgentResponse::Usage {
+                files,
+                dirs,
+                bytes,
+                skipped,
+                truncated,
+                ..
+            } => {
                 assert_eq!((files, dirs, bytes), (2, 1, 15));
                 assert_eq!(skipped, 2, "hidden + sensitive skipped");
                 assert!(!truncated);
@@ -3419,6 +3426,9 @@ mod tests {
                 include_hidden: true,
             })
             .is_err());
-        assert!(!AgentRequest::Hash { path: f.root.clone() }.is_mutation());
+        assert!(!AgentRequest::Hash {
+            path: f.root.clone()
+        }
+        .is_mutation());
     }
 }

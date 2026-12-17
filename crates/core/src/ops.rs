@@ -390,8 +390,7 @@ fn copy_dir(
                         None => {
                             let skipped = measure(&item.path());
                             state.files_done += skipped.files;
-                            state.bytes_done =
-                                state.bytes_done.saturating_add(skipped.bytes);
+                            state.bytes_done = state.bytes_done.saturating_add(skipped.bytes);
                             state.report(&item.path());
                             Ok(())
                         }
@@ -1129,14 +1128,26 @@ mod tests {
         for dest in [src.clone(), src.join("nested"), src.join("a/../nested")] {
             assert!(
                 matches!(
-                    copy_path(&src, &dest, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}),
+                    copy_path(
+                        &src,
+                        &dest,
+                        ConflictPolicy::Overwrite,
+                        &no_cancel(),
+                        &mut |_| {}
+                    ),
                     Err(OpError::InvalidInput(_))
                 ),
                 "copy to {dest:?}"
             );
             assert!(
                 matches!(
-                    move_path(&src, &dest, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}),
+                    move_path(
+                        &src,
+                        &dest,
+                        ConflictPolicy::Overwrite,
+                        &no_cancel(),
+                        &mut |_| {}
+                    ),
                     Err(OpError::InvalidInput(_)) | Ok(Some(_))
                 ),
                 "move to {dest:?}"
@@ -1147,11 +1158,25 @@ mod tests {
         assert!(!src.join("nested").exists());
         // File onto itself with Overwrite must not delete it.
         let file = dir.write("f.txt", b"keep");
-        assert!(copy_path(&file, &file, ConflictPolicy::Overwrite, &no_cancel(), &mut |_| {}).is_err());
+        assert!(copy_path(
+            &file,
+            &file,
+            ConflictPolicy::Overwrite,
+            &no_cancel(),
+            &mut |_| {}
+        )
+        .is_err());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
         // Move onto itself is a no-op success.
         assert_eq!(
-            move_path(&file, &file, ConflictPolicy::Fail, &no_cancel(), &mut |_| {}).unwrap(),
+            move_path(
+                &file,
+                &file,
+                ConflictPolicy::Fail,
+                &no_cancel(),
+                &mut |_| {}
+            )
+            .unwrap(),
             Some(file.clone())
         );
         assert_eq!(fs::read(&file).unwrap(), b"keep");

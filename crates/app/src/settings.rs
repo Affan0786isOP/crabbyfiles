@@ -4099,14 +4099,18 @@ mod tests {
 
     #[test]
     fn corrupt_settings_preserved_and_defaults_used() {
-        let dir = std::env::temp_dir().join(format!("crabby-settings-corrupt-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-settings-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
         std::fs::write(&path, "this is [not toml").unwrap();
         let cfg = read_settings_config(&path);
         let settings = AppSettings::from_config(&cfg);
-        assert_eq!(settings.screen_off_min, AppSettings::default().screen_off_min);
+        assert_eq!(
+            settings.screen_off_min,
+            AppSettings::default().screen_off_min
+        );
         assert!(dir.join("settings.toml.corrupt-backup").exists());
         assert!(path.exists(), "original kept until a save replaces it");
         let _ = std::fs::remove_dir_all(&dir);

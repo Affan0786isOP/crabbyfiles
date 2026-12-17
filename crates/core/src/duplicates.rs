@@ -17,7 +17,8 @@ pub struct DuplicateGroup {
 impl DuplicateGroup {
     /// Bytes reclaimable by keeping one copy.
     pub fn wasted_bytes(&self) -> u64 {
-        self.size.saturating_mul(self.paths.len().saturating_sub(1) as u64)
+        self.size
+            .saturating_mul(self.paths.len().saturating_sub(1) as u64)
     }
 }
 
@@ -162,7 +163,11 @@ mod tests {
     fn overlapping_roots_do_not_self_duplicate() {
         let dir = TempDir::new("dupoverlap");
         dir.write("a/report.txt", b"same content here");
-        let roots = vec![dir.path().to_path_buf(), dir.path().join("a"), dir.path().to_path_buf()];
+        let roots = vec![
+            dir.path().to_path_buf(),
+            dir.path().join("a"),
+            dir.path().to_path_buf(),
+        ];
         assert!(find_duplicates(&roots, false).is_empty());
     }
 

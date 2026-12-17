@@ -286,7 +286,10 @@ pub fn preserve_unreadable(path: &Path) {
         first
     } else {
         let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        parent.join(format!("{name}.corrupt-backup-{}-{seq}", std::process::id()))
+        parent.join(format!(
+            "{name}.corrupt-backup-{}-{seq}",
+            std::process::id()
+        ))
     };
     let _ = fs::copy(path, dest);
 }
@@ -903,7 +906,9 @@ impl Session {
         const MAX_TABS: usize = 64;
         if self.tabs.len() > MAX_TABS {
             let active = self.active_tab.min(self.tabs.len() - 1);
-            let keep_from = active.saturating_sub(MAX_TABS / 2).min(self.tabs.len() - MAX_TABS);
+            let keep_from = active
+                .saturating_sub(MAX_TABS / 2)
+                .min(self.tabs.len() - MAX_TABS);
             self.tabs.drain(..keep_from);
             self.tabs.truncate(MAX_TABS);
             self.active_tab = active - keep_from;
@@ -2047,10 +2052,14 @@ mod tests {
     fn session_normalize_caps_corrupt_values() {
         let mut session = Session::default();
         for i in 0..200 {
-            session.tabs.push(TabState::new(PathBuf::from(format!("/tmp/t{i}"))));
+            session
+                .tabs
+                .push(TabState::new(PathBuf::from(format!("/tmp/t{i}"))));
         }
         session.active_tab = 150;
-        session.panes = (0..5).map(|_| PaneState::new(PathBuf::from("/tmp"))).collect();
+        session.panes = (0..5)
+            .map(|_| PaneState::new(PathBuf::from("/tmp")))
+            .collect();
         session.window_size = Some((999_999, 1));
         session.normalize();
         assert_eq!(session.tabs.len(), 64);
