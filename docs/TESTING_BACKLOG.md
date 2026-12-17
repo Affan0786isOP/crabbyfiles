@@ -323,10 +323,6 @@ app, the testing still owed before the app can be called done.
       crabby-archive 51+13 passed; crabby-core 456 passed,
       1 ignored, then zip64 fix re-verified 3/3 — full core
       rerun owed at integration)
-- [x] Leap 1 manifest/packaging prep (2026-12-17:
-      app_manifest check 19/19 clean, Archive generated
-      website/listing JSON committed, desktop entry aligned;
-      installer generation/signing/listing submission gated)
 - [ ] Solid-archive extraction incl. solid split-volume entries;
       RAR4 PPMd blocks and VM filters; pre-AES RAR4 unpack
       versions 15/20/26; RAR 7.0 algorithm-version-1 entries
@@ -359,6 +355,12 @@ app, the testing still owed before the app can be called done.
 
 ### Notes (Tejaswi)
 
+- [ ] Notes hardening follow-up: real folder-transport sync
+      (#254) re-verified against the hardened manifest/apply
+      caps and grammar; revision snapshots still do not carry
+      attachment records (history restores note content, not
+      attachment metadata); Windows ACL equivalent of the
+      Unix 0600 private-file saves unverified on real Windows
 - [ ] Standard end gate for the completed app
 - [ ] Sync/persistence across restart and crash; wiki-link
       rewrite on rename/restore with a large vault
@@ -379,12 +381,8 @@ app, the testing still owed before the app can be called done.
 - [x] Format corpus (synthetic): TIFF multi-page/Deflate,
       animated WebP/GIF loops, QOI/TGA, ICC matrix/TRC
       conversion — unit-tested whole-app run 2026-12-17
-- [x] Leap 1 finalization 2026-12-17: A2B0 LUT (mft1/mft2,
-      XYZ/Lab PCS) synthetic conversion + hostile refusal,
-      chrome i18n catalog, AVIF/HEIC named refusal — unit
-      tests + locale-fr Light/Dark/Glass trio
 - [ ] Format corpus (real files): camera JPEG/P3 HEIC-adjacent
-      exports, real LUT ICC profiles, very large images
+      exports, LUT ICC profiles, very large images
 - [ ] Real Windows/Mac run (high-DPI scaling, color management)
 
 ### Task Manager (Tejaswi)
