@@ -28,6 +28,10 @@
 //! opens a dialog (password states open the locked sample so
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
+//! CRABBY_PDF_RENDER_STATE=demo|forms|print|print-setup|open|
+//! password|password-error|search-no-matches|notes selects a
+//! screenshot-QA state through `apply_render_state` (unknown
+//! names are inert);
 //! CRABBY_PDF_THEME=light|dark|glass;
 //! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized
 //! opens the object-stream/xref-stream, hybrid-reference
@@ -677,9 +681,9 @@ impl App {
         }
     }
 
-    fn seed_demo(&mut self) {
+    fn seed_annotations(&mut self) {
         // Screenshot QA: a real highlight + note through the
-        // same model the tools use, search open on "crabby".
+        // same model the tools use.
         self.annotations.add_highlight(
             0,
             vec![PageRect::new(56.0, 258.0, 500.0, 64.0)],
@@ -710,6 +714,10 @@ impl App {
             now_unix(),
         );
         self.annotations_dirty = false;
+    }
+
+    fn seed_demo(&mut self) {
+        self.seed_annotations();
         // Fill the sample AcroForm through the validated model.
         let _ = self.doc.form.set_value("full_name", "Sample User");
         let _ = self.doc.form.set_value("agree", "Yes");
@@ -2694,6 +2702,85 @@ fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Screenshot-QA states (issue #11), driving the same fields
+/// and model calls the toolbar, dialogs, search bar and
+/// sidebar tabs use. The pre-existing demo/dialog states keep
+/// their exact behaviour; print-setup, search-no-matches and
+/// notes are the new trios. Unknown names change nothing.
+fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
+    match state {
+        Some("demo") => {
+            app.seed_demo();
+            true
+        }
+        Some("forms") => {
+            app.dialog = Dialog::Forms;
+            app.search_open = false;
+            true
+        }
+        Some("print") => {
+            app.dialog = Dialog::Print;
+            true
+        }
+        Some("print-setup") => {
+            // Print dialog with a real non-default setup:
+            // custom range, two copies, two-sided, grayscale.
+            app.print.copies = 2;
+            app.print.range = PageRange::Custom("1-2".into());
+            app.print_range_text = "1-2".into();
+            app.print.duplex = Duplex::LongEdge;
+            app.print.color = ColorMode::Grayscale;
+            app.dialog = Dialog::Print;
+            app.search_open = false;
+            true
+        }
+        Some("open") => {
+            app.dialog = Dialog::OpenRecent;
+            true
+        }
+        Some(name @ ("password" | "password-error")) => {
+            // Screenshot QA: open the locked sample so the
+            // real prompt shows, then a dummy masked value
+            // (or a real rejected attempt, then retry typing)
+            // so the masked/error states can be reviewed
+            // headless. The dummy is not a credential.
+            if app.prompt.is_none() {
+                app.open_bytes_named(
+                    "locked-sample.pdf".into(),
+                    crabby_pdf::sample::password_sample_pdf(),
+                );
+            }
+            if name == "password-error" {
+                if let Some(prompt) = &mut app.prompt {
+                    prompt.push_str("qa-dummy-password");
+                }
+                app.submit_prompt();
+            }
+            if let Some(prompt) = &mut app.prompt {
+                prompt.push_str("qa-dummy-password");
+            }
+            true
+        }
+        Some("search-no-matches") => {
+            app.dialog = Dialog::None;
+            app.search_open = true;
+            app.search_query = "zzz-no-match".into();
+            app.run_search();
+            true
+        }
+        Some("notes") => {
+            app.seed_annotations();
+            app.tab = SidebarTab::Notes;
+            app.dialog = Dialog::None;
+            app.search_open = false;
+            app.goto_page(0);
+            app.status = format!("{} annotation(s) - Notes tab", app.annotations.items.len());
+            true
+        }
+        _ => false,
+    }
+}
+
 // ---------- main ----------
 fn parse_args() -> (Option<PathBuf>, Theme) {
     let mut file = None;
@@ -2760,39 +2847,22 @@ fn main() {
         }
     }
     if std::env::var_os("CRABBY_PDF_DEMO").is_some() {
-        app.seed_demo();
+        apply_render_state(&mut app, Some("demo"));
     }
-    match std::env::var("CRABBY_PDF_DIALOG").as_deref() {
-        Ok("forms") => {
-            app.dialog = Dialog::Forms;
-            app.search_open = false;
+    // Pre-existing dialog hook, same states as before; only
+    // the five historical names are honoured here.
+    if let Ok(dialog) = std::env::var("CRABBY_PDF_DIALOG") {
+        if matches!(
+            dialog.as_str(),
+            "forms" | "print" | "open" | "password" | "password-error"
+        ) {
+            apply_render_state(&mut app, Some(&dialog));
         }
-        Ok("print") => app.dialog = Dialog::Print,
-        Ok("open") => app.dialog = Dialog::OpenRecent,
-        Ok("password") | Ok("password-error") => {
-            // Screenshot QA: open the locked sample so the
-            // real prompt shows, then a dummy masked value
-            // (or a real rejected attempt, then retry typing)
-            // so the masked/error states can be reviewed
-            // headless. The dummy is not a credential.
-            if app.prompt.is_none() {
-                app.open_bytes_named(
-                    "locked-sample.pdf".into(),
-                    crabby_pdf::sample::password_sample_pdf(),
-                );
-            }
-            if std::env::var("CRABBY_PDF_DIALOG").as_deref() == Ok("password-error") {
-                if let Some(prompt) = &mut app.prompt {
-                    prompt.push_str("qa-dummy-password");
-                }
-                app.submit_prompt();
-            }
-            if let Some(prompt) = &mut app.prompt {
-                prompt.push_str("qa-dummy-password");
-            }
-        }
-        _ => {}
     }
+    apply_render_state(
+        &mut app,
+        std::env::var("CRABBY_PDF_RENDER_STATE").ok().as_deref(),
+    );
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
             app.goto_page(n.saturating_sub(1));
@@ -3337,6 +3407,61 @@ mod gui_wiring_tests {
         );
         handle_key(&mut app, Key::Escape, false, false, 1280.0, 800.0);
         assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn render_states_drive_print_setup_search_no_matches_notes_and_unknown_is_inert() {
+        // Print setup: real non-default settings in the dialog.
+        let mut app = app();
+        assert!(apply_render_state(&mut app, Some("print-setup")));
+        assert!(app.dialog == Dialog::Print);
+        assert_eq!(app.print.copies, 2);
+        assert_eq!(app.print.range, PageRange::Custom("1-2".into()));
+        assert_eq!(app.print.duplex, Duplex::LongEdge);
+        assert_eq!(app.print.color, ColorMode::Grayscale);
+        assert!(
+            app.print
+                .summary(app.doc.page_count())
+                .contains("x 2 copies"),
+            "{}",
+            app.print.summary(app.doc.page_count())
+        );
+        // Search with no matches: bar open, honest label.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("search-no-matches")));
+        assert!(app.search_open);
+        assert!(app.search.hits.is_empty());
+        assert_eq!(app.search.status_label(), "No results");
+        // Notes tab: seeded annotations listed, search closed.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("notes")));
+        assert!(app.tab == SidebarTab::Notes);
+        assert_eq!(app.annotations.items.len(), 4);
+        assert!(!app.search_open);
+        assert!(app.dialog == Dialog::None);
+        // Pre-existing states preserved.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("forms")));
+        assert!(app.dialog == Dialog::Forms);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("demo")));
+        assert!(app.search_open);
+        assert_eq!(app.search_query, "crabby");
+        assert!(!app.search.hits.is_empty());
+        assert_eq!(app.annotations.items.len(), 4);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        assert!(apply_render_state(&mut app, Some("print")));
+        assert!(app.dialog == Dialog::Print);
+        assert_eq!(app.print.copies, 1, "plain print keeps defaults");
+        // Unknown / absent names change nothing.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        let status = app.status.clone();
+        assert!(!apply_render_state(&mut app, Some("bogus")));
+        assert!(!apply_render_state(&mut app, None));
+        assert!(app.dialog == Dialog::None);
+        assert!(!app.search_open);
+        assert!(app.annotations.items.is_empty());
+        assert_eq!(app.status, status);
     }
 
     #[test]
