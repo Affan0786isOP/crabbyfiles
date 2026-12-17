@@ -4101,8 +4101,9 @@ impl BackupApp {
                     can_control: true,
                     can_overwrite: allow_overwrite,
                     can_prune: allow_prune,
-                    // Job management is not wired on the bus yet:
-                    // deny by default until a verb maps onto it.
+                    // Job-management verbs are wired but stay
+                    // deny-by-default on the bus (facade-gated,
+                    // confirmation-required) until a host opts in.
                     can_manage_jobs: false,
                     require_confirmation: true,
                 },
@@ -4154,6 +4155,32 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("sources", "array", true),
+                        ("destination", "string", true),
+                        ("enabled", "boolean", false),
+                        ("excludes", "array", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
             ],
             vec![
                 extra(
@@ -4394,6 +4421,79 @@ impl SemanticApp for BackupApp {
                         ("bytes", Json::Num(report.bytes as f64)),
                     ]),
                     "restored files are not undoable via the bus",
+                )
+            }
+            "create_job" | "update_job" => {
+                let draft = crabby_backup::editor::JobDraft {
+                    editing_id: None,
+                    name: arg_str(args, "name")?.to_string(),
+                    sources: str_arr(args, "sources")?
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect(),
+                    destination: PathBuf::from(arg_str(args, "destination")?),
+                    enabled: args.get("enabled").and_then(Json::as_bool).unwrap_or(true),
+                    excludes: match args.get("excludes") {
+                        Some(_) => str_arr(args, "excludes")?,
+                        None => Vec::new(),
+                    },
+                    ..Default::default()
+                };
+                let job = if action == "create_job" {
+                    self.api.create_job(&draft, confirmed, now)
+                } else {
+                    self.api
+                        .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                }
+                .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("name", Json::s(&job.name)),
+                        ("enabled", Json::Bool(job.enabled)),
+                        (
+                            "note",
+                            Json::s(
+                                "in-memory job list; schedule/retention keep defaults, persisting is the host's job",
+                            ),
+                        ),
+                    ]),
+                    "delete_job removes a created job; edit again to revert an update",
+                )
+            }
+            "set_job_enabled" => {
+                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"enabled\"".into(),
+                    }
+                })?;
+                let job = self
+                    .api
+                    .set_job_enabled(arg_str(args, "job_id")?, enabled, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
+                    "toggle back to revert",
+                )
+            }
+            "delete_job" => {
+                let job = self
+                    .api
+                    .delete_job(arg_str(args, "job_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("name", Json::s(&job.name)),
+                        (
+                            "note",
+                            Json::s("snapshots stay on disk; re-create to reattach"),
+                        ),
+                    ]),
+                    "re-create the job to reattach its snapshots",
                 )
             }
             "apply_retention" => {
