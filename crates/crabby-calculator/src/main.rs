@@ -2528,8 +2528,13 @@ fn draw_graph_tab(
         field,
         "graph-field",
         HitMeta::button(format!(
-            "Function {} expression in x, radians",
-            GraphFunction::label(sel)
+            "Function {} expression in x, radians: {}",
+            GraphFunction::label(sel),
+            if app.graph.selected_expr().is_empty() {
+                "(empty)"
+            } else {
+                app.graph.selected_expr()
+            }
         ))
         .role(ui::Role::TextField),
     );
@@ -3107,27 +3112,51 @@ fn draw_date_stats_tab(
         }
         cy += 40.0;
     }
-    if let Some(l) = loan(app.loan_principal, app.loan_rate, app.loan_years * 12) {
-        text.draw_bold(
-            p,
-            &format!("${:.2} / month", l.monthly_payment),
-            x + 18.0,
-            cy + 24.0,
-            20.0,
-            CRAB,
-        );
-        text.draw(
-            p,
-            &format!(
-                "Total ${}  ·  interest ${}",
-                format_number((l.total_paid * 100.0).round() / 100.0),
-                format_number((l.total_interest * 100.0).round() / 100.0)
-            ),
-            x + 18.0,
-            cy + 48.0,
-            13.0,
-            pal.muted,
-        );
+    match loan(app.loan_principal, app.loan_rate, app.loan_years * 12) {
+        Some(l) => {
+            text.draw_bold(
+                p,
+                &format!("${:.2} / month", l.monthly_payment),
+                x + 18.0,
+                cy + 24.0,
+                20.0,
+                CRAB,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "Total ${}  ·  interest ${}",
+                    format_number((l.total_paid * 100.0).round() / 100.0),
+                    format_number((l.total_interest * 100.0).round() / 100.0)
+                ),
+                x + 18.0,
+                cy + 48.0,
+                13.0,
+                pal.muted,
+            );
+            app.hits.push_semantic(
+                Rect::new(x + 18.0, cy, col_w - 36.0, 56.0),
+                "loan-result",
+                HitMeta::button(format!(
+                    "Loan payment ${:.2} per month, total ${}, interest ${}",
+                    l.monthly_payment,
+                    format_number((l.total_paid * 100.0).round() / 100.0),
+                    format_number((l.total_interest * 100.0).round() / 100.0)
+                ))
+                .role(ui::Role::StatusBar)
+                .disabled(true),
+            );
+        }
+        None => {
+            text.draw(
+                p,
+                "Loan terms out of range (check principal, rate, years).",
+                x + 18.0,
+                cy + 24.0,
+                13.5,
+                pal.muted,
+            );
+        }
     }
 
     // ---- right: statistics ----
@@ -3156,7 +3185,15 @@ fn draw_date_stats_tab(
     app.hits.push_semantic(
         field,
         "stats-field",
-        HitMeta::button("Dataset, comma or space separated numbers").role(ui::Role::TextField),
+        HitMeta::button(format!(
+            "Dataset, comma or space separated numbers: {}",
+            if app.stats_text.is_empty() {
+                "(empty)"
+            } else {
+                &app.stats_text
+            }
+        ))
+        .role(ui::Role::TextField),
     );
     let mut px = rx + 18.0;
     for (label, data) in [
@@ -3719,8 +3756,16 @@ fn main() {
     }
     let text = Text::load();
 
-    if let Ok(state) = std::env::var("CRABBY_CALCULATOR_RENDER_STATE") {
-        apply_render_state(&mut app, &state);
+    // Render states are screenshot fixtures: never mutate an
+    // interactive session from a leaked env var, and never
+    // silently produce a default screenshot for a typo.
+    if render.is_some() {
+        if let Ok(state) = std::env::var("CRABBY_CALCULATOR_RENDER_STATE") {
+            if !state.is_empty() && !apply_render_state(&mut app, &state) {
+                eprintln!("crabby-calculator: unknown CRABBY_CALCULATOR_RENDER_STATE {state:?}");
+                std::process::exit(2);
+            }
+        }
     }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
