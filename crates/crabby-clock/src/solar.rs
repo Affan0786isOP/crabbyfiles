@@ -245,7 +245,10 @@ mod tests {
             assert!(t.is_daylight(12.0 * 60.0), "{name} noon is daylight");
             assert!(!t.is_daylight(0.0), "{name} midnight is night");
             let len = t.day_length_min().unwrap();
-            assert!((11.0 * 60.0..13.0 * 60.0).contains(&len), "{name} day {len}");
+            assert!(
+                (11.0 * 60.0..13.0 * 60.0).contains(&len),
+                "{name} day {len}"
+            );
         }
         // Daylight crossing local midnight (sunset wraps
         // below sunrise) still reads correctly.

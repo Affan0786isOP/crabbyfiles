@@ -1845,11 +1845,17 @@ mod store_tests {
         let text = serialize_store_full(&store, 60_000);
         let back = deserialize_store(&text, 180_000).unwrap();
         assert_eq!(back.timers[0].state, TimerState::Finished);
-        assert_eq!((back.timers[0].cycles_done, back.timers[0].cycles_total), (1, 4));
+        assert_eq!(
+            (back.timers[0].cycles_done, back.timers[0].cycles_total),
+            (1, 4)
+        );
         let text2 = serialize_store_full(&back, 180_000);
         let back2 = deserialize_store(&text2, 180_000).unwrap();
         assert_eq!(back2.timers[0].state, TimerState::Finished);
-        assert_eq!((back2.timers[0].cycles_done, back2.timers[0].cycles_total), (1, 4));
+        assert_eq!(
+            (back2.timers[0].cycles_done, back2.timers[0].cycles_total),
+            (1, 4)
+        );
 
         // Regression: a focus phase finishing while closed
         // adds to the stored daily totals (they used to

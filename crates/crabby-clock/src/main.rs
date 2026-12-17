@@ -42,8 +42,8 @@ use crabby_clock::time::{
 };
 use crabby_clock::{
     backup_path, deserialize_store_at, effective_offset, encode_png_argb, format_sun_minute,
-    load_store, load_store_at, missed_alarms, relative_day_label, save_store_full, serialize_store_full,
-    sun_times, ClockPrefs, DayPart, Store, SunTimes,
+    load_store, load_store_at, missed_alarms, relative_day_label, save_store_full,
+    serialize_store_full, sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -1663,10 +1663,7 @@ fn draw_banners(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         (
             "Alarm — snooze:".to_string(),
             label,
-            (
-                format!("{} 10 min", app.strings().snooze),
-                "alarm-snooze",
-            ),
+            (format!("{} 10 min", app.strings().snooze), "alarm-snooze"),
             (app.strings().dismiss.to_string(), "alarm-dismiss"),
         )
     } else if let Some(phase) = app.focus_finished {

@@ -534,11 +534,21 @@ mod tests {
         // LC_ALL/LANG > English, including persisted English
         // beating the system environment.
         assert_eq!(
-            Locale::resolve(Some(Locale::Pt), Some("fr"), Some(Locale::Es), &[Some("de".into())]),
+            Locale::resolve(
+                Some(Locale::Pt),
+                Some("fr"),
+                Some(Locale::Es),
+                &[Some("de".into())]
+            ),
             Locale::Pt
         );
         assert_eq!(
-            Locale::resolve(None, Some("fr_FR.UTF-8"), Some(Locale::Es), &[Some("de".into())]),
+            Locale::resolve(
+                None,
+                Some("fr_FR.UTF-8"),
+                Some(Locale::Es),
+                &[Some("de".into())]
+            ),
             Locale::Fr
         );
         assert_eq!(
