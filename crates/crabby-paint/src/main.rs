@@ -7,6 +7,11 @@
 //!                [--open PATH]
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
+//! The chosen text font family persists across sessions in
+//! the per-OS config dir (crabby-paint/settings.txt);
+//! CRABBY_PAINT_SETTINGS=<path> relocates it and
+//! CRABBY_PAINT_SETTINGS=off disables persistence. Demo and
+//! render modes never read or write it.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
 //! a text tool (click, type, Ctrl+Enter commits a retained,
@@ -317,10 +322,17 @@ struct App {
     /// Font picker: chosen family (`None` = suite UI font,
     /// the pre-picker default) and its loaded face, cached so
     /// preview/commit rasterize with exactly that face. The
-    /// choice persists for the session across entries and
-    /// tool switches; Paint has no on-disk settings yet.
+    /// choice persists across entries, tool switches and
+    /// sessions: confirming the picker writes the family name
+    /// to `settings_path`, and startup restores the name
+    /// (face resolved lazily on first text entry, so launch
+    /// never waits on the catalog scan; a family that is no
+    /// longer installed falls back with a status message).
     text_family: Option<String>,
     text_font: Option<Font>,
+    /// Settings file for the persisted font family; `None`
+    /// in demo/render/tests and when persistence is off.
+    settings_path: Option<PathBuf>,
     /// System family catalog, scanned lazily on first picker
     /// open (probing thousands of faces takes seconds) and
     /// cached for the session.
@@ -409,6 +421,7 @@ impl App {
             ime_anchor: None,
             text_family: None,
             text_font: None,
+            settings_path: None,
             font_catalog: None,
             font_picker: FontPicker::default(),
             font_picker_open: false,
@@ -651,11 +664,34 @@ impl App {
         self.focus_hex = false;
         self.selected_text = None;
         self.editing_text = None;
+        // A family restored from settings has no face loaded
+        // yet (startup must not scan the catalog); resolve it
+        // now so preview/commit use the real face, and say so
+        // when it is no longer installed.
+        let mut note = String::new();
+        if self.text_font.is_none() {
+            if let Some(family) = self.text_family.clone() {
+                match self.resolve_text_family(&family) {
+                    Some(true) => {
+                        note = format!(
+                            "{family} is not installed here, using {} instead. ",
+                            self.text_family_label()
+                        );
+                    }
+                    None => {
+                        note = "No font could be loaded; using the UI font. ".into();
+                        self.text_family = None;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
         let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
         entry.family = self.text_family.clone().unwrap_or_default();
         self.text_entry = Some(entry);
-        self.status =
-            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        self.status = format!(
+            "{note}Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels."
+        );
         true
     }
 
@@ -1023,6 +1059,15 @@ impl App {
                         resolved.family
                     )
                 };
+                // Persist the explicit choice for next session;
+                // a failed write is reported, not hidden.
+                if let Some(path) = self.settings_path.clone() {
+                    if let Err(e) = save_settings(&path, &resolved.family) {
+                        self.status.push_str(&format!(
+                            " (Could not save the font choice for next time: {e}.)"
+                        ));
+                    }
+                }
             }
             None => {
                 self.status = "No font could be loaded; keeping the UI font.".into();
@@ -5179,6 +5224,121 @@ fn draw_palette(
     }
 }
 
+// ---------- settings (persisted font family) ----------
+
+/// Default settings-file location (per-OS config dir, same
+/// pattern as crabby-terminal / crabby-text-editor). The GUI
+/// honours `CRABBY_PAINT_SETTINGS=<path>` over this, and
+/// `CRABBY_PAINT_SETTINGS=off` disables persistence.
+fn default_settings_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby-paint/settings.txt"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyPaint/settings.txt"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyPaint/settings.txt"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/crabby-paint/settings.txt"))
+    }
+}
+
+fn escape_setting(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_setting(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Settings file body: header plus one escaped
+/// `text-family<TAB>name` record. Unknown lines are ignored
+/// on load, so future settings stay additive.
+fn encode_settings(family: &str) -> String {
+    format!(
+        "crabby-paint settings v1\ntext-family\t{}\n",
+        escape_setting(family)
+    )
+}
+
+/// The persisted family name, or `None` for a missing,
+/// malformed or implausible record (empty, over-long, or
+/// carrying control characters — never guessed at).
+fn decode_settings(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("text-family\t") {
+            let family = unescape_setting(value).trim().to_string();
+            if family.is_empty()
+                || family.chars().count() > 256
+                || family.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            return Some(family);
+        }
+    }
+    None
+}
+
+fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, encode_settings(family))
+}
+
+fn load_settings(path: &std::path::Path) -> Option<String> {
+    // A settings file is tiny; refuse to slurp anything huge.
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    decode_settings(&std::fs::read_to_string(path).ok()?)
+}
+
+impl App {
+    /// Restore the persisted font family name at startup.
+    /// Only the name is restored — the face resolves lazily
+    /// on first text entry (catalog scan) or picker open, and
+    /// a family that is no longer installed falls back with
+    /// the existing status message at that point.
+    fn restore_settings(&mut self, path: Option<PathBuf>) {
+        self.settings_path = path;
+        if let Some(family) = self.settings_path.as_deref().and_then(load_settings) {
+            self.text_family = Some(family);
+            self.text_font = None;
+        }
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -5247,6 +5407,11 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --help           This text
+
+The chosen text font family persists across sessions
+(per-OS config dir, crabby-paint/settings.txt;
+CRABBY_PAINT_SETTINGS=<path> relocates it, =off disables;
+demo/render never read or write it).
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
@@ -5373,6 +5538,14 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if !demo && render.is_none() {
+        let settings = match std::env::var("CRABBY_PAINT_SETTINGS").as_deref() {
+            Ok("off") => None,
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => default_settings_path(),
+        };
+        app.restore_settings(settings);
+    }
     apply_screenshot_view(&mut app, &args.view);
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
@@ -6282,6 +6455,98 @@ mod gui_wiring_tests {
         assert!(!app.font_picker_open);
         assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
         assert!(app.status.contains("unchanged"), "{}", app.status);
+    }
+
+    #[test]
+    fn settings_encode_decode_round_trip_and_refusals() {
+        assert_eq!(
+            decode_settings(&encode_settings("DejaVu Serif")).as_deref(),
+            Some("DejaVu Serif")
+        );
+        // Escaped separators survive the round trip.
+        let odd = "Odd\\Family Name";
+        assert_eq!(decode_settings(&encode_settings(odd)).as_deref(), Some(odd));
+        // Unknown/future lines are ignored, not fatal.
+        assert_eq!(
+            decode_settings("crabby-paint settings v1\nfuture-key\tx\ntext-family\tSerif\n")
+                .as_deref(),
+            Some("Serif")
+        );
+        // Malformed/implausible records are refused whole.
+        assert_eq!(decode_settings(""), None);
+        assert_eq!(decode_settings("text-family\t\n"), None);
+        assert_eq!(decode_settings("text-family\t   \n"), None);
+        assert_eq!(
+            decode_settings(&format!("text-family\t{}\n", "x".repeat(257))),
+            None
+        );
+        assert_eq!(decode_settings("text-family\tBad\u{7}Name\n"), None);
+    }
+
+    #[test]
+    fn font_family_persists_across_sessions_via_settings_file() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/crabby-paint-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/settings.txt");
+
+        // Session 1: confirm a family in the picker; the
+        // choice is written to the settings file.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family, None, "no file yet, UI font default");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        app.activate("font-open");
+        app.activate("font:0");
+        app.activate("font-use");
+        assert_eq!(load_settings(&path).as_deref(), Some(embedded.as_str()));
+
+        // Session 2: a fresh App restores the name only (no
+        // catalog scan, no face loaded yet), then first text
+        // entry resolves it and carries it into the entry.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_none(), "face resolves lazily");
+        assert!(app.font_catalog.is_none(), "startup does not scan");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        assert!(app.text_font.is_some(), "resolved on first entry");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, embedded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_missing_family_falls_back_with_status_on_first_entry() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        // As restored from settings on a machine without it.
+        app.text_family = Some("No Such Family XYZ".into());
+        app.text_font = None;
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        // Falls back to the UI font when one loads, else the
+        // embedded face — either way not the missing name,
+        // and the status says which face is in use.
+        let label = app.text_family_label().to_string();
+        assert_ne!(label, "No Such Family XYZ");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, label);
+        assert!(
+            app.status
+                .contains("No Such Family XYZ is not installed here"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&label), "{}", app.status);
+        let _ = embedded;
     }
 
     #[test]
