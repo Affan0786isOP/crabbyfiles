@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office Leap-1 finalization (chief, 2026-12-17)
+- Manifest MIME associations completed (docx/xlsx/pptx/odt/ods/
+  odp/csv) and `apps/office/generated/` listing/website JSON
+  generated (manifest check 19/0). Office agent facade wired
+  into the crabby-agent bus: 11 `office.*` verbs over in-process
+  models, writes confirmation-gated, no file/network/shell
+  action (catalog 364 to 375). `crabby-office --version` added;
+  crate README added.
+
 ### Disk Management bundle (2026-12-17)
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
