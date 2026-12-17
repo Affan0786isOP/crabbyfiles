@@ -314,6 +314,10 @@ version (currently 0.2.0, pre-release; packaging prep on
   the integrator). Limits: not verified with a real screen
   reader, result is part of the expression field name
   rather than a live region, no new dependencies.
+  Merging worker PR #65 onto this (main already carried the
+  wiring + screenshots) kept its branch-unique wins only:
+  Alt+E evaluates, the status bar is a labelled node, and
+  the expression field name also carries angle mode/memory.
 
 ### Added (Image Viewer animated WebP playback, 2026-12-17)
 - **Image Viewer**: animated WebP files now play every
