@@ -81,26 +81,67 @@ impl Prefs {
         let base = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"))
-            })?;
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
         Some(base.join("crabby-recovery").join("prefs.txt"))
     }
 
     pub fn load() -> Prefs {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
+        use std::io::Read;
+        // Bounded load: an oversized or non-UTF8 prefs file is
+        // ignored (defaults), never read whole into memory.
+        let Some(path) = Self::path() else {
+            return Prefs::default();
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Prefs::default();
+        };
+        let mut buf = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
+            return Prefs::default();
+        }
+        String::from_utf8(buf)
             .map(|t| Prefs::parse(&t))
             .unwrap_or_default()
     }
 
     /// Best-effort save; failure is reported, never fatal.
+    /// Atomic: unique create_new temp (0600 on Unix) + fsync +
+    /// rename, so a symlink at the prefs path is replaced, never
+    /// followed, and a crash cannot leave a torn file.
     pub fn save(&self) -> Result<(), String> {
+        use std::io::Write;
         let path = Self::path().ok_or("no state directory available")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let parent = path.parent().ok_or("prefs path has no parent")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let mut attempt = 0u32;
+        let (tmp, mut file) = loop {
+            let cand = parent.join(format!(".prefs.txt.tmp-{}-{attempt}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&cand) {
+                Ok(f) => break (cand, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let result = (|| -> Result<(), String> {
+            file.write_all(self.serialize().as_bytes())
+                .map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::write(&path, self.serialize()).map_err(|e| e.to_string())
+        result
     }
 }
 

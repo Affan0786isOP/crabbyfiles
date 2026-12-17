@@ -4006,7 +4006,11 @@ impl SemanticApp for RecoveryApp {
             "health" => read(self.dispatch("recovery.health", "", "")?),
             "export" => read(self.dispatch("recovery.export", "", "")?),
             "plan_retention" => {
-                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let keep = args
+                    .get("keep_last")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as i64).to_string())
+                    .unwrap_or_default();
                 let result = self.dispatch("recovery.plan_retention", "", &keep)?;
                 mutated(result, "plan only; nothing pruned, nothing to undo")
             }
