@@ -85,7 +85,7 @@
 //!   initialised and mapped but not yet exercised by a
 //!   field slice.
 //! - Stage 7: CABAC P slices (`parse_cabac_p_slice`,
-//!   `cabac_init_idc` 0): `mb_skip_flag`, the inter
+//!   `cabac_init_idc` 0/1/2): `mb_skip_flag`, the inter
 //!   mb_type prefix (P_L0_16x16 / 16x8 / 8x16 / P_8x8;
 //!   P_8x8ref0 has no CABAC binarization) and the
 //!   intra-in-P suffix (I_NxN / I_16x16 at P mb_type
@@ -96,17 +96,19 @@
 //!   bypass EG3 suffix and sign), inter
 //!   `transform_size_8x8_flag` after the coded block
 //!   pattern, mb_qp_delta, and the stage-6 residual
-//!   machinery with P-slice (`cabac_init_idc` 0)
-//!   context initialisation, ending exactly at the
-//!   final `end_of_slice_flag` terminate bin.
+//!   machinery with P-slice context initialisation
+//!   selected by `cabac_init_idc` (§9.3.1.1; contexts
+//!   60..=69 are idc-independent), ending exactly at
+//!   the final `end_of_slice_flag` terminate bin.
+//!   I slices carry no `cabac_init_idc`; their table
+//!   is fixed.
 //!
 //! What is not: no picture is reconstructed — intra/inter
 //! prediction, inverse transform/quantisation, motion
 //! compensation and the loop filter are not done (motion
 //! vectors are reported as signalled mvd_l0 differences,
 //! not resolved against predictors), CABAC I_PCM sample
-//! decoding, CABAC P slices with `cabac_init_idc` 1/2,
-//! CABAC B/SP/SI macroblock layers, and CAVLC
+//! decoding, CABAC B/SP/SI macroblock layers, and CAVLC
 //! B/SP/SI macroblock layers report `Unsupported` naming
 //! the feature and macroblock, and H.264 stays
 //! indexed-only in
@@ -3043,9 +3045,9 @@ fn cabac_context_init(ctx: usize, slice_qp_y: i32) -> Option<(u8, u8)> {
 }
 
 /// Initial (pStateIdx, valMPS) for one P-slice context
-/// (`cabac_init_idc` 0) at the given SliceQPY.
-fn cabac_context_init_p(ctx: usize, slice_qp_y: i32) -> Option<(u8, u8)> {
-    cabac_context_init_from(cabac_init_pair_p(ctx)?, slice_qp_y)
+/// under `cabac_init_idc` at the given SliceQPY.
+fn cabac_context_init_p(ctx: usize, slice_qp_y: i32, cabac_init_idc: u32) -> Option<(u8, u8)> {
+    cabac_context_init_from(cabac_init_pair_p(ctx, cabac_init_idc)?, slice_qp_y)
 }
 
 fn cabac_context_init_from((m, n): (i32, i32), slice_qp_y: i32) -> Option<(u8, u8)> {
@@ -3089,17 +3091,23 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// As [`CabacDecoder::new`], but initialise the
-    /// P-slice contexts for `cabac_init_idc` 0
+    /// P-slice contexts for `cabac_init_idc` 0/1/2
     /// (§9.3.1.1) instead of the I-slice contexts.
-    fn new_p(data: &'a [u8], bitpos: usize, slice_qp_y: i32) -> DecodeResult<Self> {
+    fn new_p(
+        data: &'a [u8],
+        bitpos: usize,
+        slice_qp_y: i32,
+        cabac_init_idc: u32,
+    ) -> DecodeResult<Self> {
         let mut dec = Self::engine(data, bitpos)?;
-        for &(start, pairs) in CABAC_INIT_P_IDC0 {
+        for &(start, pairs) in cabac_init_table_p(cabac_init_idc) {
             for i in 0..pairs.len() {
-                dec.contexts[start + i] = cabac_context_init_p(start + i, slice_qp_y);
+                dec.contexts[start + i] =
+                    cabac_context_init_p(start + i, slice_qp_y, cabac_init_idc);
             }
         }
         for ctx in 60..=69 {
-            dec.contexts[ctx] = cabac_context_init_p(ctx, slice_qp_y);
+            dec.contexts[ctx] = cabac_context_init_p(ctx, slice_qp_y, cabac_init_idc);
         }
         Ok(dec)
     }
@@ -3656,11 +3664,13 @@ const CABAC_INIT_I_RESIDUAL: &[(usize, &[(i32, i32)])] = &[
 /// transform_size_8x8_flag plus the 8x8 residual
 /// contexts 399..=435. Contexts 60..=69 (mb_qp_delta,
 /// intra chroma, intra modes) share the I-slice pairs
-/// of Table 9-17; the field contexts 277..=398 and
-/// 436..=459 are not initialised (field pictures
-/// report `Unsupported` before slice data), and
-/// `cabac_init_idc` 1/2 report `Unsupported` by name
-/// rather than decoding with the wrong table.
+/// of Table 9-17 (the same pairs for every
+/// `cabac_init_idc`); the field contexts 277..=398
+/// and 436..=459 are not initialised (field pictures
+/// report `Unsupported` before slice data). The
+/// `cabac_init_idc` 1/2 columns of the same tables
+/// are [`CABAC_INIT_P_IDC1`] / [`CABAC_INIT_P_IDC2`],
+/// in the same ctxIdx ranges.
 const CABAC_INIT_P_IDC0: &[(usize, &[(i32, i32)])] = &[
     (
         11,
@@ -3987,6 +3997,679 @@ const CABAC_INIT_P_IDC0: &[(usize, &[(i32, i32)])] = &[
     ),
 ];
 
+/// P-slice context initialisation (m, n) for
+/// `cabac_init_idc` 1, same ctxIdx ranges as
+/// [`CABAC_INIT_P_IDC0`] (§9.3.1.1). Note ctxIdx
+/// 179 and 193 are (0, 0) in the spec table for
+/// this idc, so they initialise to preCtxState 1
+/// (pStateIdx 62, valMPS 0) at every QP.
+const CABAC_INIT_P_IDC1: &[(usize, &[(i32, i32)])] = &[
+    (
+        11,
+        &[
+            (22, 25),
+            (34, 0),
+            (16, 0),
+            (-2, 9),
+            (4, 41),
+            (-29, 118),
+            (2, 65),
+            (-6, 71),
+            (-13, 79),
+            (5, 52),
+            (9, 50),
+            (-3, 70),
+            (10, 54),
+        ],
+    ),
+    (
+        40,
+        &[
+            (-2, 69),
+            (-5, 82),
+            (-10, 96),
+            (2, 59),
+            (2, 75),
+            (-3, 87),
+            (-3, 100),
+            (1, 56),
+            (-3, 74),
+            (-6, 85),
+            (0, 59),
+            (-3, 81),
+            (-7, 86),
+            (-5, 95),
+            (-1, 66),
+            (-1, 77),
+            (1, 70),
+            (-2, 86),
+            (-5, 72),
+            (0, 61),
+        ],
+    ),
+    (
+        73,
+        &[
+            (-39, 127),
+            (-18, 91),
+            (-17, 96),
+            (-26, 81),
+            (-35, 98),
+            (-24, 102),
+            (-23, 97),
+            (-27, 119),
+            (-24, 99),
+            (-21, 110),
+            (-18, 102),
+            (-36, 127),
+            (0, 80),
+            (-5, 89),
+            (-7, 94),
+            (-4, 92),
+            (0, 39),
+            (0, 65),
+            (-15, 84),
+            (-35, 127),
+            (-2, 73),
+            (-12, 104),
+            (-9, 91),
+            (-31, 127),
+            (3, 55),
+            (7, 56),
+            (7, 55),
+            (8, 61),
+            (-3, 53),
+            (0, 68),
+            (-7, 74),
+            (-9, 88),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-13, 103),
+            (-13, 91),
+            (-9, 89),
+            (-14, 92),
+            (-8, 76),
+            (-12, 87),
+            (-23, 110),
+            (-24, 105),
+            (-10, 78),
+            (-20, 112),
+            (-17, 99),
+            (-78, 127),
+            (-70, 127),
+            (-50, 127),
+            (-46, 127),
+            (-4, 66),
+            (-5, 78),
+            (-4, 71),
+            (-8, 72),
+            (2, 59),
+            (-1, 55),
+            (-7, 70),
+            (-6, 75),
+            (-8, 89),
+            (-34, 119),
+            (-3, 75),
+            (32, 20),
+            (30, 22),
+            (-44, 127),
+            (0, 54),
+            (-5, 61),
+        ],
+    ),
+    (
+        136,
+        &[
+            (0, 58),
+            (-1, 60),
+            (-3, 61),
+            (-8, 67),
+            (-25, 84),
+            (-14, 74),
+            (-5, 65),
+            (5, 52),
+            (2, 57),
+            (0, 61),
+            (-9, 69),
+            (-11, 70),
+            (18, 55),
+            (-4, 71),
+            (0, 58),
+            (7, 61),
+            (9, 41),
+            (18, 25),
+            (9, 32),
+            (5, 43),
+            (9, 47),
+            (0, 44),
+            (0, 51),
+            (2, 46),
+            (19, 38),
+            (-4, 66),
+            (15, 38),
+            (12, 42),
+            (9, 34),
+            (0, 89),
+        ],
+    ),
+    (
+        166,
+        &[
+            (4, 45),
+            (10, 28),
+            (10, 31),
+            (33, -11),
+            (52, -43),
+            (18, 15),
+            (28, 0),
+            (35, -22),
+            (38, -25),
+            (34, 0),
+            (39, -18),
+            (32, -12),
+            (102, -94),
+            (0, 0),
+            (56, -15),
+            (33, -4),
+            (29, 10),
+            (37, -5),
+            (51, -29),
+            (39, -9),
+            (52, -34),
+            (69, -58),
+            (67, -63),
+            (44, -5),
+            (32, 7),
+            (55, -29),
+            (32, 1),
+            (0, 0),
+            (27, 36),
+            (33, -25),
+            (34, -30),
+        ],
+    ),
+    (
+        197,
+        &[
+            (36, -28),
+            (38, -28),
+            (38, -27),
+            (34, -18),
+            (35, -16),
+            (34, -14),
+            (32, -8),
+            (37, -6),
+            (35, 0),
+            (30, 10),
+            (28, 18),
+            (26, 25),
+            (29, 41),
+            (0, 75),
+            (2, 72),
+            (8, 77),
+            (14, 35),
+            (18, 31),
+            (17, 35),
+            (21, 30),
+            (17, 45),
+            (20, 42),
+            (18, 45),
+            (27, 26),
+            (16, 54),
+            (7, 66),
+            (16, 56),
+            (11, 73),
+            (10, 67),
+            (-10, 116),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-23, 112),
+            (-15, 71),
+            (-7, 61),
+            (0, 53),
+            (-5, 66),
+            (-11, 77),
+            (-9, 80),
+            (-9, 84),
+            (-10, 87),
+            (-34, 127),
+            (-21, 101),
+            (-3, 39),
+            (-5, 53),
+            (-7, 61),
+            (-11, 75),
+            (-15, 77),
+            (-17, 91),
+            (-25, 107),
+            (-25, 111),
+            (-28, 122),
+            (-11, 76),
+            (-10, 44),
+            (-10, 52),
+            (-10, 57),
+            (-9, 58),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-16, 72),
+            (-7, 69),
+            (-4, 69),
+            (-5, 74),
+            (-9, 86),
+            (2, 66),
+            (-9, 34),
+            (1, 32),
+            (11, 31),
+            (5, 52),
+            (-2, 55),
+            (-2, 67),
+            (0, 73),
+            (-8, 89),
+            (3, 52),
+            (7, 4),
+            (10, 8),
+            (17, 8),
+            (16, 19),
+            (3, 37),
+            (-1, 61),
+            (-5, 73),
+            (-1, 70),
+            (-4, 78),
+        ],
+    ),
+    (
+        399,
+        &[
+            (25, 32),
+            (21, 49),
+            (21, 54),
+            (-5, 85),
+            (-6, 81),
+            (-10, 77),
+            (-7, 81),
+            (-17, 80),
+            (-18, 73),
+            (-4, 74),
+            (-10, 83),
+            (-9, 71),
+            (-9, 67),
+            (-1, 61),
+            (-8, 66),
+            (-14, 66),
+            (0, 59),
+            (2, 59),
+            (17, -10),
+            (32, -13),
+            (42, -9),
+            (49, -5),
+            (53, 0),
+            (64, 3),
+            (68, 10),
+            (66, 27),
+            (47, 57),
+            (-5, 71),
+            (0, 24),
+            (-1, 36),
+            (-2, 42),
+            (-2, 52),
+            (-9, 57),
+            (-6, 63),
+            (-4, 65),
+            (-4, 67),
+            (-7, 82),
+        ],
+    ),
+];
+
+/// P-slice context initialisation (m, n) for
+/// `cabac_init_idc` 2, same ctxIdx ranges as
+/// [`CABAC_INIT_P_IDC0`] (§9.3.1.1).
+const CABAC_INIT_P_IDC2: &[(usize, &[(i32, i32)])] = &[
+    (
+        11,
+        &[
+            (29, 16),
+            (25, 0),
+            (14, 0),
+            (-10, 51),
+            (-3, 62),
+            (-27, 99),
+            (26, 16),
+            (-4, 85),
+            (-24, 102),
+            (5, 57),
+            (6, 57),
+            (-17, 73),
+            (14, 57),
+        ],
+    ),
+    (
+        40,
+        &[
+            (-11, 89),
+            (-15, 103),
+            (-21, 116),
+            (19, 57),
+            (20, 58),
+            (4, 84),
+            (6, 96),
+            (1, 63),
+            (-5, 85),
+            (-13, 106),
+            (5, 63),
+            (6, 75),
+            (-3, 90),
+            (-1, 101),
+            (3, 55),
+            (-4, 79),
+            (-2, 75),
+            (-12, 97),
+            (-7, 50),
+            (1, 60),
+        ],
+    ),
+    (
+        73,
+        &[
+            (-36, 127),
+            (-17, 91),
+            (-14, 95),
+            (-25, 84),
+            (-25, 86),
+            (-12, 89),
+            (-17, 91),
+            (-31, 127),
+            (-14, 76),
+            (-18, 103),
+            (-13, 90),
+            (-37, 127),
+            (11, 80),
+            (5, 76),
+            (2, 84),
+            (5, 78),
+            (-6, 55),
+            (4, 61),
+            (-14, 83),
+            (-37, 127),
+            (-5, 79),
+            (-11, 104),
+            (-11, 91),
+            (-30, 127),
+            (0, 65),
+            (-2, 79),
+            (0, 72),
+            (-4, 92),
+            (-6, 56),
+            (3, 68),
+            (-8, 71),
+            (-13, 98),
+        ],
+    ),
+    (
+        105,
+        &[
+            (-4, 86),
+            (-12, 88),
+            (-5, 82),
+            (-3, 72),
+            (-4, 67),
+            (-8, 72),
+            (-16, 89),
+            (-9, 69),
+            (-1, 59),
+            (5, 66),
+            (4, 57),
+            (-4, 71),
+            (-2, 71),
+            (2, 58),
+            (-1, 74),
+            (-4, 44),
+            (-1, 69),
+            (0, 62),
+            (-7, 51),
+            (-4, 47),
+            (-6, 42),
+            (-3, 41),
+            (-6, 53),
+            (8, 76),
+            (-9, 78),
+            (-11, 83),
+            (9, 52),
+            (0, 67),
+            (-5, 90),
+            (1, 67),
+            (-15, 72),
+        ],
+    ),
+    (
+        136,
+        &[
+            (-5, 75),
+            (-8, 80),
+            (-21, 83),
+            (-21, 64),
+            (-13, 31),
+            (-25, 64),
+            (-29, 94),
+            (9, 75),
+            (17, 63),
+            (-8, 74),
+            (-5, 35),
+            (-2, 27),
+            (13, 91),
+            (3, 65),
+            (-7, 69),
+            (8, 77),
+            (-10, 66),
+            (3, 62),
+            (-3, 68),
+            (-20, 81),
+            (0, 30),
+            (1, 7),
+            (-3, 23),
+            (-21, 74),
+            (16, 66),
+            (-23, 124),
+            (17, 37),
+            (44, -18),
+            (50, -34),
+            (-22, 127),
+        ],
+    ),
+    (
+        166,
+        &[
+            (4, 39),
+            (0, 42),
+            (7, 34),
+            (11, 29),
+            (8, 31),
+            (6, 37),
+            (7, 42),
+            (3, 40),
+            (8, 33),
+            (13, 43),
+            (13, 36),
+            (4, 47),
+            (3, 55),
+            (2, 58),
+            (6, 60),
+            (8, 44),
+            (11, 44),
+            (14, 42),
+            (7, 48),
+            (4, 56),
+            (4, 52),
+            (13, 37),
+            (9, 49),
+            (19, 58),
+            (10, 48),
+            (12, 45),
+            (0, 69),
+            (20, 33),
+            (8, 63),
+            (35, -18),
+            (33, -25),
+        ],
+    ),
+    (
+        197,
+        &[
+            (28, -3),
+            (24, 10),
+            (27, 0),
+            (34, -14),
+            (52, -44),
+            (39, -24),
+            (19, 17),
+            (31, 25),
+            (36, 29),
+            (24, 33),
+            (34, 15),
+            (30, 20),
+            (22, 73),
+            (20, 34),
+            (19, 31),
+            (27, 44),
+            (19, 16),
+            (15, 36),
+            (15, 36),
+            (21, 28),
+            (25, 21),
+            (30, 20),
+            (31, 12),
+            (27, 16),
+            (24, 42),
+            (0, 93),
+            (14, 56),
+            (15, 57),
+            (26, 38),
+            (-24, 127),
+        ],
+    ),
+    (
+        227,
+        &[
+            (-24, 115),
+            (-22, 82),
+            (-9, 62),
+            (0, 53),
+            (0, 59),
+            (-14, 85),
+            (-13, 89),
+            (-13, 94),
+            (-11, 92),
+            (-29, 127),
+            (-21, 100),
+            (-14, 57),
+            (-12, 67),
+            (-11, 71),
+            (-10, 77),
+            (-21, 85),
+            (-16, 88),
+            (-23, 104),
+            (-15, 98),
+            (-37, 127),
+            (-10, 82),
+            (-8, 48),
+            (-8, 61),
+            (-8, 66),
+            (-7, 70),
+        ],
+    ),
+    (
+        252,
+        &[
+            (-14, 75),
+            (-10, 79),
+            (-9, 83),
+            (-9, 88),
+            (-18, 108),
+            (-4, 79),
+            (-22, 69),
+            (-16, 75),
+            (-2, 58),
+            (1, 58),
+            (-13, 78),
+            (-9, 83),
+            (-4, 81),
+            (-13, 99),
+            (-13, 81),
+            (-6, 38),
+            (-13, 62),
+            (-6, 58),
+            (-2, 59),
+            (-16, 73),
+            (-10, 76),
+            (-13, 86),
+            (-9, 83),
+            (-10, 87),
+        ],
+    ),
+    (
+        399,
+        &[
+            (21, 33),
+            (19, 50),
+            (17, 61),
+            (-3, 78),
+            (-8, 74),
+            (-9, 72),
+            (-10, 72),
+            (-18, 75),
+            (-12, 71),
+            (-11, 63),
+            (-5, 70),
+            (-17, 75),
+            (-14, 72),
+            (-16, 67),
+            (-8, 53),
+            (-14, 59),
+            (-9, 52),
+            (-11, 68),
+            (9, -2),
+            (30, -10),
+            (31, -4),
+            (33, -1),
+            (33, 7),
+            (31, 12),
+            (37, 23),
+            (31, 38),
+            (20, 64),
+            (-9, 71),
+            (-7, 37),
+            (-8, 44),
+            (-11, 49),
+            (-10, 56),
+            (-12, 59),
+            (-8, 63),
+            (-9, 67),
+            (-6, 68),
+            (-10, 79),
+        ],
+    ),
+];
+
+/// The P-slice initialisation table selected by
+/// `cabac_init_idc`; values above 2 are rejected by
+/// the caller before slice data, so they fall back
+/// to the idc 0 table here rather than panicking.
+fn cabac_init_table_p(cabac_init_idc: u32) -> &'static [(usize, &'static [(i32, i32)])] {
+    match cabac_init_idc {
+        1 => CABAC_INIT_P_IDC1,
+        2 => CABAC_INIT_P_IDC2,
+        _ => CABAC_INIT_P_IDC0,
+    }
+}
+
 fn cabac_init_pair(ctx: usize) -> Option<(i32, i32)> {
     if let Some(&(_, m, n)) = CABAC_INIT_I.iter().find(|&&(c, _, _)| c == ctx) {
         return Some((m, n));
@@ -3999,12 +4682,12 @@ fn cabac_init_pair(ctx: usize) -> Option<(i32, i32)> {
     None
 }
 
-/// P-slice (`cabac_init_idc` 0) initialisation pair for
-/// one context; contexts 60..=69 share the I-slice
-/// Table 9-17 pairs. `None` for a context a frame
-/// P slice does not decode.
-fn cabac_init_pair_p(ctx: usize) -> Option<(i32, i32)> {
-    for &(start, pairs) in CABAC_INIT_P_IDC0 {
+/// P-slice initialisation pair for one context under
+/// `cabac_init_idc`; contexts 60..=69 share the
+/// I-slice Table 9-17 pairs for every idc. `None`
+/// for a context a frame P slice does not decode.
+fn cabac_init_pair_p(ctx: usize, cabac_init_idc: u32) -> Option<(i32, i32)> {
+    for &(start, pairs) in cabac_init_table_p(cabac_init_idc) {
         if ctx >= start && ctx < start + pairs.len() {
             return Some(pairs[ctx - start]);
         }
@@ -4577,7 +5260,7 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
 
 /// Parse the macroblock header and residual layers of
 /// a CABAC P slice NAL (type 1 with slice_type P,
-/// entropy mode CABAC, `cabac_init_idc` 0). See the
+/// entropy mode CABAC, `cabac_init_idc` 0/1/2). See the
 /// stage-7 scope note above: mb_skip_flag, inter and
 /// intra-in-P mb_type, sub_mb_type, ref_idx_l0,
 /// mvd_l0, coded block pattern, mb_qp_delta and the
@@ -4585,8 +5268,9 @@ pub fn parse_cabac_i_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResu
 /// `end_of_slice_flag` terminate bin. Motion vectors
 /// are reported as signalled mvd_l0 differences, not
 /// resolved against predictors, and no picture is
-/// reconstructed. `cabac_init_idc` 1/2 and I_PCM
-/// macroblocks report `Unsupported` naming them.
+/// reconstructed. I_PCM macroblocks report
+/// `Unsupported` naming them; a `cabac_init_idc`
+/// above 2 (outside the spec range) is `Invalid`.
 pub fn parse_cabac_p_slice(nal: &[u8], spss: &[Sps], ppss: &[Pps]) -> DecodeResult<CabacSlice> {
     parse_cabac_slice(nal, spss, ppss, SliceType::P)
 }
@@ -4619,21 +5303,18 @@ fn parse_cabac_slice(
         )));
     }
     let is_p = expected == SliceType::P;
-    if is_p {
+    let cabac_init_idc = if is_p {
         match header.cabac_init_idc {
-            Some(0) => {}
-            Some(idc @ (1 | 2)) => {
-                return Err(unsupported(format!(
-                    "CABAC P slice with cabac_init_idc {idc} (only cabac_init_idc 0 context initialisation is implemented)"
-                )));
-            }
+            Some(idc @ 0..=2) => idc,
             other => {
                 return Err(invalid(format!(
-                    "cabac_init_idc {other:?} in a CABAC P slice"
+                    "cabac_init_idc {other:?} in a CABAC P slice (spec range 0..=2)"
                 )));
             }
         }
-    }
+    } else {
+        0
+    };
     if pps.num_slice_groups > 1 {
         return Err(unsupported("slice groups (FMO)"));
     }
@@ -4661,7 +5342,12 @@ fn parse_cabac_slice(
     let rbsp = rbsp_unescape(&nal[1..]);
     let qp_bd_offset = 6 * (sps.bit_depth_luma as i32 - 8);
     let mut dec = if is_p {
-        CabacDecoder::new_p(&rbsp, header.header_bits, header.slice_qp - qp_bd_offset)?
+        CabacDecoder::new_p(
+            &rbsp,
+            header.header_bits,
+            header.slice_qp - qp_bd_offset,
+            cabac_init_idc,
+        )?
     } else {
         CabacDecoder::new(&rbsp, header.header_bits, header.slice_qp - qp_bd_offset)?
     };
@@ -5403,6 +6089,33 @@ mod tests {
     // 73.4%/14.7%/8.7%/3.1%. FFmpeg `-debug qp`: every
     // P macroblock QP 28.
     const HIGH_CABAC_P_MP4: &[u8] = include_bytes!("../tests/fixtures/tone-h264-high-cabac-p.mp4");
+    // tone-h264-high-cabac-p-idc12.mp4: synthetic
+    // cabac_init_idc 1/2 fixture. No available encoder
+    // emits idc 1/2 (libx264 always writes 0), so the
+    // two P slices were built with a spec CABAC encoder
+    // (arithmetic encoding per §9.3.4, context init from
+    // the §9.3.1.1 idc 1/2 tables) over the SPS/PPS/IDR
+    // of tone-h264-high-cabac-p.mp4 (128x96, slice QP
+    // 28), then muxed with FFmpeg stream copy. Each P
+    // slice carries the same designed macroblocks:
+    // 38 skipped, P_L0_16x16/16x8/8x16/P_8x8 (all four
+    // sub_mb_types, mvd through the EG3 suffix),
+    // inter 8x8-transform residual, I_NxN and I_16x16
+    // intra-in-P, chroma DC/AC residual, and an
+    // mb_qp_delta +2/-2 pair; the idc 1 slice has one
+    // active reference, the idc 2 slice two (one
+    // ref_idx_l0 = 1 partition). FFmpeg 8.1.2 decodes
+    // the file with no warnings or concealment
+    // (framemd5 601fc58d... / 511d685b... for the two P
+    // frames); corrupting one init-table entry in the
+    // encoder makes FFmpeg report CABAC decode errors,
+    // so the clean decode cross-checks the tables
+    // against an independent decoder. The table values
+    // themselves were transcribed from §9.3.1.1 and
+    // cross-checked against two independent published
+    // transcriptions of the same normative tables.
+    const HIGH_CABAC_P_IDC12_MP4: &[u8] =
+        include_bytes!("../tests/fixtures/tone-h264-high-cabac-p-idc12.mp4");
 
     /// Extract the avcC record and sample payloads from an MP4
     /// fixture with a minimal box walk (test-only; the real
@@ -6786,14 +7499,14 @@ mod tests {
             (402, (-4, 79)),
             (435, (-8, 76)),
         ] {
-            assert_eq!(cabac_init_pair_p(ctx), Some(pair), "ctx {ctx}");
+            assert_eq!(cabac_init_pair_p(ctx, 0), Some(pair), "ctx {ctx}");
         }
         for ctx in [3, 24, 70, 276, 277, 436] {
-            assert_eq!(cabac_init_pair_p(ctx), None, "ctx {ctx}");
+            assert_eq!(cabac_init_pair_p(ctx, 0), None, "ctx {ctx}");
         }
         // The §9.3.1.1 formula at the fixture slice QP.
-        assert_eq!(cabac_context_init_p(11, 28), Some((9, 1)));
-        assert_eq!(cabac_context_init_p(14, 28), Some((53, 0)));
+        assert_eq!(cabac_context_init_p(11, 28, 0), Some((9, 1)));
+        assert_eq!(cabac_context_init_p(14, 28, 0), Some((53, 0)));
         // ref_idx_l0 cond (§9.3.3.1.1.6): only an
         // available inter neighbour with ref > 0 counts.
         assert_eq!(cabac_ref_cond(None, None), 0);
@@ -6809,6 +7522,201 @@ mod tests {
         assert_eq!(cabac_mvd_cond(n(16, 0), n(-17, 0), 0), 2, "sum 33");
         assert_eq!(cabac_mvd_cond(n(0, 20), n(0, -13), 1), 2);
         assert_eq!(cabac_mvd_cond(Some((0, None)), None, 0), 0, "not decoded");
+    }
+
+    #[test]
+    fn cabac_p_context_init_idc12() {
+        // P-slice cabac_init_idc 1/2 pairs at the range
+        // boundaries (§9.3.1.1 idc 1/2 columns),
+        // including the idc 1 (0, 0) entries at
+        // ctx 179/193.
+        for (idc, pairs) in [
+            (
+                1,
+                [
+                    (11, (22, 25)),
+                    (14, (-2, 9)),
+                    (23, (10, 54)),
+                    (40, (-2, 69)),
+                    (53, (-5, 95)),
+                    (54, (-1, 66)),
+                    (59, (0, 61)),
+                    (73, (-39, 127)),
+                    (84, (-36, 127)),
+                    (85, (0, 80)),
+                    (104, (-9, 88)),
+                    (105, (-13, 103)),
+                    (165, (0, 89)),
+                    (166, (4, 45)),
+                    (179, (0, 0)),
+                    (193, (0, 0)),
+                    (226, (-10, 116)),
+                    (227, (-23, 112)),
+                    (275, (-4, 78)),
+                    (399, (25, 32)),
+                    (401, (21, 54)),
+                    (402, (-5, 85)),
+                    (435, (-7, 82)),
+                ],
+            ),
+            (
+                2,
+                [
+                    (11, (29, 16)),
+                    (14, (-10, 51)),
+                    (23, (14, 57)),
+                    (40, (-11, 89)),
+                    (53, (-1, 101)),
+                    (54, (3, 55)),
+                    (59, (1, 60)),
+                    (73, (-36, 127)),
+                    (84, (-37, 127)),
+                    (85, (11, 80)),
+                    (104, (-13, 98)),
+                    (105, (-4, 86)),
+                    (165, (-22, 127)),
+                    (166, (4, 39)),
+                    (179, (2, 58)),
+                    (193, (20, 33)),
+                    (226, (-24, 127)),
+                    (227, (-24, 115)),
+                    (275, (-10, 87)),
+                    (399, (21, 33)),
+                    (401, (17, 61)),
+                    (402, (-3, 78)),
+                    (435, (-10, 79)),
+                ],
+            ),
+        ] {
+            for (ctx, pair) in pairs {
+                assert_eq!(
+                    cabac_init_pair_p(ctx, idc),
+                    Some(pair),
+                    "idc {idc} ctx {ctx}"
+                );
+            }
+        }
+        // The idc 1/2 tables cover exactly the idc 0
+        // ranges (273 contexts), contexts 60..=69 are
+        // idc-independent, and field/B contexts stay
+        // absent for every idc.
+        let ranges = [
+            (11, 23),
+            (40, 59),
+            (73, 104),
+            (105, 135),
+            (136, 165),
+            (166, 196),
+            (197, 226),
+            (227, 251),
+            (252, 275),
+            (399, 435),
+        ];
+        let mut total = 0;
+        for (lo, hi) in ranges {
+            for ctx in lo..=hi {
+                total += 1;
+                for idc in 0..=2 {
+                    assert!(cabac_init_pair_p(ctx, idc).is_some(), "idc {idc} ctx {ctx}");
+                }
+            }
+        }
+        assert_eq!(total, 273);
+        for ctx in 60..=69 {
+            assert_eq!(cabac_init_pair_p(ctx, 1), cabac_init_pair_p(ctx, 0));
+            assert_eq!(cabac_init_pair_p(ctx, 2), cabac_init_pair_p(ctx, 0));
+        }
+        for ctx in [3, 24, 70, 276, 277, 436] {
+            for idc in 0..=2 {
+                assert_eq!(cabac_init_pair_p(ctx, idc), None, "idc {idc} ctx {ctx}");
+            }
+        }
+        // Selection actually differs by idc where the
+        // tables differ.
+        assert_ne!(cabac_init_pair_p(11, 1), cabac_init_pair_p(11, 2));
+        assert_ne!(cabac_init_pair_p(11, 1), cabac_init_pair_p(11, 0));
+        // The §9.3.1.1 formula at the fixture slice QP,
+        // including the idc 1 (0, 0) contexts, which
+        // initialise to preCtxState 1 at every QP.
+        assert_eq!(cabac_context_init_p(11, 28, 1), Some((0, 0)));
+        assert_eq!(cabac_context_init_p(11, 28, 2), Some((2, 1)));
+        assert_eq!(cabac_context_init_p(14, 28, 1), Some((58, 0)));
+        assert_eq!(cabac_context_init_p(14, 28, 2), Some((30, 0)));
+        assert_eq!(cabac_context_init_p(73, 28, 1), Some((5, 0)));
+        assert_eq!(cabac_context_init_p(73, 28, 2), Some((0, 1)));
+        for qp in [0, 28, 51] {
+            assert_eq!(cabac_context_init_p(179, qp, 1), Some((62, 0)));
+            assert_eq!(cabac_context_init_p(193, qp, 1), Some((62, 0)));
+        }
+    }
+
+    #[test]
+    fn cabac_p_slice_idc12_exact_consumption() {
+        // The synthetic cabac_init_idc 1/2 fixture (see
+        // the fixture note): both P slices parse exactly
+        // to their final end_of_slice_flag terminate bin
+        // under the idc 1/2 context initialisation, with
+        // the designed macroblock layer recovered.
+        let (sps, pps, samples) = fixture_params(HIGH_CABAC_P_IDC12_MP4);
+        assert_eq!(samples.len(), 3);
+        // (cabac_init_idc, num_ref, end_bit, nal_len)
+        let expect = [(1, 1, 640, 82), (2, 2, 634, 81)];
+        for (i, &(idc, num_ref, end_bit, nal_len)) in expect.iter().enumerate() {
+            let sample = &samples[i + 1];
+            let slice = parse_cabac_p_slice(
+                &sample[0],
+                std::slice::from_ref(&sps),
+                std::slice::from_ref(&pps),
+            )
+            .unwrap();
+            assert_eq!(slice.header.slice_type, SliceType::P);
+            assert_eq!(slice.header.cabac_init_idc, Some(idc));
+            assert_eq!(slice.header.slice_qp, 28);
+            assert_eq!(slice.header.num_ref_idx_l0_active, num_ref);
+            assert_eq!(slice.macroblocks.len(), 48);
+            assert_eq!(slice.skipped_macroblocks(), 38);
+            assert_eq!(slice.nonzero_coeffs(), 32);
+            assert_eq!(slice.end_bit, end_bit);
+            assert_eq!(sample[0].len(), nal_len);
+            let mb = |addr: usize| &slice.macroblocks[addr];
+            assert_eq!(mb(0).kind, MacroblockKind::Inter(InterMbKind::L0_16x16));
+            assert_eq!(mb(2).kind, MacroblockKind::Inter(InterMbKind::L0_16x8));
+            assert_eq!(mb(2).coded_block_pattern, 1);
+            assert_eq!(mb(3).kind, MacroblockKind::Inter(InterMbKind::L0_8x16));
+            assert_eq!(mb(3).coded_block_pattern, 32, "chroma CBP 2");
+            assert_eq!(mb(4).kind, MacroblockKind::Inter(InterMbKind::L0_8x8));
+            let subs: Vec<Option<u32>> = mb(4).partitions.iter().map(|p| p.sub_mb_type).collect();
+            assert_eq!(subs, vec![Some(0), Some(1), Some(2), Some(3)]);
+            assert_eq!(mb(4).partitions[0].mvd_l0, vec![(12, -9)]);
+            assert_eq!(
+                mb(4).partitions[3].mvd_l0,
+                vec![(1, 1), (0, 0), (0, 0), (-20, 17)]
+            );
+            assert_eq!(mb(5).kind, MacroblockKind::Inter(InterMbKind::L0_16x16));
+            assert!(mb(5).transform_size_8x8);
+            assert_eq!(mb(5).coded_block_pattern, 31);
+            assert_eq!(mb(6).kind, MacroblockKind::Intra(IntraMbKind::NxN));
+            assert_eq!(mb(6).mb_type, Some(5));
+            assert_eq!(mb(6).coded_block_pattern, 8);
+            assert_eq!(
+                mb(7).kind,
+                MacroblockKind::Intra(IntraMbKind::SixteenBySixteen(2))
+            );
+            assert_eq!(mb(7).mb_type, Some(28));
+            assert_eq!(mb(7).coded_block_pattern, 47);
+            // ref_idx_l0 syntax only in the two-reference
+            // idc 2 slice, where macroblock 8 uses ref 1.
+            assert_eq!(mb(8).partitions[0].ref_idx_l0, u32::from(idc == 2));
+            // The mb_qp_delta +2 / -2 pair.
+            assert_eq!((mb(16).qp_delta, mb(16).qp), (2, 30));
+            assert_eq!((mb(17).qp_delta, mb(17).qp), (-2, 28));
+            for (addr, m) in slice.macroblocks.iter().enumerate() {
+                assert_eq!(m.addr, addr as u32);
+                if addr != 16 {
+                    assert_eq!(m.qp, 28, "addr {addr}");
+                }
+            }
+        }
     }
 
     #[test]
