@@ -20,7 +20,8 @@
 //! the library, the video panel and `--probe`, and their
 //! embedded text-subtitle cues (`tx3g`/`text`/`wvtt`/`stpp`)
 //! extract from the sample tables into the same cue overlay;
-//! AAC/ALAC and inter-frame video decoding stay named stubs.
+//! AAC/ALAC synthesis and inter-frame video decoding stay
+//! named stubs (ALAC frames index from the sample tables).
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".

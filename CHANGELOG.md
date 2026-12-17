@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Media ALAC probe + frame index, 2026-12-16)
+- **Media**: ALAC-in-MP4/M4A magic cookie fully parsed
+  (`ALACSpecificConfig` frame length/bit depth/Rice
+  parameters/channels/max frame bytes/average bitrate/
+  sample rate, optional `chan` channel-layout section or
+  sibling atom, legacy `frma` wrapping) and surfaced on
+  the probe track; sample tables expand into a per-frame
+  index (offset/size/chunk, `stts` durations, exact coded
+  sample count, sample/second seek cues, truncated and
+  table/config-mismatch reporting). Audio-only ALAC opens
+  indexed-only (`decodable()` false, honest synthesis-gap
+  error, no fake PCM), like ADTS AAC. Synthesis (Rice/
+  Golomb, LPC, matrixing), edit-list/gapless trimming and
+  fragmented-MP4 ALAC indexing remain named limits. No
+  new dependencies.
+
 ### Added / Fixed (core-suite integration round 2, 2026-12-16)
 - Merged 15 core-suite branches into main: Backup empty-dir
   records + job-list paging; Browser regex named groups /

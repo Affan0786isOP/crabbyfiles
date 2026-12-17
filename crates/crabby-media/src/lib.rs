@@ -34,7 +34,11 @@
 //!   (exact duration/bitrate/seek cues, AudioSpecificConfig
 //!   incl. SBR/PS and GA flags) but not synthesized yet —
 //!   Huffman/IMDCT/filterbank are the named missing stage,
-//!   so AAC/ALAC stay indexed-only like Opus.
+//!   so AAC stays indexed-only like Opus. ALAC-in-MP4/M4A
+//!   ([`alac`] + [`mp4::index_alac_frames`]) likewise parses
+//!   the full magic cookie and indexes frames from the
+//!   sample tables (exact coded samples/seek cues) with
+//!   synthesis named as missing.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -66,6 +70,7 @@
 
 pub mod aac;
 pub mod agent;
+pub mod alac;
 pub mod analysis;
 pub(crate) mod cea608;
 pub(crate) mod cea708;
@@ -99,6 +104,7 @@ pub use aac::{
     AdtsFrameEntry, AdtsHeader, AdtsIndex, AudioSpecificConfig, GaSpecificConfig, AAC_SAMPLE_RATES,
 };
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use alac::{AlacConfig, AlacDecoder};
 pub use analysis::{
     dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
     synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
@@ -119,10 +125,10 @@ pub use matroska::{
 pub use mp4::{
     codec_label as mp4_codec_label,
     embedded_subtitle_codec_supported as mp4_embedded_subtitle_codec_supported,
-    extract_subtitle_cues as extract_mp4_subtitle_cues, looks_like_isobmff, parse_mp4,
-    probe_mp4_path, EsdsInfo, Mp4Chapter, Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata,
-    Mp4SkippedSubtitleTrack, Mp4SubtitleCue, Mp4SubtitleCues, Mp4SubtitleExtraction, Mp4Track,
-    TrackKind as Mp4TrackKind,
+    extract_subtitle_cues as extract_mp4_subtitle_cues, index_alac_frames, looks_like_isobmff,
+    parse_mp4, probe_mp4_path, AlacCue, AlacFrameEntry, AlacFrameIndex, EsdsInfo, Mp4Chapter,
+    Mp4Cover, Mp4Error, Mp4Info, Mp4Metadata, Mp4SkippedSubtitleTrack, Mp4SubtitleCue,
+    Mp4SubtitleCues, Mp4SubtitleExtraction, Mp4Track, TrackKind as Mp4TrackKind,
 };
 pub use ogg::{
     demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,

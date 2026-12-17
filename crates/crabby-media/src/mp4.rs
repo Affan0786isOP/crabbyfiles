@@ -9,7 +9,8 @@
 //! entries (`avc1`/`hvc1` dimensions + `avcC`/`hvcC` profile,
 //! `mp4a` channels/sample-rate with the `esds` descriptor walk
 //! resolving the real AAC object type / rate / channel count,
-//! `alac`, `fLaC`, `Opus`, text/subtitle entries such as
+//! `alac` (full magic-cookie config, see [`crate::alac`]),
+//! `fLaC`, `Opus`, text/subtitle entries such as
 //! `tx3g`/`stpp`/`wvtt`), `udta/meta/ilst` iTunes-style
 //! metadata (title/artist/album/genre/date/track/disc/cover
 //! art and friends, plus `----` freeform atoms), Nero `chpl`
@@ -27,6 +28,11 @@
 //! [`crate::cea608`], and CEA-708 captions from `c708`
 //! tracks via [`crate::cea708`]); other entries (generic
 //! `sbtl`/`subt`, ...) are named skips, not silent gaps.
+//!
+//! [`index_alac_frames`] additionally expands an ALAC
+//! track's sample tables into a per-frame index (file
+//! offset/size/chunk, `stts` durations, exact coded-sample
+//! count, seek cues) without touching frame payloads.
 //!
 //! What is not: no enclosed audio/video codec is decoded
 //! here. AAC/ALAC (and H.264/HEVC video) stay honest stubs
@@ -78,6 +84,11 @@ const MAX_SUBTITLE_SAMPLES: u64 = 1_000_000;
 const MAX_SUBTITLE_CHUNKS: u64 = 1_000_000;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRACTION_WARNINGS: usize = 32;
+/// Caps for the ALAC frame index ([`index_alac_frames`]):
+/// at 4096 samples/frame and 44.1 kHz, two million frames
+/// is roughly 52 hours of audio.
+const MAX_ALAC_SAMPLES: u64 = 2_000_000;
+const MAX_ALAC_CHUNKS: u64 = 2_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mp4Error {
@@ -273,6 +284,8 @@ pub struct Mp4Track {
     pub video: Option<VideoTrackInfo>,
     pub audio: Option<AudioTrackInfo>,
     pub esds: Option<EsdsInfo>,
+    /// Full ALAC magic-cookie config, for `alac` entries.
+    pub alac: Option<crate::alac::AlacConfig>,
     pub max_bitrate: Option<u32>,
     pub avg_bitrate: Option<u32>,
     /// Sample-table summary (probe level; samples themselves
@@ -358,6 +371,9 @@ impl Mp4Track {
         }
         if let Some(profile) = &self.codec_profile {
             out.push_str(&format!(", {profile}"));
+        }
+        if let Some(alac) = &self.alac {
+            out.push_str(&format!(", {}", alac.describe()));
         }
         if let Some(bps) = self.bitrate_bps() {
             if bps >= 1_000_000.0 {
@@ -1263,6 +1279,7 @@ fn blank_track() -> Mp4Track {
         video: None,
         audio: None,
         esds: None,
+        alac: None,
         max_bitrate: None,
         avg_bitrate: None,
         sample_count: 0,
@@ -1844,7 +1861,13 @@ fn parse_audio_entry(
         _ => {}
     }
     let children = &body[children_at.min(body.len())..];
-    parse_audio_children(children, track, &mut audio, warnings)?;
+    let mut chan_layout: Option<u32> = None;
+    parse_audio_children(children, track, &mut audio, &mut chan_layout, warnings)?;
+    if let (Some(config), Some(tag)) = (&mut track.alac, chan_layout) {
+        if config.channel_layout_tag.is_none() {
+            config.channel_layout_tag = Some(tag);
+        }
+    }
     // esds/alac/dOps resolution wins over entry placeholders.
     if let Some(esds) = &track.esds {
         if let Some(rate) = esds.sampling_frequency.filter(|r| *r > 0) {
@@ -1868,6 +1891,7 @@ fn parse_audio_children(
     children: &[u8],
     track: &mut Mp4Track,
     audio: &mut AudioTrackInfo,
+    chan_layout: &mut Option<u32>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     for_each_child(children, "audio sample entry", &mut |typ, child| {
@@ -1876,19 +1900,35 @@ fn parse_audio_children(
                 track.esds = Some(parse_esds(child)?);
             }
             b"alac" => {
-                // ALACSpecificConfig after the full-box header.
-                need(child, 28, "alac")?;
-                audio.sample_size_bits = child[9] as u16;
-                if child[13] > 0 {
-                    audio.channels = child[13] as u16;
+                // Magic cookie: version/flags word, then the
+                // 24-byte ALACSpecificConfig and an optional
+                // chan section (see crate::alac). The config
+                // wins over the sample-entry placeholders.
+                let version = full_box_version(child, "alac")?;
+                if version != 0 {
+                    return invalid(format!("alac: unsupported version {version}"));
                 }
-                let rate = be32(child, 24).unwrap_or(0);
-                if rate > 0 {
-                    audio.sample_rate = rate;
+                let config = crate::alac::AlacConfig::parse_magic_cookie(child)
+                    .map_err(Mp4Error::Invalid)?;
+                audio.sample_size_bits = config.bit_depth as u16;
+                audio.channels = config.channels as u16;
+                audio.sample_rate = config.sample_rate;
+                if config.avg_bit_rate > 0 {
+                    track.avg_bitrate = Some(config.avg_bit_rate);
                 }
-                let avg = be32(child, 20).unwrap_or(0);
-                if avg > 0 {
-                    track.avg_bitrate = Some(avg);
+                track.alac = Some(config);
+            }
+            b"chan" => {
+                // QuickTime channel-layout atom beside the
+                // config: version/flags, layout tag, then
+                // reserved/bitmap/description data we do not
+                // need beyond the tag. Kept aside and merged
+                // into the ALAC config by the caller (a chan
+                // atom on a non-ALAC entry is not an ALAC
+                // config).
+                need(child, 8, "chan")?;
+                if chan_layout.is_none() {
+                    *chan_layout = be32(child, 4);
                 }
             }
             b"dOps" => {
@@ -1919,7 +1959,7 @@ fn parse_audio_children(
             b"btrt" => parse_btrt(child, track)?,
             b"wave" => {
                 // QuickTime wrapper around the real config boxes.
-                parse_audio_children(child, track, audio, warnings)?;
+                parse_audio_children(child, track, audio, chan_layout, warnings)?;
             }
             _ => {}
         }
@@ -2482,6 +2522,372 @@ fn parse_chpl(body: &[u8], info: &mut Mp4Info) -> Result<()> {
 }
 
 // ------------------------------------------------------------------
+// ALAC frame index (sample-table walk, no payload decode)
+// ------------------------------------------------------------------
+
+/// One indexed ALAC frame (one MP4 sample) from the sample
+/// tables. Payload bytes are located, never interpreted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlacFrameEntry {
+    /// Frame number in decode order, from 0.
+    pub index: usize,
+    /// Absolute file offset of the frame's first byte
+    /// (`stco`/`co64` chunk offset plus preceding frames in
+    /// the chunk).
+    pub offset: u64,
+    /// Coded size in bytes (`stsz`/`stz2`).
+    pub size: u32,
+    /// 1-based chunk the frame sits in.
+    pub chunk: u32,
+    /// Decode time in media timescale units (`stts` sum).
+    pub decode_ticks: u64,
+    /// Frame duration in media timescale units (`stts`
+    /// delta; a full ALAC frame at timescale == sample rate
+    /// is the config's `frame_length`).
+    pub duration_ticks: u32,
+    /// First coded sample of this frame, per channel:
+    /// `decode_ticks` scaled by sample rate / timescale
+    /// (exact when the two are equal, the usual ALAC mux).
+    pub start_sample: u64,
+    /// Coded samples in this frame, per channel (the final
+    /// frame of a stream usually holds fewer than
+    /// `frame_length`).
+    pub duration_samples: u64,
+    /// Presentation time of `start_sample` in seconds, in
+    /// media time (the edit list is not applied; see
+    /// [`index_alac_frames`]).
+    pub start_secs: f64,
+}
+
+impl AlacFrameEntry {
+    pub fn end_sample(&self) -> u64 {
+        self.start_sample + self.duration_samples
+    }
+    /// Byte range of the coded frame in the file.
+    pub fn byte_range(&self) -> std::ops::Range<u64> {
+        self.offset..self.offset + self.size as u64
+    }
+}
+
+/// A seek landing point: decoding (in a future synthesis
+/// stage) would start at this frame to reach
+/// `sample`/`secs`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlacCue {
+    pub frame_index: usize,
+    pub byte_offset: u64,
+    pub sample: u64,
+    pub secs: f64,
+}
+
+/// Whole-track ALAC frame index: exact coded-sample
+/// accounting and a frame-accurate seek map, without PCM
+/// synthesis. Built by [`index_alac_frames`].
+#[derive(Clone, Debug)]
+pub struct AlacFrameIndex {
+    config: crate::alac::AlacConfig,
+    track_id: u32,
+    timescale: u32,
+    frames: Vec<AlacFrameEntry>,
+    total_samples: u64,
+    total_bytes: u64,
+    duration_secs: f64,
+    /// Some frame bytes lie past the end of the buffer
+    /// (truncated file or head window). The index still
+    /// lists every frame the tables declare.
+    pub truncated: bool,
+    /// Frames whose bytes lie past the buffer.
+    pub frames_past_buffer: usize,
+    /// Non-fatal table/config inconsistencies (a frame
+    /// longer than the config's frame length, a frame
+    /// larger than the declared maximum, a zero-size
+    /// frame, fragment samples not indexed), capped.
+    pub warnings: Vec<String>,
+}
+
+impl AlacFrameIndex {
+    pub fn config(&self) -> &crate::alac::AlacConfig {
+        &self.config
+    }
+    /// MP4 track id (`tkhd`) of the indexed ALAC track.
+    pub fn track_id(&self) -> u32 {
+        self.track_id
+    }
+    /// Media timescale the `stts` deltas are stated in.
+    pub fn timescale(&self) -> u32 {
+        self.timescale
+    }
+    pub fn frames(&self) -> &[AlacFrameEntry] {
+        &self.frames
+    }
+    /// Exact coded samples per channel, summed from the
+    /// `stts` deltas. Encoder priming/padding and edit-list
+    /// trimming are not subtracted, so this is the coded
+    /// count, not a gapless-trimmed count.
+    pub fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+    /// Sum of coded frame sizes in bytes.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_secs
+    }
+    /// Average coded bitrate implied by the tables.
+    pub fn average_bitrate_bps(&self) -> u32 {
+        if self.duration_secs <= 0.0 {
+            return 0;
+        }
+        (self.total_bytes as f64 * 8.0 / self.duration_secs) as u32
+    }
+
+    /// Cue for the frame containing `sample` (clamped to
+    /// the last frame past the end; frame 0 for an empty
+    /// index is not produced — an empty index cues sample 0
+    /// at offset 0 with `frame_index` 0).
+    pub fn cue_for_sample(&self, sample: u64) -> AlacCue {
+        if self.frames.is_empty() {
+            return AlacCue {
+                frame_index: 0,
+                byte_offset: 0,
+                sample: 0,
+                secs: 0.0,
+            };
+        }
+        let idx = match self
+            .frames
+            .binary_search_by(|f| f.start_sample.cmp(&sample))
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let frame = self.frames[idx];
+        AlacCue {
+            frame_index: idx,
+            byte_offset: frame.offset,
+            sample: frame.start_sample,
+            secs: frame.start_secs,
+        }
+    }
+
+    /// Cue for the frame containing time `secs` (clamped).
+    pub fn cue_for_secs(&self, secs: f64) -> AlacCue {
+        if !secs.is_finite() || secs <= 0.0 {
+            return self.cue_for_sample(0);
+        }
+        let idx = match self.frames.binary_search_by(|f| {
+            f.start_secs
+                .partial_cmp(&secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let frame = self.frames[idx];
+        AlacCue {
+            frame_index: idx,
+            byte_offset: frame.offset,
+            sample: frame.start_sample,
+            secs: frame.start_secs,
+        }
+    }
+
+    /// Seek cues at roughly `every_secs` intervals, starting
+    /// with the first frame. Empty when `every_secs` is not
+    /// positive and finite, or the index is empty.
+    pub fn cues_every(&self, every_secs: f64) -> Vec<AlacCue> {
+        if !every_secs.is_finite() || every_secs <= 0.0 || self.frames.is_empty() {
+            return Vec::new();
+        }
+        let mut cues = vec![self.cue_for_sample(0)];
+        let mut next = every_secs;
+        for (i, frame) in self.frames.iter().enumerate().skip(1) {
+            if frame.start_secs >= next {
+                cues.push(AlacCue {
+                    frame_index: i,
+                    byte_offset: frame.offset,
+                    sample: frame.start_sample,
+                    secs: frame.start_secs,
+                });
+                while next <= frame.start_secs {
+                    next += every_secs;
+                }
+            }
+        }
+        cues
+    }
+}
+
+/// Index the first ALAC track's frames from its sample
+/// tables (`stts` durations, `stsz`/`stz2` sizes, `stsc`
+/// chunk mapping, `stco`/`co64` chunk offsets) in an
+/// MP4/M4A/MOV buffer, without decoding any frame payload.
+///
+/// Track metadata and the magic-cookie config come from
+/// [`parse_mp4`], so the same defensive box validation
+/// applies. Structurally corrupt tables (count mismatches
+/// between `stts`/`stsz`/`stsc`, a missing or duplicated
+/// table, a bad `stsc` run, samples referencing a non-ALAC
+/// sample description) are refused with an error naming
+/// the box. Frames whose bytes lie past the buffer are
+/// still indexed and flagged `truncated`, so a head window
+/// yields the full seek map. Table/config inconsistencies
+/// that do not break the layout (frame longer than the
+/// config's `frame_length`, frame larger than the declared
+/// `max_frame_bytes`, zero-size frame) are warnings.
+///
+/// Limits: times are media time — the edit list and
+/// gapless priming/padding (`iTunSMPB`) are not applied,
+/// so `total_samples` is the coded count. Fragmented-MP4
+/// (`moof`) ALAC samples are not indexed: a fragmented
+/// file with an empty sample table is `Unsupported`, and
+/// a hybrid file indexes its table frames with a warning
+/// that fragment frames are missing.
+pub fn index_alac_frames(data: &[u8]) -> Result<AlacFrameIndex> {
+    let info = parse_mp4(data)?;
+    let (track_index, track) = info
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.sample_entry == "alac")
+        .ok_or_else(|| {
+            Mp4Error::Unsupported(format!(
+                "no ALAC track in this {} file",
+                info.container_label()
+            ))
+        })?;
+    let config = track.alac.ok_or_else(|| {
+        Mp4Error::Invalid(format!(
+            "alac: track {} has an alac sample entry but no alac config box",
+            track.id
+        ))
+    })?;
+    if track.timescale == 0 {
+        return invalid(format!(
+            "mdhd: ALAC track {} timescale is zero; frame times cannot be computed",
+            track.id
+        ));
+    }
+    let trak_bodies = locate_trak_bodies(data)?;
+    if trak_bodies.len() != info.tracks.len() {
+        return invalid(format!(
+            "moov: {} trak boxes but probe reported {} tracks",
+            trak_bodies.len(),
+            info.tracks.len()
+        ));
+    }
+    let tables = parse_sample_tables(trak_bodies[track_index], "ALAC", MAX_ALAC_SAMPLES)?;
+    if tables.entries.is_empty() {
+        return invalid(format!(
+            "stsd: ALAC track {} declares no sample entries",
+            track.id
+        ));
+    }
+    let (layout, _decode_end) = layout_table_samples(track, &tables, "ALAC", MAX_ALAC_CHUNKS)?;
+    if layout.is_empty() && info.fragmented {
+        return Err(Mp4Error::Unsupported(
+            "fragmented MP4 ALAC samples (moof) are not indexed yet".to_string(),
+        ));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    if info.fragmented {
+        push_warning(
+            &mut warnings,
+            "fragmented file: moof ALAC frames are not indexed; \
+             only sample-table frames are listed"
+                .to_string(),
+        );
+    }
+    // Ticks -> coded samples, exact when timescale equals
+    // the sample rate (the usual ALAC mux); otherwise
+    // scaled with end-minus-start durations so rounding
+    // does not drift across frames.
+    let scale = |ticks: u64| -> u64 {
+        ((ticks as u128 * config.sample_rate as u128) / track.timescale as u128) as u64
+    };
+    let mut frames: Vec<AlacFrameEntry> = Vec::with_capacity(layout.len());
+    let mut total_bytes: u64 = 0;
+    let mut frames_past_buffer = 0usize;
+    for (index, placed) in layout.iter().enumerate() {
+        let entry = &tables.entries[(placed.description - 1) as usize];
+        if entry != "alac" {
+            return invalid(format!(
+                "stsc: ALAC track {} frame {index} references '{entry}' sample \
+                 description, not 'alac'",
+                track.id
+            ));
+        }
+        let decode_ticks = placed.decode_ticks.max(0) as u64;
+        let start_sample = scale(decode_ticks);
+        let duration_samples = scale(decode_ticks + placed.delta_ticks as u64) - start_sample;
+        if duration_samples > config.frame_length as u64 {
+            push_warning(
+                &mut warnings,
+                format!(
+                    "alac: frame {index} holds {duration_samples} samples, \
+                     more than the config frame length {}",
+                    config.frame_length
+                ),
+            );
+        }
+        if config.max_frame_bytes > 0 && placed.size > config.max_frame_bytes {
+            push_warning(
+                &mut warnings,
+                format!(
+                    "alac: frame {index} is {} bytes, more than the declared \
+                     maximum frame size {}",
+                    placed.size, config.max_frame_bytes
+                ),
+            );
+        }
+        if placed.size == 0 {
+            push_warning(
+                &mut warnings,
+                format!("alac: frame {index} has zero coded size"),
+            );
+        }
+        if placed
+            .offset
+            .checked_add(placed.size as u64)
+            .is_none_or(|end| end > data.len() as u64)
+        {
+            frames_past_buffer += 1;
+        }
+        total_bytes += placed.size as u64;
+        frames.push(AlacFrameEntry {
+            index,
+            offset: placed.offset,
+            size: placed.size,
+            chunk: placed.chunk,
+            decode_ticks,
+            duration_ticks: placed.delta_ticks,
+            start_sample,
+            duration_samples,
+            start_secs: decode_ticks as f64 / track.timescale as f64,
+        });
+    }
+    let total_ticks = frames
+        .last()
+        .map(|f| f.decode_ticks + f.duration_ticks as u64)
+        .unwrap_or(0);
+    Ok(AlacFrameIndex {
+        config,
+        track_id: track.id,
+        timescale: track.timescale,
+        total_samples: scale(total_ticks),
+        total_bytes,
+        duration_secs: total_ticks as f64 / track.timescale as f64,
+        truncated: frames_past_buffer > 0,
+        frames_past_buffer,
+        warnings,
+        frames,
+    })
+}
+
+// ------------------------------------------------------------------
 // Embedded subtitle cue extraction (sample-table walk)
 // ------------------------------------------------------------------
 
@@ -2741,7 +3147,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
             );
             continue;
         }
-        let tables = parse_sample_tables(trak_body, track.id)?;
+        let tables = parse_sample_tables(trak_body, "subtitle", MAX_SUBTITLE_SAMPLES)?;
         if tables.entries.is_empty() {
             return invalid(format!(
                 "stsd: subtitle track {} declares no sample entries",
@@ -2834,7 +3240,8 @@ struct EditSegment {
     rate: f64,
 }
 
-/// The raw sample tables of one subtitle track.
+/// The raw sample tables of one track (subtitle extraction
+/// and the ALAC frame index share this walk).
 #[derive(Default)]
 struct SampleTables {
     /// `stsd` entry types in order (index 0 = description 1).
@@ -2853,9 +3260,9 @@ struct SampleTables {
     edits: Vec<EditSegment>,
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, ctx: &str) -> Result<()> {
+fn set_once<T>(slot: &mut Option<T>, value: T, ctx: &str, kind: &str) -> Result<()> {
     if slot.is_some() {
-        return invalid(format!("{ctx}: duplicate box in subtitle track"));
+        return invalid(format!("{ctx}: duplicate box in {kind} track"));
     }
     *slot = Some(value);
     Ok(())
@@ -2884,7 +3291,9 @@ fn counted_u32s(body: &[u8], per_entry: usize, ctx: &str) -> Result<Vec<Vec<u32>
     Ok(out)
 }
 
-fn parse_sample_tables(trak_body: &[u8], track_id: u32) -> Result<SampleTables> {
+/// `kind` names the track in error messages ("subtitle",
+/// "ALAC"); `max_samples` caps the size-table expansion.
+fn parse_sample_tables(trak_body: &[u8], kind: &str, max_samples: u64) -> Result<SampleTables> {
     let mut tables = SampleTables::default();
     let mut saw_elst = false;
     for_each_child(trak_body, "trak", &mut |typ, child| {
@@ -2893,7 +3302,7 @@ fn parse_sample_tables(trak_body: &[u8], track_id: u32) -> Result<SampleTables> 
                 for_each_child(child, "edts", &mut |typ, child| {
                     if typ == b"elst" {
                         if saw_elst {
-                            return invalid("elst: duplicate box in subtitle track");
+                            return invalid(format!("elst: duplicate box in {kind} track"));
                         }
                         saw_elst = true;
                         tables.edits = parse_elst_full(child)?;
@@ -2906,7 +3315,7 @@ fn parse_sample_tables(trak_body: &[u8], track_id: u32) -> Result<SampleTables> 
                     if typ == b"minf" {
                         for_each_child(child, "minf", &mut |typ, child| {
                             if typ == b"stbl" {
-                                parse_stbl_tables(child, &mut tables)?;
+                                parse_stbl_tables(child, &mut tables, kind, max_samples)?;
                             }
                             Ok(())
                         })?;
@@ -2918,7 +3327,6 @@ fn parse_sample_tables(trak_body: &[u8], track_id: u32) -> Result<SampleTables> 
         }
         Ok(())
     })?;
-    let _ = track_id;
     Ok(tables)
 }
 
@@ -2964,12 +3372,17 @@ fn parse_elst_full(body: &[u8]) -> Result<Vec<EditSegment>> {
     Ok(edits)
 }
 
-fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
+fn parse_stbl_tables(
+    body: &[u8],
+    tables: &mut SampleTables,
+    kind: &str,
+    max_samples: u64,
+) -> Result<()> {
     for_each_child(body, "stbl", &mut |typ, child| {
         match typ {
             b"stsd" => {
                 if tables.saw_stsd {
-                    return invalid("stsd: duplicate box in subtitle track");
+                    return invalid(format!("stsd: duplicate box in {kind} track"));
                 }
                 tables.saw_stsd = true;
                 table_version(child, "stsd", &[0])?;
@@ -2998,7 +3411,7 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                     .into_iter()
                     .map(|e| (e[0], e[1]))
                     .collect();
-                set_once(&mut tables.stts, runs, "stts")?;
+                set_once(&mut tables.stts, runs, "stts", kind)?;
             }
             b"ctts" => {
                 let version = table_version(child, "ctts", &[0, 1])?;
@@ -3013,7 +3426,7 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                         (e[0], offset)
                     })
                     .collect();
-                set_once(&mut tables.ctts, runs, "ctts")?;
+                set_once(&mut tables.ctts, runs, "ctts", kind)?;
             }
             b"stsc" => {
                 table_version(child, "stsc", &[0])?;
@@ -3021,7 +3434,7 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                     .into_iter()
                     .map(|e| (e[0], e[1], e[2]))
                     .collect();
-                set_once(&mut tables.stsc, runs, "stsc")?;
+                set_once(&mut tables.stsc, runs, "stsc", kind)?;
             }
             b"stco" => {
                 table_version(child, "stco", &[0])?;
@@ -3029,7 +3442,7 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                     .into_iter()
                     .map(|e| e[0] as u64)
                     .collect();
-                set_once(&mut tables.chunk_offsets, offsets, "stco/co64")?;
+                set_once(&mut tables.chunk_offsets, offsets, "stco/co64", kind)?;
             }
             b"co64" => {
                 table_version(child, "co64", &[0])?;
@@ -3037,16 +3450,16 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                 let offsets = (0..count)
                     .map(|i| be64(child, 8 + i * 8).unwrap_or(0))
                     .collect();
-                set_once(&mut tables.chunk_offsets, offsets, "stco/co64")?;
+                set_once(&mut tables.chunk_offsets, offsets, "stco/co64", kind)?;
             }
             b"stsz" => {
                 table_version(child, "stsz", &[0])?;
                 need(child, 12, "stsz")?;
                 let sample_size = be32(child, 4).unwrap_or(0);
                 let count = be32(child, 8).unwrap_or(0) as u64;
-                if count > MAX_SUBTITLE_SAMPLES {
+                if count > max_samples {
                     return invalid(format!(
-                        "stsz: {count} subtitle samples, cap is {MAX_SUBTITLE_SAMPLES}"
+                        "stsz: {count} {kind} samples, cap is {max_samples}"
                     ));
                 }
                 let sizes = if sample_size > 0 {
@@ -3063,16 +3476,16 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                         .map(|i| be32(child, 12 + i * 4).unwrap_or(0))
                         .collect()
                 };
-                set_once(&mut tables.sizes, sizes, "stsz/stz2")?;
+                set_once(&mut tables.sizes, sizes, "stsz/stz2", kind)?;
             }
             b"stz2" => {
                 table_version(child, "stz2", &[0])?;
                 need(child, 12, "stz2")?;
                 let field_size = child[7];
                 let count = be32(child, 8).unwrap_or(0) as u64;
-                if count > MAX_SUBTITLE_SAMPLES {
+                if count > max_samples {
                     return invalid(format!(
-                        "stz2: {count} subtitle samples, cap is {MAX_SUBTITLE_SAMPLES}"
+                        "stz2: {count} {kind} samples, cap is {max_samples}"
                     ));
                 }
                 let bytes_needed = match field_size {
@@ -3103,7 +3516,7 @@ fn parse_stbl_tables(body: &[u8], tables: &mut SampleTables) -> Result<()> {
                         _ => be16(packed, i * 2).unwrap_or(0) as u32,
                     })
                     .collect();
-                set_once(&mut tables.sizes, sizes, "stsz/stz2")?;
+                set_once(&mut tables.sizes, sizes, "stsz/stz2", kind)?;
             }
             _ => {}
         }
@@ -3201,17 +3614,37 @@ fn map_through_edits(
     Ok(out)
 }
 
-/// Locate a track's sample-table samples in the buffer.
-/// Returns the samples and the decode time (media ticks)
-/// the table ends at. Unsupported-entry, oversized and
-/// past-the-buffer samples are dropped here (counted in
-/// the extraction); zero-size samples are gaps.
-fn collect_table_samples<'a>(
-    data: &'a [u8],
+/// One sample-table sample laid out in the file: where its
+/// bytes sit, which chunk and sample description it belongs
+/// to, and its decode/composition timing in media ticks.
+struct SampleLayout {
+    offset: u64,
+    size: u32,
+    /// 1-based chunk number (`stco`/`co64` index + 1).
+    chunk: u32,
+    /// 1-based sample-description index (`stsc`).
+    description: u32,
+    decode_ticks: i64,
+    composition_ticks: i64,
+    delta_ticks: u32,
+}
+
+/// Lay out a track's sample-table samples: validate the
+/// tables against each other (`stts`/`ctts` runs cover the
+/// `stsz` count, `stsc` runs cover the chunks, descriptions
+/// exist) and compute each sample's file offset and timing.
+/// Returns the layout and the decode time (media ticks) the
+/// table ends at. A track with no size table and no samples
+/// (a fragmented file's init segment) lays out empty.
+/// Payload bytes are not read here; callers decide what a
+/// sample past the buffer means. `kind` names the track in
+/// error messages; `max_chunks` caps the chunk table.
+fn layout_table_samples(
     track: &Mp4Track,
     tables: &SampleTables,
-    extraction: &mut Mp4SubtitleExtraction,
-) -> Result<(Vec<RawSample<'a>>, i64)> {
+    kind: &str,
+    max_chunks: u64,
+) -> Result<(Vec<SampleLayout>, i64)> {
     let Some(sizes) = &tables.sizes else {
         // No size table: only honest when the track also
         // declares no samples (the fragmented case; its
@@ -3220,7 +3653,7 @@ fn collect_table_samples<'a>(
             return Ok((Vec::new(), 0));
         }
         return invalid(format!(
-            "stsz: subtitle track {} declares {} samples but has no stsz/stz2",
+            "stsz: {kind} track {} declares {} samples but has no stsz/stz2",
             track.id, track.sample_count
         ));
     };
@@ -3230,7 +3663,7 @@ fn collect_table_samples<'a>(
     }
     let stts = tables.stts.as_ref().ok_or_else(|| {
         Mp4Error::Invalid(format!(
-            "stts: subtitle track {} has {sample_count} samples but no stts",
+            "stts: {kind} track {} has {sample_count} samples but no stts",
             track.id
         ))
     })?;
@@ -3241,24 +3674,23 @@ fn collect_table_samples<'a>(
     };
     let stsc = tables.stsc.as_ref().ok_or_else(|| {
         Mp4Error::Invalid(format!(
-            "stsc: subtitle track {} has {sample_count} samples but no stsc",
+            "stsc: {kind} track {} has {sample_count} samples but no stsc",
             track.id
         ))
     })?;
     let chunk_offsets = tables.chunk_offsets.as_ref().ok_or_else(|| {
         Mp4Error::Invalid(format!(
-            "stco/co64: subtitle track {} has {sample_count} samples but no chunk offsets",
+            "stco/co64: {kind} track {} has {sample_count} samples but no chunk offsets",
             track.id
         ))
     })?;
-    if chunk_offsets.len() as u64 > MAX_SUBTITLE_CHUNKS {
+    if chunk_offsets.len() as u64 > max_chunks {
         return invalid(format!(
-            "stco/co64: {} chunks, cap is {MAX_SUBTITLE_CHUNKS}",
+            "stco/co64: {} chunks, cap is {max_chunks}",
             chunk_offsets.len()
         ));
     }
-    // Validate stsc runs and lay samples out chunk by chunk:
-    // (file offset, size, description index) per sample.
+    // Validate stsc runs and lay samples out chunk by chunk.
     if stsc.is_empty() {
         return invalid("stsc: no entries for a track with samples".to_string());
     }
@@ -3281,7 +3713,7 @@ fn collect_table_samples<'a>(
         }
     }
 
-    let mut layout: Vec<(u64, u32, u32)> = Vec::with_capacity(sample_count);
+    let mut placed: Vec<(u64, u32, u32, u32)> = Vec::with_capacity(sample_count);
     let mut sample_idx = 0usize;
     for (chunk_idx, chunk_offset) in chunk_offsets.iter().enumerate() {
         let chunk_no = chunk_idx as u32 + 1;
@@ -3325,7 +3757,7 @@ fn collect_table_samples<'a>(
         let mut offset = *chunk_offset;
         for _ in 0..in_chunk {
             let size = sizes[sample_idx];
-            layout.push((offset, size, description));
+            placed.push((offset, size, chunk_no, description));
             offset = offset.checked_add(size as u64).ok_or_else(|| {
                 Mp4Error::Invalid(format!(
                     "stco/co64: chunk {chunk_no} sample offsets overflow"
@@ -3339,23 +3771,55 @@ fn collect_table_samples<'a>(
             "stsc/stco: chunks hold {sample_idx} samples, stsz declares {sample_count}"
         ));
     }
-    let mut samples: Vec<RawSample> = Vec::new();
+    let mut layout: Vec<SampleLayout> = Vec::with_capacity(sample_count);
     let mut decode_time: i64 = 0;
-    for (i, &(offset, size, description)) in layout.iter().enumerate() {
+    for (i, &(offset, size, chunk, description)) in placed.iter().enumerate() {
         let delta = deltas[i];
-        let composition_time = decode_time.saturating_add(offsets[i]);
+        layout.push(SampleLayout {
+            offset,
+            size,
+            chunk,
+            description,
+            decode_ticks: decode_time,
+            composition_ticks: decode_time.saturating_add(offsets[i]),
+            delta_ticks: delta,
+        });
         decode_time = decode_time.saturating_add(delta as i64);
-        if size == 0 {
+    }
+    Ok((layout, decode_time))
+}
+
+/// Locate a track's sample-table subtitle samples in the
+/// buffer. Returns the samples and the decode time (media
+/// ticks) the table ends at. Unsupported-entry, oversized
+/// and past-the-buffer samples are dropped here (counted in
+/// the extraction); zero-size samples are gaps.
+fn collect_table_samples<'a>(
+    data: &'a [u8],
+    track: &Mp4Track,
+    tables: &SampleTables,
+    extraction: &mut Mp4SubtitleExtraction,
+) -> Result<(Vec<RawSample<'a>>, i64)> {
+    let (layout, decode_time) =
+        layout_table_samples(track, tables, "subtitle", MAX_SUBTITLE_CHUNKS)?;
+    let mut samples: Vec<RawSample> = Vec::new();
+    for placed in &layout {
+        if placed.size == 0 {
             continue; // gap sample
         }
-        let entry = &tables.entries[(description - 1) as usize];
-        if let Some(payload) =
-            locate_sample_payload(data, offset, size, entry, track.id, extraction)
-        {
+        let entry = &tables.entries[(placed.description - 1) as usize];
+        if let Some(payload) = locate_sample_payload(
+            data,
+            placed.offset,
+            placed.size,
+            entry,
+            track.id,
+            extraction,
+        ) {
             samples.push(RawSample {
                 entry: entry.clone(),
-                composition_ticks: composition_time,
-                delta_ticks: delta,
+                composition_ticks: placed.composition_ticks,
+                delta_ticks: placed.delta_ticks,
                 payload,
             });
         }
@@ -5177,6 +5641,53 @@ pub(crate) mod test_fixtures {
         bx(b"mp4a", &body)
     }
 
+    /// ALAC sample entry: placeholder entry fields (44.1 kHz)
+    /// plus the `alac` config box (24-bit stereo 48 kHz,
+    /// 4096 samples/frame, max frame 120 bytes, average
+    /// bitrate unknown), so config resolution is observable.
+    pub(crate) fn alac_entry() -> Vec<u8> {
+        let mut body = vec![0u8; 28];
+        body[16..18].copy_from_slice(&2u16.to_be_bytes()); // channels
+        body[18..20].copy_from_slice(&16u16.to_be_bytes()); // placeholder size
+        body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+        let config = crate::alac::test_fixtures::alac_config_bytes(4096, 24, 2, 120, 0, 48_000);
+        body.extend_from_slice(&full_bx(b"alac", 0, 0, &config));
+        bx(b"alac", &body)
+    }
+
+    /// M4A with one ALAC track: three frames (4096 + 4096 +
+    /// 1000 samples at 48 kHz) in two chunks (frames 0-1,
+    /// then frame 2), coded sizes 100/120/80 bytes. Frame
+    /// payloads are opaque filler: the index locates them
+    /// by the sample tables and never interprets them, and
+    /// no synthesis exists to validate them against.
+    pub fn sample_alac_m4a() -> Vec<u8> {
+        let payload = vec![0xA5u8; 300];
+        let build = |offset: u32| {
+            let mut ftyp_body = b"M4A ".to_vec();
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"M4A mp42isom");
+            let ftyp = bx(b"ftyp", &ftyp_body);
+            let audio_trak = trak(
+                tkhd(1, 192, 0, 0),
+                mdhd(48_000, 9192, "eng"),
+                hdlr(b"soun", "SoundHandler"),
+                vec![
+                    stsd(alac_entry()),
+                    stts(&[(2, 4096), (1, 1000)]),
+                    stsc_runs(&[(1, 2, 1), (2, 1, 1)]),
+                    stsz_list(&[100, 120, 80]),
+                    stco_list(&[offset, offset + 220]),
+                ],
+            );
+            let moov = bx(b"moov", &[mvhd(1000, 192), audio_trak].concat());
+            [ftyp, moov, bx(b"mdat", &payload)].concat()
+        };
+        let first = build(0);
+        let offset = (first.len() - payload.len()) as u32;
+        build(offset)
+    }
+
     pub(crate) fn avc1_entry(width: u16, height: u16) -> Vec<u8> {
         let mut body = vec![0u8; 78];
         body[24..26].copy_from_slice(&width.to_be_bytes());
@@ -5812,11 +6323,8 @@ mod tests {
         let mut alac_body = vec![0u8; 28];
         alac_body[16..18].copy_from_slice(&2u16.to_be_bytes());
         alac_body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
-        let mut config_body = vec![0u8; 24];
-        config_body[5] = 16; // bit depth
-        config_body[9] = 2; // channels
-        config_body[16..20].copy_from_slice(&900_000u32.to_be_bytes());
-        config_body[20..24].copy_from_slice(&48_000u32.to_be_bytes());
+        let config_body =
+            crate::alac::test_fixtures::alac_config_bytes(4096, 16, 2, 0, 900_000, 48_000);
         alac_body.extend_from_slice(&full_bx(b"alac", 0, 0, &config_body));
 
         let file = wrap_single_audio_track(bx(b"alac", &alac_body));
@@ -5825,7 +6333,17 @@ mod tests {
         assert_eq!(track.codec_label, "ALAC");
         let audio = track.audio.as_ref().unwrap();
         assert_eq!((audio.channels, audio.sample_rate), (2, 48_000));
+        assert_eq!(audio.sample_size_bits, 16);
         assert_eq!(track.avg_bitrate, Some(900_000));
+        let config = track.alac.as_ref().unwrap();
+        assert_eq!(config.frame_length, 4096);
+        assert_eq!((config.pb, config.mb, config.kb), (40, 10, 14));
+        assert_eq!(config.max_run, 255);
+        assert!(
+            track.describe().contains("16-bit, 4096 samples/frame"),
+            "{}",
+            track.describe()
+        );
 
         // HE-AAC (SBR): AOT 5, core 22050 Hz, extension
         // (output) 44100 Hz, stereo, core AOT 2.
@@ -5852,6 +6370,178 @@ mod tests {
         let esds = track.esds.as_ref().unwrap();
         assert_eq!(esds.audio_object_type, Some(5));
         assert_eq!(esds.core_audio_object_type, Some(2));
+    }
+
+    #[test]
+    fn alac_chan_sibling_and_bad_config() {
+        // Sibling chan atom (QuickTime style) merges its
+        // layout tag into the config, in either order.
+        let config = crate::alac::test_fixtures::alac_config_bytes(4096, 16, 6, 0, 0, 44_100);
+        let mut chan_body = vec![0u8; 4]; // version/flags
+        chan_body.extend_from_slice(&(((124u32) << 16) | 6).to_be_bytes());
+        chan_body.extend_from_slice(&[0; 8]); // reserved
+        for chan_first in [false, true] {
+            let mut body = vec![0u8; 28];
+            body[16..18].copy_from_slice(&6u16.to_be_bytes());
+            body[24..28].copy_from_slice(&(44100u32 << 16).to_be_bytes());
+            let alac_box = full_bx(b"alac", 0, 0, &config);
+            let chan_box = bx(b"chan", &chan_body);
+            if chan_first {
+                body.extend_from_slice(&chan_box);
+                body.extend_from_slice(&alac_box);
+            } else {
+                body.extend_from_slice(&alac_box);
+                body.extend_from_slice(&chan_box);
+            }
+            let info = parse_mp4(&wrap_single_audio_track(bx(b"alac", &body))).unwrap();
+            let config = info.tracks[0].alac.as_ref().unwrap();
+            assert_eq!(config.channel_layout_tag, Some((124 << 16) | 6));
+            assert_eq!(config.channel_layout_label(), Some("MPEG 5.1 D"));
+            assert!(
+                info.tracks[0].describe().contains("MPEG 5.1 D layout"),
+                "{}",
+                info.tracks[0].describe()
+            );
+        }
+        // A semantically invalid config refuses the probe
+        // with the alac reason, never a half-described track.
+        let mut bad = crate::alac::test_fixtures::alac_config_bytes(4096, 16, 2, 0, 0, 44_100);
+        bad[5] = 12; // bit depth
+        let mut body = vec![0u8; 28];
+        body.extend_from_slice(&full_bx(b"alac", 0, 0, &bad));
+        match parse_mp4(&wrap_single_audio_track(bx(b"alac", &body))) {
+            Err(Mp4Error::Invalid(m)) => assert!(m.contains("bit depth"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alac_frame_index_sizes_durations_and_seek_cues() {
+        let data = sample_alac_m4a();
+        let info = parse_mp4(&data).unwrap();
+        let track = info.first_audio_track().unwrap();
+        assert_eq!(track.codec_label, "ALAC");
+        let audio = track.audio.as_ref().unwrap();
+        assert_eq!((audio.channels, audio.sample_rate), (2, 48_000));
+        assert_eq!(audio.sample_size_bits, 24);
+        assert_eq!(track.sample_count, 3);
+        assert_eq!(track.total_sample_bytes, 300);
+        assert_eq!(track.chunk_count, 2);
+
+        let index = index_alac_frames(&data).unwrap();
+        assert_eq!(index.track_id(), 1);
+        assert_eq!(index.timescale(), 48_000);
+        assert_eq!(index.config().bit_depth, 24);
+        assert_eq!(index.total_samples(), 9192);
+        assert_eq!(index.total_bytes(), 300);
+        assert!((index.duration_secs() - 9192.0 / 48_000.0).abs() < 1e-12);
+        assert!(!index.truncated);
+        assert_eq!(index.frames_past_buffer, 0);
+        assert!(index.warnings.is_empty(), "{:?}", index.warnings);
+
+        let frames = index.frames();
+        assert_eq!(frames.len(), 3);
+        let mdat_payload = data.len() - 300;
+        assert_eq!(frames[0].offset as usize, mdat_payload);
+        assert_eq!(frames[1].offset as usize, mdat_payload + 100);
+        assert_eq!(frames[2].offset as usize, mdat_payload + 220);
+        assert_eq!(
+            frames.iter().map(|f| f.size).collect::<Vec<_>>(),
+            vec![100, 120, 80]
+        );
+        assert_eq!(
+            frames.iter().map(|f| f.chunk).collect::<Vec<_>>(),
+            vec![1, 1, 2]
+        );
+        assert_eq!(
+            frames.iter().map(|f| f.start_sample).collect::<Vec<_>>(),
+            vec![0, 4096, 8192]
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| f.duration_samples)
+                .collect::<Vec<_>>(),
+            vec![4096, 4096, 1000]
+        );
+        assert_eq!(frames[2].end_sample(), 9192);
+        assert_eq!(
+            frames[1].byte_range().end - frames[1].byte_range().start,
+            120
+        );
+
+        // Seek cues land on the containing frame.
+        assert_eq!(index.cue_for_sample(0).frame_index, 0);
+        let cue = index.cue_for_sample(4096 + 17);
+        assert_eq!(cue.frame_index, 1);
+        assert_eq!(cue.sample, 4096);
+        assert_eq!(cue.byte_offset, frames[1].offset);
+        assert_eq!(index.cue_for_sample(u64::MAX).frame_index, 2);
+        assert_eq!(index.cue_for_secs(0.1).frame_index, 1);
+        assert_eq!(index.cue_for_secs(-1.0).frame_index, 0);
+        let cues = index.cues_every(0.08);
+        assert_eq!(
+            cues.iter().map(|c| c.frame_index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(index.cues_every(0.0).is_empty());
+    }
+
+    #[test]
+    fn alac_frame_index_truncated_and_warnings() {
+        let data = sample_alac_m4a();
+        // Cut the payload: tables still index every frame,
+        // flagged truncated instead of silently dropped.
+        let cut = &data[..data.len() - 100];
+        let index = index_alac_frames(cut).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        assert!(index.truncated);
+        assert_eq!(index.frames_past_buffer, 2);
+
+        // No ALAC track: honest Unsupported, not an empty index.
+        match index_alac_frames(&sample_m4a()) {
+            Err(Mp4Error::Unsupported(m)) => assert!(m.contains("no ALAC track"), "{m}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alac_frame_index_table_config_mismatch_warns() {
+        // One frame longer than frame_length and larger than
+        // max_frame_bytes (120), plus a zero-size frame:
+        // layout still indexes, inconsistencies are warnings.
+        let payload = vec![0u8; 200];
+        let build = |offset: u32| {
+            let mut ftyp_body = b"M4A ".to_vec();
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"M4A ");
+            let trak = trak(
+                tkhd(1, 1000, 0, 0),
+                mdhd(48_000, 5096, "eng"),
+                hdlr(b"soun", "SoundHandler"),
+                vec![
+                    stsd(alac_entry()),
+                    stts(&[(1, 5000), (1, 96)]),
+                    stsc_runs(&[(1, 2, 1)]),
+                    stsz_list(&[200, 0]),
+                    co64_list(&[offset as u64]),
+                ],
+            );
+            let moov = bx(b"moov", &[mvhd(1000, 1000), trak].concat());
+            [bx(b"ftyp", &ftyp_body), moov, bx(b"mdat", &payload)].concat()
+        };
+        let first = build(0);
+        let offset = (first.len() - payload.len()) as u32;
+        let index = index_alac_frames(&build(offset)).unwrap();
+        assert_eq!(index.frames().len(), 2);
+        assert_eq!(index.total_samples(), 5096);
+        let warnings = index.warnings.join("\n");
+        assert!(
+            warnings.contains("more than the config frame length"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("maximum frame size"), "{warnings}");
+        assert!(warnings.contains("zero coded size"), "{warnings}");
     }
 
     #[test]
