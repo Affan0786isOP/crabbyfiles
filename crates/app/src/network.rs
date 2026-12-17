@@ -12,16 +12,20 @@
 //! Honest limits: operations run synchronously on the UI thread (a slow
 //! server will pause the window; core timeouts bound this), HTTP(S)
 //! listings are read-only autoindex parsing, and uploads/downloads
-//! are whole-file in memory. Folder paste-upload is FTP-only
-//! (recursive MKD + STOR with per-file errors); other protocols
-//! still refuse folders honestly. SMB signing (incl. 3.1.1 preauth
+//! are whole-file in memory. Folder paste-upload, Ctrl+D folder
+//! download, and recursive folder delete are FTP-only (recursive
+//! MKD/STOR, LIST/RETR, and LIST/DELE/RMD walks in core, each
+//! with per-item errors); other protocols still refuse folder
+//! transfer honestly, and their folder delete stays the single
+//! server operation (WebDAV DELETE is recursive server-side). SMB signing (incl. 3.1.1 preauth
 //! integrity) and SMB 3.x encryption are implemented in core and
 //! used whenever the server enables/requires them; Settings →
 //! System can additionally require them for every share.
 
 use crate::*;
 use crabby_core::net::{
-    percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry, FtpUploadReport,
+    percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpDownloadReport, FtpEntry,
+    FtpUploadReport,
 };
 use crabby_core::sftp::{
     assess_known_host, format_known_host_line, parse_ed25519_private_key, parse_known_hosts,
@@ -128,6 +132,27 @@ impl RemoteEntry {
 }
 
 // ---- pure mapping helpers (unit-tested) ----------------------------------
+
+/// `dir/name`, or `name (2)` / `stem (2).ext` when taken, so a
+/// download never overwrites a local file. Folders and dotfiles
+/// keep their whole name as the stem.
+fn unique_download_path(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let (stem, ext) = if is_dir {
+        (name, String::new())
+    } else {
+        match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+            _ => (name, String::new()),
+        }
+    };
+    let mut candidate = dir.join(format!("{stem}{ext}"));
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    candidate
+}
 
 /// Join a remote directory path (`""` = root) with a child name.
 pub(crate) fn join_remote(dir: &str, name: &str) -> String {
@@ -666,28 +691,80 @@ impl RemoteSession {
         }
     }
 
-    fn delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String> {
+    /// Recursively download a remote folder tree into `local`.
+    /// FTP only (LIST + RETR in core); other protocols still
+    /// report folder download as unsupported rather than
+    /// pretending. The report carries per-file errors for
+    /// partial downloads.
+    fn download_dir(&mut self, rel: &str, local: &Path) -> Result<FtpDownloadReport, String> {
+        let full = self.full(rel);
+        match &mut self.client {
+            Client::Ftp(ftp) => ftp
+                .download_dir(&format!("/{}", full), local)
+                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
+            _ => Err(i18n::tf(
+                "net.folder_download_unsupported",
+                &[("name", rel.rsplit('/').next().unwrap_or(rel))],
+            )),
+        }
+    }
+
+    /// Delete `rel`. Ok carries a status detail when the delete
+    /// was partial (recursive FTP folder delete that left items
+    /// behind); an empty detail means fully deleted.
+    fn delete(&mut self, rel: &str, is_dir: bool) -> Result<String, String> {
         let full = self.full(rel);
         match &mut self.client {
             Client::Dav(dav) => dav
                 .delete(rel)
+                .map(|()| String::new())
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
-            Client::Ftp(ftp) => if is_dir {
-                // RMD only removes empty folders; a non-empty one
-                // comes back as the server's error, surfaced as-is.
-                ftp.remove_dir(&format!("/{}", full))
-            } else {
-                ftp.delete(&format!("/{}", full))
+            Client::Ftp(ftp) => {
+                if is_dir {
+                    // Recursive LIST/DELE/RMD walk: a non-empty
+                    // folder is emptied bottom-up. Items the
+                    // server refuses stay behind and are named
+                    // in the detail, never claimed deleted.
+                    let report = ftp
+                        .remove_dir_recursive(&format!("/{}", full))
+                        .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))?;
+                    if report.errors.is_empty() {
+                        Ok(String::new())
+                    } else if report.files_deleted + report.dirs_deleted == 0 {
+                        Err(i18n::tf(
+                            "net.delete_failed",
+                            &[("error", &report.errors.join("; "))],
+                        ))
+                    } else {
+                        Ok(i18n::tf(
+                            "net.deleted_partial",
+                            &[
+                                (
+                                    "count",
+                                    &i18n::fmt_int(
+                                        (report.files_deleted + report.dirs_deleted) as i64,
+                                    ),
+                                ),
+                                ("errors", &report.errors.join("; ")),
+                            ],
+                        ))
+                    }
+                } else {
+                    ftp.delete(&format!("/{}", full))
+                        .map(|()| String::new())
+                        .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
+                }
             }
-            .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Smb(smb) => smb
                 .delete_path(&full.replace('/', "\\"), is_dir)
+                .map(|()| String::new())
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => if is_dir {
                 sftp.rmdir(&full)
             } else {
                 sftp.remove(&full)
             }
+            .map(|()| String::new())
             .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
@@ -1478,6 +1555,157 @@ impl App {
         }
     }
 
+    /// Ctrl+D: download the selected entry into ~/Downloads
+    /// (never overwriting: a taken name gets a " (2)" suffix).
+    /// Files work on every protocol; folders download
+    /// recursively on FTP and are refused honestly elsewhere.
+    fn network_download_selected(&mut self) {
+        let Some(session) = &mut self.network.session else {
+            return;
+        };
+        let Some(entry) = session
+            .selected
+            .and_then(|i| session.entries.get(i).cloned())
+        else {
+            return;
+        };
+        let Some(home) = crabby_core::home_dir() else {
+            session.status = i18n::t("net.no_downloads_dir");
+            return;
+        };
+        let downloads = home.join("Downloads");
+        if let Err(e) = std::fs::create_dir_all(&downloads) {
+            session.status = i18n::tf("common.save_failed", &[("error", &e.to_string())]);
+            return;
+        }
+        let dest = unique_download_path(&downloads, &entry.name, entry.is_dir);
+        let rel = join_remote(&session.dir, &entry.name);
+        if entry.is_dir {
+            match session.download_dir(&rel, &dest) {
+                Ok(report) => {
+                    let count =
+                        report.files_downloaded + report.dirs_created + report.dirs_existing;
+                    session.status = if report.errors.is_empty() {
+                        i18n::tf(
+                            "net.downloaded_to",
+                            &[("name", &entry.name), ("path", &dest.display().to_string())],
+                        )
+                    } else {
+                        i18n::tf(
+                            "net.downloaded_errors",
+                            &[
+                                ("count", &i18n::fmt_int(count as i64)),
+                                ("errors", &report.errors.join("; ")),
+                            ],
+                        )
+                    };
+                }
+                Err(e) => session.status = e,
+            }
+        } else {
+            match session.download(&rel) {
+                Ok(bytes) => match std::fs::write(&dest, &bytes) {
+                    Ok(()) => {
+                        session.status = i18n::tf(
+                            "net.downloaded_to",
+                            &[("name", &entry.name), ("path", &dest.display().to_string())],
+                        );
+                    }
+                    Err(e) => {
+                        session.status =
+                            i18n::tf("common.save_failed", &[("error", &e.to_string())]);
+                    }
+                },
+                Err(e) => session.status = e,
+            }
+        }
+    }
+
+    /// Screenshot scene (`network-ftp`): connect to an in-process
+    /// mock FTP server (real protocol, loopback only) so the
+    /// listing, header hints, and selection render exactly as a
+    /// live FTP session would. The mock thread ends with the
+    /// process; nothing is downloaded or deleted.
+    pub(crate) fn seed_network_ftp_scene(&mut self) {
+        use std::io::{BufRead, BufReader, Write};
+        // Fixed loopback port keeps screenshots deterministic;
+        // fall back to ephemeral when it is taken.
+        let listener = std::net::TcpListener::bind("127.0.0.1:2121")
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"));
+        let Ok(listener) = listener else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut writer) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220 mock ftp\r\n");
+            let mut data_listener: Option<std::net::TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let Ok(dl) = std::net::TcpListener::bind("127.0.0.1:0") else {
+                        break;
+                    };
+                    let p = dl.local_addr().map(|a| a.port()).unwrap_or(0);
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("LIST") {
+                    reply("150 listing\r\n");
+                    if let Some(dl) = data_listener.take() {
+                        if let Ok((mut data, _)) = dl.accept() {
+                            let _ = data.write_all(
+                                concat!(
+                                "drwxr-xr-x 2 roshan staff 4096 Dec 13 2026 Photos\r\n",
+                                "drwxr-xr-x 2 roshan staff 4096 Dec 13 2026 Documents\r\n",
+                                "-rw-r--r-- 1 roshan staff 12345 Dec 13 2026 report final.pdf\r\n",
+                                "-rw-r--r-- 1 roshan staff 2048 Dec 13 2026 notes.txt\r\n",
+                            )
+                                .as_bytes(),
+                            );
+                        }
+                    }
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        self.network_connect_url(&format!("ftp://{addr}/pub"));
+        if let Some(session) = &mut self.network.session {
+            // Select the folder Ctrl+D / Del would act on.
+            session.selected = session.entries.iter().position(|e| e.name == "Photos");
+            session.status = String::new();
+        }
+    }
+
     fn network_delete_selected(&mut self) {
         if let Some(session) = &mut self.network.session {
             if !session.protocol.writable() {
@@ -1490,9 +1718,13 @@ impl App {
             {
                 let rel = join_remote(&session.dir, &entry.name);
                 match session.delete(&rel, entry.is_dir) {
-                    Ok(()) => {
+                    Ok(detail) => {
                         session.refresh();
-                        session.status = i18n::tf("net.deleted", &[("name", &entry.name)]);
+                        session.status = if detail.is_empty() {
+                            i18n::tf("net.deleted", &[("name", &entry.name)])
+                        } else {
+                            detail
+                        };
                     }
                     Err(e) => session.status = e,
                 }
@@ -1733,6 +1965,10 @@ impl App {
                 }
                 Key::Delete => {
                     self.network_delete_selected();
+                    return Some(false);
+                }
+                Key::Char('d' | 'D') if mods.primary() && !mods.shift => {
+                    self.network_download_selected();
                     return Some(false);
                 }
                 Key::F(5) => {
@@ -2474,6 +2710,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_download_path_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("crabby-ftp-download-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            unique_download_path(&dir, "report.pdf", false),
+            dir.join("report.pdf")
+        );
+        std::fs::write(dir.join("report.pdf"), b"x").unwrap();
+        assert_eq!(
+            unique_download_path(&dir, "report.pdf", false),
+            dir.join("report (2).pdf")
+        );
+        std::fs::create_dir(dir.join("Photos")).unwrap();
+        assert_eq!(
+            unique_download_path(&dir, "Photos", true),
+            dir.join("Photos (2)")
+        );
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        assert_eq!(
+            unique_download_path(&dir, ".hidden", false),
+            dir.join(".hidden (2)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remote_paths_join_and_parent() {
