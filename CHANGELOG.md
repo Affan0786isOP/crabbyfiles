@@ -7,6 +7,23 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fixed (Translation catalog audit, issue #5, 2026-12-16)
+- **i18n**: audited all 12 catalogs (1025 full keys ×
+  en/es/fr/de/ru/ja/ar, 156 partial keys × hi/pt/zh/ko/it; see
+  `docs/I18N_AUDIT.md`). No placeholder mismatches, missing/extra
+  keys, empty cells, or untranslated sentences; identical-to-
+  English cells are correct cognates/loanwords. Fixed: archive
+  header translations advertising F2 rename in archive browsing
+  (no such key handler there), `index.capped` guidance clause
+  dropped in all six full translations, `mig.shortcuts_same`
+  saying "both systems" for "every system", and dropped
+  "later"/"exactly" qualifiers. `tools/check-i18n-parity.py` now
+  also checks the partial catalogs and `EXTRA_PLURALS` (previously
+  unchecked anywhere), the Rust `extra_catalog_completeness` test
+  asserts the partial plural-category contract, and CI runs the
+  parity checker. This is not a native-speaker pass; issue #5
+  stays open for that. No UI layout change, no new screenshots.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
