@@ -949,9 +949,11 @@ nothing here claims real-Windows/Mac proof.
    scale set: 100%/125%/150% x Light/Dark/Glass via
    tools/render-scale-screenshots.sh, visually inspected;
    fixed Notes markdown spacing/card/button clipping at
-   scale), Clock 27, Clipboard 24, Terminal 27, Task
+   scale), Clock 27, Clipboard 24, Terminal 36 (incl. issue #11
+   find-no-matches/shell-exited/truecolor states via
+   CRABBY_TERMINAL_RENDER_STATE, visually inspected), Task
    Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   Clock a11y + Notes scales/a11y; gallery 1099 PNGs, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
