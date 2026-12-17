@@ -26,6 +26,10 @@
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
+use crate::interop::{
+    message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
+    Rsvp, UnsubscribeAction,
+};
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
 };
@@ -77,6 +81,15 @@ pub struct ActionInfo {
     pub allowed: bool,
     pub requires_confirmation: bool,
     pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountView {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub active: bool,
+    pub configured: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -405,14 +418,14 @@ impl AgentApi {
                 "Search metadata (bodies too, audited, with body grant)",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "read_message",
                 "Read one message body (audited)",
                 p.can_read_body,
                 false,
-                body_reason,
+                body_reason.clone(),
             ),
             info(
                 "mark_read",
@@ -447,7 +460,7 @@ impl AgentApi {
                 "Create a compose draft",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
             ),
             info(
                 "queue_draft",
@@ -455,6 +468,62 @@ impl AgentApi {
                 p.can_send,
                 true,
                 send_reason,
+            ),
+            info(
+                "list_accounts",
+                "List accounts and which is active",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "set_active_account",
+                "Switch the active account",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "export_message_eml",
+                "Export one message as .eml text (audited body read)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "export_folder_mbox",
+                "Export a folder as mbox text (audited body read)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "import_mail",
+                "Import .eml/mbox text into a folder (deduped by Message-ID)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "unsubscribe_actions",
+                "List-Unsubscribe actions for a message (never fetched)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "calendar_invite",
+                "Parsed calendar invite on a message, if any (audited body read)",
+                p.can_read_body,
+                false,
+                body_reason,
+            ),
+            info(
+                "create_rsvp_draft",
+                "Create an RSVP reply draft for an invite (not sent)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason,
             ),
             info(
                 "send_message",
@@ -831,6 +900,259 @@ impl AgentApi {
         )
     }
 
+    pub fn list_accounts(&self) -> Result<Vec<AccountView>, String> {
+        self.read_gate()?;
+        let active = self.store.active_account().map(|a| a.id.clone());
+        Ok(self
+            .store
+            .accounts
+            .iter()
+            .map(|a| AccountView {
+                id: a.id.clone(),
+                display_name: a.display_name.clone(),
+                email: a.email.clone(),
+                active: active.as_deref() == Some(a.id.as_str()),
+                configured: crate::wiring::account_is_configured(Some(a)),
+            })
+            .collect())
+    }
+
+    pub fn set_active_account(
+        &mut self,
+        account_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_active_account", confirmed, now)?;
+        if self.store.set_active_account(account_id) {
+            self.log(
+                now,
+                "set_active_account",
+                format!("active account -> {account_id}"),
+                true,
+                "switch back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "set_active_account",
+                format!("no account {account_id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no account with id {account_id}"))
+        }
+    }
+
+    fn body_gate(&mut self, action: &str, detail: String, now: i64) -> Result<(), String> {
+        if self.permissions.can_read_body {
+            Ok(())
+        } else {
+            self.log(
+                now,
+                action,
+                format!("refused: {detail}"),
+                false,
+                "no state changed",
+            );
+            Err("permission denied: this needs the body grant".into())
+        }
+    }
+
+    /// Export one message as `.eml` text. Body grant required
+    /// and audited: an export is a body read in bulk form.
+    pub fn export_message_eml(&mut self, id: &str, now: i64) -> Result<String, String> {
+        self.body_gate("export_message_eml", format!("message {id}"), now)?;
+        match self.store.message(id).cloned() {
+            Some(msg) => {
+                self.log(
+                    now,
+                    "export_message_eml",
+                    format!("message {id} {:?} exported as .eml", msg.subject_display()),
+                    true,
+                    "export is read-only",
+                );
+                Ok(message_to_eml(&msg))
+            }
+            None => {
+                self.log(
+                    now,
+                    "export_message_eml",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no message with id {id}"))
+            }
+        }
+    }
+
+    pub fn export_folder_mbox(&mut self, folder_id: &str, now: i64) -> Result<String, String> {
+        self.body_gate("export_folder_mbox", format!("folder {folder_id}"), now)?;
+        if self.store.folder(folder_id).is_none() {
+            self.log(
+                now,
+                "export_folder_mbox",
+                format!("no folder {folder_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no folder with id {folder_id}"));
+        }
+        let count = self.store.folder_messages(folder_id).len();
+        self.log(
+            now,
+            "export_folder_mbox",
+            format!("folder {folder_id} exported as mbox ({count} messages)"),
+            true,
+            "export is read-only",
+        );
+        Ok(self.store.export_folder_mbox(folder_id))
+    }
+
+    pub fn import_mail(
+        &mut self,
+        account_id: &str,
+        folder_id: &str,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ImportReport, String> {
+        self.gate("import_mail", confirmed, now)?;
+        match self
+            .store
+            .import_mail_text(account_id, folder_id, text, now)
+        {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "import_mail",
+                    format!(
+                        "imported {} into {folder_id} ({} duplicates skipped)",
+                        report.imported, report.skipped_duplicates
+                    ),
+                    true,
+                    "trash the imported messages to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "import_mail",
+                    format!("import into {folder_id} failed: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    pub fn unsubscribe_actions(&self, id: &str) -> Result<Vec<UnsubscribeAction>, String> {
+        self.read_gate()?;
+        self.store
+            .message(id)
+            .map(unsubscribe_actions)
+            .ok_or_else(|| format!("no message with id {id}"))
+    }
+
+    /// Invite contents (summary, description, location,
+    /// organizer) are attachment body data, so this is a body
+    /// read like `read_message`, not metadata: body grant
+    /// required and audited.
+    pub fn calendar_invite(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<CalendarInvite>, String> {
+        self.body_gate("calendar_invite", format!("message {id}"), now)?;
+        match self.store.message(id).map(message_invite) {
+            Some(invite) => {
+                self.log(
+                    now,
+                    "calendar_invite",
+                    format!(
+                        "message {id} invite {}",
+                        if invite.is_some() { "read" } else { "absent" }
+                    ),
+                    true,
+                    "invite read is read-only",
+                );
+                Ok(invite)
+            }
+            None => {
+                self.log(
+                    now,
+                    "calendar_invite",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no message with id {id}"))
+            }
+        }
+    }
+
+    /// Create an RSVP reply draft for the invite on a message.
+    /// Draft only; queueing/sending stays behind `can_send`.
+    pub fn create_rsvp_draft(
+        &mut self,
+        id: &str,
+        rsvp: Rsvp,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("create_rsvp_draft", confirmed, now)?;
+        let Some(original) = self.store.message(id).cloned() else {
+            self.log(
+                now,
+                "create_rsvp_draft",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no message with id {id}"));
+        };
+        let Some(invite) = message_invite(&original) else {
+            self.log(
+                now,
+                "create_rsvp_draft",
+                format!("message {id} has no calendar invite"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("message {id} has no calendar invite"));
+        };
+        let draft_id = format!("agent-draft-{}", self.next_draft);
+        self.next_draft += 1;
+        let attendee = self.from_address(&original.account_id);
+        let draft = rsvp_draft(&invite, &original, &attendee, rsvp, &draft_id, now);
+        if let Some(folder) = self
+            .store
+            .system_folder(&original.account_id, FolderKind::Drafts)
+            .map(|f| f.id.clone())
+        {
+            let msg = draft.to_message(&folder, attendee, now);
+            self.store.messages.retain(|m| m.id != msg.id);
+            self.store.messages.push(msg);
+        }
+        self.store.drafts.push(draft);
+        self.log(
+            now,
+            "create_rsvp_draft",
+            format!(
+                "RSVP {} draft {draft_id} for invite {:?} (not sent)",
+                rsvp.label(),
+                invite.summary
+            ),
+            true,
+            "trash the draft message to undo",
+        );
+        Ok(draft_id)
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -1024,5 +1346,67 @@ mod tests {
         assert!(!find("send_message").allowed);
         assert!(!find("delete_permanently").allowed);
         assert!(!find("sync_account").allowed);
+    }
+    #[test]
+    fn accounts_export_import_unsubscribe_invite_verbs() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: true,
+            can_control: true,
+            can_send: false,
+            require_confirmation: true,
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        let now = 1_700_000_100;
+        let accounts = api.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].active);
+        assert!(api.set_active_account(&account, false, now).is_err());
+        api.set_active_account(&account, true, now).unwrap();
+
+        let invite_id = api
+            .store
+            .messages
+            .iter()
+            .find(|m| message_invite(m).is_some())
+            .map(|m| m.id.clone())
+            .expect("demo invite");
+        let invite = api.calendar_invite(&invite_id, now).unwrap().unwrap();
+        assert!(invite.is_request());
+        let draft = api
+            .create_rsvp_draft(&invite_id, Rsvp::Tentative, true, now)
+            .unwrap();
+        assert!(api.store.drafts.iter().any(|d| d.id == draft));
+
+        let news_id = api
+            .store
+            .messages
+            .iter()
+            .find(|m| m.list_unsubscribe.is_some())
+            .map(|m| m.id.clone())
+            .expect("demo newsletter");
+        assert_eq!(api.unsubscribe_actions(&news_id).unwrap().len(), 2);
+
+        let eml = api.export_message_eml(&news_id, now).unwrap();
+        assert!(eml.contains("List-Unsubscribe:"));
+        let mbox = api.export_folder_mbox(&inbox, now).unwrap();
+        let report = api.import_mail(&account, &inbox, &mbox, true, now).unwrap();
+        assert!(report.skipped_duplicates >= 1, "{report:?}");
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "export_folder_mbox" && e.ok));
+
+        // Invite contents are body data: metadata-only grant
+        // must not read them.
+        let (mut meta_api, _acc, _inbox) = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: false,
+            can_send: false,
+            require_confirmation: true,
+        });
+        assert!(meta_api.calendar_invite(&invite_id, now).is_err());
+        assert!(meta_api.unsubscribe_actions(&news_id).is_ok());
     }
 }

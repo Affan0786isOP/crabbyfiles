@@ -3661,7 +3661,23 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         // generator, reset here).
         self.next_frame = cue.frame_index.saturating_sub(1);
         if cue.frame_index > 0 && self.synthesis_gap().is_none() {
-            self.decode_next_frame()?;
+            // The priming frame's PCM is discarded, so a
+            // priming failure (corrupt or unsupported element
+            // in that one access unit) must not fail the seek
+            // itself: reset the partially-updated state and
+            // land unprimed. Reading the landing frame still
+            // surfaces its own decode error honestly.
+            if self.decode_next_frame().is_err() {
+                for fb in &mut self.filterbanks {
+                    fb.reset();
+                }
+                for gen in &mut self.sbr_generators {
+                    *gen = crate::aac_sbr::SbrHfGenerator::new();
+                }
+                self.last_sbr = None;
+                self.tools_state.reset();
+                self.next_frame = cue.frame_index;
+            }
             // Priming after a reset may conceal (no SBR
             // header/prev state); that is seek mechanics,
             // not a stream failure to report.
@@ -7730,6 +7746,16 @@ mod tests {
         assert_eq!(dec.position_frames(), 2048);
         dec.seek_frame(u64::MAX).unwrap();
         assert_eq!(dec.position_frames(), 6144);
+        // Seek priming decodes (and discards) the previous
+        // access unit; these filler payloads start with a
+        // coupling element, so priming fails. The seek must
+        // still land, and reading the landing frame must
+        // surface the decode error instead of faking PCM.
+        dec.seek_frame(2048 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 2048);
+        let mut out = Vec::new();
+        assert!(dec.read_frames(&mut out, 16).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]

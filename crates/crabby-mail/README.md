@@ -15,6 +15,8 @@ cargo run --manifest-path crates/crabby-mail/Cargo.toml
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --theme glass
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view compose
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view account
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view accounts
+cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view invite
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --view attachment
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --render out.png
 cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
@@ -188,8 +190,8 @@ interop test.
   configured client id (`CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`)
   until Crabby registers its own (see
   `docs/CRABBY_MAIL_OAUTH.md`). Keychain backends still need
-  real-desktop verification. One configured account is shown;
-  account switching is future work.
+  real-desktop verification. Multiple accounts are supported
+  with a switcher panel and a persisted active account.
 - TLS is the foundation TLS 1.3-only client; servers requiring
   TLS 1.2 will fail the handshake. No revocation checking (see
   `foundation::tls_client`).
@@ -222,6 +224,10 @@ still only queues to the Outbox labelled not-sent (the GUI sync
 cycle is what sends it); `send_message` always refuses in this
 facade, which holds no credentials by design. There is no permanent-delete
 verb (trash only), no move into Sent/Outbox (that would fake a
-sent state), and no rules/account/sync verbs. Library facade
+sent state), and no rules/sync verbs. Account listing/switching,
+.eml/mbox export (body grant, audited) and import,
+List-Unsubscribe lookup, calendar-invite parsing and RSVP
+draft creation are available behind the same permission
+model. Library facade
 only, not a network service or MCP endpoint, until a suite agent
 bus with caller authentication exists.
