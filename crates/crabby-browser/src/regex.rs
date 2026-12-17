@@ -6,17 +6,33 @@
 //! `\d \D \w \W \s \S`, `\b \B`, anchors `^ $`, greedy and lazy
 //! quantifiers (`* + ? {n} {n,} {n,m}`), capturing, non-capturing
 //! and named groups (`(?<name>...)`), alternation `|`,
-//! backreferences `\1`..`\9` and `\k<name>`, lookbehind
-//! (`(?<=...)` / `(?<!...)`, variable length, evaluated backwards
-//! like JS so greedy/lazy and capture order inside match the
-//! spec's direction reversal), and flags `i` (case-insensitive),
+//! backreferences `\1`..`\9` and `\k<name>`, lookahead
+//! (`(?=...)` / `(?!...)`) and lookbehind (`(?<=...)` /
+//! `(?<!...)`, variable length, evaluated backwards like JS so
+//! greedy/lazy and capture order inside match the spec's
+//! direction reversal), and flags `i` (case-insensitive),
 //! `m` (multiline anchors), `s` (dot matches newline). Flags
 //! `g`/`y` are state on the JS `RegExp` object (`lastIndex`),
 //! handled by the caller in `js.rs`, which also builds the
 //! `match.groups` object and expands `$<name>` replacements.
-//! Lookahead, unicode property escapes (`\p{...}`) and the
-//! `u`/`v` flags are rejected with a SyntaxError-shaped message
-//! instead of being silently mis-matched.
+//! Unicode property escapes (`\p{...}`) and the `u`/`v` flags
+//! are rejected with a SyntaxError-shaped message instead of
+//! being silently mis-matched.
+//!
+//! Assertions are atomic and zero-width, as in JS: a positive
+//! lookahead/lookbehind commits the captures of its body's
+//! first success (later failure does not backtrack into the
+//! body) and those captures persist; captures made while
+//! probing a negative assertion never persist. A lookahead
+//! body always evaluates forwards and a lookbehind body
+//! always backwards, whichever direction encloses them.
+//! Lookahead is a quantifiable assertion in JS (`(?=a)*` is
+//! legal, unlike `(?<=a)*`); quantified matching follows the
+//! spec's RepeatMatcher rules -- captures inside the repeated
+//! atom are cleared at the start of each iteration, and an
+//! optional iteration that matches empty is rejected (so
+//! `(?=(a))*a` leaves group 1 unmatched, while the required
+//! iteration of `(?=(a))+a` captures).
 //!
 //! Group names are JS `IdentifierName`s (reserved words allowed,
 //! `\uXXXX` / `\u{...}` escapes decoded, duplicate names --
@@ -39,7 +55,12 @@
 //!
 //! A step budget bounds backtracking so a hostile pattern such as
 //! `(a+)+$` on a long non-matching string errors out instead of
-//! hanging the browser (ReDoS guard).
+//! hanging the browser (ReDoS guard). One related labeled cap:
+//! more than 64 remaining required empty iterations of a
+//! backreference-containing atom (e.g.
+//! `(?:(?=(a))(?=\1)){100000}`) error instead of recursing once
+//! per iteration; backreference-free atoms are shortcut and
+//! have no such cap.
 
 /// Hard backtracking budget per search (labeled limit).
 pub const MAX_REGEX_STEPS: u64 = 2_000_000;
@@ -152,6 +173,12 @@ enum Node {
     /// Zero-width lookbehind; `positive` distinguishes
     /// `(?<=...)` from `(?<!...)`.
     Lookbehind {
+        positive: bool,
+        inner: Box<Node>,
+    },
+    /// Zero-width lookahead; `positive` distinguishes
+    /// `(?=...)` from `(?!...)`.
+    Lookahead {
         positive: bool,
         inner: Box<Node>,
     },
@@ -277,6 +304,9 @@ impl PatternParser {
             }
             _ => return Ok(atom),
         };
+        // Lookahead is a quantifiable assertion in JS
+        // (`(?=a)*` is legal); lookbehind and the other
+        // zero-width assertions are not.
         if matches!(
             atom,
             Node::StartText | Node::EndText | Node::WordBoundary(_) | Node::Lookbehind { .. }
@@ -350,13 +380,13 @@ impl PatternParser {
                     Capture(usize),
                     NonCapture,
                     Lookbehind(bool),
+                    Lookahead(bool),
                 }
                 let kind = if self.eat('?') {
                     match self.next() {
                         Some(':') => GroupKind::NonCapture,
-                        Some('=') | Some('!') => {
-                            return Err("lookahead is not in the Crabby JS regex subset".into())
-                        }
+                        Some('=') => GroupKind::Lookahead(true),
+                        Some('!') => GroupKind::Lookahead(false),
                         Some('<') => match self.peek() {
                             Some('=') => {
                                 self.pos += 1;
@@ -401,6 +431,10 @@ impl PatternParser {
                     GroupKind::Capture(index) => Node::Group(index, Box::new(inner)),
                     GroupKind::NonCapture => inner,
                     GroupKind::Lookbehind(positive) => Node::Lookbehind {
+                        positive,
+                        inner: Box::new(inner),
+                    },
+                    GroupKind::Lookahead(positive) => Node::Lookahead {
                         positive,
                         inner: Box::new(inner),
                     },
@@ -911,7 +945,9 @@ fn validate_and_resolve(
             Ok(())
         }
         Node::Group(_, inner) => validate_and_resolve(inner, groups, group_names),
-        Node::Lookbehind { inner, .. } => validate_and_resolve(inner, groups, group_names),
+        Node::Lookbehind { inner, .. } | Node::Lookahead { inner, .. } => {
+            validate_and_resolve(inner, groups, group_names)
+        }
         Node::Concat(nodes) | Node::Alt(nodes) => {
             for node in nodes {
                 validate_and_resolve(node, groups, group_names)?;
@@ -950,6 +986,51 @@ fn is_word(ch: char) -> bool {
 type Cont<'a> = std::rc::Rc<
     dyn Fn(usize, &mut Vec<Option<(usize, usize)>>, &mut u64) -> Result<bool, String> + 'a,
 >;
+
+/// Inclusive range of capture-group indices occurring anywhere
+/// inside `node` (including inside nested assertions), or
+/// `None` when it contains no group. Group indices are assigned
+/// in opening-paren order, so a subtree's groups are contiguous.
+fn capture_range(node: &Node) -> Option<(usize, usize)> {
+    fn walk(node: &Node, range: &mut Option<(usize, usize)>) {
+        match node {
+            Node::Group(index, inner) => {
+                *range = Some(match *range {
+                    Some((lo, hi)) => (lo.min(*index), hi.max(*index)),
+                    None => (*index, *index),
+                });
+                walk(inner, range);
+            }
+            Node::Lookbehind { inner, .. } | Node::Lookahead { inner, .. } => walk(inner, range),
+            Node::Concat(nodes) | Node::Alt(nodes) => {
+                for node in nodes {
+                    walk(node, range);
+                }
+            }
+            Node::Repeat { node, .. } => walk(node, range),
+            _ => {}
+        }
+    }
+    let mut range = None;
+    walk(node, &mut range);
+    range
+}
+
+/// Whether `node` contains a backreference anywhere inside it
+/// (including inside nested assertions). Such an atom's match
+/// can depend on capture state, so a required empty iteration
+/// of it is not automatically idempotent (see `run_repeat`).
+fn contains_backref(node: &Node) -> bool {
+    match node {
+        Node::Backref(_) | Node::NamedBackref(_) => true,
+        Node::Group(_, inner) | Node::Lookbehind { inner, .. } | Node::Lookahead { inner, .. } => {
+            contains_backref(inner)
+        }
+        Node::Concat(nodes) | Node::Alt(nodes) => nodes.iter().any(contains_backref),
+        Node::Repeat { node, .. } => contains_backref(node),
+        _ => false,
+    }
+}
 
 struct Matcher<'a> {
     text: &'a [char],
@@ -1085,7 +1166,19 @@ impl<'a> Matcher<'a> {
                 min,
                 max,
                 greedy,
-            } => self.run_repeat(node, *min, *max, *greedy, 0, pos, captures, steps, cont)?,
+            } => self.run_repeat(
+                node,
+                *min,
+                *max,
+                *greedy,
+                0,
+                pos,
+                captures,
+                steps,
+                cont,
+                capture_range(node),
+                !contains_backref(node),
+            )?,
             Node::Backref(index) => match captures[*index] {
                 Some((start, end)) => {
                     let len = end - start;
@@ -1114,24 +1207,29 @@ impl<'a> Matcher<'a> {
             // in a compiled pattern, treated as no-match rather
             // than panicking if that invariant ever breaks.
             Node::NamedBackref(_) => false,
-            Node::Lookbehind { positive, inner } => {
-                // The body always evaluates backwards from `pos`
-                // (even nested inside another lookbehind), under
-                // the same shared step budget.
-                let behind = Matcher {
+            Node::Lookbehind { positive, inner } | Node::Lookahead { positive, inner } => {
+                // The body always evaluates in its own direction
+                // from `pos` -- lookahead forwards, lookbehind
+                // backwards -- even nested inside an assertion
+                // of the other kind, under the same shared step
+                // budget. The assertion itself is zero-width in
+                // either enclosing direction: matching resumes
+                // at `pos`.
+                let probe_matcher = Matcher {
                     text,
                     flags,
-                    backward: true,
+                    backward: matches!(node, Node::Lookbehind { .. }),
                 };
                 if *positive {
                     // Assertions are atomic in JS: the body's
                     // first (greedy/lazy-ordered) success commits
                     // its captures, and failure of the rest of
                     // the pattern does not backtrack into the
-                    // body for another way of matching.
+                    // body for another way of matching. Captures
+                    // made inside a positive assertion persist.
                     let mut probe = captures.clone();
                     let probe_cont: Cont<'a> = std::rc::Rc::new(|_end, _caps, _steps| Ok(true));
-                    if !behind.run(inner, pos, &mut probe, steps, probe_cont)? {
+                    if !probe_matcher.run(inner, pos, &mut probe, steps, probe_cont)? {
                         return Ok(false);
                     }
                     let saved = captures.clone();
@@ -1143,12 +1241,13 @@ impl<'a> Matcher<'a> {
                     result
                 } else {
                     // Probe on a capture clone: captures inside a
-                    // negative assertion never persist, and a
+                    // negative assertion never persist (prior
+                    // captures are untouched either), and a
                     // budget error propagates instead of reading
                     // as "no match".
                     let mut probe = captures.clone();
                     let probe_cont: Cont<'a> = std::rc::Rc::new(|_end, _caps, _steps| Ok(true));
-                    let found = behind.run(inner, pos, &mut probe, steps, probe_cont)?;
+                    let found = probe_matcher.run(inner, pos, &mut probe, steps, probe_cont)?;
                     !found && cont(pos, captures, steps)?
                 }
             }
@@ -1207,6 +1306,13 @@ impl<'a> Matcher<'a> {
         captures: &mut Vec<Option<(usize, usize)>>,
         steps: &mut u64,
         cont: Cont<'a>,
+        // Capture groups inside the repeated atom, cleared at
+        // the start of each iteration (JS RepeatMatcher).
+        atom_captures: Option<(usize, usize)>,
+        // The atom contains no backreference, so its match at a
+        // given position cannot depend on capture state and a
+        // required empty iteration repeats identically.
+        empty_idempotent: bool,
     ) -> Result<bool, String> {
         *steps += 1;
         if *steps > MAX_REGEX_STEPS {
@@ -1216,43 +1322,86 @@ impl<'a> Matcher<'a> {
         let text = self.text;
         let flags = self.flags;
         let backward = self.backward;
-        let try_more =
-            |captures: &mut Vec<Option<(usize, usize)>>, steps: &mut u64| -> Result<bool, String> {
-                if !can_more {
+        let try_more = |captures: &mut Vec<Option<(usize, usize)>>,
+                        steps: &mut u64|
+         -> Result<bool, String> {
+            if !can_more {
+                return Ok(false);
+            }
+            // JS RepeatMatcher clears the atom's captures at
+            // the start of every iteration, so a group set
+            // by an earlier iteration (or referenced by a
+            // backreference in a later one) does not leak
+            // through an iteration that does not set it.
+            if let Some((lo, hi)) = atom_captures {
+                for slot in &mut captures[lo..=hi] {
+                    *slot = None;
+                }
+            }
+            let outer = cont.clone();
+            let again: Cont<'a> = std::rc::Rc::new(move |end, caps, steps| {
+                if end == pos && count >= min {
+                    // An optional iteration that matches empty
+                    // is rejected in JS (the empty check):
+                    // backtrack into the atom for a consuming
+                    // alternative, else stop repeating. This
+                    // is why `(?=(a))*a` and `(?=(a))?a` leave
+                    // group 1 unmatched while `(?=(a))+a`
+                    // captures -- and it prevents unbounded
+                    // zero-width looping.
                     return Ok(false);
                 }
-                let outer = cont.clone();
-                let again: Cont<'a> = std::rc::Rc::new(move |end, caps, steps| {
-                    if end == pos {
-                        // Zero-width iteration: further iterations
-                        // cannot change anything; JS counts it toward
-                        // `min` and then proceeds.
-                        return outer(end, caps, steps);
-                    }
-                    Matcher {
-                        text,
-                        flags,
-                        backward,
-                    }
-                    .run_repeat(
-                        node,
-                        min,
-                        max,
-                        greedy,
-                        count + 1,
-                        end,
-                        caps,
-                        steps,
-                        outer.clone(),
-                    )
-                });
+                if end == pos && empty_idempotent && count + 1 < min {
+                    // Remaining required iterations start at
+                    // the same position with the atom's
+                    // captures cleared again; with no
+                    // backreference to observe capture state
+                    // each repeats this iteration identically,
+                    // so proceed directly instead of recursing
+                    // once per required iteration (e.g.
+                    // `(?=a){100000}`).
+                    return outer(end, caps, steps);
+                }
+                if end == pos && count + 1 < min && min - count > 64 {
+                    // A backreference-containing atom's
+                    // required empty iterations can each
+                    // observe different capture state, so
+                    // they cannot be shortcut above; recursing
+                    // once per remaining iteration for a huge
+                    // `min` would overflow the stack on a
+                    // short text. Error honestly instead
+                    // (labeled subset limit, like the step
+                    // budget).
+                    return Err(
+                        "regex required empty iterations exceed the Crabby JS subset cap".into(),
+                    );
+                }
                 Matcher {
                     text,
                     flags,
                     backward,
                 }
-                .run(node, pos, captures, steps, again)
-            };
+                .run_repeat(
+                    node,
+                    min,
+                    max,
+                    greedy,
+                    count + 1,
+                    end,
+                    caps,
+                    steps,
+                    outer.clone(),
+                    atom_captures,
+                    empty_idempotent,
+                )
+            });
+            Matcher {
+                text,
+                flags,
+                backward,
+            }
+            .run(node, pos, captures, steps, again)
+        };
         if count < min {
             return try_more(captures, steps);
         }
@@ -1341,7 +1490,8 @@ mod tests {
 
     #[test]
     fn unsupported_and_invalid_patterns_error() {
-        assert!(Regex::compile("(?=a)b", "").is_err());
+        assert!(Regex::compile("(?=a", "").is_err());
+        assert!(Regex::compile("(?!a", "").is_err());
         assert!(Regex::compile(r"\p{L}+", "").is_err());
         assert!(Regex::compile("a", "u").is_err());
         assert!(Regex::compile("(a", "").is_err());
@@ -1545,6 +1695,231 @@ mod tests {
         let text = format!("{}c", "a".repeat(40));
         let re = Regex::compile(r"(?<x>a+)+\k<x>$", "").unwrap();
         assert!(re.find_from(&text, 0).is_err());
+    }
+
+    #[test]
+    fn lookahead_positive_negative_and_zero_width() {
+        let m = find(r"(?=\d)\d+", "", "a42").unwrap();
+        assert_eq!(slice("a42", (m.start, m.end)), "42");
+        assert_eq!(m.start, 1);
+        // Zero-width: the asserted text is not consumed.
+        let m = find(r"\d(?=px)", "", "12px").unwrap();
+        assert_eq!(slice("12px", (m.start, m.end)), "2");
+        let m = find(r"\d(?!px)", "", "12em").unwrap();
+        assert_eq!(slice("12em", (m.start, m.end)), "1");
+        assert!(find(r"(?=a)b", "", "ab").is_none());
+        assert_eq!(find(r"(?!a)b", "", "ab").unwrap().start, 1);
+        assert_eq!(find(r"(?!a)b", "", "cb").unwrap().start, 1);
+        // Anchors, boundaries and empty bodies inside lookahead.
+        assert!(find(r"a(?=$)", "", "a").is_some());
+        assert!(find(r"a(?=\n)", "", "a\n").is_some());
+        assert!(find(r"(?=^a)a", "", "a").is_some());
+        let m = find(r"(?=\b\w)", "", " hi").unwrap();
+        assert_eq!((m.start, m.end), (1, 1));
+        assert!(find(r"(?=)a", "", "a").is_some());
+        assert!(find(r"(?!)a", "", "a").is_none());
+        // At the very end there is nothing ahead.
+        assert!(find(r"a(?=b)", "", "a").is_none());
+        assert!(find(r"a(?!b)", "", "a").is_some());
+        // Flags apply inside the body.
+        assert!(find(r"(?=HELLO)h", "i", "hello").is_some());
+        assert_eq!(find(r"(?=^b)b", "m", "a\nb").unwrap().start, 2);
+        assert!(find(r"(?=a.b)a.b", "s", "a\nb").is_some());
+        assert!(find(r"(?=a.b)a.b", "", "a\nb").is_none());
+        // Several lookaheads at one position (password rules).
+        let pw = r"^(?=.*\d)(?=.*[A-Z]).{8,}$";
+        assert!(find(pw, "", "Abcdefg1").is_some());
+        assert!(find(pw, "", "abcdefg1").is_none());
+        // Lookahead from a sticky search offset.
+        let re = Regex::compile(r"(?=\d)\d", "y").unwrap();
+        assert_eq!(re.find_from("a42", 1).unwrap().unwrap().start, 1);
+        assert!(re.find_from("a42", 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn lookahead_captures_persist_negative_reset_and_atomic() {
+        // Captures inside a positive lookahead persist, with
+        // greedy/lazy and backtracking inside the body resolved
+        // before its first success.
+        let m = find(r"(?=(a+))a", "", "aaa").unwrap();
+        assert_eq!(slice("aaa", (m.start, m.end)), "a");
+        assert_eq!(slice("aaa", m.groups[0].unwrap()), "aaa");
+        let m = find(r"(?=(a+?))a", "", "aaa").unwrap();
+        assert_eq!(slice("aaa", m.groups[0].unwrap()), "a");
+        let m = find(r"(?=(a)(b))ab", "", "ab").unwrap();
+        assert_eq!(slice("ab", m.groups[0].unwrap()), "a");
+        assert_eq!(slice("ab", m.groups[1].unwrap()), "b");
+        let m = find(r"(?=(a*)a)a", "", "aaa").unwrap();
+        assert_eq!(slice("aaa", m.groups[0].unwrap()), "aa");
+        // Thousands-separator shape: capture plus nested
+        // negative lookahead.
+        let m = find(r"\B(?=(\d{3})+(?!\d))", "", "1234567").unwrap();
+        assert_eq!((m.start, m.end), (1, 1));
+        assert_eq!(slice("1234567", m.groups[0].unwrap()), "567");
+        // Named capture inside lookahead, referenced after it.
+        let m = find(r"(?=(?<n>\d+))\k<n>", "", "1212").unwrap();
+        assert_eq!(slice("1212", (m.start, m.end)), "1212");
+        assert_eq!(named(&m, "1212", "n").as_deref(), Some("1212"));
+        // Backreferences into and out of the body.
+        let m = find(r"(?=(a+))\1", "", "aaa").unwrap();
+        assert_eq!(slice("aaa", (m.start, m.end)), "aaa");
+        let m = find(r"(a)(?=\1)", "", "aa").unwrap();
+        assert_eq!(slice("aa", (m.start, m.end)), "a");
+        assert!(find(r"(?<n>\d)(?=\k<n>)", "", "11").is_some());
+        // Assertions are atomic: the body commits to its first
+        // success and the rest failing does not backtrack into
+        // it (JS: /(?=(a+))a\1/ does not match "aaa", although
+        // a shorter capture would let the rest match).
+        assert!(find(r"(?=(a+))a\1", "", "aaa").is_none());
+        let m = find(r"(?=(a+))ab", "", "aaab").unwrap();
+        assert_eq!(m.start, 2);
+        assert_eq!(slice("aaab", m.groups[0].unwrap()), "a");
+        // Captures inside a negative lookahead never persist,
+        // even when the probe captured before failing, and
+        // prior captures are untouched. The probe still tries
+        // every alternative / backtracks fully before the
+        // assertion succeeds.
+        let m = find(r"(?!(a))b", "", "xb").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        let m = find(r"(x)(?!(a))b", "", "xb").unwrap();
+        assert_eq!(slice("xb", m.groups[0].unwrap()), "x");
+        assert_eq!(m.groups[1], None);
+        let m = find(r"(?!(a)b)c", "", "ac").unwrap();
+        assert_eq!(slice("ac", (m.start, m.end)), "c");
+        assert_eq!(m.groups, vec![None]);
+        assert!(find(r"(?!(a|ab)b)a", "", "ab").is_none());
+        let m = find(r"(?!(a|ab)c)a", "", "ab").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        assert!(find(r"^(?!(a+)b)a+b", "", "aaab").is_none());
+        let m = find(r"^(?!(a+)c)a+b", "", "aaab").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        // A branch that fails after a positive lookahead
+        // restores captures for the next alternative.
+        let m = find(r"(?:(?=(a))b|(a)c)", "", "ac").unwrap();
+        assert_eq!(m.groups[0], None);
+        assert_eq!(slice("ac", m.groups[1].unwrap()), "a");
+        let m = find(r"(?:(?=(a))a(b)|a(c))", "", "ac").unwrap();
+        assert_eq!(m.groups, vec![None, None, Some((1, 2))]);
+    }
+
+    #[test]
+    fn lookahead_nested_and_mixed_with_lookbehind() {
+        assert!(find(r"(?=(?=a)a)a", "", "a").is_some());
+        assert!(find(r"(?=(?!b)a)a", "", "a").is_some());
+        assert!(find(r"(?!(?=a))b", "", "b").is_some());
+        assert!(find(r"(?!(?!a))a", "", "a").is_some());
+        // Each assertion body evaluates in its own direction,
+        // whichever assertion encloses it.
+        assert_eq!(find(r"(?=(?<=a)b)b", "", "ab").unwrap().start, 1);
+        assert!(find(r"(?<=(?=a)a)b", "", "ab").is_some());
+        assert!(find(r"(?<=(?=b)a)b", "", "ab").is_none());
+        assert!(find(r"(?<=a(?=b))b", "", "ab").is_some());
+        assert!(find(r"(?<!(?=a)a)b", "", "ab").is_none());
+        assert!(find(r"(?<!(?=x)a)b", "", "ab").is_some());
+        assert!(find(r"(?<=(?!b)a)b", "", "ab").is_some());
+        // Captures through nesting: positive persists at every
+        // level, a negative probe anywhere discards its own.
+        let m = find(r"(?<=(?=(a))a)b", "", "ab").unwrap();
+        assert_eq!(slice("ab", m.groups[0].unwrap()), "a");
+        let m = find(r"(?=(?<=(a))b)b", "", "ab").unwrap();
+        assert_eq!(slice("ab", m.groups[0].unwrap()), "a");
+        let m = find(r"(?=(?!(a))b)b", "", "xb").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        let m = find(r"(?!(?=(a))b)x", "", "xb").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        let m = find(r"(?=((a)\2))a+", "", "aa").unwrap();
+        assert_eq!(slice("aa", m.groups[0].unwrap()), "aa");
+        assert_eq!(slice("aa", m.groups[1].unwrap()), "a");
+    }
+
+    #[test]
+    fn lookahead_quantified_and_repeat_capture_clearing() {
+        // Lookahead is a quantifiable assertion in JS (unlike
+        // lookbehind, which stays a SyntaxError).
+        for pattern in [
+            r"(?=a)+a",
+            r"(?=a)*a",
+            r"(?=a)?a",
+            r"(?=a){2}a",
+            r"(?=a){0}a",
+        ] {
+            assert!(find(pattern, "", "a").is_some(), "{pattern}");
+        }
+        assert!(find(r"(?!b)+a", "", "a").is_some());
+        assert!(find(r"(?!a)+b", "", "b").is_some());
+        assert!(find(r"(?!a)*a", "", "a").is_some());
+        assert!(Regex::compile(r"(?<=a)+b", "").is_err());
+        // RepeatMatcher empty check: an optional empty
+        // iteration is rejected, so its captures do not land;
+        // a required iteration's captures do.
+        let m = find(r"(?=(a))+a", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        assert_eq!(find(r"(?=(a))*a", "", "a").unwrap().groups, vec![None]);
+        assert_eq!(find(r"(?=(a))?a", "", "a").unwrap().groups, vec![None]);
+        assert_eq!(find(r"(?=(a))??a", "", "a").unwrap().groups, vec![None]);
+        assert_eq!(find(r"(?=(a+))*?a", "", "aaa").unwrap().groups, vec![None]);
+        let m = find(r"(?=(a)){2}a", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        assert_eq!(find(r"(?=(a)){0,2}a", "", "a").unwrap().groups, vec![None]);
+        let m = find(r"(?=(a)){1,2}a", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        let m = find(r"(?=(a+))+a", "", "aaa").unwrap();
+        assert_eq!(slice("aaa", m.groups[0].unwrap()), "aaa");
+        let m = find(r"(?!(a))+b", "", "xb").unwrap();
+        assert_eq!(m.groups, vec![None]);
+        assert!(find(r"(?!(b))+b", "", "b").is_none());
+        // A large required count of empty iterations neither
+        // loops nor recurses per iteration.
+        assert!(find(r"(?=a){100000}a", "", "a").is_some());
+        let m = find(r"(?=(a)){100000}a", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        // A backreference-containing atom's required empty
+        // iterations are exact up to the labeled cap, then
+        // error instead of recursing per iteration.
+        let m = find(r"(?:(?=(a))(?=\1)){64}a", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        let re = Regex::compile(r"(?:(?=(a))(?=\1)){100000}a", "").unwrap();
+        assert!(re.find_from("a", 0).is_err());
+        // Quantified groups containing lookahead, and the
+        // per-iteration capture clearing that comes with them:
+        // a group set by an earlier iteration does not leak
+        // through a later iteration that does not set it.
+        let m = find(r"(?:(?=\d)\d)+", "", "123").unwrap();
+        assert_eq!(slice("123", (m.start, m.end)), "123");
+        let m = find(r"(?:(?!b).)+", "", "aaab").unwrap();
+        assert_eq!(slice("aaab", (m.start, m.end)), "aaa");
+        assert_eq!(
+            find(r"(?:(?=(a))a|b)+", "", "ab").unwrap().groups,
+            vec![None]
+        );
+        let m = find(r"(?:(?=(a))a|b)+", "", "ba").unwrap();
+        assert_eq!(slice("ba", m.groups[0].unwrap()), "a");
+        assert_eq!(find(r"(?:(a)|b)+", "", "ab").unwrap().groups, vec![None]);
+        // Clearing also applies before a backreference in a
+        // later iteration reads the group.
+        let m = find(r"(?:(a)|b\1)+$", "", "ab").unwrap();
+        assert_eq!(slice("ab", (m.start, m.end)), "ab");
+        assert_eq!(m.groups, vec![None]);
+        // Empty optional iterations of ordinary groups are
+        // rejected the same way, restoring prior captures.
+        let m = find(r"((a)?)*", "", "a").unwrap();
+        assert_eq!(slice("a", m.groups[0].unwrap()), "a");
+        assert_eq!(slice("a", m.groups[1].unwrap()), "a");
+        let m = find(r"(a?)*", "", "b").unwrap();
+        assert_eq!((m.start, m.end), (0, 0));
+        assert_eq!(m.groups, vec![None]);
+    }
+
+    #[test]
+    fn lookahead_step_budget() {
+        // Catastrophic lookahead bodies hit the same shared
+        // budget instead of hanging; a negative probe must not
+        // swallow the budget error as "no match".
+        let text = format!("{}b", "a".repeat(40));
+        for pattern in [r"(?=(a+)+$)a", r"(?!(a+)+$)a", r"(?=(?=(a+)+$))a"] {
+            let re = Regex::compile(pattern, "").unwrap();
+            assert!(re.find_from(&text, 0).is_err(), "{pattern}");
+        }
     }
 
     #[test]
