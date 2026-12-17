@@ -214,6 +214,9 @@ struct App {
     resample: Resample,
     /// Keyboard-focused slider row in the Edit panel (Tab).
     edit_focus: usize,
+    /// Last sidecar text written for the current photo, so
+    /// autosave only touches disk when edits actually change.
+    sidecar_written: Option<String>,
     preview_cache: Option<(usize, EditStack, Filter, Image)>,
     album_filter: Option<Vec<usize>>,
     album_title: String,
@@ -291,6 +294,7 @@ impl App {
             export_max_dim: 0,
             resample: Resample::Bicubic,
             edit_focus: 0,
+            sidecar_written: None,
             preview_cache: None,
             album_filter: None,
             album_title: String::new(),
@@ -410,6 +414,7 @@ impl App {
         self.error = None;
         self.history = EditHistory::default();
         self.filter = Filter::None;
+        self.sidecar_written = None;
         self.preview_cache = None;
         self.compare_before = false;
         self.transform = ViewTransform::default();
@@ -443,8 +448,23 @@ impl App {
         if self.tiff_page == 0 {
             if let Ok(text) = std::fs::read_to_string(&sidecar) {
                 if let Some(stack) = EditStack::from_sidecar(&text) {
-                    if !stack.is_identity() {
+                    // The filter rides in the same sidecar as an
+                    // extra line EditStack ignores (forward
+                    // compatible); a filter-only sidecar counts.
+                    let filter = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("filter "))
+                        .and_then(|name| {
+                            FILTERS
+                                .iter()
+                                .find(|(_, label)| *label == name.trim())
+                                .map(|(f, _)| *f)
+                        })
+                        .unwrap_or(Filter::None);
+                    if !stack.is_identity() || !filter.is_none() {
                         self.history = EditHistory::new(stack);
+                        self.filter = filter;
+                        self.sidecar_written = Some(text);
                         self.status = "Edits loaded from sidecar".into();
                     }
                 }
@@ -1016,6 +1036,50 @@ impl App {
         Some(rendered)
     }
 
+    /// Sidecar text for the current edit stack + filter.
+    fn edit_sidecar_text(&self) -> String {
+        let label = FILTERS
+            .iter()
+            .find(|(f, _)| *f == self.filter)
+            .map(|(_, label)| *label)
+            .unwrap_or("None");
+        format!("{}filter {label}\n", self.history.current().to_sidecar())
+    }
+
+    /// Autosave crop/rotation/flips/adjustments/filter to the
+    /// `.crabbyedit` sidecar as soon as they change, not only
+    /// on export, so closing the viewer never loses an edit.
+    /// Identity edits remove the sidecar. Demo items and
+    /// TIFF pages past page 0 never write. Best-effort: a
+    /// read-only folder keeps the in-memory edit. Returns
+    /// true when disk was touched.
+    fn persist_edit_sidecar(&mut self) -> bool {
+        if self.tiff_page != 0 {
+            return false;
+        }
+        let Some(path) = self.current().and_then(|i| i.path.clone()) else {
+            return false;
+        };
+        let sidecar = format!("{}.crabbyedit", path.display());
+        if self.history.current().is_identity() && self.filter.is_none() {
+            if self.sidecar_written.take().is_some() {
+                let _ = std::fs::remove_file(&sidecar);
+                return true;
+            }
+            return false;
+        }
+        let text = self.edit_sidecar_text();
+        if self.sidecar_written.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        if std::fs::write(&sidecar, &text).is_ok() {
+            self.sidecar_written = Some(text);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Export through the real pipeline (edit stack -> filter ->
     /// resize-to-fit -> encode) next to the original (demo:
     /// current directory) and persist the sidecar. Formats are
@@ -1055,7 +1119,10 @@ impl App {
             Ok(()) => {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
                     let sidecar = format!("{}.crabbyedit", path.display());
-                    let _ = std::fs::write(&sidecar, stack.to_sidecar());
+                    let text = self.edit_sidecar_text();
+                    if std::fs::write(&sidecar, &text).is_ok() {
+                        self.sidecar_written = Some(text);
+                    }
                 }
                 let quality_note = if self.export_format == ExportFormat::Jpeg {
                     format!(" q{}", self.export_jpeg_quality)
@@ -1496,6 +1563,11 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 EditBtn::FlipV => HitMeta::button("Flip vertical")
                     .role(ui::Role::ToggleButton)
                     .checked(stack.flip_v),
+                EditBtn::RotateEdit => HitMeta::button(format!(
+                    "Rotate edit 90 degrees clockwise (now {} degrees)",
+                    stack.quarter_turns as u32 * 90
+                ))
+                .shortcut("Q"),
                 EditBtn::Compare => HitMeta::button("Compare before edit")
                     .role(ui::Role::ToggleButton)
                     .checked(app.compare_before),
@@ -1804,6 +1876,7 @@ fn poll_a11y_commands(app: &mut App) -> bool {
                         let start = app.history.current();
                         edit_slider_value(app, i.min(9), value as f32);
                         app.history.commit_from(edit_slider_label(i.min(9)), start);
+                        app.persist_edit_sidecar();
                     }
                 }
             }
@@ -2768,6 +2841,7 @@ enum EditBtn {
     Reset,
     FlipH,
     FlipV,
+    RotateEdit,
     Compare,
     Export,
     Aspect(usize),
@@ -2816,14 +2890,15 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
     let row3 = [
         (EditBtn::FlipH, "Flip H"),
         (EditBtn::FlipV, "Flip V"),
+        (EditBtn::RotateEdit, "Rotate"),
         (EditBtn::Compare, "Before"),
     ];
     for (i, (btn, label)) in row3.iter().enumerate() {
         out.push((
             Rect::new(
-                x + i as f32 * (inner / 3.0),
+                x + i as f32 * (inner / 4.0),
                 y + 80.0,
-                inner / 3.0 - 6.0,
+                inner / 4.0 - 6.0,
                 32.0,
             ),
             *btn,
@@ -3626,7 +3701,75 @@ fn edit_slider_nudge(app: &mut App, dir: f32) {
     let start = app.history.current();
     edit_slider_value(app, i, frac);
     app.history.commit_from(edit_slider_label(i), start);
+    app.persist_edit_sidecar();
     app.status = format!("{} (Tab focus, arrows adjust)", edit_slider_label(i));
+}
+
+/// Reset the focused slider to its neutral value (Home in the
+/// Edit panel), as one undoable commit.
+fn edit_slider_reset(app: &mut App) {
+    let i = app.edit_focus.min(9);
+    let start = app.history.current();
+    let mut next = start;
+    if i < 9 {
+        next.adj.set_slider(i, 0.0);
+    } else {
+        next.straighten_deg = 0.0;
+    }
+    app.history.replace_current(next);
+    app.history
+        .commit_from(format!("Reset {}", edit_slider_label(i)), start);
+    app.preview_cache = None;
+    app.persist_edit_sidecar();
+    app.status = format!("{} reset to neutral", edit_slider_label(i));
+}
+
+/// Cycle the crop aspect preset (X in the Edit panel): the
+/// preset after the one whose centered crop matches the
+/// current crop, wrapping; Free clears to the full frame.
+fn edit_cycle_aspect(app: &mut App) {
+    let Some(img) = &app.image else { return };
+    let (iw, ih) = (img.width, img.height);
+    let stack = app.history.current();
+    let cur = AspectPreset::ALL.iter().position(|preset| {
+        let crop = match preset.ratio(iw, ih) {
+            Some(ratio) => CropRect::centered_aspect(iw, ih, Some(ratio)),
+            None => CropRect::FULL,
+        };
+        (crop.x - stack.crop.x).abs() < 0.001
+            && (crop.y - stack.crop.y).abs() < 0.001
+            && (crop.w - stack.crop.w).abs() < 0.001
+            && (crop.h - stack.crop.h).abs() < 0.001
+    });
+    // Advance to the next preset that actually changes the
+    // crop (Original on an uncropped photo is the full frame,
+    // so it must not swallow a keypress).
+    let start = cur.map_or(0, |i| i + 1);
+    let mut chosen = None;
+    for step in 0..AspectPreset::ALL.len() {
+        let preset = AspectPreset::ALL[(start + step) % AspectPreset::ALL.len()];
+        let crop = match preset.ratio(iw, ih) {
+            Some(ratio) => CropRect::centered_aspect(iw, ih, Some(ratio)),
+            None => CropRect::FULL,
+        };
+        if (crop.w - stack.crop.w).abs() > 0.001 || (crop.h - stack.crop.h).abs() > 0.001 {
+            chosen = Some((preset, crop));
+            break;
+        }
+    }
+    let Some((next_preset, crop)) = chosen else {
+        return;
+    };
+    let mut next = stack;
+    next.crop = crop;
+    if app
+        .history
+        .apply(format!("Crop {}", next_preset.label()), next)
+    {
+        app.preview_cache = None;
+        app.persist_edit_sidecar();
+        app.status = format!("Crop aspect: {} (X cycles)", next_preset.label());
+    }
 }
 
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
@@ -3644,6 +3787,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             let frac = (pt.x - track.x()) / track.width();
             edit_slider_value(app, i, frac);
             app.history.commit_from(edit_slider_label(i), start);
+            app.persist_edit_sidecar();
             return;
         }
     }
@@ -3694,6 +3838,17 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 next.flip_v = !next.flip_v;
                 app.history.apply("Flip vertical", next);
                 app.preview_cache = None;
+            }
+            EditBtn::RotateEdit => {
+                let mut next = stack;
+                next.quarter_turns = (next.quarter_turns + 1) % 4;
+                if app.history.apply("Rotate 90\u{b0}", next) {
+                    app.status = format!(
+                        "Edit rotation {} degrees (saved in sidecar)",
+                        app.history.current().quarter_turns as u32 * 90
+                    );
+                    app.preview_cache = None;
+                }
             }
             EditBtn::Compare => app.compare_before = !app.compare_before,
             EditBtn::Export => app.export_edited(),
@@ -3771,6 +3926,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 }
             }
         }
+        app.persist_edit_sidecar();
         return;
     }
 }
@@ -3880,6 +4036,37 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         }
     }
     let focused = app.a11y.focused_id().map(str::to_string);
+    // Edit undo/redo from the keyboard router itself (the
+    // window handler also maps these; routing here keeps the
+    // behaviour identical in tests and headless states).
+    if modifiers.ctrl && app.edit_open {
+        if let Key::Char(c) = key {
+            match c.to_ascii_lowercase() {
+                'z' if modifiers.shift => {
+                    if let Some(label) = app.history.redo() {
+                        app.status = format!("Redid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                'z' => {
+                    if let Some(label) = app.history.undo() {
+                        app.status = format!("Undid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                'y' => {
+                    if let Some(label) = app.history.redo() {
+                        app.status = format!("Redid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
     // Enter/Space activate the focused control; with no focus
     // they keep their legacy meanings below.
     if matches!(key, Key::Enter | Key::Space) && focused.is_some() {
@@ -3925,6 +4112,42 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         {
             edit_slider_nudge(app, if key == Key::Left { -1.0 } else { 1.0 });
             return false;
+        }
+        // Edit-panel keyboard depth: Up/Down move between
+        // sliders, PageUp/PageDown coarse-nudge, Home resets
+        // the focused slider to neutral. Only while the panel
+        // owns focus (no focus or a slider), so photo/group
+        // navigation elsewhere is unchanged.
+        if app.edit_open
+            && (focused.is_none()
+                || focused
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-slider:")))
+        {
+            match key {
+                Key::Up | Key::Down => {
+                    let delta = if key == Key::Up { 9 } else { 1 };
+                    app.edit_focus = (app.edit_focus + delta) % 10;
+                    let id = format!("edit-slider:{}", app.edit_focus);
+                    if !app.a11y.focus(&id) {
+                        app.pending_focus = Some(id);
+                    }
+                    app.status = format!(
+                        "{} slider (Up/Down choose, arrows adjust, Home resets)",
+                        edit_slider_label(app.edit_focus)
+                    );
+                    return false;
+                }
+                Key::PageUp | Key::PageDown => {
+                    edit_slider_nudge(app, if key == Key::PageUp { 5.0 } else { -5.0 });
+                    return false;
+                }
+                Key::Home => {
+                    edit_slider_reset(app);
+                    return false;
+                }
+                _ => {}
+            }
         }
         if in_group {
             match app.a11y.handle_key(nav_key) {
@@ -4020,6 +4243,34 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             ']' => app.set_tiff_page(1),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
+            'x' if app.edit_open => edit_cycle_aspect(app),
+            'h' if app.edit_open => {
+                let mut next = app.history.current();
+                next.flip_h = !next.flip_h;
+                if app.history.apply("Flip horizontal", next) {
+                    app.preview_cache = None;
+                    app.status = "Flip horizontal toggled".into();
+                }
+            }
+            'j' if app.edit_open => {
+                let mut next = app.history.current();
+                next.flip_v = !next.flip_v;
+                if app.history.apply("Flip vertical", next) {
+                    app.preview_cache = None;
+                    app.status = "Flip vertical toggled".into();
+                }
+            }
+            'q' if app.edit_open => {
+                let mut next = app.history.current();
+                next.quarter_turns = (next.quarter_turns + 1) % 4;
+                if app.history.apply("Rotate 90\u{b0}", next) {
+                    app.preview_cache = None;
+                    app.status = format!(
+                        "Edit rotation {} degrees (Q rotates, saved in sidecar)",
+                        app.history.current().quarter_turns as u32 * 90
+                    );
+                }
+            }
             'f' if app.edit_open => {
                 let cur = FILTERS
                     .iter()
@@ -4037,6 +4288,9 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             _ => {}
         },
         _ => {}
+    }
+    if app.edit_open {
+        app.persist_edit_sidecar();
     }
     false
 }
@@ -4092,7 +4346,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -4185,7 +4439,7 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// the real app model into the surface being captured, and
 /// unknown names are inert. States: viewer (default), gallery,
 /// albums, library, edit, anim, apng, exif/info, zoom, empty,
-/// error, slideshow, tiff-pages.
+/// error, slideshow, tiff-pages, edit-crop.
 fn apply_render_state(app: &mut App, state: &str) {
     match state {
         "gallery" | "grid" => app.grid = true,
@@ -4345,6 +4599,25 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.slideshow = false;
             app.status.clear();
             app.rebuild_library();
+        }
+        "edit-crop" => {
+            // Crop/rotate edit state driven through the real
+            // keyboard path: X cycles aspect to 1:1, Q adds a
+            // quarter turn, Down focuses Brightness, Right
+            // nudges it. Sidecar autosave is a no-op for demo
+            // items, so the shot writes nothing.
+            app.edit_open = true;
+            app.info = false;
+            app.grid = false;
+            app.albums_open = false;
+            let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+            key_mod(app, Key::Char('x'), Modifiers::NONE, vp);
+            key_mod(app, Key::Char('q'), Modifiers::NONE, vp);
+            key_mod(app, Key::Down, Modifiers::NONE, vp);
+            key_mod(app, Key::Right, Modifiers::NONE, vp);
+            app.status =
+                "Crop 1:1 + edit rotation 90\u{b0} \u{b7} X aspect \u{b7} Q rotate \u{b7} autosaved to sidecar"
+                    .into();
         }
         "slideshow" => {
             // Playing slideshow through the real toolbar
@@ -4614,6 +4887,7 @@ fn main() {
             }) => {
                 if let Some((index, start)) = app.edit_drag.take() {
                     app.history.commit_from(edit_slider_label(index), start);
+                    app.persist_edit_sidecar();
                     app.drag = None;
                     app.dragged = false;
                     // Skip the click path: the drag already applied.
@@ -4676,12 +4950,14 @@ fn main() {
                             if let Some(label) = app.history.undo() {
                                 app.status = format!("Undid {label}");
                                 app.preview_cache = None;
+                                app.persist_edit_sidecar();
                             }
                         }
                         Key::Char('y') | Key::Char('Y') => {
                             if let Some(label) = app.history.redo() {
                                 app.status = format!("Redid {label}");
                                 app.preview_cache = None;
+                                app.persist_edit_sidecar();
                             }
                         }
                         Key::Char('c') | Key::Char('C') => {
@@ -4807,6 +5083,94 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn edit_panel_keyboard_depth_focus_coarse_reset_aspect_flip_rotate_undo() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        app.edit_open = true;
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        // Up/Down move slider focus (wrapping), not photos.
+        let index = app.index;
+        key(&mut app, Key::Down, false, area);
+        assert_eq!(app.edit_focus, 1);
+        assert_eq!(app.index, index);
+        key(&mut app, Key::Up, false, area);
+        key(&mut app, Key::Up, false, area);
+        assert_eq!(app.edit_focus, 9, "focus wraps to Straighten");
+        // PageUp coarse-nudges straighten by 5 steps (0.2 of range).
+        key(&mut app, Key::PageUp, false, area);
+        assert!(app.history.current().straighten_deg > 5.0);
+        // Home resets the focused slider to neutral.
+        key(&mut app, Key::Home, false, area);
+        assert_eq!(app.history.current().straighten_deg, 0.0);
+        // X cycles crop aspect away from full frame, then on.
+        key(&mut app, Key::Char('x'), false, area);
+        assert!(!app.history.current().crop.is_full());
+        let first = app.history.current().crop;
+        key(&mut app, Key::Char('x'), false, area);
+        assert_ne!(app.history.current().crop, first);
+        // H/J flips, Q quarter-turn rotation (edit stack, not view).
+        key(&mut app, Key::Char('h'), false, area);
+        key(&mut app, Key::Char('j'), false, area);
+        key(&mut app, Key::Char('q'), false, area);
+        let stack = app.history.current();
+        assert!(stack.flip_h && stack.flip_v);
+        assert_eq!(stack.quarter_turns, 1);
+        assert_eq!(app.transform.rotation, Rotation::Deg0);
+        // Ctrl+Z / Ctrl+Y undo and redo through the key router.
+        key(&mut app, Key::Char('z'), true, area);
+        assert_eq!(app.history.current().quarter_turns, 0);
+        key(&mut app, Key::Char('y'), true, area);
+        assert_eq!(app.history.current().quarter_turns, 1);
+        // Rotate button exists in the panel layout.
+        let layout = edit_layout(1280.0, 800.0);
+        assert!(edit_buttons(&app, &layout)
+            .iter()
+            .any(|(_, b, _)| *b == EditBtn::RotateEdit));
+    }
+
+    #[test]
+    fn crop_rotate_filter_autosave_sidecar_and_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-edit-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan-pages.tiff");
+        std::fs::write(&path, demo_multipage_tiff()).unwrap();
+        let sidecar = dir.join("scan-pages.tiff.crabbyedit");
+        let _ = std::fs::remove_file(&sidecar);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_paths(vec![path.clone()], 0);
+        app.edit_open = true;
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        // Crop (X), edit rotation (Q) and filter (F) autosave
+        // without any export.
+        key(&mut app, Key::Char('x'), false, area);
+        key(&mut app, Key::Char('q'), false, area);
+        key(&mut app, Key::Char('f'), false, area);
+        let text = std::fs::read_to_string(&sidecar).expect("sidecar autosaved");
+        assert!(text.contains("crop "), "{text}");
+        assert!(text.contains("turns 1"), "{text}");
+        assert!(text.contains("filter Blur"), "{text}");
+        // Reload: stack + filter restored from the sidecar.
+        let mut app2 = App::new(suite::theme_for(ThemeKind::Light));
+        app2.open_paths(vec![path.clone()], 0);
+        assert_eq!(app2.history.current().quarter_turns, 1);
+        assert!(!app2.history.current().crop.is_full());
+        assert_eq!(app2.filter, Filter::GaussianBlur { sigma: 2.0 });
+        assert_eq!(app2.status, "Edits loaded from sidecar");
+        // Reset removes the sidecar (identity edits persist as
+        // absence, not a stale file).
+        app2.edit_open = true;
+        let layout = edit_layout(1280.0, 800.0);
+        let (rect, _, _) = edit_buttons(&app2, &layout)
+            .into_iter()
+            .find(|(_, b, _)| *b == EditBtn::Reset)
+            .unwrap();
+        edit_panel_click(&mut app2, rect.center(), 1280.0, 800.0);
+        assert!(!sidecar.exists(), "identity reset removes sidecar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn tiff_page_keys_drive_real_multipage_file() {
         let dir =
             std::env::temp_dir().join(format!("crabby-viewer-tiff-pages-{}", std::process::id()));
@@ -4929,6 +5293,18 @@ mod gui_wiring_tests {
         assert!(app.slideshow);
         assert_eq!(app.status, "Slideshow playing (Space to pause)");
         assert!(app.image.is_some());
+
+        // Edit-crop: real keyboard path (X aspect, Q rotate,
+        // Down focus, Right nudge) in the Edit panel.
+        let mut crop_app = App::new(suite::theme_for(ThemeKind::Light));
+        crop_app.open_demo();
+        apply_render_state(&mut crop_app, "edit-crop");
+        assert!(crop_app.edit_open);
+        assert_eq!(crop_app.history.current().quarter_turns, 1);
+        assert!(!crop_app.history.current().crop.is_full());
+        assert_eq!(crop_app.edit_focus, 1);
+        assert!(crop_app.history.current().adj.brightness > 0.0);
+        assert!(crop_app.status.contains("Crop 1:1"));
 
         // Unknown names are inert.
         let index = app.index;
