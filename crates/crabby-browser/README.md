@@ -89,7 +89,8 @@ Real today:
   fields/accessors), **ES modules** (`type=module`, import/
   export, dynamic `import()`, top-level await), a real **regex**
   engine (`src/regex.rs`; literals, `RegExp`, named groups
-  with `match.groups`/`$<name>`/`\k<name>`, lookbehind, string
+  with `match.groups`/`$<name>`/`\k<name>`, lookahead and
+  lookbehind, string
   match/replace/split/search, ReDoS step cap), and
   **async/await** over the synchronous drain. Bounded by
   step/depth/size caps. Architecture and limits:
