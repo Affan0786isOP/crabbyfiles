@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Docs (Dependency & supply-chain audit, 2026-12-16)
+- **Dependency audit (issue #11)**: full verified inventory of
+  the shipped workspace in `docs/DEPENDENCY_AUDIT.md` — 62
+  external crates in `Cargo.lock` (60 built on some target,
+  `password-hash`/`phc` lockfile-only), 12 direct exact-pinned
+  deps (11 in `foundation`, `argon2` in `crabby-security`), no
+  duplicate versions, no `links`, no native sources, six
+  cfg-probe build scripts, permissive licenses throughout
+  (MIT/Apache-2.0, BSD-3-Clause, BSD-1-Clause option,
+  Unicode-3.0), CI allowlist verified set-equal to the
+  lockfile, no yanked pins. Honest gaps recorded: GitHub
+  Actions pinned by major tag only, floating `@stable` Rust
+  toolchain, unpinned cargo-audit install and dev-only Pillow;
+  SHA-pinning actions is recommended follow-up. No dependency
+  added, removed, or upgraded; no UI change, no screenshots.
+
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
   grid (standalone Crabby Terminal and the embedded
