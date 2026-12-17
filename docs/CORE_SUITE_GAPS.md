@@ -8,6 +8,30 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-17 (chief round 14 landing)
+
+- Worker PRs #72-#86, #88-#93 plus round-14 Backup/Office/
+  Store depth merged (see CHANGELOG "chief round 14
+  landing"): Media HE-AAC SBR stage 2 (band tables,
+  envelope/noise Huffman) and stage 3 (QMF filterbanks,
+  patch map, limiter table, dequantization, envelope
+  gains) and MP4/M4A AAC-LC decoding and H.264 P-slice
+  CAVLC; Paint drag-handle selection scaling beside
+  free-angle rotation; Terminal selection re-anchor;
+  Calendar VALARM REPEAT/RELATED=END; Clock Egypt DST;
+  Search clipboard provider; Editor restore find state;
+  Notes restore link rewriting; Launcher .lnk parsing;
+  Backup path-aware excludes; Office Sheets *IFS;
+  Store signed security floor; Calculator/Viewer/
+  Archive/Backup/Widgets/Quick Settings/Notifications
+  render states. Still open: HE-AAC HF
+  whitening/smoothing/noise+sinusoid application,
+  inverse filtering, decoder wiring and PS (synthetic
+  fixtures only, no encoder fixture, CRC unverified);
+  gallery 1471 PNGs, refs == disk, no new exact
+  duplicates (pre-existing media-aac-huffman/synth
+  trio byte-identical).
+
 ## Closed 2026-12-16 (gap rounds)
 
 - Archive/Calendar: parser truncation/mutation no-panic sweeps
@@ -1681,24 +1705,28 @@ nothing here claims real-Windows/Mac proof.
    on a Mac; macOS libproc process sampler landed round 9,
    compile-checked for apple targets and parser-unit-tested,
    never run on a Mac, so real-Mac proof is still owed).
-6. Screenshot coverage: gallery 1399 PNGs after chief
-   integration round 14 staging (2026-12-17),
-   index counts recounted against disk, all 1399 PNGs
+6. Screenshot coverage: gallery 1471 PNGs after chief
+   integration round 14 landing (2026-12-17),
+   index counts recounted against disk, all 1471 PNGs
    referenced in
    screenshots/README.md (refs == disk, 0 missing/stale/
    duplicate refs; sha256 audit: no new exact
    duplicates, pre-existing media-aac-huffman/synth
-   trio byte-identical). Per-app counts: Notes 60,
+   trio byte-identical). Per-app counts: Notes 63,
    Clock 54, Clipboard 51, Terminal 57, Task Manager
-   48, Paint 48, Text Editor 52, Calculator 24, Image
-   Viewer 33, Store 33, Browser 86, Calendar 51,
-   Archive 43, Backup 33, Office 54, Media 40, Mail 28.
-   New Light/Dark/Glass trios this round: Calculator
-   graph-tangent, Clipboard backup-recovered, Clock
-   store-recovered, Image Viewer tiff-pages, Paint
-   rotate, Task Manager startup-macos, Text Editor
-   rename, Store rollout, Terminal xtwinops, Browser
-   cssvars.
+   48, Paint 48, Text Editor 52, Calculator 33, Image
+   Viewer 42, Store 36, Browser 86, Calendar 51,
+   Archive 52, Backup 42, Office 57, Media 40, Mail 28,
+   Notifications 15, Quick Settings 12, Widgets 12.
+   New Light/Dark/Glass trios this landing: Archive
+   drag-over/empty-archive/queue-problems, Backup
+   jobs-error/restore-conflict/restored, Calculator
+   standard/units/programmer, Image Viewer
+   empty/error/slideshow, Notes restore-links,
+   Notifications apps/dnd/history, Office sheets-ifs,
+   Quick Settings tray/calendar/confirm, Store
+   security-floor, Widgets
+   empty/calendar-next-month/configure-notes.
    Scale refresh of other surfaces still owed.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
