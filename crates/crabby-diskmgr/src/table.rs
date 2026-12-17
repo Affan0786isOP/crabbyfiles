@@ -1,0 +1,323 @@
+//! Partition-table (GPT/MBR), fstab, preferences and i18n models.
+//! Pure parsers over bytes/text: reading a device header is opt-in
+//! and read-only; nothing here writes to a disk.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TablePartition {
+    pub index: u32,
+    pub type_name: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub name: String,
+    pub unique_guid: Option<String>,
+    pub bootable: bool,
+}
+impl TablePartition {
+    pub fn sectors(&self) -> u64 { self.last_lba.saturating_sub(self.first_lba) + 1 }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionTable {
+    pub kind: &'static str, // "GPT" | "MBR" | "hybrid"
+    pub disk_guid: Option<String>,
+    pub partitions: Vec<TablePartition>,
+    pub header_crc_ok: Option<bool>,
+    pub entries_crc_ok: Option<bool>,
+    pub warnings: Vec<String>,
+}
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 }; }
+    }
+    !crc
+}
+fn guid_str(b: &[u8]) -> String {
+    if b.len() < 16 { return String::new(); }
+    let d1 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+    let d2 = u16::from_le_bytes(b[4..6].try_into().unwrap());
+    let d3 = u16::from_le_bytes(b[6..8].try_into().unwrap());
+    format!("{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{}", b[8], b[9],
+        b[10..16].iter().map(|x| format!("{x:02X}")).collect::<String>())
+}
+pub fn gpt_type_name(guid: &str) -> &'static str {
+    match guid {
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => "EFI System",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux filesystem",
+        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux swap",
+        "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" => "Microsoft Reserved",
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => "Microsoft Basic Data",
+        "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => "Windows Recovery",
+        "21686148-6449-6E6F-744E-656564454649" => "BIOS Boot",
+        "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709" => "Linux root (x86-64)",
+        "B921B045-1DF0-41C3-AF44-4C6F280D3FAE" => "Linux home",
+        "933AC7E1-2EB4-4F13-B844-0E14E2AEF915" => "Linux /var",
+        _ => "Unknown type",
+    }
+}
+pub fn mbr_type_name(t: u8) -> &'static str {
+    match t {
+        0x00 => "Empty", 0x01 => "FAT12", 0x04 | 0x06 | 0x0e => "FAT16",
+        0x07 => "NTFS/exFAT", 0x0b | 0x0c => "FAT32", 0x82 => "Linux swap",
+        0x83 => "Linux", 0x8e => "Linux LVM", 0xee => "GPT protective",
+        0xef => "EFI System", 0xfd => "Linux RAID", _ => "Unknown type",
+    }
+}
+/// Parse a partition table from the first bytes of a device/image.
+/// `sector_size` is 512 unless known otherwise. GPT entries are read
+/// from the entry array included in `data` (caller supplies enough
+/// bytes, typically 64 KiB); truncated arrays yield a warning.
+pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<PartitionTable> {
+    if data.len() < 512 || sector_size == 0 { return None; }
+    if data[510] != 0x55 || data[511] != 0xaa { return None; }
+    let mut mbr_parts = Vec::new();
+    let mut protective = false;
+    for i in 0..4 {
+        let e = &data[446 + i * 16..446 + (i + 1) * 16];
+        let ty = e[4];
+        if ty == 0 { continue; }
+        if ty == 0xee { protective = true; }
+        let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        mbr_parts.push(TablePartition {
+            index: i as u32 + 1, type_name: mbr_type_name(ty).into(),
+            first_lba: first, last_lba: first + count.saturating_sub(1),
+            name: String::new(), unique_guid: None, bootable: e[0] == 0x80,
+        });
+    }
+    let hdr_off = sector_size;
+    if data.len() >= hdr_off + 92 && &data[hdr_off..hdr_off + 8] == b"EFI PART" {
+        let h = &data[hdr_off..];
+        let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+        let stored_crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
+        let mut hdr = h[..header_size.min(h.len())].to_vec();
+        if hdr.len() >= 20 { hdr[16..20].copy_from_slice(&[0; 4]); }
+        let header_crc_ok = Some(crc32(&hdr) == stored_crc);
+        let entries_lba = u64::from_le_bytes(h[72..80].try_into().unwrap()) as usize;
+        let num = u32::from_le_bytes(h[80..84].try_into().unwrap()) as usize;
+        let entry_size = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
+        let stored_ecrc = u32::from_le_bytes(h[88..92].try_into().unwrap());
+        let start = entries_lba.saturating_mul(sector_size);
+        let need = num.saturating_mul(entry_size);
+        let mut warnings = Vec::new();
+        let entries_crc_ok = if data.len() >= start + need && entry_size >= 128 {
+            Some(crc32(&data[start..start + need]) == stored_ecrc)
+        } else { warnings.push("GPT entry array truncated in supplied bytes".into()); None };
+        let mut parts = Vec::new();
+        if entry_size >= 128 {
+            for i in 0..num {
+                let off = start + i * entry_size;
+                if off + 128 > data.len() { break; }
+                let e = &data[off..off + 128];
+                if e[0..16].iter().all(|&b| b == 0) { continue; }
+                let tg = guid_str(&e[0..16]);
+                let name_units: Vec<u16> = e[56..128].chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+                parts.push(TablePartition {
+                    index: i as u32 + 1, type_name: gpt_type_name(&tg).into(),
+                    first_lba: u64::from_le_bytes(e[32..40].try_into().unwrap()),
+                    last_lba: u64::from_le_bytes(e[40..48].try_into().unwrap()),
+                    name: String::from_utf16_lossy(&name_units),
+                    unique_guid: Some(guid_str(&e[16..32])), bootable: false,
+                });
+            }
+        }
+        let hybrid = mbr_parts.iter().any(|p| p.type_name != "GPT protective");
+        if !protective { warnings.push("GPT without protective MBR entry".into()); }
+        return Some(PartitionTable {
+            kind: if hybrid { "hybrid" } else { "GPT" },
+            disk_guid: Some(guid_str(&h[56..72])), partitions: parts,
+            header_crc_ok, entries_crc_ok, warnings,
+        });
+    }
+    if protective { return None; } // protective MBR but no readable GPT header
+    Some(PartitionTable { kind: "MBR", disk_guid: None, partitions: mbr_parts,
+        header_crc_ok: None, entries_crc_ok: None, warnings: Vec::new() })
+}
+/// Read-only header probe of a device path (never writes). Errors are
+/// honest strings (permission, not a device, short read).
+pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) { Ok(0) => break, Ok(m) => n += m, Err(e) => return Err(format!("read {path}: {e}")) }
+    }
+    buf.truncate(n);
+    parse_partition_table(&buf, 512).ok_or_else(|| format!("no MBR/GPT signature in first {n} bytes of {path}"))
+}
+
+// ---------- fstab ----------
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FstabEntry {
+    pub spec: String, pub mount_point: String, pub fs_type: String,
+    pub options: Vec<String>, pub dump: u32, pub pass: u32,
+}
+impl FstabEntry {
+    pub fn is_swap(&self) -> bool { self.fs_type == "swap" }
+    pub fn nofail(&self) -> bool { self.options.iter().any(|o| o == "nofail") }
+    pub fn read_only(&self) -> bool { self.options.iter().any(|o| o == "ro") }
+}
+pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
+    text.lines().filter_map(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { return None; }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 3 { return None; }
+        Some(FstabEntry {
+            spec: unescape_octal(f[0]), mount_point: unescape_octal(f[1]),
+            fs_type: f[2].into(),
+            options: f.get(3).map(|s| s.split(',').map(|o| o.to_string()).collect()).unwrap_or_default(),
+            dump: f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
+            pass: f.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
+        })
+    }).collect()
+}
+fn unescape_octal(s: &str) -> String {
+    let b = s.as_bytes(); let mut out = Vec::new(); let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() + 0 && i + 4 <= b.len()
+            && b[i+1..i+4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let v = b[i+1..i+4].iter().fold(0u32, |a, c| a * 8 + (c - b'0') as u32);
+            out.push(v as u8); i += 4;
+        } else { out.push(b[i]); i += 1; }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+pub fn read_fstab() -> Vec<FstabEntry> {
+    std::fs::read_to_string("/etc/fstab").map(|t| parse_fstab(&t)).unwrap_or_default()
+}
+
+// ---------- prefs + i18n ----------
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskPrefs { pub theme: String, pub locale: String, pub selected_disk: Option<String>, pub show_pseudo: bool }
+impl Default for DiskPrefs {
+    fn default() -> Self { Self { theme: "glass".into(), locale: "en".into(), selected_disk: None, show_pseudo: false } }
+}
+impl DiskPrefs {
+    pub fn serialize(&self) -> String {
+        format!("theme={}\nlocale={}\nselected_disk={}\nshow_pseudo={}\n",
+            self.theme, self.locale, self.selected_disk.as_deref().unwrap_or(""), self.show_pseudo)
+    }
+    pub fn parse(text: &str) -> Self {
+        let mut p = Self::default();
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "theme" if ["light", "dark", "glass"].contains(&v.trim()) => p.theme = v.trim().into(),
+                    "locale" => p.locale = v.trim().into(),
+                    "selected_disk" if !v.trim().is_empty() => p.selected_disk = Some(v.trim().into()),
+                    "show_pseudo" => p.show_pseudo = v.trim() == "true",
+                    _ => {}
+                }
+            }
+        }
+        p
+    }
+    pub fn path() -> std::path::PathBuf {
+        let base = std::env::var("XDG_CONFIG_HOME").map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+        base.join("crabby/diskmgr.conf")
+    }
+    pub fn load() -> Self { std::fs::read_to_string(Self::path()).map(|t| Self::parse(&t)).unwrap_or_default() }
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = Self::path();
+        if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
+        std::fs::write(p, self.serialize())
+    }
+}
+pub fn label(locale: &str, key: &str) -> &'static str {
+    let l = &locale[..locale.len().min(2)];
+    match (l, key) {
+        ("fr", "title") => "Gestion des disques", ("de", "title") => "Datenträgerverwaltung",
+        ("es", "title") => "Administración de discos",
+        ("fr", "disks") => "Disques", ("de", "disks") => "Datenträger", ("es", "disks") => "Discos",
+        ("fr", "volumes") => "Volumes", ("de", "volumes") => "Volumes", ("es", "volumes") => "Volúmenes",
+        ("fr", "free") => "libre", ("de", "free") => "frei", ("es", "free") => "libre",
+        ("fr", "refresh") => "Actualiser", ("de", "refresh") => "Aktualisieren", ("es", "refresh") => "Actualizar",
+        (_, "title") => "Disk Management", (_, "disks") => "Disks",
+        (_, "volumes") => "Volumes", (_, "free") => "free", (_, "refresh") => "Refresh",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn gpt_image() -> Vec<u8> {
+        let mut img = vec![0u8; 64 * 1024];
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[510] = 0x55; img[511] = 0xaa;
+        let h = 512;
+        img[h..h + 8].copy_from_slice(b"EFI PART");
+        img[h + 12..h + 16].copy_from_slice(&92u32.to_le_bytes());
+        img[h + 72..h + 80].copy_from_slice(&2u64.to_le_bytes());
+        img[h + 80..h + 84].copy_from_slice(&128u32.to_le_bytes());
+        img[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+        // EFI System GUID bytes (little-endian fields)
+        let esp = [0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b];
+        let e = 1024;
+        img[e..e + 16].copy_from_slice(&esp);
+        img[e + 32..e + 40].copy_from_slice(&2048u64.to_le_bytes());
+        img[e + 40..e + 48].copy_from_slice(&4095u64.to_le_bytes());
+        for (i, u) in "ESP".encode_utf16().enumerate() {
+            img[e + 56 + i * 2..e + 58 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let ecrc = crc32(&img[1024..1024 + 128 * 128]);
+        img[h + 88..h + 92].copy_from_slice(&ecrc.to_le_bytes());
+        let mut hdr = img[h..h + 92].to_vec();
+        hdr[16..20].copy_from_slice(&[0; 4]);
+        let hcrc = crc32(&hdr);
+        img[h + 16..h + 20].copy_from_slice(&hcrc.to_le_bytes());
+        img
+    }
+    #[test]
+    fn gpt_parse_crc_and_names() {
+        let t = parse_partition_table(&gpt_image(), 512).unwrap();
+        assert_eq!(t.kind, "GPT");
+        assert_eq!(t.header_crc_ok, Some(true));
+        assert_eq!(t.entries_crc_ok, Some(true));
+        assert_eq!(t.partitions.len(), 1);
+        assert_eq!(t.partitions[0].type_name, "EFI System");
+        assert_eq!(t.partitions[0].name, "ESP");
+        assert_eq!(t.partitions[0].sectors(), 2048);
+    }
+    #[test]
+    fn gpt_corrupt_crc_detected() {
+        let mut img = gpt_image();
+        img[1024 + 60] ^= 0xff;
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.entries_crc_ok, Some(false));
+    }
+    #[test]
+    fn mbr_parse() {
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55; img[511] = 0xaa;
+        img[446] = 0x80; img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&100000u32.to_le_bytes());
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert_eq!(t.kind, "MBR");
+        assert!(t.partitions[0].bootable);
+        assert_eq!(t.partitions[0].type_name, "Linux");
+        assert!(parse_partition_table(&[0u8; 512], 512).is_none());
+    }
+    #[test]
+    fn fstab_parse() {
+        let e = parse_fstab("# c\nUUID=abc / ext4 defaults 0 1\n/dev/sda2 none swap sw 0 0\nLABEL=My\\040Disk /mnt/my\\040disk vfat ro,nofail 0 2\nbad line\n");
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[2].mount_point, "/mnt/my disk");
+        assert!(e[2].nofail() && e[2].read_only());
+        assert!(e[1].is_swap());
+    }
+    #[test]
+    fn prefs_and_i18n() {
+        let p = DiskPrefs::parse("theme=dark\nlocale=fr\nselected_disk=nvme0n1\nshow_pseudo=true\njunk=1\n");
+        assert_eq!(DiskPrefs::parse(&p.serialize()), p);
+        assert_eq!(label("fr-FR", "title"), "Gestion des disques");
+        assert_eq!(label("xx", "disks"), "Disks");
+    }
+}
