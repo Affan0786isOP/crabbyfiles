@@ -370,6 +370,25 @@ app, the testing still owed before the app can be called done.
 - [ ] Startup tab backends (XDG autostart, LaunchAgents, Windows
       Run keys) on each real OS
 
+### Security Center (Tejaswi, next-phase system tools)
+
+- [ ] Backup-signal probe against a real Crabby Backup jobs file +
+      destination history (configuration-only limit stands until
+      history is read). Fixture tests done 2026-12-17
+      (none/empty/disabled/manual/scheduled) in crabby-security
+      52 lib tests passing.
+- [ ] ClamAV signature freshness on a host with ClamAV installed
+      (fresh + stale databases). Fixture bands unit-tested
+      2026-12-17; screenshot overview shows the no-engine state.
+- [ ] Agent bus `security.health` / `security.recommendations`
+      grant/refusal flow end-to-end through a host transport.
+- [ ] i18n chrome (En/Es/Fr/De) visual pass; probe evidence stays
+      English by design. Native-speaker review owed.
+- [ ] Screen-reader proof (AT-SPI/Narrator/VoiceOver) for semantic
+      hits, focus order, modal containment, live announcements.
+- [ ] Vault master-password GUI entry; SHA-1 TOTP; per-app
+      permission enumeration; IPC transport for write scopes.
+
 ### Recovery (Tejaswi, system-tools bundle)
 
 - [x] Bundle end gate 2026-12-17: crabby-recovery tests,
