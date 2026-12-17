@@ -1,7 +1,7 @@
 //! Duplicate finder: group by size first (cheap), then SHA-256 only
 //! same-size candidates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,8 @@ pub struct DuplicateGroup {
 impl DuplicateGroup {
     /// Bytes reclaimable by keeping one copy.
     pub fn wasted_bytes(&self) -> u64 {
-        self.size * (self.paths.len().saturating_sub(1) as u64)
+        self.size
+            .saturating_mul(self.paths.len().saturating_sub(1) as u64)
     }
 }
 
@@ -25,6 +26,16 @@ impl DuplicateGroup {
 /// not followed. Empty files are included only if `include_empty`.
 fn collect_files(roots: &[PathBuf], include_empty: bool) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
+    // Overlapping roots (a folder and its subfolder, or the same
+    // root twice) must not list a file twice: a file is not a
+    // duplicate of itself, and wasted-bytes would double-count.
+    // Hard links to one inode are likewise one stored copy, so
+    // they are kept once (deleting a second link reclaims
+    // nothing). Identity is (device, inode) on Unix; elsewhere
+    // the canonical path is the dedupe key.
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut stack: Vec<PathBuf> = roots.to_vec();
     while let Some(path) = stack.pop() {
         let meta = match fs::symlink_metadata(&path) {
@@ -38,6 +49,17 @@ fn collect_files(roots: &[PathBuf], include_empty: bool) -> Vec<(PathBuf, u64)> 
                 }
             }
         } else if meta.is_file() && (include_empty || meta.len() > 0) {
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_paths.insert(key) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+            }
             out.push((path, meta.len()));
         }
     }
@@ -135,5 +157,31 @@ mod tests {
         assert_eq!(groups[0].size, 1000);
         assert_eq!(groups[0].wasted_bytes(), 2000);
         assert_eq!(groups[1].size, 10);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_self_duplicate() {
+        let dir = TempDir::new("dupoverlap");
+        dir.write("a/report.txt", b"same content here");
+        let roots = vec![
+            dir.path().to_path_buf(),
+            dir.path().join("a"),
+            dir.path().to_path_buf(),
+        ];
+        assert!(find_duplicates(&roots, false).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_are_one_stored_copy() {
+        let dir = TempDir::new("duphardlink");
+        let a = dir.write("a.txt", b"linked content");
+        fs::hard_link(&a, dir.path().join("b.txt")).unwrap();
+        assert!(find_duplicates_in(dir.path()).is_empty());
+        // A real second copy still groups with the linked pair once.
+        dir.write("c.txt", b"linked content");
+        let groups = find_duplicates_in(dir.path());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].paths.len(), 2);
     }
 }

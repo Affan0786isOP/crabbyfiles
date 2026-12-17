@@ -1,0 +1,55 @@
+# Crabby Backup — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Backup"
+slug = "backup"
+tier = 2  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "Local snapshot backups with incremental diff, verify and restore — no account, no cloud required."
+category = "backup"
+accent = "#4F772D"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-backup.svg"
+
+[binary]
+package_id = "crabby-backup"
+crate_path = "crates/crabby-backup"
+crate_name = "crabby-backup"
+binary_name = "crabby-backup"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = []
+mime_types = []
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "Local snapshot backups with incremental diff, verify and restore — no account, no cloud required."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["backup", "snapshot", "restore"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/backup"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/backup"
+screenshots_dir = "screenshots/apps/backup"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "backup-stable"
+tag_prefix = "backup-v"
+
+[limits]
+honest_limits = ["Local snapshots only; no hosted/cloud backup service.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal)."]

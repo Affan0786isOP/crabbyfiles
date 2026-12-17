@@ -26,7 +26,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   byte budget. GUI: cap-drop load status itemised, 30 s
   reveal auto-hide, Insights storage line + two-step-confirm
   Clear-all, Ctrl+Shift+T previous transform. Insights
-  Light/Dark/Glass recaptured; gallery exact at 1802 after merge with current main.
+  Light/Dark/Glass recaptured; gallery exact at 1811 after merge with current main.
 ### Browser whole-app run (chief, 2026-12-17)
 - **Browser**: downloads now actually save files
   (Content-Disposition/filename*, `download` attribute,

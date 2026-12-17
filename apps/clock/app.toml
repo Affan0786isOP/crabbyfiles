@@ -1,0 +1,55 @@
+# Crabby Clock — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Clock"
+slug = "clock"
+tier = 3  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "World clock, stopwatch, countdown timers and alarms in one small app."
+category = "clock"
+accent = "#0F766E"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-clock.svg"
+
+[binary]
+package_id = "crabby-clock"
+crate_path = "crates/crabby-clock"
+crate_name = "crabby-clock"
+binary_name = "crabby-clock"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = []
+mime_types = []
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "World clock, stopwatch, countdown timers and alarms in one small app."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["clock", "timer", "stopwatch", "alarms"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/clock"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/clock"
+screenshots_dir = "screenshots/apps/clock"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "clock-stable"
+tag_prefix = "clock-v"
+
+[limits]
+honest_limits = ["Companion app (tier 3): page + bundled download, no solo launch.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal)."]
