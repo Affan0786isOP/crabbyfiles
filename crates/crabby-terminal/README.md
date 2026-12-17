@@ -28,9 +28,19 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 
 - `+ PowerShell` / `+ bash` buttons, `+` for the default profile
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
-  Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
-  (tab model caps at 64 tabs — each is a live PTY — and sanitizes
-  OSC titles for display; see `src/tabs.rs`)
+  Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close.
+  At most 64 tabs (each is a live PTY): opening another at the
+  cap is refused before spawning, with a status-bar notice, and
+  session restore likewise respawns at most 64. When tabs no
+  longer fit, they shrink to a 104px minimum and then the tab
+  bar windows between earlier/later overflow buttons (hidden
+  counts in their accessible names); the `+` button always
+  stays reachable and Ctrl+Tab still cycles every tab. OSC
+  titles are sanitized at the display boundary (controls, bidi
+  overrides/isolates, zero-width marks stripped, whitespace
+  collapsed, 128-char cap) for the tab label, accessible
+  names, pane headers and the OS window title, which follows
+  the focused pane.
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
 - Ctrl+Shift+F find in scrollback + live screen: smart-case by
   default (lowercase query = case-insensitive), Aa toggle /
@@ -131,7 +141,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
-  regions, alternate screen, OSC title (tab label follows it).
+  regions, alternate screen, OSC title (sanitized tab label /
+  window title follow it; see above).
 - **Sixel graphics** (`DCS ... q`, in the shared VT grid so the
   embedded CrabbyFiles pane renders them too): palette
   definitions in RGB and HLS, raster attributes (declared size;

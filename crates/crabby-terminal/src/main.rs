@@ -57,7 +57,7 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|find-options|
-//! shell-exited|truecolor|block-selection|settings|xtwinops seeds
+//! shell-exited|truecolor|block-selection|settings|xtwinops|tab-overflow seeds
 //! chrome focus / those
 //! screenshot-QA states (issue #11);
 
@@ -210,6 +210,82 @@ fn status_h() -> f32 {
 const BODY_BG: Color = Color::rgb(13, 17, 23);
 const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
 
+/// Hard cap on tabs (each is a live PTY). Mirrors the
+/// `MAX_TABS` cap in tabs.rs (PR #155, not yet in this base):
+/// main enforces it *before* spawning, so a refused tab never
+/// creates a PTY that is then silently dropped. At union,
+/// keep this pre-spawn check + notice and #155's
+/// `try_push`/`is_full` as the model-layer backstop.
+const MAX_TABS: usize = 64;
+/// Display cap for OSC titles in chrome/a11y/window title.
+const MAX_TAB_TITLE_CHARS: usize = 128;
+
+/// Sanitize a program-supplied OSC title for display.
+/// Standalone copy of the tabs.rs `sanitize_tab_title`
+/// contract (PR #155, not in this base — at union, delete
+/// this and call the library function): strips C0/C1/DEL
+/// controls, bidi overrides/isolates, zero-width and
+/// directional marks and BOM, collapses whitespace, caps at
+/// 128 chars with an ellipsis (exact-cap titles unmarked,
+/// char-boundary safe); empty falls back to the cleaned
+/// `fallback`, then to "Terminal".
+fn sanitize_tab_title(title: &str, fallback: &str) -> String {
+    fn clean(raw: &str) -> String {
+        let mut out = String::new();
+        let mut pending_space = false;
+        for ch in raw.chars() {
+            let stripped = ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                );
+            if stripped {
+                continue;
+            }
+            if ch.is_whitespace() {
+                pending_space = !out.is_empty();
+                continue;
+            }
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+        out
+    }
+    let cleaned = clean(title);
+    let cleaned = if cleaned.is_empty() {
+        clean(fallback)
+    } else {
+        cleaned
+    };
+    if cleaned.is_empty() {
+        return "Terminal".to_string();
+    }
+    if cleaned.chars().count() > MAX_TAB_TITLE_CHARS {
+        let mut capped: String = cleaned.chars().take(MAX_TAB_TITLE_CHARS - 1).collect();
+        capped.push('…');
+        capped
+    } else {
+        cleaned
+    }
+}
+
+/// The title chrome shows for a tab: OSC title sanitized at
+/// the display boundary, profile label as fallback. Every
+/// label / a11y name / pane header goes through here so raw
+/// program output never reaches them.
+fn display_title(tab: &TabSession) -> String {
+    sanitize_tab_title(&tab.title(), tab.kind.label())
+}
+
 struct App {
     theme: Theme,
     tabs: TabSet<TabSession>,
@@ -250,6 +326,17 @@ struct App {
     /// F6 chrome-focus mode: keys navigate controls instead of
     /// reaching the shell (plain Tab stays terminal input).
     chrome_focus: bool,
+    /// First tab shown in the tab strip when tabs overflow
+    /// (see `tab_strip_layout`); the strip follows the active
+    /// tab when it changes, but the overflow buttons can
+    /// scroll away from it without snapping back.
+    tab_scroll: usize,
+    /// Active index the strip last followed; a change means
+    /// the next layout re-centres on the active tab.
+    tab_scroll_anchor: usize,
+    /// Visible-tab capacity from the last strip layout, so
+    /// the overflow buttons page by a screenful.
+    tab_page: usize,
     quit: bool,
 }
 
@@ -288,14 +375,68 @@ impl App {
             a11y,
             a11y_shared: ui::A11yShared::new(),
             chrome_focus: false,
+            tab_scroll: 0,
+            tab_scroll_anchor: 0,
+            tab_page: 1,
             quit: false,
         };
         app.open_tab(initial, 100, 30);
         app
     }
-    fn open_tab(&mut self, kind: ProfileKind, cols: usize, rows: usize) {
+    /// Open a tab; false when refused at the tab cap. The
+    /// cap is checked before spawning, so refusal never
+    /// creates (and silently drops) a PTY, and the user gets
+    /// a status notice instead of a dead click/keypress.
+    fn open_tab(&mut self, kind: ProfileKind, cols: usize, rows: usize) -> bool {
+        if self.tabs.len() >= MAX_TABS {
+            self.notice = Some(format!(
+                "Tab limit reached ({MAX_TABS} tabs) \u{b7} close a tab before opening another"
+            ));
+            return false;
+        }
         let tab = TabSession::spawn(kind, resolve_current(kind), &self.cwd, cols, rows);
         self.tabs.push(tab);
+        if self
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Tab limit reached"))
+        {
+            self.notice = None;
+        }
+        true
+    }
+    /// OS window title: app name plus the focused pane's
+    /// sanitized OSC title (plain app name when the shell
+    /// has not set one beyond its profile label).
+    fn window_title(&self) -> String {
+        let focused = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => Some(session),
+            _ => self.tabs.active(),
+        };
+        match focused {
+            Some(tab) => {
+                let title = display_title(tab);
+                if title == tab.kind.label() {
+                    "Crabby Terminal".to_string()
+                } else {
+                    format!("Crabby Terminal \u{2014} {title}")
+                }
+            }
+            None => "Crabby Terminal".to_string(),
+        }
+    }
+    /// Tab-strip layout for width `w`, updating the stored
+    /// scroll/page state. Follows the active tab only when
+    /// it changed since the last layout, so overflow-button
+    /// scrolling is not undone by the next draw.
+    fn strip_layout(&mut self, w: f32) -> TabStrip {
+        let active = self.tabs.active_index();
+        let follow = active != self.tab_scroll_anchor;
+        let strip = tab_strip_layout(w, self.tabs.len(), active, self.tab_scroll, follow);
+        self.tab_scroll = strip.start;
+        self.tab_page = strip.capacity();
+        self.tab_scroll_anchor = active;
+        strip
     }
     /// Close a tab; returns false when the last tab closed (quit).
     fn close_tab(&mut self, index: usize) -> bool {
@@ -493,6 +634,47 @@ impl App {
                 self.blink_on = true;
                 true
             }
+            "tab-overflow" => {
+                // Twelve tabs: more than fit at minimum width,
+                // so the strip shrinks, windows and shows the
+                // earlier/later overflow buttons. Shell-less
+                // sessions (missing profile) with OSC titles
+                // fed through the real grid path — one title
+                // carries a bidi override + zero-width mark
+                // to show display sanitization. No PTYs spawn.
+                let (cols, rows) = self
+                    .tabs
+                    .active()
+                    .map(|t| (t.cols(), t.rows()))
+                    .unwrap_or((100, 30));
+                while self.tabs.len() < 12 {
+                    let session =
+                        TabSession::spawn(ProfileKind::Bash, None, &self.cwd.clone(), cols, rows);
+                    self.tabs.push(session);
+                }
+                for (i, tab) in self.tabs.iter_mut().enumerate() {
+                    let title = if i == 8 {
+                        "release\u{202e}2026\u{200b} candidate".to_string()
+                    } else {
+                        format!("build-{i:02}")
+                    };
+                    tab.feed_output(format!("\x1b]2;{title}\x07").as_bytes());
+                }
+                if let Some(tab) = self.tabs.iter_mut().nth(8) {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ cargo test -p crabby-terminal\r\ntest result: ok; 0 failed\r\n$ ",
+                    );
+                }
+                self.tabs.activate(8);
+                self.tab_scroll = 4;
+                self.tab_scroll_anchor = 8;
+                self.notice = Some(
+                    "12 tabs \u{b7} tab bar windows with earlier/later buttons \u{b7} Ctrl+Tab cycles every tab"
+                        .into(),
+                );
+                self.blink_on = true;
+                true
+            }
             _ => false,
         }
     }
@@ -545,11 +727,23 @@ impl App {
             return;
         }
         match id {
-            "new-tab" => self.open_tab(ProfileKind::default_for(Os::current()), cols, rows),
+            "tabs-prev" => {
+                self.tab_scroll = self.tab_scroll.saturating_sub(self.tab_page.max(1));
+            }
+            "tabs-next" => {
+                self.tab_scroll = self.tab_scroll.saturating_add(self.tab_page.max(1));
+            }
+            "new-tab" => {
+                self.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
+            }
             "split-right" => self.toggle_split(SplitOrientation::SideBySide, cols, rows),
             "split-down" => self.toggle_split(SplitOrientation::Stacked, cols, rows),
-            "profile:powershell" => self.open_tab(ProfileKind::PowerShell, cols, rows),
-            "profile:bash" => self.open_tab(ProfileKind::Bash, cols, rows),
+            "profile:powershell" => {
+                self.open_tab(ProfileKind::PowerShell, cols, rows);
+            }
+            "profile:bash" => {
+                self.open_tab(ProfileKind::Bash, cols, rows);
+            }
             "pane:primary" => {
                 if let Some((layout, _)) = &mut self.split {
                     layout.focus = PaneFocus::Primary;
@@ -672,6 +866,7 @@ impl App {
                 if !id.starts_with("find-")
                     && !id.starts_with("settings")
                     && !id.starts_with("tab-close:")
+                    && !id.starts_with("tabs-")
                 {
                     self.chrome_focus = false;
                 }
@@ -776,7 +971,9 @@ impl App {
                 .map(|t| TabState {
                     profile: t.kind,
                     cwd: t.cwd.clone(),
-                    title: t.title(),
+                    // Persist the sanitized display title, not
+                    // raw program output.
+                    title: display_title(t),
                 })
                 .collect(),
             self.tabs.active_index(),
@@ -788,7 +985,7 @@ impl App {
                 secondary: TabState {
                     profile: secondary.kind,
                     cwd: secondary.cwd.clone(),
-                    title: secondary.title(),
+                    title: display_title(secondary),
                 },
             });
         }
@@ -801,7 +998,13 @@ impl App {
         state.repair_cwds(&self.cwd.clone());
         self.font_size = clamp_font_size(state.font_size);
         self.tabs = TabSet::new();
-        for tab in &state.tabs {
+        self.tab_scroll = 0;
+        self.tab_scroll_anchor = 0;
+        // A hostile/oversized session file must not respawn
+        // unbounded PTYs: restore at most MAX_TABS tabs and
+        // say so when the rest are dropped.
+        let dropped = state.tabs.len().saturating_sub(MAX_TABS);
+        for tab in state.tabs.iter().take(MAX_TABS) {
             let session = TabSession::spawn(
                 tab.profile,
                 resolve_current(tab.profile),
@@ -811,7 +1014,15 @@ impl App {
             );
             self.tabs.push(session);
         }
-        self.tabs.activate(state.active);
+        if dropped > 0 {
+            self.notice = Some(format!(
+                "Session had {} tabs \u{b7} restored the first {MAX_TABS} (tab limit)",
+                state.tabs.len()
+            ));
+        }
+        let active = state.active.min(self.tabs.len().saturating_sub(1));
+        self.tabs.activate(active);
+        self.tab_scroll_anchor = self.tabs.active_index();
         self.split = state.split.map(|split| {
             let session = TabSession::spawn(
                 split.secondary.profile,
@@ -912,25 +1123,148 @@ impl App {
 }
 
 // ---------- layout ----------
-fn tab_width(w: f32, count: usize) -> f32 {
-    let avail = (w - 664.0).max(200.0);
-    (avail / count.max(1) as f32).clamp(120.0, 220.0)
+/// Tab strip geometry. Tabs shrink from 220px to a 104px
+/// minimum before the strip windows: past that, a visible
+/// window of tabs sits between earlier/later overflow
+/// buttons, and the new-tab button always stays inside the
+/// strip (left of the split/profile launchers) instead of
+/// tabs running off the right edge over them.
+const TAB_MIN_W: f32 = 104.0;
+const TAB_MAX_W: f32 = 220.0;
+const TAB_GAP: f32 = 6.0;
+const TAB_STRIP_LEFT: f32 = 10.0;
+const TAB_OVERFLOW_BTN_W: f32 = 28.0;
+const NEW_TAB_BTN_W: f32 = 34.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabStrip {
+    /// Visible tab range `start..end`.
+    start: usize,
+    end: usize,
+    /// Width of each visible tab.
+    width: f32,
+    /// Earlier/later overflow buttons; both present (one
+    /// possibly disabled) whenever the strip windows, so
+    /// geometry does not jump while scrolling.
+    prev: Option<Rect>,
+    next: Option<Rect>,
+    new_tab: Rect,
+    count: usize,
 }
-fn tab_rect(i: usize, w: f32, count: usize) -> Rect {
-    Rect::new(
-        10.0 + i as f32 * (tab_width(w, count) + 6.0),
-        8.0,
-        tab_width(w, count),
-        32.0,
-    )
+
+impl TabStrip {
+    fn capacity(&self) -> usize {
+        self.end - self.start
+    }
+    fn hidden_before(&self) -> usize {
+        self.start
+    }
+    fn hidden_after(&self) -> usize {
+        self.count - self.end
+    }
+    fn rect(&self, i: usize) -> Rect {
+        let lead = if self.prev.is_some() {
+            TAB_OVERFLOW_BTN_W + TAB_GAP
+        } else {
+            0.0
+        };
+        Rect::new(
+            TAB_STRIP_LEFT + lead + (i - self.start) as f32 * (self.width + TAB_GAP),
+            8.0,
+            self.width,
+            32.0,
+        )
+    }
+    fn close_rect(&self, i: usize) -> Rect {
+        let r = self.rect(i);
+        Rect::new(r.right() - 28.0, r.y() + 6.0, 20.0, 20.0)
+    }
 }
-fn tab_close_rect(i: usize, w: f32, count: usize) -> Rect {
-    let r = tab_rect(i, w, count);
-    Rect::new(r.right() - 28.0, r.y() + 6.0, 20.0, 20.0)
-}
-fn new_tab_rect(w: f32, count: usize) -> Rect {
-    let x = 10.0 + count as f32 * (tab_width(w, count) + 6.0) + 2.0;
-    Rect::new(x, 8.0, 34.0, 32.0)
+
+/// Pure strip layout for window width `w`. `scroll` is the
+/// requested first visible tab; with `follow_active` the
+/// window is adjusted the minimum amount to show `active`
+/// (keyboard cycling / Alt+digit / new tab), otherwise the
+/// scroll position is honoured (overflow-button paging may
+/// legitimately leave the active tab off-strip).
+fn tab_strip_layout(
+    w: f32,
+    count: usize,
+    active: usize,
+    scroll: usize,
+    follow_active: bool,
+) -> TabStrip {
+    // Split buttons start at w-472; keep the whole strip
+    // (tabs + overflow + new-tab) left of them. On very
+    // narrow windows the launchers already overlap the
+    // strip's home; keep at least one minimum tab usable.
+    let strip_right = (w - 482.0).max(TAB_STRIP_LEFT + TAB_MIN_W + TAB_GAP + NEW_TAB_BTN_W);
+    let avail_tabs = (strip_right - TAB_STRIP_LEFT - TAB_GAP - NEW_TAB_BTN_W).max(TAB_MIN_W);
+    if count == 0 {
+        return TabStrip {
+            start: 0,
+            end: 0,
+            width: TAB_MAX_W,
+            prev: None,
+            next: None,
+            new_tab: Rect::new(TAB_STRIP_LEFT, 8.0, NEW_TAB_BTN_W, 32.0),
+            count,
+        };
+    }
+    let ideal = (avail_tabs - TAB_GAP * (count - 1) as f32) / count as f32;
+    if ideal >= TAB_MIN_W {
+        // Everything fits, shrinking below the old 120px
+        // floor before any windowing is needed.
+        let width = ideal.min(TAB_MAX_W);
+        let new_x = TAB_STRIP_LEFT + count as f32 * width + count as f32 * TAB_GAP;
+        return TabStrip {
+            start: 0,
+            end: count,
+            width,
+            prev: None,
+            next: None,
+            new_tab: Rect::new(new_x, 8.0, NEW_TAB_BTN_W, 32.0),
+            count,
+        };
+    }
+    // Windowed: reserve both overflow buttons, fit as many
+    // minimum-width tabs as possible, then widen the visible
+    // tabs to fill the strip.
+    let reserve = 2.0 * (TAB_OVERFLOW_BTN_W + TAB_GAP);
+    let capacity = (((avail_tabs - reserve + TAB_GAP) / (TAB_MIN_W + TAB_GAP)).floor() as usize)
+        .clamp(1, count);
+    let width = ((avail_tabs - reserve - TAB_GAP * (capacity - 1) as f32) / capacity as f32)
+        .clamp(TAB_MIN_W, TAB_MAX_W);
+    let mut start = scroll.min(count - capacity);
+    if follow_active {
+        let active = active.min(count - 1);
+        if active < start {
+            start = active;
+        } else if active >= start + capacity {
+            start = active + 1 - capacity;
+        }
+    }
+    let tabs_x = TAB_STRIP_LEFT + TAB_OVERFLOW_BTN_W + TAB_GAP;
+    let tabs_right = tabs_x + capacity as f32 * width + (capacity - 1) as f32 * TAB_GAP;
+    TabStrip {
+        start,
+        end: start + capacity,
+        width,
+        prev: Some(Rect::new(TAB_STRIP_LEFT, 8.0, TAB_OVERFLOW_BTN_W, 32.0)),
+        next: Some(Rect::new(
+            tabs_right + TAB_GAP,
+            8.0,
+            TAB_OVERFLOW_BTN_W,
+            32.0,
+        )),
+        new_tab: Rect::new(
+            tabs_right + TAB_GAP + TAB_OVERFLOW_BTN_W + TAB_GAP,
+            8.0,
+            NEW_TAB_BTN_W,
+            32.0,
+        ),
+        count,
+    }
 }
 fn profile_rect(i: usize, w: f32) -> Rect {
     // Right-aligned PowerShell / bash launchers.
@@ -1021,6 +1355,8 @@ fn pane_close_rect(rect: Rect) -> Rect {
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     app.hits.clear();
+    // Before borrowing the theme: layout mutates scroll state.
+    let strip = app.strip_layout(w);
     let t = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -1047,9 +1383,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Rect::new(0.0, tab_bar_h() - 1.0, w, 1.0),
         suite::palette(t.kind).accent,
     );
-    let count = app.tabs.len();
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let r = tab_rect(i, w, count);
+    for (i, tab) in app
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (strip.start..strip.end).contains(i))
+    {
+        let r = strip.rect(i);
         let active = i == app.tabs.active_index();
         let hov = r.contains(app.hover);
         if active {
@@ -1078,11 +1418,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         } else {
             p.circle(Point::new(r.x() + 16.0, r.center().y), 5.0, dot);
         }
-        let label = text.fit(&tab.title(), 13.5, r.width() - 62.0);
+        let shown_title = display_title(tab);
+        // Narrow tabs reclaim padding so the label keeps a
+        // readable run of characters beside dot and close.
+        let (label_x, label_room) = if r.width() < 130.0 {
+            (24.0, r.width() - 54.0)
+        } else {
+            (28.0, r.width() - 62.0)
+        };
+        let label = text.fit(&shown_title, 13.5, label_room.max(0.0));
         text.draw(
             &mut p,
             &label,
-            r.x() + 28.0,
+            r.x() + label_x,
             r.center().y + 5.0,
             13.5,
             if active {
@@ -1091,25 +1439,24 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 Color::rgb(0xc9, 0xd6, 0xe6)
             },
         );
-        app.hits.push_semantic(
-            r,
-            format!("tab:{i}"),
-            HitMeta::button(format!(
-                "{} tab: {}{}",
-                tab.kind.label(),
-                tab.title(),
-                if tab.exited { " (exited)" } else { "" }
-            ))
-            .role(Role::Tab)
-            .group("Terminal tabs")
-            .selected(active)
-            .shortcut(format!("Alt+{}", i + 1)),
-        );
-        let cr = tab_close_rect(i, w, count);
+        let mut meta = HitMeta::button(format!(
+            "{} tab: {}{}",
+            tab.kind.label(),
+            shown_title,
+            if tab.exited { " (exited)" } else { "" }
+        ))
+        .role(Role::Tab)
+        .group("Terminal tabs")
+        .selected(active);
+        if i < 9 {
+            meta = meta.shortcut(format!("Alt+{}", i + 1));
+        }
+        app.hits.push_semantic(r, format!("tab:{i}"), meta);
+        let cr = strip.close_rect(i);
         app.hits.push_semantic(
             cr,
             format!("tab-close:{i}"),
-            HitMeta::button(format!("Close tab: {}", tab.title())),
+            HitMeta::button(format!("Close tab: {shown_title}")),
         );
         if cr.contains(app.hover) {
             p.rounded_rect(cr, 5.0, t.surface_hover);
@@ -1123,20 +1470,90 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             Color::rgb(0x9d, 0xb0, 0xc6),
         );
     }
+    // Overflow paging buttons (windowed strip only). Both
+    // stay registered; the exhausted direction is disabled
+    // and dimmed, and labels carry the hidden-tab count.
+    for (rect, id, glyph, hidden, what) in [
+        (
+            strip.prev,
+            "tabs-prev",
+            "\u{2039}",
+            strip.hidden_before(),
+            "earlier",
+        ),
+        (
+            strip.next,
+            "tabs-next",
+            "\u{203a}",
+            strip.hidden_after(),
+            "later",
+        ),
+    ] {
+        let Some(r) = rect else { continue };
+        let enabled = hidden > 0;
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(if enabled {
+                format!("Show {what} tabs ({hidden} hidden)")
+            } else {
+                format!("No {what} tabs hidden")
+            })
+            .disabled(!enabled),
+        );
+        suite::button_surface(
+            &mut p,
+            r,
+            if enabled {
+                suite::Btn::Normal
+            } else {
+                suite::Btn::Disabled
+            },
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: enabled && r.contains(app.hover),
+                ..Default::default()
+            },
+        );
+        text.draw(
+            &mut p,
+            glyph,
+            r.center().x - 4.0,
+            r.center().y + 6.0,
+            17.0,
+            if enabled {
+                t.text
+            } else {
+                Color::rgb(0x7d, 0x8d, 0xa3)
+            },
+        );
+    }
     // New-tab (+ = default profile) and profile launchers.
-    let nr = new_tab_rect(w, count);
-    if nr.right() < w - 566.0 {
+    // The strip layout always leaves room for it; at the tab
+    // cap it stays clickable so the refusal notice explains
+    // itself instead of the button silently vanishing.
+    let nr = strip.new_tab;
+    {
+        let at_cap = app.tabs.len() >= MAX_TABS;
         app.hits.push_semantic(
             nr,
             "new-tab",
-            HitMeta::button("New tab")
-                .access_key('n')
-                .shortcut("Ctrl+Shift+T"),
+            HitMeta::button(if at_cap {
+                format!("New tab (limit of {MAX_TABS} reached)")
+            } else {
+                "New tab".to_string()
+            })
+            .access_key('n')
+            .shortcut("Ctrl+Shift+T"),
         );
         suite::button_surface(
             &mut p,
             nr,
-            suite::Btn::Normal,
+            if at_cap {
+                suite::Btn::Disabled
+            } else {
+                suite::Btn::Normal
+            },
             &suite::palette(t.kind),
             suite::BtnState {
                 hover: nr.contains(app.hover),
@@ -1149,7 +1566,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             nr.center().x - 5.0,
             nr.center().y + 6.0,
             18.0,
-            t.text,
+            if at_cap {
+                Color::rgb(0x7d, 0x8d, 0xa3)
+            } else {
+                t.text
+            },
         );
     }
     for (i, orientation) in [SplitOrientation::SideBySide, SplitOrientation::Stacked]
@@ -1302,7 +1723,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     HitMeta::button(format!(
                         "Pane 1 terminal: {} \u{2014} {}{}",
                         tab.kind.label(),
-                        tab.title(),
+                        display_title(tab),
                         if layout.focus == PaneFocus::Primary {
                             " (focused)"
                         } else {
@@ -1318,7 +1739,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     HitMeta::button(format!(
                         "Pane 2 terminal: {} \u{2014} {}{}",
                         secondary.kind.label(),
-                        secondary.title(),
+                        display_title(secondary),
                         if layout.focus == PaneFocus::Secondary {
                             " (focused)"
                         } else {
@@ -1384,7 +1805,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     HitMeta::button(format!(
                         "Terminal: {} \u{2014} {}",
                         tab.kind.label(),
-                        tab.title()
+                        display_title(tab)
                     ))
                     .role(Role::Group)
                     .selected(true),
@@ -1865,7 +2286,7 @@ fn draw_pane(
         } else {
             p.circle(Point::new(hr.x() + 16.0, hr.center().y), 4.5, dot);
         }
-        let title = format!("{label} · {} — {}", tab.kind.label(), tab.title());
+        let title = format!("{label} · {} — {}", tab.kind.label(), display_title(tab));
         let shown = text.fit(
             &title,
             12.5,
@@ -2270,13 +2691,27 @@ fn click(
             return true;
         }
     }
-    let count = app.tabs.len();
-    for i in 0..count {
-        if tab_close_rect(i, w, count).contains(pt) {
+    let strip = app.strip_layout(w);
+    if let Some(r) = strip.prev {
+        if r.contains(pt) && strip.hidden_before() > 0 {
+            app.a11y.pointer_focus("tabs-prev");
+            app.activate("tabs-prev", cols, rows);
+            return true;
+        }
+    }
+    if let Some(r) = strip.next {
+        if r.contains(pt) && strip.hidden_after() > 0 {
+            app.a11y.pointer_focus("tabs-next");
+            app.activate("tabs-next", cols, rows);
+            return true;
+        }
+    }
+    for i in strip.start..strip.end {
+        if strip.close_rect(i).contains(pt) {
             app.a11y.pointer_focus(&format!("tab-close:{i}"));
             return app.close_tab(i);
         }
-        if tab_rect(i, w, count).contains(pt) {
+        if strip.rect(i).contains(pt) {
             app.a11y.pointer_focus(&format!("tab:{i}"));
             app.tabs.activate(i);
             app.selection = None;
@@ -2286,7 +2721,7 @@ fn click(
             return true;
         }
     }
-    if new_tab_rect(w, count).contains(pt) && new_tab_rect(w, count).right() < w - 566.0 {
+    if strip.new_tab.contains(pt) {
         app.a11y.pointer_focus("new-tab");
         app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
         return true;
@@ -3108,7 +3543,7 @@ fn main() {
     }
 
     let config = WindowConfig {
-        title: "Crabby Terminal".into(),
+        title: app.window_title(),
         width: w0,
         height: h0,
     };
@@ -3129,11 +3564,20 @@ fn main() {
     } else {
         None
     };
+    let mut shown_window_title = config.title.clone();
     loop {
         let (cols, rows) = grid_size(&text, w as f32, h as f32, app.font_size);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         app.sync_cell_px(&text);
         let mut dirty = app.poll_all(primary, secondary);
+        // OS window title follows the focused pane's
+        // sanitized OSC title; only touch the window when
+        // it actually changed.
+        let title = app.window_title();
+        if title != shown_window_title {
+            window.set_title(&title);
+            shown_window_title = title;
+        }
         if app.poll_a11y_commands(cols, rows) {
             dirty = true;
         }
@@ -3635,6 +4079,9 @@ mod tests {
             a11y: SuiteA11y::load(),
             a11y_shared: ui::A11yShared::new(),
             chrome_focus: false,
+            tab_scroll: 0,
+            tab_scroll_anchor: 0,
+            tab_page: 1,
             quit: false,
         }
     }
@@ -3779,6 +4226,141 @@ mod tests {
         assert!(lines.contains(&format!("ESC[6;{ch};{cw}t")), "{lines}");
         assert!(lines.contains(&format!("ESC[8;{rows};{cols}t")), "{lines}");
         assert!(app.notice.as_deref().unwrap().contains("XTWINOPS"));
+    }
+
+    #[test]
+    fn sanitize_tab_title_strips_hostile_and_caps() {
+        // Controls, bidi override/isolate, zero-width, BOM
+        // and directional marks never reach chrome.
+        assert_eq!(
+            sanitize_tab_title(
+                "a\u{1b}[31m\u{202e}b\u{200b}c\u{feff}\u{200e}d\u{85}e",
+                "bash"
+            ),
+            "a[31mbcde"
+        );
+        assert_eq!(
+            sanitize_tab_title("  build \t\n  release  ", "bash"),
+            "build release"
+        );
+        // Empty/hostile-only titles fall back, then to Terminal.
+        assert_eq!(sanitize_tab_title("\u{202e}\u{200b}", "bash"), "bash");
+        assert_eq!(sanitize_tab_title("", "\u{7}"), "Terminal");
+        // Exact cap unmarked; one over caps with ellipsis at
+        // exactly the cap, char-boundary safe.
+        let exact = "x".repeat(MAX_TAB_TITLE_CHARS);
+        assert_eq!(sanitize_tab_title(&exact, "bash"), exact);
+        let over = sanitize_tab_title(&"\u{e9}".repeat(MAX_TAB_TITLE_CHARS + 5), "bash");
+        assert_eq!(over.chars().count(), MAX_TAB_TITLE_CHARS);
+        assert!(over.ends_with('…'));
+    }
+
+    #[test]
+    fn tab_strip_shrinks_then_windows_inside_strip() {
+        // Few tabs: full width, no overflow buttons.
+        let strip = tab_strip_layout(1280.0, 2, 0, 0, true);
+        assert_eq!((strip.start, strip.end), (0, 2));
+        assert_eq!(strip.width, TAB_MAX_W);
+        assert!(strip.prev.is_none() && strip.next.is_none());
+        // Six tabs shrink below the old 120px floor instead
+        // of running over the split/profile launchers.
+        let strip = tab_strip_layout(1280.0, 6, 5, 0, true);
+        assert_eq!((strip.start, strip.end), (0, 6));
+        assert!(strip.width < 120.0 && strip.width >= TAB_MIN_W, "{strip:?}");
+        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        // Twelve tabs window: overflow buttons present, every
+        // rect inside the strip, new-tab still reachable.
+        let strip = tab_strip_layout(1280.0, 12, 8, 4, true);
+        assert_eq!((strip.start, strip.end), (4, 10), "{strip:?}");
+        assert_eq!(strip.hidden_before(), 4);
+        assert_eq!(strip.hidden_after(), 2);
+        for i in strip.start..strip.end {
+            assert!(strip.rect(i).right() <= 1280.0 - 482.0, "{strip:?}");
+            assert!(strip.close_rect(i).right() <= strip.rect(i).right());
+        }
+        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        // Following the active tab adjusts minimally...
+        let strip = tab_strip_layout(1280.0, 12, 11, 0, true);
+        assert_eq!((strip.start, strip.end), (6, 12), "{strip:?}");
+        let strip = tab_strip_layout(1280.0, 12, 0, 5, true);
+        assert_eq!(strip.start, 0, "{strip:?}");
+        // ...but paging without follow may leave it off-strip,
+        // and scroll clamps at both ends.
+        let strip = tab_strip_layout(1280.0, 12, 0, 99, false);
+        assert_eq!((strip.start, strip.end), (6, 12), "{strip:?}");
+        // At the 64-tab cap the strip still fits its bounds.
+        let strip = tab_strip_layout(1280.0, MAX_TABS, 63, 0, true);
+        assert_eq!(strip.end, MAX_TABS);
+        assert!(strip.new_tab.right() <= 1280.0 - 482.0, "{strip:?}");
+        // Empty set is inert but keeps the new-tab button.
+        let strip = tab_strip_layout(1280.0, 0, 0, 0, true);
+        assert_eq!(strip.capacity(), 0);
+    }
+
+    #[test]
+    fn open_tab_refuses_at_cap_with_notice_before_spawn() {
+        let mut app = test_app();
+        while app.tabs.len() < MAX_TABS {
+            app.tabs.push(TabSession::spawn(
+                ProfileKind::Bash,
+                None,
+                &PathBuf::from("/"),
+                100,
+                30,
+            ));
+        }
+        assert!(!app.open_tab(ProfileKind::Bash, 100, 30));
+        assert_eq!(app.tabs.len(), MAX_TABS);
+        assert!(
+            app.notice.as_deref().unwrap().contains("Tab limit reached"),
+            "{:?}",
+            app.notice
+        );
+    }
+
+    #[test]
+    fn tab_overflow_render_state_windows_and_sanitizes() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("tab-overflow"));
+        assert_eq!(app.tabs.len(), 12);
+        assert_eq!(app.tabs.active_index(), 8);
+        // The bidi/zero-width OSC title displays sanitized.
+        let active = app.tabs.active().unwrap();
+        assert_eq!(display_title(active), "release2026 candidate");
+        assert_eq!(
+            app.window_title(),
+            "Crabby Terminal \u{2014} release2026 candidate"
+        );
+        let strip = app.strip_layout(1280.0);
+        assert_eq!((strip.start, strip.end), (4, 10), "{strip:?}");
+        // Paging earlier scrolls without snapping back to the
+        // active tab on the next layout.
+        app.activate("tabs-prev", 100, 30);
+        let strip = app.strip_layout(1280.0);
+        assert_eq!(strip.start, 0, "{strip:?}");
+        app.activate("tabs-next", 100, 30);
+        let strip = app.strip_layout(1280.0);
+        assert_eq!(strip.start, 6, "{strip:?}");
+        assert!(app.notice.as_deref().unwrap().contains("12 tabs"));
+        // Draw registers only visible tabs plus the paging
+        // buttons, with hidden counts in their names.
+        app.tab_scroll = 4;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mut fb, 1280.0, 800.0, 1.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(
+            ids.contains(&"tabs-prev") && ids.contains(&"tabs-next"),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&"tab:8") && !ids.contains(&"tab:0"), "{ids:?}");
+        let prev = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "tabs-prev")
+            .unwrap()
+            .2;
+        assert_eq!(prev.label, "Show earlier tabs (4 hidden)");
     }
 
     #[test]
