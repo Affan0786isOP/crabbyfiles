@@ -4238,9 +4238,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
                     "foldercounts" => ViewChoice::FolderCounts,
-                    _ => return Err(format!(
+                    _ => {
+                        return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
-                    )),
+                    ))
+                    }
                 };
             }
             other if other.starts_with("--theme=") => {
@@ -4259,9 +4261,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "smart" => ViewChoice::Smart,
                     "attachment" => ViewChoice::Attachment,
                     "foldercounts" => ViewChoice::FolderCounts,
-                    _ => return Err(format!(
+                    _ => {
+                        return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts)"
-                    )),
+                    ))
+                    }
                 };
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
