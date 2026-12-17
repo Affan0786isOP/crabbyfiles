@@ -117,6 +117,39 @@ nothing here claims real-Windows/Mac proof.
   Per-entry reads re-derive the key (stateless core API), so
   integrity/extract over many entries in one solid encrypted
   folder repeats the KDF per entry.
+- Archive: third-party 7z interop verified both directions
+  (worker branch `agent/archive-7z-interop`). Inbound: three
+  archives written by py7zr 1.1.4 (Python 3.12, fixture-only
+  tool, no product dependency) are pinned as
+  `sevenzip_fixture_py7zr_{lzma,aes,aes_header}.hex` with
+  generation parameters in the core test comments: plain
+  solid LZMA (explicit filter; py7zr's default chain adds
+  BCJ, which this reader honestly refuses), solid
+  LZMA2+AES-256 encrypted entries with a plain header, and
+  the same with an AES-encrypted header ("encrypt file
+  names"). Core and Archive-app tests list/read/extract all
+  three, including no-password refusal and
+  wrong-password-or-corrupt. One real bug found and fixed:
+  py7zr's header folder carries no digest, so a wrong
+  password decrypted to garbage that failed header parsing
+  with a bare parse error; that path now reports
+  wrong-password-or-corrupt like the entry path. Outbound:
+  Crabby-written archives from the new
+  `sevenzip_write_sample` core example (Copy, Deflate, and
+  LZMA solid folders; files + empty file + directory, fixed
+  mtimes) were listed, integrity-tested, and extracted with
+  exact contents by libarchive 3.7.2 (system library via
+  libarchive-c 5.3), and listed/`test()`-verified by py7zr
+  1.1.4. Honest limits: no real 7-Zip binary archive has
+  been read yet (py7zr is the encrypted-archive writer
+  proven; libarchive itself refuses encrypted 7z), py7zr
+  1.1.4 `extractall` fails on Crabby-written solid archives
+  that carry a folder digest (its folder-CRC check fires
+  after the first substream is output; `test()` passes and
+  libarchive extracts fine, so the writer keeps the
+  spec-valid folder digest for now), and compressed/
+  encrypted RAR remains open in remaining #2. No UI surface
+  changed, so no new screenshots.
 - PDF: signature creation + verification (Ed25519 detached CMS).
 - PDF: compressed object streams + xref streams in the scan
   layer (previously render-only): `/W` widths, entry types
@@ -704,12 +737,12 @@ nothing here claims real-Windows/Mac proof.
    Closed.)
 2. Archive: compressed/encrypted RAR extraction, including
    compressed/encrypted split-volume entries (stored
-   RAR4/RAR5 landed, split-volume stored landed round 3),
-   third-party 7z interop verification (including a real
-   7-Zip/py7zr-written AES-encrypted archive and
-   header-encrypted archive, and a third-party reader
-   opening Crabby-written 7z). RAR writing stays unoffered
-   (proprietary format).
+   RAR4/RAR5 landed, split-volume stored landed round 3).
+   Third-party 7z interop is verified for py7zr-written
+   AES/header-encrypted archives inbound and libarchive
+   reading Crabby-written 7z outbound (see Closed); a real
+   7-Zip-binary-written archive is still untested. RAR
+   writing stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream, Standard-handler decryption,
    password prompt UI, hybrid /XRefStm precedence and
@@ -734,6 +767,5 @@ nothing here claims real-Windows/Mac proof.
    verified against disk, sha256 audit finds no exact
    duplicates, all PNGs referenced in the index.
 7. Real-hardware verification debt across all apps: Windows
-   and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
-   a third-party 7z reader opening Crabby-written archives.
+   and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.
