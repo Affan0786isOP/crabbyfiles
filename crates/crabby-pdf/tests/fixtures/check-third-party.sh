@@ -124,4 +124,11 @@ if command -v pdfsig >/dev/null 2>&1; then
         | sed 's/^/NOTE pdfsig /'
 fi
 
+# Embedded files: poppler lists both attachments (the
+# nested /Kids entry included), matching Crabby's model.
+check "pdfinfo crabby-attachments.pdf" pdfinfo crabby-attachments.pdf
+expect "attachments count" "2 embedded files" pdfdetach -list crabby-attachments.pdf
+expect "attachments notes" "notes.txt" pdfdetach -list crabby-attachments.pdf
+expect "attachments csv" "data.csv" pdfdetach -list crabby-attachments.pdf
+
 exit $fail
