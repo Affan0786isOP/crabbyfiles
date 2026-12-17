@@ -35,14 +35,40 @@ Passwords below are fixture-only test values, not secrets.
   wrong password is refused. Added 2026-12-17: the first
   encrypted fixture from a producer other than Ghostscript.
 
-Still owed (no producer for them exists on the QA VM —
-Ghostscript 10.02 pdfwrite supports only encryption
-revisions 2 and 3, LibreOffice 24.2 writes R3 RC4, and
-there is no qpdf/pikepdf/Acrobat): an Acrobat/qpdf corpus
-with AES-256 R6, a producer-linearized file, and a
-producer hybrid-reference file. R5/R6, linearized and
-hybrid handling remain validated against synthetic
-fixtures only until such a corpus can be generated.
+- `qpdf-linearized.pdf`, `qpdf-aes256-r6.pdf`,
+  `qpdf-objstm.pdf`, `qpdf-linearized-aes256.pdf` — the
+  LibreOffice producer fixture rewritten by pikepdf 10.18.4 /
+  libqpdf 12.4.2 (fixture tool only, venv outside the repo;
+  landed PR #41): `save(linearize=True,
+  deterministic_id=True)`, AES-256 R6 encryption (user
+  `crabby-user`, owner `crabby-owner`),
+  `ObjectStreamMode.generate`, and linearized+R6. None of
+  them is a hybrid-reference file (no `/XRefStm` in any
+  committed fixture — verified by grep).
+
+Still owed: an Acrobat-produced corpus and a true
+hybrid-reference producer file. There is no Acrobat on the
+QA VM, and no producer available here writes hybrid
+`/XRefStm` files (Ghostscript/LibreOffice write classic
+tables, qpdf writes xref streams or tables, not hybrid
+companions), so neither can be generated honestly here;
+faking producer provenance is not an option. Hybrid
+handling is validated against the in-tree synthetic
+fixtures instead (`sample::hybrid_sample_pdf` — canonical
+disjoint table/stream split, catalog/pages/Info in an
+object stream — and `hybrid_conflicting_sample_pdf` —
+stream-wins precedence conflicts), generated in code by
+`build_hybrid` in `crates/crabby-pdf/src/sample.rs`.
+Poppler (`pdfinfo`/`pdftotext`, re-checked 2026-12-17)
+reads the canonical synthetic hybrid cleanly (title, 2
+pages, text) but refuses the conflicting and
+corrupt-`/XRefStm` variants; Crabby resolves the
+conflicting variant by the ISO 32000 §7.5.8.4 stream-wins
+rule and recovers the corrupt-pointer variants with the
+defect reported in the scan error (see the
+`hybrid_corrupt_*` tests in `scan`/`decrypt`/`document`
+and `render`). That recovery is Crabby behaviour pinned
+by tests, not producer interop proof.
 
 ## Crabby-written updates (outbound)
 
