@@ -4054,6 +4054,8 @@ impl SemanticApp for SecurityApp {
             desc("security", "evaluate", "Evaluate one scope decision without executing anything", false, false, schema(&[("scope", "string", true)])),
             desc("security", "status", "Protection status; refuses until the read-status scope is granted and the agent API is enabled", false, false, schema(&[])),
             desc("security", "checks", "Security checks; refuses until the list-checks scope is granted and the agent API is enabled", false, false, schema(&[])),
+            desc("security", "health", "One-line protection health; healthy only when nothing is unverified or flagged; refuses until the read-status scope is granted and the agent API is enabled", false, false, schema(&[])),
+            desc("security", "recommendations", "Prioritized recommendations from checks; refuses until the list-checks scope is granted and the agent API is enabled", false, false, schema(&[])),
             desc("security", "audit", "Hash-chained security audit tail for decisions made through this adapter", false, false, schema(&[("limit", "integer", false)])),
         ]
     }
@@ -4093,6 +4095,16 @@ impl SemanticApp for SecurityApp {
             "checks" => {
                 self.authorize("security.checks.list")?;
                 let text = crabby_security::api_list_checks(&self.report);
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "health" => {
+                self.authorize("security.health")?;
+                let text = crabby_security::api_health(&self.report);
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "recommendations" => {
+                self.authorize("security.recommendations.list")?;
+                let text = crabby_security::api_recommendations(&self.report);
                 read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
             }
             "audit" => {
@@ -4197,7 +4209,11 @@ impl SemanticApp for RecoveryApp {
             "health" => read(self.dispatch("recovery.health", "", "")?),
             "export" => read(self.dispatch("recovery.export", "", "")?),
             "plan_retention" => {
-                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let keep = args
+                    .get("keep_last")
+                    .and_then(|v| v.as_f64())
+                    .map(|n| (n as i64).to_string())
+                    .unwrap_or_default();
                 let result = self.dispatch("recovery.plan_retention", "", &keep)?;
                 mutated(result, "plan only; nothing pruned, nothing to undo")
             }
