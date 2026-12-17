@@ -33,6 +33,29 @@ version (currently 0.2.0, pre-release; packaging prep on
   synchronous fetch, JS/CSS subsets, no service-worker
   wiring or WOFF2, partial i18n, no screen-reader or
   real-hardware proof yet.
+
+### Mail whole-app completion (chief, 2026-12-17)
+- **Multi-account**: account switcher (add/edit/switch),
+  persisted active account, per-account credential swap and
+  IDLE stop on switch.
+- **Interop**: .eml export, folder mbox export, .eml/mbox
+  import with Message-ID dedupe; List-Unsubscribe (mailto
+  draft, https shown never fetched); calendar invite card
+  with RSVP reply drafts (`METHOD:REPLY`).
+- **CONDSTORE depth**: per-message modseq persisted;
+  conditional `UNCHANGEDSINCE` flag push with conflict
+  adoption/reporting instead of silent overwrite; IDLE
+  auth-expiry now refreshes via a sync cycle and respawns.
+- **A11y/i18n/agent**: SuiteA11y registry over every
+  control (Tab/Enter, focus ring, announcements, clean
+  semantics publish); chrome catalog en/es/fr/de; agent
+  verbs for accounts, export/import, unsubscribe, invite
+  and RSVP drafts behind the existing permission model.
+- Screenshots: mail inbox/smart recaptured, accounts and
+  invite Light/Dark/Glass trios added (1675 to 1681).
+  Mock/local fixtures only; real-server, real-account,
+  screen-reader and native-speaker proof still owed
+  (docs/TESTING_BACKLOG.md).
 ### Office whole-app run (chief, 2026-12-17)
 - **Office completed as one app run**: multi-tab Save now
   writes the whole workbook (`.crabworkbook`, reopenable;
