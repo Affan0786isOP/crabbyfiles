@@ -18,16 +18,21 @@
 //! are drawn by this window rather than the OS, and there is no
 //! sound engine, so per-app sound preferences do not exist yet.
 
+pub mod a11y;
 pub mod agent;
 pub mod dbus_server;
+pub mod i18n;
 pub mod model;
 pub mod persist;
 pub mod platform_bridge;
+pub mod post;
 pub mod schedule;
 pub use crabby_suite_ui::png;
 
+pub use a11y::{inbox_lines, inbox_tree, A11yNode};
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Summary};
 pub use dbus_server::{NotificationServer, OutgoingSignal, Reply as DBusReply};
+pub use i18n::Locale;
 pub use model::{
     future_label, relative_label, seed_demo, AppPermission, Center, CloseReason, Delivery,
     FocusMode, Group, HistoryEntry, NewNotification, Notification, NotificationAction, PostOutcome,
@@ -36,6 +41,7 @@ pub use model::{
 pub use persist::{deserialize, load, save, serialize};
 pub use platform_bridge::{all_bridges, BridgeInfo, BridgeStatus};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use post::{default_store_path, post_coalescing, post_to_store, store_summary_line, Poster};
 pub use schedule::{
     days_label, days_tag, parse_days, weekday_minute_from_unix, FocusSchedule, ScheduleSet,
 };
