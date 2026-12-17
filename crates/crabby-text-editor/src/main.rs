@@ -5497,6 +5497,13 @@ Outline + minimap: click to jump/scroll."
                 app.minimap_drag = false;
             }
             Some(Event::Wheel { x, y, delta_y, .. }) => {
+                if app.focus == Focus::Palette
+                    || app.path_mode.is_some()
+                    || app.goto_open
+                    || app.rename.is_some()
+                {
+                    continue; // modal card open: scroll is inert
+                }
                 let over_refs = refs_panel_rect(&app, w as f32, h as f32)
                     .is_some_and(|panel| panel.contains(Point::new(x as f32, y as f32)));
                 if over_refs {
@@ -5691,11 +5698,30 @@ fn minimap_jump(app: &mut App, strip: Rect, y: f32) {
 }
 
 fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers: Modifiers) {
-    if let Some(id) = app.hits.hit(pt).map(str::to_string) {
-        app.a11y.pointer_focus(&id);
+    let hit = app.hits.hit(pt).map(str::to_string);
+    if let Some(id) = &hit {
+        app.a11y.pointer_focus(id);
         if id == "editor-surface" {
             app.chrome_focus = false;
         }
+    }
+    // Modal cards capture clicks. The palette's rows are the
+    // one clickable modal surface: dispatch them through
+    // activate() like keyboard/AT. Everything else — tabs,
+    // toolbar, find card, outline, minimap, caret placement —
+    // is inert while a modal (palette included) is open; the
+    // old guard sat below the tab/toolbar/find geometry and
+    // omitted the palette entirely.
+    if app.focus == Focus::Palette {
+        if let Some(id) = &hit {
+            if id.starts_with("palette:") {
+                app.activate(id);
+            }
+        }
+        return;
+    }
+    if app.path_mode.is_some() || app.goto_open || app.rename.is_some() {
+        return;
     }
     // Tabs + new-tab button.
     let tabs = tab_rects(app, w);
@@ -5743,9 +5769,6 @@ fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers
         if card.contains(pt) {
             return;
         }
-    }
-    if app.path_mode.is_some() || app.goto_open || app.rename.is_some() {
-        return; // modal-ish: Esc/Enter only
     }
     if let Some(panel_rect) = refs_panel_rect(app, w, h) {
         if panel_rect.contains(pt) {
@@ -6565,6 +6588,73 @@ mod a11y_tests {
         redraw(&mut app);
         let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
         assert_eq!(ids, vec!["path-field"]);
+    }
+
+    #[test]
+    fn palette_row_click_runs_command_and_modal_clicks_are_inert() {
+        let mut app = drawn();
+        let mono = Text::mono();
+        app.open_palette();
+        redraw(&mut app);
+        // Clicking a tab or the editor while the palette is
+        // open must not switch tabs or move the caret.
+        let active = app.editor.active;
+        let cursor = app.editor.doc().cursor;
+        let tabs = tab_rects(&app, 1280.0);
+        let other = tabs[(active + 1) % tabs.len()];
+        handle_click(
+            &mut app,
+            &mono,
+            1280.0,
+            800.0,
+            other.center(),
+            Modifiers::NONE,
+        );
+        assert_eq!(app.editor.active, active);
+        assert!(matches!(app.focus, Focus::Palette));
+        handle_click(
+            &mut app,
+            &mono,
+            1280.0,
+            800.0,
+            Point::new(200.0, 700.0),
+            Modifiers::NONE,
+        );
+        assert_eq!(app.editor.doc().cursor, cursor);
+        assert!(matches!(app.focus, Focus::Palette));
+        // Clicking the "Toggle word wrap" row (COMMANDS[1])
+        // runs it through activate() and closes the palette.
+        let row = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "palette:1")
+            .map(|(rect, _, _)| rect)
+            .expect("palette row registered");
+        let was_wrap = app.wrap;
+        handle_click(&mut app, &mono, 1280.0, 800.0, row.center(), Modifiers::NONE);
+        assert_eq!(app.wrap, !was_wrap);
+        assert!(matches!(app.focus, Focus::Editor));
+    }
+
+    #[test]
+    fn path_modal_click_does_not_switch_tabs() {
+        let mut app = drawn();
+        let mono = Text::mono();
+        app.run_action(Action::Open);
+        redraw(&mut app);
+        let active = app.editor.active;
+        let tabs = tab_rects(&app, 1280.0);
+        let other = tabs[(active + 1) % tabs.len()];
+        handle_click(
+            &mut app,
+            &mono,
+            1280.0,
+            800.0,
+            other.center(),
+            Modifiers::NONE,
+        );
+        assert_eq!(app.editor.active, active);
+        assert!(app.path_mode.is_some());
     }
 
     #[test]
