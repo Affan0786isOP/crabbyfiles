@@ -25,22 +25,22 @@
 //! Matroska `CodecPrivate`, and LATM, so this is the shared
 //! configuration layer for a future synthesis stage.
 //!
-//! What is not: PCM playback from a bitstream. The IMDCT +
-//! window/overlap-add filterbank and inverse quantization
-//! exist in [`crate::aac_synth`], and Huffman spectral/
-//! scalefactor decoding, section/grouping data, element
-//! parsing, pulse data and mid/side stereo now exist in
-//! [`crate::aac_spectral`] (ffmpeg AAC-LC fixtures decode
-//! through both stages to reference-matching PCM). What
-//! remains before playback is honest: TNS filtering, PNS
-//! noise generation and intensity-stereo reconstruction are
-//! parsed and flagged but not applied, and the decoder is
-//! not yet wired to synthesize — so [`AacDecoder`] stays
-//! indexed-only (`decodable()` is false, `read_frames`
-//! returns an honest `Unsupported` naming the missing
-//! stage), exactly like Ogg Opus. ADTS CRC-16 values are
-//! located (header length accounts for them) but not verified,
-//! and LATM/LOAS framing is not parsed.
+//! Playback: [`AacDecoder`] synthesizes PCM for AAC-LC
+//! mono/stereo ADTS streams — Huffman spectral/scalefactor
+//! decoding, section/grouping data, element parsing, pulse
+//! data, mid/side stereo, PNS noise generation,
+//! intensity-stereo reconstruction and TNS filtering in
+//! [`crate::aac_spectral`], then the IMDCT +
+//! window/overlap-add filterbank in [`crate::aac_synth`]
+//! (ffmpeg AAC-LC fixtures decode to reference-matching PCM;
+//! see the spectral fixture test for tolerances). Other
+//! profiles (Main/SSR/LTP) and multichannel or
+//! program-config layouts stay indexed-only with the gap
+//! named; HE-AAC SBR/PS data is skipped, so implicit-SBR
+//! streams play their LC core without band replication.
+//! MP4/M4A AAC remains probe/indexed-only. ADTS CRC-16
+//! values are located (header length accounts for them) but
+//! not verified, and LATM/LOAS framing is not parsed.
 
 use crate::decoder::{AudioFormat, DecodeError, DecodeResult, Decoder};
 
@@ -724,35 +724,151 @@ impl AdtsIndex {
 }
 
 // ------------------------------------------------------------------
-// Indexed-only decoder
+// Streaming decoder
 // ------------------------------------------------------------------
 
-/// ADTS AAC as a [`Decoder`]: frame index, duration and seek
-/// position are real; PCM synthesis is not implemented and
-/// `read_frames` says so instead of emitting silence.
+/// ADTS AAC as a [`Decoder`]. AAC-LC mono/stereo streams
+/// synthesize interleaved f32 PCM frame by frame (Huffman
+/// spectral decoding, M/S + PNS + intensity + TNS tools,
+/// IMDCT filterbank with overlap state carried across
+/// frames). Other profiles (Main/SSR/LTP) and channel
+/// configurations (multichannel, program-config-defined)
+/// stay indexed-only: duration/seek are real and
+/// `read_frames` names the missing stage instead of
+/// emitting silence. HE-AAC SBR/PS extension data in fill
+/// elements is skipped, so an implicit-SBR stream plays
+/// its LC core at the ADTS rate without band replication —
+/// named in the module docs, not hidden.
 pub struct AacDecoder {
+    data: Vec<u8>,
     index: AdtsIndex,
+    /// Next ADTS frame to decode.
+    next_frame: usize,
+    /// Decoded interleaved PCM not yet handed out, and the
+    /// frame offset of its first sample per channel.
+    pending: Vec<f32>,
+    pending_pos: usize,
+    /// Sample position of the next frame `read_frames`
+    /// will return (per channel).
     position_sample: u64,
+    filterbanks: Vec<crate::aac_synth::AacFilterbank>,
+    tools_state: crate::aac_spectral::AacToolsState,
 }
 
 impl AacDecoder {
     pub fn new(data: Vec<u8>) -> DecodeResult<Self> {
+        let index = AdtsIndex::parse(&data)?;
+        let channels = index.format().channels as usize;
         Ok(Self {
-            index: AdtsIndex::parse(&data)?,
+            data,
+            index,
+            next_frame: 0,
+            pending: Vec::new(),
+            pending_pos: 0,
             position_sample: 0,
+            filterbanks: (0..channels)
+                .map(|_| crate::aac_synth::AacFilterbank::new())
+                .collect(),
+            tools_state: crate::aac_spectral::AacToolsState::new(),
         })
     }
     pub fn index(&self) -> &AdtsIndex {
         &self.index
     }
-    fn synthesis_gap(&self) -> String {
-        format!(
-            "{} playback is not implemented yet (ADTS frames are indexed \
-             for duration/seek; Huffman spectral/scalefactor decoding and \
-             the IMDCT filterbank exist, but TNS/PNS/intensity tools are \
-             parsed-not-applied and synthesis is not wired to playback)",
-            self.index.first_header().profile.label()
-        )
+    /// Why this stream does not synthesize, when it doesn't.
+    fn synthesis_gap(&self) -> Option<String> {
+        let header = self.index.first_header();
+        if header.profile != AacProfile::Lc {
+            return Some(format!(
+                "{} playback is not implemented yet (ADTS frames are indexed \
+                 for duration/seek; only AAC-LC synthesis is wired)",
+                header.profile.label()
+            ));
+        }
+        match header.channels {
+            Some(1) | Some(2) => None,
+            Some(ch) => Some(format!(
+                "AAC-LC {ch}-channel playback is not implemented yet \
+                 (ADTS frames are indexed for duration/seek; mono/stereo \
+                 synthesis is wired, multichannel is not)"
+            )),
+            None => Some(
+                "AAC-LC with program-config-defined layout is not implemented \
+                 yet (ADTS frames are indexed for duration/seek)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Decode the next ADTS frame into `pending`. Returns
+    /// false at end of stream.
+    fn decode_next_frame(&mut self) -> DecodeResult<bool> {
+        let Some(entry) = self.index.frames().get(self.next_frame).copied() else {
+            return Ok(false);
+        };
+        let first = self.index.first_header();
+        if entry.header.profile != first.profile
+            || entry.header.sample_rate != first.sample_rate
+            || entry.header.channel_configuration != first.channel_configuration
+        {
+            return Err(DecodeError::Unsupported(format!(
+                "AAC stream changes format at frame {} ({} {} Hz config {} after \
+                 {} {} Hz config {}); mid-stream format changes are not decoded",
+                self.next_frame,
+                entry.header.profile.label(),
+                entry.header.sample_rate,
+                entry.header.channel_configuration,
+                first.profile.label(),
+                first.sample_rate,
+                first.channel_configuration
+            )));
+        }
+        let channels = first.channels.unwrap_or(0) as usize;
+        let payload = &self.data[entry.payload_range()];
+        // One ADTS frame can carry several raw data blocks,
+        // each byte-aligned after the previous.
+        let mut offset = 0usize;
+        let mut interleaved: Vec<f32> = Vec::new();
+        for _block in 0..=entry.header.raw_data_blocks {
+            if offset >= payload.len() {
+                return Err(DecodeError::Invalid(format!(
+                    "AAC frame {} truncated before raw data block",
+                    self.next_frame
+                )));
+            }
+            let block = crate::aac_spectral::decode_raw_data_block_with_state(
+                &payload[offset..],
+                entry.header.profile,
+                entry.header.sampling_frequency_index,
+                &mut self.tools_state,
+            )?;
+            if block.channels.len() != channels {
+                return Err(DecodeError::Invalid(format!(
+                    "AAC frame {} has {} channels, header says {channels}",
+                    self.next_frame,
+                    block.channels.len()
+                )));
+            }
+            let mut frame_pcm: Vec<[f32; 1024]> = Vec::with_capacity(channels);
+            for (c, ch) in block.channels.iter().enumerate() {
+                let pcm = self.filterbanks[c]
+                    .process(ch.ics.window_sequence, ch.ics.window_shape, &ch.spectrum)
+                    .ok_or_else(|| {
+                        DecodeError::Invalid("AAC filterbank rejected spectrum".into())
+                    })?;
+                frame_pcm.push(pcm);
+            }
+            for i in 0..1024 {
+                for c in 0..channels {
+                    interleaved.push(frame_pcm[c][i]);
+                }
+            }
+            offset += block.bits_consumed.div_ceil(8);
+        }
+        self.pending = interleaved;
+        self.pending_pos = 0;
+        self.next_frame += 1;
+        Ok(true)
     }
 }
 
@@ -770,23 +886,64 @@ impl Decoder for AacDecoder {
         self.position_sample
     }
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()> {
-        // Seek lands on the containing frame's first sample:
-        // without synthesis there is no finer honest position.
-        self.position_sample = if frame >= self.index.total_samples() {
-            self.index.total_samples()
+        if frame >= self.index.total_samples() {
+            self.next_frame = self.index.frames().len();
+            self.pending.clear();
+            self.pending_pos = 0;
+            self.position_sample = self.index.total_samples();
+            return Ok(());
+        }
+        let cue = self.index.cue_for_sample(frame);
+        for fb in &mut self.filterbanks {
+            fb.reset();
+        }
+        self.tools_state.reset();
+        self.pending.clear();
+        self.pending_pos = 0;
+        // Prime the overlap state with the previous frame so
+        // the landing frame is not missing its overlap tail.
+        // Its PCM is discarded; PNS noise after a seek still
+        // differs from continuous playback (decoder-chosen
+        // generator, reset here).
+        self.next_frame = cue.frame_index.saturating_sub(1);
+        self.position_sample = self.index.frames()[self.next_frame].start_sample;
+        if cue.frame_index > 0 && self.synthesis_gap().is_none() {
+            self.decode_next_frame()?;
+            self.pending.clear();
+            self.pending_pos = 0;
         } else {
-            self.index.cue_for_sample(frame).sample
-        };
+            self.next_frame = cue.frame_index;
+        }
+        self.position_sample = cue.sample;
         Ok(())
     }
-    fn read_frames(&mut self, _out: &mut Vec<f32>, _max_frames: usize) -> DecodeResult<usize> {
-        Err(DecodeError::Unsupported(self.synthesis_gap()))
+    fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize> {
+        if let Some(gap) = self.synthesis_gap() {
+            return Err(DecodeError::Unsupported(gap));
+        }
+        let channels = self.format().channels as usize;
+        let mut written = 0usize;
+        while written < max_frames {
+            if self.pending_pos >= self.pending.len() {
+                if !self.decode_next_frame()? {
+                    break;
+                }
+            }
+            let available = (self.pending.len() - self.pending_pos) / channels;
+            let take = available.min(max_frames - written);
+            let start = self.pending_pos;
+            out.extend_from_slice(&self.pending[start..start + take * channels]);
+            self.pending_pos += take * channels;
+            written += take;
+        }
+        self.position_sample += written as u64;
+        Ok(written)
     }
     fn decodable(&self) -> bool {
-        false
+        self.synthesis_gap().is_none()
     }
     fn unsupported_reason(&self) -> Option<String> {
-        Some(self.synthesis_gap())
+        self.synthesis_gap()
     }
 }
 
@@ -1141,7 +1298,10 @@ mod tests {
     }
 
     #[test]
-    fn aac_decoder_is_indexed_only_and_honest() {
+    fn aac_lc_stereo_decoder_is_decodable_and_honest() {
+        // Header-only filler payload: the stream is in the
+        // supported subset, but reading the filler must fail
+        // honestly rather than emit faked PCM.
         let mut data = Vec::new();
         for _ in 0..10 {
             data.extend(lc_stereo(50));
@@ -1151,21 +1311,85 @@ mod tests {
         assert_eq!(dec.format().sample_rate, 44_100);
         assert_eq!(dec.format().channels, 2);
         assert_eq!(dec.total_frames(), Some(10 * 1024));
-        assert!(!dec.decodable());
-        let reason = dec.unsupported_reason().unwrap();
-        assert!(reason.contains("AAC LC"), "{reason}");
-        assert!(reason.contains("TNS/PNS/intensity"), "{reason}");
+        assert!(dec.decodable());
+        assert!(dec.unsupported_reason().is_none());
         let mut out = Vec::new();
-        match dec.read_frames(&mut out, 1024) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("not implemented"), "{m}"),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
+        assert!(dec.read_frames(&mut out, 1024).is_err());
         assert!(out.is_empty(), "no faked silence");
-        // Seek lands on frame boundaries and clamps at the end.
-        dec.seek_frame(3 * 1024 + 17).unwrap();
-        assert_eq!(dec.position_frames(), 3 * 1024);
-        dec.seek_frame(u64::MAX).unwrap();
-        assert_eq!(dec.position_frames(), 10 * 1024);
         assert_eq!(dec.index().frames().len(), 10);
+    }
+
+    #[test]
+    fn aac_unsupported_subsets_stay_indexed_only() {
+        // AAC Main profile and 5.1-channel LC: indexed for
+        // duration/seek, read_frames names the gap.
+        for (profile, config, needle) in [(0u8, 2u8, "AAC Main"), (1, 6, "6-channel")] {
+            let mut data = Vec::new();
+            for _ in 0..4 {
+                data.extend(adts_frame(false, profile, 4, config, true, 0x7FF, 0, 50));
+            }
+            let mut dec = AacDecoder::new(data).unwrap();
+            assert!(!dec.decodable(), "{needle}");
+            let reason = dec.unsupported_reason().unwrap();
+            assert!(reason.contains(needle), "{reason}");
+            assert_eq!(dec.total_frames(), Some(4 * 1024));
+            let mut out = Vec::new();
+            match dec.read_frames(&mut out, 1024) {
+                Err(DecodeError::Unsupported(m)) => {
+                    assert!(m.contains("not implemented"), "{m}")
+                }
+                other => panic!("expected Unsupported, got {other:?}"),
+            }
+            assert!(out.is_empty(), "no faked silence");
+            dec.seek_frame(2 * 1024 + 17).unwrap();
+            assert_eq!(dec.position_frames(), 2 * 1024);
+            dec.seek_frame(u64::MAX).unwrap();
+            assert_eq!(dec.position_frames(), 4 * 1024);
+        }
+    }
+
+    #[test]
+    fn aac_decoder_streams_fixture_pcm_and_seeks() {
+        // Real ffmpeg AAC-LC stereo fixture (see
+        // aac_spectral fixture test for provenance): stream
+        // it in odd-sized chunks, then seek and re-read.
+        let data = include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac").to_vec();
+        let mut dec = AacDecoder::new(data).unwrap();
+        assert!(dec.decodable());
+        assert_eq!(dec.total_frames(), Some(88 * 1024));
+        let mut pcm: Vec<f32> = Vec::new();
+        loop {
+            let n = dec.read_frames(&mut pcm, 1000).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(n <= 1000);
+        }
+        assert_eq!(pcm.len(), 88 * 1024 * 2);
+        assert_eq!(dec.position_frames(), 88 * 1024);
+        let rms =
+            (pcm.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!((0.29..0.32).contains(&rms), "fixture RMS {rms}");
+        // Seek to a frame boundary and confirm the same
+        // samples come back (PNS noise may differ after the
+        // reset, so compare RMS, not exact samples).
+        dec.seek_frame(40 * 1024).unwrap();
+        assert_eq!(dec.position_frames(), 40 * 1024);
+        let mut tail: Vec<f32> = Vec::new();
+        let n = dec.read_frames(&mut tail, 1024).unwrap();
+        assert_eq!(n, 1024);
+        let tail_rms =
+            (tail.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / tail.len() as f64).sqrt();
+        let orig = &pcm[40 * 1024 * 2..41 * 1024 * 2];
+        let orig_rms =
+            (orig.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / orig.len() as f64).sqrt();
+        assert!(
+            (tail_rms - orig_rms).abs() < 0.02,
+            "seek RMS {tail_rms} vs continuous {orig_rms}"
+        );
+        dec.seek_frame(u64::MAX).unwrap();
+        assert_eq!(dec.position_frames(), 88 * 1024);
+        let mut out = Vec::new();
+        assert_eq!(dec.read_frames(&mut out, 16).unwrap(), 0);
     }
 }

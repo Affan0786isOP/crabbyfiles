@@ -6,8 +6,9 @@
 //! reported, never faked. MP4/M4A audio (AAC/ALAC) is
 //! likewise probed via [`crate::mp4`] and reported
 //! indexed-only with its real codec/rate/channels, and raw
-//! ADTS AAC is frame-indexed via [`crate::aac`] (exact
-//! duration/seek cues) with synthesis named as missing.
+//! ADTS AAC opens via [`crate::aac`]: AAC-LC mono/stereo
+//! synthesizes PCM, other profiles/layouts stay indexed
+//! with the gap named.
 //! Audio-only ALAC (M4A) opens as
 //! [`crate::alac::AlacDecoder`] over the sample-table
 //! frame index and synthesizes PCM (Rice/Golomb, LPC,
@@ -216,7 +217,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis and MPEG Layers I/II/III decode; Ogg Opus, ADTS AAC and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III and AAC-LC ADTS decode; Ogg Opus, other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }
@@ -1475,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn adts_aac_probe_is_indexed_only_not_mp3() {
+    fn adts_aac_probe_routes_to_aac_decoder_not_mp3() {
         // Raw ADTS and ID3-tagged ADTS both route to the AAC
         // index (layer bits 00), never the MP3 parser.
         for tagged in [false, true] {
@@ -1500,18 +1501,18 @@ mod tests {
             assert_eq!(info.format.channels, 2);
             assert_eq!(info.total_frames, Some(43 * 1024));
             assert!((info.duration_secs.unwrap() - 43.0 * 1024.0 / 44_100.0).abs() < 1e-9);
-            assert!(!info.decodable);
-            let reason = info.unsupported_reason.as_deref().unwrap();
-            assert!(reason.contains("IMDCT"), "{reason}");
+            // AAC-LC stereo is in the decodable subset.
+            assert!(info.decodable);
+            assert!(info.unsupported_reason.is_none());
 
             let mut dec = open_decoder(&path).unwrap();
             assert_eq!(dec.codec_name(), "AAC LC");
-            assert!(!dec.decodable());
+            assert!(dec.decodable());
+            // Filler payload is not real spectral data:
+            // reading fails honestly, no faked PCM.
             let mut out = Vec::new();
-            assert!(matches!(
-                dec.read_frames(&mut out, 16),
-                Err(DecodeError::Unsupported(_))
-            ));
+            assert!(dec.read_frames(&mut out, 16).is_err());
+            assert!(out.is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
