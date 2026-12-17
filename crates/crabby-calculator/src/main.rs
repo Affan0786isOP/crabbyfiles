@@ -15,8 +15,24 @@
 //! Keyboard: digits and operators type into the expression,
 //! Enter evaluates, Backspace deletes a token, Esc clears,
 //! Ctrl+C copies the result, Ctrl+V pastes an expression.
+//!
+//! Keyboard / assistive tech: Tab and Shift+Tab move through
+//! every control (theme switcher, tab strip, then the active
+//! tab's controls and the history tape) with a visible focus
+//! ring; arrow keys move within roving groups (keypad, unit
+//! lists, bit grid, history) and between controls; Enter or
+//! Space activates the keyboard-focused control. Typing or
+//! clicking returns Enter to its evaluate meaning, so the
+//! type-and-Enter flow is unchanged. Controls register
+//! accessible names/roles/states via `push_semantic`, so the
+//! same registry serves pointer, keyboard and the semantics
+//! tree, which is published to the AT-SPI bridge on Unix so
+//! AT can browse roles, invoke actions and set the text of
+//! the expression / graph / unit / dataset fields. Not yet
+//! verified with a real screen reader.
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,7 +51,7 @@ use crabby_calculator::graph::{
 use crabby_calculator::persist::{load_with_graph_into, save_with_graph};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
@@ -54,6 +70,16 @@ struct App {
     tab: usize,
     hover: Point,
     hits: Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue (AT-SPI on Unix).
+    a11y_shared: ui::A11yShared,
+    /// True while focus was moved by keyboard (Tab/arrows/AT
+    /// Focus): Enter/Space then activate the focused control.
+    /// Typing or clicking clears it, restoring Enter=evaluate.
+    kb_focus: bool,
     status: String,
     demo: bool,
     store_path: Option<PathBuf>,
@@ -101,6 +127,9 @@ impl App {
             tab: 1, // Scientific shows the fullest first impression
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
+            kb_focus: false,
             status: if demo {
                 "Demo data: seeded history and memory. Type or click to calculate.".into()
             } else {
@@ -168,7 +197,227 @@ impl App {
         let Some(id) = self.hits.hit(pt).map(str::to_string) else {
             return;
         };
+        // Focus follows the pointer so a following Tab continues
+        // from the clicked control (ring stays suppressed for
+        // pointer modality unless always-visible is set), and
+        // Enter keeps its evaluate meaning after clicking keys.
+        self.a11y.pointer_focus(&id);
+        self.kb_focus = false;
+        if id != "stats-field" {
+            self.focus_stats = false;
+        }
         self.activate(&id);
+    }
+
+    /// Drop keyboard-focus activation (typing, Esc): the ring
+    /// is suppressed by switching the focused control to
+    /// pointer modality, and Enter evaluates again.
+    fn clear_kb_focus(&mut self) {
+        self.kb_focus = false;
+        if let Some(id) = self.a11y.focused_id().map(str::to_string) {
+            self.a11y.pointer_focus(&id);
+        }
+    }
+
+    /// The dataset field takes editing focus exactly when it is
+    /// the keyboard-focused control.
+    fn sync_edit_focus(&mut self, id: &str) {
+        self.focus_stats = id == "stats-field";
+    }
+
+    /// After an arrow/access-key focus move: selection follows
+    /// focus in the tab strip (platform tab pattern); Tabbing
+    /// onto a tab must not switch tabs, so Tab does not call
+    /// this.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            self.kb_focus = true;
+            self.sync_edit_focus(&id);
+            if id.starts_with("tab:") {
+                self.activate(&id);
+            }
+        }
+    }
+
+    /// Keyboard routing: Tab/Shift+Tab/arrows/Home/End/PageUp/
+    /// PageDown move focus through the registered controls,
+    /// Alt+C jumps to Copy, and Enter/Space activate the
+    /// keyboard-focused control. With no keyboard focus these
+    /// fall through to the legacy meanings (Enter evaluates,
+    /// Esc clears, Space is text). Returns true when consumed.
+    fn handle_key(&mut self, key: PKey, modifiers: Modifiers) -> bool {
+        if modifiers.alt {
+            if let PKey::Char(c) = key {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                let moved = matches!(outcome, A11yKeyOutcome::Focused(_));
+                self.after_focus_move(outcome);
+                return moved;
+            }
+            return false;
+        }
+        if modifiers.primary() {
+            return false;
+        }
+        match key {
+            PKey::Tab => {
+                let outcome = self.a11y.handle_key(if modifiers.shift {
+                    A11yKey::ShiftTab
+                } else {
+                    A11yKey::Tab
+                });
+                if let A11yKeyOutcome::Focused(id) = outcome {
+                    self.kb_focus = true;
+                    self.sync_edit_focus(&id);
+                }
+                true
+            }
+            PKey::Left
+            | PKey::Right
+            | PKey::Up
+            | PKey::Down
+            | PKey::Home
+            | PKey::End
+            | PKey::PageUp
+            | PKey::PageDown => {
+                let nav = match key {
+                    PKey::Left => A11yKey::Left,
+                    PKey::Right => A11yKey::Right,
+                    PKey::Up => A11yKey::Up,
+                    PKey::Down => A11yKey::Down,
+                    PKey::Home => A11yKey::Home,
+                    PKey::End => A11yKey::End,
+                    PKey::PageUp => A11yKey::PageUp,
+                    _ => A11yKey::PageDown,
+                };
+                let outcome = self.a11y.handle_key(nav);
+                self.after_focus_move(outcome);
+                true
+            }
+            PKey::Enter | PKey::Space if self.kb_focus => {
+                let outcome = self.a11y.handle_key(if key == PKey::Enter {
+                    A11yKey::Enter
+                } else {
+                    A11yKey::Space
+                });
+                match outcome {
+                    A11yKeyOutcome::Activate(id) => {
+                        self.activate(&id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            PKey::Escape if self.kb_focus => {
+                self.clear_kb_focus();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drain AT commands queued by the bridge (AT-SPI Action /
+    /// EditableText / Selection) and route them through the
+    /// same activation paths as keyboard input, so AT operation
+    /// cannot diverge from keyboard behaviour. Returns true
+    /// when anything changed.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.kb_focus = false;
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.a11y.focus(&action_id) {
+                        self.kb_focus = true;
+                        self.sync_edit_focus(&action_id);
+                        if action_id.starts_with("tab:") {
+                            self.activate(&action_id);
+                        }
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    // Same sanitising/caps as typing and paste.
+                    "expression" => {
+                        let cleaned = crabby_calculator::calc::sanitize(&text);
+                        if !cleaned.is_empty() {
+                            self.tab = if self.tab == 0 { 0 } else { 1 };
+                            self.calc.set_expression(&cleaned);
+                            self.status = "Expression set.".into();
+                        }
+                    }
+                    "graph-field" => {
+                        self.tab = 4;
+                        let expr: String =
+                            text.chars().filter(|c| !c.is_control()).take(120).collect();
+                        self.graph.set_selected_expr(expr.trim());
+                        self.persist();
+                    }
+                    "unit-field" => {
+                        self.tab = 2;
+                        let value: String = text
+                            .chars()
+                            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+                            .take(18)
+                            .collect();
+                        if value.parse::<f64>().is_ok() {
+                            self.unit_value = value;
+                        }
+                    }
+                    "stats-field" => {
+                        self.tab = 5;
+                        self.stats_text = text
+                            .chars()
+                            .filter(|c| {
+                                c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-' | ' ')
+                            })
+                            .take(400)
+                            .collect();
+                        self.focus_stats = true;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    // Selection containers are the semantic
+                    // groups (Tabs, Theme, Keypad, unit lists,
+                    // bit grid, history): resolve the child index
+                    // to its control id through the published tree.
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Calculator", Rect::new(0.0, 0.0, 1280.0, 820.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.kb_focus = false;
+                        self.activate(&id);
+                    }
+                }
+                // No range values, multi-selection or caret
+                // control in Calculator: honestly unhandled
+                // rather than faked (the bridge only advertises
+                // the interfaces the tree supports).
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
 
     fn activate(&mut self, id: &str) {
@@ -291,6 +540,24 @@ impl App {
         if id == "graph-clear" {
             self.graph.selected_expr_mut().clear();
             self.persist();
+            return;
+        }
+        // Text fields: activation only takes editing focus;
+        // AT sets their text via SetText (see poll_a11y_commands).
+        if id == "expression" {
+            self.status = "Type an expression. Enter evaluates.".into();
+            return;
+        }
+        if id == "graph-field" {
+            self.status = format!(
+                "Editing {} = {} (radians). Type an expression in x.",
+                GraphFunction::label(self.graph.selected),
+                self.graph.selected_expr()
+            );
+            return;
+        }
+        if id == "unit-field" {
+            self.status = "Type the value to convert.".into();
             return;
         }
         // Date & Stats
@@ -464,6 +731,9 @@ impl App {
     }
 
     fn press_named(&mut self, name: &str) {
+        if matches!(name, "mc" | "mr") && self.calc.memory().is_none() {
+            return;
+        }
         let key = match name {
             "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 Key::Digit(name.as_bytes()[0] - b'0')
@@ -600,7 +870,9 @@ impl App {
 // ---------- drawing ----------
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    // Accessibility settings (high contrast, reduced
+    // transparency) resolve through the shared surface.
+    let pal = app.a11y.palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
@@ -702,6 +974,83 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
     );
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, then paint the focus ring on top.
+    app.a11y.sync_hits(&app.hits);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    // Publish the audited snapshot for the AT-SPI bridge.
+    // Audit issues are a test concern; publishing never blocks
+    // drawing.
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Calculator", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
+}
+
+/// Spoken name for a keypad key id: symbols and abbreviations
+/// are announced as words ("Divide", "Memory recall"), never
+/// as raw ids.
+fn key_label(id: &str, angle_label: &str) -> String {
+    match id {
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => id.to_string(),
+        "dot" => "Decimal point".into(),
+        "add" => "Add".into(),
+        "sub" => "Subtract".into(),
+        "mul" => "Multiply".into(),
+        "div" => "Divide".into(),
+        "mod" => "Modulo".into(),
+        "pow" => "Power".into(),
+        "lp" => "Open parenthesis".into(),
+        "rp" => "Close parenthesis".into(),
+        "pct" => "Percent".into(),
+        "fact" => "Factorial".into(),
+        "neg" => "Negate".into(),
+        "recip" => "Reciprocal".into(),
+        "sq" => "Square".into(),
+        "eq" => "Equals".into(),
+        "clear" => "Clear".into(),
+        "ce" => "Clear entry".into(),
+        "back" => "Delete last token".into(),
+        "mc" => "Memory clear".into(),
+        "mr" => "Memory recall".into(),
+        "madd" => "Memory add".into(),
+        "msub" => "Memory subtract".into(),
+        "ms" => "Memory store".into(),
+        "angle" => format!(
+            "Angle mode {}",
+            if angle_label == "RAD" {
+                "radians"
+            } else {
+                "degrees"
+            }
+        ),
+        "pi" => "Pi".into(),
+        "e" => "Euler's number".into(),
+        "phi" => "Golden ratio".into(),
+        "sin" => "Sine".into(),
+        "cos" => "Cosine".into(),
+        "tan" => "Tangent".into(),
+        "asin" => "Inverse sine".into(),
+        "acos" => "Inverse cosine".into(),
+        "atan" => "Inverse tangent".into(),
+        "sinh" => "Hyperbolic sine".into(),
+        "cosh" => "Hyperbolic cosine".into(),
+        "tanh" => "Hyperbolic tangent".into(),
+        "ln" => "Natural logarithm".into(),
+        "log" => "Logarithm base 10".into(),
+        "log2" => "Logarithm base 2".into(),
+        "sqrt" => "Square root".into(),
+        "cbrt" => "Cube root".into(),
+        "abs" => "Absolute value".into(),
+        "exp" => "Exponential".into(),
+        "floor" => "Floor".into(),
+        "ceil" => "Ceiling".into(),
+        "round" => "Round".into(),
+        "gamma" => "Gamma function".into(),
+        other => other.to_string(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,6 +1096,18 @@ fn draw_display(
         cx += chrome::chip(text, p, &label, cx, y + 12.0, pal) + 8.0;
     }
     let _ = cx;
+    // The display itself is the expression text field for AT
+    // (registered before Copy so Copy stays topmost).
+    app.hits.push_semantic(
+        r,
+        "expression",
+        HitMeta::button(format!(
+            "Expression {}, result {}",
+            app.calc.pretty_expression(),
+            app.calc.display()
+        ))
+        .role(ui::Role::TextField),
+    );
     let copy_r = Rect::new(x + 14.0, y + 72.0, 76.0, 26.0);
     chrome::button(
         text,
@@ -758,7 +1119,13 @@ fn draw_display(
         copy_r.contains(app.hover),
         12.5,
     );
-    app.hits.push(copy_r, "copy-result");
+    app.hits.push_semantic(
+        copy_r,
+        "copy-result",
+        HitMeta::button("Copy result")
+            .access_key('c')
+            .shortcut("Ctrl+C"),
+    );
     108.0
 }
 
@@ -878,9 +1245,13 @@ fn draw_keypad_tab(
             r.contains(app.hover),
             13.0,
         );
-        if !disabled {
-            app.hits.push(r, format!("key:{id}"));
-        }
+        app.hits.push_semantic(
+            r,
+            format!("key:{id}"),
+            HitMeta::button(key_label(id, app.calc.angle.label()))
+                .group("Memory")
+                .disabled(disabled),
+        );
     }
     let note = if scientific {
         "Factorial uses gamma: 0.5! works"
@@ -924,7 +1295,16 @@ fn draw_keypad_tab(
                 r.contains(app.hover),
                 if digit { 20.0 } else { 15.0 },
             );
-            app.hits.push(r, format!("key:{id}"));
+            let mut meta = HitMeta::button(key_label(id, app.calc.angle.label())).group("Keypad");
+            if id == "angle" {
+                meta = meta
+                    .role(ui::Role::ToggleButton)
+                    .checked(app.calc.angle.label() == "RAD");
+            }
+            if id == "eq" {
+                meta = meta.shortcut("Enter");
+            }
+            app.hits.push_semantic(r, format!("key:{id}"), meta);
         }
     }
 }
@@ -985,6 +1365,15 @@ fn draw_units_tab(
         size -= 2.0;
     }
     text.draw_bold(p, &result, x + 18.0, y + 126.0, size, CRAB);
+    app.hits.push_semantic(
+        r,
+        "unit-field",
+        HitMeta::button(format!(
+            "Value to convert, {} {} equals {} {}",
+            app.unit_value, from.name, result, to.name
+        ))
+        .role(ui::Role::TextField),
+    );
     let swap_r = Rect::new(x + w - 104.0, y + 48.0, 86.0, 36.0);
     chrome::button(
         text,
@@ -996,7 +1385,11 @@ fn draw_units_tab(
         swap_r.contains(app.hover),
         14.0,
     );
-    app.hits.push(swap_r, "unit-swap");
+    app.hits.push_semantic(
+        swap_r,
+        "unit-swap",
+        HitMeta::button("Swap from and to units"),
+    );
 
     let cy = y + 158.0;
     let list_h = y + h - cy;
@@ -1014,7 +1407,15 @@ fn draw_units_tab(
             Btn::Ghost
         };
         chrome::button(text, p, r, c.name, style, pal, r.contains(app.hover), 13.5);
-        app.hits.push(r, format!("unit-cat:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("unit-cat:{i}"),
+            HitMeta::button(format!("{} category", c.name))
+                .role(ui::Role::RadioButton)
+                .group("Unit category")
+                .selected(i == app.unit_cat)
+                .checked(i == app.unit_cat),
+        );
     }
     // From / To lists.
     let pad_w = 168.0;
@@ -1041,7 +1442,19 @@ fn draw_units_tab(
             let style = if i == sel { Btn::Selected } else { Btn::Ghost };
             let label = format!("{}  {}", unit.name, unit.symbol);
             chrome::button(text, p, r, &label, style, pal, r.contains(app.hover), 13.0);
-            app.hits.push(r, format!("unit-{which}:{i}"));
+            app.hits.push_semantic(
+                r,
+                format!("unit-{which}:{i}"),
+                HitMeta::button(format!("Convert {} {} ({})", which, unit.name, unit.symbol))
+                    .role(ui::Role::RadioButton)
+                    .group(if which == "from" {
+                        "Convert from"
+                    } else {
+                        "Convert to"
+                    })
+                    .selected(i == sel)
+                    .checked(i == sel),
+            );
         }
     }
     // Digit pad.
@@ -1083,7 +1496,15 @@ fn draw_units_tab(
                 "±" => "unit-neg".to_string(),
                 other => format!("unit-digit:{other}"),
             };
-            app.hits.push(r, id);
+            let meta_label = match *label {
+                "C" => "Clear value".to_string(),
+                "Del" => "Delete digit".to_string(),
+                "±" => "Negate value".to_string(),
+                "." => "Decimal point".to_string(),
+                other => other.to_string(),
+            };
+            app.hits
+                .push_semantic(r, id, HitMeta::button(meta_label).group("Unit value pad"));
         }
     }
 }
@@ -1131,7 +1552,24 @@ fn draw_prog_tab(
         };
         let fitted = text.fit(&value, 17.0, w - 110.0);
         text.draw_right(p, &fitted, x + w - 24.0, ry + 24.0, 17.0, pal.ink, active);
-        app.hits.push(row, format!("prog-base:{}", base.label()));
+        app.hits.push_semantic(
+            row,
+            format!("prog-base:{}", base.label()),
+            HitMeta::button(format!(
+                "{} base, value {}",
+                match base {
+                    Base::Hex => "Hexadecimal",
+                    Base::Dec => "Decimal",
+                    Base::Oct => "Octal",
+                    Base::Bin => "Binary",
+                },
+                value
+            ))
+            .role(ui::Role::RadioButton)
+            .group("Number base")
+            .selected(active)
+            .checked(active),
+        );
     }
     if let Some((a, op)) = app.prog_pending {
         let note = format!(
@@ -1167,7 +1605,15 @@ fn draw_prog_tab(
             r.contains(app.hover),
             13.0,
         );
-        app.hits.push(r, format!("prog-word:{}", word.bits()));
+        app.hits.push_semantic(
+            r,
+            format!("prog-word:{}", word.bits()),
+            HitMeta::button(format!("{} word size", word.label()))
+                .role(ui::Role::RadioButton)
+                .group("Word size")
+                .selected(word == app.prog_word)
+                .checked(word == app.prog_word),
+        );
         cx += 82.0;
     }
     cx += 10.0;
@@ -1191,7 +1637,23 @@ fn draw_prog_tab(
             r.contains(app.hover),
             13.0,
         );
-        app.hits.push(r, format!("prog-op:{}", op.label()));
+        app.hits.push_semantic(
+            r,
+            format!("prog-op:{}", op.label()),
+            HitMeta::button(
+                match op {
+                    BitOp::And => "Bitwise AND",
+                    BitOp::Or => "Bitwise OR",
+                    BitOp::Xor => "Bitwise XOR",
+                    BitOp::Not => "Bitwise NOT",
+                    BitOp::Shl => "Shift left",
+                    BitOp::Shr => "Shift right",
+                }
+                .to_string(),
+            )
+            .group("Bitwise operations")
+            .selected(pending),
+        );
         cx += 66.0;
     }
     cy += 44.0;
@@ -1219,11 +1681,13 @@ fn draw_prog_tab(
                 kw,
                 kh,
             );
-            let (style, id) = match *label {
-                "C" => (Btn::Danger, "prog-clear".to_string()),
-                "Del" => (Btn::Normal, "prog-back".to_string()),
-                "=" => (Btn::Accent, "prog-eq".to_string()),
-                other => {
+            // Row 4 holds the actions; the hex digit C in row 2
+            // is a digit, not Clear (it used to clear the value).
+            let (style, id) = match (row, *label) {
+                (4, "C") => (Btn::Danger, "prog-clear".to_string()),
+                (4, "Del") => (Btn::Normal, "prog-back".to_string()),
+                (4, "=") => (Btn::Accent, "prog-eq".to_string()),
+                (_, other) => {
                     let d = u32::from_str_radix(other, 16).unwrap_or(99);
                     (
                         if app.prog_base.digit_ok(d) {
@@ -1236,7 +1700,22 @@ fn draw_prog_tab(
                 }
             };
             chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 16.0);
-            app.hits.push(r, id);
+            let (meta_label, disabled) = match (row, *label) {
+                (4, "C") => ("Clear value".to_string(), false),
+                (4, "Del") => ("Delete digit".to_string(), false),
+                (4, "=") => ("Equals".to_string(), false),
+                (_, other) => {
+                    let d = u32::from_str_radix(other, 16).unwrap_or(99);
+                    (other.to_string(), !app.prog_base.digit_ok(d))
+                }
+            };
+            app.hits.push_semantic(
+                r,
+                id,
+                HitMeta::button(meta_label)
+                    .group("Programmer keypad")
+                    .disabled(disabled),
+            );
         }
     }
 
@@ -1294,7 +1773,14 @@ fn draw_prog_tab(
                 );
             }
             if in_word {
-                app.hits.push(r, format!("prog-bit:{bit}"));
+                app.hits.push_semantic(
+                    r,
+                    format!("prog-bit:{bit}"),
+                    HitMeta::button(format!("Bit {bit}"))
+                        .role(ui::Role::ToggleButton)
+                        .group("Bits")
+                        .checked(on),
+                );
             }
         }
     }
@@ -1435,6 +1921,15 @@ fn draw_graph_tab(
         pal.faint,
         false,
     );
+    app.hits.push_semantic(
+        field,
+        "graph-field",
+        HitMeta::button(format!(
+            "Function {} expression in x, radians",
+            GraphFunction::label(sel)
+        ))
+        .role(ui::Role::TextField),
+    );
     for (i, (label, id)) in [
         ("-", "graph-zoom-out"),
         ("+", "graph-zoom-in"),
@@ -1447,7 +1942,15 @@ fn draw_graph_tab(
         let bx = x + w - 184.0 + i as f32 * 56.0;
         let r = Rect::new(bx, y + 4.0, bw, 38.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, *id);
+        app.hits.push_semantic(
+            r,
+            *id,
+            HitMeta::button(match *id {
+                "graph-zoom-out" => "Zoom out",
+                "graph-zoom-in" => "Zoom in",
+                _ => "Clear selected function",
+            }),
+        );
     }
     // Presets apply to the selected slot.
     let presets = [
@@ -1476,7 +1979,13 @@ fn draw_graph_tab(
             pal,
             r.contains(app.hover),
         );
-        app.hits.push(r, format!("graph-preset:{preset}"));
+        app.hits.push_semantic(
+            r,
+            format!("graph-preset:{preset}"),
+            HitMeta::button(format!("Preset {preset}"))
+                .group("Graph presets")
+                .selected(active),
+        );
         px += bw + 8.0;
     }
 
@@ -1499,7 +2008,8 @@ fn draw_graph_tab(
                 pal,
                 r.contains(app.hover),
             );
-            app.hits.push(r, "graph-add");
+            app.hits
+                .push_semantic(r, "graph-add", HitMeta::button("Add function"));
             continue;
         }
         let f = app.graph.functions[i].clone();
@@ -1519,7 +2029,22 @@ fn draw_graph_tab(
             if selected { 1.8 } else { 1.0 },
             if selected { color } else { pal.border },
         );
-        app.hits.push(r, format!("graph-select:{i}"));
+        app.hits.push_semantic(
+            r,
+            format!("graph-select:{i}"),
+            HitMeta::button(format!(
+                "Edit function {} = {}{}",
+                GraphFunction::label(i),
+                if f.expr.trim().is_empty() {
+                    "(empty)"
+                } else {
+                    f.expr.trim()
+                },
+                if f.visible { "" } else { ", hidden" }
+            ))
+            .group("Graph functions")
+            .selected(selected),
+        );
         // Visibility swatch: filled = shown, hollow = hidden.
         let sw = Rect::new(r.x() + 8.0, r.y() + 11.0, 16.0, 16.0);
         if f.visible {
@@ -1533,9 +2058,13 @@ fn draw_graph_tab(
                 color.with_alpha(150),
             );
         }
-        app.hits.push(
+        app.hits.push_semantic(
             Rect::new(r.x() + 2.0, r.y() + 4.0, 28.0, 30.0),
             format!("graph-toggle:{i}"),
+            HitMeta::button(format!("Show function {}", GraphFunction::label(i)))
+                .role(ui::Role::ToggleButton)
+                .group("Function visibility")
+                .checked(f.visible),
         );
         let ink = if f.visible { pal.ink } else { pal.faint };
         let label = format!(
@@ -1565,7 +2094,11 @@ fn draw_graph_tab(
                 },
                 false,
             );
-            app.hits.push(xr, format!("graph-remove:{i}"));
+            app.hits.push_semantic(
+                xr,
+                format!("graph-remove:{i}"),
+                HitMeta::button(format!("Remove function {}", GraphFunction::label(i))),
+            );
         }
     }
 
@@ -1851,8 +2384,16 @@ fn draw_date_stats_tab(
             for (sign, delta) in [("-", -1i64), ("+", 1i64)] {
                 let r = Rect::new(bx, cy, 34.0, 30.0);
                 small_button(text, p, r, sign, Btn::Normal, pal, r.contains(app.hover));
-                app.hits
-                    .push(r, format!("date-step:{which}:{part}:{delta}"));
+                app.hits.push_semantic(
+                    r,
+                    format!("date-step:{which}:{part}:{delta}"),
+                    HitMeta::button(format!(
+                        "{} date {} {}",
+                        if which == "a" { "From" } else { "To" },
+                        name.to_ascii_lowercase(),
+                        if delta < 0 { "minus" } else { "plus" }
+                    )),
+                );
                 bx += 40.0;
             }
             bx += 10.0;
@@ -1892,7 +2433,15 @@ fn draw_date_stats_tab(
     for (label, delta) in [("-30", -30i64), ("-1", -1), ("+1", 1), ("+30", 30)] {
         let r = Rect::new(bx, cy, 48.0, 30.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, format!("add-days:{delta}"));
+        app.hits.push_semantic(
+            r,
+            format!("add-days:{delta}"),
+            HitMeta::button(format!(
+                "Add {} days {}",
+                delta.abs(),
+                if delta < 0 { "less" } else { "more" }
+            )),
+        );
         bx += 54.0;
     }
     let landed = app.date_a.add_days(app.add_days);
@@ -1929,7 +2478,15 @@ fn draw_date_stats_tab(
         for (sign, delta) in [("-", -step), ("+", step)] {
             let r = Rect::new(bx, cy, 38.0, 30.0);
             small_button(text, p, r, sign, Btn::Normal, pal, r.contains(app.hover));
-            app.hits.push(r, format!("loan-step:{key}:{delta}"));
+            app.hits.push_semantic(
+                r,
+                format!("loan-step:{key}:{delta}"),
+                HitMeta::button(format!(
+                    "Loan {} {}",
+                    label.to_ascii_lowercase(),
+                    if delta < 0.0 { "minus" } else { "plus" }
+                )),
+            );
             bx += 44.0;
         }
         cy += 40.0;
@@ -1980,7 +2537,11 @@ fn draw_date_stats_tab(
     );
     let shown = text.fit(&app.stats_text.clone(), 15.0, field.width() - 24.0);
     text.draw(p, &shown, field.x() + 12.0, y + 93.0, 15.0, pal.ink);
-    app.hits.push(field, "stats-field");
+    app.hits.push_semantic(
+        field,
+        "stats-field",
+        HitMeta::button("Dataset, comma or space separated numbers").role(ui::Role::TextField),
+    );
     let mut px = rx + 18.0;
     for (label, data) in [
         ("Textbook set", "2, 4, 4, 4, 5, 5, 7, 9"),
@@ -1990,7 +2551,11 @@ fn draw_date_stats_tab(
         let bw = text.width(label, 12.5) + 28.0;
         let r = Rect::new(px, y + 118.0, bw, 32.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, format!("stats-preset:{data}"));
+        app.hits.push_semantic(
+            r,
+            format!("stats-preset:{data}"),
+            HitMeta::button(format!("Dataset preset {label}")).group("Dataset presets"),
+        );
         px += bw + 8.0;
     }
     let mut sy = y + 178.0;
@@ -2159,7 +2724,8 @@ fn draw_history(
             clear_r.contains(app.hover),
             12.5,
         );
-        app.hits.push(clear_r, "hist-clear");
+        app.hits
+            .push_semantic(clear_r, "hist-clear", HitMeta::button("Clear history"));
     }
     if app.calc.history.is_empty() {
         let lines = text.wrap(
@@ -2192,7 +2758,17 @@ fn draw_history(
         text.draw_right(p, &expr, x + w - 24.0, cy + 22.0, 13.0, pal.muted, false);
         let result = text.fit(&format!("= {}", entry.pretty_result()), 18.0, w - 48.0);
         text.draw_right(p, &result, x + w - 24.0, cy + 47.0, 18.0, pal.ink, true);
-        app.hits.push(row, format!("hist:{i}"));
+        app.hits.push_semantic(
+            row,
+            format!("hist:{i}"),
+            HitMeta::button(format!(
+                "Reuse result {} from {}",
+                entry.pretty_result(),
+                entry.pretty_expression()
+            ))
+            .role(ui::Role::ListItem)
+            .group("History"),
+        );
         cy += 60.0;
     }
 }
@@ -2280,9 +2856,15 @@ Usage: crabby-calculator [--theme light|dark|glass] [--demo]
 
 Keyboard: digits/operators type the expression, Enter evaluates,
 Backspace deletes a token, Esc clears, Ctrl+C copies the result,
-Ctrl+V pastes an expression. Graphing plots up to 4 functions\nin x (radians) with legend toggles and intersections.
-Honest limit: no currency conversion (live rates need a
-network service).
+Ctrl+V pastes an expression. Tab/Shift+Tab move keyboard focus
+through every control, arrows move within groups (keypad, unit
+lists, bit grid, history) and onto tabs, Enter/Space activates
+the focused control; typing or clicking restores Enter=evaluate.
+Graphing plots up to 4 functions in x (radians) with legend
+toggles and intersections.
+Honest limits: no currency conversion (live rates need a
+network service); the AT-SPI semantics tree is published on
+Unix but not yet verified with a real screen reader.
 ";
 
 fn main() {
@@ -2324,9 +2906,26 @@ fn main() {
     }
     let text = Text::load();
 
+    if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+        app.tab = 1;
+        app.status =
+            "Keyboard focus on the keypad. Tab moves, arrows move in groups, Enter activates."
+                .into();
+    }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
+        if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            // Warm draw registers the controls; Tab through to
+            // the keypad group so the focus ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..16 {
+                if app.a11y.focused_id() == Some("key:sin") {
+                    break;
+                }
+                app.handle_key(PKey::Tab, Modifiers::NONE);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
@@ -2352,6 +2951,19 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge: serves the published tree and queues
+    // Action/EditableText/Selection commands back to the app.
+    // Graceful when no a11y bus is present; CRABBY_A11Y_DISABLE=1
+    // opts out, as in Explorer and Clock.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Calculator"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(120)) {
@@ -2375,40 +2987,48 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Text(s)) => {
-                for c in s.chars() {
-                    match app.tab {
-                        2 => {
-                            if c.is_ascii_digit() || c == '.' {
-                                app.unit_type(c);
+                if app.kb_focus && s.trim().is_empty() {
+                    // Space already activated the focused control
+                    // as a key event; do not also type it.
+                } else {
+                    app.clear_kb_focus();
+                    for c in s.chars() {
+                        match app.tab {
+                            2 => {
+                                if c.is_ascii_digit() || c == '.' {
+                                    app.unit_type(c);
+                                }
                             }
-                        }
-                        3 => {
-                            if let Some(d) = c.to_digit(16) {
-                                app.prog_digit(d);
+                            3 => {
+                                if let Some(d) = c.to_digit(16) {
+                                    app.prog_digit(d);
+                                }
                             }
-                        }
-                        4 => {
-                            if !c.is_control() && app.graph.selected_expr().len() < 120 {
-                                app.graph.selected_expr_mut().push(c);
-                                app.persist();
+                            4 => {
+                                if !c.is_control() && app.graph.selected_expr().len() < 120 {
+                                    app.graph.selected_expr_mut().push(c);
+                                    app.persist();
+                                }
                             }
-                        }
-                        5 => {
-                            if app.focus_stats
-                                && (c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-' | ' '))
-                                && app.stats_text.len() < 400
-                            {
-                                app.stats_text.push(c);
+                            5 => {
+                                if app.focus_stats
+                                    && (c.is_ascii_digit()
+                                        || matches!(c, '.' | ',' | ';' | '-' | ' '))
+                                    && app.stats_text.len() < 400
+                                {
+                                    app.stats_text.push(c);
+                                }
                             }
-                        }
-                        _ => {
-                            app.calc.type_char(c);
+                            _ => {
+                                app.calc.type_char(c);
+                            }
                         }
                     }
+                    dirty = true;
                 }
-                dirty = true;
             }
             Some(Event::PasteText(s)) => {
+                app.clear_kb_focus();
                 let cleaned = crabby_calculator::calc::sanitize(&s);
                 if !cleaned.is_empty() {
                     app.calc.set_expression(&cleaned);
@@ -2416,6 +3036,13 @@ fn main() {
                 } else {
                     app.status = "Clipboard does not hold a usable expression.".into();
                 }
+                dirty = true;
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) if app.handle_key(key, modifiers) => {
                 dirty = true;
             }
             Some(Event::Key {
@@ -2468,14 +3095,14 @@ fn main() {
                         }
                         _ => app.calc.press(Key::Backspace),
                     },
-                    PKey::Tab => {
-                        app.tab = (app.tab + 1) % TABS.len();
-                    }
                     _ => {}
                 }
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if let Some(copy) = app.pending_copy.take() {
             window.set_clipboard_text(copy);
@@ -2585,5 +3212,275 @@ mod gui_wiring_tests {
         assert_eq!(back.graph.selected_expr(), "x^2 - 2");
         assert!(!back.graph.functions[0].visible);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn drawn_app(tab: usize) -> App {
+        let mut app = App::new(ThemeKind::Light, true);
+        app.tab = tab;
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        app
+    }
+
+    fn redraw(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(app, &text, &mut fb, 1280.0, 820.0, 1.0);
+    }
+
+    #[test]
+    fn every_tab_publishes_named_controls() {
+        // No plain-push controls left in Calculator: every
+        // registered hit carries a human accessible name, and
+        // every tab's tree passes the semantics audit.
+        for tab in 0..TABS.len() {
+            let app = drawn_app(tab);
+            assert!(!app.hits.is_empty(), "tab {tab}");
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "tab {tab}: unnamed control {id}");
+                assert!(!meta.label.trim().is_empty(), "tab {tab}: {id}");
+            }
+            let (_node, issues) = app
+                .a11y
+                .publish("Crabby Calculator", Rect::new(0.0, 0.0, 1280.0, 820.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "tab {tab}: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_tab_reaches_keypad_and_enter_activates() {
+        let mut app = drawn_app(1);
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            assert!(app.handle_key(PKey::Tab, Modifiers::NONE));
+            redraw(&mut app);
+            assert_eq!(app.tab, 1, "Tab traversal must not switch tabs");
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+            if app.a11y.focused_id() == Some("key:sin") {
+                break;
+            }
+        }
+        assert_eq!(app.a11y.focused_id(), Some("key:sin"), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("tab:")), "{seen:?}");
+        assert!(seen.iter().any(|id| id == "expression"), "{seen:?}");
+        assert!(app.kb_focus);
+        // Enter activates the keyboard-focused key instead of
+        // evaluating: focus Equals and press it.
+        assert!(app.a11y.focus("key:eq"));
+        let history = app.calc.history.len();
+        assert!(app.handle_key(PKey::Enter, Modifiers::NONE));
+        assert_eq!(app.calc.history.len(), history + 1);
+        // Typing returns Enter to evaluate (not consumed here).
+        app.clear_kb_focus();
+        assert!(!app.kb_focus);
+        assert!(!app.handle_key(PKey::Enter, Modifiers::NONE));
+        // Shift+Tab moves backwards; Alt+C jumps to Copy.
+        let before = app.a11y.focused_id().unwrap().to_string();
+        app.handle_key(
+            PKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_ne!(app.a11y.focused_id(), Some(before.as_str()));
+        assert!(app.handle_key(
+            PKey::Char('c'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("copy-result"));
+    }
+
+    #[test]
+    fn click_then_enter_still_evaluates() {
+        // Pointer parity: clicking a key must not turn the next
+        // Enter into a repeat press of that key.
+        let mut app = drawn_app(0);
+        let rect = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "key:7")
+            .map(|(r, _, _)| r)
+            .expect("7 key");
+        app.calc.set_expression("6*");
+        app.click(rect.center());
+        assert_eq!(app.calc.expression(), "6*7");
+        assert!(!app.kb_focus);
+        assert!(!app.handle_key(PKey::Enter, Modifiers::NONE));
+    }
+
+    #[test]
+    fn tab_strip_arrows_select_tab() {
+        let mut app = drawn_app(1);
+        for _ in 0..8 {
+            if app.a11y.focused_id() == Some("tab:1") {
+                break;
+            }
+            app.handle_key(PKey::Tab, Modifiers::NONE);
+        }
+        assert_eq!(app.a11y.focused_id(), Some("tab:1"));
+        app.handle_key(PKey::Right, Modifiers::NONE);
+        assert_eq!(app.a11y.focused_id(), Some("tab:2"));
+        assert_eq!(app.tab, 2, "arrowing onto a tab selects it");
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_and_states() {
+        let app = drawn_app(3);
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Calculator", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        let find = |id: &str| {
+            node.find_by_action_id(id)
+                .unwrap_or_else(|| panic!("missing node {id}"))
+        };
+        assert_eq!(
+            ui::atspi::AtspiRole::from_role(find("tab:3").role).name(),
+            "page tab"
+        );
+        assert!(find("tab:3").state.selected, "active tab selected");
+        assert_eq!(
+            ui::atspi::AtspiRole::from_role(find("theme:light").role).name(),
+            "radio button"
+        );
+        assert!(find("theme:light").state.checked, "active theme checked");
+        // Programmer bits are toggle buttons carrying real state:
+        // demo value 0xC0FFEE42 has bit 1 set and bit 0 clear.
+        assert_eq!(
+            ui::atspi::AtspiRole::from_role(find("prog-bit:1").role).name(),
+            "toggle button"
+        );
+        assert!(find("prog-bit:1").state.checked);
+        assert!(!find("prog-bit:0").state.checked);
+        assert!(find("prog-base:HEX").state.checked);
+        // Hex digit C is a digit, not a second Clear button.
+        assert_eq!(find("prog-digit:C").name, "C");
+        let mut hex = drawn_app(3);
+        hex.activate("prog-clear");
+        hex.activate("prog-digit:C");
+        assert_eq!(hex.prog_value, 12);
+        // Hex digits are disabled in decimal base, honestly.
+        let mut dec = drawn_app(3);
+        dec.activate("prog-base:DEC");
+        redraw(&mut dec);
+        let (node, _) = dec
+            .a11y
+            .publish("Crabby Calculator", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        let node = node.expect("published tree");
+        assert!(
+            node.find_by_action_id("prog-digit:A")
+                .expect("A digit")
+                .state
+                .disabled
+        );
+        // Keypad names are spoken words; fields are entries.
+        let app = drawn_app(1);
+        let (node, _) = app
+            .a11y
+            .publish("Crabby Calculator", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        let node = node.expect("published tree");
+        assert_eq!(node.find_by_action_id("key:eq").unwrap().name, "Equals");
+        assert_eq!(node.find_by_action_id("key:div").unwrap().name, "Divide");
+        assert_eq!(
+            ui::atspi::AtspiRole::from_role(node.find_by_action_id("expression").unwrap().role)
+                .name(),
+            "entry"
+        );
+        // The bridge snapshot is the same tree.
+        let (snapshot, _gen) = app.a11y_shared.snapshot();
+        assert!(snapshot
+            .expect("bridge snapshot")
+            .find_by_action_id("key:eq")
+            .is_some());
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn_app(1);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "expression".into(),
+            text: "6*7".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.calc.expression(), "6*7");
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "key:eq".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.calc.display(), "42");
+        // Editable fields on the other tabs, same caps as typing.
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "graph-field".into(),
+            text: "x^2 - 2".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 4);
+        assert_eq!(app.graph.selected_expr(), "x^2 - 2");
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "unit-field".into(),
+            text: "12.5".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 2);
+        assert_eq!(app.unit_value, "12.5");
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "stats-field".into(),
+            text: "1, 2, 3".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 5);
+        assert_eq!(app.stats_text, "1, 2, 3");
+        // Selection on the Tabs group selects that tab; Focus on
+        // a tab also selects it.
+        let mut app = drawn_app(0);
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Tabs".into(),
+            index: 3,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 3);
+        redraw(&mut app);
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "tab:2".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.tab, 2);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn disabled_memory_keys_are_registered_disabled() {
+        // No memory stored: MC/MR announce as disabled and
+        // activating them (pointer or AT) changes nothing.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.tab = 0;
+        redraw(&mut app);
+        for id in ["key:mc", "key:mr"] {
+            let meta = app
+                .hits
+                .entries()
+                .find(|(_, hit, _)| *hit == id)
+                .map(|(_, _, meta)| meta)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(meta.disabled, "{id}");
+        }
+        app.calc.set_expression("5");
+        app.activate("key:mr");
+        assert_eq!(app.calc.expression(), "5");
     }
 }

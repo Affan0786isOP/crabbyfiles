@@ -7,6 +7,34 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Calculator keyboard/AT-SPI accessibility, 2026-12-17)
+- **Calculator**: full `SuiteA11y` wiring on the Clock/Notes
+  pattern, closing the last core-suite app with no
+  accessibility support. Every control on all six tabs now
+  registers a spoken name/role/state via `push_semantic`
+  (keypad keys announce as words, radio groups for
+  unit/base/word choices, toggle bits and graph visibility,
+  disabled memory and out-of-base hex digits, history as a
+  list); Tab/Shift+Tab traverse with a visible focus ring,
+  arrows move within roving groups and select tabs, Alt+C
+  jumps to Copy, and Enter/Space activate the
+  keyboard-focused control while typing or clicking keeps
+  Enter=evaluate. The semantics tree publishes to the
+  AT-SPI bridge on Unix (`CRABBY_A11Y_DISABLE=1` opts out),
+  with Action/Focus/Selection and EditableText for the
+  expression, graph, unit-value and dataset fields routed
+  through the same activation paths; high-contrast and
+  reduced-transparency preferences come from the shared
+  settings file. The audit caught a real bug: the hex digit
+  C key was wired as Clear (duplicate `prog-clear` id) and
+  now enters digit C. New `CRABBY_CALCULATOR_RENDER_STATE=
+  a11y-focus` QA state with Light/Dark/Glass
+  `calculator-a11y-focus-*.png` screenshots (Calculator 15
+  to 18, visually inspected; gallery index untouched for
+  the integrator). Limits: not verified with a real screen
+  reader, result is part of the expression field name
+  rather than a live region, no new dependencies.
+
 ### Added (Image Viewer animated WebP playback, 2026-12-17)
 - **Image Viewer**: animated WebP files now play every
   composited frame instead of silently showing the first
