@@ -1,0 +1,55 @@
+# Crabby Office — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Office"
+slug = "office"
+tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "Writer, Sheets and Slides with real document, spreadsheet and presentation models — pure Rust, no webview."
+category = "office-suite"
+accent = "#2563EB"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-office.svg"
+
+[binary]
+package_id = "crabby-office"
+crate_path = "crates/crabby-office"
+crate_name = "crabby-office"
+binary_name = "crabby-office"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = ["docx", "xlsx", "pptx", "odt", "ods", "odp", "csv"]
+mime_types = ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "Writer, Sheets and Slides with real document, spreadsheet and presentation models — pure Rust, no webview."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["office", "documents", "spreadsheet", "presentations"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/office"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/office"
+screenshots_dir = "screenshots/apps/office"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "office-stable"
+tag_prefix = "office-v"
+
+[limits]
+honest_limits = ["Format fidelity vs Microsoft Office/LibreOffice is not yet proven on real-world files.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal)."]

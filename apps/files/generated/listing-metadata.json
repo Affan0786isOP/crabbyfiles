@@ -1,0 +1,44 @@
+{
+  "generated_from": "apps/files/app.toml",
+  "name": "Crabby Files",
+  "package_id": "crabby-files",
+  "crate_name": "crabbyfiles",
+  "version": "0.2.0",
+  "tag_prefix": "files-v",
+  "update_channel": "files-stable",
+  "short_description": "A fast, familiar file manager in pure Rust \u2014 tabs, previews and nearby sharing, no frameworks, no telemetry.",
+  "long_description_status": "owner-fill-in",
+  "keywords": [
+    "file manager",
+    "file explorer",
+    "rust"
+  ],
+  "category": "file-manager",
+  "license": "MIT",
+  "homepage": "https://crabbyfiles.com",
+  "page_url": "https://crabbyfiles.com/apps/files",
+  "support_url": "https://github.com/crabbyfiles/crabbyfiles/issues",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "file_associations": {
+    "status": "proposed-owner-confirm",
+    "extensions": [],
+    "mime_types": [
+      "inode/directory"
+    ],
+    "default_for": []
+  },
+  "icon_master": "assets/icons/suite/crabby-files.svg",
+  "honest_limits": [
+    "Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.",
+    "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).",
+    "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core)."
+  ],
+  "owner_todo": [
+    "Confirm package-id rename crabbyfiles -> crabby-files (breaks existing winget/Store identity if already registered).",
+    "Confirm accent color (proposal)."
+  ]
+}

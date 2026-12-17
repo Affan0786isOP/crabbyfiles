@@ -1,0 +1,55 @@
+# Crabby Files — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Files"
+slug = "files"
+tier = 1  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry."
+category = "file-manager"
+accent = "#E4572E"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-files.svg"
+
+[binary]
+package_id = "crabby-files"
+crate_path = "crates/app"
+crate_name = "crabbyfiles"
+binary_name = "crabby-files"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = []
+mime_types = ["inode/directory"]
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "released-prerelease-unsigned"
+
+[listing]
+short_description = "A fast, familiar file manager in pure Rust — tabs, previews and nearby sharing, no frameworks, no telemetry."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["file manager", "file explorer", "rust"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/files"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/files"
+screenshots_dir = "screenshots/file-explorer"
+page_status = "live-as-homepage"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "files-stable"
+tag_prefix = "files-v"
+
+[limits]
+honest_limits = ["Unsigned pre-releases; Windows SmartScreen will warn until a signing route is approved.", "Real-Windows/Mac/LAN verification still owed on owner hardware (see docs/TESTING_BACKLOG.md).", "Package id crabby-files is the target; the crate is still named crabbyfiles (crates/app, on crates/core)."]
+
+[owner]
+todo = ["Confirm package-id rename crabbyfiles -> crabby-files (breaks existing winget/Store identity if already registered).", "Confirm accent color (proposal)."]

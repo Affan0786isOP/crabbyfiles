@@ -1,0 +1,55 @@
+# Crabby Tasks — standalone app manifest. Schema: docs/APP_MANIFEST.md
+# Generated identity/packaging/listing/website data derives from this file;
+# do not hand-edit generated output. Validate: python3 tools/app-manifest/app_manifest.py check
+schema_version = 1
+
+[app]
+name = "Crabby Tasks"
+slug = "tasks"
+tier = 2  # 1 flagship, 2 utility, 3 companion (launch effort, not availability)
+pitch = "CPU, memory and process management in one small pure-Rust task manager."
+category = "system-monitor"
+accent = "#64748B"  # proposal, pending owner/brand confirmation
+icon_master = "assets/icons/suite/crabby-task-manager.svg"
+
+[binary]
+package_id = "crabby-tasks"
+crate_path = "crates/crabby-task-manager"
+crate_name = "crabby-task-manager"
+binary_name = "crabby-tasks"
+
+[associations]
+status = "proposed-owner-confirm"  # not yet registered with any OS
+extensions = []
+mime_types = []
+default_for = []  # owner decision per platform; empty = claim nothing
+
+[platforms]
+targets = ["windows", "linux", "macos"]
+status = "not-yet-standalone-released"
+
+[listing]
+short_description = "CPU, memory and process management in one small pure-Rust task manager."
+long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+keywords = ["task manager", "process manager", "system monitor"]
+license = "MIT"
+homepage = "https://crabbyfiles.com"
+page_url = "https://crabbyfiles.com/apps/tasks"
+support_url = "https://github.com/crabbyfiles/crabbyfiles/issues"
+
+[website]
+path = "/apps/tasks"
+screenshots_dir = "screenshots/apps/task-manager"
+page_status = "planned"
+
+[release]
+version_source = "crate Cargo.toml"
+current_version = "0.2.0"
+update_channel = "tasks-stable"
+tag_prefix = "tasks-v"
+
+[limits]
+honest_limits = ["Crate/package id is crabby-task-manager today; crabby-tasks is the target id.", "Not yet released as a standalone download."]
+
+[owner]
+todo = ["Confirm accent color (proposal).", "Confirm package-id rename crabby-task-manager -> crabby-tasks, or keep crate id as package id."]
