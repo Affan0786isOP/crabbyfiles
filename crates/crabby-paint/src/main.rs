@@ -4195,7 +4195,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4237,6 +4237,41 @@ PNG/BMP export flattens layers (text included), mouse
 pressure is 1.0.
 ";
 
+/// Headless screenshot states (issue #11) distinct from the
+/// gradient/shapes/text-selected set: layer stack with a hidden
+/// Background, a copied selection, and the colour picker.
+/// Returns false for unknown names (inert).
+fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
+    match view {
+        "layers" => {
+            app.doc.add_layer();
+            let top = app.doc.active;
+            app.doc.layers[top].name = "Sketch".into();
+            app.doc.layers[top].opacity = 0.6;
+            app.doc.layers[top].blend = crabby_paint::BlendMode::Multiply;
+            app.doc.layers[0].visible = false;
+            app.doc.active = 1;
+            app.refresh();
+            app.status =
+                "Layers: Background hidden, Sketch at 60% Multiply, Highlights active.".into();
+            true
+        }
+        "selection" => {
+            app.tool = Tool::Select;
+            app.selection = Some(Selection::from_corners(388, 468, 604, 606));
+            app.selection_action("copy");
+            true
+        }
+        "picker" => {
+            app.tool = Tool::Picker;
+            app.set_color(0xfff7_c948);
+            app.status = "Picker: sampled the demo star colour; recent colours updated.".into();
+            true
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -4264,6 +4299,7 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    apply_screenshot_view(&mut app, &args.view);
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
         // stroke on the demo Highlights layer, so screenshots
@@ -5126,5 +5162,26 @@ mod gui_wiring_tests {
             selection: None,
         }));
         assert!(!app.is_composing());
+    }
+    #[test]
+    fn screenshot_views_drive_real_state() {
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "layers"));
+        assert_eq!(app.doc.layers.len(), 3);
+        assert!(!app.doc.layers[0].visible);
+        assert_eq!(app.doc.layers[2].name, "Sketch");
+        assert!((app.doc.layers[2].opacity - 0.6).abs() < 0.001);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "selection"));
+        assert!(matches!(app.tool, Tool::Select));
+        assert!(app.clipboard.is_some());
+        assert!(app.status.contains("Copied"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "picker"));
+        assert!(matches!(app.tool, Tool::Picker));
+        assert_eq!(app.recent.first(), Some(&0xfff7_c948));
+        assert!(!apply_screenshot_view(&mut app, "nope"));
     }
 }
