@@ -15,6 +15,10 @@
 //! CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm renders
 //! the armed (first-click) confirmation state; it arms only and
 //! never signals or renices the selected process.
+//! CRABBY_TM_RENDER_STATE=io-unsupported|io-sampling renders the
+//! Resource Monitor's honest no-counters / first-sample states
+//! (the states Windows/macOS and the first refresh show) instead
+//! of this machine's live counters.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -191,11 +195,16 @@ impl App {
             resources: ResourceTracker::new(),
             res_snap: ResourceSnapshot::default(),
         };
-        app.refresh(1.0);
+        app.refresh();
         app
     }
 
-    fn refresh(&mut self, dt_secs: f32) {
+    /// Re-sample everything. The rate interval is the real time
+    /// since the previous refresh — a manual F5/click 200ms after
+    /// the last sample must not divide by a pretend 1s (that
+    /// understated every rate) nor by ~0.
+    fn refresh(&mut self) {
+        let dt_secs = self.last_refresh.elapsed().as_secs_f32();
         self.snap = sample_system();
         self.res_snap = sample_resources();
         self.resources.update(&self.res_snap, dt_secs);
@@ -267,7 +276,7 @@ impl App {
             };
             // Give the process a moment, then show the result honestly.
             std::thread::sleep(Duration::from_millis(150));
-            self.refresh(1.0);
+            self.refresh();
         } else {
             self.confirm = Some((pid, ConfirmAction::Kill(signal)));
             let name = self
@@ -316,7 +325,7 @@ impl App {
                 ),
                 Err(e) => e,
             };
-            self.refresh(1.0);
+            self.refresh();
         } else {
             self.confirm = Some((pid, action));
             self.status = if stopped {
@@ -350,7 +359,7 @@ impl App {
                 Ok(m) => m,
                 Err(e) => e,
             };
-            self.refresh(1.0);
+            self.refresh();
             return;
         }
         match priority_step_preview(pid, raise) {
@@ -676,13 +685,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             app.snap.mem.used_pct(),
             app.snap.cores.len()
         ),
-        TabChoice::Resource => format!(
-            "net down {} · up {} · disk read {} · write {}",
-            human_rate(app.resources.total_rx_bps()),
-            human_rate(app.resources.total_tx_bps()),
-            human_rate(app.resources.total_read_bps()),
-            human_rate(app.resources.total_write_bps())
-        ),
+        TabChoice::Resource => app.resources.summary_label(),
     };
     text.draw_right(
         &mut p,
@@ -921,14 +924,16 @@ fn draw_tabs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     // Live mini-readout right of the tabs (Windows 11 sidebar style).
+    // Unmeasured/unavailable I/O reads as an em dash here; the
+    // Resource Monitor tab spells out which state it is.
     let info = format!(
         "CPU {:.0}%   MEM {:.0}%   NET {} / {}   DISK {} / {}",
         app.tracker.cpu_pct,
         app.snap.mem.used_pct(),
-        human_rate(app.resources.total_rx_bps()),
-        human_rate(app.resources.total_tx_bps()),
-        human_rate(app.resources.total_read_bps()),
-        human_rate(app.resources.total_write_bps())
+        rate_label(app.resources.total_rx_bps()),
+        rate_label(app.resources.total_tx_bps()),
+        rate_label(app.resources.total_read_bps()),
+        rate_label(app.resources.total_write_bps())
     );
     text.draw_right(
         p,
@@ -1075,31 +1080,36 @@ fn draw_performance(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         t.text_muted,
     );
     let psi = [
-        ("CPU stall", app.res_snap.cpu_pressure.some_avg10, accent),
-        ("Memory stall", app.res_snap.mem_pressure.some_avg10, blue),
-        ("I/O stall", app.res_snap.io_pressure.some_avg10, purple),
+        ("CPU stall", app.res_snap.cpu_pressure, accent),
+        ("Memory stall", app.res_snap.mem_pressure, blue),
+        ("I/O stall", app.res_snap.io_pressure, purple),
     ];
-    for (i, (label, v, color)) in psi.iter().enumerate() {
+    for (i, (label, pressure, color)) in psi.iter().enumerate() {
         let y = area.y() + 52.0 + i as f32 * 34.0;
         text.draw(p, label, rx, y, 13.0, t.text);
-        text.draw_right(p, &format!("{v:.1}%"), rx + rw, y, 13.0, t.text_muted);
-        meter(
-            p,
-            Rect::new(rx, y + 6.0, rw, 8.0),
-            *v,
-            *color,
-            t.control_hover,
-        );
-    }
-    if !app.res_snap.available {
-        text.draw(
-            p,
-            &text.fit("PSI unavailable on this platform", 12.0, rw),
-            rx,
-            area.y() + 52.0 + 3.0 * 34.0,
-            12.0,
-            t.text_faint,
-        );
+        match pressure {
+            Some(psi) => {
+                text.draw_right(
+                    p,
+                    &format!("{:.1}%", psi.some_avg10),
+                    rx + rw,
+                    y,
+                    13.0,
+                    t.text_muted,
+                );
+                meter(
+                    p,
+                    Rect::new(rx, y + 6.0, rw, 8.0),
+                    psi.some_avg10,
+                    *color,
+                    t.control_hover,
+                );
+            }
+            // No PSI file: say so per row, never a 0.0% bar.
+            None => {
+                text.draw_right(p, "unavailable", rx + rw, y, 12.5, t.text_faint);
+            }
+        }
     }
     let gy = area.y() + 52.0 + 3.0 * 34.0 + 26.0;
     text.draw(p, "TOP APPS (grouped by name)", rx, gy, 12.0, t.text_muted);
@@ -1133,10 +1143,25 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let green = Color::rgb(0x22, 0xc5, 0x5e);
     let orange = if t.is_glass() { BRAND } else { t.accent };
     let purple = Color::rgb(0xa7, 0x8b, 0xfa);
-    if !app.resources.available {
+    let res = &app.resources;
+    // Both sources missing: one explicit state, no zeroed graphs.
+    if !res.available {
+        let (title, detail) = if res.net_source == CounterSource::UnsupportedPlatform
+            && res.disk_source == CounterSource::UnsupportedPlatform
+        {
+            (
+                "Network / disk I/O counters are not available on this platform yet.",
+                "Linux reads /proc/net/dev and /proc/diskstats; nothing is invented here.",
+            )
+        } else {
+            (
+                "Network / disk I/O counters could not be read on this system.",
+                "The /proc counter files were missing, unreadable, or empty.",
+            )
+        };
         text.draw_center(
             p,
-            "Network / disk I/O counters are not available on this platform yet.",
+            title,
             area.center().x,
             area.y() + 64.0,
             15.0,
@@ -1144,7 +1169,7 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         text.draw_center(
             p,
-            "Linux reads /proc/net/dev and /proc/diskstats; nothing is invented here.",
+            detail,
             area.center().x,
             area.y() + 90.0,
             13.0,
@@ -1154,144 +1179,206 @@ fn draw_resource(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
     let half_w = (area.width() - 48.0) / 2.0;
     let graph_h = (area.height() * 0.36).max(70.0);
-    // Network graph (rx green, tx blue), scaled to peak.
     let nx = area.x() + 18.0;
-    text.draw(
-        p,
-        &format!(
-            "Network  down {}   up {}   (peak down {})",
-            human_rate(app.resources.total_rx_bps()),
-            human_rate(app.resources.total_tx_bps()),
-            human_rate(app.resources.rx_history.peak())
-        ),
-        nx,
-        area.y() + 30.0,
-        15.0,
-        t.text,
-    );
-    area_graph(
-        p,
-        Rect::new(nx, area.y() + 42.0, half_w, graph_h),
-        &[
-            (app.resources.rx_history.scaled_pct(), green),
-            (app.resources.tx_history.scaled_pct(), blue),
-        ],
-        t.border.with_alpha(90),
-    );
-    // Disk graph (read orange, write purple).
     let dx = nx + half_w + 12.0;
-    text.draw(
-        p,
-        &format!(
-            "Disk  read {}   write {}   (peak read {})",
-            human_rate(app.resources.total_read_bps()),
-            human_rate(app.resources.total_write_bps()),
-            human_rate(app.resources.read_history.peak())
-        ),
-        dx,
-        area.y() + 30.0,
-        15.0,
-        t.text,
-    );
-    area_graph(
-        p,
-        Rect::new(dx, area.y() + 42.0, half_w, graph_h),
-        &[
-            (app.resources.read_history.scaled_pct(), orange),
-            (app.resources.write_history.scaled_pct(), purple),
-        ],
-        t.border.with_alpha(90),
-    );
-    // Tables under graphs, busiest first, search-filtered.
     let ty = area.y() + 42.0 + graph_h + 30.0;
-    text.draw(p, "INTERFACES", nx, ty, 12.0, t.text_muted);
-    text.draw_right(p, "down / up", nx + half_w, ty, 12.0, t.text_faint);
-    let mut nets = app.resources.net_rates.clone();
-    sort_net_rates(&mut nets);
-    for (i, r) in filter_net(&nets, &app.query)
-        .into_iter()
-        .take(6)
-        .enumerate()
-    {
-        let y = ty + 24.0 + i as f32 * 23.0;
-        if y > area.bottom() - 12.0 {
-            break;
-        }
-        p.circle(
-            Point::new(nx + 5.0, y - 4.0),
-            4.0,
-            if r.name == "lo" { t.text_faint } else { green },
-        );
+    // One source missing: that half says so; the other half is live.
+    let unavailable_half = |p: &mut Painter, x: f32, what: &str, source: CounterSource| {
         text.draw(
             p,
-            &text.fit(&r.name, 13.5, half_w * 0.34),
-            nx + 16.0,
-            y,
-            13.5,
-            t.text,
-        );
-        text.draw_right(
-            p,
-            &format!("down {}  up {}", human_rate(r.rx_bps), human_rate(r.tx_bps)),
-            nx + half_w,
-            y,
-            12.5,
+            &text.fit(&source.unavailable_label(what), 14.0, half_w),
+            x,
+            area.y() + 30.0,
+            14.0,
             t.text_muted,
         );
-    }
-    text.draw(
-        p,
-        "DISKS (whole devices + partitions)",
-        dx,
-        ty,
-        12.0,
-        t.text_muted,
-    );
-    text.draw_right(
-        p,
-        "read / write · busy",
-        dx + half_w,
-        ty,
-        12.0,
-        t.text_faint,
-    );
-    let mut disks = app.resources.disk_rates.clone();
-    sort_disk_rates(&mut disks);
-    for (i, r) in filter_disks(&disks, &app.query)
-        .into_iter()
-        .take(6)
-        .enumerate()
-    {
-        let y = ty + 24.0 + i as f32 * 23.0;
-        if y > area.bottom() - 12.0 {
-            break;
-        }
-        p.circle(Point::new(dx + 5.0, y - 4.0), 4.0, orange);
+        p.border(
+            Rect::new(x, area.y() + 42.0, half_w, graph_h),
+            6.0,
+            1.0,
+            t.border.with_alpha(90),
+        );
         text.draw(
             p,
-            &text.fit(&r.name, 13.5, half_w * 0.30),
-            dx + 16.0,
-            y,
-            13.5,
-            t.text,
-        );
-        text.draw_right(
-            p,
-            &format!(
-                "{} / {} · {:.0}%",
-                human_rate(r.read_bps),
-                human_rate(r.write_bps),
-                r.busy_pct
+            &text.fit(
+                "No rates are shown rather than invented zeros.",
+                12.0,
+                half_w - 12.0,
             ),
-            dx + half_w,
-            y,
-            12.5,
+            x + 12.0,
+            area.y() + 42.0 + graph_h / 2.0,
+            12.0,
+            t.text_faint,
+        );
+    };
+    // ---- Network half ----
+    if res.net_source.is_available() {
+        let heading = if res.total_rx_bps().is_none() && res.total_tx_bps().is_none() {
+            "Network  sampling\u{2026} (rates need two samples)".to_string()
+        } else {
+            format!(
+                "Network  down {}   up {}   (peak down {})",
+                rate_label(res.total_rx_bps()),
+                rate_label(res.total_tx_bps()),
+                human_rate(res.rx_history.peak())
+            )
+        };
+        text.draw(
+            p,
+            &text.fit(&heading, 15.0, half_w),
+            nx,
+            area.y() + 30.0,
+            15.0,
+            t.text,
+        );
+        area_graph(
+            p,
+            Rect::new(nx, area.y() + 42.0, half_w, graph_h),
+            &[
+                (res.rx_history.scaled_pct(), green),
+                (res.tx_history.scaled_pct(), blue),
+            ],
+            t.border.with_alpha(90),
+        );
+        text.draw(p, "INTERFACES", nx, ty, 12.0, t.text_muted);
+        text.draw_right(
+            p,
+            "down / up \u{b7} total received / sent",
+            nx + half_w,
+            ty,
+            12.0,
+            t.text_faint,
+        );
+        let mut nets = res.net_rates.clone();
+        sort_net_rates(&mut nets);
+        for (i, r) in filter_net(&nets, &app.query)
+            .into_iter()
+            .take(6)
+            .enumerate()
+        {
+            let y = ty + 24.0 + i as f32 * 23.0;
+            if y > area.bottom() - 12.0 {
+                break;
+            }
+            p.circle(
+                Point::new(nx + 5.0, y - 4.0),
+                4.0,
+                if r.name == "lo" { t.text_faint } else { green },
+            );
+            text.draw(
+                p,
+                &text.fit(&r.name, 13.5, half_w * 0.24),
+                nx + 16.0,
+                y,
+                13.5,
+                t.text,
+            );
+            let mut line = format!(
+                "down {}  up {}  \u{b7}  {} / {}",
+                rate_label(r.rx_bps),
+                rate_label(r.tx_bps),
+                human_bytes(r.rx_bytes),
+                human_bytes(r.tx_bytes)
+            );
+            if r.errors > 0 {
+                line.push_str(&format!("  \u{b7}  {} err/drop", r.errors));
+            }
+            text.draw_right(p, &line, nx + half_w, y, 12.5, t.text_muted);
+        }
+    } else {
+        unavailable_half(p, nx, "Network", res.net_source);
+    }
+    // ---- Disk half ----
+    if res.disk_source.is_available() {
+        let heading = if res.total_read_bps().is_none() && res.total_write_bps().is_none() {
+            "Disk  sampling\u{2026} (rates need two samples)".to_string()
+        } else {
+            format!(
+                "Disk  read {}   write {}   (peak read {})",
+                rate_label(res.total_read_bps()),
+                rate_label(res.total_write_bps()),
+                human_rate(res.read_history.peak())
+            )
+        };
+        text.draw(
+            p,
+            &text.fit(&heading, 15.0, half_w),
+            dx,
+            area.y() + 30.0,
+            15.0,
+            t.text,
+        );
+        area_graph(
+            p,
+            Rect::new(dx, area.y() + 42.0, half_w, graph_h),
+            &[
+                (res.read_history.scaled_pct(), orange),
+                (res.write_history.scaled_pct(), purple),
+            ],
+            t.border.with_alpha(90),
+        );
+        text.draw(
+            p,
+            "DISKS (whole devices + partitions)",
+            dx,
+            ty,
+            12.0,
             t.text_muted,
         );
+        text.draw_right(
+            p,
+            "read / write \u{b7} busy \u{b7} total",
+            dx + half_w,
+            ty,
+            12.0,
+            t.text_faint,
+        );
+        let mut disks = res.disk_rates.clone();
+        sort_disk_rates(&mut disks);
+        for (i, r) in filter_disks(&disks, &app.query)
+            .into_iter()
+            .take(6)
+            .enumerate()
+        {
+            let y = ty + 24.0 + i as f32 * 23.0;
+            if y > area.bottom() - 12.0 {
+                break;
+            }
+            p.circle(Point::new(dx + 5.0, y - 4.0), 4.0, orange);
+            text.draw(
+                p,
+                &text.fit(&r.name, 13.5, half_w * 0.20),
+                dx + 16.0,
+                y,
+                13.5,
+                t.text,
+            );
+            let busy = r
+                .busy_pct
+                .map(|b| format!("{b:.0}%"))
+                .unwrap_or_else(|| "\u{2014}".to_string());
+            text.draw_right(
+                p,
+                &format!(
+                    "{} / {} \u{b7} {} \u{b7} {} / {}",
+                    rate_label(r.read_bps),
+                    rate_label(r.write_bps),
+                    busy,
+                    human_bytes(r.read_bytes),
+                    human_bytes(r.write_bytes)
+                ),
+                dx + half_w,
+                y,
+                12.5,
+                t.text_muted,
+            );
+        }
+    } else {
+        unavailable_half(p, dx, "Disk", res.disk_source);
     }
     text.draw(
         p,
-        "Totals exclude loopback and partitions. Graphs scale to their 60-sample peak.",
+        "Totals exclude loopback and partitions. Graphs scale to their 60-sample peak. \u{2014} = not measured yet.",
         nx,
         area.bottom() - 14.0,
         12.0,
@@ -1752,7 +1839,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.refresh_btn.contains(pt) {
-        app.refresh(1.0);
+        app.refresh();
         app.status = "Refreshed".into();
         return;
     }
@@ -1858,26 +1945,32 @@ fn print_once() {
         );
     }
     println!("… {} processes total (CPU % is per-core)", rows.len());
+    // Two real samples a measured interval apart; summary_label
+    // reports sampling/unavailable per source instead of zeros.
     let mut rt = ResourceTracker::new();
     rt.update(&sample_resources(), 1.0);
+    let t0 = Instant::now();
     std::thread::sleep(Duration::from_millis(300));
     let res = sample_resources();
-    rt.update(&res, 0.3);
-    if res.available {
-        println!("Resource Monitor: net down {} up {} · disk read {} write {} · CPU pressure {:.1}% · mem pressure {:.1}% · io pressure {:.1}%",
-            human_rate(rt.total_rx_bps()), human_rate(rt.total_tx_bps()),
-            human_rate(rt.total_read_bps()), human_rate(rt.total_write_bps()),
-            res.cpu_pressure.some_avg10, res.mem_pressure.some_avg10, res.io_pressure.some_avg10);
-    } else {
-        println!("Resource Monitor: net/disk counters unavailable on this platform");
-    }
+    rt.update(&res, t0.elapsed().as_secs_f32());
+    let psi = |p: Option<ResourcePressure>| {
+        p.map(|p| format!("{:.1}%", p.some_avg10))
+            .unwrap_or_else(|| "unavailable".to_string())
+    };
+    println!(
+        "Resource Monitor: {} \u{b7} CPU pressure {} \u{b7} mem pressure {} \u{b7} io pressure {}",
+        rt.summary_label(),
+        psi(res.cpu_pressure),
+        psi(res.mem_pressure),
+        psi(res.io_pressure)
+    );
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
     // Build a short real history so graphs/CPU% are honest, not flat.
     for _ in 0..14 {
         std::thread::sleep(Duration::from_millis(80));
-        app.refresh(0.08);
+        app.refresh();
     }
     if app.selected.is_none() {
         if let Some(top) = app.visible().first() {
@@ -1888,6 +1981,24 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     // execute) a suspend/priority action on the first eligible
     // process so the armed button + prompt are what renders.
     match std::env::var("CRABBY_TM_RENDER_STATE").as_deref() {
+        // Honest no-counters / first-sample Resource Monitor states,
+        // for screenshot QA on a machine whose counters do work.
+        Ok("io-unsupported") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = ResourceSnapshot {
+                net_source: CounterSource::UnsupportedPlatform,
+                disk_source: CounterSource::UnsupportedPlatform,
+                ..Default::default()
+            };
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
+        Ok("io-sampling") => {
+            app.tab = TabChoice::Resource;
+            app.res_snap = sample_resources();
+            app.resources = ResourceTracker::new();
+            app.resources.update(&app.res_snap, 1.0);
+        }
         Ok(state @ ("suspend-confirm" | "priority-confirm")) => {
             let eligible = app
                 .visible()
@@ -2028,16 +2139,15 @@ fn main() {
                     }
                     Key::Delete => app.request_kill(KillSignal::Term),
                     Key::F(6) => app.tab = app.tab.next(),
-                    Key::F(5) => app.refresh(1.0),
-                    Key::Char('r') if modifiers.primary() => app.refresh(1.0),
+                    Key::F(5) => app.refresh(),
+                    Key::Char('r') if modifiers.primary() => app.refresh(),
                     _ => dirty = false,
                 }
             }
             _ => {}
         }
         if app.last_refresh.elapsed() >= Duration::from_secs(1) {
-            let dt = app.last_refresh.elapsed().as_secs_f32();
-            app.refresh(dt);
+            app.refresh();
             dirty = true;
         }
         if dirty {
