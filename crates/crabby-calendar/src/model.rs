@@ -453,6 +453,12 @@ pub struct RecurrenceRule {
     /// 1..=31, or negative from month end (-1 = last day).
     pub by_month_day: Vec<i8>,
     pub by_month: Vec<u8>, // 1..=12
+    /// RFC 5545 `BYSETPOS`: 1-based positions (negative from the
+    /// end, -1 = last) within the candidate set one FREQ period
+    /// generates via the other BYxxx parts; only those positions
+    /// become occurrences. Range -366..=-1 and 1..=366, and valid
+    /// only alongside another BYxxx part.
+    pub by_set_pos: Vec<i16>,
 }
 
 impl RecurrenceRule {
@@ -465,6 +471,7 @@ impl RecurrenceRule {
             by_weekday: Vec::new(),
             by_month_day: Vec::new(),
             by_month: Vec::new(),
+            by_set_pos: Vec::new(),
         }
     }
 
@@ -514,6 +521,19 @@ impl RecurrenceRule {
                 })
                 .collect();
             s += &format!(" on {}", days.join(", "));
+        }
+        if !self.by_set_pos.is_empty() {
+            let positions: Vec<String> = self
+                .by_set_pos
+                .iter()
+                .map(|&p| match p {
+                    1 => "first".into(),
+                    -1 => "last".into(),
+                    p if p > 1 => format!("position {p}"),
+                    p => format!("position {p} from the end"),
+                })
+                .collect();
+            s += &format!(" ({} in each {unit})", positions.join(", "));
         }
         if let Some(c) = self.count {
             s += &format!(", {c} times");
@@ -631,6 +651,22 @@ impl Event {
             }
             if r.count == Some(0) {
                 problems.push("recurrence count must be >= 1".into());
+            }
+            if r.by_set_pos
+                .iter()
+                .any(|&p| p == 0 || !(-366..=366).contains(&p))
+            {
+                problems
+                    .push("recurrence BYSETPOS positions must be in -366..=-1 or 1..=366".into());
+            }
+            if !r.by_set_pos.is_empty()
+                && r.by_weekday.is_empty()
+                && r.by_month_day.is_empty()
+                && r.by_month.is_empty()
+            {
+                problems.push(
+                    "recurrence BYSETPOS needs another BYxxx rule part to select from".into(),
+                );
             }
         }
         for reminder in &self.reminders {
@@ -803,10 +839,20 @@ impl Event {
                 }
             }
 
-            for date in dates {
-                if !date_matches_filters(rule, date, self.start.date) {
-                    continue;
-                }
+            // BYSETPOS selects positions within this period's full
+            // candidate set (after the other BYxxx filters), before
+            // COUNT/UNTIL accounting: unselected candidates are not
+            // occurrences and do not consume COUNT.
+            let period_dates: Vec<Date> = {
+                let mut filtered: Vec<Date> = dates
+                    .into_iter()
+                    .filter(|d| date_matches_filters(rule, *d, self.start.date))
+                    .collect();
+                filtered.sort();
+                filtered.dedup();
+                apply_by_set_pos(filtered, &rule.by_set_pos)
+            };
+            for date in period_dates {
                 let dt = DateTime::new(date, time);
                 if dt == self.start {
                     continue; // already pushed (and counted) above
@@ -906,6 +952,26 @@ impl Event {
         .into_iter()
         .find(|o| o.end > from)
     }
+}
+
+/// RFC 5545 `BYSETPOS` selection over one period's sorted,
+/// deduplicated candidate dates. Positions past either end of the
+/// set select nothing (a short month simply has no 31st weekday);
+/// duplicate positions select a date once. An empty position list
+/// is the identity.
+fn apply_by_set_pos(dates: Vec<Date>, positions: &[i16]) -> Vec<Date> {
+    if positions.is_empty() {
+        return dates;
+    }
+    let n = dates.len() as i64;
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    for &p in positions {
+        let idx = if p > 0 { p as i64 - 1 } else { n + p as i64 };
+        if (0..n).contains(&idx) {
+            keep.insert(idx as usize);
+        }
+    }
+    keep.into_iter().map(|i| dates[i]).collect()
 }
 
 /// Candidate days of one month for MONTHLY/YEARLY rules.
@@ -1571,6 +1637,144 @@ mod tests {
         assert_eq!(
             starts(&e3, dt(2026, 1, 1, 0, 0), dt(2026, 7, 1, 0, 0)),
             vec!["2026-01-31 09:00", "2026-03-31 09:00", "2026-05-31 09:00"]
+        );
+    }
+
+    #[test]
+    fn by_set_pos_selects_within_each_period() {
+        let weekdays = || {
+            vec![
+                WeekdayRule::every(Weekday::Mon),
+                WeekdayRule::every(Weekday::Tue),
+                WeekdayRule::every(Weekday::Wed),
+                WeekdayRule::every(Weekday::Thu),
+                WeekdayRule::every(Weekday::Fri),
+            ]
+        };
+        // Last weekday of the month (the classic BYSETPOS=-1 payroll
+        // rule): Thu 2026-12-31, Fri 2027-01-29 (31st is a Sunday),
+        // Fri 2027-02-26 (28th is a Sunday). Unselected weekdays do
+        // not consume COUNT.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Payroll",
+            dt(2026, 12, 31, 9, 0),
+            dt(2026, 12, 31, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = weekdays();
+        r.by_set_pos = vec![-1];
+        r.count = Some(3);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 6, 1, 0, 0)),
+            vec!["2026-12-31 09:00", "2027-01-29 09:00", "2027-02-26 09:00"]
+        );
+        // First weekday of the month.
+        let mut e = Event::new(
+            "2",
+            "c",
+            "Kickoff",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = weekdays();
+        r.by_set_pos = vec![1];
+        r.count = Some(3);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 6, 1, 0, 0)),
+            vec!["2026-12-01 09:00", "2027-01-01 09:00", "2027-02-01 09:00"]
+        );
+        // Weekly Mon/Wed/Fri, first and last of each week only.
+        let mut e = Event::new(
+            "3",
+            "c",
+            "Bookends",
+            dt(2026, 12, 14, 9, 30),
+            dt(2026, 12, 14, 9, 45),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Weekly);
+        r.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Wed),
+            WeekdayRule::every(Weekday::Fri),
+        ];
+        r.by_set_pos = vec![1, -1];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 2, 1, 0, 0)),
+            vec![
+                "2026-12-14 09:30",
+                "2026-12-18 09:30",
+                "2026-12-21 09:30",
+                "2026-12-25 09:30"
+            ]
+        );
+        // Yearly: positions span the whole year's candidate set
+        // (Jan 1, Jan 31, Dec 1, Dec 31), so 2 and -2 are Jan 31
+        // and Dec 1.
+        let mut e = Event::new(
+            "4",
+            "c",
+            "Year markers",
+            dt(2026, 1, 31, 9, 0),
+            dt(2026, 1, 31, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Yearly);
+        r.by_month = vec![1, 12];
+        r.by_month_day = vec![1, -1];
+        r.by_set_pos = vec![2, -2];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 1, 1, 0, 0), dt(2028, 6, 1, 0, 0)),
+            vec![
+                "2026-01-31 09:00",
+                "2026-12-01 09:00",
+                "2027-01-31 09:00",
+                "2027-12-01 09:00"
+            ]
+        );
+        // A position past the end of a period's set selects nothing
+        // that period (and never panics); duplicate positions
+        // select a date once.
+        assert_eq!(
+            apply_by_set_pos(vec![d(2026, 12, 1), d(2026, 12, 2)], &[2, 2, 99, -99, 0]),
+            vec![d(2026, 12, 2)]
+        );
+        assert_eq!(apply_by_set_pos(vec![d(2026, 12, 1)], &[]).len(), 1);
+        // describe() names the selection instead of hiding it.
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_weekday = weekdays();
+        r.by_set_pos = vec![-1];
+        assert!(
+            r.describe().contains("last in each month"),
+            "{}",
+            r.describe()
+        );
+        // validate() flags out-of-range and orphan positions.
+        let mut bad = Event::new(
+            "5",
+            "c",
+            "Bad",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 10, 0),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Monthly);
+        r.by_set_pos = vec![0, 367];
+        bad.recurrence = Some(r);
+        let problems = bad.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("BYSETPOS positions")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("another BYxxx")),
+            "{problems:?}"
         );
     }
 
