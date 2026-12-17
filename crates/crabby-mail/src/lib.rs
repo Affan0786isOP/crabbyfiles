@@ -2227,13 +2227,12 @@ fn collect_parts(
     // the reading pane can parse the VEVENT and build an RSVP
     // reply; as plain text the invite would be flattened and
     // the UID/organizer lost.
-    let is_calendar = ctype.starts_with("text/calendar")
-        || ctype.starts_with("application/ics");
+    let is_calendar = ctype.starts_with("text/calendar") || ctype.starts_with("application/ics");
     let is_attachment = is_calendar
         || disposition
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("attachment")
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("attachment")
         || filename.is_some();
     if is_attachment {
         let bytes = decode_transfer(body, encoding);
@@ -2317,8 +2316,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         body_text: text.unwrap_or_default(),
         body_html: html,
         attachments,
-        list_unsubscribe: get_header(&headers, "list-unsubscribe")
-            .map(|v| v.trim().to_string()),
+        list_unsubscribe: get_header(&headers, "list-unsubscribe").map(|v| v.trim().to_string()),
         list_unsubscribe_post: get_header(&headers, "list-unsubscribe-post")
             .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
         list_id: get_header(&headers, "list-id").map(|v| v.trim().to_string()),
@@ -3696,7 +3694,10 @@ impl MailStore {
                                 ),
                                 (
                                     "list_unsubscribe".into(),
-                                    m.list_unsubscribe.clone().map(Json::Str).unwrap_or(Json::Null),
+                                    m.list_unsubscribe
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
                                 ),
                                 (
                                     "list_unsubscribe_post".into(),
@@ -4021,9 +4022,19 @@ impl MailStore {
                 attachments: attachments_from_json(m.get("attachments")),
                 labels: strings_from_json(m.get("labels")),
                 // Absent in older stores.
-                modseq: m.get("modseq").and_then(Json::as_i64).and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0),
-                list_unsubscribe: m.get("list_unsubscribe").and_then(Json::as_str).map(str::to_string),
-                list_unsubscribe_post: m.get("list_unsubscribe_post").and_then(Json::as_bool).unwrap_or(false),
+                modseq: m
+                    .get("modseq")
+                    .and_then(Json::as_i64)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .filter(|v| *v > 0),
+                list_unsubscribe: m
+                    .get("list_unsubscribe")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_unsubscribe_post: m
+                    .get("list_unsubscribe_post")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
                 list_id: m.get("list_id").and_then(Json::as_str).map(str::to_string),
             });
         }
@@ -4745,8 +4756,9 @@ mod tests {
         let acc = &store.accounts[0];
         assert_eq!(acc.sync_state, SyncState::DemoLocal);
         let inbox = store.system_folder(&acc.id, FolderKind::Inbox).unwrap();
-        assert_eq!(store.folder_messages(&inbox.id).len(), 7);
-        assert_eq!(store.unread_count(&inbox.id), 3);
+        // 7 + the calendar invite demo message.
+        assert_eq!(store.folder_messages(&inbox.id).len(), 8);
+        assert_eq!(store.unread_count(&inbox.id), 4);
         // Newest first.
         let msgs = store.folder_messages(&inbox.id);
         assert!(msgs[0].date_unix >= msgs[1].date_unix);
@@ -4858,7 +4870,7 @@ mod tests {
             unread_only: true,
             ..SearchQuery::default()
         });
-        assert_eq!(unread.len(), 3);
+        assert_eq!(unread.len(), 4); // incl. the demo invite
         let flagged = store.search(&SearchQuery {
             flagged_only: true,
             ..SearchQuery::default()
@@ -4869,7 +4881,7 @@ mod tests {
             has_attachment: true,
             ..SearchQuery::default()
         });
-        assert_eq!(attach.len(), 3);
+        assert_eq!(attach.len(), 4); // incl. invite.ics
         let from = store.search(&SearchQuery {
             from_contains: Some("priya".into()),
             ..SearchQuery::default()

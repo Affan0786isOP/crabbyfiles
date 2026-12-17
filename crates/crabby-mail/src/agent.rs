@@ -27,8 +27,8 @@
 //! see README.
 
 use crate::interop::{
-    message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite,
-    ImportReport, Rsvp, UnsubscribeAction,
+    message_invite, message_to_eml, rsvp_draft, unsubscribe_actions, CalendarInvite, ImportReport,
+    Rsvp, UnsubscribeAction,
 };
 use crate::{
     Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
@@ -925,10 +925,22 @@ impl AgentApi {
     ) -> Result<(), String> {
         self.gate("set_active_account", confirmed, now)?;
         if self.store.set_active_account(account_id) {
-            self.log(now, "set_active_account", format!("active account -> {account_id}"), true, "switch back to undo");
+            self.log(
+                now,
+                "set_active_account",
+                format!("active account -> {account_id}"),
+                true,
+                "switch back to undo",
+            );
             Ok(())
         } else {
-            self.log(now, "set_active_account", format!("no account {account_id}"), false, "no state changed");
+            self.log(
+                now,
+                "set_active_account",
+                format!("no account {account_id}"),
+                false,
+                "no state changed",
+            );
             Err(format!("no account with id {account_id}"))
         }
     }
@@ -937,7 +949,13 @@ impl AgentApi {
         if self.permissions.can_read_body {
             Ok(())
         } else {
-            self.log(now, action, format!("refused: {detail}"), false, "no state changed");
+            self.log(
+                now,
+                action,
+                format!("refused: {detail}"),
+                false,
+                "no state changed",
+            );
             Err("permission denied: export needs the body grant".into())
         }
     }
@@ -948,11 +966,23 @@ impl AgentApi {
         self.body_gate("export_message_eml", format!("message {id}"), now)?;
         match self.store.message(id).cloned() {
             Some(msg) => {
-                self.log(now, "export_message_eml", format!("message {id} {:?} exported as .eml", msg.subject_display()), true, "export is read-only");
+                self.log(
+                    now,
+                    "export_message_eml",
+                    format!("message {id} {:?} exported as .eml", msg.subject_display()),
+                    true,
+                    "export is read-only",
+                );
                 Ok(message_to_eml(&msg))
             }
             None => {
-                self.log(now, "export_message_eml", format!("no message {id}"), false, "no state changed");
+                self.log(
+                    now,
+                    "export_message_eml",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
                 Err(format!("no message with id {id}"))
             }
         }
@@ -961,11 +991,23 @@ impl AgentApi {
     pub fn export_folder_mbox(&mut self, folder_id: &str, now: i64) -> Result<String, String> {
         self.body_gate("export_folder_mbox", format!("folder {folder_id}"), now)?;
         if self.store.folder(folder_id).is_none() {
-            self.log(now, "export_folder_mbox", format!("no folder {folder_id}"), false, "no state changed");
+            self.log(
+                now,
+                "export_folder_mbox",
+                format!("no folder {folder_id}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no folder with id {folder_id}"));
         }
         let count = self.store.folder_messages(folder_id).len();
-        self.log(now, "export_folder_mbox", format!("folder {folder_id} exported as mbox ({count} messages)"), true, "export is read-only");
+        self.log(
+            now,
+            "export_folder_mbox",
+            format!("folder {folder_id} exported as mbox ({count} messages)"),
+            true,
+            "export is read-only",
+        );
         Ok(self.store.export_folder_mbox(folder_id))
     }
 
@@ -978,13 +1020,31 @@ impl AgentApi {
         now: i64,
     ) -> Result<ImportReport, String> {
         self.gate("import_mail", confirmed, now)?;
-        match self.store.import_mail_text(account_id, folder_id, text, now) {
+        match self
+            .store
+            .import_mail_text(account_id, folder_id, text, now)
+        {
             Ok(report) => {
-                self.log(now, "import_mail", format!("imported {} into {folder_id} ({} duplicates skipped)", report.imported, report.skipped_duplicates), true, "trash the imported messages to undo");
+                self.log(
+                    now,
+                    "import_mail",
+                    format!(
+                        "imported {} into {folder_id} ({} duplicates skipped)",
+                        report.imported, report.skipped_duplicates
+                    ),
+                    true,
+                    "trash the imported messages to undo",
+                );
                 Ok(report)
             }
             Err(e) => {
-                self.log(now, "import_mail", format!("import into {folder_id} failed: {e}"), false, "no state changed");
+                self.log(
+                    now,
+                    "import_mail",
+                    format!("import into {folder_id} failed: {e}"),
+                    false,
+                    "no state changed",
+                );
                 Err(e)
             }
         }
@@ -1017,11 +1077,23 @@ impl AgentApi {
     ) -> Result<String, String> {
         self.gate("create_rsvp_draft", confirmed, now)?;
         let Some(original) = self.store.message(id).cloned() else {
-            self.log(now, "create_rsvp_draft", format!("no message {id}"), false, "no state changed");
+            self.log(
+                now,
+                "create_rsvp_draft",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no message with id {id}"));
         };
         let Some(invite) = message_invite(&original) else {
-            self.log(now, "create_rsvp_draft", format!("message {id} has no calendar invite"), false, "no state changed");
+            self.log(
+                now,
+                "create_rsvp_draft",
+                format!("message {id} has no calendar invite"),
+                false,
+                "no state changed",
+            );
             return Err(format!("message {id} has no calendar invite"));
         };
         let draft_id = format!("agent-draft-{}", self.next_draft);
@@ -1038,7 +1110,17 @@ impl AgentApi {
             self.store.messages.push(msg);
         }
         self.store.drafts.push(draft);
-        self.log(now, "create_rsvp_draft", format!("RSVP {} draft {draft_id} for invite {:?} (not sent)", rsvp.label(), invite.summary), true, "trash the draft message to undo");
+        self.log(
+            now,
+            "create_rsvp_draft",
+            format!(
+                "RSVP {} draft {draft_id} for invite {:?} (not sent)",
+                rsvp.label(),
+                invite.summary
+            ),
+            true,
+            "trash the draft message to undo",
+        );
         Ok(draft_id)
     }
 
@@ -1262,7 +1344,9 @@ mod tests {
             .expect("demo invite");
         let invite = api.calendar_invite(&invite_id).unwrap().unwrap();
         assert!(invite.is_request());
-        let draft = api.create_rsvp_draft(&invite_id, Rsvp::Tentative, true, now).unwrap();
+        let draft = api
+            .create_rsvp_draft(&invite_id, Rsvp::Tentative, true, now)
+            .unwrap();
         assert!(api.store.drafts.iter().any(|d| d.id == draft));
 
         let news_id = api
@@ -1279,7 +1363,9 @@ mod tests {
         let mbox = api.export_folder_mbox(&inbox, now).unwrap();
         let report = api.import_mail(&account, &inbox, &mbox, true, now).unwrap();
         assert!(report.skipped_duplicates >= 1, "{report:?}");
-        assert!(api.audit().iter().any(|e| e.action == "export_folder_mbox" && e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "export_folder_mbox" && e.ok));
     }
-
 }

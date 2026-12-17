@@ -970,9 +970,11 @@ impl App {
                             .and_then(|p| oauth::client_id_from_env(&p)),
                         AuthMethod::Password => None,
                     };
-                    let _ =
-                        self.vault
-                            .load_from_keychain(&SystemSecretStore::new(), &account, client_id);
+                    let _ = self.vault.load_from_keychain(
+                        &SystemSecretStore::new(),
+                        &account,
+                        client_id,
+                    );
                 }
             }
         }
@@ -994,10 +996,7 @@ impl App {
             .account()
             .map(|a| format!("{} <{}>", a.display_name, a.email))
             .unwrap_or_default();
-        self.status = format!(
-            "Switched to {label} - {}",
-            self.vault.kind().label()
-        );
+        self.status = format!("Switched to {label} - {}", self.vault.kind().label());
     }
 
     /// Open setup for a brand-new account (the current account
@@ -1119,8 +1118,7 @@ impl App {
                 draft.subject = subject.clone();
                 draft.body = "Please unsubscribe this address from the list.\n".into();
                 self.open_compose(draft, 4);
-                self.status =
-                    "Unsubscribe draft ready - review it, then Queue to send".into();
+                self.status = "Unsubscribe draft ready - review it, then Queue to send".into();
                 return;
             }
         }
@@ -2065,12 +2063,12 @@ fn invite_rects(app: &App, l: &Layout) -> Option<(Rect, [Rect; 3])> {
         l.reading.x() + 28.0,
         l.reading.y() + 252.0,
         l.reading.width() - 56.0,
-        84.0,
+        98.0,
     );
     let mut buttons = [Rect::new(0.0, 0.0, 0.0, 0.0); 3];
     let mut x = card.x() + 16.0;
     for (i, w) in [104.0, 118.0, 104.0].iter().enumerate() {
-        buttons[i] = Rect::new(x, card.bottom() - 44.0, *w, 32.0);
+        buttons[i] = Rect::new(x, card.bottom() - 42.0, *w, 32.0);
         x += w + 8.0;
     }
     Some((card, buttons))
@@ -2101,7 +2099,12 @@ fn account_row_rects(app: &App, card: Rect) -> Vec<(String, Rect)> {
         .map(|(i, a)| {
             (
                 a.id.clone(),
-                Rect::new(card.x() + 28.0, card.y() + 96.0 + i as f32 * 62.0, card.width() - 56.0, 54.0),
+                Rect::new(
+                    card.x() + 28.0,
+                    card.y() + 96.0 + i as f32 * 62.0,
+                    card.width() - 56.0,
+                    54.0,
+                ),
             )
         })
         .collect()
@@ -3261,14 +3264,7 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         let cx = l.reading.center().x;
         let cy = l.reading.y() + 240.0;
         crab_mark(p, cx, cy, 22.0);
-        text.draw_center(
-            p,
-            app.t("select_message"),
-            cx,
-            cy + 58.0,
-            16.0,
-            t.text,
-        );
+        text.draw_center(p, app.t("select_message"), cx, cy + 58.0, 16.0, t.text);
         text.draw_center(
             p,
             "Configure an account via Account, or keep using local demo data.",
@@ -3439,7 +3435,11 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         p.border(card, 11.0, 1.0, BRAND);
         p.circle(Point::new(card.x() + 20.0, card.y() + 20.0), 5.0, BRAND);
         let title = if invite.is_cancel() {
-            format!("{} (cancelled): {}", app.t("calendar_invite"), invite.summary)
+            format!(
+                "{} (cancelled): {}",
+                app.t("calendar_invite"),
+                invite.summary
+            )
         } else {
             format!("{}: {}", app.t("calendar_invite"), invite.summary)
         };
@@ -4322,15 +4322,35 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     let t = &app.theme;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let card = accounts_card(app, w, h);
-    p.shadow(card, 16.0, Point::new(0.0, 10.0), 24.0, Color::BLACK.with_alpha(120));
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
     p.rounded_rect(card, 16.0, t.dialog_surface());
     p.border(card, 16.0, 1.0, t.border);
     p.push_clip(Rect::new(card.x(), card.y(), card.width(), 78.0));
-    p.rounded_rect(Rect::new(card.x(), card.y(), card.width(), 96.0), 16.0, NAVY);
+    p.rounded_rect(
+        Rect::new(card.x(), card.y(), card.width(), 96.0),
+        16.0,
+        NAVY,
+    );
     p.pop_clip();
-    p.fill_rect(Rect::new(card.x(), card.y() + 78.0, card.width(), 3.0), BRAND);
+    p.fill_rect(
+        Rect::new(card.x(), card.y() + 78.0, card.width(), 3.0),
+        BRAND,
+    );
     crab_mark(p, card.x() + 40.0, card.y() + 38.0, 14.0);
-    text.draw_bold(p, app.t("accounts"), card.x() + 70.0, card.y() + 36.0, 20.0, NAVY_TEXT);
+    text.draw_bold(
+        p,
+        app.t("accounts"),
+        card.x() + 70.0,
+        card.y() + 36.0,
+        20.0,
+        NAVY_TEXT,
+    );
     text.draw(
         p,
         "Switch accounts - each keeps its own mail, queue and credential",
@@ -4353,7 +4373,12 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
                 t.dialog_card()
             },
         );
-        p.border(row, 11.0, if current { 1.6 } else { 1.0 }, if current { BRAND } else { t.border });
+        p.border(
+            row,
+            11.0,
+            if current { 1.6 } else { 1.0 },
+            if current { BRAND } else { t.border },
+        );
         let addr = Address::new(Some(&acc.display_name), &acc.email);
         avatar(text, p, &addr, row.x() + 30.0, row.center().y, 17.0);
         text.draw_bold(
@@ -4379,12 +4404,43 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         } else {
             acc.sync_state.label().to_string()
         };
-        text.draw_right(p, &badge, row.right() - 16.0, row.center().y + 4.5, 12.0, t.text_muted);
+        text.draw_right(
+            p,
+            &badge,
+            row.right() - 16.0,
+            row.center().y + 4.5,
+            12.0,
+            t.text_muted,
+        );
     }
     let [add, edit, close] = accounts_footer_rects(app, card);
-    button(text, p, add, app.t("add_account"), suite::Btn::Accent, app.hover, app.theme.kind);
-    button(text, p, edit, app.t("edit_account"), suite::Btn::Normal, app.hover, app.theme.kind);
-    button(text, p, close, app.t("close"), suite::Btn::Normal, app.hover, app.theme.kind);
+    button(
+        text,
+        p,
+        add,
+        app.t("add_account"),
+        suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        edit,
+        app.t("edit_account"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        close,
+        app.t("close"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
 }
 
 fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -4635,12 +4691,37 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 HitMeta::button(labels[i]).role(Role::TextField),
             );
         }
-        btn(&mut hits, tls_btns[0], "setup-imap-tls".into(), "IMAP TLS mode".into());
-        btn(&mut hits, tls_btns[1], "setup-smtp-tls".into(), "SMTP TLS mode".into());
-        btn(&mut hits, auth_btns[0], "setup-oauth".into(), "Sign in with OAuth".into());
-        btn(&mut hits, auth_btns[1], "setup-remember".into(), "Remember in OS keychain".into());
+        btn(
+            &mut hits,
+            tls_btns[0],
+            "setup-imap-tls".into(),
+            "IMAP TLS mode".into(),
+        );
+        btn(
+            &mut hits,
+            tls_btns[1],
+            "setup-smtp-tls".into(),
+            "SMTP TLS mode".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[0],
+            "setup-oauth".into(),
+            "Sign in with OAuth".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[1],
+            "setup-remember".into(),
+            "Remember in OS keychain".into(),
+        );
         for (i, label) in ["Cancel", "Save", "Save and sync"].iter().enumerate() {
-            btn(&mut hits, buttons[i], format!("setup-btn-{i}"), label.to_string());
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("setup-btn-{i}"),
+                label.to_string(),
+            );
         }
         return hits;
     }
@@ -4650,7 +4731,18 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             let label = app
                 .store
                 .account(&account_id)
-                .map(|a| format!("{} <{}>{}", a.display_name, a.email, if account_id == app.account_id { " (current)" } else { "" }))
+                .map(|a| {
+                    format!(
+                        "{} <{}>{}",
+                        a.display_name,
+                        a.email,
+                        if account_id == app.account_id {
+                            " (current)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
                 .unwrap_or_default();
             hits.push_semantic(
                 r,
@@ -4662,21 +4754,54 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             );
         }
         let [add, edit, close] = accounts_footer_rects(app, card);
-        btn(&mut hits, add, "accounts-add".into(), app.t("add_account").into());
-        btn(&mut hits, edit, "accounts-edit".into(), app.t("edit_account").into());
-        btn(&mut hits, close, "accounts-close".into(), app.t("close").into());
+        btn(
+            &mut hits,
+            add,
+            "accounts-add".into(),
+            app.t("add_account").into(),
+        );
+        btn(
+            &mut hits,
+            edit,
+            "accounts-edit".into(),
+            app.t("edit_account").into(),
+        );
+        btn(
+            &mut hits,
+            close,
+            "accounts-close".into(),
+            app.t("close").into(),
+        );
         return hits;
     }
     if app.smart_open {
         let card = smart_card(w, h);
-        for (search, r) in SavedSearch::builtins().into_iter().zip(smart_folder_rects(card)) {
-            btn(&mut hits, r, format!("smart-{}", search.name), format!("Smart folder {}", search.name));
+        for (search, r) in SavedSearch::builtins()
+            .into_iter()
+            .zip(smart_folder_rects(card))
+        {
+            btn(
+                &mut hits,
+                r,
+                format!("smart-{}", search.name),
+                format!("Smart folder {}", search.name),
+            );
         }
         for (preset, r) in SnoozePreset::all().iter().zip(snooze_rects(card)) {
-            btn(&mut hits, r, format!("snooze-{}", preset.label()), format!("Snooze {}", preset.label()));
+            btn(
+                &mut hits,
+                r,
+                format!("snooze-{}", preset.label()),
+                format!("Snooze {}", preset.label()),
+            );
         }
         for (tpl, r) in ReplyTemplate::builtins().iter().zip(template_rects(card)) {
-            btn(&mut hits, r, format!("template-{}", tpl.name), format!("Reply template {}", tpl.name));
+            btn(
+                &mut hits,
+                r,
+                format!("template-{}", tpl.name),
+                format!("Reply template {}", tpl.name),
+            );
         }
         let (import_field, import_btn, export_btn) = smart_import_rects(card);
         hits.push_semantic(
@@ -4684,18 +4809,45 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             "import-path",
             HitMeta::button("Import file path").role(Role::TextField),
         );
-        btn(&mut hits, import_btn, "import-run".into(), app.t("import_mail").into());
-        btn(&mut hits, export_btn, "export-mbox".into(), app.t("export_mbox").into());
+        btn(
+            &mut hits,
+            import_btn,
+            "import-run".into(),
+            app.t("import_mail").into(),
+        );
+        btn(
+            &mut hits,
+            export_btn,
+            "export-mbox".into(),
+            app.t("export_mbox").into(),
+        );
         let (run_rules, wake) = smart_footer_rects(card);
-        btn(&mut hits, run_rules, "run-rules".into(), "Run rules on Inbox now".into());
-        btn(&mut hits, wake, "wake-snoozed".into(), "Wake snoozed".into());
+        btn(
+            &mut hits,
+            run_rules,
+            "run-rules".into(),
+            "Run rules on Inbox now".into(),
+        );
+        btn(
+            &mut hits,
+            wake,
+            "wake-snoozed".into(),
+            "Wake snoozed".into(),
+        );
         return hits;
     }
     if app.compose.is_some() {
         let card = compose_card(w, h);
-        let count = app.compose.as_ref().map(|c| c.draft.attachments.len()).unwrap_or(0);
+        let count = app
+            .compose
+            .as_ref()
+            .map(|c| c.draft.attachments.len())
+            .unwrap_or(0);
         let (fields, buttons) = compose_rects(card, count);
-        for (i, label) in ["To", "Cc", "Bcc", "Subject", "Body", "Attach file path"].iter().enumerate() {
+        for (i, label) in ["To", "Cc", "Bcc", "Subject", "Body", "Attach file path"]
+            .iter()
+            .enumerate()
+        {
             hits.push_semantic(
                 fields[i],
                 format!("compose-field-{i}"),
@@ -4703,10 +4855,23 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             );
         }
         for (i, r) in compose_chip_rects(card, count).iter().enumerate() {
-            btn(&mut hits, *r, format!("compose-chip-{i}"), "Remove attachment".into());
+            btn(
+                &mut hits,
+                *r,
+                format!("compose-chip-{i}"),
+                "Remove attachment".into(),
+            );
         }
-        for (i, key) in ["discard", "save_draft", "queue_send", "attach"].iter().enumerate() {
-            btn(&mut hits, buttons[i], format!("compose-btn-{i}"), app.t(key).into());
+        for (i, key) in ["discard", "save_draft", "queue_send", "attach"]
+            .iter()
+            .enumerate()
+        {
+            btn(
+                &mut hits,
+                buttons[i],
+                format!("compose-btn-{i}"),
+                app.t(key).into(),
+            );
         }
         return hits;
     }
@@ -4716,17 +4881,34 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "search",
         HitMeta::button(app.t("search_mail")).role(Role::TextField),
     );
-    btn(&mut hits, l.account_btn, "accounts".into(), app.t("accounts").into());
-    btn(&mut hits, l.sync_btn, "sync".into(), app.t("sync_now").into());
-    btn(&mut hits, l.new_mail, "new-mail".into(), app.t("new_mail").into());
+    btn(
+        &mut hits,
+        l.account_btn,
+        "accounts".into(),
+        app.t("accounts").into(),
+    );
+    btn(
+        &mut hits,
+        l.sync_btn,
+        "sync".into(),
+        app.t("sync_now").into(),
+    );
+    btn(
+        &mut hits,
+        l.new_mail,
+        "new-mail".into(),
+        app.t("new_mail").into(),
+    );
     for (i, key) in ["light", "dark", "glass"].iter().enumerate() {
         hits.push_semantic(
             l.theme_btns[i],
             format!("theme-{key}"),
-            HitMeta::button(app.t(key)).role(Role::Tab).selected(
-                app.theme.kind
-                    == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i],
-            ).group("theme"),
+            HitMeta::button(app.t(key))
+                .role(Role::Tab)
+                .selected(
+                    app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i],
+                )
+                .group("theme"),
         );
     }
     btn(
@@ -4738,7 +4920,9 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             .unwrap_or_else(|| app.t("accounts").into()),
     );
     for (folder_id, r) in folder_rows(app, &l) {
-        let Some(folder) = app.store.folder(&folder_id) else { continue };
+        let Some(folder) = app.store.folder(&folder_id) else {
+            continue;
+        };
         let unread = app.store.unread_count_at(&folder_id, now_unix());
         hits.push_semantic(
             r,
@@ -4746,17 +4930,31 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             HitMeta::button(format!(
                 "{}{}",
                 folder_label(app.locale, folder.kind, &folder.name),
-                if unread > 0 { format!(", {unread} unread") } else { String::new() }
+                if unread > 0 {
+                    format!(", {unread} unread")
+                } else {
+                    String::new()
+                }
             ))
             .role(Role::ListItem)
             .selected(folder_id == app.folder_id)
             .group("folders"),
         );
     }
-    btn(&mut hits, smart_btn_rect(app, &l), "smart".into(), app.t("smart_folders").into());
+    btn(
+        &mut hits,
+        smart_btn_rect(app, &l),
+        "smart".into(),
+        app.t("smart_folders").into(),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
-            let row = Rect::new(card.x() + 8.0, card.y() + 30.0 + i as f32 * 24.0, card.width() - 16.0, 24.0);
+            let row = Rect::new(
+                card.x() + 8.0,
+                card.y() + 30.0 + i as f32 * 24.0,
+                card.width() - 16.0,
+                24.0,
+            );
             hits.push_semantic(
                 row,
                 format!("rule-{i}"),
@@ -4782,7 +4980,9 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
     }
     for (id, r) in message_rows(app, &l) {
-        let Some(msg) = app.store.message(&id) else { continue };
+        let Some(msg) = app.store.message(&id) else {
+            continue;
+        };
         hits.push_semantic(
             r,
             format!("message-{id}"),
@@ -4799,8 +4999,16 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
     }
     if app.selected_message().is_some() {
-        for (i, key) in ["reply", "forward", "flag", "archive", "trash", "mark_read"].iter().enumerate() {
-            btn(&mut hits, action_rects(&l)[i], format!("action-{i}"), app.t(key).into());
+        for (i, key) in ["reply", "forward", "flag", "archive", "trash", "mark_read"]
+            .iter()
+            .enumerate()
+        {
+            btn(
+                &mut hits,
+                action_rects(&l)[i],
+                format!("action-{i}"),
+                app.t(key).into(),
+            );
         }
         for (kind, r) in secondary_rects(app, &l) {
             let (id, key) = match kind {
@@ -4812,11 +5020,21 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         if let Some((_, buttons)) = invite_rects(app, &l) {
             for (i, key) in ["accept", "tentative", "decline"].iter().enumerate() {
-                btn(&mut hits, buttons[i], format!("rsvp-{key}"), app.t(key).into());
+                btn(
+                    &mut hits,
+                    buttons[i],
+                    format!("rsvp-{key}"),
+                    app.t(key).into(),
+                );
             }
         }
         if let Some(msg) = app.selected_message() {
-            for (i, (att, r)) in msg.attachments.iter().zip(attachment_rects(app, &l)).enumerate() {
+            for (i, (att, r)) in msg
+                .attachments
+                .iter()
+                .zip(attachment_rects(app, &l))
+                .enumerate()
+            {
                 btn(
                     &mut hits,
                     r,
@@ -5205,7 +5423,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 .and_then(message_invite)
                 .is_some_and(|i| i.is_request());
             if is_request {
-                for (r, rsvp) in buttons.iter().zip([Rsvp::Accept, Rsvp::Tentative, Rsvp::Decline])
+                for (r, rsvp) in buttons
+                    .iter()
+                    .zip([Rsvp::Accept, Rsvp::Tentative, Rsvp::Decline])
                 {
                     if r.contains(pt) {
                         app.rsvp_selected(rsvp);
@@ -5236,7 +5456,8 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 
 fn handle_text(app: &mut App, s: &str) {
     if app.smart_open && app.import_focused {
-        app.import_path.push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+        app.import_path
+            .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
     } else if app.setup.is_some() {
         let field = app.setup.as_ref().unwrap().field;
         // Ports accept digits only; other fields reject controls.
@@ -5483,7 +5704,7 @@ fn main() {
             // Render-only second demo account so the switcher
             // shows current + switchable rows. Nothing is
             // contacted and the demo store is not persisted.
-            let second = app.store.add_account("Work (demo)", "work@example.com");
+            let second = app.store.add_account("Work demo", "work@example.com");
             if let Some(acc) = app.store.accounts.iter_mut().find(|a| a.id == second) {
                 acc.sync_state = SyncState::DemoLocal;
             }
@@ -5654,8 +5875,7 @@ fn main() {
                         && app.a11y.focused_id().is_some()
                     {
                         app.sync_a11y(w as f32, h as f32);
-                        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter)
-                        {
+                        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter) {
                             app.activate_a11y(&id, w as f32, h as f32);
                         }
                     } else if app.setup.is_some() {
@@ -5798,7 +6018,10 @@ mod tests {
         let second = app.store.add_account("Work", "work@example.com");
         app.switch_account(&second);
         assert_eq!(app.account_id, second);
-        assert_eq!(app.store.active_account_id.as_deref(), Some(second.as_str()));
+        assert_eq!(
+            app.store.active_account_id.as_deref(),
+            Some(second.as_str())
+        );
         assert_eq!(
             app.store.folder(&app.folder_id).map(|f| f.kind),
             Some(FolderKind::Inbox)
