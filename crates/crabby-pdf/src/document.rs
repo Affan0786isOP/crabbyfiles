@@ -294,6 +294,17 @@ impl Document {
         query: &str,
         options: crate::search::SearchOptions,
     ) -> Vec<crate::search::MatchRect> {
+        self.search_match_rects_capped(query, options).0
+    }
+
+    /// [`Document::search_match_rects`] plus whether more
+    /// rectangles exist past the cap (see
+    /// [`crate::search::MAX_MATCH_RECTS`]).
+    pub fn search_match_rects_capped(
+        &self,
+        query: &str,
+        options: crate::search::SearchOptions,
+    ) -> (Vec<crate::search::MatchRect>, bool) {
         let heights: Vec<f32> = (0..self.scan.page_runs.len())
             .map(|i| self.page_size(i).map(|(_, h)| h).unwrap_or(0.0))
             .collect();
@@ -306,7 +317,7 @@ impl Document {
             .zip(&heights)
             .map(|(runs, h)| if *h > 0.0 { runs.clone() } else { Vec::new() })
             .collect();
-        crate::search::match_rects(&runs, &heights, query, options)
+        crate::search::match_rects_capped(&runs, &heights, query, options)
     }
 
     /// Reading-order text for a page: positioned runs grouped

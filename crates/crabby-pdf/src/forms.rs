@@ -265,7 +265,11 @@ impl Form {
                 continue;
             }
             let value = match &field.value {
-                FieldValue::Button(Some(state)) => format!("/{state}"),
+                // The state is a PDF name object: escape it
+                // (`#XX`) so a state containing spaces, slashes
+                // or delimiters cannot break out of the /V
+                // entry and forge FDF structure.
+                FieldValue::Button(Some(state)) => pdf_name(state),
                 FieldValue::Choice(values) if values.len() > 1 => format!(
                     "[{}]",
                     values
@@ -583,11 +587,21 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
     match kind {
         FieldKind::Button | FieldKind::PushButton => {
             if let Some(name) = raw.strip_prefix('/') {
-                let name = name.split_whitespace().next().unwrap_or("");
+                // Name token ends at whitespace or a delimiter;
+                // `#XX` escapes decode back to the real state
+                // (the mirror of `pdf_name` on export).
+                let name = name
+                    .split(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')' | '%')
+                    })
+                    .next()
+                    .unwrap_or("");
+                let name = crate::scan::unescape_name(name);
                 if name.eq_ignore_ascii_case("off") || name.is_empty() {
                     FieldValue::Button(None)
                 } else {
-                    FieldValue::Button(Some(name.to_string()))
+                    FieldValue::Button(Some(name))
                 }
             } else {
                 FieldValue::Empty
@@ -1418,6 +1432,31 @@ mod tests {
         assert!(fdf.starts_with("%FDF-1.2"));
         assert!(fdf.contains("/T (full_name)"));
         assert!(fdf.contains("/V /Yes"));
+    }
+
+    #[test]
+    fn fdf_button_state_name_escaped() {
+        let mut form = parse_form(&form_pdf()).unwrap();
+        // A state with spaces/slashes/delimiters (typed by a
+        // user or read from a hostile file) must stay one name
+        // object in the FDF, not forge extra entries.
+        form.set_value("agree", "Yes Please/Now>> /V /Forged")
+            .unwrap();
+        let fdf = form.export_fdf();
+        assert!(
+            fdf.contains("/V /Yes#20Please#2FNow#3E#3E#20#2FV#20#2FForged"),
+            "{fdf}"
+        );
+        assert!(!fdf.contains("/V /Forged"), "{fdf}");
+        // And the escaped form parses back to the same state.
+        assert_eq!(
+            parse_value("/Yes#20Please#2FNow", FieldKind::Button),
+            FieldValue::Button(Some("Yes Please/Now".into()))
+        );
+        assert_eq!(
+            parse_value("/Off>>", FieldKind::Button),
+            FieldValue::Button(None)
+        );
     }
 
     #[test]

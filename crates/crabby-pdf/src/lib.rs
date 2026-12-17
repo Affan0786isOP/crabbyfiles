@@ -88,7 +88,8 @@ pub mod view;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use annotations::{
-    Annotation, AnnotationKind, AnnotationStore, EditHistory, HighlightColor, PageRect,
+    backup_corrupt_sidecar, Annotation, AnnotationKind, AnnotationStore, EditHistory,
+    HighlightColor, PageRect, MAX_ANNOTATIONS, MAX_RECTS_PER_ANNOTATION,
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
@@ -116,8 +117,13 @@ pub use outline_nav::{
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
 pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
 pub use recent::{RecentEntry, RecentFiles};
-pub use scan::{EmbeddedFile, OutlineItem};
-pub use search::{match_rects, MatchRect, SearchHit, SearchOptions, SearchSession};
+pub use scan::{
+    EmbeddedFile, OutlineItem, MAX_EMBEDDED_FILE_BYTES, MAX_EMBEDDED_TOTAL_BYTES, MAX_SCANNED_PAGES,
+};
+pub use search::{
+    find_all, find_all_capped, match_rects, match_rects_capped, MatchRect, SearchHit,
+    SearchOptions, SearchSession, MAX_MATCH_RECTS, MAX_SEARCH_HITS,
+};
 pub use sign::{sign_pdf, verify_pdf_signatures, SignError, SignRequest, SignatureReport};
 pub use view::{ViewState, ZoomMode};
 
@@ -127,6 +133,12 @@ pub use view::{ViewState, ZoomMode};
 /// planted sidecar/export symlink cannot redirect the write),
 /// and a crash mid-write leaves the previous file intact
 /// instead of a truncated one.
+///
+/// On Unix the file is created mode `0600` (sidecars, exports
+/// and extracted attachments can carry private notes/data, so
+/// they do not inherit a permissive umask), and after the
+/// rename the parent directory is synced so the rename itself
+/// is durable across a crash, not just the file contents.
 ///
 /// The temp file itself is created with `create_new` under an
 /// unpredictable name (pid + monotonic counter + wall-clock
@@ -147,11 +159,14 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         let mut tmp_name = path.as_os_str().to_os_string();
         tmp_name.push(format!(".tmp-{}-{nanos}-{seq}", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp_name);
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(e);
@@ -163,7 +178,8 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp, path)
+            std::fs::rename(&tmp, path)?;
+            sync_parent_dir(path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -173,6 +189,26 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
     }))
+}
+
+/// Sync the directory containing `path` so a rename into it
+/// survives a crash. Unix only: opening a directory as a file
+/// is not portable, and other platforms' rename durability is
+/// left to the OS (the rename itself is still atomic there).
+fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(parent)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Read a text file with a hard size cap (sidecars/recent lists
@@ -225,6 +261,13 @@ mod atomic_write_tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        // Private by default on Unix, whatever the umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        }
         // No temp litter left behind.
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()

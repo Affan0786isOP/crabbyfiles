@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 
 use crate::json::Json;
 
+/// Hard caps for a sidecar read from disk: a planted or corrupt
+/// sidecar must not be able to make the reader materialise an
+/// unbounded annotation set (the file itself is already capped
+/// at 16 MiB on load). Items/rects past the cap are dropped.
+pub const MAX_ANNOTATIONS: usize = 10_000;
+pub const MAX_RECTS_PER_ANNOTATION: usize = 1_000;
+
 /// Rectangle in PDF points, origin top-left of the page
 /// (display coordinates, y grows downward).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,11 +60,20 @@ impl PageRect {
         ])
     }
     fn from_json(v: &Json) -> Option<PageRect> {
+        // Non-finite components are dropped, never stored: a
+        // `1e999` in the sidecar parses to f64 infinity (and a
+        // merely huge finite f64 overflows f32 to infinity), and
+        // an infinite rect would poison rendering, hit-testing
+        // and the next save.
+        let finite = |key: &str| -> Option<f32> {
+            let n = v.get(key)?.as_f64()? as f32;
+            n.is_finite().then_some(n)
+        };
         Some(PageRect::new(
-            v.get("x")?.as_f64()? as f32,
-            v.get("y")?.as_f64()? as f32,
-            v.get("w")?.as_f64()? as f32,
-            v.get("h")?.as_f64()? as f32,
+            finite("x")?,
+            finite("y")?,
+            finite("w")?,
+            finite("h")?,
         ))
     }
 }
@@ -286,6 +302,7 @@ impl Annotation {
                     .as_arr()?
                     .iter()
                     .filter_map(PageRect::from_json)
+                    .take(MAX_RECTS_PER_ANNOTATION)
                     .collect();
                 let color = HighlightColor::parse(
                     v.get("color").and_then(|c| c.as_str()).unwrap_or("yellow"),
@@ -298,6 +315,7 @@ impl Annotation {
                     .as_arr()?
                     .iter()
                     .filter_map(PageRect::from_json)
+                    .take(MAX_RECTS_PER_ANNOTATION)
                     .collect();
                 let color = HighlightColor::parse(
                     v.get("color").and_then(|c| c.as_str()).unwrap_or("yellow"),
@@ -319,14 +337,21 @@ impl Annotation {
                     v.get("color").and_then(|c| c.as_str()).unwrap_or("yellow"),
                 ),
             },
-            "note" => AnnotationKind::Note {
-                at: (v.get("x")?.as_f64()? as f32, v.get("y")?.as_f64()? as f32),
-                text: v
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            },
+            "note" => {
+                let x = v.get("x")?.as_f64()? as f32;
+                let y = v.get("y")?.as_f64()? as f32;
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                AnnotationKind::Note {
+                    at: (x, y),
+                    text: v
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            }
             _ => return None,
         };
         Some(Annotation {
@@ -473,7 +498,11 @@ impl AnnotationStore {
     /// Markdown export of the annotation list (review hand-off):
     /// grouped by page, quote + note text, resolved marked.
     pub fn export_markdown(&self, document_name: &str) -> String {
-        let mut out = format!("# Annotations: {document_name}\n");
+        // Single-line fields (document name, author, label) are
+        // newline-flattened: an embedded newline in a quote or
+        // author name must not be able to forge headings, list
+        // items or whole fake annotations in the export.
+        let mut out = format!("# Annotations: {}\n", flatten_line(document_name));
         let mut current_page: Option<usize> = None;
         for ann in self.sorted() {
             if current_page != Some(ann.page) {
@@ -484,18 +513,23 @@ impl AnnotationStore {
             let author = ann
                 .author
                 .as_deref()
-                .map(|a| format!(" ({a})"))
+                .map(|a| format!(" ({})", flatten_line(a)))
                 .unwrap_or_default();
             out.push_str(&format!(
                 "- **{}**{state}{author}: {}\n",
                 ann.kind.name(),
-                ann.label()
+                flatten_line(&ann.label())
             ));
             if let AnnotationKind::Note { text, .. } | AnnotationKind::FreeText { text, .. } =
                 &ann.kind
             {
                 if !text.trim().is_empty() && text.trim() != ann.label() {
-                    out.push_str(&format!("  > {}\n", text.trim()));
+                    // Every line stays inside the blockquote, so
+                    // note text cannot break out into headings
+                    // or list items of its own.
+                    for line in text.trim().lines() {
+                        out.push_str(&format!("  > {}\n", line.trim_end()));
+                    }
                 }
             }
         }
@@ -561,6 +595,9 @@ impl AnnotationStore {
         let mut store = AnnotationStore::new();
         if let Some(arr) = v.get("annotations").and_then(|a| a.as_arr()) {
             for item in arr {
+                if store.items.len() >= MAX_ANNOTATIONS {
+                    break;
+                }
                 if let Some(a) = Annotation::from_json(item) {
                     store.next_id = store.next_id.max(a.id);
                     store.items.push(a);
@@ -714,6 +751,81 @@ impl EditHistory {
     }
 }
 
+/// Collapse every newline run to one space (markdown
+/// single-line fields).
+fn flatten_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_newline = false;
+    for c in s.chars() {
+        if c == '\n' || c == '\r' {
+            if !in_newline {
+                out.push(' ');
+            }
+            in_newline = true;
+        } else {
+            out.push(c);
+            in_newline = false;
+        }
+    }
+    out
+}
+
+/// Preserve a sidecar that failed to load before anything
+/// overwrites it: copy it byte-for-byte to
+/// `<sidecar>.corrupt-<unix_seconds>` (suffixed `-1`, `-2`, ...
+/// on collision, never clobbering an earlier backup) and
+/// return the backup path. `Ok(None)` = the sidecar no longer
+/// exists, so there is nothing to preserve. The original is
+/// left untouched; the caller only proceeds to save after
+/// this succeeds, so a corrupt-but-maybe-recoverable sidecar
+/// is never silently destroyed by the next Ctrl+S.
+pub fn backup_corrupt_sidecar(
+    sidecar: &Path,
+    unix_seconds: u64,
+) -> std::io::Result<Option<PathBuf>> {
+    // Streamed copy, not a whole-file read: a sidecar that
+    // failed to load for exceeding the size cap must not be
+    // slurped into memory here either.
+    let mut source = match std::fs::File::open(sidecar) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for attempt in 0..100u32 {
+        let mut name = sidecar.as_os_str().to_os_string();
+        if attempt == 0 {
+            name.push(format!(".corrupt-{unix_seconds}"));
+        } else {
+            name.push(format!(".corrupt-{unix_seconds}-{attempt}"));
+        }
+        let backup = PathBuf::from(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&backup) {
+            Ok(mut file) => {
+                let result = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+                if let Err(e) = result {
+                    drop(file);
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(e);
+                }
+                return Ok(Some(backup));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "corrupt-sidecar backup name collision",
+    ))
+}
+
 /// `report.pdf` -> `report.pdf.crabby.json` (keeps the PDF name
 /// visible in Explorer, sorts next to it, no hidden magic).
 pub fn sidecar_path(pdf: &Path) -> PathBuf {
@@ -863,5 +975,145 @@ mod tests {
         assert!(md.contains("## Page 1"));
         assert!(md.contains("**Underline** [resolved] (Roshan): key phrase"));
         assert!(md.contains("**Text box**"));
+    }
+
+    #[test]
+    fn non_finite_rects_and_notes_dropped_round_trip_stays_valid() {
+        // 1e999 parses to f64 infinity; 1e39 is finite in f64
+        // but overflows f32. Both rects must drop, the finite
+        // one survives, and a non-finite note drops whole.
+        let text = r#"{"annotations":[
+            {"id":1,"page":0,"kind":"highlight","rects":[
+                {"x":1e999,"y":0,"w":10,"h":10},
+                {"x":0,"y":0,"w":1e39,"h":10},
+                {"x":5,"y":6,"w":10,"h":10}]},
+            {"id":2,"page":0,"kind":"note","x":1e999,"y":0,"text":"gone"},
+            {"id":3,"page":0,"kind":"freetext","text":"gone too",
+             "rect":{"x":0,"y":0,"w":10,"h":1e999}}
+        ]}"#;
+        let store = AnnotationStore::from_json(&Json::parse(text).unwrap());
+        assert_eq!(store.items.len(), 1, "{:?}", store.items);
+        assert_eq!(
+            store.items[0].kind.markup_rects(),
+            &[PageRect::new(5.0, 6.0, 10.0, 10.0)]
+        );
+        // A store built in memory with an infinite rect still
+        // saves as valid JSON (writer emits null) and reloads
+        // with that rect dropped, never as literal `inf`.
+        let mut store = AnnotationStore::new();
+        store.add_highlight(
+            0,
+            vec![PageRect::new(f32::INFINITY, 0.0, 10.0, 10.0)],
+            HighlightColor::Yellow,
+            None,
+            0,
+        );
+        let saved = store.to_json("doc.pdf").to_pretty();
+        assert!(!saved.contains("inf"), "{saved}");
+        let back = AnnotationStore::from_json(&Json::parse(&saved).unwrap());
+        assert_eq!(back.items.len(), 1);
+        assert!(back.items[0].kind.markup_rects().is_empty());
+    }
+
+    #[test]
+    fn sidecar_item_and_rect_caps() {
+        let rect = Json::obj(vec![
+            ("x", Json::Num(0.0)),
+            ("y", Json::Num(0.0)),
+            ("w", Json::Num(1.0)),
+            ("h", Json::Num(1.0)),
+        ]);
+        let item = |id: u64, rects: usize| {
+            Json::obj(vec![
+                ("id", Json::Num(id as f64)),
+                ("page", Json::Num(0.0)),
+                ("kind", Json::Str("highlight".into())),
+                ("rects", Json::Arr(vec![rect.clone(); rects])),
+            ])
+        };
+        let mut items = vec![item(1, MAX_RECTS_PER_ANNOTATION + 5)];
+        items.extend((2..=(MAX_ANNOTATIONS as u64 + 5)).map(|id| item(id, 1)));
+        let v = Json::obj(vec![("annotations", Json::Arr(items))]);
+        let store = AnnotationStore::from_json(&v);
+        assert_eq!(store.items.len(), MAX_ANNOTATIONS);
+        assert_eq!(
+            store.items[0].kind.markup_rects().len(),
+            MAX_RECTS_PER_ANNOTATION
+        );
+    }
+
+    #[test]
+    fn corrupt_sidecar_backup_is_byte_identical_and_never_clobbers() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-corrupt-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("report.pdf.crabby.json");
+        let corrupt: &[u8] = b"{not json \xff\xfe trailing";
+        std::fs::write(&sidecar, corrupt).unwrap();
+        assert!(AnnotationStore::load(&sidecar).is_err());
+        // Backup preserves the corrupt bytes exactly and leaves
+        // the original in place until the caller saves.
+        let backup = backup_corrupt_sidecar(&sidecar, 1_700_000_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            backup.file_name().unwrap().to_string_lossy(),
+            "report.pdf.crabby.json.corrupt-1700000000"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), corrupt);
+        // A second backup at the same timestamp gets a fresh
+        // name instead of clobbering the first.
+        let backup2 = backup_corrupt_sidecar(&sidecar, 1_700_000_000)
+            .unwrap()
+            .unwrap();
+        assert_ne!(backup2, backup);
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        // Now the save may proceed; the backup still holds the
+        // corrupt original byte-for-byte.
+        let mut store = AnnotationStore::new();
+        store.add_note(0, (1.0, 2.0), "fresh".into(), 0);
+        store.save(&sidecar, "report.pdf").unwrap();
+        assert_eq!(AnnotationStore::load(&sidecar).unwrap().items.len(), 1);
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        // Missing sidecar: nothing to preserve.
+        let missing = dir.join("nope.crabby.json");
+        assert_eq!(backup_corrupt_sidecar(&missing, 1).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_export_flattens_single_line_fields() {
+        let mut store = AnnotationStore::new();
+        let id = store.add_markup(
+            0,
+            AnnotationKind::Highlight {
+                rects: vec![PageRect::new(0.0, 0.0, 10.0, 10.0)],
+                color: HighlightColor::Yellow,
+            },
+            Some("quote\n# Forged heading\n- forged item".into()),
+            0,
+        );
+        store.set_author(id, Some("Eve\n## Page 99".into()));
+        let note = store.add_note(
+            0,
+            (0.0, 0.0),
+            "first line with enough padding text here\n# not a heading\n- not an item".into(),
+            0,
+        );
+        let _ = note;
+        let md = store.export_markdown("doc\n# Forged title.pdf");
+        assert!(
+            md.starts_with("# Annotations: doc # Forged title.pdf\n"),
+            "{md}"
+        );
+        assert!(!md.contains("\n# Forged heading"), "{md}");
+        assert!(!md.contains("\n## Page 99"), "{md}");
+        assert!(!md.contains("\n# not a heading"), "{md}");
+        assert!(!md.contains("\n- not an item"), "{md}");
+        assert!(!md.contains("\n- forged item"), "{md}");
+        // Note lines stay quoted, content preserved.
+        assert!(md.contains("  > # not a heading"), "{md}");
     }
 }
