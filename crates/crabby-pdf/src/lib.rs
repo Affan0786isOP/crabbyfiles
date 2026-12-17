@@ -33,7 +33,9 @@
 //! - [`forms`] — AcroForm field parsing, validated filling,
 //!   XFDF/FDF export and XFDF import
 //! - [`extract`] — layout-aware text extraction: positioned
-//!   runs grouped into lines/words in reading order
+//!   runs (CTM/form-matrix aware, Form XObjects entered via a
+//!   resolver the scan layer supplies per page) grouped into
+//!   lines/words in reading order
 //! - [`bake`] — write annotations into the PDF as real /Annots
 //!   (incremental update) and import existing /Annots for editing
 //! - [`sign`] — create/verify PDF digital signatures: visible
@@ -80,7 +82,10 @@ pub use annotations::{
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
-pub use extract::{extract_runs, layout_lines, layout_text, TextLine, TextRun, TextWord};
+pub use extract::{
+    extract_runs, extract_runs_with_forms, layout_lines, layout_text, FormResolver, ResolvedForm,
+    TextLine, TextRun, TextWord,
+};
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
 pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,

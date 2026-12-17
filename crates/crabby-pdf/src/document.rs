@@ -233,6 +233,32 @@ impl Document {
         &self.scan.page_texts
     }
 
+    /// Positioned text runs for a page (drawing order, Form
+    /// XObject text at page-space positions); empty when the
+    /// page has no extractable text. Feed to
+    /// `crate::extract::layout_lines` for reading order.
+    pub fn page_runs(&self, index: usize) -> &[crate::extract::TextRun] {
+        self.scan
+            .page_runs
+            .get(index)
+            .map(|r| r.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Reading-order text for a page: positioned runs grouped
+    /// into lines (see [`crate::extract`]), falling back to
+    /// the flat drawing-order extraction when no runs were
+    /// recovered. Form XObject text (headers, imported pages)
+    /// is included in both.
+    pub fn page_layout_text(&self, index: usize) -> String {
+        let runs = self.page_runs(index);
+        if runs.is_empty() {
+            self.page_text(index).to_string()
+        } else {
+            crate::extract::layout_text(runs)
+        }
+    }
+
     /// True when outline/text scanning reached the page tree
     /// without a structural error. Rendering works either way;
     /// the UI uses this (with [`Document::scan_error`]) to
@@ -274,7 +300,8 @@ impl Document {
         !self.form.fields.is_empty() || self.form.has_xfa
     }
 
-    /// Plain-text export of the extracted page text, with page
+    /// Plain-text export of the extracted page text in
+    /// reading order ([`Document::page_layout_text`]), with page
     /// markers. Pages with no extractable text are marked as
     /// such instead of silently blank, so the export never
     /// pretends to be complete when it is not.
@@ -285,7 +312,8 @@ impl Document {
         if let Some(author) = &self.author {
             out.push_str(&format!("by {author}\n"));
         }
-        for (i, text) in self.scan.page_texts.iter().enumerate() {
+        for i in 0..self.scan.page_texts.len() {
+            let text = self.page_layout_text(i);
             out.push_str(&format!(
                 "\n----- Page {} of {} -----\n",
                 i + 1,
