@@ -422,7 +422,9 @@ mod op {
     pub const DATA_SOURCE_EVENT_TARGET: u16 = 0;
     pub const DATA_SOURCE_EVENT_SEND: u16 = 1;
     pub const DATA_SOURCE_EVENT_CANCELLED: u16 = 2;
+    pub const DATA_SOURCE_EVENT_DND_DROP_PERFORMED: u16 = 3;
     pub const DATA_SOURCE_EVENT_DND_FINISHED: u16 = 4;
+    pub const DATA_SOURCE_EVENT_ACTION: u16 = 5;
     // zwp_primary_selection_device_manager_v1
     pub const PSM_CREATE_SOURCE: u16 = 0;
     pub const PSM_GET_DEVICE: u16 = 1;
@@ -442,8 +444,8 @@ mod op {
 }
 
 /// wl_data_device_manager dnd_action bits.
-pub const DND_ACTION_COPY: u32 = 1;
-pub const DND_ACTION_MOVE: u32 = 2;
+pub const DND_ACTION_COPY: u32 = dnd::WAYLAND_ACTION_COPY;
+pub const DND_ACTION_MOVE: u32 = dnd::WAYLAND_ACTION_MOVE;
 const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 
 pub const SHM_FORMAT_ARGB8888: u32 = 0;
@@ -914,6 +916,9 @@ pub struct WaylandWindow {
     selection_source: Option<SourceState>,
     primary_source: Option<SourceState>,
     drag_source: Option<SourceState>,
+    /// Model of the outgoing drag (target/action/send/verdict),
+    /// parallel to `drag_source`; see `dnd::WaylandDragSource`.
+    drag_state: Option<dnd::WaylandDragSource>,
     pending_reads: Vec<PendingRead>,
     /// Last input serial (button/key/enter), required by set_selection
     /// and start_drag.
@@ -1019,6 +1024,7 @@ impl WaylandWindow {
             selection_source: None,
             primary_source: None,
             drag_source: None,
+            drag_state: None,
             pending_reads: Vec::new(),
             last_serial: 0,
             last_button_serial: 0,
@@ -2861,8 +2867,8 @@ impl WaylandWindow {
                     ));
                     if self.data_device_version >= 3 {
                         let mut w = ArgWriter::new();
-                        w.uint(DND_ACTION_COPY);
-                        w.uint(DND_ACTION_COPY);
+                        w.uint(dnd::wayland_action_bits(&dnd::OFFERED_ACTIONS));
+                        w.uint(dnd::wayland_action_bits(&dnd::OFFERED_ACTIONS));
                         self.send_best_effort(&Message::new(
                             offer_id,
                             op::DATA_OFFER_SET_ACTIONS,
@@ -2988,6 +2994,11 @@ impl WaylandWindow {
             op::DATA_SOURCE_EVENT_CANCELLED
         };
         if opcode == send_op {
+            if is_drag {
+                if let Some(state) = &mut self.drag_state {
+                    state.on_send();
+                }
+            }
             let mime = r.string().flatten().unwrap_or_default();
             if let Some(fd) = self.fds.pop_front() {
                 let content = if is_primary {
@@ -3009,8 +3020,15 @@ impl WaylandWindow {
                 if let Some(source) = self.drag_source.take() {
                     self.destroy_source(source);
                 }
-                self.queue
-                    .push_back(Event::DragFinished { accepted: false });
+                // Pre-v3 compositors report a taken drop as
+                // send-then-cancelled; the model resolves that as
+                // accepted instead of "drag cancelled".
+                let accepted = self
+                    .drag_state
+                    .take()
+                    .and_then(|mut state| state.on_cancelled())
+                    .unwrap_or(false);
+                self.queue.push_back(Event::DragFinished { accepted });
             } else if is_primary {
                 if let Some(source) = self.primary_source.take() {
                     self.destroy_source(source);
@@ -3022,9 +3040,27 @@ impl WaylandWindow {
             if let Some(source) = self.drag_source.take() {
                 self.destroy_source(source);
             }
-            self.queue.push_back(Event::DragFinished { accepted: true });
+            let accepted = self
+                .drag_state
+                .take()
+                .and_then(|mut state| state.on_finished())
+                .unwrap_or(true);
+            self.queue.push_back(Event::DragFinished { accepted });
+        } else if is_drag && opcode == op::DATA_SOURCE_EVENT_TARGET {
+            let mime = r.string().flatten();
+            if let Some(state) = &mut self.drag_state {
+                state.on_target(mime.as_deref());
+            }
+        } else if is_drag && opcode == op::DATA_SOURCE_EVENT_DND_DROP_PERFORMED {
+            if let Some(state) = &mut self.drag_state {
+                state.on_drop_performed();
+            }
+        } else if is_drag && opcode == op::DATA_SOURCE_EVENT_ACTION {
+            let bits = r.uint().unwrap_or(0);
+            if let Some(state) = &mut self.drag_state {
+                state.on_action(bits);
+            }
         }
-        // target / dnd_drop_performed / action: informational.
     }
 
     fn request_offer_text(&mut self, offer: Option<u32>) {
@@ -3558,30 +3594,68 @@ impl Window for WaylandWindow {
     fn destroy_layer_surface(&mut self, layer_surface: u32) -> bool {
         WaylandWindow::destroy_layer_surface(self, layer_surface)
     }
-    fn start_file_drag(&mut self, paths: &[PathBuf]) -> bool {
-        if paths.is_empty() {
-            return false;
+    fn file_drag_support(&self) -> dnd::DragOutSupport {
+        if self.data_device.is_some() {
+            dnd::DragOutSupport::Supported {
+                protocol: dnd::DragProtocol::WaylandDataDevice,
+                actions: &dnd::OFFERED_ACTIONS,
+            }
+        } else if self.data_device_manager.is_none() {
+            dnd::DragOutSupport::Unsupported {
+                reason: "compositor does not advertise wl_data_device_manager",
+            }
+        } else {
+            dnd::DragOutSupport::Unsupported {
+                reason: "no wl_data_device for this seat",
+            }
         }
+    }
+
+    fn start_file_drag(&mut self, paths: &[PathBuf]) -> dnd::DragStartOutcome {
+        if paths.is_empty() {
+            return dnd::DragStartOutcome::Rejected {
+                reason: "nothing to drag",
+            };
+        }
+        // No data device = protocol unavailable in this session,
+        // which is Unsupported, not a rejected attempt.
         let Some(device) = self.data_device else {
-            return false;
+            return match self.file_drag_support() {
+                dnd::DragOutSupport::Unsupported { reason } => {
+                    dnd::DragStartOutcome::Unsupported { reason }
+                }
+                dnd::DragOutSupport::Supported { .. } => dnd::DragStartOutcome::Rejected {
+                    reason: "no wl_data_device for this seat",
+                },
+            };
         };
+        // start_drag needs the serial of the button press that
+        // began the drag; without one the compositor silently
+        // refuses, so say so instead of reporting a started drag.
+        let serial = if self.last_button_serial != 0 {
+            self.last_button_serial
+        } else {
+            self.last_serial
+        };
+        if serial == 0 {
+            return dnd::DragStartOutcome::Rejected {
+                reason: "no input serial for wl_data_device.start_drag",
+            };
+        }
         let Some(source) = self.create_source(SourceContent::Files(paths.to_vec()), false) else {
-            return false;
+            return dnd::DragStartOutcome::Unsupported {
+                reason: "compositor does not advertise wl_data_device_manager",
+            };
         };
         if self.data_device_version >= 3 {
             let mut w = ArgWriter::new();
-            w.uint(DND_ACTION_COPY);
+            w.uint(dnd::wayland_action_bits(&dnd::OFFERED_ACTIONS));
             self.send_best_effort(&Message::new(
                 source.id,
                 op::DATA_SOURCE_SET_ACTIONS,
                 w.finish(),
             ));
         }
-        let serial = if self.last_button_serial != 0 {
-            self.last_button_serial
-        } else {
-            self.last_serial
-        };
         let mut w = ArgWriter::new();
         w.object(source.id);
         w.object(self.surface);
@@ -3593,9 +3667,15 @@ impl Window for WaylandWindow {
             w.finish(),
         ));
         if let Some(old) = self.drag_source.replace(source) {
+            // A superseded drag still owes the app its verdict.
             self.destroy_source(old);
+            self.queue
+                .push_back(Event::DragFinished { accepted: false });
         }
-        true
+        self.drag_state = Some(dnd::WaylandDragSource::new());
+        dnd::DragStartOutcome::Started {
+            protocol: dnd::DragProtocol::WaylandDataDevice,
+        }
     }
 }
 
@@ -5415,7 +5495,14 @@ mod tests {
         });
 
         // Drag out: compositor pulls uri-list, then dnd_finished.
-        assert!(win.start_file_drag(&[PathBuf::from("/tmp/dragged.txt")]));
+        assert!(win.file_drag_support().is_supported());
+        let outcome = win.start_file_drag(&[PathBuf::from("/tmp/dragged.txt")]);
+        assert!(outcome.started(), "drag out should start: {outcome:?}");
+        // Empty drags are rejected, not "unsupported".
+        assert!(matches!(
+            win.start_file_drag(&[]),
+            dnd::DragStartOutcome::Rejected { .. }
+        ));
         let mut finished = None;
         for _ in 0..40 {
             match win.next_event(Duration::from_millis(250)) {

@@ -4743,8 +4743,16 @@ fn main() {
         }
         if let Some(paths) = app.pending_external_drag.take() {
             app.drag = None;
-            if !window.start_file_drag(&paths) {
-                app.tab().status = i18n::t("main.drag_unsupported");
+            // Only a missing protocol is "unsupported"; a rejected
+            // attempt (button released, grab refused...) is not.
+            match window.start_file_drag(&paths) {
+                platform::dnd::DragStartOutcome::Started { .. } => {}
+                platform::dnd::DragStartOutcome::Unsupported { .. } => {
+                    app.tab().status = i18n::t("main.drag_unsupported");
+                }
+                platform::dnd::DragStartOutcome::Rejected { .. } => {
+                    app.tab().status = i18n::t("main.drag_rejected");
+                }
             }
             dirty = true;
         }

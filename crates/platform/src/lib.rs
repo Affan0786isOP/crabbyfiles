@@ -358,16 +358,27 @@ pub trait Window {
     fn set_primary_text(&mut self, _text: String) {}
     /// Ask for primary-selection text; delivered as `Event::PasteText`.
     fn request_primary_text(&mut self) {}
+    /// Whether this backend/session can drag files out at all.
+    /// Default: no drag source (Windows, for now) -- reported
+    /// honestly as unsupported, never as a started drag.
+    fn file_drag_support(&self) -> dnd::DragOutSupport {
+        dnd::DragOutSupport::Unsupported {
+            reason: "no drag-out source on this platform/backend",
+        }
+    }
     /// Start dragging `paths` out to other applications (XDND on X11,
     /// `wl_data_device.start_drag` on Wayland). Call while the pointer
     /// button is still held, typically as the pointer leaves the window
-    /// during an internal drag. Returns whether the drag was taken over
-    /// by the platform; completion arrives as `Event::DragFinished`.
-    /// The X11 backend runs the drag modally and only returns after the
-    /// drop/cancel; Wayland returns immediately. Backends without a
-    /// drag source (Windows, for now) return `false`.
-    fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> bool {
-        false
+    /// during an internal drag. The outcome distinguishes started /
+    /// protocol unavailable / this attempt rejected; completion of a
+    /// started drag arrives as `Event::DragFinished`. The X11 backend
+    /// runs the drag modally and only returns after the drop/cancel
+    /// (its `DragFinished` is already queued); Wayland returns
+    /// immediately.
+    fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> dnd::DragStartOutcome {
+        dnd::DragStartOutcome::Unsupported {
+            reason: "no drag-out source on this platform/backend",
+        }
     }
 
     // ---- Layer-shell (shell surfaces: taskbar/panel/banners) ----
