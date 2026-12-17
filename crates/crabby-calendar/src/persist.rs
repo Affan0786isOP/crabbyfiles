@@ -19,13 +19,20 @@
 //! text ([`crate::ics::write_vtimezone`]) in a `vtimezone` record
 //! before the events, for the same reason.
 //!
-//! Saves are atomic: write `<path>.tmp`, fsync, rename over
-//! `<path>`. A crash mid-save leaves either the old or the new
-//! store, never a torn one.
+//! Saves are atomic and hardened like the clipboard/notes
+//! stores: a unique temp file beside the target is created
+//! with `create_new` (owner-only `0600` on Unix), written,
+//! fsynced and renamed over the target, then the parent
+//! directory is fsynced best-effort on Unix. A crash mid-save
+//! leaves either the old or the new store, never a torn one,
+//! and a symlink planted at a predictable temp name (or at
+//! the store path itself) is never followed. Loads are
+//! bounded: the size cap is checked from metadata before
+//! reading and enforced again on the bytes actually read.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::datetime::{DateTime, TimeZone, TzKind, Weekday};
@@ -63,6 +70,30 @@ type Result<T> = std::result::Result<T, StoreError>;
 fn fmt_err(msg: impl Into<String>) -> StoreError {
     StoreError::Format(msg.into())
 }
+
+/// A filesystem refusal (symlinked/non-regular/oversized store
+/// path): an I/O-shaped error with a message that says exactly
+/// what was refused and why.
+fn refuse(msg: String) -> StoreError {
+    StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+}
+
+/// Hard cap on the store file size, checked from metadata
+/// before reading and again on the bytes read, so a hostile
+/// or runaway file is refused without being held in memory
+/// whole. Saves that would serialise past the cap are refused
+/// before anything is written, so the app never writes a
+/// store its own loader would reject. 64 MiB is far beyond a
+/// personal calendar (hundreds of thousands of events).
+pub const MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Record-count caps enforced while parsing, as a second
+/// bound behind [`MAX_STORE_BYTES`]: a file full of minimal
+/// records cannot expand into unbounded calendar/event
+/// vectors. Both sit far above any real personal store, so
+/// no valid v1 file is affected.
+const MAX_CALENDARS: usize = 10_000;
+const MAX_EVENTS: usize = 1_000_000;
 
 // ----- field escaping (same scheme as the notes store) -----
 fn escape(s: &str) -> String {
@@ -539,6 +570,11 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 }
             }
             "calendar" if fields.len() == 6 => {
+                if store.calendars.len() >= MAX_CALENDARS {
+                    return Err(at(fmt_err(format!(
+                        "too many calendars (limit {MAX_CALENDARS})"
+                    ))));
+                }
                 let id = unescape(fields[1]).map_err(&at)?;
                 if id.is_empty() || !calendar_ids.insert(id.clone()) {
                     return Err(at(fmt_err(format!(
@@ -559,6 +595,11 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 });
             }
             "event" if fields.len() == 13 => {
+                if store.events.len() >= MAX_EVENTS {
+                    return Err(at(fmt_err(format!(
+                        "too many events (limit {MAX_EVENTS})"
+                    ))));
+                }
                 let id = unescape(fields[1]).map_err(&at)?;
                 if id.is_empty() || !event_ids.insert(id.clone()) {
                     return Err(at(fmt_err(format!("duplicate or empty event id {id:?}"))));
@@ -806,22 +847,117 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
     Ok((store, meta))
 }
 
-/// Atomic save: write `<path>.tmp`, fsync, rename over `<path>`.
-pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+/// One durable atomic store write, shared by both save entry
+/// points. The temp file sits in the target's directory (so
+/// the rename stays on one filesystem) under a unique name
+/// and is created with `create_new`, owner-only (`0600`) on
+/// Unix: a symlink planted at a predictable temp name is
+/// never followed, and a name collision retries with the
+/// next counter instead of failing the save. Only a temp
+/// this call created is ever removed on failure. A store
+/// path that is itself a symlink is refused outright (the
+/// notes-store pattern): silently replacing the link would
+/// detach an intentionally linked store, and following it
+/// would write wherever it points.
+fn write_store_atomic(path: &Path, text: &str) -> Result<()> {
+    // Never write a store our own loader would refuse.
+    if text.len() as u64 > MAX_STORE_BYTES {
+        return Err(refuse(format!(
+            "calendar store serialises to {} bytes, over the {MAX_STORE_BYTES}-byte \
+             limit; nothing was written",
+            text.len()
+        )));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(refuse(format!(
+                "refusing to save calendar store over symlink {}",
+                path.display()
+            )));
         }
     }
-    let mut tmp: PathBuf = path.to_path_buf();
-    tmp.as_mut_os_string().push(".tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(serialize_store(store).as_bytes())?;
-        file.sync_all()?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "calendar".into());
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..100 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp-{}-{}-{nanos}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    std::fs::rename(&tmp, path)?;
+    let Some((tmp, mut file)) = created else {
+        return Err(refuse(format!(
+            "cannot write {}: no free temporary file name",
+            path.display()
+        )));
+    };
+    let write_result = (|| -> Result<()> {
+        // Exact owner-only permissions even under a umask
+        // that would strip bits from the creation mode, set
+        // before any content lands. Event titles, attendees
+        // and CalDAV config are the user's own data.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    // Make the rename itself durable. Best-effort: some
+    // filesystems refuse directory fsync, and the store is
+    // already correctly in place either way.
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(&parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+/// Atomic save: unique `create_new` temp beside `path`,
+/// fsync, rename over `path` (see [`write_store_atomic`]).
+pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
+    write_store_atomic(path, &serialize_store(store))
 }
 
 pub fn load_store(path: &Path) -> Result<CalendarStore> {
@@ -829,24 +965,71 @@ pub fn load_store(path: &Path) -> Result<CalendarStore> {
 }
 
 pub fn save_store_with_meta(store: &CalendarStore, meta: &StoreMeta, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let mut tmp: PathBuf = path.to_path_buf();
-    tmp.as_mut_os_string().push(".tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(serialize_store_with_meta(store, meta).as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    write_store_atomic(path, &serialize_store_with_meta(store, meta))
 }
 
+/// Bounded load: only a regular file (never a symlink, FIFO
+/// or device) of at most [`MAX_STORE_BYTES`], with the cap
+/// checked from metadata before reading and enforced again
+/// on the bytes actually read, so a file that grows or is
+/// swapped mid-read is still refused without being held in
+/// memory whole.
 pub fn load_store_with_meta(path: &Path) -> Result<(CalendarStore, StoreMeta)> {
-    let text = std::fs::read_to_string(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(refuse(format!(
+            "calendar store {} is not a regular file — refusing to load",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_STORE_BYTES {
+        return Err(refuse(format!(
+            "calendar store {} is {} bytes, over the {MAX_STORE_BYTES}-byte limit \
+             — refusing to load",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Non-blocking open on Unix so even a path swapped to a
+    // FIFO between the metadata check and the open cannot
+    // hang; the fstat below then rejects it. A regular file
+    // reads normally either way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        options.custom_flags(nonblock);
+    }
+    let file = options.open(path)?;
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        _ => {
+            return Err(refuse(format!(
+                "calendar store {} is not a regular file — refusing to load",
+                path.display()
+            )))
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STORE_BYTES {
+        return Err(refuse(format!(
+            "calendar store {} grew past the {MAX_STORE_BYTES}-byte limit while \
+             reading — refusing to load",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        fmt_err(format!(
+            "calendar store {} is not valid UTF-8",
+            path.display()
+        ))
+    })?;
     deserialize_store_with_meta(&text)
 }
 
@@ -1162,21 +1345,141 @@ mod tests {
         assert!(err.contains("line 2"), "{err}");
     }
 
+    /// Unique scratch dir per test (tests share one process,
+    /// so the pid alone would collide).
+    fn test_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-calendar-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// No `.tmp-` temp leftovers in `dir` after a save.
+    fn assert_no_temp_leftovers(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp-"), "temp leftover {name} in {dir:?}");
+        }
+    }
+
     #[test]
     fn save_and_load_file_atomically() {
-        let dir = std::env::temp_dir().join(format!("crabby-calendar-test-{}", std::process::id()));
+        let dir = test_dir("atomic");
         let path = dir.join("nested").join("store.crabby");
         let store = demo_store(Date::new(2026, 12, 15).unwrap());
         save_store(&store, &path).unwrap();
         assert_eq!(load_store(&path).unwrap(), store);
-        let mut tmp = path.clone();
-        tmp.as_mut_os_string().push(".tmp");
-        assert!(!tmp.exists(), "temp file renamed away");
-        // Overwriting an existing store works too.
+        assert_no_temp_leftovers(path.parent().unwrap());
+        // Overwriting an existing store works too, through
+        // the meta entry point as well.
         let empty = CalendarStore::new();
-        save_store(&empty, &path).unwrap();
+        save_store_with_meta(&empty, &StoreMeta::default(), &path).unwrap();
         assert_eq!(load_store(&path).unwrap(), empty);
+        assert_no_temp_leftovers(path.parent().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_temp_symlink_is_never_followed() {
+        // The old predictable `<path>.tmp` name: a symlink
+        // planted there must not redirect the save onto its
+        // target, and must be left exactly as found.
+        let dir = test_dir("temp-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "do not touch").unwrap();
+        let path = dir.join("store.crabby");
+        let planted = dir.join("store.crabby.tmp");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        save_store(&store, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), store);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch");
+        assert!(
+            std::fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "planted symlink left in place"
+        );
+        assert_no_temp_leftovers(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_store_path_is_refused() {
+        // A symlink at the store path itself: save refuses
+        // (never writes through it, never silently replaces
+        // the link) and load refuses it as non-regular.
+        let dir = test_dir("store-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "do not touch").unwrap();
+        let path = dir.join("store.crabby");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        let err = save_store(&store, &path).unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(load_store(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "store symlink left in place"
+        );
+        assert_no_temp_leftovers(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("mode");
+        let path = dir.join("store.crabby");
+        // Even overwriting a world-readable existing file:
+        // the renamed-in temp is 0600 from creation.
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        save_store(&store, &path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(load_store(&path).unwrap(), store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_store_load_is_refused() {
+        let dir = test_dir("oversized");
+        let path = dir.join("store.crabby");
+        // Sparse file one byte past the cap: refused from
+        // metadata, before any content is read.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_BYTES + 1).unwrap();
+        drop(file);
+        let err = load_store(&path).unwrap_err().to_string();
+        assert!(err.contains("over the"), "{err}");
+        assert!(err.contains(&MAX_STORE_BYTES.to_string()), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_count_caps_are_enforced() {
+        let mut text = String::from(HEADER);
+        text.push('\n');
+        for i in 0..=MAX_CALENDARS {
+            text.push_str(&format!("calendar\tc{i}\t1\t15\t#111111\tC{i}\n"));
+        }
+        let err = deserialize_store(&text).unwrap_err().to_string();
+        assert!(err.contains("too many calendars"), "{err}");
     }
 
     #[test]
