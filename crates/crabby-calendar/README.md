@@ -80,11 +80,22 @@ sets the first day of week (also a sidebar toggle, persisted).
 - `caldav_sync` — live CalDAV sync: HTTPS transport over the
   foundation TLS 1.3 client (plain HTTP refused except
   loopback test servers), discovery (principal -> home-set ->
-  calendar list), full-listing plan/apply with conditional
-  PUT/DELETE, calendar-multiget downloads, content-hash
-  local-edit detection, conflict recording for explicit
-  Keep mine / Keep server / Keep both resolution, response
-  caps, same-origin redirects, password scrubbed from errors.
+  calendar list), RFC 6578 sync-collection rounds (initial
+  empty-token sync, then incremental rounds carrying the
+  persisted sync token; full calendar-query listing fallback
+  for unsupported reports — remembered — expired tokens,
+  truncated replies, and ETag-relearn rounds, with the token
+  captured before a fallback listing), conditional PUT/DELETE,
+  calendar-multiget downloads, content-hash local-edit
+  detection, conflict recording for explicit Keep mine / Keep
+  server / Keep both resolution, response caps, same-origin
+  redirects, password scrubbed from errors. The token advances
+  only when a round applies cleanly (no conflicts, every listed
+  download applied); otherwise the next round replays the same
+  changes idempotently. Non-VEVENT members that sync-collection
+  cannot filter out (VTODO/VJOURNAL, attachments) are skipped,
+  not treated as failures. Mock-server tested; no real CalDAV
+  server proof yet.
 - `demo` — labelled sample data; `png` — headless screenshot writer.
 - `exceptions` — detach/cancel/restore a single recurring occurrence
   (EXDATE + standalone edited copy, atomic validation, reminders/
@@ -106,14 +117,15 @@ sets the first day of week (also a sidebar toggle, persisted).
   on a background thread. The password is held for the
   session only (or `CRABBY_CALDAV_PASSWORD`) and never
   written to disk; server/username/discovered collection,
-  ETags, hashes and conflicts persist in the store file.
+  ETags, hashes, conflicts and the sync token persist in the
+  store file. The post-sync summary says when a round was
+  incremental.
   Header and sidebar always show the honest sync state
   (local only / configured / synced / error / conflicts).
 
 ## Not yet (honest stubs)
 
-- CalDAV sync is one configured calendar, full-listing each
-  round (no sync-token incremental round yet), Basic auth
+- CalDAV sync is one configured calendar, Basic auth
   only (app passwords; no OAuth), and conflicts resolve in
   the CalDAV dialog rather than a dedicated merge UI. No
   Google/iCloud-specific flows, no invitation sending (the

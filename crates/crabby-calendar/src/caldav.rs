@@ -241,8 +241,12 @@ pub fn calendar_query_request(
 }
 
 /// Incremental sync (RFC 6578): changes since `sync_token`
-/// (empty token = initial sync). Deleted resources come back as
-/// 404 responses inside the multistatus.
+/// (empty token = initial sync, i.e. every member). Deleted
+/// resources come back as 404 responses inside the multistatus.
+/// Unlike calendar-query there is no component filter, so the
+/// reply can also carry VTODO/VJOURNAL members and attachments;
+/// `getcontenttype` lets the caller skip non-calendar members
+/// without downloading them.
 pub fn sync_collection_request(calendar_url: String, sync_token: &str) -> CalDavRequest {
     xml_request(
         "REPORT",
@@ -252,9 +256,25 @@ pub fn sync_collection_request(calendar_url: String, sync_token: &str) -> CalDav
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
              <d:sync-collection xmlns:d=\"DAV:\">\
              <d:sync-token>{}</d:sync-token><d:sync-level>1</d:sync-level>\
-             <d:prop><d:getetag/></d:prop></d:sync-collection>",
+             <d:prop><d:getetag/><d:getcontenttype/></d:prop></d:sync-collection>",
             xml_escape(sync_token)
         ),
+    )
+}
+
+/// Current RFC 6578 sync token of one calendar collection
+/// (PROPFIND Depth 0). Used to obtain a token when a round falls
+/// back to a full calendar-query listing: capture the token
+/// *before* the listing, so anything that changes in between is
+/// replayed by the next incremental round instead of skipped.
+pub fn calendar_sync_token_request(calendar_url: String) -> CalDavRequest {
+    xml_request(
+        "PROPFIND",
+        calendar_url,
+        Some("0"),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <d:propfind xmlns:d=\"DAV:\"><d:prop><d:sync-token/></d:prop></d:propfind>"
+            .into(),
     )
 }
 
@@ -417,6 +437,9 @@ pub struct RemoteResource {
     pub deleted: bool,
     pub display_name: Option<String>,
     pub is_calendar: bool,
+    /// `getcontenttype` when the server reported it (sync-collection
+    /// members can be attachments, not just calendar objects).
+    pub content_type: Option<String>,
     pub sync_token: Option<String>,
     pub ctag: Option<String>,
 }
@@ -424,6 +447,11 @@ pub struct RemoteResource {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MultiStatus {
     pub resources: Vec<RemoteResource>,
+    /// RFC 6578 truncation: the server limited the result set
+    /// (`DAV:number-of-matches-within-limits`, usually with a 507
+    /// status for the collection). The resource list is partial
+    /// and the sync token must not be trusted as covering it.
+    pub truncated: bool,
     /// Top-level sync-token (RFC 6578), when present.
     pub sync_token: Option<String>,
 }
@@ -545,11 +573,19 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
     if !xml.contains("multistatus") {
         return err("response is not a DAV multistatus document");
     }
-    let mut out = MultiStatus::default();
-    // Response chunks: find each <...:response> ... </...:response>.
-    let mut rest = xml;
+    let mut out = MultiStatus {
+        truncated: xml.contains("number-of-matches-within-limits"),
+        ..MultiStatus::default()
+    };
+    // Response chunks: find each <...:response> ... </...:response>,
+    // remembering spans so the collection-level sync-token (the one
+    // outside every response) can be told apart from per-resource
+    // sync-token properties wherever the server puts it.
     let mut chunks: Vec<&str> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0usize;
     loop {
+        let rest = &xml[offset..];
         let Some(start) = find_open_tag(rest, "response") else {
             break;
         };
@@ -558,7 +594,8 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
             break;
         };
         chunks.push(&after_open[..end_rel]);
-        rest = &after_open[end_rel..];
+        spans.push((offset + start, offset + start + end_rel));
+        offset += start + end_rel;
     }
     for chunk in &chunks {
         let href = element_texts(chunk, "href")
@@ -596,14 +633,26 @@ pub fn parse_multistatus(xml: &str) -> Result<MultiStatus> {
                 .into_iter()
                 .next()
                 .filter(|s| !s.is_empty()),
+            content_type: element_texts(chunk, "getcontenttype")
+                .into_iter()
+                .next()
+                .filter(|s| !s.is_empty()),
         });
     }
-    // Top-level sync token: the one not inside a response chunk.
-    // Approximation that holds for RFC 6578 replies: last sync-token
-    // in the document is the collection-level one.
-    out.sync_token = element_texts(xml, "sync-token")
+    // Top-level sync token: the sync-token outside every response
+    // chunk. (A per-resource sync-token property, as calendar-list
+    // replies carry, is not a collection token and must not be
+    // adopted as one.)
+    let mut outside = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    for (span_start, span_end) in &spans {
+        outside.push_str(&xml[cursor..*span_start]);
+        cursor = *span_end;
+    }
+    outside.push_str(&xml[cursor..]);
+    out.sync_token = element_texts(&outside, "sync-token")
         .into_iter()
-        .last()
+        .next()
         .filter(|s| !s.is_empty());
     Ok(out)
 }
@@ -687,6 +736,9 @@ pub enum SyncAction {
     DeleteLocal(String),
     /// Both sides changed (or delete vs. edit): user resolves — uid.
     Conflict(String),
+    /// Local tombstone whose server copy is already gone (or was
+    /// never uploaded): drop the sync state, nothing to send — uid.
+    Forget(String),
     Unchanged(String),
 }
 
@@ -713,7 +765,7 @@ pub fn plan_sync(
             seen_remote.push(r.href.as_str());
         }
         match (l.deleted, l.dirty, &l.etag, r) {
-            // Local tombstone.
+            // Local tombstone, server copy still there.
             (true, _, _, Some(r)) if !r.deleted => {
                 if l.etag.is_some() && r.etag != l.etag {
                     actions.push(SyncAction::Conflict(l.uid.clone())); // delete vs remote edit
@@ -725,9 +777,29 @@ pub fn plan_sync(
                     ));
                 }
             }
-            (true, _, _, _) => actions.push(SyncAction::Unchanged(l.uid.clone())),
-            // Never uploaded.
+            // Local tombstone, server copy already deleted too.
+            (true, _, _, Some(_)) => actions.push(SyncAction::Forget(l.uid.clone())),
+            // Local tombstone absent from the reply. Incremental:
+            // absence means "unchanged since the token", so the
+            // server copy still exists and the delete must still
+            // propagate. Full listing: it is simply gone. A
+            // tombstone that was never uploaded has nothing to
+            // delete either way.
+            (true, _, Some(_), None) if incremental => match (&l.href, &l.etag) {
+                (Some(h), e) => actions.push(SyncAction::DeleteRemote(
+                    l.uid.clone(),
+                    h.clone(),
+                    e.clone(),
+                )),
+                _ => actions.push(SyncAction::Forget(l.uid.clone())),
+            },
+            (true, _, _, None) => actions.push(SyncAction::Forget(l.uid.clone())),
+            // Never uploaded. A tombstone at our href means the
+            // server copy was deleted; recreate it.
             (false, _, None, None) => actions.push(SyncAction::UploadNew(l.uid.clone())),
+            (false, _, None, Some(r)) if r.deleted => {
+                actions.push(SyncAction::UploadNew(l.uid.clone()))
+            }
             (false, _, None, Some(_)) => actions.push(SyncAction::Conflict(l.uid.clone())),
             // Uploaded before; remote missing.
             (false, true, Some(_), None) if !incremental => {
@@ -774,11 +846,20 @@ pub fn plan_sync(
             }
         }
     }
-    // Remote resources we have never seen.
+    // Remote resources we have never seen. The collection itself
+    // (some servers include it in sync-collection replies) and
+    // non-calendar members (attachments) are not events.
     for r in remote {
-        if !seen_remote.contains(&r.href.as_str()) && !r.deleted {
-            actions.push(SyncAction::Download(r.href.clone()));
+        if seen_remote.contains(&r.href.as_str()) || r.deleted || r.is_calendar {
+            continue;
         }
+        if let Some(ct) = &r.content_type {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            if !media.eq_ignore_ascii_case("text/calendar") {
+                continue;
+            }
+        }
+        actions.push(SyncAction::Download(r.href.clone()));
     }
     actions
 }
@@ -971,5 +1052,125 @@ END:VCALENDAR</c:calendar-data>
         // Incremental: absence is not deletion.
         let plan2 = plan_sync(&local[5..6], &[], true);
         assert_eq!(plan2, vec![SyncAction::Unchanged("gone".into())]);
+    }
+    #[test]
+    fn planner_incremental_tombstones_and_recreate() {
+        let tombstone = LocalState {
+            uid: "del".into(),
+            href: Some("/c/del.ics".into()),
+            etag: Some("e6".into()),
+            dirty: true,
+            deleted: true,
+        };
+        // Incremental absence = unchanged on the server: the
+        // delete still propagates, conditional on the known ETag.
+        assert_eq!(
+            plan_sync(std::slice::from_ref(&tombstone), &[], true),
+            vec![SyncAction::DeleteRemote(
+                "del".into(),
+                "/c/del.ics".into(),
+                Some("e6".into())
+            )]
+        );
+        // Full-listing absence = already gone: forget the state.
+        assert_eq!(
+            plan_sync(std::slice::from_ref(&tombstone), &[], false),
+            vec![SyncAction::Forget("del".into())]
+        );
+        // Both sides deleted: forget, do not re-delete.
+        let remote_tombstone = vec![RemoteResource {
+            href: "/c/del.ics".into(),
+            deleted: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            plan_sync(std::slice::from_ref(&tombstone), &remote_tombstone, true),
+            vec![SyncAction::Forget("del".into())]
+        );
+        // Never uploaded + server tombstone at our href: recreate.
+        let fresh = LocalState {
+            uid: "new".into(),
+            href: Some("/c/new.ics".into()),
+            etag: None,
+            dirty: true,
+            deleted: false,
+        };
+        let remote_gone = vec![RemoteResource {
+            href: "/c/new.ics".into(),
+            deleted: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            plan_sync(&[fresh], &remote_gone, true),
+            vec![SyncAction::UploadNew("new".into())]
+        );
+        // Unseen non-calendar members are not downloads.
+        let members = vec![
+            RemoteResource {
+                href: "/c/photo.png".into(),
+                etag: Some("p1".into()),
+                content_type: Some("image/png".into()),
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/".into(),
+                is_calendar: true,
+                ..Default::default()
+            },
+            RemoteResource {
+                href: "/c/real.ics".into(),
+                etag: Some("r1".into()),
+                content_type: Some("text/calendar; charset=utf-8".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            plan_sync(&[], &members, true),
+            vec![SyncAction::Download("/c/real.ics".into())]
+        );
+    }
+
+    #[test]
+    fn multistatus_token_placement_truncation_and_content_type() {
+        // Collection token before the responses; a per-resource
+        // sync-token property must not be adopted as the
+        // collection token.
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:sync-token>tok-top</d:sync-token>
+  <d:response><d:href>/cal/a.ics</d:href><d:propstat><d:prop>
+    <d:getetag>"e-a"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype>
+    <d:sync-token>tok-resource</d:sync-token>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let ms = parse_multistatus(xml).unwrap();
+        assert_eq!(ms.sync_token.as_deref(), Some("tok-top"));
+        assert_eq!(ms.resources[0].sync_token.as_deref(), Some("tok-resource"));
+        assert_eq!(
+            ms.resources[0].content_type.as_deref(),
+            Some("text/calendar")
+        );
+        assert!(!ms.truncated);
+        // No collection token at all: None, not the resource's.
+        let xml = xml.replace("<d:sync-token>tok-top</d:sync-token>", "");
+        assert_eq!(parse_multistatus(&xml).unwrap().sync_token, None);
+        // Truncation marker.
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/cal/</d:href>
+    <d:status>HTTP/1.1 507 Insufficient Storage</d:status>
+    <d:error><d:number-of-matches-within-limits/></d:error>
+  </d:response>
+  <d:sync-token>tok-partial</d:sync-token>
+</d:multistatus>"#;
+        assert!(parse_multistatus(xml).unwrap().truncated);
+        // Request shapes.
+        let req = sync_collection_request("https://d.example/cal/".into(), "t&<1>");
+        assert!(req
+            .body
+            .contains("<d:sync-token>t&amp;&lt;1&gt;</d:sync-token>"));
+        assert!(req.body.contains("getcontenttype"));
+        let req = calendar_sync_token_request("https://d.example/cal/".into());
+        assert_eq!(req.method, "PROPFIND");
+        assert!(req.headers.contains(&("Depth".into(), "0".into())));
     }
 }

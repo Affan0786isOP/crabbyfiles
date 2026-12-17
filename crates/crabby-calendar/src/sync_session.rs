@@ -80,8 +80,17 @@ pub struct SyncSession {
     /// Consecutive failed rounds (drives backoff).
     pub failure_streak: u32,
     /// True when an upload returned no ETag: next round cannot be
-    /// incremental-only for that resource.
+    /// incremental-only for that resource. Cleared by the sync
+    /// engine once a full listing has actually been fetched (not
+    /// by `finish_round`, so a flag raised *during* a round
+    /// survives that round).
     pub needs_full_listing: bool,
+    /// True when the server refused the RFC 6578 sync-collection
+    /// report itself (not merely an expired token): rounds go
+    /// straight to a full calendar-query listing instead of
+    /// re-asking every time. Full listing stays correct; it is
+    /// only slower.
+    pub sync_unsupported: bool,
     /// Content hash per UID at last sync, for local-edit
     /// detection by the sync engine.
     pub hashes: BTreeMap<String, String>,
@@ -240,7 +249,9 @@ impl SyncSession {
                 self.sync_token = new_token;
             }
             self.failure_streak = 0;
-            self.needs_full_listing = false;
+            // needs_full_listing is deliberately not cleared here:
+            // an upload in this very round may have raised it, and
+            // only a subsequent full listing satisfies it.
         } else {
             self.failure_streak = self.failure_streak.saturating_add(1);
         }
@@ -268,6 +279,12 @@ impl SyncSession {
             out.push_str(&format!("token\t{}\n", escape(token)));
         }
         out.push_str(&format!("failures\t{}\n", self.failure_streak));
+        if self.needs_full_listing {
+            out.push_str("full-listing\t1\n");
+        }
+        if self.sync_unsupported {
+            out.push_str("sync-unsupported\t1\n");
+        }
         for s in self.local.values() {
             out.push_str(&format!(
                 "local\t{}\t{}\t{}\t{}\t{}\n",
@@ -315,6 +332,9 @@ impl SyncSession {
                         .parse()
                         .map_err(|_| at(format!("bad failures {:?}", f[1])))?;
                 }
+                // Additive v1 records; older files simply lack them.
+                "full-listing" if f.len() == 2 => session.needs_full_listing = f[1] == "1",
+                "sync-unsupported" if f.len() == 2 => session.sync_unsupported = f[1] == "1",
                 "local" if f.len() == 6 => {
                     let uid = unescape(f[1]).map_err(at)?;
                     let opt = |s: &str| -> Result<Option<String>, String> {
@@ -509,6 +529,12 @@ mod tests {
         assert_eq!(s.finish_round(true, Some("tok-2".into())), 0);
         assert_eq!(s.sync_token.as_deref(), Some("tok-2"));
         assert_eq!(s.failure_streak, 0);
+        // A needs-full-listing flag raised during a round survives
+        // that round's successful finish; only the engine fetching
+        // a full listing clears it.
+        s.needs_full_listing = true;
+        s.finish_round(true, Some("tok-3".into()));
+        assert!(s.needs_full_listing);
     }
 
     #[test]
@@ -524,11 +550,20 @@ mod tests {
             1,
             1,
         );
+        s.needs_full_listing = true;
+        s.sync_unsupported = true;
         let back = SyncSession::deserialize(&s.serialize()).unwrap();
         assert_eq!(back.local, s.local);
         assert_eq!(back.sync_token, s.sync_token);
         assert_eq!(back.conflicts, s.conflicts);
         assert_eq!(back.failure_streak, 2);
+        assert!(back.needs_full_listing);
+        assert!(back.sync_unsupported);
         assert!(SyncSession::deserialize("junk").is_err());
+        // Older files without the additive flag records load with
+        // both flags off.
+        let old = SyncSession::deserialize("crabby-caldav-sync\tv1\nfailures\t0\n").unwrap();
+        assert!(!old.needs_full_listing);
+        assert!(!old.sync_unsupported);
     }
 }
