@@ -100,7 +100,8 @@ pub use library::{
     LibraryFinding, ReclaimReport,
 };
 pub use state::{
-    generate_device_id, load_state, save_state, state_path, valid_device_id, StoreState, STATE_FILE,
+    generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id, StoreState,
+    STATE_FILE,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
