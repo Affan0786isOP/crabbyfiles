@@ -31,13 +31,23 @@ cargo run -p crabby-text-editor -- [FILE...]
   Backspace/Delete and Left/Right apply at every cursor as one
   undo step; extra selections/carets are painted and the status
   bar shows the cursor count.
-- **Code folding** (`src/folding.rs`): brace blocks (strings/
-  comments skipped), Python/YAML indentation, Markdown headings
-  and `#region` markers. Ctrl+Shift+[ folds at the caret,
-  Ctrl+Shift+] unfolds, gutter chevrons toggle, folded blocks show
-  a `⋯ N lines` chip, and jumping into a folded block unfolds its
-  ancestors. Lexical, not a parser. The module also carries the
-  minimap viewport/click mapping used by the strip.
+- **Code folding** (`src/folding.rs`): bracket blocks (`{}`,
+  `[]`, `()`; strings/comments skipped, mismatched closers
+  recover), Python/YAML/plain-text indentation, Markdown
+  headings, region markers (`#region`, `// region`,
+  `<!-- #region -->`, `-- region`, …) and vim `{{{`/`}}}` markers.
+  Ctrl+Shift+[ folds at the caret, Ctrl+Shift+] unfolds,
+  Ctrl+Alt+[ / ] fold/unfold all, Ctrl+K chord (Ctrl+0 fold all,
+  Ctrl+J unfold all, Ctrl+1–5 fold level, Ctrl+[ / ] recursive),
+  gutter chevrons toggle, folded blocks show a `+N lines` chip.
+  Fold state is per tab/file and persists in the session
+  (remembered per path after closing, re-anchored by start-line
+  fingerprint when lines move). Vertical caret movement steps
+  over folded lines (selections still span hidden text); find,
+  go-to-line and outline jumps unfold ancestors, and find /
+  replace-all report how many matches sit in folded blocks
+  instead of acting on them silently. Lexical, not a parser. The
+  module also carries the minimap viewport/click mapping.
 - **Snippets** (`src/snippets.rs`): VS Code body syntax
   (`$1`, `${1:default}`, `${1|a,b|}` choices, mirrors, `$0`,
   `$TM_FILENAME` variables, escapes; regex transforms are kept
@@ -63,8 +73,9 @@ cargo run -p crabby-text-editor -- [FILE...]
   cap at 2 MiB per tab. Tabs restore only when no files are
   named on the command line; settings/recent always restore.
   `CRABBY_EDIT_SESSION=<path>` relocates the file,
-  `CRABBY_EDIT_SESSION=off` disables persistence. Undo history,
-  folds and find state are not restored.
+  `CRABBY_EDIT_SESSION=off` disables persistence. Collapsed folds
+  restore per tab and per file path; undo history and find state
+  are not restored.
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change

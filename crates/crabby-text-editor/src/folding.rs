@@ -1,23 +1,37 @@
 //! Code folding model + minimap viewport mapping.
 //!
 //! Fold ranges are computed lexically (honest scope, same spirit as
-//! the outline): brace blocks with strings/comments skipped,
-//! indentation blocks for Python/YAML-style text, Markdown heading
-//! sections, and explicit `#region` / `// region` markers. This is
-//! not a parser — a brace inside a raw string or a macro can still
-//! fool it — but ranges are always well-nested after normalisation,
+//! the outline): bracket blocks (`{}`, `[]`, `()`) with strings and
+//! comments skipped, indentation blocks for Python/YAML/plain text,
+//! Markdown heading sections, explicit region markers
+//! (`#region`, `// region`, `<!-- #region -->`, `-- region`, …) and
+//! vim `{{{` / `}}}` fold markers. This is not a parser — a bracket
+//! inside a raw string, a regex literal or a macro can still fool
+//! it — but ranges are always well-nested after normalisation,
 //! which is the invariant the view depends on.
+//!
+//! Collapsed state is keyed by start line *plus* a fingerprint of
+//! the start line's trimmed text, so inserting lines above a folded
+//! block re-anchors the collapse to the same block on the next
+//! [`FoldState::prune`] instead of silently folding a neighbour.
+//! The same `(line, fingerprint)` pairs are what the session file
+//! persists per file (see `session.rs`).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::{Document, Language};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FoldKind {
+    /// `{ … }` block.
     Brace,
+    /// `[ … ]` or `( … )` block spanning lines.
+    Bracket,
     Indent,
     Heading,
     Region,
+    /// Vim-style `{{{` … `}}}` marker pair.
+    Marker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +43,9 @@ pub struct FoldRange {
     /// Nesting depth, 0 = outermost.
     pub level: usize,
     pub kind: FoldKind,
+    /// Fingerprint of the trimmed start-line text (FNV-1a; 0 only
+    /// for a blank start line, which ranges never have).
+    pub fingerprint: u64,
 }
 
 impl FoldRange {
@@ -40,46 +57,79 @@ impl FoldRange {
     }
 }
 
+/// FNV-1a over the trimmed line. Stable across runs (unlike
+/// `DefaultHasher`), which persistence requires.
+pub fn line_fingerprint(line: &str) -> u64 {
+    let t = line.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in t.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Keep 0 reserved for "unknown" (legacy persisted entries).
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
 /// Compute all fold ranges for a document, sorted by start line
 /// (outer before inner on ties), levels assigned by nesting.
 pub fn compute_folds(doc: &Document) -> Vec<FoldRange> {
     let lines: Vec<&str> = doc.text.lines().collect();
     let lang = doc.language();
     let mut raw: Vec<(usize, usize, FoldKind)> = Vec::new();
-    raw.extend(brace_folds(&lines, lang));
+    raw.extend(bracket_folds(&lines, lang));
     raw.extend(region_folds(&lines));
-    if matches!(lang, Language::Python | Language::Yaml) {
+    raw.extend(marker_folds(&lines));
+    if matches!(lang, Language::Python | Language::Yaml | Language::Plain) {
         raw.extend(indent_folds(&lines));
     }
     if lang == Language::Markdown {
         raw.extend(heading_folds(&lines));
     }
-    normalize(raw)
+    normalize(raw, &lines)
 }
 
-/// Brace blocks: a line whose net brace depth increases opens a
-/// fold that closes on the line where depth returns. Strings,
-/// char literals and comments are skipped (line + block comments,
-/// with block state carried across lines).
-fn brace_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)> {
-    if matches!(
-        lang,
-        Language::Python | Language::Yaml | Language::Markdown | Language::Plain
-    ) {
+/// Bracket blocks: an opening `{`/`[`/`(` folds to the line before
+/// its matching closer's line. Strings, char literals and comments
+/// are skipped (line + block comments, block state carried across
+/// lines). A mismatched closer recovers by popping through its
+/// matching opener if one is on the stack, else it is ignored —
+/// ranges stay well-nested either way.
+fn bracket_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)> {
+    if matches!(lang, Language::Markdown | Language::Plain | Language::Html) {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut stack: Vec<usize> = Vec::new(); // line where depth rose
+    let mut stack: Vec<(u8, usize)> = Vec::new(); // (opener, line)
     let mut in_block_comment = false;
     for (idx, line) in lines.iter().enumerate() {
-        let (opens, closes) = brace_delta(line, &mut in_block_comment);
-        for _ in 0..opens {
-            stack.push(idx);
-        }
-        for _ in 0..closes {
-            if let Some(start) = stack.pop() {
-                if idx > start {
-                    out.push((start, idx - 1, FoldKind::Brace));
+        for ev in bracket_events(line, lang, &mut in_block_comment) {
+            match ev {
+                BracketEvent::Open(b) => stack.push((b, idx)),
+                BracketEvent::Close(b) => {
+                    let want = match b {
+                        b'}' => b'{',
+                        b']' => b'[',
+                        _ => b'(',
+                    };
+                    if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
+                        let (_, start) = stack[pos];
+                        stack.truncate(pos);
+                        if idx > start {
+                            let kind = if want == b'{' {
+                                FoldKind::Brace
+                            } else {
+                                FoldKind::Bracket
+                            };
+                            out.push((start, idx - 1, kind));
+                        }
+                    }
                 }
             }
         }
@@ -87,10 +137,33 @@ fn brace_folds(lines: &[&str], lang: Language) -> Vec<(usize, usize, FoldKind)> 
     out
 }
 
-/// (opens, closes) on one line outside strings/comments.
-fn brace_delta(line: &str, in_block_comment: &mut bool) -> (usize, usize) {
+enum BracketEvent {
+    Open(u8),
+    Close(u8),
+}
+
+/// Bracket events on one line outside strings/comments, in order.
+/// Comment syntax follows the language: `#` only where it really
+/// comments (so Rust `#[derive(…)]` and C `#include` lines keep
+/// their brackets), `//` + `/* */` only in slash-comment languages.
+fn bracket_events(line: &str, lang: Language, in_block_comment: &mut bool) -> Vec<BracketEvent> {
+    let hash_comments = matches!(
+        lang,
+        Language::Python | Language::Shell | Language::Toml | Language::Yaml
+    );
+    let slash_comments = matches!(
+        lang,
+        Language::Rust
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::C
+            | Language::Cpp
+            | Language::Go
+            | Language::Css
+            | Language::Json
+    );
     let b = line.as_bytes();
-    let (mut opens, mut closes) = (0, 0);
+    let mut events = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if *in_block_comment {
@@ -103,35 +176,65 @@ fn brace_delta(line: &str, in_block_comment: &mut bool) -> (usize, usize) {
             continue;
         }
         match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => break,
-            b'/' if b.get(i + 1) == Some(&b'*') => {
+            b'/' if slash_comments && b.get(i + 1) == Some(&b'/') => break,
+            b'/' if slash_comments && b.get(i + 1) == Some(&b'*') => {
                 *in_block_comment = true;
                 i += 2;
             }
-            b'#' => break, // shell/toml/python-style comment in brace langs is rare; safe
-            b'"' | b'\'' | b'`' => {
+            b'#' if hash_comments => break,
+            b'"' | b'`' => {
                 let quote = b[i];
                 i += 1;
                 while i < b.len() && b[i] != quote {
-                    if b[i] == b'\\' {
+                    if b[i] == b'\\' && quote != b'`' {
                         i += 1;
                     }
                     i += 1;
                 }
                 i += 1; // closing quote (or past EOL)
             }
-            b'{' => {
-                opens += 1;
+            b'\'' if is_char_literal(b, i, lang) => {
+                // 'x' or '\n' — skip whole literal. A Rust lifetime
+                // ('a, 'static) is not a literal and falls through.
+                i += 1;
+                while i < b.len() && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
                 i += 1;
             }
-            b'}' => {
-                closes += 1;
+            b'{' | b'[' | b'(' => {
+                events.push(BracketEvent::Open(b[i]));
+                i += 1;
+            }
+            b'}' | b']' | b')' => {
+                events.push(BracketEvent::Close(b[i]));
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    (opens, closes)
+    events
+}
+
+/// Does the `'` at `i` open a char/string literal (vs a Rust
+/// lifetime or an apostrophe in prose)? In Python/shell-like
+/// languages `'…'` is a string; in brace languages only a short
+/// `'x'` / `'\n'` shape counts.
+fn is_char_literal(b: &[u8], i: usize, lang: Language) -> bool {
+    if matches!(
+        lang,
+        Language::Python | Language::Shell | Language::Yaml | Language::Toml
+    ) {
+        return true;
+    }
+    match (b.get(i + 1), b.get(i + 2), b.get(i + 3)) {
+        (Some(b'\\'), Some(_), Some(b'\'')) => true,
+        (Some(&c), Some(b'\''), _) => c != b'\'' && c != b' ',
+        _ => false,
+    }
 }
 
 /// Indentation blocks: a non-blank line followed by a more-indented
@@ -206,25 +309,91 @@ fn heading_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
     out
 }
 
-/// Explicit regions: `#region`/`// region`/`/* region */` …
-/// `#endregion`/`// endregion` (VS Code spellings).
+/// Explicit regions in the spellings editors use: `#region`,
+/// `// region`, `/* #region */`, `<!-- #region -->`, `-- region`
+/// (Lua/SQL), `; region`, `% region` … matching `endregion`.
+/// The keyword must be a whole word, so `// regional settings`
+/// does not open a region.
 fn region_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
     let mut out = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        let body = t
-            .trim_start_matches("//")
-            .trim_start_matches('#')
-            .trim_start_matches("/*")
-            .trim();
-        if body.starts_with("endregion") {
+        let Some(word) = region_keyword(line) else {
+            continue;
+        };
+        if word == "endregion" {
             if let Some(start) = stack.pop() {
                 if i > start + 1 {
                     out.push((start, i - 1, FoldKind::Region));
                 }
             }
-        } else if body.starts_with("region") {
+        } else {
+            stack.push(i);
+        }
+    }
+    out
+}
+
+fn region_keyword(line: &str) -> Option<&'static str> {
+    let mut body = line.trim();
+    // Strip stacked comment openers: `<!--`, `/*`, `//`, `--`,
+    // `#`, `;`, `%`, `*` (block-comment continuation).
+    loop {
+        let stripped = ["<!--", "/*", "//", "--", "#", ";", "%", "*"]
+            .iter()
+            .find_map(|p| body.strip_prefix(p));
+        match stripped {
+            Some(rest) => body = rest.trim_start(),
+            None => break,
+        }
+    }
+    for word in ["endregion", "region"] {
+        if let Some(rest) = body.strip_prefix(word) {
+            // Whole word: next char is not part of an identifier.
+            if rest
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            {
+                return Some(word);
+            }
+        }
+    }
+    None
+}
+
+/// Vim fold markers: a line carrying `{{{` opens, `}}}` closes
+/// (an optional level digit after the marker is ignored). The
+/// marker must stand alone-ish — preceded by whitespace/comment
+/// punctuation or at line start — so `format!("{{{x}}}")`-style
+/// text does not open a fold.
+fn marker_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
+    let has_marker = |line: &str, marker: &str| -> bool {
+        let mut from = 0;
+        while let Some(pos) = line[from..].find(marker) {
+            let at = from + pos;
+            let before_ok = at == 0
+                || line[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || "/#*-;%<(!".contains(c));
+            if before_ok {
+                return true;
+            }
+            from = at + marker.len();
+        }
+        false
+    };
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if has_marker(line, "}}}") {
+            if let Some(start) = stack.pop() {
+                if i > start + 1 {
+                    out.push((start, i - 1, FoldKind::Marker));
+                }
+            }
+        } else if has_marker(line, "{{{") {
             stack.push(i);
         }
     }
@@ -232,8 +401,9 @@ fn region_folds(lines: &[&str]) -> Vec<(usize, usize, FoldKind)> {
 }
 
 /// Dedupe same-start ranges (keep the widest), drop ranges that
-/// cross (partially overlap) an earlier wider one, assign levels.
-fn normalize(mut raw: Vec<(usize, usize, FoldKind)>) -> Vec<FoldRange> {
+/// cross (partially overlap) an earlier wider one, assign levels
+/// and start-line fingerprints.
+fn normalize(mut raw: Vec<(usize, usize, FoldKind)>, lines: &[&str]) -> Vec<FoldRange> {
     raw.retain(|(s, e, _)| e > s);
     raw.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut kept: Vec<(usize, usize, FoldKind)> = Vec::new();
@@ -262,15 +432,20 @@ fn normalize(mut raw: Vec<(usize, usize, FoldKind)>) -> Vec<FoldRange> {
                 end_line,
                 level,
                 kind,
+                fingerprint: lines
+                    .get(start_line)
+                    .map(|l| line_fingerprint(l))
+                    .unwrap_or(0),
             }
         })
         .collect()
 }
 
-/// Which folds are currently collapsed (by start line).
+/// Which folds are currently collapsed, by start line with the
+/// start line's fingerprint (0 = unknown, e.g. legacy entries).
 #[derive(Clone, Debug, Default)]
 pub struct FoldState {
-    collapsed: BTreeSet<usize>,
+    collapsed: BTreeMap<usize, u64>,
 }
 
 impl FoldState {
@@ -279,11 +454,24 @@ impl FoldState {
     }
 
     pub fn is_collapsed(&self, start_line: usize) -> bool {
-        self.collapsed.contains(&start_line)
+        self.collapsed.contains_key(&start_line)
     }
 
     pub fn collapsed_count(&self) -> usize {
         self.collapsed.len()
+    }
+
+    /// Collapsed `(start_line, fingerprint)` pairs, sorted by line.
+    /// This is the persisted form (session file, per file).
+    pub fn collapsed_entries(&self) -> Vec<(usize, u64)> {
+        self.collapsed.iter().map(|(&l, &f)| (l, f)).collect()
+    }
+
+    /// Replace the collapsed set from persisted entries. Call
+    /// [`FoldState::prune`] against fresh ranges afterwards so
+    /// entries whose block moved re-anchor and dead ones drop.
+    pub fn set_collapsed(&mut self, entries: impl IntoIterator<Item = (usize, u64)>) {
+        self.collapsed = entries.into_iter().collect();
     }
 
     /// Toggle the fold starting at `line` (or the innermost fold
@@ -294,20 +482,34 @@ impl FoldState {
             .iter()
             .filter(|f| f.start_line == line || f.contains(line))
             .max_by_key(|f| f.level)?;
-        Some(self.toggle(target.start_line))
+        Some(self.toggle_range(target))
     }
 
-    pub fn toggle(&mut self, start_line: usize) -> bool {
-        if self.collapsed.remove(&start_line) {
+    pub fn toggle_range(&mut self, fold: &FoldRange) -> bool {
+        if self.collapsed.remove(&fold.start_line).is_some() {
             false
         } else {
-            self.collapsed.insert(start_line);
+            self.collapsed.insert(fold.start_line, fold.fingerprint);
+            true
+        }
+    }
+
+    /// Toggle by bare start line (fingerprint unknown until the
+    /// next prune fills it in).
+    pub fn toggle(&mut self, start_line: usize) -> bool {
+        if self.collapsed.remove(&start_line).is_some() {
+            false
+        } else {
+            self.collapsed.insert(start_line, 0);
             true
         }
     }
 
     pub fn fold_all(&mut self, folds: &[FoldRange]) {
-        self.collapsed = folds.iter().map(|f| f.start_line).collect();
+        self.collapsed = folds
+            .iter()
+            .map(|f| (f.start_line, f.fingerprint))
+            .collect();
     }
 
     pub fn unfold_all(&mut self) {
@@ -317,8 +519,51 @@ impl FoldState {
     /// Fold every range at `level` or deeper (Ctrl+K Ctrl+1..).
     pub fn fold_level(&mut self, folds: &[FoldRange], level: usize) {
         for f in folds.iter().filter(|f| f.level >= level) {
-            self.collapsed.insert(f.start_line);
+            self.collapsed.insert(f.start_line, f.fingerprint);
         }
+    }
+
+    /// Unfold every range at `level` or deeper.
+    pub fn unfold_level(&mut self, folds: &[FoldRange], level: usize) {
+        for f in folds.iter().filter(|f| f.level >= level) {
+            self.collapsed.remove(&f.start_line);
+        }
+    }
+
+    /// Fold the innermost fold at/containing `line` and everything
+    /// nested inside it (Ctrl+K Ctrl+[). Returns folds collapsed.
+    pub fn fold_recursive_at(&mut self, folds: &[FoldRange], line: usize) -> usize {
+        let Some(root) = innermost_at(folds, line) else {
+            return 0;
+        };
+        let mut n = 0;
+        for f in folds
+            .iter()
+            .filter(|f| f.start_line >= root.start_line && f.end_line <= root.end_line)
+        {
+            if self.collapsed.insert(f.start_line, f.fingerprint).is_none() {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Unfold the innermost fold at/containing `line` and everything
+    /// nested inside it (Ctrl+K Ctrl+]). Returns folds opened.
+    pub fn unfold_recursive_at(&mut self, folds: &[FoldRange], line: usize) -> usize {
+        let Some(root) = innermost_at(folds, line) else {
+            return 0;
+        };
+        let mut n = 0;
+        for f in folds
+            .iter()
+            .filter(|f| f.start_line >= root.start_line && f.end_line <= root.end_line)
+        {
+            if self.collapsed.remove(&f.start_line).is_some() {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Unfold ancestors so `line` becomes visible (go-to-line,
@@ -334,7 +579,17 @@ impl FoldState {
     pub fn is_hidden(&self, folds: &[FoldRange], line: usize) -> bool {
         folds
             .iter()
-            .any(|f| self.collapsed.contains(&f.start_line) && f.contains(line))
+            .any(|f| self.collapsed.contains_key(&f.start_line) && f.contains(line))
+    }
+
+    /// Start line of the outermost collapsed fold hiding `line`
+    /// (where the caret lands when its block is folded under it).
+    pub fn outermost_collapsed_ancestor(&self, folds: &[FoldRange], line: usize) -> Option<usize> {
+        folds
+            .iter()
+            .filter(|f| self.collapsed.contains_key(&f.start_line) && f.contains(line))
+            .min_by_key(|f| f.level)
+            .map(|f| f.start_line)
     }
 
     /// Lines the view should paint, in order.
@@ -344,10 +599,55 @@ impl FoldState {
             .collect()
     }
 
+    /// Total lines currently hidden by collapsed folds (nested
+    /// collapses counted once).
+    pub fn hidden_line_count(&self, folds: &[FoldRange], total_lines: usize) -> usize {
+        total_lines - self.visible_lines(folds, total_lines).len()
+    }
+
+    /// Line reached by stepping `delta` *visible* lines from
+    /// `from` (clamped). Vertical caret movement uses this so the
+    /// caret never lands inside a folded block; a selection
+    /// extended this way still spans the hidden text between.
+    pub fn visible_step(
+        &self,
+        folds: &[FoldRange],
+        total_lines: usize,
+        from: usize,
+        delta: isize,
+    ) -> usize {
+        if total_lines == 0 {
+            return 0;
+        }
+        let vis = self.visible_lines(folds, total_lines);
+        // Index of `from` in visible lines; if `from` itself is
+        // hidden, anchor at the visible line above it.
+        let idx = match vis.binary_search(&from) {
+            Ok(i) => i as isize,
+            Err(i) => i as isize - 1,
+        };
+        let target = (idx + delta).clamp(0, vis.len().saturating_sub(1) as isize);
+        vis[target as usize]
+    }
+
+    /// How many of `match_lines` (start line per find match) sit
+    /// inside collapsed folds. Find/replace report this so hidden
+    /// matches are never silently acted on.
+    pub fn hidden_match_count(
+        &self,
+        folds: &[FoldRange],
+        match_lines: impl IntoIterator<Item = usize>,
+    ) -> usize {
+        match_lines
+            .into_iter()
+            .filter(|&l| self.is_hidden(folds, l))
+            .count()
+    }
+
     /// Hidden-line count to show as the `⋯ N lines` placeholder on
     /// a collapsed fold's start line.
     pub fn placeholder(&self, folds: &[FoldRange], line: usize) -> Option<usize> {
-        if !self.collapsed.contains(&line) {
+        if !self.collapsed.contains_key(&line) {
             return None;
         }
         folds
@@ -356,15 +656,46 @@ impl FoldState {
             .map(|f| f.hidden_lines())
     }
 
-    /// Drop collapsed entries whose fold no longer exists (after
-    /// edits shifted lines). Honest limitation: folds are keyed by
-    /// line number, so an edit above a fold can move the collapse
-    /// to a neighbouring block; pruning keeps it from hiding lines
-    /// that have no fold at all.
+    /// Re-anchor collapsed entries against fresh ranges after an
+    /// edit (or on restore): an entry whose start line still opens
+    /// a fold stays (fingerprint refreshed, so editing the start
+    /// line itself keeps the fold); an entry whose block moved —
+    /// lines inserted/deleted above it — follows the fold with the
+    /// same start-line fingerprint nearest its old line; entries
+    /// with no surviving block drop instead of hiding lines that
+    /// have no fold. Honest limit: two identical start lines (two
+    /// `}`-only or repeated `fn` signatures) can swap anchors.
     pub fn prune(&mut self, folds: &[FoldRange]) {
-        let starts: BTreeSet<usize> = folds.iter().map(|f| f.start_line).collect();
-        self.collapsed.retain(|s| starts.contains(s));
+        let by_start: BTreeMap<usize, &FoldRange> =
+            folds.iter().map(|f| (f.start_line, f)).collect();
+        let mut next: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut moved: Vec<(usize, u64)> = Vec::new();
+        for (&line, &fp) in &self.collapsed {
+            if let Some(f) = by_start.get(&line) {
+                next.insert(line, f.fingerprint);
+            } else if fp != 0 {
+                moved.push((line, fp));
+            }
+            // fp == 0 with no fold at the line: dead, drop.
+        }
+        for (line, fp) in moved {
+            let candidate = folds
+                .iter()
+                .filter(|f| f.fingerprint == fp && !next.contains_key(&f.start_line))
+                .min_by_key(|f| f.start_line.abs_diff(line));
+            if let Some(f) = candidate {
+                next.insert(f.start_line, f.fingerprint);
+            }
+        }
+        self.collapsed = next;
     }
+}
+
+fn innermost_at(folds: &[FoldRange], line: usize) -> Option<&FoldRange> {
+    folds
+        .iter()
+        .filter(|f| f.start_line == line || f.contains(line))
+        .max_by_key(|f| f.level)
 }
 
 // ------------------------------------------------------------------
@@ -436,6 +767,60 @@ mod tests {
     }
 
     #[test]
+    fn bracket_folds_json_and_calls() {
+        let d = doc(
+            "a.json",
+            "{\n  \"items\": [\n    1,\n    2\n  ],\n  \"name\": \"x]y\"\n}\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Bracket && f.start_line == 1 && f.end_line == 3));
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Brace && f.start_line == 0 && f.end_line == 5));
+
+        let d = doc(
+            "a.rs",
+            "fn f() {\n    compute(\n        alpha,\n        beta,\n    );\n}\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds.iter().any(|f| f.kind == FoldKind::Bracket
+            && f.start_line == 1
+            && f.end_line == 3
+            && f.level == 1));
+    }
+
+    #[test]
+    fn python_brackets_and_hash_comments() {
+        let d = doc(
+            "a.py",
+            "data = {  # comment with ] bracket\n    \"k\": [1,\n          2],\n}\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds.iter().any(|f| f.start_line == 0 && f.end_line == 2));
+    }
+
+    #[test]
+    fn rust_attribute_and_lifetime_do_not_fool_scanner() {
+        let d = doc(
+            "a.rs",
+            "#[derive(Debug)]\nfn f<'a>(x: &'a str) -> char {\n    let c = '}';\n    c\n}\n",
+        );
+        let folds = compute_folds(&d);
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        assert_eq!((folds[0].start_line, folds[0].end_line), (1, 3));
+    }
+
+    #[test]
+    fn mismatched_closer_recovers() {
+        // Stray `]` inside a brace block must not kill the block.
+        let d = doc("a.rs", "fn f() {\n    a();\n    ]\n    b();\n}\n");
+        let folds = compute_folds(&d);
+        assert!(folds.iter().any(|f| f.start_line == 0 && f.end_line == 3));
+    }
+
+    #[test]
     fn python_indent_folds() {
         let d = doc(
             "a.py",
@@ -445,6 +830,18 @@ mod tests {
         assert!(folds.iter().any(|f| f.start_line == 0 && f.end_line == 3));
         assert!(folds.iter().any(|f| f.start_line == 1 && f.end_line == 2));
         assert!(folds.iter().any(|f| f.start_line == 5 && f.end_line == 6));
+    }
+
+    #[test]
+    fn plain_text_indent_folds() {
+        let d = doc(
+            "a.txt",
+            "shopping\n  eggs\n  coffee\nerrands\n  post office\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Indent && f.start_line == 0 && f.end_line == 2));
     }
 
     #[test]
@@ -462,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn region_folds() {
+    fn region_folds_all_spellings() {
         let d = doc(
             "a.rs",
             "// region setup\nlet a = 1;\nlet b = 2;\n// endregion\n",
@@ -471,6 +868,41 @@ mod tests {
         assert!(folds
             .iter()
             .any(|f| f.kind == FoldKind::Region && f.start_line == 0 && f.end_line == 2));
+
+        let d = doc(
+            "a.html",
+            "<!-- #region nav -->\n<p>a</p>\n<p>b</p>\n<!-- #endregion -->\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Region && f.start_line == 0 && f.end_line == 2));
+
+        let d = doc("a.py", "#region helpers\nx = 1\ny = 2\n#endregion\n");
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Region && f.start_line == 0));
+
+        // Whole word only: "regional" opens nothing.
+        let d = doc("a.rs", "// regional settings\nlet a = 1;\nlet b = 2;\n");
+        assert!(compute_folds(&d).iter().all(|f| f.kind != FoldKind::Region));
+    }
+
+    #[test]
+    fn vim_marker_folds() {
+        let d = doc(
+            "a.rs",
+            "// setup {{{\nlet a = 1;\nlet b = 2;\n// }}}\nlet s = \"{{{x}}}\";\n",
+        );
+        let folds = compute_folds(&d);
+        assert!(folds
+            .iter()
+            .any(|f| f.kind == FoldKind::Marker && f.start_line == 0 && f.end_line == 2));
+        assert_eq!(
+            folds.iter().filter(|f| f.kind == FoldKind::Marker).count(),
+            1
+        );
     }
 
     #[test]
@@ -482,6 +914,8 @@ mod tests {
         assert_eq!(st.visible_lines(&folds, 5), vec![0, 3, 4]);
         assert_eq!(st.placeholder(&folds, 0), Some(2));
         assert!(st.is_hidden(&folds, 2));
+        assert_eq!(st.hidden_line_count(&folds, 5), 2);
+        assert_eq!(st.outermost_collapsed_ancestor(&folds, 2), Some(0));
         // Reveal opens ancestors of a hidden line.
         assert_eq!(st.reveal(&folds, 2), 1);
         assert_eq!(st.visible_lines(&folds, 5), vec![0, 1, 2, 3, 4]);
@@ -493,6 +927,66 @@ mod tests {
         st.toggle(99);
         st.prune(&folds);
         assert_eq!(st.collapsed_count(), 0);
+    }
+
+    #[test]
+    fn prune_reanchors_after_lines_inserted_above() {
+        let before = doc("a.rs", "fn f() {\n    a();\n}\nfn g() {\n    b();\n}\n");
+        let folds = compute_folds(&before);
+        let mut st = FoldState::new();
+        st.toggle_at(&folds, 3); // fold g
+        assert!(st.is_collapsed(3));
+        // Two lines inserted above: g's block moves to line 5.
+        let after = doc(
+            "a.rs",
+            "// one\n// two\nfn f() {\n    a();\n}\nfn g() {\n    b();\n}\n",
+        );
+        let folds = compute_folds(&after);
+        st.prune(&folds);
+        assert!(st.is_collapsed(5), "{:?}", st.collapsed_entries());
+        assert!(!st.is_collapsed(3));
+        // Persisted entries round-trip through set_collapsed+prune
+        // even against a shifted document (session restore).
+        let entries = st.collapsed_entries();
+        let mut restored = FoldState::new();
+        restored.set_collapsed(entries);
+        restored.prune(&compute_folds(&before));
+        assert!(restored.is_collapsed(3));
+    }
+
+    #[test]
+    fn recursive_and_level_folds() {
+        let d = doc(
+            "a.rs",
+            "fn f() {\n    if x {\n        a();\n    }\n}\nfn g() {\n    b();\n}\n",
+        );
+        let folds = compute_folds(&d);
+        let mut st = FoldState::new();
+        // Recursive on f folds f + inner if, not g. (From inside
+        // the inner block it would fold just that block.)
+        assert_eq!(st.fold_recursive_at(&folds, 0), 2);
+        assert!(st.is_collapsed(0) && st.is_collapsed(1) && !st.is_collapsed(5));
+        assert_eq!(st.unfold_recursive_at(&folds, 0), 2);
+        assert_eq!(st.collapsed_count(), 0);
+        // Level fold: only the inner block (level >= 1).
+        st.fold_level(&folds, 1);
+        assert!(st.is_collapsed(1) && !st.is_collapsed(0));
+        st.unfold_level(&folds, 1);
+        assert_eq!(st.collapsed_count(), 0);
+    }
+
+    #[test]
+    fn visible_step_skips_folded_lines() {
+        let d = doc("a.rs", "fn f() {\n    a();\n    b();\n}\nfn g() {}\n");
+        let folds = compute_folds(&d);
+        let mut st = FoldState::new();
+        st.toggle_at(&folds, 0);
+        assert_eq!(st.visible_step(&folds, 5, 0, 1), 3);
+        assert_eq!(st.visible_step(&folds, 5, 3, -1), 0);
+        assert_eq!(st.visible_step(&folds, 5, 0, 99), 4);
+        assert_eq!(st.visible_step(&folds, 5, 4, -99), 0);
+        // Hidden matches are countable for find/replace reporting.
+        assert_eq!(st.hidden_match_count(&folds, [0, 1, 2, 4]), 2);
     }
 
     #[test]
