@@ -14,7 +14,8 @@
 //! Ctrl+Z / Ctrl+Y annotation undo/redo, Ctrl+H/U/K/T
 //! highlight/underline/strikeout/free-text tools (also in the
 //! Notes tab tool row), R rotate, Ctrl+L
-//! Layers tab (Tab cycles sidebar tabs; in Layers, Up/Down
+//! Layers tab (Tab traverses controls incl. sidebar tabs;
+//! in Layers, Up/Down
 //! move between layer toggles in the selected
 //! configuration's /Order display-tree order -- headings
 //! shown indented and collapse/expand with Space/Enter or
@@ -58,13 +59,14 @@
 //! the real prompt shows, with a dummy masked value / a real
 //! rejected attempt, for screenshot QA only);
 //! CRABBY_PDF_RENDER_STATE=demo|forms|print|print-setup|open|
-//! password|password-error|search-no-matches|notes selects a
+//! password|password-error|search-no-matches|notes|attachments
+//! selects a
 //! screenshot-QA state through `apply_render_state` (unknown
 //! names are inert);
 //! CRABBY_PDF_THEME=light|dark|glass;
 //! CRABBY_PDF_RENDER_STATE=a11y-focus renders the keyboard-
 //! focus state for screenshots;
-//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context|outline
+//! CRABBY_PDF_SAMPLE=objstm|hybrid|encrypted|locked|linearized|layers|context|outline|attachments
 //! opens the object-stream/xref-stream, hybrid-reference
 //! (table + /XRefStm stream), owner-restricted encrypted,
 //! password-protected (prompt), linearized, layered
@@ -255,6 +257,7 @@ enum Dialog {
     Note(u64),
     OpenRecent,
     Forms,
+    Attachments,
 }
 
 /// Sidebar Document-tools actions (backend features that have
@@ -262,6 +265,7 @@ enum Dialog {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolAction {
     Forms,
+    Files,
     ExportText,
     ExportNotes,
     Rotate,
@@ -325,6 +329,7 @@ struct App {
     history: EditHistory,
     search_options: SearchOptions,
     form_selected: usize,
+    attachment_selected: usize,
     recent: RecentFiles,
     search: SearchSession,
     search_open: bool,
@@ -421,6 +426,7 @@ impl App {
             history: EditHistory::new(),
             search_options: SearchOptions::default(),
             form_selected: 0,
+            attachment_selected: 0,
             recent: RecentFiles::load(&default_recent_path()),
             search: SearchSession::default(),
             search_open: false,
@@ -797,6 +803,48 @@ impl App {
                 out.display()
             ),
             Err(e) => format!("Notes export failed: {e}"),
+        };
+    }
+
+    /// Save one embedded file next to the PDF (or the
+    /// current directory for samples). The name is made
+    /// filesystem-safe and an existing file is never
+    /// overwritten: a numeric suffix is added instead, and
+    /// a planted symlink at the target counts as existing.
+    fn export_attachment(&mut self, index: usize) {
+        let Some(file) = self.doc.embedded_files().get(index).cloned() else {
+            self.status = "That attachment no longer exists.".into();
+            return;
+        };
+        if let Some(error) = &file.error {
+            self.status = format!("Cannot save {}: {error}", file.name);
+            return;
+        }
+        let dir = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let safe = crabby_pdf::document::safe_attachment_name(&file.name);
+        let (stem, ext) = match safe.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+            _ => (safe.clone(), String::new()),
+        };
+        let mut out = dir.join(&safe);
+        let mut n = 1;
+        while out.symlink_metadata().is_ok() {
+            n += 1;
+            out = dir.join(format!("{stem} ({n}){ext}"));
+        }
+        self.status = match atomic_write(&out, &file.data) {
+            Ok(()) => format!(
+                "Saved attachment {} ({} bytes) to {}",
+                file.name,
+                file.data.len(),
+                out.display()
+            ),
+            Err(e) => format!("Attachment save failed: {e}"),
         };
     }
 
@@ -1994,9 +2042,9 @@ fn set_tool(app: &mut App, tool: Tool) {
 
 fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool)> {
     // (rect, action, label, enabled, active)
-    let card_y = h - status_h() - 136.0;
+    let card_y = h - status_h() - 170.0;
     let bw = (SIDEBAR_W - 32.0) / 2.0;
-    let items: [(ToolAction, String, bool, bool); 6] = [
+    let items: [(ToolAction, String, bool, bool); 7] = [
         (
             ToolAction::Forms,
             if app.doc.has_form() {
@@ -2006,6 +2054,16 @@ fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool
             },
             true,
             app.dialog == Dialog::Forms,
+        ),
+        (
+            ToolAction::Files,
+            if app.doc.embedded_files().is_empty() {
+                "Files".into()
+            } else {
+                format!("Files ({})", app.doc.embedded_files().len())
+            },
+            true,
+            app.dialog == Dialog::Attachments,
         ),
         (ToolAction::ExportText, "Export text".into(), true, false),
         (
@@ -2156,6 +2214,7 @@ fn action_id(action: Action) -> &'static str {
 fn tool_action_id(action: ToolAction) -> &'static str {
     match action {
         ToolAction::Forms => "tool:forms",
+        ToolAction::Files => "tool:files",
         ToolAction::ExportText => "tool:export-text",
         ToolAction::ExportNotes => "tool:export-notes",
         ToolAction::Rotate => "tool:rotate",
@@ -2379,6 +2438,38 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             );
             return;
         }
+        Dialog::Attachments => {
+            let rect = attachments_dialog_rect(app, w, h);
+            for (idx, row) in attachment_rows(app, w, h) {
+                let file = &app.doc.embedded_files()[idx];
+                let detail = match &file.error {
+                    Some(error) => format!("cannot save: {error}"),
+                    None => format!(
+                        "{} bytes{}",
+                        file.data.len(),
+                        file.mime
+                            .as_ref()
+                            .map(|m| format!(", {m}"))
+                            .unwrap_or_default()
+                    ),
+                };
+                app.hits.push_semantic(
+                    row,
+                    format!("file:{idx}"),
+                    HitMeta::button(format!("Save attachment {}: {detail}", file.name))
+                        .group("Embedded files")
+                        .role(ui::Role::ListItem)
+                        .selected(idx == app.attachment_selected)
+                        .disabled(file.error.is_some()),
+                );
+            }
+            app.hits.push_semantic(
+                Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0),
+                "files:close",
+                HitMeta::button("Close").shortcut("Esc"),
+            );
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -2441,7 +2532,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     }
     // Visible sidebar rows (roving group per tab).
     let top = toolbar_h() + 50.0;
-    let bottom = h - status_h() - 144.0;
+    let bottom = h - status_h() - 178.0;
     let visible = |rect: Rect| rect.bottom() > top && rect.y() < bottom;
     match app.tab {
         SidebarTab::Outline => {
@@ -2482,7 +2573,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                             .selected(page == app.view.page),
                     );
                 }
-                y += 178.0;
+                y += 144.0;
             }
         }
         SidebarTab::Layers => {
@@ -2519,6 +2610,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     for (rect, action, label, enabled, active) in sidebar_tools(h, app) {
         let name = match action {
             ToolAction::Forms => format!("Form fields, {}", label),
+            ToolAction::Files => format!("Embedded files, {}", label),
             ToolAction::Rotate => format!("Rotate view, currently {} degrees", app.view.rotation),
             _ => label,
         };
@@ -2610,6 +2702,13 @@ fn modal_first_id(app: &App) -> Option<String> {
                 Some(format!("form:{}", app.form_selected))
             }
         }
+        Dialog::Attachments => {
+            if app.doc.embedded_files().is_empty() {
+                Some("files:close".into())
+            } else {
+                Some(format!("file:{}", app.attachment_selected))
+            }
+        }
         Dialog::None => None,
     }
 }
@@ -2617,6 +2716,7 @@ fn modal_first_id(app: &App) -> Option<String> {
 fn handle_tool_action(app: &mut App, action: ToolAction) {
     match action {
         ToolAction::Forms => app.dialog = Dialog::Forms,
+        ToolAction::Files => app.dialog = Dialog::Attachments,
         ToolAction::ExportText => app.export_text(),
         ToolAction::ExportNotes => app.export_notes(),
         ToolAction::Rotate => {
@@ -2669,7 +2769,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
             app.status.clear();
             app.open_document(Document::sample());
         }
-        "recent:close" | "forms:close" => app.dialog = Dialog::None,
+        "recent:close" | "forms:close" | "files:close" => app.dialog = Dialog::None,
         "search:case" => {
             app.search_options.case_sensitive = !app.search_options.case_sensitive;
             app.run_search();
@@ -2710,6 +2810,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 }
             } else if let Some(action) = [
                 ToolAction::Forms,
+                ToolAction::Files,
                 ToolAction::ExportText,
                 ToolAction::ExportNotes,
                 ToolAction::Rotate,
@@ -2724,6 +2825,7 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 app.tab = match tab {
                     "pages" => SidebarTab::Pages,
                     "notes" => SidebarTab::Notes,
+                    "layers" => SidebarTab::Layers,
                     _ => SidebarTab::Outline,
                 };
                 app.sidebar_scroll = 0.0;
@@ -2758,6 +2860,8 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                         app.open_path(path);
                     }
                 }
+            } else if id.starts_with("layer-") {
+                activate_layer_id(app, id);
             } else if id.starts_with("print:") {
                 if let Some(pt) = centre {
                     print_dialog_click(app, pt, w, h);
@@ -2766,13 +2870,18 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 if let Some(pt) = centre {
                     forms_dialog_click(app, pt, w, h);
                 }
+            } else if id.starts_with("file:") {
+                if let Some(pt) = centre {
+                    attachments_dialog_click(app, pt, w, h);
+                }
             }
         }
     }
 }
 
 /// After keyboard/AT focus moves: form selection follows focus
-/// in the forms dialog.
+/// in the forms dialog, layer row focus follows the Layers
+/// roving group.
 fn after_focus_move(app: &mut App, outcome: &A11yKeyOutcome) {
     if let A11yKeyOutcome::Focused(id) = outcome {
         if let Some(rest) = id.strip_prefix("form:") {
@@ -2781,6 +2890,33 @@ fn after_focus_move(app: &mut App, outcome: &A11yKeyOutcome) {
                     app.form_selected = idx;
                 }
             }
+        }
+        if let Some(rest) = id.strip_prefix("file:") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if idx < app.doc.embedded_files().len() {
+                    app.attachment_selected = idx;
+                }
+            }
+        }
+        // Layers roving-group focus and the panel's own row
+        // focus are one state: sync so Space/Enter and the
+        // focus ring act on the row AT/keyboard landed on.
+        if let Some(position) = id
+            .strip_prefix("layer-heading-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            if let Some(key) = layer_rows(app)
+                .get(position)
+                .and_then(|row| row.heading_key.clone())
+            {
+                app.layer_heading_focus = Some(key);
+            }
+        } else if let Some(index) = id
+            .strip_prefix("layer-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            app.layer_heading_focus = None;
+            app.layer_focus = index;
         }
     }
 }
@@ -3073,6 +3209,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::Note(id) => draw_note_dialog(app, text, &mut p, w, h, *id),
         Dialog::OpenRecent => draw_recent_dialog(app, text, &mut p, w, h),
         Dialog::Forms => draw_forms_dialog(app, text, &mut p, w, h),
+        Dialog::Attachments => draw_attachments_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
     if app.prompt.is_some() {
@@ -3356,7 +3493,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
         }
     }
     let top = toolbar_h() + 50.0;
-    let bottom = h - status_h() - 144.0;
+    let bottom = h - status_h() - 178.0;
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
@@ -3461,7 +3598,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         t.text_muted,
                     );
                 }
-                y += 178.0;
+                y += 144.0;
             }
         }
         SidebarTab::Notes => {
@@ -3777,7 +3914,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     p.pop_clip();
 
     // Document tools card (always visible, every tab).
-    let card = Rect::new(8.0, h - status_h() - 136.0, SIDEBAR_W - 16.0, 128.0);
+    let card = Rect::new(8.0, h - status_h() - 170.0, SIDEBAR_W - 16.0, 162.0);
     p.rounded_rect(card, 10.0, t.control);
     p.border(card, 10.0, 1.0, t.border);
     p.fill_rect(
@@ -3959,6 +4096,48 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
                     13.0,
                     Color::WHITE,
                 );
+            }
+        }
+    }
+
+    // Search match rectangles on this page: all matches
+    // pale, the current match (by hit order on the page)
+    // stronger with a border. Rectangles are proportional
+    // within extraction runs, so they can sit a glyph or
+    // two off on proportional fonts -- honest approximation,
+    // never a fake exact glyph box.
+    if app.search_open && !app.search_query.trim().is_empty() {
+        let rects: Vec<_> = app
+            .doc
+            .search_match_rects(&app.search_query, app.search_options)
+            .into_iter()
+            .filter(|r| r.page == app.view.page)
+            .collect();
+        let current_on_page = app.search.current.and_then(|cur| {
+            let hit = app.search.hits.get(cur)?;
+            if hit.page != app.view.page {
+                return None;
+            }
+            Some(
+                app.search.hits[..cur]
+                    .iter()
+                    .filter(|h| h.page == hit.page)
+                    .count(),
+            )
+        });
+        for (i, r) in rects.iter().enumerate() {
+            let rr = rotate_rect(PageRect::new(r.x, r.y, r.w, r.h), pw, ph, app.view.rotation);
+            let screen = Rect::new(
+                disp.x() + rr.x * scale,
+                disp.y() + rr.y * scale,
+                rr.w * scale,
+                rr.h * scale,
+            );
+            if Some(i) == current_on_page {
+                p.fill_rect(screen, Color::rgba(0xfa, 0x9e, 0x2d, 150));
+                p.border(screen, 2.0, 1.6, CRAB);
+            } else {
+                p.fill_rect(screen, Color::rgba(0xfa, 0xd9, 0x4d, 90));
             }
         }
     }
@@ -4579,6 +4758,158 @@ fn forms_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
     }
 }
 
+fn attachments_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let rows = app.doc.embedded_files().len().min(7) as f32;
+    let dh = (210.0 + rows * 48.0).clamp(300.0, 520.0);
+    Rect::new((w - 560.0) / 2.0, (h - dh) / 2.0, 560.0, dh)
+}
+
+/// Visible attachment rows: (file index, row rect), at most
+/// 7, windowed to keep the selection in view.
+fn attachment_rows(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
+    let rect = attachments_dialog_rect(app, w, h);
+    let total = app.doc.embedded_files().len();
+    let start = if app.attachment_selected >= 7 {
+        app.attachment_selected - 6
+    } else {
+        0
+    };
+    (start..total.min(start + 7))
+        .enumerate()
+        .map(|(vi, idx)| {
+            (
+                idx,
+                Rect::new(
+                    rect.x() + 22.0,
+                    rect.y() + 96.0 + vi as f32 * 48.0,
+                    rect.width() - 44.0,
+                    42.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn draw_attachments_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let frame = attachments_dialog_rect(app, w, h);
+    let rect = dialog_frame(
+        app,
+        text,
+        p,
+        w,
+        h,
+        frame.width(),
+        frame.height(),
+        "Embedded files",
+    );
+    let x = rect.x() + 22.0;
+    let files = app.doc.embedded_files();
+    let intro = if files.is_empty() {
+        "This document carries no embedded-file attachments."
+    } else {
+        "Files carried inside this PDF. Click one to save a copy next to the document; existing files are never overwritten."
+    };
+    wrap_text(
+        text,
+        p,
+        intro,
+        x,
+        rect.y() + 62.0,
+        rect.width() - 44.0,
+        12.0,
+        t.text_muted,
+    );
+    for (idx, row) in attachment_rows(app, w, h) {
+        let file = &files[idx];
+        let selected = idx == app.attachment_selected;
+        if selected {
+            p.rounded_rect(row, 8.0, t.surface_selected);
+            p.border(row, 8.0, 1.5, CRAB);
+        } else if row.contains(app.hover) && file.error.is_none() {
+            p.rounded_rect(row, 8.0, t.surface_hover);
+        }
+        let name_color = if file.error.is_some() {
+            t.text_faint
+        } else {
+            t.text
+        };
+        text.draw(
+            p,
+            &text.fit(&file.name, 13.5, row.width() - 170.0),
+            row.x() + 12.0,
+            row.y() + 19.0,
+            13.5,
+            name_color,
+        );
+        let detail = match &file.error {
+            Some(error) => error.clone(),
+            None => {
+                let mut parts = vec![format!("{} bytes", file.data.len())];
+                if let Some(mime) = &file.mime {
+                    parts.push(mime.clone());
+                }
+                if let Some(desc) = &file.description {
+                    parts.push(desc.clone());
+                }
+                parts.join(" - ")
+            }
+        };
+        text.draw(
+            p,
+            &text.fit(&detail, 11.5, row.width() - 24.0),
+            row.x() + 12.0,
+            row.y() + 36.0,
+            11.5,
+            t.text_faint,
+        );
+        if file.error.is_none() {
+            let save = "Save";
+            let sw = text.width(save, 12.5);
+            text.draw(
+                p,
+                save,
+                row.right() - sw - 14.0,
+                row.center().y + 5.0,
+                12.5,
+                CRAB,
+            );
+        }
+    }
+    if files.len() > 7 {
+        text.draw(
+            p,
+            &format!(
+                "File {} of {} - Tab moves to the next",
+                app.attachment_selected + 1,
+                files.len()
+            ),
+            x,
+            rect.bottom() - 66.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    button(p, text, &t, close, "Close", true, false, app.hover);
+}
+
+fn attachments_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
+    let rect = attachments_dialog_rect(app, w, h);
+    let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    if close.contains(pt) {
+        app.dialog = Dialog::None;
+        return;
+    }
+    for (idx, row) in attachment_rows(app, w, h) {
+        if row.contains(pt) {
+            app.attachment_selected = idx;
+            app.export_attachment(idx);
+            return;
+        }
+    }
+}
+
 // ---------- interaction ----------
 fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
     let canvas = canvas_rect(w, h);
@@ -4731,6 +5062,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             forms_dialog_click(app, pt, w, h);
             return;
         }
+        Dialog::Attachments => {
+            attachments_dialog_click(app, pt, w, h);
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -4776,6 +5111,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if enabled && rect.contains(pt) {
             match action {
                 ToolAction::Forms => app.dialog = Dialog::Forms,
+                ToolAction::Files => app.dialog = Dialog::Attachments,
                 ToolAction::ExportText => app.export_text(),
                 ToolAction::ExportNotes => app.export_notes(),
                 ToolAction::Rotate => {
@@ -4845,6 +5181,61 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Activate one Layers-panel semantic id. Shared by pointer
+/// clicks, keyboard Enter/Space on a focused row, and AT
+/// Activate commands so the three paths cannot drift.
+fn activate_layer_id(app: &mut App, id: &str) {
+    if id == "layer-context-zoom" {
+        if app.commit_layer_context_edit() {
+            app.cycle_layer_zoom();
+        }
+    } else if id == "layer-context-language" {
+        // Click/activate opens free-text entry; activating
+        // the row again applies the draft.
+        if app
+            .layer_context_edit
+            .as_ref()
+            .is_some_and(|e| e.kind == LayerContextKind::Language)
+        {
+            app.commit_layer_context_edit();
+        } else if app.commit_layer_context_edit() {
+            app.begin_layer_context_edit(LayerContextKind::Language);
+        }
+    } else if id == "layer-context-user" {
+        if app
+            .layer_context_edit
+            .as_ref()
+            .is_some_and(|e| e.kind == LayerContextKind::User)
+        {
+            app.commit_layer_context_edit();
+        } else if app.commit_layer_context_edit() {
+            app.begin_layer_context_edit(LayerContextKind::User);
+        }
+    } else if id == "layer-reset" {
+        app.reset_layers();
+    } else if let Some(position) = id
+        .strip_prefix("layer-heading-")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        if let Some(row) = layer_rows(app).get(position) {
+            if let Some(key) = row.heading_key.clone() {
+                let label = row.name.clone();
+                app.toggle_layer_heading(&key, &label);
+            }
+        }
+    } else if let Some(index) = id
+        .strip_prefix("layer-config-")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        app.select_layer_configuration(index);
+    } else if let Some(index) = id
+        .strip_prefix("layer-")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        app.toggle_layer(index);
+    }
+}
+
 fn sidebar_click(app: &mut App, pt: Point, h: f32) {
     let top = toolbar_h() + 50.0;
     let _ = h;
@@ -4875,7 +5266,7 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
                     app.goto_page(page);
                     return;
                 }
-                y += 178.0;
+                y += 144.0;
             }
         }
         SidebarTab::Layers => {
@@ -4883,55 +5274,7 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
             // keyboard/AT see, never a parallel geometry.
             for (rect, id, _meta) in layer_semantics(app) {
                 if rect.contains(pt) {
-                    if id == "layer-context-zoom" {
-                        if app.commit_layer_context_edit() {
-                            app.cycle_layer_zoom();
-                        }
-                    } else if id == "layer-context-language" {
-                        // Click opens free-text entry; clicking
-                        // the row again applies the draft.
-                        if app
-                            .layer_context_edit
-                            .as_ref()
-                            .is_some_and(|e| e.kind == LayerContextKind::Language)
-                        {
-                            app.commit_layer_context_edit();
-                        } else if app.commit_layer_context_edit() {
-                            app.begin_layer_context_edit(LayerContextKind::Language);
-                        }
-                    } else if id == "layer-context-user" {
-                        if app
-                            .layer_context_edit
-                            .as_ref()
-                            .is_some_and(|e| e.kind == LayerContextKind::User)
-                        {
-                            app.commit_layer_context_edit();
-                        } else if app.commit_layer_context_edit() {
-                            app.begin_layer_context_edit(LayerContextKind::User);
-                        }
-                    } else if id == "layer-reset" {
-                        app.reset_layers();
-                    } else if let Some(position) = id
-                        .strip_prefix("layer-heading-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                    {
-                        if let Some(row) = layer_rows(app).get(position) {
-                            if let Some(key) = row.heading_key.clone() {
-                                let label = row.name.clone();
-                                app.toggle_layer_heading(&key, &label);
-                            }
-                        }
-                    } else if let Some(index) = id
-                        .strip_prefix("layer-config-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                    {
-                        app.select_layer_configuration(index);
-                    } else if let Some(index) = id
-                        .strip_prefix("layer-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                    {
-                        app.toggle_layer(index);
-                    }
+                    activate_layer_id(app, &id);
                     return;
                 }
             }
@@ -5118,6 +5461,17 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.search_open = false;
             true
         }
+        Some("attachments") => {
+            if app.doc.embedded_files().is_empty() {
+                app.open_bytes_named(
+                    "attachments-sample.pdf".into(),
+                    crabby_pdf::sample::attachments_sample_pdf(),
+                );
+            }
+            app.dialog = Dialog::Attachments;
+            app.search_open = false;
+            true
+        }
         Some("print") => {
             app.dialog = Dialog::Print;
             true
@@ -5237,6 +5591,10 @@ fn main() {
             Ok("layers") => Some((
                 "layers-sample.pdf",
                 crabby_pdf::sample::layered_sample_pdf(),
+            )),
+            Ok("attachments") => Some((
+                "attachments-sample.pdf",
+                crabby_pdf::sample::attachments_sample_pdf(),
             )),
             Ok("context") => Some((
                 "context-sample.pdf",
@@ -5946,6 +6304,27 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
             }
             return;
         }
+        Dialog::Attachments => {
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Tab
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown => {
+                    a11y_nav(app, key, shift, w, h);
+                }
+                Key::Enter | Key::Space => {
+                    activate_focused(app, w, h);
+                }
+                _ => {}
+            }
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -6094,7 +6473,15 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, alt: bool, w: f3
         }
     }
 
-    if app.tab == SidebarTab::Layers && !app.search_open {
+    // Layers row keys only when focus is in the Layers panel
+    // (or nowhere, the legacy path): with a toolbar/page
+    // control focused, arrows/Space/Enter keep their normal
+    // page-navigation / activation meaning.
+    let layers_focused = match app.a11y.focused_id() {
+        None => true,
+        Some(id) => id == "tab:layers" || id.starts_with("layer-"),
+    };
+    if app.tab == SidebarTab::Layers && !app.search_open && layers_focused {
         // Traversal follows the visible /Order rows
         // (headings included, collapsed descendants hidden).
         let rows = layer_rows(app);
@@ -6920,6 +7307,59 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn layers_a11y_activation_dispatch_and_focus_gate() {
+        // Remy #153 follow-ups: tab:layers must select the
+        // Layers tab (not fall back to Outline), layer-* ids
+        // must dispatch through activate_id (AT/keyboard),
+        // and Layers row keys must not steal arrows/Space
+        // when focus is outside the panel.
+        let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
+        activate_id(&mut app, "tab:layers", 1280.0, 800.0);
+        assert!(app.tab == SidebarTab::Layers);
+        // AT activation toggles the Draft layer (index 2).
+        assert!(!app.doc.page_text(0).contains("Draft layer secret"));
+        activate_id(&mut app, "layer-2", 1280.0, 800.0);
+        assert!(app.doc.page_text(0).contains("Draft layer secret"));
+        // Heading + config + reset dispatch.
+        activate_id(&mut app, "layer-heading-0", 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 3, "heading collapsed via AT");
+        activate_id(&mut app, "layer-heading-0", 1280.0, 800.0);
+        assert_eq!(layer_rows(&app).len(), 7);
+        activate_id(&mut app, "layer-config-1", 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 1);
+        activate_id(&mut app, "layer-reset", 1280.0, 800.0);
+        assert_eq!(app.doc.optional_content().selected_configuration(), 0);
+        assert!(!app.doc.optional_content().has_overrides());
+        // Focus outside the panel: Down pages instead of
+        // moving layer focus; Space pages too.
+        warm(&mut app);
+        assert!(app.a11y.pointer_focus("action:zoom-in"));
+        let focus_before = app.layer_focus;
+        let page_before = app.view.page;
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.layer_focus, focus_before, "Down not stolen by Layers");
+        assert_eq!(app.view.page, page_before);
+        // Space activates the focused toolbar control, never
+        // a layer toggle.
+        warm(&mut app);
+        assert!(app.a11y.pointer_focus("action:zoom-in"));
+        handle_key(&mut app, Key::Space, false, false, false, 1280.0, 800.0);
+        assert!(!app.doc.optional_content().has_overrides());
+        // Focus inside the panel: Down moves layer focus.
+        warm(&mut app);
+        assert!(app.a11y.pointer_focus("layer-0"));
+        app.layer_focus = 0;
+        app.layer_heading_focus = None;
+        handle_key(&mut app, Key::Down, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.view.page, page_before, "Down stayed in panel");
+        assert!(
+            app.layer_focus != 0 || app.layer_heading_focus.is_some(),
+            "layer focus moved"
+        );
+    }
+
+    #[test]
     fn layers_tab_configuration_selector_click_keyboard_and_semantics() {
         let doc = Document::open_bytes(&crabby_pdf::sample::layered_sample_pdf()).unwrap();
         let mut app = App::new(suite::theme_for(ThemeKind::Light), doc);
@@ -7230,5 +7670,42 @@ mod gui_wiring_tests {
         click(&mut app, c.x, c.y, 1280.0, 800.0);
         assert_eq!(app.view.page, 1);
         assert_eq!(app.a11y.focused_id(), Some("action:next-page"));
+    }
+
+    #[test]
+    fn attachments_dialog_activation_and_safe_export() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light), Document::sample());
+        app.open_bytes_named(
+            "attachments-sample.pdf".into(),
+            crabby_pdf::sample::attachments_sample_pdf(),
+        );
+        assert_eq!(app.doc.embedded_files().len(), 2);
+        // Tool opens the dialog; registry exposes rows.
+        activate_id(&mut app, "tool:files", 1280.0, 800.0);
+        assert!(app.dialog == Dialog::Attachments);
+        build_hits(&mut app, 1280.0, 800.0);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "file:0"));
+        assert!(app.hits.entries().any(|(_, id, _)| id == "files:close"));
+        assert_eq!(modal_first_id(&app).as_deref(), Some("file:0"));
+        // Export lands in cwd for a sample (no path); use a
+        // temp cwd-free check via export_attachment status.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-attach-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.doc.path = Some(dir.join("doc.pdf"));
+        app.export_attachment(0);
+        assert!(app.status.contains("Saved attachment"), "{}", app.status);
+        let saved: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        // Second save never overwrites: suffixed copy.
+        app.export_attachment(0);
+        let saved2: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(saved2.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+        activate_id(&mut app, "files:close", 1280.0, 800.0);
+        assert!(app.dialog == Dialog::None);
     }
 }

@@ -51,15 +51,16 @@ pub use model::{
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,
     export_live_markdown, export_note_markdown, export_notebook_markdown,
-    export_notebook_markdown_with_attachments, import_into, import_markdown_dir, load_store,
-    parse_imported_markdown, save_store, serialize_store, slugify, ExportReport, ImportedNote,
+    export_notebook_markdown_with_attachments, import_into, import_markdown_dir,
+    import_markdown_dir_with_attachments, load_store, parse_imported_markdown, save_store,
+    serialize_store, slugify, ExportReport, ImportReport, ImportedAttachment, ImportedNote,
     StoreError,
 };
 pub use png::encode_png_argb;
-pub use search::{parse_query, phrase_occurrences, Hit, ParsedQuery, SearchIndex};
+pub use search::{parse_query, phrase_occurrences, FieldFilter, Hit, ParsedQuery, SearchIndex};
 pub use sync::{
-    build_manifest, parse_manifest, plan_merge, serialize_manifest, MergeAction, SyncManifest,
-    SyncRecord,
+    apply_merge_plan, build_manifest, parse_manifest, plan_merge, serialize_manifest, ApplyReport,
+    MergeAction, SyncManifest, SyncRecord,
 };
 
 /// Wall-clock Unix seconds for the GUI (core APIs take `now`).
