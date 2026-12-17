@@ -61,23 +61,54 @@ impl Locale {
         }
     }
 
+    /// One environment value as a locale choice: `C`/`POSIX`
+    /// mean English explicitly; empty/unknown mean no choice.
+    fn env_locale(value: &str) -> Option<Locale> {
+        let v = value.trim();
+        if v.is_empty() {
+            return None;
+        }
+        if v.eq_ignore_ascii_case("c") || v.eq_ignore_ascii_case("posix") {
+            return Some(Locale::En);
+        }
+        Locale::parse(v)
+    }
+
     /// Detect from environment values in priority order
     /// (`CRABBY_CLOCK_LANG`, `LC_ALL`, `LANG`); `C`/`POSIX`
     /// mean English.
     pub fn from_env_values(values: &[Option<String>]) -> Locale {
         for value in values.iter().flatten() {
-            let v = value.trim();
-            if v.is_empty() {
-                continue;
-            }
-            if v.eq_ignore_ascii_case("c") || v.eq_ignore_ascii_case("posix") {
-                return Locale::En;
-            }
-            if let Some(locale) = Locale::parse(v) {
+            if let Some(locale) = Locale::env_locale(value) {
                 return locale;
             }
         }
         Locale::En
+    }
+
+    /// Full locale priority: `--lang` flag, then
+    /// `CRABBY_CLOCK_LANG`, then the persisted preference,
+    /// then `LC_ALL`/`LANG`, then English. (Previously the
+    /// environment was only consulted when the in-memory
+    /// locale happened to be English, so a persisted Spanish
+    /// silently beat `CRABBY_CLOCK_LANG=fr` while a persisted
+    /// English silently lost to `LANG=de`.)
+    pub fn resolve(
+        flag: Option<Locale>,
+        app_env: Option<&str>,
+        persisted: Option<Locale>,
+        system_env: &[Option<String>],
+    ) -> Locale {
+        if let Some(locale) = flag {
+            return locale;
+        }
+        if let Some(locale) = app_env.and_then(Locale::env_locale) {
+            return locale;
+        }
+        if let Some(locale) = persisted {
+            return locale;
+        }
+        Locale::from_env_values(system_env)
     }
 
     pub fn detect() -> Locale {
@@ -157,6 +188,10 @@ pub struct Strings {
     pub lap: &'static str,
     pub dismiss: &'static str,
     pub snooze: &'static str,
+    pub restart: &'static str,
+    pub skip_phase: &'static str,
+    pub reset_set: &'static str,
+    pub start_next: &'static str,
     pub no_laps: &'static str,
     pub no_timers: &'static str,
     pub no_alarms: &'static str,
@@ -192,6 +227,10 @@ static EN: Strings = Strings {
     lap: "Lap",
     dismiss: "Dismiss",
     snooze: "Snooze",
+    restart: "Restart",
+    skip_phase: "Skip phase",
+    reset_set: "Reset set",
+    start_next: "Start next",
     no_laps: "No laps yet. Start the stopwatch and press Lap.",
     no_timers: "No timers yet. Add a quick timer or a custom one.",
     no_alarms: "No alarms yet. Set a time and press Add alarm.",
@@ -254,6 +293,10 @@ static ES: Strings = Strings {
     lap: "Vuelta",
     dismiss: "Descartar",
     snooze: "Posponer",
+    restart: "Reiniciar",
+    skip_phase: "Saltar fase",
+    reset_set: "Reiniciar ciclo",
+    start_next: "Iniciar siguiente",
     no_laps: "Sin vueltas todavía. Inicia el cronómetro y pulsa Vuelta.",
     no_timers: "Sin temporizadores. Añade uno rápido o personalizado.",
     no_alarms: "Sin alarmas todavía. Ajusta la hora y pulsa Añadir alarma.",
@@ -310,6 +353,10 @@ static DE: Strings = Strings {
     lap: "Runde",
     dismiss: "Schließen",
     snooze: "Schlummern",
+    restart: "Neustart",
+    skip_phase: "Phase überspringen",
+    reset_set: "Satz zurücksetzen",
+    start_next: "Nächste starten",
     no_laps: "Noch keine Runden. Stoppuhr starten und Runde drücken.",
     no_timers: "Noch keine Timer. Schnell- oder eigenen Timer hinzufügen.",
     no_alarms: "Noch keine Wecker. Zeit einstellen und Wecker hinzufügen.",
@@ -372,6 +419,10 @@ static FR: Strings = Strings {
     lap: "Tour",
     dismiss: "Ignorer",
     snooze: "Répéter",
+    restart: "Redémarrer",
+    skip_phase: "Passer la phase",
+    reset_set: "Réinitialiser le cycle",
+    start_next: "Démarrer la suivante",
     no_laps: "Aucun tour. Démarrez le chronomètre et appuyez sur Tour.",
     no_timers: "Aucun minuteur. Ajoutez un minuteur rapide ou personnalisé.",
     no_alarms: "Aucune alarme. Réglez l'heure et ajoutez une alarme.",
@@ -422,6 +473,10 @@ static PT: Strings = Strings {
     lap: "Volta",
     dismiss: "Dispensar",
     snooze: "Adiar",
+    restart: "Reiniciar",
+    skip_phase: "Saltar fase",
+    reset_set: "Repor ciclo",
+    start_next: "Iniciar seguinte",
     no_laps: "Sem voltas ainda. Inicie o cronómetro e prima Volta.",
     no_timers: "Sem temporizadores. Adicione um rápido ou personalizado.",
     no_alarms: "Sem alarmes ainda. Defina a hora e adicione um alarme.",
@@ -475,6 +530,26 @@ mod tests {
         assert_eq!(Locale::from_env_values(&[]), Locale::En);
         assert!(Locale::En.default_hour12());
         assert!(!Locale::De.default_hour12());
+        // Priority: flag > CRABBY_CLOCK_LANG > persisted >
+        // LC_ALL/LANG > English, including persisted English
+        // beating the system environment.
+        assert_eq!(
+            Locale::resolve(Some(Locale::Pt), Some("fr"), Some(Locale::Es), &[Some("de".into())]),
+            Locale::Pt
+        );
+        assert_eq!(
+            Locale::resolve(None, Some("fr_FR.UTF-8"), Some(Locale::Es), &[Some("de".into())]),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::resolve(None, None, Some(Locale::En), &[Some("de_DE.UTF-8".into())]),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::resolve(None, Some("ja"), None, &[Some("de_DE.UTF-8".into())]),
+            Locale::De
+        );
+        assert_eq!(Locale::resolve(None, None, None, &[]), Locale::En);
     }
 
     #[test]

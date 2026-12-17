@@ -62,9 +62,12 @@ timestamps/durations.
 
 Light, Dark and Glass themes, in English, Spanish, German,
 French or Portuguese (`--lang es`, `CRABBY_CLOCK_LANG`, the
-persisted preference, or `LANG`; chrome, headings, empty
-states and the long date are localised, status sentences
-with embedded labels remain English). Tabs: Clock (analog
+persisted preference, or `LANG`; chrome, headings, primary
+buttons, empty states and the long date are localised,
+status sentences with embedded labels remain English; the
+12/24-hour choice defaults from the locale only until a
+preference is saved, after which `--lang` does not change
+it). Tabs: Clock (analog
 face with optional seconds hand, digital time, next-alarm
 countdown, 85-city world clock paged two columns at a time
 with solar day/night markers, DST badges, and a selected
