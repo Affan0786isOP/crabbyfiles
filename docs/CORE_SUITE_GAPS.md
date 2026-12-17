@@ -903,6 +903,32 @@ nothing here claims real-Windows/Mac proof.
   palette honoured. Not verified with a real screen reader.
   Light/Dark/Glass `apps/notes/notes-a11y-focus-*.png`.
 
+- Archive: RAR5 AES-256 decryption for stored entries and
+  encrypted headers (worker branch `agent/rar5-encrypted-r5`, rebasing PR #25).
+  File encryption records parsed (KDF count, salt, IV, password
+  check value, tweaked-checksum flag); PBKDF2-HMAC-SHA256 chain
+  derives the AES key (2^kdf rounds, capped at 2^24), hash key
+  (+16) and check value (+32, XOR-folded), verified against the
+  hashcat mode-13000 example; AES-256-CBC over the audited
+  foundation block cipher; tweaked CRC-32 verified via
+  HMAC-SHA256; split stored ciphertext reassembles across
+  volumes before decrypting. Encrypted headers (clear IV +
+  padded CBC header per block) list/read/extract with a
+  password and refuse password-required without one; wrong
+  passwords fail on the check value, never garbage. Wired
+  through Archive app `*_with_password` open/read/preview/
+  test/extract with prompt-on-decryptable only. Fixtures
+  generated independently (Python hashlib PBKDF2/HMAC +
+  openssl AES-256-CBC, non-ASCII UTF-8 password, tweaked CRC,
+  compressed+encrypted neighbour, header-encrypted archive),
+  pinned as `rar5_fixture_{entry,header}_crypt.hex`; no
+  rar/unrar/WinRAR-produced archive was available on the VM,
+  so real-producer interop is still owed. Limits:
+  compressed+encrypted RAR5 and RAR4 AES-128 remain list-only
+  Unsupported; BLAKE2sp hash records not verified; Explorer
+  archive browsing has no password prompt; no UI surface
+  changed, so no new screenshots.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC TNS/PNS/
@@ -914,10 +940,13 @@ nothing here claims real-Windows/Mac proof.
    Largest honest-stub surface in the suite. (CEA-708
    decoding and ALAC synthesis landed; see Closed.)
 2. Archive: RAR4 compressed, solid-archive and encrypted
-   RAR extraction, including compressed/encrypted
+   RAR extraction, including compressed+encrypted
    split-volume entries (stored RAR4/RAR5 landed,
    split-volume stored landed round 3, compressed RAR5
-   landed round 5).
+   landed round 5, RAR5 AES-256 stored/header decryption
+   landed on `agent/rar5-encrypted-r5` rebasing PR #25;
+   compressed+encrypted RAR5 still list-only), plus a real
+   WinRAR-produced encrypted-archive interop check.
    Third-party 7z interop is verified for py7zr-written
    AES/header-encrypted archives inbound and libarchive
    reading Crabby-written 7z outbound (see Closed); a real
