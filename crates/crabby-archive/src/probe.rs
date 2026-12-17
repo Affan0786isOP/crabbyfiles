@@ -30,7 +30,7 @@ const ARCHIVE_EXTS: [&str; 10] = [
     "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz",
 ];
 
-fn has_archive_ext(name: &str) -> bool {
+pub(crate) fn has_archive_ext(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     ARCHIVE_EXTS
         .iter()

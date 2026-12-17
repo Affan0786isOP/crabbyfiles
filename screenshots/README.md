@@ -10,6 +10,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
  Image Viewer whole-app run (2026-12-17) added viewer-color/viewer-recents Light/Dark/Glass trios (1675 to 1681; Image Viewer 72 to 78); index recounted against disk, refs == disk.
  Office whole-app run (2026-12-17) added `apps/office/office-{replace,presenter}-{light,dark,glass}.png` (Writer replace-all prompt, Slides presenter view; 1681 to 1687, Office 57 to 63); index recounted against disk, refs == disk.
 
+ Notes whole-app round (2026-12-17, PR #214) added Notes import/search-filters Light/Dark/Glass trios (1681 to 1687; Notes 78 to 84); index recounted against disk, refs == disk.
+
 ## Index
 
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
@@ -33,7 +35,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 31 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 61 shots. Crabby Media player
-- [apps/notes](#appsnotes) — 78 shots. Crabby Notes
+- [apps/notes](#appsnotes) — 84 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 15 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 63 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 66 shots. Crabby Paint
@@ -2249,6 +2251,15 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 ### notes-history-light.png
 <img src="apps/notes/notes-history-light.png" width="720" alt="notes-history-light.png">
 
+### notes-import-dark.png
+<img src="apps/notes/notes-import-dark.png" width="720" alt="notes-import-dark.png">
+
+### notes-import-glass.png
+<img src="apps/notes/notes-import-glass.png" width="720" alt="notes-import-glass.png">
+
+### notes-import-light.png
+<img src="apps/notes/notes-import-light.png" width="720" alt="notes-import-light.png">
+
 ### notes-library-dark.png
 <img src="apps/notes/notes-library-dark.png" width="720" alt="notes-library-dark.png">
 
@@ -2361,6 +2372,15 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 
 ### notes-search-dark.png
 <img src="apps/notes/notes-search-dark.png" width="720" alt="notes-search-dark.png">
+
+### notes-search-filters-dark.png
+<img src="apps/notes/notes-search-filters-dark.png" width="720" alt="notes-search-filters-dark.png">
+
+### notes-search-filters-glass.png
+<img src="apps/notes/notes-search-filters-glass.png" width="720" alt="notes-search-filters-glass.png">
+
+### notes-search-filters-light.png
+<img src="apps/notes/notes-search-filters-light.png" width="720" alt="notes-search-filters-light.png">
 
 ### notes-search-glass.png
 <img src="apps/notes/notes-search-glass.png" width="720" alt="notes-search-glass.png">

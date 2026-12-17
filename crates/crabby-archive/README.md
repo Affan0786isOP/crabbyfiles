@@ -12,9 +12,13 @@ new dependencies). Container/codec work is reused read-only from
 - Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
   tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta,
   AES-256-encrypted folders and headers via the password APIs), RAR5
-  stored/compressed and RAR4 stored/LZSS-compressed entries (solid,
-  PPMd and VM-filter RAR entries list only, named by
-  `RarEntry::unsupported_reason` in the listing detail). Contents
+  stored/compressed and RAR4 stored/LZSS-compressed entries,
+  solid chains, PPMd blocks and VM filters included (older
+  pre-AES unpack versions and RAR 7.0 algorithm-1 entries list
+  only, named by `RarEntry::unsupported_reason`). ZIP64
+  archives list/read/extract, and split ZIP/7z volume sets
+  (`.001` numeric, spanned `.z01`..`.zip`) opened from any
+  volume join beside it, missing volumes named. Contents
   table with size, packed size, ratio, method, protection state.
   ZIP entries carry their central-directory DOS timestamp as
   `modified_unix` (UTC-naive, like other tools display) and the
@@ -27,8 +31,10 @@ new dependencies). Container/codec work is reused read-only from
 - Create ZIP / TAR / TAR.GZ / 7Z from a drag-and-drop queue (folders
   walk recursively, symlinks skipped with a warning), with format
   and compression-level selection. Store really stores; Fast /
-  Normal / Maximum currently map onto core's single deflate encoder
-  (documented in `src/lib.rs`, not faked).
+  Normal / Maximum are real effort tiers (DEFLATE greedy /
+  lazy+chain / lazy+deep-chain for ZIP/TAR.GZ, LZMA dictionary
+  cap for 7z). ZIP writing emits ZIP64 when entry count, sizes
+  or offsets saturate classic fields.
 - Listing depth: 7z entries show the real coder chain (Copy /
   LZMA / LZMA2 / Delta+LZMA / Deflate+AES-256), exact packed size for
   non-solid folders, solid-folder marking with folder packed total
@@ -66,9 +72,11 @@ new dependencies). Container/codec work is reused read-only from
   entries are refused with the precise reason; RAR5 AES-256 /
   RAR4 AES-128 encrypted entries (stored or non-solid
   compressed, split volumes included) and encrypted headers
-  decrypt through the `*_with_password` APIs. No
-  encrypted-archive writer is offered, and the GUI has no
-  password prompt yet.
+  decrypt through the `*_with_password` APIs, and the GUI
+  prompts (masked, retry/cancel, never persisted) when an
+  operation needs one. No encrypted-archive writer is offered
+  by policy: the legacy password schemes are
+  decrypt-for-compatibility only.
 - Listing controls: filter box (Ctrl+F), sort cycle (archive
   order / name / size / newest), bounded entry Preview (text
   with truncation note, binary as hex head, encrypted/link
@@ -97,6 +105,9 @@ cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dar
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
 Ctrl+F filter, arrows move selection, Esc closes dialogs/filter.
+Create format/level, sort, overwrite mode and recent archives
+persist in `~/.config/crabby/archive.conf`
+(`CRABBY_ARCHIVE_PREFS` overrides, empty disables).
 With no archive argument a clearly labeled sample archive is
 shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 `CRABBY_ARCHIVE_FILTER=text`, `CRABBY_ARCHIVE_SORT=name|size|modified`.
@@ -105,12 +116,13 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
-- RAR writing, encrypted-archive writing, RAR decryption,
-  assembling/extracting split archives (volumes are detected and
-  refused honestly, not joined), ZIP64 listing/extraction in core
-  (probed and reported here, still refused by the lister), and
-  streaming create/extract for very large files are not
-  implemented. Entries are held in memory.
+- RAR writing and encrypted-archive writing are not offered
+  (proprietary format / legacy-cipher policy). Pre-AES RAR4
+  unpack versions 15/20/26 and RAR 7.0 algorithm-version-1
+  entries list only. Streaming create/extract for very large
+  files is not implemented; entries are held in memory under
+  the documented caps. Real WinRAR/7-Zip-binary interop is
+  still unproven (py7zr/libarchive/Info-ZIP/python proven).
 - Verified: unit tests (ZIP/TAR/TAR.GZ round-trips, path-slip
   rejection with nothing written, encrypted-flag detection,
   corruption detection, drop-queue behavior) and headless
