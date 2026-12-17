@@ -343,6 +343,9 @@ app, the testing still owed before the app can be called done.
 
 ### Task Manager (Tejaswi)
 
+- [x] Leap-1 finalization end gate 2026-12-17: i18n depth
+      (actions/confirmations/headers/search/startup labels
+      En/Fr/De/Es), manifest finalized, locale-fr renders
 - [ ] Standard end gate for the completed app
 - [ ] Real-Windows proof: NT process sampler, network/disk I/O
       counters (GetIfTable2 + IOCTL_DISK_PERFORMANCE),
