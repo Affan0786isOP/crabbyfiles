@@ -152,8 +152,8 @@ nothing here claims real-Windows/Mac proof.
   fixtures and an independent Python parse (signature/start/
   header CRCs, raw-deflate payload). No external 7z/libarchive
   binary exists on the build VM, so third-party-reader interop
-  is not yet proven. No timestamps are written (the create
-  model carries none).
+  is not yet proven. (Timestamps landed in the create-model
+  round below.)
 - Explorer: Unix permissions editing completed end to end. The
   Properties rwx/setuid/setgid/sticky checkboxes already existed;
   they now sit on a core permissions API (validated 0000-7777,
@@ -287,6 +287,30 @@ nothing here claims real-Windows/Mac proof.
   is stripped not rendered, TTML ancestor timing is not
   applied, and legacy MacRoman QuickTime text is dropped.
 
+- Archive: create-model timestamps end to end. `CreateItem`
+  carries `modified_unix` (whole Unix seconds, pre-1970 kept
+  negative), filled from the source file/directory by the queue
+  expansion the Archive GUI and agent `create_archive` share;
+  Explorer compress supplies it for ZIP/TAR.GZ/7Z alike (TAR.GZ
+  already did). Writers: ZIP DOS date/time (clamped to
+  1980..2107, 2-second floor) plus an Info-ZIP extended
+  timestamp extra field (0x5455, both headers) when the time
+  fits signed 32-bit seconds, so odd seconds and pre-1980 times
+  survive exactly and the reader prefers UT over DOS; TAR/
+  TAR.GZ mtime field (pax record beyond the octal range, so
+  negative/far-future times survive); 7z FilesInfo MTime
+  property with a defined-bitset (unknown/pre-1601 entries stay
+  undefined, no fabricated epoch). Unknown times: ZIP writes
+  the DOS epoch, TAR mtime 0, 7z no MTime. Deterministic
+  fixed-instant round-trip tests per format (dir/file/empty,
+  odd second, 1960, year 2112 clamp, unknown), queue/agent/
+  Explorer paths tested with set mtimes, and written ZIP/TAR
+  cross-read by Python `zipfile`/`tarfile` on the VM. Limits:
+  whole seconds only (no sub-second), extraction does not yet
+  restore mtimes to disk, the gzip wrapper header mtime stays
+  0, and no third-party 7z reader exists on the VM to verify
+  the MTime property externally.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
@@ -298,8 +322,8 @@ nothing here claims real-Windows/Mac proof.
    so 7z output can use the format's native coder, third-party
    7z interop verification (including a real 7-Zip/py7zr-written
    AES-encrypted archive and header-encrypted archive, and a
-   third-party reader opening Crabby-written 7z), and create-model
-   timestamps. RAR writing stays unoffered (proprietary format).
+   third-party reader opening Crabby-written 7z). RAR writing
+   stays unoffered (proprietary format).
 3. PDF: real-document fidelity beyond synthetic fixtures
    (object-stream/xref-stream support landed and its fixture
    is poppler/Ghostscript-validated; a corpus of

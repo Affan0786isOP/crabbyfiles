@@ -8,9 +8,11 @@
 //! Windows attributes carrying the Unix mode in the high 16 bits
 //! plus the `0x8000` marker. Empty files and directories use the
 //! empty-stream/empty-file bitvectors; an archive of only those
-//! has no streams info at all. No encryption, no timestamps (the
-//! create model carries none; a fabricated epoch would be a lie
-//! in the listing), no anti items.
+//! has no streams info at all. Entries added with a modification
+//! time carry it in the FilesInfo MTime property (FILETIME);
+//! entries without one leave the property's defined-bit clear
+//! rather than fabricating an epoch. No encryption, no anti
+//! items.
 //!
 //! Supported:
 //! - Signature header and next-header CRC-32 verification
@@ -846,6 +848,16 @@ fn filetime_to_unix(ft: u64) -> Option<i64> {
     Some((ft / 10_000_000) as i64 - 11_644_473_600)
 }
 
+/// Unix seconds -> FILETIME (100ns ticks since 1601-01-01), or
+/// `None` when unrepresentable: before 1601, so far in the future
+/// the tick count overflows, or exactly the 1601 epoch, whose
+/// zero tick count readers (including ours) treat as "no time".
+fn unix_to_filetime(unix: i64) -> Option<u64> {
+    let secs = unix.checked_add(11_644_473_600)?;
+    let ticks = u64::try_from(secs).ok()?.checked_mul(10_000_000)?;
+    (ticks != 0).then_some(ticks)
+}
+
 fn parse_files_info(cur: &mut Cursor) -> Result<FilesInfo> {
     let num_files = cur.vint()?;
     if num_files > MAX_FILES {
@@ -1399,8 +1411,9 @@ fn push_property(header: &mut Vec<u8>, id: u8, payload: &[u8]) {
 /// with the same path-slip rules as extraction before writing.
 #[derive(Default)]
 pub struct SevenZipWriter {
-    /// (name, data); `None` data is a directory.
-    entries: Vec<(String, Option<Vec<u8>>)>,
+    /// (name, data, modified Unix seconds); `None` data is a
+    /// directory, `None` time writes no MTime for that entry.
+    entries: Vec<(String, Option<Vec<u8>>, Option<i64>)>,
 }
 
 impl SevenZipWriter {
@@ -1409,16 +1422,30 @@ impl SevenZipWriter {
     }
 
     pub fn add_dir(&mut self, name: &str) {
+        self.add_dir_with_mtime(name, None);
+    }
+
+    /// Directory entry carrying its source modification time
+    /// (Unix seconds), written to the MTime property when it is
+    /// representable as a FILETIME (see `unix_to_filetime`).
+    pub fn add_dir_with_mtime(&mut self, name: &str, modified_unix: Option<i64>) {
         let name = name.replace('\\', "/");
         let name = name.trim_end_matches('/');
         if !name.is_empty() {
-            self.entries.push((name.to_string(), None));
+            self.entries.push((name.to_string(), None, modified_unix));
         }
     }
 
     pub fn add_file(&mut self, name: &str, data: &[u8]) {
+        self.add_file_with_mtime(name, data, None);
+    }
+
+    /// File entry carrying its source modification time (Unix
+    /// seconds), written to the MTime property when it is
+    /// representable as a FILETIME (see `unix_to_filetime`).
+    pub fn add_file_with_mtime(&mut self, name: &str, data: &[u8], modified_unix: Option<i64>) {
         self.entries
-            .push((name.replace('\\', "/"), Some(data.to_vec())));
+            .push((name.replace('\\', "/"), Some(data.to_vec()), modified_unix));
     }
 
     /// Serialize. With `compress`, the solid folder is Deflate-coded
@@ -1431,7 +1458,7 @@ impl SevenZipWriter {
         let stream_files: Vec<&[u8]> = self
             .entries
             .iter()
-            .filter_map(|(_, data)| data.as_deref().filter(|d| !d.is_empty()))
+            .filter_map(|(_, data, _)| data.as_deref().filter(|d| !d.is_empty()))
             .collect();
         let unpack: Vec<u8> = stream_files.concat();
         let (coder_id, packed): (&[u8], Vec<u8>) = if compress && unpack.len() > 16 {
@@ -1499,7 +1526,7 @@ impl SevenZipWriter {
         let empty_stream: Vec<bool> = self
             .entries
             .iter()
-            .map(|(_, data)| data.as_deref().is_none_or(|d| d.is_empty()))
+            .map(|(_, data, _)| data.as_deref().is_none_or(|d| d.is_empty()))
             .collect();
         if empty_stream.iter().any(|&b| b) {
             let mut payload = Vec::new();
@@ -1511,22 +1538,47 @@ impl SevenZipWriter {
                 .iter()
                 .zip(&empty_stream)
                 .filter(|(_, &empty)| empty)
-                .map(|((_, data), _)| data.is_some())
+                .map(|((_, data, _), _)| data.is_some())
                 .collect();
             let mut payload = Vec::new();
             push_bitset(&mut payload, &empty_file);
             push_property(&mut header, K_EMPTY_FILE, &payload);
         }
         let mut names = vec![0u8]; // names inline, not external
-        for (name, _) in &self.entries {
+        for (name, _, _) in &self.entries {
             for unit in name.encode_utf16() {
                 names.extend_from_slice(&unit.to_le_bytes());
             }
             names.extend_from_slice(&[0, 0]);
         }
         push_property(&mut header, K_NAME, &names);
+        // MTime property, only when at least one entry has a
+        // representable time; undefined entries clear their bit
+        // in the defined-bitset instead of getting a fake epoch.
+        let filetimes: Vec<Option<u64>> = self
+            .entries
+            .iter()
+            .map(|(_, _, mtime)| mtime.and_then(unix_to_filetime))
+            .collect();
+        if filetimes.iter().any(|t| t.is_some()) {
+            let mut payload = Vec::new();
+            if filetimes.iter().all(|t| t.is_some()) {
+                payload.push(1); // all defined
+            } else {
+                payload.push(0);
+                push_bitset(
+                    &mut payload,
+                    &filetimes.iter().map(|t| t.is_some()).collect::<Vec<_>>(),
+                );
+            }
+            payload.push(0); // times inline, not external
+            for ticks in filetimes.iter().flatten() {
+                payload.extend_from_slice(&ticks.to_le_bytes());
+            }
+            push_property(&mut header, K_MTIME, &payload);
+        }
         let mut attribs = vec![1u8, 0]; // all defined, inline
-        for (_, data) in &self.entries {
+        for (_, data, _) in &self.entries {
             // Unix mode in the high 16 bits + 0x8000 marker, as
             // libarchive writes; low bits are Windows attributes.
             let attrib: u32 = if data.is_none() {
@@ -1915,6 +1967,50 @@ mod tests {
         }
         // Deflate must actually shrink this compressible sample.
         assert!(writer_sample(true).len() < writer_sample(false).len());
+    }
+
+    #[test]
+    fn writer_mtime_roundtrip() {
+        // Fixed instants across files, an empty file, and a dir,
+        // plus entries whose time must stay undefined: unknown,
+        // and pre-1601 (unrepresentable as FILETIME).
+        let mut w = SevenZipWriter::new();
+        w.add_dir_with_mtime("dir", Some(1_700_000_000));
+        w.add_file_with_mtime("dir/a.txt", b"alpha alpha alpha", Some(1_709_251_199));
+        w.add_file_with_mtime("empty.txt", b"", Some(-301_233_599)); // 1960, pre-Unix-epoch
+        w.add_file("unknown.txt", b"no time");
+        w.add_file_with_mtime("ancient.txt", b"old", Some(-20_000_000_000)); // year 1336
+        let data = w.finish(true);
+        let entries = list_7z(&data).unwrap();
+        let times: Vec<Option<i64>> = entries.iter().map(|e| e.mtime_unix).collect();
+        assert_eq!(
+            times,
+            [
+                Some(1_700_000_000),
+                Some(1_709_251_199),
+                Some(-301_233_599),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(
+            read_7z_entry(&data, &entries[1]).unwrap(),
+            b"alpha alpha alpha"
+        );
+
+        // All-defined form (no defined-bitset) round-trips too.
+        let mut w = SevenZipWriter::new();
+        w.add_file_with_mtime("one.txt", b"1", Some(0));
+        w.add_dir_with_mtime("d", Some(4_500_000_000)); // year 2112: FILETIME holds it
+        let entries = list_7z(&w.finish(false)).unwrap();
+        assert_eq!(entries[0].mtime_unix, Some(0));
+        assert_eq!(entries[1].mtime_unix, Some(4_500_000_000));
+
+        // No times at all: no MTime property, listing stays None.
+        let mut w = SevenZipWriter::new();
+        w.add_file("plain.txt", b"p");
+        let entries = list_7z(&w.finish(false)).unwrap();
+        assert_eq!(entries[0].mtime_unix, None);
     }
 
     #[test]
