@@ -950,8 +950,10 @@ nothing here claims real-Windows/Mac proof.
    tools/render-scale-screenshots.sh, visually inspected;
    fixed Notes markdown spacing/card/button clipping at
    scale), Clock 27, Clipboard 24, Terminal 27, Task
-   Manager 21, Paint 21, Text Editor 19 after round 4 +
-   Clock a11y + Notes scales/a11y; gallery 1090 PNGs, index
+   Manager 21, Paint 30 (layers/selection/picker states,
+   issue #11), Text Editor 19 after round 4 +
+   Clock a11y + Notes scales/a11y; gallery 1099 PNGs on
+   this branch, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
