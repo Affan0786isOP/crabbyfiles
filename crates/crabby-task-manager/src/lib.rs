@@ -1453,13 +1453,15 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm|
                    end-confirm|force-kill-confirm renders the armed
                    confirmation state, arming only; =search renders the
-                   filtered process table; =sort-memory|no-selection
+                   filtered process table; =search-no-matches renders
+                   its empty result; =sort-memory|sort-name|no-selection
                    render those process-table states;
                    =io-unsupported|io-unreadable|io-sampling renders
                    the Resource Monitor counter states;
                    a11y-focus renders keyboard focus on End task;
                    =startup renders the Startup tab with sample
-                   entries, labelled as sample data in the status line)
+                   entries and =startup-empty a supported scan with
+                   no entries, labelled as sample data in the status line)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance, Resource Monitor or Startup\n                   (F6 cycles tabs in the window)
   --help           This text
 

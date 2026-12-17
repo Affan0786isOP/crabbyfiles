@@ -16,20 +16,23 @@
 //! renders the armed (first-click) confirmation state; it arms only
 //! and never signals or renices the selected process.
 //! CRABBY_TM_RENDER_STATE=search renders the process table filtered
-//! by a query matching this app's own process row.
+//! by a query matching this app's own process row;
+//! =search-no-matches renders the real filter's empty result.
 //! CRABBY_TM_RENDER_STATE=io-unsupported|io-unreadable|io-sampling
 //! renders the Resource Monitor's honest no-counters (macOS),
 //! counters-unreadable-with-reason, and first-sample states
 //! instead of this machine's live counters.
-//! CRABBY_TM_RENDER_STATE=sort-memory|force-kill-confirm|no-selection
-//! renders the process table sorted by memory, the armed
+//! CRABBY_TM_RENDER_STATE=sort-memory|sort-name|force-kill-confirm|
+//! no-selection renders the process table sorted by memory or by
+//! ascending name, the armed
 //! Force kill confirmation (arms only, never signals), and
 //! the no-selection guard prompt.
 //! CRABBY_TM_RENDER_STATE=a11y-focus renders keyboard focus on
 //! End task for screenshot QA. =startup renders the Startup tab
 //! with sample XDG entries and =startup-macos with sample
 //! LaunchAgents, labelled as sample data in the status line
-//! (the live tab scans the real autostart directories).
+//! (the live tab scans the real autostart directories);
+//! =startup-empty renders a supported scan with no entries.
 //!
 //! The Startup tab lists login autostart apps: Linux XDG
 //! `.desktop` files (user entries shadowing system ones,
@@ -3018,6 +3021,29 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                 app.select(pid);
             }
         }
+        Some("search-no-matches") => {
+            // Drive the real process filter to its empty result;
+            // clear selection/confirmation so no stale detail or
+            // armed action survives behind the empty table.
+            app.tab = TabChoice::Processes;
+            app.query = "zzz-no-such-process".into();
+            app.scroll = 0;
+            app.selected = None;
+            app.confirm = None;
+            app.status = "No processes match your search.".into();
+        }
+        Some("sort-name") => {
+            app.tab = TabChoice::Processes;
+            app.query.clear();
+            app.sort = SortKey::Name;
+            app.descending = false;
+            sort_rows(&mut app.rows, app.sort, app.descending);
+            app.scroll = 0;
+            if let Some(top) = app.visible().first() {
+                let pid = top.proc.pid;
+                app.select(pid);
+            }
+        }
         Some("force-kill-confirm") => {
             // Arm only: request_kill's first call never signals.
             let eligible = app
@@ -3219,6 +3245,26 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
             app.startup_scroll = 0;
             app.status =
                 "Sample LaunchAgents (screenshot state) — the live tab scans your LaunchAgents folders."
+                    .into();
+        }
+        Some("startup-empty") => {
+            // Supported XDG scan shape with no entries, labelled
+            // as a sample in the status line; the live tab scans
+            // the real autostart directories.
+            app.tab = TabChoice::Startup;
+            app.query.clear();
+            app.startup = StartupScan {
+                entries: Vec::new(),
+                kind: StartupKind::XdgDesktop,
+                user_dir: "/home/user/.config/autostart".into(),
+                system_dirs: vec!["/etc/xdg/autostart".into()],
+                supported: true,
+                note: None,
+            };
+            app.startup_selected = None;
+            app.startup_scroll = 0;
+            app.status =
+                "Sample empty startup scan (screenshot state) — the live tab scans your autostart folders."
                     .into();
         }
         Some("no-selection") => {
@@ -3597,6 +3643,40 @@ mod tests {
         assert_eq!(app.selected, None);
         assert!(app.confirm.is_none());
         assert_eq!(app.status, "Select a process first");
+
+        let mut app = synthetic_app(60);
+        app.selected = Some(1000);
+        apply_render_state(&mut app, Some("search-no-matches"));
+        assert_eq!(app.tab, TabChoice::Processes);
+        assert_eq!(app.query, "zzz-no-such-process");
+        assert!(app.visible().is_empty());
+        assert_eq!(app.selected, None);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.status, "No processes match your search.");
+
+        let mut app = synthetic_app(60);
+        apply_render_state(&mut app, Some("sort-name"));
+        assert_eq!(app.sort, SortKey::Name);
+        assert!(!app.descending);
+        assert_eq!(app.scroll, 0);
+        assert!(app
+            .rows
+            .windows(2)
+            .all(|w| { w[0].proc.name.to_lowercase() <= w[1].proc.name.to_lowercase() }));
+        assert_eq!(app.selected, app.rows.first().map(|r| r.proc.pid));
+
+        let mut app = synthetic_app(5);
+        app.query = "stale".into();
+        app.startup_selected = Some("stale.desktop".into());
+        apply_render_state(&mut app, Some("startup-empty"));
+        assert_eq!(app.tab, TabChoice::Startup);
+        assert!(app.query.is_empty());
+        assert!(app.startup.supported);
+        assert!(app.startup.entries.is_empty());
+        assert!(app.visible_startup().is_empty());
+        assert_eq!(app.startup_selected, None);
+        assert!(app.startup.empty_message().contains("No autostart entries"));
+        assert!(app.status.contains("Sample empty"), "{}", app.status);
 
         // Unknown/absent states are inert.
         let mut app = synthetic_app(5);
