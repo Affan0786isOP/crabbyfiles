@@ -52,6 +52,7 @@
 //! history behind its own grant).
 
 pub mod agent;
+pub mod downloads;
 pub mod autofill;
 pub mod engine;
 pub mod forms;
@@ -92,8 +93,12 @@ pub use engine::{
     Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Offset, Overflow, Paint,
     Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox,
     ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet,
-    TrackSize, ViewportOverflowSource, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB,
+    TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB,
     SCROLLBAR_W,
+};
+pub use downloads::{
+    decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
+    save_download, unique_path, DownloadReason, NavigationDisposition,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,

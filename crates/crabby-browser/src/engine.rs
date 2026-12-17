@@ -116,6 +116,9 @@ use std::time::Duration;
 use crate::url::parse_absolute;
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Cap for a downloaded navigation body held in memory before
+/// the shell writes it to disk (synchronous fetch; labeled).
+pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -6865,6 +6868,9 @@ pub struct ControlHit {
     pub readonly: bool,
     pub maxlength: Option<usize>,
     pub form: Option<FormInfo>,
+    /// Child-index path of the control element in the DOM
+    /// (JS event dispatch target; empty for synthetic hits).
+    pub path: Vec<usize>,
     /// Stacking key (see Paint::z); hit tests run topmost first.
     pub z: i32,
 }
@@ -7456,7 +7462,21 @@ pub struct LinkHit {
     pub w: f32,
     pub h: f32,
     pub url: String,
+    /// `download` attribute value when present (empty string =
+    /// attribute present with no suggested name).
+    pub download: Option<String>,
+    /// Child-index path of the anchor element in the DOM
+    /// (JS event dispatch target).
+    pub path: Vec<usize>,
     pub z: i32,
+}
+
+/// Link context carried through inline collection.
+#[derive(Clone, Debug)]
+struct LinkInfo {
+    url: String,
+    download: Option<String>,
+    path: Vec<usize>,
 }
 
 impl LinkHit {
@@ -7634,7 +7654,7 @@ enum AtomicKind {
 struct InlineWord {
     text: String,
     style: ComputedStyle,
-    link: Option<String>,
+    link: Option<LinkInfo>,
     atomic: Option<Atomic>,
     /// `display: inline-block` box, pre-laid-out at the
     /// origin during collection (its size must be known for
@@ -7710,6 +7730,9 @@ struct Ctx<'a> {
     scroll_state: &'a ScrollState,
     /// Element pointer -> document-order index (stable control keys).
     element_index: HashMap<usize, usize>,
+    /// Element pointer -> child-index path from the root
+    /// (the JS interpreter's element addressing).
+    element_paths: HashMap<usize, Vec<usize>>,
     /// Document-order index -> element (deferred abspos lookup).
     elements: Vec<&'a Element>,
     /// Enclosing forms, innermost last.
@@ -7809,20 +7832,32 @@ pub fn layout_document_viewport_with_scroll(
     let zoom = zoom.clamp(0.25, 5.0);
     fn index_elements<'a>(
         el: &'a Element,
+        path: &mut Vec<usize>,
         map: &mut HashMap<usize, usize>,
+        paths: &mut HashMap<usize, Vec<usize>>,
         elements: &mut Vec<&'a Element>,
     ) {
         map.insert(el as *const Element as usize, elements.len());
+        paths.insert(el as *const Element as usize, path.clone());
         elements.push(el);
-        for child in &el.children {
+        for (i, child) in el.children.iter().enumerate() {
             if let Node::Element(e) = child {
-                index_elements(e, map, elements);
+                path.push(i);
+                index_elements(e, path, map, paths, elements);
+                path.pop();
             }
         }
     }
     let mut element_index = HashMap::new();
+    let mut element_paths = HashMap::new();
     let mut elements = Vec::new();
-    index_elements(&doc.root, &mut element_index, &mut elements);
+    index_elements(
+        &doc.root,
+        &mut Vec::new(),
+        &mut element_index,
+        &mut element_paths,
+        &mut elements,
+    );
     // Form owners + fieldset-disabled state, computed over the
     // whole document so `form=` controls outside their form and
     // fieldset[disabled] descendants behave as in browsers.
@@ -8029,6 +8064,7 @@ pub fn layout_document_viewport_with_scroll(
         form_state,
         scroll_state,
         element_index,
+        element_paths,
         elements,
         form_stack: Vec::new(),
         form_owners,
@@ -11103,6 +11139,11 @@ impl Ctx<'_> {
                         .get(&(el as *const Element as usize))
                         .cloned()
                         .or_else(|| self.form_stack.last().cloned()),
+                    path: self
+                        .element_paths
+                        .get(&(el as *const Element as usize))
+                        .cloned()
+                        .unwrap_or_default(),
                     z: 0,
                 },
                 label,
@@ -11234,14 +11275,14 @@ impl Ctx<'_> {
         &self,
         text: &str,
         style: &ComputedStyle,
-        link: Option<&str>,
+        link: Option<&LinkInfo>,
         out: &mut Vec<InlineWord>,
     ) {
         for word in text.split_whitespace() {
             out.push(InlineWord {
                 text: word.to_string(),
                 style: style.clone(),
-                link: link.map(|l| l.to_string()),
+                link: link.cloned(),
                 atomic: None,
                 inline_block: None,
             });
@@ -11253,7 +11294,7 @@ impl Ctx<'_> {
         el: &Element,
         path: &[&Element],
         parent: &ComputedStyle,
-        link: Option<&str>,
+        link: Option<&LinkInfo>,
         static_pos: (f32, f32),
         out: &mut Vec<InlineWord>,
     ) {
@@ -11319,7 +11360,7 @@ impl Ctx<'_> {
             out.push(InlineWord {
                 text: String::new(),
                 style,
-                link: link.map(|l| l.to_string()),
+                link: link.cloned(),
                 atomic: None,
                 inline_block: Some(InlineBlockBox {
                     w,
@@ -11350,7 +11391,7 @@ impl Ctx<'_> {
                 out.push(InlineWord {
                     text: label,
                     style,
-                    link: link.map(|l| l.to_string()),
+                    link: link.cloned(),
                     atomic: Some(atomic),
                     inline_block: None,
                 });
@@ -11395,8 +11436,16 @@ impl Ctx<'_> {
                         .and_then(|h| resolve_url(&self.doc.base_url, h))
                     {
                         Some(url) => {
-                            own_link = url;
-                            Some(own_link.as_str())
+                            own_link = LinkInfo {
+                                url,
+                                download: el.attr("download").map(|v| v.to_string()),
+                                path: self
+                                    .element_paths
+                                    .get(&(el as *const Element as usize))
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            };
+                            Some(&own_link)
                         }
                         None => link,
                     }
@@ -11569,16 +11618,18 @@ impl Ctx<'_> {
                         baseline,
                         word.text.clone(),
                         &word.style,
-                        word.link.clone(),
+                        word.link.as_ref().map(|l| l.url.clone()),
                     );
                 }
-                if let Some(url) = &word.link {
+                if let Some(link) = &word.link {
                     self.links.push(LinkHit {
                         x: wx * self.zoom,
                         y: cursor * self.zoom,
                         w: placed.width * self.zoom,
                         h: line_h * self.zoom,
-                        url: url.clone(),
+                        url: link.url.clone(),
+                        download: link.download.clone(),
+                        path: link.path.clone(),
                         z: self.z_key(2),
                     });
                 }
@@ -11819,7 +11870,7 @@ impl fmt::Display for FetchError {
             FetchError::Http { status, reason } => {
                 write!(f, "server returned {status} {reason}")
             }
-            FetchError::TooLarge => write!(f, "page is larger than the 2 MiB engine limit"),
+            FetchError::TooLarge => write!(f, "response is larger than the engine limit (2 MiB page / 32 MiB download)"),
         }
     }
 }
@@ -12186,9 +12237,12 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         _ if kind == FetchKind::FetchApi => false,
+        // Document navigations accept any type: the shell
+        // renders what it can and downloads the rest.
+        _ if kind == FetchKind::Document => false,
         other => {
             return Err(FetchError::Unsupported(format!(
-                "data:{other} cannot be rendered; only text/html and text/plain data URLs"
+                "data:{other} cannot be loaded as a subresource"
             )))
         }
     };
@@ -12198,10 +12252,10 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
     } else {
         percent_decode_bytes(data)
     };
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     if bytes.len() > cap {
         return Err(FetchError::TooLarge);
@@ -12214,7 +12268,10 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Binary {
+        body: if kind == FetchKind::Binary
+            || (kind == FetchKind::Document
+                && !matches!(mime, "" | "text/plain" | "text/html" | "application/xhtml+xml"))
+        {
             String::new()
         } else {
             decode_body(&bytes, charset_of(&meta_lower))
@@ -12292,61 +12349,89 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             from_cache: false,
         });
     }
-    let bytes = std::fs::read(&path).map_err(io_err)?;
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let lower_path = path.to_ascii_lowercase();
+    let ext_mime = mime_for_path(&lower_path);
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
+    };
+    // Read at most cap+1 bytes so a huge local file cannot
+    // exhaust memory before the cap is applied.
+    let bytes = {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path).map_err(io_err)?;
+        let mut buf = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take((cap + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(io_err)?;
+        buf
     };
     let truncated = bytes.len() > cap;
     let bytes = &bytes[..bytes.len().min(cap)];
-    let lower_path = path.to_ascii_lowercase();
-    let is_html = lower_path.ends_with(".html")
-        || lower_path.ends_with(".htm")
-        || lower_path.ends_with(".xhtml")
-        || sniff_html(bytes);
+    let sniffed_html = sniff_html(bytes);
+    let is_html = (matches!(ext_mime, Some("text/html")) || sniffed_html)
+        && kind == FetchKind::Document;
     if kind == FetchKind::Subresource && bytes.contains(&0) {
         return Err(FetchError::Unsupported(format!(
             "{path} is not a text subresource"
         )));
     }
-    if kind == FetchKind::Document
-        && !is_html
-        && !lower_path.ends_with(".txt")
-        && !lower_path.ends_with(".md")
-        && bytes.contains(&0)
-    {
-        return Err(FetchError::Unsupported(format!(
-            "{path} does not look like HTML or text; the engine cannot render it yet"
-        )));
-    }
+    let content_type = if is_html {
+        "text/html".to_string()
+    } else if let Some(mime) = ext_mime {
+        mime.to_string()
+    } else if bytes.contains(&0) {
+        "application/octet-stream".to_string()
+    } else {
+        "text/plain".to_string()
+    };
+    let textual = matches!(
+        content_type.as_str(),
+        "text/html" | "text/plain" | "text/markdown" | "text/css" | "text/javascript"
+    );
     Ok(Fetched {
         final_url: parsed.display(),
         status: 200,
-        content_type: if is_html && kind == FetchKind::Document {
-            "text/html"
-        } else {
-            "text/plain"
-        }
-        .into(),
-        body: if kind == FetchKind::Binary {
+        content_type: content_type.clone(),
+        body: if kind == FetchKind::Binary || !textual {
             String::new()
         } else {
             decode_body(bytes, None)
         },
         bytes: bytes.to_vec(),
-        is_html: is_html && kind == FetchKind::Document,
-        headers: vec![(
-            "content-type".into(),
-            if is_html && kind == FetchKind::Document {
-                "text/html".into()
-            } else {
-                "text/plain".into()
-            },
-        )],
+        is_html,
+        headers: vec![("content-type".into(), content_type)],
         status_text: "OK".into(),
         truncated,
         from_cache: false,
+    })
+}
+
+fn mime_for_path(lower_path: &str) -> Option<&'static str> {
+    let ext = lower_path.rsplit('.').next()?;
+    Some(match ext {
+        "html" | "htm" | "xhtml" => "text/html",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "csv" => "text/csv",
+        _ => return None,
     })
 }
 
@@ -12632,16 +12717,23 @@ fn fetched_from_parts(
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
         _ if kind == FetchKind::FetchApi => false,
+        // Document navigations accept any type: the shell
+        // renders what it can and downloads the rest.
+        _ if kind == FetchKind::Document => false,
         other => {
             return Err(FetchError::Unsupported(format!(
-                "content type {other} cannot be rendered by the engine slice yet"
+                "content type {other} cannot be loaded as a subresource"
             )))
         }
     };
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let textual = matches!(
+        mime,
+        "" | "text/html" | "application/xhtml+xml" | "text/plain" | "text/markdown"
+    ) || mime.starts_with("text/");
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document if !textual => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     let truncated = body.len() > cap;
     let body_bytes = &body[..body.len().min(cap)];
@@ -12653,7 +12745,7 @@ fn fetched_from_parts(
         } else {
             mime.to_string()
         },
-        body: if kind == FetchKind::Binary {
+        body: if kind == FetchKind::Binary || (kind == FetchKind::Document && !textual) {
             String::new()
         } else {
             decode_body(body_bytes, charset_of(&content_type))
@@ -12958,9 +13050,16 @@ fn fetch_http_via_ctx(
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
         }
     }
-    // Navigation/subresource loads fail on non-2xx; fetch()
-    // resolves with the response (ok=false), per spec.
-    if !(200..300).contains(&response.status) && kind != FetchKind::FetchApi {
+    // Subresource loads fail on non-2xx; fetch() resolves with
+    // the response (ok=false), per spec. Document navigations
+    // render the server's error page body (404/500 HTML is a
+    // real page in every browser); the shell labels the status.
+    // A bodyless error still becomes the shell's error card via
+    // the status it sees on the Fetched.
+    if !(200..300).contains(&response.status)
+        && kind != FetchKind::FetchApi
+        && kind != FetchKind::Document
+    {
         return Err(FetchError::Http {
             status: response.status,
             reason: response.reason.clone(),
@@ -12973,11 +13072,15 @@ fn fetch_http_via_ctx(
         let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
         for encoding in encodings.iter().rev() {
             response_body =
-                crate::gzip::decode_content_encoding(encoding, &response_body, 8 * 1024 * 1024)
+                crate::gzip::decode_content_encoding(encoding, &response_body, MAX_DOWNLOAD_BYTES)
                     .map_err(FetchError::Unsupported)?;
         }
     }
-    if request.is_get() && kind != FetchKind::FetchApi {
+    if request.is_get()
+        && kind != FetchKind::FetchApi
+        && (200..300).contains(&response.status)
+        && response_body.len() <= MAX_BODY_BYTES
+    {
         // Store the decoded body; netstate strips Set-Cookie and
         // Content-Encoding so a cache hit never replays either.
         lock_net().cache.store(
@@ -13005,10 +13108,10 @@ fn fetch_http_via_ctx(
 }
 
 fn read_capped(stream: &mut dyn Read, kind: FetchKind) -> FetchResult<Vec<u8>> {
-    let cap = if kind == FetchKind::Binary {
-        MAX_IMAGE_BYTES
-    } else {
-        MAX_BODY_BYTES
+    let cap = match kind {
+        FetchKind::Binary => MAX_IMAGE_BYTES,
+        FetchKind::Document => MAX_DOWNLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
     };
     let mut raw = Vec::new();
     let mut buf = [0u8; 16384];

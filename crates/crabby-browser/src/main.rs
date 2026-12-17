@@ -523,7 +523,11 @@ enum Action {
     DownloadCancel(u64),
     ClearFinishedDownloads,
     SettingsPage,
-    Link(String),
+    Link {
+        url: String,
+        download: Option<String>,
+        path: Vec<usize>,
+    },
     PrintOpen,
     PrintClose,
     PrintSavePdf,
@@ -582,6 +586,8 @@ struct App {
     /// before the first draw of a freshly loaded page.
     viewport: (f32, f32),
     pending_initiator: Option<String>,
+    /// `download` attribute of the link being followed.
+    pending_download_attr: Option<String>,
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
@@ -738,6 +744,7 @@ impl App {
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
+            pending_download_attr: None,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
@@ -790,7 +797,20 @@ impl App {
             Some(4_812_544),
             now - 600,
         );
-        self.downloads.advance(done, 4_812_544);
+        self.downloads.complete(
+            done,
+            4_812_544,
+            "/home/user/Downloads/crabbyfiles-0.1.3-linux-x86_64.zip",
+        );
+        let failed = self.downloads.start(
+            "https://example.com/files/missing-report.pdf",
+            None,
+            now - 120,
+        );
+        self.downloads.fail(
+            failed,
+            "Download failed: server returned 404 Not Found",
+        );
         let paused = self.downloads.start(
             "https://example.com/files/field-guide.pdf",
             Some(18_874_368),
@@ -876,9 +896,11 @@ impl App {
     }
 
     /// Fetch + parse one URL through the engine slice. Sets
-    /// self.page / self.page_error and returns (final_url, title).
+    /// self.page / self.page_error and returns (final_url,
+    /// title), or None when the response became a download
+    /// (the current page stays, as in real browsers).
     /// Synchronous: the UI blocks during fetch (labeled limit).
-    fn load_url(&mut self, url: &str, fallback_title: &str) -> (String, String) {
+    fn load_url(&mut self, url: &str, fallback_title: &str) -> Option<(String, String)> {
         let fetched = match self.pending_initiator.take() {
             Some(initiator) => fetch_from(url, &initiator),
             None => fetch(url),
@@ -886,25 +908,112 @@ impl App {
         self.load_fetched(fetched, url, fallback_title)
     }
 
+    /// Save a fetched response as a real download and record
+    /// it in the downloads list (complete or failed, with the
+    /// saved path). The current page is left untouched.
+    fn handle_download(&mut self, fetched: Fetched, filename: String, reason: DownloadReason) {
+        let total = fetched.bytes.len() as u64;
+        let id = self.downloads.start_named(
+            &fetched.final_url,
+            &filename,
+            Some(total),
+            now_secs(),
+        );
+        if fetched.truncated {
+            let msg = format!(
+                "Download failed: {filename} is larger than the 32 MiB download limit; nothing was saved"
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            return;
+        }
+        if !(200..300).contains(&fetched.status) {
+            let msg = format!(
+                "Download failed: server returned {} {}",
+                fetched.status, fetched.status_text
+            );
+            self.downloads.fail(id, msg.clone());
+            self.status = msg;
+            return;
+        }
+        let override_dir = std::env::var_os("CRABBY_BROWSER_DOWNLOADS")
+            .map(std::path::PathBuf::from);
+        let dir = downloads_dir(override_dir.as_deref());
+        match save_download(&dir, &filename, &fetched.bytes) {
+            Ok(path) => {
+                self.downloads
+                    .complete(id, total, &path.to_string_lossy());
+                let warn = if is_executable_name(&filename) {
+                    " Warning: this file type can run programs; only open it if you trust the source."
+                } else {
+                    ""
+                };
+                self.status = format!(
+                    "Downloaded {} ({}) to {} - {}.{warn}",
+                    filename,
+                    human_bytes(total),
+                    path.display(),
+                    reason.label()
+                );
+            }
+            Err(e) => {
+                let msg = format!("Download failed: could not save {filename}: {e}");
+                self.downloads.fail(id, msg.clone());
+                self.status = msg;
+            }
+        }
+        self.sync_stores();
+    }
+
     /// Parse + present an already-fetched response (navigation
     /// GET or form POST). Sets self.page / self.page_error.
+    /// Returns None when the response became a download.
     fn load_fetched(
         &mut self,
         fetched: Result<Fetched, FetchError>,
         url: &str,
         fallback_title: &str,
-    ) -> (String, String) {
-        self.page = None;
-        self.page_error = None;
-        self.page_scroll = 0.0;
-        self.page_scroll_x = 0.0;
-        self.scroll_state.clear();
-        self.page_scroll_boxes.clear();
-        self.scroll_drag = None;
+    ) -> Option<(String, String)> {
+        let download_attr = self.pending_download_attr.take();
         match fetched {
             Ok(fetched) => {
+                if let NavigationDisposition::Download { filename, reason } = decide_download(
+                    &fetched.final_url,
+                    &fetched.content_type,
+                    &fetched.headers,
+                    download_attr.as_deref(),
+                ) {
+                    self.handle_download(fetched, filename, reason);
+                    return None;
+                }
+                self.page = None;
+                self.page_error = None;
+                self.page_scroll = 0.0;
+                self.page_scroll_x = 0.0;
+                self.scroll_state.clear();
+                self.page_scroll_boxes.clear();
+                self.scroll_drag = None;
+                let is_image = fetched.content_type.starts_with("image/");
                 let mut doc = if fetched.is_html {
                     parse_html(&fetched.body, &fetched.final_url)
+                } else if is_image {
+                    // Top-level image: an image page around the
+                    // own decoder, like other browsers.
+                    let name = fetched
+                        .final_url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("image")
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("image");
+                    parse_html(
+                        &format!(
+                            "<html><head><title>{name}</title></head><body style=\"margin:24px;background:#20242c;text-align:center\"><img src=\"{}\" alt=\"{name}\"></body></html>",
+                            fetched.final_url.replace('"', "%22")
+                        ),
+                        &fetched.final_url,
+                    )
                 } else {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
@@ -918,13 +1027,20 @@ impl App {
                     let report = run_document_scripts(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                } else if is_image {
+                    doc.load_images();
                 }
                 let title = if doc.title.is_empty() {
                     fallback_title.to_string()
                 } else {
                     doc.title.clone()
                 };
-                self.status = if let Some(target) = script_navigation {
+                self.status = if !(200..300).contains(&fetched.status) {
+                    format!(
+                        "Server returned {} {} for {} (error page shown)",
+                        fetched.status, fetched.status_text, fetched.final_url
+                    )
+                } else if let Some(target) = script_navigation {
                     format!(
                         "Loaded {}; script requested navigation to {target} (not followed yet)",
                         fetched.final_url
@@ -951,12 +1067,18 @@ impl App {
                     doc,
                     truncated: fetched.truncated,
                 });
-                (final_url, title)
+                Some((final_url, title))
             }
             Err(e) => {
+                self.page = None;
                 self.page_error = Some(e.to_string());
+                self.page_scroll = 0.0;
+                self.page_scroll_x = 0.0;
+                self.scroll_state.clear();
+                self.page_scroll_boxes.clear();
+                self.scroll_drag = None;
                 self.status = e.to_string();
-                (url.to_string(), fallback_title.to_string())
+                Some((url.to_string(), fallback_title.to_string()))
             }
         }
     }
@@ -1188,7 +1310,7 @@ impl App {
                     && typed.contains('#')
                     && strip_frag(&typed) == strip_frag(&current)
                 {
-                    self.navigate_link(&typed);
+                    self.navigate_link(&typed, None, &[]);
                     self.address_focused = false;
                     self.sync_address();
                     return;
@@ -1202,23 +1324,26 @@ impl App {
                     note = "Upgraded to HTTPS (HTTPS-only mode). ".into();
                 }
                 let fallback = url.host_label().to_string();
-                let (final_url, title) = self.load_url(&url.display(), &fallback);
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
-                if !note.is_empty() && self.page.is_some() {
-                    self.status = format!("{note}{}", self.status);
+                if let Some((final_url, title)) = self.load_url(&url.display(), &fallback) {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                    if !note.is_empty() && self.page.is_some() {
+                        self.status = format!("{note}{}", self.status);
+                    }
                 }
             }
             Address::Data { url } => {
-                let (final_url, title) = self.load_url(&url, "Data page");
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) = self.load_url(&url, "Data page") {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             Address::Search { query, url } => {
                 let fallback = format!("{query} - Search");
-                let (final_url, title) = self.load_url(&url.display(), &fallback);
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) = self.load_url(&url.display(), &fallback) {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             Address::Invalid { reason, .. } => {
                 self.status = reason;
@@ -1231,7 +1356,7 @@ impl App {
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str) {
+    fn navigate_link(&mut self, url: &str, download: Option<String>, _path: &[usize]) {
         if is_blocked_link(url) {
             self.status = "Blocked link: script and data links are not followed".into();
             return;
@@ -1254,8 +1379,10 @@ impl App {
             return;
         }
         self.pending_initiator = Some(self.session.active().current.url.clone());
+        self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
+        self.pending_download_attr = None;
     }
 
     fn go(&mut self, delta: isize) {
@@ -1276,7 +1403,7 @@ impl App {
             } else {
                 // Back/forward reloads through the HTTP cache.
                 let fallback = self.session.active().title().to_string();
-                let (_final, _title) = self.load_url(&url, &fallback);
+                let _ = self.load_url(&url, &fallback);
                 self.finish_load();
             }
             self.sync_address();
@@ -1854,10 +1981,12 @@ impl App {
                     submission.body,
                 );
                 let fetched = fetch_request(&submission.url, &request);
-                let (final_url, title) =
-                    self.load_fetched(fetched, &submission.url, "Form submission");
-                self.navigate_entry(NavEntry::new(final_url, title));
-                self.finish_load();
+                if let Some((final_url, title)) =
+                    self.load_fetched(fetched, &submission.url, "Form submission")
+                {
+                    self.navigate_entry(NavEntry::new(final_url, title));
+                    self.finish_load();
+                }
             }
             FormMethod::Dialog => {
                 self.status = "method=dialog forms do not submit; nothing was sent".into();
@@ -1915,12 +2044,16 @@ impl App {
                     self.status = "Reloaded internal page".into();
                 } else {
                     let fallback = self.session.active().title().to_string();
-                    let (_f, _t) = self.load_url(&url, &fallback);
+                    let _ = self.load_url(&url, &fallback);
                     self.finish_load();
                     self.refresh_find();
                 }
             }
-            Action::Link(url) => self.navigate_link(&url),
+            Action::Link {
+                url,
+                download,
+                path,
+            } => self.navigate_link(&url, download, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -3308,7 +3441,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         "Downloads",
-        "Downloads and saved PDFs are tracked here. Pause, resume or cancel from the list.",
+        "Files save to your Downloads folder. Completed rows show the saved path.",
     );
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
     button(
@@ -3321,7 +3454,15 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearFinishedDownloads,
     );
     let total = app.downloads.len();
-    let filtered: Vec<(u64, String, String, DownloadState, Option<f32>, String)> = app
+    let filtered: Vec<(
+        u64,
+        String,
+        String,
+        DownloadState,
+        Option<f32>,
+        String,
+        Option<String>,
+    )> = app
         .downloads
         .search(&app.manager_query.clone())
         .iter()
@@ -3333,6 +3474,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 d.state,
                 d.progress(),
                 d.size_label(),
+                d.error.clone().or_else(|| d.saved_path.clone()),
             )
         })
         .collect();
@@ -3370,12 +3512,19 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         return;
     }
     let max_rows = (((content.bottom() - y - 24.0) / 72.0) as usize).clamp(1, 9);
-    let rows: Vec<(u64, String, String, DownloadState, Option<f32>, String)> =
-        filtered.into_iter().take(max_rows).collect();
+    let rows: Vec<(
+        u64,
+        String,
+        String,
+        DownloadState,
+        Option<f32>,
+        String,
+        Option<String>,
+    )> = filtered.into_iter().take(max_rows).collect();
     let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 72.0 + 12.0);
     card(p, app, list);
     y += 6.0;
-    for (id, filename, source, state, progress, size) in rows {
+    for (id, filename, source, state, progress, size, detail) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 72.0);
         suite::list_row(
             p,
@@ -3392,7 +3541,16 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         let name = text.fit(&filename, 14.0, rect.width() - 340.0);
         text.draw(p, &name, rect.x() + 44.0, rect.y() + 24.0, 14.0, t.text);
-        let sub = text.fit(&format!("{size}  ·  {source}"), 12.0, rect.width() - 340.0);
+        let warn = if is_executable_name(&filename) {
+            "  ·  can run programs - only open if you trust the source"
+        } else {
+            ""
+        };
+        let sub_text = match &detail {
+            Some(detail) => format!("{size}  ·  {detail}{warn}"),
+            None => format!("{size}  ·  {source}{warn}"),
+        };
+        let sub = text.fit(&sub_text, 12.0, rect.width() - 340.0);
         text.draw(
             p,
             &sub,
@@ -4408,7 +4566,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         if rect.contains(app.hover) {
             hover_url = Some(link.url.clone());
         }
-        hit(app, rect, Action::Link(link.url.clone()));
+        hit(
+            app,
+            rect,
+            Action::Link {
+                url: link.url.clone(),
+                download: link.download.clone(),
+                path: link.path.clone(),
+            },
+        );
     }
     for control in &layout.controls {
         let rect = Rect::new(ox + control.x, oy + control.y, control.w, control.h);
@@ -6014,6 +6180,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_select_picker(&control, anchor);
@@ -6033,6 +6200,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_color_picker(&control);
@@ -6055,6 +6223,7 @@ fn apply_page(app: &mut App, page: &str) {
                         readonly: false,
                         maxlength: None,
                         form: None,
+                        path: Vec::new(),
                         z: 0,
                     };
                     app.open_file_picker(&control);
