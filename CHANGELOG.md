@@ -7,26 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
-- **PDF**: Annex F hint-stream contents are now decoded and
-  cross-validated, closing the linearized placeholder limit.
-  The primary hint stream (plain or FlateDecode) plus any
-  overflow hint stream named by `/H`'s second pair are
-  combined; the page offset hint table and the shared object
-  hint table at `/S` are bit-decoded (byte-aligned columns,
-  signature groups skipped), stored logical offsets are
-  adjusted for the hint stream object, and page/group
-  offsets and lengths are checked against the actual xref
-  entries, object headers, and section bounds. All-zero
-  placeholder tables, truncated/corrupt tables, a zeroed
-  overflow pair, and mismatches are named warnings that never
-  block opening; counts/widths are capped before allocation.
-  The linearized sample now carries real hint tables
-  (poppler `pdfinfo`/`pdftotext` clean, Optimized: yes)
-  instead of zero-filled placeholder bytes. Generic
-  outline/thumbnail hint tables are bounds-checked by offset
-  only; encrypted hint contents are skipped. No UI change, no
-  new dependencies.
+### Packaging (AUR static audit, issue #7)
+- **AUR**: audited `packaging/aur/PKGBUILD` + `.SRCINFO` against
+  the tree (pkgver 0.2.0 = `crates/app`, MIT license, direct
+  libX11 link as hard depends, dlopen'd Vulkan as optdepends,
+  icon/desktop/license installs). Added `!lto` so makepkg.conf
+  LTO flags cannot leak into the Rust link, and
+  `packaging/aur/check-aur.py` — a static drift guard (PKGBUILD/
+  .SRCINFO sync, version/tag, installed files, modes, deps) wired
+  into `packaging/test-packaging.py` and the Packaging workflow,
+  with a desynced-.SRCINFO negative fixture. No UI change, no
+  screenshots. Honest limit: no makepkg/namcap exists on the dev
+  VM/CI, so a clean-chroot `makepkg -si` + namcap run on real
+  Arch is still owed before any AUR submission (issue #7 stays
+  open); the v0.2.0 tag must also exist first.
 
 ### Added / Fixed (Terminal sixel graphics, 2026-12-16)
 - **Terminal**: sixel graphics end to end in the shared VT
