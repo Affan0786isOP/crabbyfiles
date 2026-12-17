@@ -7,18 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Image Viewer whole-app run (2026-12-17)
-- **Image Viewer**: QOI + TGA own decoders (QOI lossless export
-  joins PNG/JPEG/PPM/BMP; SVG/QOI/TGA join the gallery scan),
-  ICC colour management (PNG iCCP / JPEG APP2 / WebP ICCP /
-  TIFF 34675 extraction; matrix/TRC profiles convert to sRGB
-  for display, sRGB passthrough, LUT/non-RGB named and left
-  unconverted; QOI-linear converts), recent-photos persistence
-  with empty-state reopening (`--recent` CLI), and an agent
-  `read_color_profile` verb. Gallery +6
-  (`viewer-{color,recents}-{light,dark,glass}.png`, 1666 to
-  1672). Limits: no AVIF/HEIC decode, no LUT ICC conversion,
-  no real-Windows/Mac colour proof.
+### Store whole-app run (chief, 2026-12-17)
+- **Store**: local catalog completed to all 19 core suite apps
+  plus Shell/Widgets (no stale Planned labels), scrolling
+  Home/Updates/Library with category filter and multi-token
+  search; strict semver/manifest-envelope parsing (duplicate
+  fields, content after signature, non-canonical spellings,
+  exact-loopback artifact URLs, real calendar dates, empty
+  manifests refused); queued-cancel restores the installed
+  offer and failure-retry cannot downgrade; bounded state/
+  history/library-audit inputs; plans block downgrades,
+  mismatched entries and busy apps; downloads capped at the
+  signed size with streaming re-hash, strict markers, symlink
+  component refusal, and expired/tampered cache recovery;
+  agent preview permission gating, GUI channel acceptance,
+  catalog merge on load, install-time expiry re-check, and
+  `store.revoked_installed` on the bus (320 actions); GUI
+  single-operation gate with truthful cancel; CLI expiry/
+  channel gates and bounded release tooling. No production
+  signing key/server exists yet; nothing here invents one.
 
 ### Integrated (chief batch A + round 16 landing, 2026-12-17)
 - **Chief integration**: worker PRs #106 (Calculator
