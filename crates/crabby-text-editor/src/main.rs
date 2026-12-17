@@ -191,6 +191,7 @@ enum Action {
     ReplaceAll,
     ToggleCase,
     ToggleWord,
+    ToggleRegex,
     CloseFind,
     Goto,
     Outline,
@@ -315,6 +316,7 @@ struct App {
     replace_text: String,
     case_sensitive: bool,
     whole_word: bool,
+    regex_find: bool,
     path_mode: Option<PathMode>,
     path_text: String,
     goto_open: bool,
@@ -388,6 +390,7 @@ impl App {
             replace_text: String::new(),
             case_sensitive: false,
             whole_word: false,
+            regex_find: false,
             path_mode: None,
             path_text: String::new(),
             goto_open: false,
@@ -538,6 +541,7 @@ impl App {
                 replace: self.replace_text.clone(),
                 case_sensitive: self.case_sensitive,
                 whole_word: self.whole_word,
+                regex: self.regex_find,
                 // Current match = the selection sitting exactly
                 // on a match (find_next's anchor=start,
                 // cursor=end convention); anything else is not
@@ -545,7 +549,7 @@ impl App {
                 current_match_start: {
                     let doc = self.editor.doc();
                     let selection = doc.selection();
-                    doc.find_all(&self.find_query, self.case_sensitive, self.whole_word)
+                    self.matches()
                         .iter()
                         .find(|&&m| m == selection)
                         .map(|&(start, _)| start)
@@ -589,6 +593,7 @@ impl App {
         self.replace_text = state.find.replace.clone();
         self.case_sensitive = state.find.case_sensitive;
         self.whole_word = state.find.whole_word;
+        self.regex_find = state.find.regex;
         self.focus = Focus::Editor;
         if !restore_tabs || state.tabs.is_empty() {
             return "Ready".into();
@@ -764,6 +769,15 @@ impl App {
         if !self.find_open || self.find_query.is_empty() {
             return Vec::new();
         }
+        if self.regex_find {
+            // Invalid pattern: no highlights; do_find surfaces
+            // the error in the status bar.
+            return self
+                .editor
+                .doc()
+                .find_all_regex(&self.find_query, self.case_sensitive)
+                .unwrap_or_default();
+        }
         self.editor
             .doc()
             .find_all(&self.find_query, self.case_sensitive, self.whole_word)
@@ -778,7 +792,18 @@ impl App {
             self.case_sensitive,
             self.whole_word,
         );
-        match self.editor.doc_mut().find_next(&q, cs, ww, forward) {
+        let found = if self.regex_find {
+            match self.editor.doc_mut().find_next_regex(&q, cs, forward) {
+                Ok(found) => found,
+                Err(e) => {
+                    self.status = format!("Regex: {e}");
+                    return;
+                }
+            }
+        } else {
+            self.editor.doc_mut().find_next(&q, cs, ww, forward)
+        };
+        match found {
             Some((i, total)) => {
                 // A match inside a folded block unfolds its
                 // ancestors so the match is actually visible; say
@@ -786,11 +811,14 @@ impl App {
                 let opened = self.reveal_caret();
                 let doc = self.editor.doc();
                 let folds = compute_folds(doc);
+                let all = if self.regex_find {
+                    doc.find_all_regex(&q, cs).unwrap_or_default()
+                } else {
+                    doc.find_all(&q, cs, ww)
+                };
                 let hidden = doc.folds.hidden_match_count(
                     &folds,
-                    doc.find_all(&q, cs, ww)
-                        .iter()
-                        .map(|&(ms, _)| doc.line_col(ms).0),
+                    all.iter().map(|&(ms, _)| doc.line_col(ms).0),
                 );
                 self.status = format!("Match {} of {total}", i + 1);
                 if opened > 0 {
@@ -1066,6 +1094,7 @@ impl App {
             "act:replace-all" => self.run_action(Action::ReplaceAll),
             "act:toggle-case" => self.run_action(Action::ToggleCase),
             "act:toggle-word" => self.run_action(Action::ToggleWord),
+            "act:toggle-regex" => self.run_action(Action::ToggleRegex),
             "act:close-find" => self.run_action(Action::CloseFind),
             "editor-surface" | "minimap" => {
                 self.focus = Focus::Editor;
@@ -1311,7 +1340,18 @@ impl App {
                 // unfold to it first, and unfold to the next match
                 // replace_current advances to.
                 self.reveal_caret();
-                if self.editor.doc_mut().replace_current(&q, &r, cs, ww) {
+                let replaced = if self.regex_find {
+                    match self.editor.doc_mut().replace_current_regex(&q, &r, cs) {
+                        Ok(done) => done,
+                        Err(e) => {
+                            self.status = format!("Regex: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    self.editor.doc_mut().replace_current(&q, &r, cs, ww)
+                };
+                if replaced {
                     self.reveal_caret();
                     self.status = "Replaced".into();
                 } else {
@@ -1332,14 +1372,27 @@ impl App {
                 let hidden = {
                     let doc = self.editor.doc();
                     let folds = compute_folds(doc);
+                    let all = if self.regex_find {
+                        doc.find_all_regex(&q, cs).unwrap_or_default()
+                    } else {
+                        doc.find_all(&q, cs, ww)
+                    };
                     doc.folds.hidden_match_count(
                         &folds,
-                        doc.find_all(&q, cs, ww)
-                            .iter()
-                            .map(|&(ms, _)| doc.line_col(ms).0),
+                        all.iter().map(|&(ms, _)| doc.line_col(ms).0),
                     )
                 };
-                let n = self.editor.doc_mut().replace_all(&q, &r, cs, ww);
+                let n = if self.regex_find {
+                    match self.editor.doc_mut().replace_all_regex(&q, &r, cs) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            self.status = format!("Regex: {e}");
+                            return;
+                        }
+                    }
+                } else {
+                    self.editor.doc_mut().replace_all(&q, &r, cs, ww)
+                };
                 {
                     let doc = self.editor.doc_mut();
                     let folds = compute_folds(doc);
@@ -1357,6 +1410,15 @@ impl App {
             }
             Action::ToggleWord => {
                 self.whole_word = !self.whole_word;
+                self.do_find(true);
+            }
+            Action::ToggleRegex => {
+                self.regex_find = !self.regex_find;
+                self.status = if self.regex_find {
+                    "Regex find on (whole-word toggle ignored; $1 in replace)".into()
+                } else {
+                    "Regex find off".into()
+                };
                 self.do_find(true);
             }
             Action::CloseFind => {
@@ -2431,7 +2493,7 @@ fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
 fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
     let cw = 560.0f32.min(w - 24.0);
     let card = Rect::new(w - cw - 12.0, tab_h() + tool_h() + 10.0, cw, 92.0);
-    let field_w = cw - 196.0;
+    let field_w = cw - 238.0;
     let find_f = Rect::new(card.x() + 12.0, card.y() + 10.0, field_w, 30.0);
     let repl_f = Rect::new(card.x() + 12.0, card.y() + 50.0, field_w, 30.0);
     let bx = card.x() + 20.0 + field_w;
@@ -2442,6 +2504,7 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) 
         btn(bx + 42.0, card.y() + 10.0, 38.0, Action::FindNext, ">"),
         btn(bx + 84.0, card.y() + 10.0, 38.0, Action::ToggleCase, "Aa"),
         btn(bx + 126.0, card.y() + 10.0, 38.0, Action::ToggleWord, "W"),
+        btn(bx + 168.0, card.y() + 10.0, 38.0, Action::ToggleRegex, ".*"),
         btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, "Replace"),
         btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, "All"),
     ];
@@ -2596,6 +2659,12 @@ fn action_meta(action: Action, app: &App) -> (&'static str, HitMeta) {
             HitMeta::button("Whole word")
                 .role(ui::Role::ToggleButton)
                 .checked(app.whole_word),
+        ),
+        Action::ToggleRegex => (
+            "act:toggle-regex",
+            HitMeta::button("Use regular expression")
+                .role(ui::Role::ToggleButton)
+                .checked(app.regex_find),
         ),
         Action::CloseFind => (
             "act:close-find",
@@ -3179,7 +3248,8 @@ fn draw(
                     .push_semantic(rect, id, meta.group("Find and replace"));
             }
             let toggled = (action == Action::ToggleCase && app.case_sensitive)
-                || (action == Action::ToggleWord && app.whole_word);
+                || (action == Action::ToggleWord && app.whole_word)
+                || (action == Action::ToggleRegex && app.regex_find);
             let hovered = rect.contains(app.hover);
             let fill = if toggled {
                 t.surface_selected

@@ -137,6 +137,8 @@ pub struct FindState {
     pub replace: String,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    /// Regex find mode (additive field; absent in older files).
+    pub regex: bool,
     pub current_match_start: Option<usize>,
 }
 
@@ -604,7 +606,12 @@ impl SessionState {
                         }
                     }
                 }
-                ["find", open, case, whole, start, query, replace] => {
+                ["find", open, case, whole, start, query, replace]
+                | ["find", open, case, whole, _, start, query, replace] => {
+                    // The 8-field form carries the regex flag
+                    // after whole-word; the 7-field form is the
+                    // pre-regex record (regex off). Fields are
+                    // re-split below to tell them apart.
                     // Malformed flags or oversize text skip the
                     // line (keeping any earlier valid record);
                     // a garbage/`-` match start degrades to
@@ -615,8 +622,13 @@ impl SessionState {
                         "1" => Some(true),
                         _ => None,
                     };
-                    if let (Some(open), Some(case), Some(whole)) =
-                        (flag(open), flag(case), flag(whole))
+                    let regex = if fields.len() == 8 {
+                        flag(fields[4])
+                    } else {
+                        Some(false)
+                    };
+                    if let (Some(open), Some(case), Some(whole), Some(regex)) =
+                        (flag(open), flag(case), flag(whole), regex)
                     {
                         let find = FindState {
                             open,
@@ -624,6 +636,7 @@ impl SessionState {
                             replace: unescape(replace),
                             case_sensitive: case,
                             whole_word: whole,
+                            regex,
                             current_match_start: start.parse().ok(),
                         };
                         if find.within_caps() {
@@ -909,6 +922,7 @@ mod tests {
                 replace: "x\ty".into(),
                 case_sensitive: true,
                 whole_word: true,
+                regex: true,
                 current_match_start: Some(42),
             },
         }
