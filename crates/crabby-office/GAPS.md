@@ -15,7 +15,13 @@ external dependencies, no telemetry):
   parentheses), functions SUM, AVERAGE/AVG, MIN, MAX, COUNT,
   COUNTA, PRODUCT, ABS, SQRT, ROUND, POWER, MOD, IF, IFERROR,
   AND, OR, NOT, LEN, UPPER, LOWER, TRIM, CONCAT, LEFT, RIGHT,
-  MID, INDEX, PI, COUNTIF, SUMIF, AVERAGEIF, VLOOKUP
+  MID, INDEX, PI, COUNTIF, SUMIF, AVERAGEIF, COUNTIFS,
+  SUMIFS, AVERAGEIFS, MAXIFS, MINIFS (multi-criteria, Excel
+  argument order, same-shape ranges or `#VALUE!`, at most 127
+  criteria pairs, numeric-only aggregation; COUNTIF-family
+  criteria support comparison strings, `*`/`?` wildcards with
+  `~` escapes on text cells, `=` empty and `<>` non-empty),
+  VLOOKUP
   (exact/approximate), MEDIAN, STDEV/STDEVP, VAR/VARP,
   LARGE/SMALL, HLOOKUP (exact/approximate) and XLOOKUP
   (exact, next smaller/larger, wildcard, reverse/binary
@@ -78,8 +84,9 @@ external dependencies, no telemetry):
   ranges (.xlsx `<mergeCell>` and .ods spans; invalid/
   overlapping ranges and covered-cell values are reported in
   the warnings, not silently kept), Excel
-  serial dates as ISO text; `_xlfn.XLOOKUP` formulas import
-  as live XLOOKUP (other `_xlfn.`/external formulas keep
+  serial dates as ISO text; `_xlfn.XLOOKUP` and
+  `_xlfn.MAXIFS`/`_xlfn.MINIFS` formulas import as live
+  functions (other `_xlfn.`/external formulas keep
   cached values with a warning); slide order, shape geometry/fills/
   strokes/text, backgrounds, speaker notes. Unsupported parts
   (images, charts, SmartArt, headers/footers, footnotes,
@@ -128,8 +135,9 @@ external dependencies, no telemetry):
   rules), shared strings, deduplicated fonts/fills/number
   formats, column widths, typed cells (number/text/boolean/
   error, apostrophe text preserved), formulas with cached
-  values plus `fullCalcOnLoad` (XLOOKUP written with the
-  `_xlfn.` future-function prefix Excel expects), and merged ranges as
+  values plus `fullCalcOnLoad` (XLOOKUP and MAXIFS/MINIFS
+  written with the `_xlfn.` future-function prefix Excel
+  expects; COUNTIFS/SUMIFS/AVERAGEIFS native), and merged ranges as
   `<mergeCells>` after `<sheetData>` (covered cells style-only,
   dimension spans merges). LibreOffice headless opened a
   Crabby-written merged workbook 2026-12-17, preserved the
@@ -140,13 +148,25 @@ external dependencies, no telemetry):
   `META-INF/manifest.xml`, `content.xml` (automatic cell/column
   styles, data styles for 0.00/thousands/percent/currency,
   typed cells incl. boolean/error, formulas converted to
-  OpenFormula `of:=SUM([.A1:.A3])` with `;` separators and
-  `AVG` -> `AVERAGE`, cached values, merged-cell spans with
+  OpenFormula `of:=SUM([.A1:.A3])` with `;` separators,
+  `AVG` -> `AVERAGE` and `MAXIFS`/`MINIFS` ->
+  `COM.MICROSOFT.MAXIFS`/`MINIFS` (the spelling LibreOffice
+  writes; plain names are `#NAME?` there), calculation
+  settings declaring case-insensitive wildcard criteria
+  (without them LibreOffice recalcs COUNTIF `"ap*"` to 0),
+  cached values, merged-cell spans with
   covered cells, column widths in cm, repeated empty
   rows/columns), `styles.xml`, `meta.xml` (title) and
   `settings.xml` (active table). The `.ods` importer reads
-  spans back as merges, column widths, right alignment and
-  error cells. Exported files round-trip through the importer
+  spans back as merges, column widths, right alignment,
+  error cells and `COM.MICROSOFT.MAXIFS`/`MINIFS` formulas,
+  and warns when a workbook declares regular-expression or
+  case-sensitive search criteria (evaluated as
+  case-insensitive wildcards). LibreOffice headless
+  recalculated a Crabby-written COUNTIFS/SUMIFS/AVERAGEIFS/
+  MAXIFS/MINIFS workbook (wildcard criteria included) to the
+  same values from both `.xlsx` and `.ods` 2026-12-17; not
+  opened in real Excel. Exported files round-trip through the importer
   above in unit tests, and the `.ods` package is also checked
   by hand-rolled zip/XML validation in the tests. Slides
   Export writes `.pptx` (and the outline text next to it):
