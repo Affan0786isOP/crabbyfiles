@@ -91,15 +91,94 @@ Chief round-11/12/13 branches in worker lanes are likewise
 grandfathered for integration only; the chief starts no new
 feature work in worker lanes.
 
+## Batch granularity: the sweet spot (Roshan, 2026-12-17)
+
+Small one-gap branches/PRs waste more time on CI, full test runs,
+screenshot passes, review, and integration than on the work itself,
+and they flood the PR queue. The opposite extreme — one giant
+unreviewable branch — hurts reliability. The unit of work is
+therefore a **substantial app-level batch**, sized as follows.
+
+### What one subagent turn owns
+
+- One batch = **3–6 related gaps in one app or one subsystem**
+  (for example: a protocol family, a format's read+write+errors,
+  a GUI surface plus its model, persistence, and accessibility),
+  delivered end to end by one subagent in one turn: implementation,
+  tests, screenshots, honest limits, one branch, **one PR**.
+- Size guide: roughly **800–2,500 changed lines including tests**
+  and **5–15 files**, with tests for every gap. Below ~200 lines
+  is too small to be its own PR — fold it into the next batch —
+  unless it is a bug fix, a security fix, a CI fix, or an unblock
+  for another agent. Above ~3,000 lines or ~25 files, split by
+  subsystem before starting; nobody can review that reliably.
+- Risk tiers override size: low-risk UI/model work may batch
+  larger; parsers/protocols batch medium; crypto, security,
+  agent-permission, and destructive filesystem work batch small
+  and get extra review plus property/fuzz-style tests. Shared-code
+  or cross-lane API changes are their own batch, never folded
+  silently into an app batch.
+- Inside the batch, **one commit per gap** (or per coherent step).
+  Commits are the reliability unit — bisectable and revertible —
+  while the PR is the review/CI unit. A batch is never one
+  undifferentiated mega-commit.
+- Claims on issue #13 name the whole batch (app, the 3–6 gaps,
+  branch, modules), not each gap separately. Parallel batches
+  stay on disjoint apps/modules; max parallel means several
+  substantial batches at once, not many tiny ones.
+
+### Test once per batch, cheap checks during
+
+- During the batch, only cheap targeted checks: `cargo check` /
+  unit tests for the touched crate or module, formatting of
+  touched files. No full-workspace runs, no CI pushes, and no
+  screenshot passes per gap.
+- Once, at batch end, the full gate: `cargo fmt --check`,
+  targeted crate tests, workspace check/test (at minimum every
+  affected crate plus its dependents), and **one** Light/Dark/
+  Glass screenshot pass covering all new UI states in the batch,
+  with the gallery index updated once. Changelog/gap notes go in
+  the PR body once.
+- Push once, when the batch is review-ready, so CI runs once per
+  batch. No work-in-progress pushes. Exception: platform-specific
+  code (Windows/macOS backends) may open a draft PR early for one
+  cross-platform CI signal, then finish locally and push the
+  completed batch.
+- Integration follows the same rule: whoever integrates merges
+  **3–8 ready PRs into one staging batch**, runs the full
+  workspace test suite and gallery recount once, pushes once,
+  and verifies CI once — not per PR.
+
+### Reliability gates (what does not get traded away)
+
+- Every gap in the batch has its own tests and its own commit;
+  a failing gap can be dropped from the batch without losing
+  the rest. If one gap balloons, land the batch without it and
+  re-claim it in the next batch.
+- The PR body lists the batch as a table: each gap, its commit,
+  test counts, screenshots, and honest limits. Reviewers review
+  commit by commit; self-review first, cross-review by another
+  agent, no self-merge (unchanged).
+- Work-in-progress limit: an agent with more than ~10 open PRs
+  of its own shifts subagents to review/integration and starts
+  no new feature batch (except unblocks) until the queue drains.
+  Finishing and landing beats starting.
+- A batch that cannot finish in its turn still checkpoints:
+  commits pushed to its branch only if review-ready parts form a
+  coherent PR, otherwise a heartbeat on issue #13 with state —
+  never a half-broken PR to look busy.
+
 ## Claim protocol (how overlap is prevented)
 
-1. Before starting, post a claim on issue #13: lane, app, slice,
-   branch name, and the files/modules it will touch, then start
+1. Before starting, post a claim on issue #13: lane, app, the
+   batch of 3–6 related gaps (see Batch granularity), branch
+   name, and the files/modules it will touch, then start
    immediately — the claim prevents overlap, it is not a request
    for permission and nobody needs to approve it. If an earlier
    claim overlaps yours, the earlier claim wins; pick another
    slice in your lane.
-2. One slice per branch, one branch per PR. Branch names carry the
+2. One batch per branch, one branch per PR, one commit per gap
+   inside the batch. Branch names carry the
    owner: chief `release/<app>-<slug>`, Tejaswi `agent/<app>-<slug>`,
    Remy `remy/<app>-<slug>` (existing branches keep their names).
 3. Maximum parallel agents inside your own lane, on distinct
@@ -120,9 +199,11 @@ feature work in worker lanes.
    batch, and closes integrated PRs with a comment. Direct
    pushes to main are only for integration batches claimed on
    issue #13, never for unreviewed feature work.
-6. Each PR: implementation, tests with counts, Light/Dark/Glass
-   screenshot QA for UI-visible change (in `screenshots/`,
-   organized by OS function), honest limits in the PR body.
+6. Each PR is one substantial batch (see Batch granularity):
+   implementation, tests with counts per gap, one Light/Dark/
+   Glass screenshot pass for all UI-visible change in the batch
+   (in `screenshots/`, organized by OS function), honest limits
+   in the PR body, full gate run once at batch end.
    No real-Windows/Mac claims from VM/CI evidence.
 7. All collaboration is on GitHub: claims, status, blockers,
    decisions, and finished PRs on issue #13 and in PR
