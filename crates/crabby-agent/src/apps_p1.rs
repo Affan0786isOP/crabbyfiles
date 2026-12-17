@@ -4181,6 +4181,30 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                destructive(
+                    "create_job",
+                    &[
+                        ("name", "string", true),
+                        ("sources", "string", true),
+                        ("destination", "string", true),
+                        ("enabled", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "update_job",
+                    &[
+                        ("job_id", "string", true),
+                        ("name", "string", true),
+                        ("sources", "string", true),
+                        ("destination", "string", true),
+                        ("enabled", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "set_job_enabled",
+                    &[("job_id", "string", true), ("enabled", "boolean", true)],
+                ),
+                destructive("delete_job", &[("job_id", "string", true)]),
             ],
             vec![
                 extra(
@@ -4421,6 +4445,66 @@ impl SemanticApp for BackupApp {
                         ("bytes", Json::Num(report.bytes as f64)),
                     ]),
                     "restored files are not undoable via the bus",
+                )
+            }
+            // Job management verbs: the facade gates on
+            // can_manage_jobs (adapter leaves it off, so these
+            // refuse until the host opts in).
+            "create_job" | "update_job" => {
+                let draft = crabby_backup::editor::JobDraft {
+                    name: arg_str(args, "name")?.to_string(),
+                    sources: arg_str(args, "sources")?
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(PathBuf::from)
+                        .collect(),
+                    destination: PathBuf::from(arg_str(args, "destination")?),
+                    enabled: opt_bool(args, "enabled", true),
+                    ..Default::default()
+                };
+                let job = if action == "create_job" {
+                    self.api.create_job(&draft, confirmed, now)
+                } else {
+                    self.api
+                        .update_job(arg_str(args, "job_id")?, &draft, confirmed, now)
+                }
+                .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("name", Json::s(&job.name)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
+                    "delete_job removes the job definition",
+                )
+            }
+            "set_job_enabled" => {
+                let job = self
+                    .api
+                    .set_job_enabled(
+                        arg_str(args, "job_id")?,
+                        opt_bool(args, "enabled", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&job.id)),
+                        ("enabled", Json::Bool(job.enabled)),
+                    ]),
+                    "set_job_enabled toggles it back",
+                )
+            }
+            "delete_job" => {
+                let job = self
+                    .api
+                    .delete_job(arg_str(args, "job_id")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::s(&job.id)), ("name", Json::s(&job.name))]),
+                    "job definition deleted; snapshots remain on disk",
                 )
             }
             "apply_retention" => {

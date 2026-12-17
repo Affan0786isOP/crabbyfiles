@@ -232,7 +232,7 @@ fn every_facade_action_registered_exactly_once() {
     assert_eq!(actual, expected);
     // Catalog verbs (incl. store.revoked_installed) + extras
     // (incl. archive.probe); count exact after whole-app landing.
-    assert_eq!(actual.len(), 117);
+    assert_eq!(actual.len(), 122);
 }
 
 #[test]
