@@ -1659,7 +1659,11 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
             ));
         }
     }
-    if !state.backups.iter().any(|b| b.state == BackupState::Healthy) {
+    if !state
+        .backups
+        .iter()
+        .any(|b| b.state == BackupState::Healthy)
+    {
         out.push("No up-to-date backup confirmed: snapshots are not a backup.".into());
     }
     if out.is_empty() {
@@ -2809,9 +2813,8 @@ mod tests {
     #[test]
     fn health_export_retention_agent_verbs() {
         let state = sample_state(1_800_000_000);
-        let perms: BTreeSet<Permission> = [Permission::Read, Permission::Plan]
-            .into_iter()
-            .collect();
+        let perms: BTreeSet<Permission> =
+            [Permission::Read, Permission::Plan].into_iter().collect();
         let mut audit = AuditLog::new();
         let health = agent_dispatch(
             &state,
