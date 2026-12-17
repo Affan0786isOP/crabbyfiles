@@ -4171,6 +4171,9 @@ details or clears search. Controls publish names/roles to the
 AT-SPI bridge on Unix (CRABBY_A11Y_DISABLE=1 opts out); not yet
 verified with a real screen reader.
 
+--download/--install-staged/--check-remote accept --channel
+<name> to gate the manifest channel, and refuse manifests past
+their publisher expiry.
 Remote manifest/artifact URLs must be https (plain http is
 loopback-only for local fixtures). Manifests are Ed25519-verified
 against the given/pinned key; artifacts are SHA-256-verified
@@ -4278,6 +4281,65 @@ fn cli_pubkey(args: &[String]) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+/// Refuse a manifest past its publisher expiry (or future-dated)
+/// for CLI download/install/check paths, matching the GUI/agent
+/// gates. Stale-but-unexpired is labeled by the caller, not refused:
+/// explicit local distribution may legitimately be old.
+fn cli_manifest_freshness(manifest: &Manifest) -> Result<ManifestFreshness, String> {
+    let freshness = assess_manifest_freshness(manifest, now_unix(), None, i64::MAX / 2);
+    match freshness {
+        ManifestFreshness::Expired { .. } | ManifestFreshness::FromFuture { .. } => {
+            Err(format!("manifest refused: {}", freshness.label()))
+        }
+        _ => Ok(freshness),
+    }
+}
+
+/// Optional `--channel <name>`: when given, the manifest channel
+/// must be accepted on that device channel (GUI rules).
+fn cli_channel_gate(args: &[String], manifest: &Manifest) -> Result<(), String> {
+    if let Some(name) = arg_value(args, "--channel") {
+        let device = Channel::parse(name);
+        if device.name() != name.to_ascii_lowercase() || name.is_empty() {
+            return Err(format!("bad --channel {name:?}"));
+        }
+        if !device.accepts(&Channel::parse(&manifest.channel)) {
+            return Err(format!(
+                "manifest is for the {} channel; --channel {name} does not accept it",
+                manifest.channel
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &str, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{what} {path} exceeds {max} byte cap"));
+    }
+    Ok(buf)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(a),
+        std::fs::canonicalize(b),
+    ) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn print_offers(offers: &[UpdateOffer]) {
     if offers.is_empty() {
         println!("no updates for installed apps");
@@ -4338,8 +4400,9 @@ fn print_revoked_warnings(installed: &[(String, Version)], manifest: &Manifest) 
 }
 
 fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read seed file {path}: {e}"))?;
+    let bytes = read_bounded(path, 4096, "seed file")?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())?;
     parse_pubkey_hex(text.trim())
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
@@ -4349,6 +4412,18 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
 fn run_cli(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let result: Result<(), String> = (|| {
+        // Single-value flags given twice are ambiguous; refuse
+        // instead of silently taking the first (--installed is
+        // the documented repeatable exception).
+        for flag in [
+            "--pubkey", "--stage-dir", "--install-dir", "--manifest-url", "--manifest-file",
+            "--base-dir", "--base-file", "--from-version", "--seed-file", "--out", "--home",
+            "--cache-dir", "--channel", "--version", "--delta-url", "--app-id",
+        ] {
+            if args.iter().filter(|a| *a == flag).count() > 1 {
+                return Err(format!("{flag} given more than once"));
+            }
+        }
         if has("--audit-library") {
             let home = arg_value(args, "--home")
                 .map(std::path::PathBuf::from)
@@ -4465,6 +4540,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let signed =
                 fetch_remote_signed_manifest(&client, url, &key).map_err(|e| e.to_string())?;
             let manifest = &signed.manifest;
+            cli_manifest_freshness(manifest)?;
+            cli_channel_gate(args, manifest)?;
             println!(
                 "manifest OK: channel={} generated-at={} entries={} rollout={}% (Ed25519 verified; device bucket not evaluated by --check-remote)",
                 manifest.channel,
@@ -4478,10 +4555,25 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let cached =
-                    load_cached_manifest(cache_dir, &key, now, None).map_err(|e| e.to_string())?;
+                // Expired/tampered cache does not brick the
+                // check (see check_remote_updates_gated); a
+                // signature-verified cache epoch still gates
+                // rollback replays.
+                let cached = load_cached_manifest(cache_dir, &key, now, None)
+                    .ok()
+                    .flatten();
                 accept_fetched_manifest(manifest, cached.as_ref().map(|c| &c.manifest), now)
                     .map_err(|e| e.to_string())?;
+                if let Some(epoch) = cached_manifest_epoch(cache_dir, &key) {
+                    if generated_at_epoch(&manifest.generated_at)
+                        .is_some_and(|generated| generated < epoch)
+                    {
+                        return Err(
+                            "remote manifest is older than the cached manifest (rollback refused)"
+                                .into(),
+                        );
+                    }
+                }
                 save_cached_manifest(cache_dir, &signed).map_err(|e| e.to_string())?;
                 println!("cached verified manifest in {}", cache_dir.display());
             }
@@ -4506,6 +4598,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let app_id = arg_value(args, "--download").ok_or("--download needs an app id")?;
             let key = cli_pubkey(args)?;
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
+            if arg_value(args, "--manifest-url").is_some()
+                && arg_value(args, "--manifest-file").is_some()
+            {
+                return Err("--manifest-url and --manifest-file are mutually exclusive".into());
+            }
             let manifest = if let Some(url) = arg_value(args, "--manifest-url") {
                 let client = crabby_core::net::HttpClient::default();
                 fetch_remote_manifest(&client, url, &key).map_err(|e| e.to_string())?
@@ -4515,6 +4612,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
             } else {
                 return Err("--manifest-url or --manifest-file is required".into());
             };
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
             let entry = manifest
                 .entry(app_id)
                 .ok_or_else(|| format!("manifest has no entry for {app_id}"))?
@@ -4529,17 +4628,28 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let client = crabby_core::net::HttpClient::default();
             let base_dir = arg_value(args, "--base-dir").map(std::path::Path::new);
             let mut last_percent = u32::MAX;
+            if arg_value(args, "--base-file").is_some()
+                != arg_value(args, "--from-version").is_some()
+            {
+                return Err(
+                    "--base-file and --from-version must be given together (delta planning needs both)"
+                        .into(),
+                );
+            }
             let base_bytes = match arg_value(args, "--base-file") {
-                Some(path) => Some(
-                    std::fs::read(path)
-                        .map_err(|e| format!("cannot read --base-file {path}: {e}"))?,
-                ),
+                Some(path) => Some(read_bounded(path, MAX_ARTIFACT_BYTES, "--base-file")?),
                 None => None,
             };
             let base_sha = base_bytes
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
-            let installed_version = arg_value(args, "--from-version").and_then(Version::parse);
+            let installed_version = match arg_value(args, "--from-version") {
+                Some(raw) => Some(
+                    Version::parse(raw)
+                        .ok_or_else(|| format!("bad --from-version {raw:?}"))?,
+                ),
+                None => None,
+            };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
             if let (DownloadPlan::Delta(d), Some(base)) = (&plan, &base_bytes) {
                 println!(
@@ -4632,10 +4742,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let manifest_path = arg_value(args, "--manifest-file").ok_or(
                 "--manifest-file <signed manifest> is required (staged marker alone is not trusted)",
             )?;
-            let pubkey_hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
-            let pubkey = parse_pubkey_hex(pubkey_hex).map_err(|e| e.to_string())?;
+            let pubkey = cli_pubkey(args)?;
             let manifest = load_signed_manifest_file(std::path::Path::new(manifest_path), &pubkey)
                 .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
             let entry = manifest
                 .entry(app_id)
                 .filter(|e| e.version == version)
@@ -4703,15 +4814,25 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let input = arg_value(args, "--sign-manifest").ok_or("--sign-manifest needs a path")?;
             let seed_path = arg_value(args, "--seed-file").ok_or("--seed-file is required")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            if input == out {
+            if same_path(input, out) {
                 return Err("--out must differ from the unsigned input".into());
             }
             let seed = read_seed_file(seed_path)?;
-            let text =
-                std::fs::read_to_string(input).map_err(|e| format!("cannot read {input}: {e}"))?;
+            let bytes = read_bounded(input, MAX_MANIFEST_BYTES as u64, "unsigned manifest")?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("unsigned manifest {input} is not UTF-8"))?;
             let manifest = SignedManifest::parse_unsigned(&text).map_err(|e| e.to_string())?;
             let signed = SignedManifest::sign(manifest, &seed).map_err(|e| e.to_string())?;
-            std::fs::write(out, signed.to_text())
+            // Never overwrite an existing signed manifest.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options
+                .open(out)
+                .map_err(|e| format!("cannot create {out} (refusing to overwrite?): {e}"))?;
+            use std::io::Write as _;
+            file.write_all(signed.to_text().as_bytes())
+                .map_err(|e| format!("cannot write {out}: {e}"))?;
+            file.sync_all()
                 .map_err(|e| format!("cannot write {out}: {e}"))?;
             println!("signed manifest written to {out}");
             println!(
@@ -4734,10 +4855,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .get(idx + 2)
                 .ok_or("--make-delta needs <base-file> <target-file>")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            let base =
-                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
-            let target = std::fs::read(target_path)
-                .map_err(|e| format!("cannot read {target_path}: {e}"))?;
+            if same_path(out, base_path) || same_path(out, target_path) {
+                return Err("--out must differ from the base and target files".into());
+            }
+            let base = read_bounded(base_path, MAX_ARTIFACT_BYTES, "base file")?;
+            let target = read_bounded(target_path, MAX_ARTIFACT_BYTES, "target file")?;
             let delta_bytes = create_delta(&base, &target);
             // Prove it reconstructs before writing anything.
             let rebuilt = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
@@ -4779,10 +4901,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .get(idx + 2)
                 .ok_or("--apply-delta needs <base-file> <delta-file>")?;
             let out = arg_value(args, "--out").ok_or("--out is required")?;
-            let base =
-                std::fs::read(base_path).map_err(|e| format!("cannot read {base_path}: {e}"))?;
-            let delta_bytes =
-                std::fs::read(delta_path).map_err(|e| format!("cannot read {delta_path}: {e}"))?;
+            if same_path(out, base_path) || same_path(out, delta_path) {
+                return Err("--out must differ from the base and delta files".into());
+            }
+            let base = read_bounded(base_path, MAX_ARTIFACT_BYTES, "base file")?;
+            let delta_bytes = read_bounded(delta_path, MAX_ARTIFACT_BYTES, "delta file")?;
             let target = apply_delta(&base, &delta_bytes).map_err(|e| e.to_string())?;
             std::fs::write(out, &target).map_err(|e| format!("cannot write {out}: {e}"))?;
             println!(
