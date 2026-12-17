@@ -493,6 +493,17 @@ pub struct RecurrenceRule {
     /// become occurrences. Range -366..=-1 and 1..=366, and valid
     /// only alongside another BYxxx part.
     pub by_set_pos: Vec<i16>,
+    /// RFC 5545 `BYHOUR` / `BYMINUTE` / `BYSECOND`: times of day
+    /// each candidate date expands to (all our frequencies are
+    /// coarser than an hour, so these always expand, never
+    /// limit). An empty list keeps DTSTART's component, so
+    /// `BYHOUR=9,17` on a 09:30 start occurs at 09:30 and 17:30.
+    /// Ranges 0..=23 / 0..=59 / 0..=59; the RFC's leap-second
+    /// `BYSECOND=60` is rejected rather than approximated, as
+    /// the wall-time model has no leap second to land on.
+    pub by_hour: Vec<u8>,
+    pub by_minute: Vec<u8>,
+    pub by_second: Vec<u8>,
     /// RFC 5545 `WKST`: the day the work week starts on. `None`
     /// is the RFC default (Monday) and exports without a `WKST`
     /// part; `Some` preserves an explicit part (Google/Outlook
@@ -518,6 +529,9 @@ impl RecurrenceRule {
             by_year_day: Vec::new(),
             by_week_no: Vec::new(),
             by_set_pos: Vec::new(),
+            by_hour: Vec::new(),
+            by_minute: Vec::new(),
+            by_second: Vec::new(),
             week_start: None,
         }
     }
@@ -601,6 +615,49 @@ impl RecurrenceRule {
                 })
                 .collect();
             s += &format!(" on {}", days.join(", "));
+        }
+        if !self.by_hour.is_empty() || !self.by_minute.is_empty() || !self.by_second.is_empty() {
+            // Expanded times of day. When hour and minute are
+            // both named the combinations list plainly; a part
+            // the rule does not name keeps DTSTART's component,
+            // which describe() cannot see, so it is named as
+            // such instead of inventing a time.
+            if !self.by_hour.is_empty() && !self.by_minute.is_empty() {
+                let mut times: Vec<String> = Vec::new();
+                for h in &self.by_hour {
+                    for m in &self.by_minute {
+                        if self.by_second.is_empty() {
+                            times.push(format!("{h:02}:{m:02}"));
+                        } else {
+                            for sec in &self.by_second {
+                                times.push(format!("{h:02}:{m:02}:{sec:02}"));
+                            }
+                        }
+                    }
+                }
+                times.sort();
+                times.dedup();
+                s += &format!(" at {}", times.join(", "));
+            } else {
+                let mut named: Vec<String> = Vec::new();
+                if !self.by_hour.is_empty() {
+                    let v: Vec<String> = self.by_hour.iter().map(|h| format!("{h:02}")).collect();
+                    named.push(format!("hours {}", v.join(", ")));
+                }
+                if !self.by_minute.is_empty() {
+                    let v: Vec<String> = self.by_minute.iter().map(|m| format!("{m:02}")).collect();
+                    named.push(format!("minutes {}", v.join(", ")));
+                }
+                if !self.by_second.is_empty() {
+                    let v: Vec<String> = self
+                        .by_second
+                        .iter()
+                        .map(|sec| format!("{sec:02}"))
+                        .collect();
+                    named.push(format!("seconds {}", v.join(", ")));
+                }
+                s += &format!(" at {}", named.join(", "));
+            }
         }
         if !self.by_set_pos.is_empty() {
             let positions: Vec<String> = self
@@ -765,12 +822,24 @@ impl Event {
                 problems
                     .push("recurrence BYSETPOS positions must be in -366..=-1 or 1..=366".into());
             }
+            if r.by_hour.iter().any(|&h| h > 23) {
+                problems.push("recurrence BYHOUR hours must be in 0..=23".into());
+            }
+            if r.by_minute.iter().any(|&m| m > 59) {
+                problems.push("recurrence BYMINUTE minutes must be in 0..=59".into());
+            }
+            if r.by_second.iter().any(|&sec| sec > 59) {
+                problems.push("recurrence BYSECOND seconds must be in 0..=59".into());
+            }
             if !r.by_set_pos.is_empty()
                 && r.by_weekday.is_empty()
                 && r.by_month_day.is_empty()
                 && r.by_month.is_empty()
                 && r.by_year_day.is_empty()
                 && r.by_week_no.is_empty()
+                && r.by_hour.is_empty()
+                && r.by_minute.is_empty()
+                && r.by_second.is_empty()
             {
                 problems.push(
                     "recurrence BYSETPOS needs another BYxxx rule part to select from".into(),
@@ -856,7 +925,37 @@ impl Event {
         // century out) bounded; 250k daily steps is ~680 years.
         const MAX_PERIODS: i64 = 250_000;
         let interval = rule.interval.max(1) as i64;
-        let time = self.start.time;
+        // Times of day each candidate date expands to: BYHOUR /
+        // BYMINUTE / BYSECOND name the components they replace,
+        // DTSTART's fill the rest. Sorted and deduped so period
+        // candidates stay chronological for BYSETPOS and COUNT.
+        let times: Vec<crate::datetime::TimeOfDay> = {
+            let pick = |values: &[u8], fallback: u32| -> Vec<u32> {
+                if values.is_empty() {
+                    vec![fallback]
+                } else {
+                    let mut v: Vec<u32> = values.iter().map(|&n| n as u32).collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                }
+            };
+            let mut v = Vec::new();
+            for h in pick(&rule.by_hour, self.start.time.hour) {
+                for m in pick(&rule.by_minute, self.start.time.minute) {
+                    for sec in pick(&rule.by_second, self.start.time.second) {
+                        if let Some(t) = crate::datetime::TimeOfDay::new(h, m, sec) {
+                            v.push(t);
+                        }
+                    }
+                }
+            }
+            if v.is_empty() {
+                v.push(self.start.time);
+            }
+            v
+        };
+        let time = times[0];
         let mut period: i64 = 0;
         'outer: loop {
             if period > MAX_PERIODS {
@@ -978,20 +1077,27 @@ impl Event {
             }
 
             // BYSETPOS selects positions within this period's full
-            // candidate set (after the other BYxxx filters), before
-            // COUNT/UNTIL accounting: unselected candidates are not
-            // occurrences and do not consume COUNT.
-            let period_dates: Vec<Date> = {
+            // candidate set (after the other BYxxx filters,
+            // including the BYHOUR/BYMINUTE/BYSECOND times of
+            // day), before COUNT/UNTIL accounting: unselected
+            // candidates are not occurrences and do not consume
+            // COUNT.
+            let period_starts: Vec<DateTime> = {
                 let mut filtered: Vec<Date> = dates
                     .into_iter()
                     .filter(|d| date_matches_filters(rule, *d, self.start.date))
                     .collect();
                 filtered.sort();
                 filtered.dedup();
-                apply_by_set_pos(filtered, &rule.by_set_pos)
+                let mut starts: Vec<DateTime> = filtered
+                    .iter()
+                    .flat_map(|d| times.iter().map(move |t| DateTime::new(*d, *t)))
+                    .collect();
+                starts.sort();
+                starts.dedup();
+                apply_by_set_pos(starts, &rule.by_set_pos)
             };
-            for date in period_dates {
-                let dt = DateTime::new(date, time);
+            for dt in period_starts {
                 if dt == self.start {
                     continue; // already pushed (and counted) above
                 }
@@ -1097,7 +1203,7 @@ impl Event {
 /// set select nothing (a short month simply has no 31st weekday);
 /// duplicate positions select a date once. An empty position list
 /// is the identity.
-fn apply_by_set_pos(dates: Vec<Date>, positions: &[i16]) -> Vec<Date> {
+fn apply_by_set_pos<T: Copy>(dates: Vec<T>, positions: &[i16]) -> Vec<T> {
     if positions.is_empty() {
         return dates;
     }
@@ -2368,6 +2474,114 @@ mod tests {
         assert!(
             bad.validate().is_empty(),
             "BYYEARDAY satisfies BYSETPOS: {:?}",
+            bad.validate()
+        );
+    }
+
+    #[test]
+    fn by_hour_minute_second_expand_times_of_day() {
+        let daily = |id: &str, start: DateTime, rule: RecurrenceRule| {
+            let mut e = Event::new(id, "c", "Checks", start, start.add_seconds(1800));
+            e.recurrence = Some(rule);
+            e
+        };
+        // BYHOUR alone: DTSTART's minute fills in (09:30 start,
+        // hours 9 and 17 -> 09:30 and 17:30 daily). COUNT counts
+        // expanded occurrences, DTSTART first.
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = vec![17, 9];
+        r.count = Some(5);
+        let e = daily("1", dt(2026, 12, 15, 9, 30), r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec![
+                "2026-12-15 09:30",
+                "2026-12-15 17:30",
+                "2026-12-16 09:30",
+                "2026-12-16 17:30",
+                "2026-12-17 09:30"
+            ]
+        );
+        // BYHOUR+BYMINUTE combinations, with BYSETPOS selecting
+        // first and last of each day's candidate set (09:00 and
+        // 17:30 out of 09:00/09:30/17:00/17:30).
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = vec![9, 17];
+        r.by_minute = vec![0, 30];
+        r.by_set_pos = vec![1, -1];
+        r.count = Some(4);
+        let e = daily("2", dt(2026, 12, 15, 9, 0), r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec![
+                "2026-12-15 09:00",
+                "2026-12-15 17:30",
+                "2026-12-16 09:00",
+                "2026-12-16 17:30"
+            ]
+        );
+        // Candidates before DTSTART on its own day are not part
+        // of the set and do not consume COUNT.
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = vec![9, 17];
+        r.by_minute = vec![0];
+        r.count = Some(3);
+        let e = daily("3", dt(2026, 12, 15, 17, 0), r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0)),
+            vec!["2026-12-15 17:00", "2026-12-16 09:00", "2026-12-16 17:00"]
+        );
+        // BYSECOND expands within the minute; duplicates collapse.
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_second = vec![30, 0, 30];
+        r.count = Some(4);
+        let e = daily("4", dt(2026, 12, 15, 9, 0), r);
+        let seconds: Vec<u32> = e
+            .occurrences_between(dt(2026, 12, 1, 0, 0), dt(2027, 1, 1, 0, 0))
+            .iter()
+            .map(|o| o.start.time.second)
+            .collect();
+        assert_eq!(seconds, vec![0, 30, 0, 30]);
+        // describe() lists combined times; validate() flags
+        // out-of-range components and BYSETPOS is satisfied by
+        // a time-of-day part alone.
+        let mut r = RecurrenceRule::new(Frequency::Daily);
+        r.by_hour = vec![9, 17];
+        r.by_minute = vec![0, 30];
+        assert!(
+            r.describe().contains("at 09:00, 09:30, 17:00, 17:30"),
+            "{}",
+            r.describe()
+        );
+        let mut bad = daily("5", dt(2026, 12, 15, 9, 0), {
+            let mut r = RecurrenceRule::new(Frequency::Daily);
+            r.by_hour = vec![24];
+            r.by_minute = vec![60];
+            r.by_second = vec![60];
+            r
+        });
+        let problems = bad.validate();
+        assert!(
+            problems.iter().any(|p| p.contains("BYHOUR")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("BYMINUTE")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("BYSECOND")),
+            "{problems:?}"
+        );
+        bad.recurrence = Some({
+            let mut r = RecurrenceRule::new(Frequency::Daily);
+            r.by_hour = vec![9, 17];
+            r.by_set_pos = vec![-1];
+            r
+        });
+        assert!(
+            bad.validate().is_empty(),
+            "BYHOUR satisfies BYSETPOS: {:?}",
             bad.validate()
         );
     }

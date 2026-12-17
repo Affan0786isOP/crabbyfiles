@@ -7,6 +7,11 @@
 //!                [--open PATH]
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
+//! The chosen text font family persists across sessions in
+//! the per-OS config dir (crabby-paint/settings.txt);
+//! CRABBY_PAINT_SETTINGS=<path> relocates it and
+//! CRABBY_PAINT_SETTINGS=off disables persistence. Demo and
+//! render modes never read or write it.
 //!
 //! Layers with opacity/blend modes and paintable layer masks,
 //! a text tool (click, type, Ctrl+Enter commits a retained,
@@ -81,7 +86,7 @@ use crabby_paint::paint_ops::{
     gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
 };
 use crabby_paint::png::encode_png_rgba;
-use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+use crabby_paint::project::{decode_project, is_project, save_project_file, PROJECT_EXTENSION};
 use crabby_paint::text_tool::{
     clamp_text_size, entry_from_object, make_text_object, make_text_object_ui_font, CandidateList,
     CompositionState, TextEntry, TEXT_MAX_CHARS, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
@@ -289,6 +294,11 @@ struct App {
     cursor_canvas: Option<(i32, i32)>,
     // Last drawn canvas destination, for pointer mapping.
     canvas_dest: Rect,
+    /// Visible part of the canvas card above the zoom
+    /// controls. Zoomed canvas/selection rendering and
+    /// pointer mapping are clipped to this rect so they
+    /// never paint over (or hit through) the chrome.
+    canvas_viewport: Rect,
     canvas_scale: f32,
     /// Brush dynamics panel (paint_ops) + live stroke state.
     dynamics_open: bool,
@@ -317,10 +327,17 @@ struct App {
     /// Font picker: chosen family (`None` = suite UI font,
     /// the pre-picker default) and its loaded face, cached so
     /// preview/commit rasterize with exactly that face. The
-    /// choice persists for the session across entries and
-    /// tool switches; Paint has no on-disk settings yet.
+    /// choice persists across entries, tool switches and
+    /// sessions: confirming the picker writes the family name
+    /// to `settings_path`, and startup restores the name
+    /// (face resolved lazily on first text entry, so launch
+    /// never waits on the catalog scan; a family that is no
+    /// longer installed falls back with a status message).
     text_family: Option<String>,
     text_font: Option<Font>,
+    /// Settings file for the persisted font family; `None`
+    /// in demo/render/tests and when persistence is off.
+    settings_path: Option<PathBuf>,
     /// System family catalog, scanned lazily on first picker
     /// open (probing thousands of faces takes seconds) and
     /// cached for the session.
@@ -472,6 +489,7 @@ impl App {
             shape_end: None,
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
+            canvas_viewport: Rect::ZERO,
             canvas_scale: 1.0,
             dynamics_open: false,
             dynamics: BrushDynamics::default(),
@@ -491,6 +509,7 @@ impl App {
             ime_anchor: None,
             text_family: None,
             text_font: None,
+            settings_path: None,
             font_catalog: None,
             font_picker: FontPicker::default(),
             font_picker_open: false,
@@ -561,7 +580,10 @@ impl App {
     }
 
     fn to_canvas(&self, pt: Point) -> Option<(f32, f32)> {
-        if !self.canvas_dest.contains(pt) || self.canvas_scale <= 0.0 {
+        if !self.canvas_viewport.contains(pt)
+            || !self.canvas_dest.contains(pt)
+            || self.canvas_scale <= 0.0
+        {
             return None;
         }
         Some((
@@ -733,11 +755,34 @@ impl App {
         self.focus_hex = false;
         self.selected_text = None;
         self.editing_text = None;
+        // A family restored from settings has no face loaded
+        // yet (startup must not scan the catalog); resolve it
+        // now so preview/commit use the real face, and say so
+        // when it is no longer installed.
+        let mut note = String::new();
+        if self.text_font.is_none() {
+            if let Some(family) = self.text_family.clone() {
+                match self.resolve_text_family(&family) {
+                    Some(true) => {
+                        note = format!(
+                            "{family} is not installed here, using {} instead. ",
+                            self.text_family_label()
+                        );
+                    }
+                    None => {
+                        note = "No font could be loaded; using the UI font. ".into();
+                        self.text_family = None;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
         let mut entry = TextEntry::new(cx, cy, self.text_size, self.text_bold, self.color);
         entry.family = self.text_family.clone().unwrap_or_default();
         self.text_entry = Some(entry);
-        self.status =
-            "Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels.".into();
+        self.status = format!(
+            "{note}Text: type, Enter = new line, Ctrl+Enter commits editable text, Esc cancels."
+        );
         true
     }
 
@@ -1163,6 +1208,15 @@ impl App {
                         status_safe(&resolved.family, 64)
                     )
                 };
+                // Persist the explicit choice for next session;
+                // a failed write is reported, not hidden.
+                if let Some(path) = self.settings_path.clone() {
+                    if let Err(e) = save_settings(&path, &resolved.family) {
+                        self.status.push_str(&format!(
+                            " (Could not save the font choice for next time: {e}.)"
+                        ));
+                    }
+                }
             }
             None => {
                 self.status = format!(
@@ -1449,6 +1503,7 @@ impl App {
         if self.text_drag.is_some() {
             // Drag-move a selected text object (clamped like
             // drawing, so it cannot be lost off-canvas).
+            let pt = self.canvas_viewport.clamp_point(pt);
             let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
                 .clamp(0.0, self.doc.width as f32 - 1.0);
             let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -1472,6 +1527,7 @@ impl App {
             return;
         }
         // Allow drawing slightly outside the dest rect by clamping.
+        let pt = self.canvas_viewport.clamp_point(pt);
         let cx = ((pt.x - self.canvas_dest.x()) / self.canvas_scale)
             .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
@@ -2711,20 +2767,21 @@ impl App {
         }
         let mut path = PathBuf::from(self.path.trim());
         path.set_extension(PROJECT_EXTENSION);
-        let bytes = encode_project(&self.doc);
-        match std::fs::write(&path, &bytes) {
-            Ok(()) => {
+        // Checked + atomic: an unsavable document or a failed
+        // write leaves any previous project file untouched.
+        match save_project_file(&path, &self.doc) {
+            Ok(bytes) => {
                 self.path = path.display().to_string();
                 self.status = format!(
                     "Saved project {} ({} layers, {} editable text, masks/blend preserved, {} KB)",
                     path.display(),
                     self.doc.layers.len(),
                     self.doc.text_object_count(),
-                    bytes.len() / 1024
+                    bytes / 1024
                 );
             }
             Err(e) => {
-                self.status = format!("Save project failed: cannot write {}: {e}", path.display())
+                self.status = format!("Save project failed: {e}");
             }
         }
     }
@@ -3054,6 +3111,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w - 32.0 - tools_w - palette_w - 24.0,
         content_h,
     );
+    // Canvas viewport: inside the card, above the zoom
+    // controls row (40px tall at the card bottom).
+    let canvas_viewport = Rect::new(
+        canvas_area.x() + 1.0,
+        canvas_area.y() + 1.0,
+        (canvas_area.width() - 2.0).max(0.0),
+        (canvas_area.height() - 50.0).max(0.0),
+    );
+    app.canvas_viewport = canvas_viewport;
 
     {
         let mut p = Painter::new(fb);
@@ -3071,7 +3137,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         draw_toolbar(app, text, &mut p, toolbar_y, w, &pal);
         app.hits.push_semantic(
-            canvas_area,
+            canvas_viewport,
             "canvas",
             HitMeta::button(format!(
                 "Canvas {} by {} pixels, {} tool, layer {}",
@@ -3111,6 +3177,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
         app.canvas_dest = dest;
         app.canvas_scale = cs;
+        p.push_clip(canvas_viewport);
         p.shadow(
             dest,
             4.0,
@@ -3146,6 +3213,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             yy += cell;
             row += 1;
         }
+        p.pop_clip();
     }
 
     // Blit canvas pixels (nearest neighbour, alpha over checker).
@@ -3154,6 +3222,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
+        // Canvas overlays (border, shape preview, brush ring,
+        // selection/text handles, text entry) clip to the
+        // viewport; the IME candidate popup and everything
+        // after it draw unclipped.
+        p.push_clip(canvas_viewport);
+        let mut canvas_clipped = true;
         p.border(app.canvas_dest, 2.0, 1.0, pal.border);
         // Shape preview.
         if app.drawing && app.tool.is_shape() {
@@ -3534,6 +3608,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                         py = (by - popup_h - 6.0).max(8.0);
                     }
                     let popup = Rect::new(px, py, popup_w, popup_h);
+                    if canvas_clipped {
+                        p.pop_clip();
+                        canvas_clipped = false;
+                    }
                     p.shadow(
                         popup,
                         8.0,
@@ -3589,6 +3667,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     }
                 }
             }
+        }
+        if canvas_clipped {
+            p.pop_clip();
         }
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
@@ -3684,11 +3765,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
 fn blit_canvas(app: &App, fb: &mut Framebuffer, scale: f32) {
     let dest = app.canvas_dest;
+    // Only the part inside the canvas viewport is visible;
+    // a zoomed dest rect extends past the chrome.
+    let Some(visible) = dest.intersect(app.canvas_viewport) else {
+        return;
+    };
     let (fb_w, fb_h) = (fb.width() as i32, fb.height() as i32);
-    let x0 = (dest.x() * scale).round() as i32;
-    let y0 = (dest.y() * scale).round() as i32;
-    let x1 = ((dest.x() + dest.width()) * scale).round() as i32;
-    let y1 = ((dest.y() + dest.height()) * scale).round() as i32;
+    let x0 = (visible.x() * scale).ceil() as i32;
+    let y0 = (visible.y() * scale).ceil() as i32;
+    let x1 = ((visible.x() + visible.width()) * scale).floor() as i32;
+    let y1 = ((visible.y() + visible.height()) * scale).floor() as i32;
     let pixels = fb.pixels_mut();
     for dy in y0.max(0)..y1.min(fb_h) {
         let cy = (((dy as f32 / scale) - dest.y()) / app.canvas_scale) as i32;
@@ -5368,6 +5454,121 @@ fn draw_palette(
     }
 }
 
+// ---------- settings (persisted font family) ----------
+
+/// Default settings-file location (per-OS config dir, same
+/// pattern as crabby-terminal / crabby-text-editor). The GUI
+/// honours `CRABBY_PAINT_SETTINGS=<path>` over this, and
+/// `CRABBY_PAINT_SETTINGS=off` disables persistence.
+fn default_settings_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("crabby-paint/settings.txt"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyPaint/settings.txt"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/CrabbyPaint/settings.txt"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/crabby-paint/settings.txt"))
+    }
+}
+
+fn escape_setting(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_setting(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Settings file body: header plus one escaped
+/// `text-family<TAB>name` record. Unknown lines are ignored
+/// on load, so future settings stay additive.
+fn encode_settings(family: &str) -> String {
+    format!(
+        "crabby-paint settings v1\ntext-family\t{}\n",
+        escape_setting(family)
+    )
+}
+
+/// The persisted family name, or `None` for a missing,
+/// malformed or implausible record (empty, over-long, or
+/// carrying control characters — never guessed at).
+fn decode_settings(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("text-family\t") {
+            let family = unescape_setting(value).trim().to_string();
+            if family.is_empty()
+                || family.chars().count() > 256
+                || family.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            return Some(family);
+        }
+    }
+    None
+}
+
+fn save_settings(path: &std::path::Path, family: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, encode_settings(family))
+}
+
+fn load_settings(path: &std::path::Path) -> Option<String> {
+    // A settings file is tiny; refuse to slurp anything huge.
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    decode_settings(&std::fs::read_to_string(path).ok()?)
+}
+
+impl App {
+    /// Restore the persisted font family name at startup.
+    /// Only the name is restored — the face resolves lazily
+    /// on first text entry (catalog scan) or picker open, and
+    /// a family that is no longer installed falls back with
+    /// the existing status message at that point.
+    fn restore_settings(&mut self, path: Option<PathBuf>) {
+        self.settings_path = path;
+        if let Some(family) = self.settings_path.as_deref().and_then(load_settings) {
+            self.text_family = Some(family);
+            self.text_font = None;
+        }
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -5424,8 +5625,8 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker]
+                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom]
+                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint|zoom]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -5436,6 +5637,11 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --help           This text
+
+The chosen text font family persists across sessions
+(per-OS config dir, crabby-paint/settings.txt;
+CRABBY_PAINT_SETTINGS=<path> relocates it, =off disables;
+demo/render never read or write it).
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker,
@@ -5525,6 +5731,13 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.activate("sel-rot-cw15");
             true
         }
+        "zoom" => {
+            app.tool = Tool::Select;
+            app.zoom = 3.0;
+            app.selection = Some(Selection::from_corners(300, 200, 660, 440));
+            app.status = "Zoom 300%: canvas and selection clipped to the canvas viewport.".into();
+            true
+        }
         "font-no-match" => {
             // Picker with a search that matches nothing, after
             // an Enter that must refuse honestly and stay open.
@@ -5540,6 +5753,31 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.tool = Tool::Picker;
             app.set_color(0xfff7_c948);
             app.status = "Picker: sampled the demo star colour; recent colours updated.".into();
+            true
+        }
+        "blank" => {
+            // New blank canvas through the same New-button path
+            // a user takes (size cycles, undo restores demo).
+            // The blank canvas is not demo artwork, so the demo
+            // label is dropped for this state.
+            app.activate("new");
+            app.demo = false;
+            true
+        }
+        "rotate-doc" => {
+            // Document rotated 90 degrees via the real Rotate
+            // control (portrait canvas, text glyphs upright).
+            // Named rotate-doc because "rotate" is main's
+            // free-angle selection-rotation state.
+            app.activate("rotate");
+            true
+        }
+        "mask-paint" => {
+            // Mask painting in Hide mode via the real M-cycle
+            // control; the demo Highlights layer already
+            // carries a mask, so strokes would fade it out.
+            app.tool = Tool::Brush;
+            app.activate("layer:mask-paint");
             true
         }
         _ => false,
@@ -5573,6 +5811,14 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if !demo && render.is_none() {
+        let settings = match std::env::var("CRABBY_PAINT_SETTINGS").as_deref() {
+            Ok("off") => None,
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => default_settings_path(),
+        };
+        app.restore_settings(settings);
+    }
     apply_screenshot_view(&mut app, &args.view);
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
@@ -6240,6 +6486,7 @@ mod gui_wiring_tests {
         let mut app = App::new(ThemeKind::Light, false);
         app.tool = Tool::Select;
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Solid 40x20 block selected exactly.
         app.doc
@@ -6340,6 +6587,7 @@ mod gui_wiring_tests {
         assert!((app.gradient_angle - 90.0).abs() < 0.01);
         // A dynamic stroke really paints, tapered at the ends.
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.brush_radius = 12.0;
         app.pointer_down(Point::new(100.0, 320.0));
@@ -6356,6 +6604,7 @@ mod gui_wiring_tests {
     fn text_tool_commit_undo_cancel_and_empty() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Select Text via the same hit id the grid pushes.
         let text_idx = TOOLS.iter().position(|t| *t == Tool::Text).unwrap();
@@ -6425,6 +6674,7 @@ mod gui_wiring_tests {
     fn font_picker_select_confirm_cancel_and_commit() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         // Inject an embedded-only catalog so the test never
         // scans the host's font directories.
@@ -6480,6 +6730,100 @@ mod gui_wiring_tests {
         assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
         assert!(app.status.contains("unchanged"), "{}", app.status);
     }
+
+    #[test]
+    fn settings_encode_decode_round_trip_and_refusals() {
+        assert_eq!(
+            decode_settings(&encode_settings("DejaVu Serif")).as_deref(),
+            Some("DejaVu Serif")
+        );
+        // Escaped separators survive the round trip.
+        let odd = "Odd\\Family Name";
+        assert_eq!(decode_settings(&encode_settings(odd)).as_deref(), Some(odd));
+        // Unknown/future lines are ignored, not fatal.
+        assert_eq!(
+            decode_settings("crabby-paint settings v1\nfuture-key\tx\ntext-family\tSerif\n")
+                .as_deref(),
+            Some("Serif")
+        );
+        // Malformed/implausible records are refused whole.
+        assert_eq!(decode_settings(""), None);
+        assert_eq!(decode_settings("text-family\t\n"), None);
+        assert_eq!(decode_settings("text-family\t   \n"), None);
+        assert_eq!(
+            decode_settings(&format!("text-family\t{}\n", "x".repeat(257))),
+            None
+        );
+        assert_eq!(decode_settings("text-family\tBad\u{7}Name\n"), None);
+    }
+
+    #[test]
+    fn font_family_persists_across_sessions_via_settings_file() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/crabby-paint-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested/settings.txt");
+
+        // Session 1: confirm a family in the picker; the
+        // choice is written to the settings file.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family, None, "no file yet, UI font default");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        app.activate("font-open");
+        app.activate("font:0");
+        app.activate("font-use");
+        assert_eq!(load_settings(&path).as_deref(), Some(embedded.as_str()));
+
+        // Session 2: a fresh App restores the name only (no
+        // catalog scan, no face loaded yet), then first text
+        // entry resolves it and carries it into the entry.
+        let mut app = App::new(ThemeKind::Light, false);
+        app.restore_settings(Some(path.clone()));
+        assert_eq!(app.text_family.as_deref(), Some(embedded.as_str()));
+        assert!(app.text_font.is_none(), "face resolves lazily");
+        assert!(app.font_catalog.is_none(), "startup does not scan");
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        assert!(app.text_font.is_some(), "resolved on first entry");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, embedded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_missing_family_falls_back_with_status_on_first_entry() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.font_catalog = Some(FontCatalog::from_database(crabby_text::FontDatabase::new()));
+        let embedded = app.font_catalog.as_ref().unwrap().families()[0]
+            .name
+            .clone();
+        // As restored from settings on a machine without it.
+        app.text_family = Some("No Such Family XYZ".into());
+        app.text_font = None;
+        app.tool = Tool::Text;
+        assert!(app.start_text_entry(60.0, 60.0));
+        // Falls back to the UI font when one loads, else the
+        // embedded face — either way not the missing name,
+        // and the status says which face is in use.
+        let label = app.text_family_label().to_string();
+        assert_ne!(label, "No Such Family XYZ");
+        assert_eq!(app.text_entry.as_ref().unwrap().family, label);
+        assert!(
+            app.status
+                .contains("No Such Family XYZ is not installed here"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains(&label), "{}", app.status);
+        let _ = embedded;
+    }
+
+    #[test]
 
     #[test]
     fn font_picker_no_match_enter_refuses_and_stays_open() {
@@ -6585,6 +6929,7 @@ mod gui_wiring_tests {
     fn editable_text_select_drag_double_click_edit_and_delete() {
         let mut app = App::new(ThemeKind::Light, false);
         app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_viewport = app.canvas_dest;
         app.canvas_scale = 1.0;
         app.tool = Tool::Text;
         // Commit creates a retained object, not layer pixels.
@@ -6908,7 +7253,48 @@ mod gui_wiring_tests {
     }
 
     #[test]
+    fn zoomed_canvas_clips_to_viewport_and_hit_testing() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        // Solid canvas so overflow pixels are unmistakable.
+        for px in app.canvas.pixels.iter_mut() {
+            *px = 0xffff00ff;
+        }
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let vp = app.canvas_viewport;
+        // Zoomed dest extends well past the viewport...
+        assert!(app.canvas_dest.x() < vp.x());
+        assert!(app.canvas_dest.right() > vp.right());
+        assert!(app.canvas_dest.y() < vp.y());
+        assert!(app.canvas_dest.bottom() > vp.bottom());
+        // ...but magenta only paints inside it.
+        let magenta = 0xff00ff;
+        let inside = fb.pixels()[(vp.center().y as usize) * 1280 + vp.center().x as usize];
+        assert_eq!(inside & 0xffffff, magenta);
+        for (x, y) in [(8usize, 400usize), (1200, 400), (640, 30), (640, 800)] {
+            assert_ne!(
+                fb.pixels()[y * 1280 + x] & 0xffffff,
+                magenta,
+                "canvas leaked to ({x},{y})"
+            );
+        }
+        // Hit-testing matches: chrome points inside the dest
+        // rect but outside the viewport are not canvas.
+        assert!(app.to_canvas(Point::new(60.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(1200.0, 400.0)).is_none());
+        assert!(app.to_canvas(Point::new(640.0, 30.0)).is_none());
+        assert!(app.to_canvas(vp.center()).is_some());
+    }
+
+    #[test]
     fn screenshot_views_drive_real_state() {
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "zoom"));
+        assert_eq!(app.zoom, 3.0);
+        assert_eq!(app.tool, Tool::Select);
+        assert!(app.selection.is_some());
         let mut app = App::new(ThemeKind::Light, true);
         assert!(apply_screenshot_view(&mut app, "layers"));
         assert_eq!(app.doc.layers.len(), 3);
@@ -6950,6 +7336,25 @@ mod gui_wiring_tests {
         assert!(app.adjust_as_layer);
         assert!(app.doc.active_layer().is_adjustment());
         assert_eq!(app.doc.active_layer().name, "Sepia adjustment");
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "blank"));
+        assert_eq!(app.doc.layers.len(), 1);
+        assert!(!app.demo);
+        assert!(app.status.contains("New blank canvas"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        let (w, h) = (app.doc.width, app.doc.height);
+        assert!(apply_screenshot_view(&mut app, "rotate-doc"));
+        assert_eq!((app.doc.width, app.doc.height), (h, w));
+        assert!(app.status.contains("Rotated"), "{}", app.status);
+
+        let mut app = App::new(ThemeKind::Light, true);
+        assert!(apply_screenshot_view(&mut app, "mask-paint"));
+        assert!(matches!(app.tool, Tool::Brush));
+        assert_eq!(app.mask_paint, Some(0));
+        assert!(app.doc.active_layer().has_mask());
+        assert!(app.status.contains("Paint mask: Hide"), "{}", app.status);
     }
 
     #[test]

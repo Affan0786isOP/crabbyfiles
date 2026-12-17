@@ -92,6 +92,8 @@ pub struct AppView {
 pub struct ManifestSummary {
     pub channel: String,
     pub generated_at: String,
+    /// Publisher expiry, when the signed manifest carries one.
+    pub expires_at: Option<String>,
     pub entries: usize,
     /// Publisher staged-rollout wave (100 = all devices).
     pub rollout_percent: u8,
@@ -366,6 +368,7 @@ impl AgentApi {
         ManifestSummary {
             channel: manifest.channel.clone(),
             generated_at: manifest.generated_at.clone(),
+            expires_at: manifest.expires_at.clone(),
             entries: manifest.entries.len(),
             rollout_percent: manifest.effective_rollout_percent(),
             digest_hex: crate::hex_encode(&foundation::crypto::sha256(&manifest.canonical_bytes())),
@@ -431,6 +434,9 @@ impl AgentApi {
                 return Err(
                     "manifest is older than the last accepted manifest; refusing rollback".into(),
                 );
+            }
+            ManifestFreshness::Expired { .. } => {
+                return Err("manifest is past its publisher-signed expiry; refusing".into());
             }
             ManifestFreshness::Fresh { .. } | ManifestFreshness::Stale { .. } => {}
         }
@@ -682,6 +688,7 @@ mod tests {
         let manifest = Manifest {
             channel: channel.into(),
             generated_at: generated_at.into(),
+            expires_at: None,
             rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -777,6 +784,7 @@ mod tests {
             let manifest = Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-16T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: None,
                 entries: vec![ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -830,6 +838,7 @@ mod tests {
         let manifest = Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-17T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
@@ -891,6 +900,7 @@ mod tests {
                 Manifest {
                     channel: "stable".into(),
                     generated_at: "2026-12-17T00:00:00Z".into(),
+                    expires_at: None,
                     rollout_percent: rollout,
                     entries: vec![e],
                 },
@@ -987,6 +997,7 @@ mod tests {
             let manifest = Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-17T00:00:00Z".into(),
+                expires_at: None,
                 rollout_percent: Some(65),
                 entries: vec![ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
@@ -1037,6 +1048,60 @@ mod tests {
         fresh
             .install("com.crabbyfiles.files", ARTIFACT, true, now + 7)
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_manifest_refused_by_agent_gate() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-expiry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(Some(pubkey), "stable", perms);
+        let mut manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: Some("2026-12-20T00:00:00Z".into()),
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.4").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+            }],
+        };
+        let path = dir.join("manifest-expiry.txt");
+        let signed = SignedManifest::sign(manifest.clone(), &SEED).unwrap();
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let gen = crate::generated_at_epoch("2026-12-16T00:00:00Z").unwrap();
+        // Summary carries the expiry for the approver.
+        let summary = api.preview_manifest(&path, gen + 60).unwrap();
+        assert_eq!(summary.expires_at.as_deref(), Some("2026-12-20T00:00:00Z"));
+        // After expiry both preview and load refuse, and no
+        // manifest is accepted.
+        let after = crate::generated_at_epoch("2026-12-21T00:00:00Z").unwrap();
+        let err = api.preview_manifest(&path, after).unwrap_err();
+        assert!(err.contains("expiry"), "{err}");
+        assert!(api.load_manifest(&path, true, after).is_err());
+        assert!(api.verified_manifest_summary().is_none());
+        // The same manifest without an expiry line loads fine
+        // at that later time (stale is labeled, not refused).
+        manifest.expires_at = None;
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        std::fs::write(&path, signed.to_text()).unwrap();
+        api.load_manifest(&path, true, after).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

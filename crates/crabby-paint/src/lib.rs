@@ -66,7 +66,10 @@ pub use paint_ops::{
     StrokePoint,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
-pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
+pub use project::{
+    decode_project, encode_project, is_project, save_project_file, try_encode_project,
+    PROJECT_EXTENSION,
+};
 pub use text_tool::{
     clamp_text_size, commit_entry, commit_entry_with_font, entry_from_object, make_text_object,
     make_text_object_ui_font, measure_entry, rasterize_entry, CandidateList, CompositionState,

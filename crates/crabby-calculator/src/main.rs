@@ -39,8 +39,9 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
-    breakdown_between, geometric_mean, histogram, linear_regression, loan, outliers, parse_dataset,
-    percentile_rank, summarize, z_score, Date,
+    breakdown_between, geometric_mean, histogram, linear_regression, loan,
+    median_absolute_deviation, outliers, parse_dataset, percentile, percentile_rank,
+    spearman_correlation, standard_error_mean, summarize, trimmed_mean, z_score, Date,
 };
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
@@ -63,6 +64,103 @@ const TABS: [&str; 6] = [
     "Graphing",
     "Date & Stats",
 ];
+
+/// Main-side input caps. The library expression store caps
+/// history expressions at 500 chars, so paste / AT text longer
+/// than that is refused whole (never silently truncated into a
+/// different calculation). Graph/stats/unit caps match the
+/// fields' typing caps.
+const MAX_EXPRESSION_CHARS: usize = 500;
+const MAX_GRAPH_CHARS: usize = 120;
+const MAX_STATS_CHARS: usize = 400;
+const MAX_UNIT_CHARS: usize = 18;
+
+/// Bound an error embedded in the status line / accessible
+/// status name (paths and store errors are unbounded).
+fn bounded_error(e: &str) -> String {
+    let mut out: String = e.chars().take(160).collect();
+    if e.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
+/// Clean pasted / AT expression text, reporting whether
+/// unsupported characters were dropped. Over-cap or empty
+/// input is an error the caller surfaces; the previous
+/// expression stays untouched.
+fn cleaned_expression(text: &str) -> Result<(String, bool), String> {
+    let cleaned = crabby_calculator::calc::sanitize(text);
+    if cleaned.is_empty() {
+        return Err("no usable expression in that text".into());
+    }
+    if cleaned.chars().count() > MAX_EXPRESSION_CHARS {
+        return Err(format!(
+            "expression is over the {MAX_EXPRESSION_CHARS}-character limit; nothing was changed"
+        ));
+    }
+    let dropped = text.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_ascii_alphanumeric()
+            && !matches!(
+                c,
+                '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '%' | '!' | ','
+            )
+    });
+    Ok((cleaned, dropped))
+}
+
+fn validate_graph_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > MAX_GRAPH_CHARS {
+        return Err(format!(
+            "Graph expression is over the {MAX_GRAPH_CHARS}-character limit; nothing was changed."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Graph expression contains control characters; nothing was changed.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_unit_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_UNIT_CHARS {
+        return Err(format!(
+            "Unit value must be a number of at most {MAX_UNIT_CHARS} characters; nothing was changed."
+        ));
+    }
+    // Parse the text as written (exponent notation included)
+    // instead of filtering characters, which silently turned
+    // "1e3" into 13 and "1.2.3" into a different value.
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(trimmed.to_string()),
+        _ => Err("Unit value is not a finite number; nothing was changed.".into()),
+    }
+}
+
+fn validate_stats_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > MAX_STATS_CHARS {
+        return Err(format!(
+            "Dataset is over the {MAX_STATS_CHARS}-character limit; nothing was changed."
+        ));
+    }
+    // Exponent notation is part of a number; letters other
+    // than e/E are refused rather than stripped (which turned
+    // "1e3" into 13). Empty clears the dataset.
+    if trimmed.chars().any(|c| {
+        !(c.is_ascii_digit()
+            || c.is_whitespace()
+            || matches!(c, '.' | ',' | ';' | '-' | '+' | 'e' | 'E'))
+    }) {
+        return Err(
+            "Dataset may contain only numbers separated by commas or spaces; nothing was changed."
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
 
 struct App {
     kind: ThemeKind,
@@ -172,9 +270,23 @@ impl App {
                             path.display()
                         );
                     }
-                    Err(_) => {
-                        app.status =
-                            "Type an expression or use the keypad. History will be saved.".into();
+                    Err(e) => {
+                        if path.exists() {
+                            // A store that exists but cannot be
+                            // read (corrupt, newer format, no
+                            // permission) must never be clobbered
+                            // by the next save: saving stays off
+                            // for this run and the status says so.
+                            app.status = format!(
+                                "Could not load saved history ({}). Saving is off so the file is not overwritten.",
+                                bounded_error(&e)
+                            );
+                            app.store_path = None;
+                        } else {
+                            app.status =
+                                "Type an expression or use the keypad. History will be saved."
+                                    .into();
+                        }
                     }
                 }
             }
@@ -188,8 +300,142 @@ impl App {
         }
         if let Some(path) = &self.store_path {
             if let Err(e) = save_with_graph(&self.calc, Some(&self.graph), path) {
-                self.status = format!("Could not save history: {e}");
+                self.status = format!("Could not save history: {}", bounded_error(&e));
             }
+        }
+    }
+
+    /// Paste / AT expression ingress: bounded, refusal keeps
+    /// the old expression, dropped characters are announced,
+    /// and the expression tab is shown so the result of the
+    /// paste is visible instead of landing on a hidden tab.
+    fn set_expression_input(&mut self, text: &str, source: &str) {
+        match cleaned_expression(text) {
+            Ok((cleaned, dropped)) => {
+                if self.tab > 1 {
+                    self.tab = 1;
+                }
+                self.calc.set_expression(&cleaned);
+                self.status = if dropped {
+                    format!("{source} expression set; unsupported characters were removed.")
+                } else {
+                    format!("{source} expression set. Enter evaluates.")
+                };
+            }
+            Err(e) => {
+                self.status = format!("{source} refused: {e}.");
+            }
+        }
+    }
+
+    fn set_graph_text(&mut self, text: &str) {
+        match validate_graph_text(text) {
+            Ok(expr) => {
+                self.tab = 4;
+                self.graph.set_selected_expr(&expr);
+                self.status = format!(
+                    "Graphing {} = {} (radians).",
+                    GraphFunction::label(self.graph.selected),
+                    if expr.is_empty() { "(empty)" } else { &expr }
+                );
+                self.persist();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn set_unit_text(&mut self, text: &str) {
+        match validate_unit_text(text) {
+            Ok(value) => {
+                self.tab = 2;
+                self.unit_value = value;
+                self.status = "Unit value set.".into();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn set_stats_text(&mut self, text: &str) {
+        match validate_stats_text(text) {
+            Ok(value) => {
+                self.tab = 5;
+                self.stats_text = value;
+                self.focus_stats = true;
+                self.status = "Dataset set.".into();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Equals from any path (keypad, Enter, AT): the status
+    /// always reflects the outcome, and a save failure
+    /// overwrites the success line instead of hiding behind it.
+    fn evaluate(&mut self) {
+        self.calc.press(Key::Equals);
+        if let Some(err) = self.calc.error() {
+            self.status = err.to_string();
+        } else {
+            self.status = format!("= {}", self.calc.display());
+        }
+        self.persist();
+    }
+
+    /// Typed text routed by tab, with the same caps as the
+    /// AT SetText paths. Reaching a cap is announced once per
+    /// text event instead of silently swallowing characters.
+    fn type_text(&mut self, s: &str) {
+        let mut capped = false;
+        for c in s.chars() {
+            match self.tab {
+                2 => {
+                    if c.is_ascii_digit() || c == '.' {
+                        self.unit_type(c);
+                    } else if c == '-' {
+                        self.activate("unit-neg");
+                    }
+                }
+                3 => {
+                    if let Some(d) = c.to_digit(16) {
+                        self.prog_digit(d);
+                    }
+                }
+                4 => {
+                    if !c.is_control() {
+                        if self.graph.selected_expr().chars().count() < MAX_GRAPH_CHARS {
+                            self.graph.selected_expr_mut().push(c);
+                        } else {
+                            capped = true;
+                        }
+                    }
+                }
+                5 => {
+                    if self.focus_stats
+                        && (c.is_ascii_digit()
+                            || matches!(c, '.' | ',' | ';' | '-' | '+' | ' ' | 'e' | 'E'))
+                    {
+                        if self.stats_text.chars().count() < MAX_STATS_CHARS {
+                            self.stats_text.push(c);
+                        } else {
+                            capped = true;
+                        }
+                    }
+                }
+                _ => {
+                    self.calc.type_char(c);
+                }
+            }
+        }
+        if capped {
+            self.status = if self.tab == 4 {
+                format!("Graph expression is at the {MAX_GRAPH_CHARS}-character limit.")
+            } else {
+                format!("Dataset is at the {MAX_STATS_CHARS}-character limit.")
+            };
+        }
+        if self.tab == 4 {
+            // After the cap notice: a save failure overwrites
+            // it, never the other way round.
+            self.persist();
         }
     }
 
@@ -342,44 +588,14 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
-                    // Same sanitising/caps as typing and paste.
-                    "expression" => {
-                        let cleaned = crabby_calculator::calc::sanitize(&text);
-                        if !cleaned.is_empty() {
-                            self.tab = if self.tab == 0 { 0 } else { 1 };
-                            self.calc.set_expression(&cleaned);
-                            self.status = "Expression set.".into();
-                        }
-                    }
-                    "graph-field" => {
-                        self.tab = 4;
-                        let expr: String =
-                            text.chars().filter(|c| !c.is_control()).take(120).collect();
-                        self.graph.set_selected_expr(expr.trim());
-                        self.persist();
-                    }
-                    "unit-field" => {
-                        self.tab = 2;
-                        let value: String = text
-                            .chars()
-                            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
-                            .take(18)
-                            .collect();
-                        if value.parse::<f64>().is_ok() {
-                            self.unit_value = value;
-                        }
-                    }
-                    "stats-field" => {
-                        self.tab = 5;
-                        self.stats_text = text
-                            .chars()
-                            .filter(|c| {
-                                c.is_ascii_digit() || matches!(c, '.' | ',' | ';' | '-' | ' ')
-                            })
-                            .take(400)
-                            .collect();
-                        self.focus_stats = true;
-                    }
+                    // Same bounded, refusal-honest ingress as
+                    // typing and paste: invalid or over-cap
+                    // text changes nothing and says so in the
+                    // status instead of being silently mangled.
+                    "expression" => self.set_expression_input(&text, "Expression"),
+                    "graph-field" => self.set_graph_text(&text),
+                    "unit-field" => self.set_unit_text(&text),
+                    "stats-field" => self.set_stats_text(&text),
                     _ => {}
                 },
                 ui::A11yCommand::SelectChild {
@@ -430,7 +646,10 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("tab:") {
             if let Ok(i) = n.parse::<usize>() {
-                self.tab = i.min(TABS.len() - 1);
+                if i >= TABS.len() {
+                    return;
+                }
+                self.tab = i;
                 self.status = match self.tab {
                     0 => "Standard calculator. History tape on the right.".into(),
                     1 => "Scientific: function keys wrap the current expression.".into(),
@@ -448,8 +667,8 @@ impl App {
         }
         if id == "hist-clear" {
             self.calc.clear_history();
-            self.persist();
             self.status = "History cleared.".into();
+            self.persist();
             return;
         }
         if let Some(n) = id.strip_prefix("hist:") {
@@ -463,9 +682,15 @@ impl App {
             return;
         }
         if id == "copy-result" {
-            if let Some(v) = self.calc.current_value() {
-                self.pending_copy = Some(crabby_calculator::engine::plain_number(v));
-                self.status = "Result copied to the clipboard.".into();
+            match self.calc.current_value() {
+                Some(v) if v.is_finite() => {
+                    self.pending_copy = Some(crabby_calculator::engine::plain_number(v));
+                    self.status = "Result copied to the clipboard.".into();
+                }
+                _ => {
+                    self.status =
+                        "Nothing to copy: the expression does not evaluate to a number.".into();
+                }
             }
             return;
         }
@@ -527,18 +752,28 @@ impl App {
             }
             return;
         }
-        if id == "graph-zoom-in" {
-            self.graph.range = (self.graph.range / 1.5).max(1.0);
-            self.persist();
-            return;
-        }
-        if id == "graph-zoom-out" {
-            self.graph.range = (self.graph.range * 1.5).min(1000.0);
+        if id == "graph-zoom-in" || id == "graph-zoom-out" {
+            let range = if self.graph.range.is_finite() && self.graph.range > 0.0 {
+                self.graph.range
+            } else {
+                10.0
+            };
+            self.graph.range = if id == "graph-zoom-in" {
+                (range / 1.5).max(1.0)
+            } else {
+                (range * 1.5).min(1000.0)
+            };
+            self.status = format!(
+                "Graph range -{} to {}.",
+                format_number(self.graph.range),
+                format_number(self.graph.range)
+            );
             self.persist();
             return;
         }
         if id == "graph-clear" {
             self.graph.selected_expr_mut().clear();
+            self.status = format!("Cleared {}.", GraphFunction::label(self.graph.selected));
             self.persist();
             return;
         }
@@ -568,12 +803,20 @@ impl App {
         if let Some(data) = id.strip_prefix("stats-preset:") {
             self.stats_text = data.to_string();
             self.focus_stats = false;
+            self.status = if data.is_empty() {
+                "Dataset cleared.".into()
+            } else {
+                "Dataset preset loaded.".into()
+            };
             return;
         }
         if let Some(rest) = id.strip_prefix("date-step:") {
             // date-step:<a|b>:<y|m|d>:<delta>
             let parts: Vec<&str> = rest.split(':').collect();
-            if parts.len() == 3 {
+            if parts.len() == 3
+                && matches!(parts[0], "a" | "b")
+                && matches!(parts[1], "y" | "m" | "d")
+            {
                 if let Ok(delta) = parts[2].parse::<i64>() {
                     let date = if parts[0] == "a" {
                         &mut self.date_a
@@ -587,14 +830,14 @@ impl App {
         }
         if let Some(n) = id.strip_prefix("add-days:") {
             if let Ok(delta) = n.parse::<i64>() {
-                self.add_days = (self.add_days + delta).clamp(-36500, 36500);
+                self.add_days = self.add_days.saturating_add(delta).clamp(-36500, 36500);
             }
             return;
         }
         if let Some(rest) = id.strip_prefix("loan-step:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() == 2 {
-                if let Ok(delta) = parts[1].parse::<f64>() {
+                if let Some(delta) = parts[1].parse::<f64>().ok().filter(|d| d.is_finite()) {
                     match parts[0] {
                         "principal" => {
                             self.loan_principal =
@@ -602,8 +845,9 @@ impl App {
                         }
                         "rate" => self.loan_rate = (self.loan_rate + delta).clamp(0.0, 30.0),
                         "years" => {
-                            self.loan_years =
-                                (self.loan_years as i64 + delta as i64).clamp(1, 50) as u32
+                            self.loan_years = (self.loan_years as i64)
+                                .saturating_add(delta as i64)
+                                .clamp(1, 50) as u32
                         }
                         _ => {}
                     }
@@ -614,7 +858,10 @@ impl App {
         // Units
         if let Some(n) = id.strip_prefix("unit-cat:") {
             if let Ok(i) = n.parse::<usize>() {
-                self.unit_cat = i.min(CATEGORIES.len() - 1);
+                if i >= CATEGORIES.len() {
+                    return;
+                }
+                self.unit_cat = i;
                 let units = CATEGORIES[self.unit_cat].units.len();
                 self.unit_from = self.unit_from.min(units - 1);
                 self.unit_to = (self.unit_from + 1) % units;
@@ -623,14 +870,21 @@ impl App {
             return;
         }
         if let Some(n) = id.strip_prefix("unit-from:") {
-            if let Ok(i) = n.parse() {
-                self.unit_from = i;
+            // Bounds-checked: an out-of-range index from a
+            // hostile/stale activation id must not reach the
+            // draw code's unit indexing.
+            if let Ok(i) = n.parse::<usize>() {
+                if i < CATEGORIES[self.unit_cat].units.len() {
+                    self.unit_from = i;
+                }
             }
             return;
         }
         if let Some(n) = id.strip_prefix("unit-to:") {
-            if let Ok(i) = n.parse() {
-                self.unit_to = i;
+            if let Ok(i) = n.parse::<usize>() {
+                if i < CATEGORIES[self.unit_cat].units.len() {
+                    self.unit_to = i;
+                }
             }
             return;
         }
@@ -667,7 +921,8 @@ impl App {
                 "BIN" => Base::Bin,
                 "OCT" => Base::Oct,
                 "DEC" => Base::Dec,
-                _ => Base::Hex,
+                "HEX" => Base::Hex,
+                _ => return,
             };
             self.prog_entry.clear();
             return;
@@ -676,8 +931,9 @@ impl App {
             self.prog_word = match n {
                 "8" => WordSize::Bits8,
                 "16" => WordSize::Bits16,
+                "32" => WordSize::Bits32,
                 "64" => WordSize::Bits64,
-                _ => WordSize::Bits32,
+                _ => return,
             };
             self.prog_value = self.prog_word.apply(self.prog_value);
             self.prog_entry.clear();
@@ -697,7 +953,8 @@ impl App {
                 "XOR" => BitOp::Xor,
                 "NOT" => BitOp::Not,
                 "<<" => BitOp::Shl,
-                _ => BitOp::Shr,
+                ">>" => BitOp::Shr,
+                _ => return,
             };
             self.prog_op(op);
             return;
@@ -732,6 +989,11 @@ impl App {
 
     fn press_named(&mut self, name: &str) {
         if matches!(name, "mc" | "mr") && self.calc.memory().is_none() {
+            self.status = "Memory is empty.".into();
+            return;
+        }
+        if name == "eq" {
+            self.evaluate();
             return;
         }
         if let Some(fname) = name.strip_prefix("mfn-") {
@@ -818,13 +1080,31 @@ impl App {
             _ => return,
         };
         self.calc.press(key);
-        if matches!(name, "eq" | "mc" | "madd" | "msub" | "ms" | "angle") {
-            self.persist();
-        }
         if let Some(err) = self.calc.error() {
             self.status = err.to_string();
-        } else if name == "angle" {
-            self.status = format!("Angle mode {}.", self.calc.angle.label());
+        } else {
+            match name {
+                "angle" => {
+                    self.status = format!("Angle mode {}.", self.calc.angle.label());
+                }
+                "mc" => self.status = "Memory cleared.".into(),
+                "mr" => {
+                    if let Some(m) = self.calc.memory() {
+                        self.status = format!("Memory recalled: {}.", format_number(m));
+                    }
+                }
+                "ms" | "madd" | "msub" => {
+                    if let Some(m) = self.calc.memory() {
+                        self.status = format!("Memory = {}.", format_number(m));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Persist last so a save failure overwrites the
+        // success line instead of being hidden behind it.
+        if matches!(name, "mc" | "madd" | "msub" | "ms" | "angle") {
+            self.persist();
         }
     }
 
@@ -832,16 +1112,22 @@ impl App {
         if self.unit_value == "0" && c.is_ascii_digit() {
             self.unit_value = c.to_string();
         } else if c == '.' {
-            if !self.unit_value.contains('.') {
+            if !self.unit_value.contains('.')
+                && !self.unit_value.contains(['e', 'E'])
+                && self.unit_value.len() < MAX_UNIT_CHARS
+            {
                 self.unit_value.push('.');
             }
-        } else if c.is_ascii_digit() && self.unit_value.len() < 18 {
+        } else if c.is_ascii_digit() && self.unit_value.len() < MAX_UNIT_CHARS {
             self.unit_value.push(c);
         }
     }
 
     fn unit_result(&self) -> Option<f64> {
         let value: f64 = self.unit_value.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
         convert(
             &CATEGORIES[self.unit_cat],
             value,
@@ -1461,10 +1747,11 @@ fn draw_units_tab(
         13.0,
         pal.muted,
     );
-    let result = app
-        .unit_result()
-        .map(format_number)
-        .unwrap_or_else(|| "—".into());
+    let result = match app.unit_result() {
+        Some(v) if v.is_finite() => format_number(v),
+        Some(_) => "Out of range".into(),
+        None => "—".into(),
+    };
     let mut size = 34.0;
     while size > 18.0 && text.width(&result, size) > w - 160.0 {
         size -= 2.0;
@@ -1501,9 +1788,12 @@ fn draw_units_tab(
     // Category column.
     let cat_w = 150.0;
     chrome::heading(text, p, "Category", x, cy + 14.0, pal);
+    // Shrink rows so every category stays visible and clickable
+    // as the list grows, instead of clipping the tail.
+    let row_h = ((list_h - 24.0) / CATEGORIES.len() as f32).min(36.0);
     for (i, c) in CATEGORIES.iter().enumerate() {
-        let r = Rect::new(x, cy + 24.0 + i as f32 * 36.0, cat_w, 32.0);
-        if cy + 24.0 + i as f32 * 36.0 + 32.0 > y + h {
+        let r = Rect::new(x, cy + 24.0 + i as f32 * row_h, cat_w, row_h - 4.0);
+        if cy + 24.0 + i as f32 * row_h + row_h - 4.0 > y + h {
             break;
         }
         let style = if i == app.unit_cat {
@@ -1890,11 +2180,9 @@ fn draw_prog_tab(
         }
     }
     let signed = app.prog_word.signed(app.prog_value);
-    let note = format!(
-        "Signed {} value: {}",
-        app.prog_word.label(),
-        format_number(signed as f64)
-    );
+    // Exact integer text: an f64 cast would round 64-bit
+    // values beyond 2^53 and display a different number.
+    let note = format!("Signed {} value: {}", app.prog_word.label(), signed);
     text.draw(
         p,
         &note,
@@ -1910,7 +2198,11 @@ fn step_date(date: Date, part: &str, delta: i64) -> Date {
     match part {
         "d" => date.add_days(delta),
         "m" => {
-            let total = date.year * 12 + (date.month as i64 - 1) + delta;
+            let total = date
+                .year
+                .saturating_mul(12)
+                .saturating_add(date.month as i64 - 1)
+                .saturating_add(delta);
             let year = total.div_euclid(12);
             let month = total.rem_euclid(12) as u32 + 1;
             let day = date
@@ -1919,7 +2211,7 @@ fn step_date(date: Date, part: &str, delta: i64) -> Date {
             Date::new(year, month, day).unwrap_or(date)
         }
         _ => {
-            let year = date.year + delta;
+            let year = date.year.saturating_add(delta);
             let day = date
                 .day
                 .min(crabby_calculator::analysis::days_in_month(year, date.month));
@@ -1992,7 +2284,12 @@ fn draw_graph_tab(
     pal: &Pal,
     glass: bool,
 ) {
-    let sel = app.graph.selected;
+    // Defensive: a stale/hostile selected index must not
+    // panic the draw (graph state normally maintains this).
+    let sel = app
+        .graph
+        .selected
+        .min(app.graph.functions.len().saturating_sub(1));
     let sel_color = graph_color(app, pal, sel);
     // Expression field for the selected slot: yN = <expr in x>
     let field = Rect::new(x, y, w - 196.0, 46.0);
@@ -2733,6 +3030,48 @@ fn draw_date_stats_tab(
                     }
                 }),
                 (
+                    "P10 / P90 / P99",
+                    format!(
+                        "{} / {} / {}",
+                        percentile(&values, 10.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        percentile(&values, 90.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        percentile(&values, 99.0)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
+                    "Trimmed mean (10%) / MAD",
+                    format!(
+                        "{} / {}",
+                        trimmed_mean(&values, 0.1)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into()),
+                        median_absolute_deviation(&values)
+                            .map(format_number)
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
+                    "Std error / Spearman vs index",
+                    format!(
+                        "{} / {}",
+                        standard_error_mean(&values)
+                            .map(|v| format_number((v * 1000.0).round() / 1000.0))
+                            .unwrap_or_else(|| "n/a".into()),
+                        spearman_correlation(
+                            &(0..values.len()).map(|i| i as f64).collect::<Vec<_>>(),
+                            &values
+                        )
+                        .map(|v| format_number((v * 1000.0).round() / 1000.0))
+                        .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
+                (
                     "Max percentile / z",
                     format!(
                         "{} / {}",
@@ -2748,7 +3087,7 @@ fn draw_date_stats_tab(
             for (label, value) in rows {
                 text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
                 text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
-                sy += 25.0;
+                sy += 22.0;
                 p.line(
                     Point::new(rx + 18.0, sy - 6.0),
                     Point::new(rx + col_w - 18.0, sy - 6.0),
@@ -2890,6 +3229,10 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
@@ -2898,22 +3241,28 @@ fn parse_args() -> Result<Args, String> {
         tab: None,
         store: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args;
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
+        let value = |it: &mut I, name: &str| -> Result<String, String> {
+            match inline.clone() {
+                Some(v) if !v.is_empty() => Ok(v),
+                Some(_) => Err(format!("{name} needs a non-empty value")),
+                None => match it.next() {
+                    // A following flag is not a value: silently
+                    // treating "--demo" as a store path would
+                    // write history to a file named --demo.
+                    Some(v) if !v.starts_with("--") && !v.is_empty() => Ok(v),
+                    _ => Err(format!("{name} needs a value")),
+                },
+            }
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" if inline.is_none() => a.help = true,
+            "--demo" if inline.is_none() => a.demo = true,
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
@@ -3036,6 +3385,22 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.prog_entry.clear();
             app.status = "Programmer mode: hex value with clickable bit grid.".into();
         }
+        "frequency-units" => {
+            app.tab = 2;
+            if let Some(i) = CATEGORIES.iter().position(|c| c.name == "Frequency") {
+                app.unit_cat = i;
+                app.unit_from = 3; // GHz
+                app.unit_to = 2; // MHz
+                app.unit_value = "2.4".into();
+                app.status = "Frequency conversion.".into();
+            }
+        }
+        "stats-depth" => {
+            app.tab = 5;
+            app.stats_text = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100".into();
+            app.status =
+                "Statistics: percentiles, trimmed mean, MAD, standard error, Spearman.".into();
+        }
         _ => return false,
     }
     true
@@ -3054,25 +3419,29 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_CALCULATOR_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
+    let kind = args.theme.unwrap_or_else(|| {
+        match std::env::var("CRABBY_CALCULATOR_THEME") {
+            Ok(v) if !v.is_empty() => chrome::theme_from_str(&v).unwrap_or_else(|| {
+                eprintln!("crabby-calculator: ignoring unknown CRABBY_CALCULATOR_THEME {v:?} (light|dark|glass)");
+                ThemeKind::Light
+            }),
+            _ => ThemeKind::Light,
+        }
+    });
     let render = args
         .render
         .clone()
-        .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok());
+        .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok())
+        .filter(|v| !v.is_empty());
     let demo = args.demo || render.is_some();
     let store = if demo {
         None
     } else {
-        args.store
-            .clone()
-            .or_else(|| std::env::var_os("CRABBY_CALCULATOR_STORE").map(PathBuf::from))
+        args.store.clone().or_else(|| {
+            std::env::var_os("CRABBY_CALCULATOR_STORE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
     };
     let mut app = App::with_store(kind, demo, store);
     if let Some(tab) = args.tab {
@@ -3101,10 +3470,16 @@ fn main() {
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
             if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("crabby-calculator: cannot create {}: {e}", parent.display());
+                    std::process::exit(1);
+                }
             }
         }
-        std::fs::write(&path, png).expect("write screenshot png");
+        if let Err(e) = std::fs::write(&path, png) {
+            eprintln!("crabby-calculator: cannot write {path}: {e}");
+            std::process::exit(1);
+        }
         println!("rendered {path} ({w}x{h})");
         return;
     }
@@ -3163,50 +3538,13 @@ fn main() {
                     // as a key event; do not also type it.
                 } else {
                     app.clear_kb_focus();
-                    for c in s.chars() {
-                        match app.tab {
-                            2 => {
-                                if c.is_ascii_digit() || c == '.' {
-                                    app.unit_type(c);
-                                }
-                            }
-                            3 => {
-                                if let Some(d) = c.to_digit(16) {
-                                    app.prog_digit(d);
-                                }
-                            }
-                            4 => {
-                                if !c.is_control() && app.graph.selected_expr().len() < 120 {
-                                    app.graph.selected_expr_mut().push(c);
-                                    app.persist();
-                                }
-                            }
-                            5 => {
-                                if app.focus_stats
-                                    && (c.is_ascii_digit()
-                                        || matches!(c, '.' | ',' | ';' | '-' | ' '))
-                                    && app.stats_text.len() < 400
-                                {
-                                    app.stats_text.push(c);
-                                }
-                            }
-                            _ => {
-                                app.calc.type_char(c);
-                            }
-                        }
-                    }
+                    app.type_text(&s);
                     dirty = true;
                 }
             }
             Some(Event::PasteText(s)) => {
                 app.clear_kb_focus();
-                let cleaned = crabby_calculator::calc::sanitize(&s);
-                if !cleaned.is_empty() {
-                    app.calc.set_expression(&cleaned);
-                    app.status = "Pasted expression from the clipboard.".into();
-                } else {
-                    app.status = "Clipboard does not hold a usable expression.".into();
-                }
+                app.set_expression_input(&s, "Pasted");
                 dirty = true;
             }
             Some(Event::Key {
@@ -3240,10 +3578,7 @@ fn main() {
                             );
                         }
                         2 | 5 => {}
-                        _ => {
-                            app.calc.press(Key::Equals);
-                            app.persist();
-                        }
+                        _ => app.evaluate(),
                     },
                     PKey::Escape => match app.tab {
                         2 => app.unit_value = "0".into(),
@@ -3777,5 +4112,158 @@ mod gui_wiring_tests {
         assert_eq!(app.tab, tab);
         assert_eq!(app.status, status);
         assert_eq!(app.calc.expression(), expr);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(ThemeKind::Light, false)
+    }
+
+    #[test]
+    fn expression_ingress_refuses_over_cap_and_announces_drops() {
+        let mut app = app();
+        app.tab = 2;
+        app.calc.set_expression("6*7");
+        app.set_expression_input(&"1+".repeat(300), "Pasted");
+        assert_eq!(
+            app.calc.expression(),
+            "6*7",
+            "over-cap keeps old expression"
+        );
+        assert!(app.status.contains("refused"), "{}", app.status);
+        app.set_expression_input("2\u{00d7}3", "Pasted");
+        assert_eq!(app.tab, 1, "paste shows the expression tab");
+        assert!(
+            app.status.contains("unsupported characters"),
+            "{}",
+            app.status
+        );
+        app.set_expression_input("   ", "Pasted");
+        assert!(app.status.contains("refused"), "{}", app.status);
+    }
+
+    #[test]
+    fn field_ingress_never_mangles_exponents_or_truncates() {
+        let mut app = app();
+        app.set_unit_text("1e3");
+        assert_eq!(app.unit_value, "1e3");
+        assert_eq!(app.unit_value.parse::<f64>().unwrap(), 1000.0);
+        app.set_unit_text("1.2.3");
+        assert_eq!(app.unit_value, "1e3", "invalid keeps old value");
+        assert!(app.status.contains("not a finite number"), "{}", app.status);
+        app.set_unit_text("inf");
+        assert_eq!(app.unit_value, "1e3");
+        app.set_stats_text("1e3, 2");
+        assert_eq!(app.stats_text, "1e3, 2");
+        app.set_stats_text("1, two");
+        assert_eq!(app.stats_text, "1e3, 2", "letters refused, not stripped");
+        app.set_stats_text(&"1,".repeat(300));
+        assert_eq!(app.stats_text, "1e3, 2", "over-cap refused whole");
+        app.set_graph_text(&"x+".repeat(100));
+        assert!(app.status.contains("limit"), "{}", app.status);
+        app.set_graph_text("x\u{7}+1");
+        assert!(app.status.contains("control"), "{}", app.status);
+    }
+
+    #[test]
+    fn hostile_activation_ids_are_refused_not_clamped_or_panicking() {
+        let mut app = app();
+        app.tab = 2;
+        app.activate("unit-from:9999");
+        app.activate("unit-to:9999");
+        app.activate("unit-cat:9999");
+        assert!(app.unit_from < CATEGORIES[app.unit_cat].units.len());
+        assert!(app.unit_to < CATEGORIES[app.unit_cat].units.len());
+        app.activate("tab:9999");
+        assert_eq!(app.tab, 2);
+        let before = app.prog_value;
+        app.activate("prog-op:BOGUS");
+        assert_eq!(app.prog_value, before);
+        assert!(app.prog_pending.is_none());
+        app.activate("prog-base:BOGUS");
+        app.activate("add-days:9223372036854775807");
+        assert_eq!(app.add_days, 36500);
+        app.activate("loan-step:rate:NaN");
+        assert!(app.loan_rate.is_finite());
+        app.activate("date-step:x:q:5");
+        // Drawing every tab after hostile ids must not panic.
+        let text = Text::load();
+        for tab in 0..6 {
+            app.tab = tab;
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        }
+    }
+
+    #[test]
+    fn status_reflects_evaluate_copy_and_memory_outcomes() {
+        let mut app = app();
+        app.calc.set_expression("1/0");
+        app.evaluate();
+        assert!(app.status.contains("divide by zero"), "{}", app.status);
+        app.activate("copy-result");
+        assert!(app.pending_copy.is_none());
+        assert!(app.status.contains("Nothing to copy"), "{}", app.status);
+        app.calc.set_expression("6*7");
+        app.evaluate();
+        assert_eq!(app.status, "= 42");
+        app.press_named("mr");
+        assert_eq!(app.status, "Memory is empty.");
+        app.press_named("ms");
+        assert!(app.status.contains("Memory = 42"), "{}", app.status);
+    }
+
+    #[test]
+    fn corrupt_existing_store_disables_saving_instead_of_clobbering() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-calc-main-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("calc.store");
+        std::fs::write(&path, "not a store\n").unwrap();
+        let mut app = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        assert!(app.store_path.is_none(), "saving off after load failure");
+        assert!(app.status.contains("not overwritten"), "{}", app.status);
+        app.calc.set_expression("6*7");
+        app.evaluate();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a store\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn args_reject_flag_values_and_boolean_inline_values() {
+        let parse = |v: Vec<&str>| parse_args_from(v.into_iter().map(str::to_string));
+        assert!(parse(vec!["--store", "--demo"]).is_err());
+        assert!(parse(vec!["--demo=false"]).is_err());
+        assert!(parse(vec!["--render="]).is_err());
+        assert!(parse(vec!["--theme"]).is_err());
+        let ok = parse(vec!["--store=/tmp/x.store", "--tab", "units"]).unwrap();
+        assert_eq!(ok.tab, Some(2));
+        assert_eq!(
+            ok.store.as_deref(),
+            Some(std::path::Path::new("/tmp/x.store"))
+        );
+    }
+
+    #[test]
+    fn typed_text_caps_and_exponent_dataset() {
+        let mut app = app();
+        app.tab = 5;
+        app.focus_stats = true;
+        app.stats_text.clear();
+        app.type_text("1e3,2");
+        assert_eq!(app.stats_text, "1e3,2");
+        app.tab = 4;
+        app.graph.set_selected_expr(&"x".repeat(MAX_GRAPH_CHARS));
+        app.type_text("y");
+        assert_eq!(app.graph.selected_expr().chars().count(), MAX_GRAPH_CHARS);
+        assert!(app.status.contains("limit"), "{}", app.status);
+        app.tab = 2;
+        app.unit_value = "5".into();
+        app.type_text("-");
+        assert_eq!(app.unit_value, "-5");
     }
 }

@@ -29,12 +29,17 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - `+ PowerShell` / `+ bash` buttons, `+` for the default profile
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
   Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
+  (tab model caps at 64 tabs — each is a live PTY — and sanitizes
+  OSC titles for display; see `src/tabs.rs`)
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
-- Ctrl+Shift+F find in scrollback + live screen: smart-case
-  (lowercase query = case-insensitive), all matches highlighted,
-  current match in Crabby orange, Enter/Shift+Enter/F3 step with
-  wrap, `n of m` count, Esc closes; matches refresh as output
-  streams without yanking the view
+- Ctrl+Shift+F find in scrollback + live screen: smart-case by
+  default (lowercase query = case-insensitive), Aa toggle /
+  Alt+C cycles smart → match case → ignore case, W toggle /
+  Alt+W matches whole words only (underscore/digits count as
+  word characters), all matches highlighted, current match in
+  Crabby orange, Enter/Shift+Enter/F3 step with wrap, `n of m`
+  count, Esc closes; matches refresh as output streams without
+  yanking the view. No regex find.
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal)
 - **Selection + clipboard** (`src/selection.rs`): drag to select
@@ -44,8 +49,14 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   tabular output; short lines extract as empty rows so the
   rectangle's line count and alignment survive, and the status
   bar reports the block's lines × columns on release and on
-  copy. Double-click selects a word/path/flag, Ctrl+Shift+C
-  copies to the OS clipboard, Ctrl+Shift+V pastes.
+  copy. Double-click selects a word/path/flag (POSIX and
+  Windows paths, `user@host:path`, `--flag=value`, `$HOME/bin`;
+  trailing sentence `.`/`:` trimmed), Ctrl+Shift+C copies to
+  the OS clipboard, Ctrl+Shift+V pastes. Copy extraction is
+  bounded (lines/columns/bytes caps far above grid size) so
+  hostile coordinates cannot allocate without limit, and a
+  paste warning fires for any newline that would submit a
+  non-blank line, including a single trailing one.
   **Bracketed paste** (DECSET/DECRST 2004, tracked per pane by
   the VT grid): when the foreground program enabled it, the
   paste is wrapped in `ESC[200~` … `ESC[201~` so it is inserted
@@ -65,10 +76,19 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt,
   clamped); grid, panes and selection follow. The size is
   persisted in the session file (saved on zoom and on close)
-  and restored on start.
-- **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
-  e-mail addresses and file paths with `:line:col` (compiler
-  errors, Windows drive paths) are underlined in the pane; the
+  and restored on start. The **Settings** button in the tab
+  bar (or Ctrl+,) opens a settings panel with the current
+  size and −/+/Reset controls (Esc closes; +/−/0 work while
+  it is open) — the same clamp/persist/geometry path as the
+  keyboard zoom, with accessible names/roles. Font size is
+  the panel's only setting; it says so and shows the
+  persistence state honestly.
+- **Link detection** (`src/links.rs`): URLs (incl. bare `www.`,
+  bracketed IPv6 hosts, bare `host:port/path` dev servers,
+  Markdown-embedded links and scp-like git remotes), e-mail
+  addresses (incl. `mailto:`) and file paths with `:line:col`
+  or MSVC `(line,col)` (compiler errors, Windows drive, UNC
+  and relative backslash paths) are underlined in the pane; the
   status bar counts visible links. OSC 8 explicit hyperlinks are
   parsed, and only http/https/mailto/file URIs are considered
   openable. Single-line links only (wrapped URLs are not joined).
@@ -99,10 +119,15 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - **Split panes** (two panes max, honest scope): `Split right` /
   `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
   pane is its own PTY session in the active tab's profile. Click a
-  pane or Alt+arrows to focus (unfocused pane dims, cursor only in
-  the focused pane), drag the divider to resize (20–80% clamp),
-  wheel scrolls the pane under the cursor, × in the pane header or
-  Ctrl+Shift+X closes the pane. Layout model: `src/panes.rs`.
+  pane or Alt+arrows to focus — arrows move only along the split
+  axis and never wrap past the edge pane (unfocused pane dims,
+  cursor only in the focused pane), drag the divider to resize
+  (20–80% clamp; a corrupt/non-finite stored ratio sanitises to an
+  even split), wheel scrolls the pane under the cursor, × in the
+  pane header or Ctrl+Shift+X closes the pane. Layout model:
+  `src/panes.rs` (directional focus, swap-sides mirroring). Tab
+  model (`src/tabs.rs`): move/insert keep activation on the same
+  tab; close-others/close-to-right return removed tabs in order.
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
@@ -196,8 +221,8 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: settings UI (font zoom is keyboard-only, though
-  now persisted), packaging/installer entry. Block selection
+- Not yet: packaging/installer entry; settings beyond font
+  size (the panel deliberately has no inert controls). Block selection
   is standalone-terminal only; the embedded CrabbyFiles pane
   still selects linearly. Selection uses absolute line
   coordinates and re-anchors when scrollback trims at its
@@ -213,11 +238,16 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 explicit permissions, confirmation, audit; library only, no
 MCP/network transport). Default grant is read-only tab
 metadata. Screen text/titles/cwd need the separate
-`can_read_output` grant (audited, counts only in the audit).
-Opening a shell tab or running a program needs the separate
-`can_execute` grant plus explicit confirmation on every
-call; `run_argv` spawns one program directly with an argv
-array — there is no shell-string or keystroke-input verb,
-and shells/interpreters/exec-wrappers are refused as the
-program. See `actions()` for the full catalog, including
-honestly unavailable verbs.
+`can_read_output` grant on top of `can_read` (audited, counts
+only in the audit; control characters are stripped from
+returned titles/cwd/screen text). Opening a shell tab or
+running a program needs the separate `can_execute` grant
+plus explicit confirmation on every call, and spawning
+refuses past 64 tabs; `run_argv` spawns one program directly
+with an argv array (on Unix a bare name is pinned to the
+executable PATH entry checked) — there is no shell-string or
+keystroke-input verb, and shells/interpreters/exec-wrappers
+(including `.com`/script-extension and versioned spellings)
+are refused as the program. The audit trail is bounded at
+1024 entries with a dropped count. See `actions()` for the
+full catalog, including honestly unavailable verbs.
