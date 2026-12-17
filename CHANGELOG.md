@@ -7,6 +7,15 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Text Editor screenshot states, issue #11, PR #59)
+- **Text Editor**: `editor-{replace,markdown,close-confirm}-
+  {light,dark,glass}.png` (case/whole-word replace ready with
+  first match selected, Markdown README tab with heading
+  outline, dirty-tab close-confirmation armed), deliberately
+  distinct from the find/snippet/open set. New tested
+  `CRABBY_EDIT_RENDER_STATE` hook drives the same fields/
+  actions as the window; unknown names inert.
+
 ### Integrated (worker PRs #49-58, chief integration, 2026-12-17)
 - **Chief integration**: PR #49 Calendar a11y, #50 Archive
   a11y, #51 Backup a11y (issue #9), #52 H.264 stage-1+2
