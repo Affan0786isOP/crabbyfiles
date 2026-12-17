@@ -6,7 +6,10 @@
 //!
 //! Linux reads `/proc` directly. Other platforms compile with an empty
 //! sampler for now (honest placeholder, see `sample_system`); kill uses
-//! `taskkill` on Windows and `kill(1)` elsewhere.
+//! `taskkill` on Windows and `kill(1)` on Unix. Suspend/resume and
+//! set-priority work on both: SIGSTOP/SIGCONT + `renice` on Unix,
+//! `NtSuspendProcess`/`NtResumeProcess` + `SetPriorityClass` on
+//! Windows via the platform layer (`platform::process_control`).
 
 pub mod agent;
 pub mod resource;
@@ -42,6 +45,12 @@ pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     PriorityChange, ProcessSummary, SystemSummary,
 };
+
+/// Windows priority class (platform layer). Re-exported so the UI
+/// and agent can name classes without depending on the platform
+/// crate's module layout; on Unix it is only the display mapping
+/// behind [`priority_label`]/[`PriorityClass::for_nice`].
+pub use platform::process_control::PriorityClass;
 
 use std::collections::HashMap;
 
@@ -657,10 +666,10 @@ pub fn priority_label(nice: i32) -> &'static str {
 pub enum KillSignal {
     Term,
     Kill,
-    /// SIGSTOP: suspend (unix only; Windows has no equivalent
-    /// in this app and refuses honestly).
+    /// Suspend: SIGSTOP on Unix, `NtSuspendProcess` on Windows.
     Stop,
-    /// SIGCONT: resume a suspended process (unix only).
+    /// Resume a suspended process: SIGCONT on Unix,
+    /// `NtResumeProcess` on Windows.
     Cont,
 }
 
@@ -671,6 +680,17 @@ impl KillSignal {
             KillSignal::Kill => "SIGKILL",
             KillSignal::Stop => "SIGSTOP",
             KillSignal::Cont => "SIGCONT",
+        }
+    }
+
+    /// What this signal is called on the running platform, for
+    /// status/audit text that must not claim SIGSTOP on Windows
+    /// (where suspend is `NtSuspendProcess`) or vice versa.
+    pub fn platform_label(self) -> &'static str {
+        match self {
+            KillSignal::Stop if cfg!(windows) => "NtSuspendProcess",
+            KillSignal::Cont if cfg!(windows) => "NtResumeProcess",
+            _ => self.label(),
         }
     }
 }
@@ -689,12 +709,26 @@ pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
 
 pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     kill_guard(pid, std::process::id())?;
+    // Suspend/resume on Windows goes through the platform layer
+    // (NtSuspendProcess/NtResumeProcess); taskkill has no such verb.
     #[cfg(windows)]
     if matches!(signal, KillSignal::Stop | KillSignal::Cont) {
-        return Err(format!(
-            "{} is not available on Windows in this app (no suspend/resume machinery)",
-            signal.label()
-        ));
+        let result = if signal == KillSignal::Stop {
+            platform::process_control::suspend_process(pid)
+        } else {
+            platform::process_control::resume_process(pid)
+        };
+        return result.map(|()| {
+            format!(
+                "{} pid {pid} ({})",
+                if signal == KillSignal::Stop {
+                    "Suspended"
+                } else {
+                    "Resumed"
+                },
+                signal.platform_label()
+            )
+        });
     }
     #[cfg(windows)]
     let out = {
@@ -705,7 +739,7 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
         }
         cmd.output()
     };
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     let out = std::process::Command::new("kill")
         .arg(match signal {
             KillSignal::Term => "-TERM",
@@ -715,8 +749,14 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
         })
         .arg(pid.to_string())
         .output();
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = signal;
+        return Err("signalling processes is not available on this platform in this app".into());
+    }
+    #[cfg(any(windows, unix))]
     match out {
-        Ok(o) if o.status.success() => Ok(format!("Sent {} to pid {pid}", signal.label())),
+        Ok(o) if o.status.success() => Ok(format!("Sent {} to pid {pid}", signal.platform_label())),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
@@ -729,9 +769,13 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     }
 }
 
-/// Current nice value of `pid` from `/proc/<pid>/stat` field 19
-/// (Linux). `None` elsewhere or when unreadable — reported as
-/// unknown, never guessed.
+/// Current nice value of `pid`. Linux: `/proc/<pid>/stat` field
+/// 19. Windows: the representative nice of the process's
+/// priority class (see [`PriorityClass::representative_nice`]) —
+/// an approximation so the nice-based agent API and its undo can
+/// round-trip the class, not a value Windows itself tracks.
+/// `None` elsewhere or when unreadable — reported as unknown,
+/// never guessed.
 pub fn process_nice(pid: u32) -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
@@ -742,19 +786,51 @@ pub fn process_nice(pid: u32) -> Option<i32> {
         let rest = stat.rsplit_once(')')?.1;
         rest.split_whitespace().nth(16)?.parse().ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        platform::process_control::priority_class(pid).map(|class| class.representative_nice())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
     }
 }
 
-/// Set one process's nice value via `renice` (same external-tool
-/// pattern as [`kill_process`]'s `kill`). The OS enforces
-/// ownership and privilege: lowering the nice value (raising
-/// priority) of another user's process, or below the caller's
-/// own limit, fails honestly. Windows has no equivalent in
-/// this app and refuses.
+/// Current Windows priority class of `pid`. `None` off Windows
+/// (Unix has nice values, not classes) or when unreadable.
+pub fn process_priority_class(pid: u32) -> Option<PriorityClass> {
+    #[cfg(windows)]
+    {
+        platform::process_control::priority_class(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Human priority description for the footer/detail line:
+/// `"Normal class"` on Windows, `"Normal (nice 0)"` where a real
+/// nice value is readable, `None` when neither is available.
+pub fn process_priority_label(pid: u32) -> Option<String> {
+    if let Some(class) = process_priority_class(pid) {
+        return Some(format!("{} class", class.label()));
+    }
+    process_nice(pid).map(|nice| format!("{} (nice {nice})", priority_label(nice)))
+}
+
+/// Set one process's priority from a nice value (-20..=19).
+/// Unix: `renice` (same external-tool pattern as
+/// [`kill_process`]'s `kill`). Windows: the nice value maps to
+/// a priority class ([`PriorityClass::for_nice`]) set via
+/// `SetPriorityClass` in the platform layer, and the message
+/// names the class actually read back — several nice values
+/// share a class, and Realtime may be refused or downgraded
+/// without privilege, so the requested nice is never reported
+/// as if Windows stored it. The OS enforces ownership and
+/// privilege on both paths; failures are reported honestly.
 pub fn set_priority(pid: u32, nice: i32) -> Result<String, String> {
     kill_guard(pid, std::process::id())?;
     if !(-20..=19).contains(&nice) {
@@ -762,10 +838,25 @@ pub fn set_priority(pid: u32, nice: i32) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        let _ = nice;
-        Err("set_priority is not available on Windows in this app (no priority machinery)".into())
+        let class = PriorityClass::for_nice(nice);
+        let actual = platform::process_control::set_priority_class(pid, class)?;
+        if actual == class {
+            Ok(format!(
+                "Set pid {pid} priority class to {} (nice {nice})",
+                actual.label()
+            ))
+        } else {
+            // SetPriorityClass reported success but the class in
+            // effect differs (e.g. Realtime without privilege).
+            // Say so instead of claiming the request landed.
+            Err(format!(
+                "pid {pid} priority class is {} after requesting {}                  (nice {nice}); Windows did not grant the requested class (privilege?)",
+                actual.label(),
+                class.label()
+            ))
+        }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
         let out = std::process::Command::new("renice")
             .arg("-n")
@@ -785,6 +876,117 @@ pub fn set_priority(pid: u32, nice: i32) -> Result<String, String> {
             }
             Err(e) => Err(format!("Could not run renice for pid {pid}: {e}")),
         }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = nice;
+        Err("set_priority is not available on this platform in this app".into())
+    }
+}
+
+/// What one Priority +/- step would move `pid` to, as
+/// `(current, target)` descriptions for the confirmation prompt.
+/// `Err` carries the user-facing reason no step is possible
+/// (priority unreadable, already at the limit, unsupported
+/// platform) so the UI never arms a confirmation it cannot
+/// honour. Unix steps the nice value by 5; Windows steps one
+/// priority class and never enters Realtime (see
+/// [`PriorityClass::stepped`]).
+pub fn priority_step_preview(pid: u32, raise: bool) -> Result<(String, String), String> {
+    #[cfg(windows)]
+    {
+        let Some(class) = process_priority_class(pid) else {
+            return Err(format!(
+                "Priority of pid {pid} is unavailable (permission?)."
+            ));
+        };
+        let target = class.stepped(raise);
+        if target == class {
+            return Err(if raise {
+                format!(
+                    "pid {pid} is already at {} class, the highest this stepper offers                      (Realtime is not offered here).",
+                    class.label()
+                )
+            } else {
+                format!("pid {pid} is already at {} class.", class.label())
+            });
+        }
+        Ok((
+            format!("{} class", class.label()),
+            format!("{} class", target.label()),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(current) = process_nice(pid) else {
+            return Err(format!(
+                "Priority of pid {pid} is unavailable on this platform."
+            ));
+        };
+        let delta = if raise { -5 } else { 5 };
+        let target = (current + delta).clamp(-20, 19);
+        if target == current {
+            return Err(format!("pid {pid} is already at nice {current}."));
+        }
+        Ok((
+            format!("{} (nice {current})", priority_label(current)),
+            format!("{} (nice {target})", priority_label(target)),
+        ))
+    }
+}
+
+/// Execute one Priority +/- step (the confirmed half of
+/// [`priority_step_preview`]). Re-reads the current priority, so
+/// a stale preview cannot apply a stale target.
+pub fn step_process_priority(pid: u32, raise: bool) -> Result<String, String> {
+    kill_guard(pid, std::process::id())?;
+    #[cfg(windows)]
+    {
+        let Some(class) = process_priority_class(pid) else {
+            return Err(format!(
+                "Priority of pid {pid} is unavailable (permission?)."
+            ));
+        };
+        let target = class.stepped(raise);
+        if target == class {
+            // Reuse the preview's wording for the at-limit case.
+            return match priority_step_preview(pid, raise) {
+                Err(e) => Err(e),
+                Ok(_) => Err(format!("pid {pid} is already at {} class.", class.label())),
+            };
+        }
+        let actual = platform::process_control::set_priority_class(pid, target)?;
+        if actual == target {
+            Ok(format!(
+                "pid {pid} priority {} class -> {} class.",
+                class.label(),
+                actual.label()
+            ))
+        } else {
+            Err(format!(
+                "pid {pid} priority class is {} after requesting {};                  Windows did not grant the requested class (privilege?)",
+                actual.label(),
+                target.label()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(current) = process_nice(pid) else {
+            return Err(format!(
+                "Priority of pid {pid} is unavailable on this platform."
+            ));
+        };
+        let delta = if raise { -5 } else { 5 };
+        let target = (current + delta).clamp(-20, 19);
+        if target == current {
+            return Err(format!("pid {pid} is already at nice {current}."));
+        }
+        set_priority(pid, target)?;
+        Ok(format!(
+            "pid {pid} priority {} (nice {current} -> {target}).",
+            priority_label(target)
+        ))
     }
 }
 
@@ -935,12 +1137,16 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (env CRABBY_TM_RENDER works too)
+                   (env CRABBY_TM_RENDER works too;
+                   CRABBY_TM_RENDER_STATE=suspend-confirm|priority-confirm
+                   renders the armed confirmation state, arming only)
   --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance or Resource Monitor\n                   (F6 cycles tabs in the window)
   --help           This text
 
 In the window: type to search, click a column to sort, Up/Down to
-select, Delete ends the selected task (asks first), F5 refreshes.
+select, Delete ends the selected task, F5 refreshes. Suspend/Resume,
+Priority +/- and End/Force kill all ask first: click once to arm,
+again on the same button to confirm (Escape disarms).
 CPU % is per-core: 100% is one fully busy core.
 ";
 
@@ -1467,6 +1673,70 @@ mod tests {
             .collect();
         let png = encode_png_argb(&noise, 128, 96);
         assert_eq!(render::decode_image(&png).unwrap().pixels, noise);
+    }
+
+    #[test]
+    fn platform_labels_and_priority_guards() {
+        // Status/audit text must name the machinery actually used.
+        if cfg!(windows) {
+            assert_eq!(KillSignal::Stop.platform_label(), "NtSuspendProcess");
+            assert_eq!(KillSignal::Cont.platform_label(), "NtResumeProcess");
+        } else {
+            assert_eq!(KillSignal::Stop.platform_label(), "SIGSTOP");
+            assert_eq!(KillSignal::Cont.platform_label(), "SIGCONT");
+        }
+        assert_eq!(KillSignal::Term.platform_label(), "SIGTERM");
+        // Guards run before any OS call: self, pid 1, bad nice.
+        let me = std::process::id();
+        assert!(set_priority(me, 0).is_err());
+        assert!(set_priority(1, 0).is_err());
+        assert!(set_priority(4242, 20).is_err());
+        assert!(set_priority(4242, -21).is_err());
+        assert!(step_process_priority(me, true).is_err());
+        assert!(kill_process(me, KillSignal::Stop).is_err());
+        assert!(kill_process(1, KillSignal::Cont).is_err());
+        // Nice <-> class mapping is the platform layer's, re-exported.
+        assert_eq!(PriorityClass::for_nice(0), PriorityClass::Normal);
+        assert_eq!(
+            PriorityClass::for_nice(PriorityClass::High.representative_nice()),
+            PriorityClass::High
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn suspend_resume_and_priority_step_on_real_child() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        // Suspend: state becomes T (stopped) in /proc on Linux.
+        let msg = kill_process(pid, KillSignal::Stop).expect("suspend sleep");
+        assert!(msg.contains("SIGSTOP"), "{msg}");
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next();
+            assert_eq!(state, Some("T"));
+        }
+        let msg = kill_process(pid, KillSignal::Cont).expect("resume sleep");
+        assert!(msg.contains("SIGCONT"), "{msg}");
+        // Priority: preview names current -> target, stepping
+        // down (nice +5) is unprivileged for our own child.
+        #[cfg(target_os = "linux")]
+        {
+            let (current, target) = priority_step_preview(pid, false).expect("preview");
+            assert!(current.contains("nice"), "{current}");
+            assert!(target.contains("nice"), "{target}");
+            assert!(process_priority_label(pid).is_some());
+            let before = process_nice(pid).expect("child nice");
+            let msg = step_process_priority(pid, false).expect("step down");
+            assert!(msg.contains("nice"), "{msg}");
+            assert_eq!(process_nice(pid), Some((before + 5).clamp(-20, 19)));
+        }
+        let _ = kill_process(pid, KillSignal::Kill);
+        let _ = child.wait();
     }
 
     #[test]

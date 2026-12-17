@@ -332,15 +332,19 @@ nothing here claims real-Windows/Mac proof.
    are still owed).
 4. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing.
-5. Task Manager: Windows suspend/resume and set-priority
-   machinery, network/disk I/O counters on unsupported
-   platforms.
+5. Task Manager: network/disk I/O counters on unsupported
+   platforms (Windows suspend/resume via NtSuspendProcess/
+   NtResumeProcess and set-priority via SetPriorityClass landed
+   in the platform layer with confirmation-gated UI; a Windows
+   per-process I/O counters model exists there too, but the
+   Windows process sampler is still empty, so neither counters
+   nor controls have real-Windows verification yet).
 6. Paint: IME composition.
 7. Screenshot thin spots (2026-12-16 counts): Notes 12,
-   Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 25, Paint 18,
-   Explorer properties 10 after this round; gallery 964 PNGs,
-   index recounted.)
+   Clock 12, Clipboard 12 — add surface coverage as those
+   apps deepen. (Task Manager 18 after the Windows-controls
+   confirmation shots; Archive 25, Paint 18, Explorer
+   properties 10; gallery 970 PNGs, index recounted.)
 8. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
     a third-party 7z reader opening Crabby-written archives.
