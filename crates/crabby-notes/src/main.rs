@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crabby_notes::markdown::Block;
@@ -49,9 +49,10 @@ use crabby_notes::{
     audit_attachments, backlinks, broken_links, cooccurring_tags, demo_store, encode_png_argb,
     export_all_markdown_with_attachments, export_note_markdown,
     export_notebook_markdown_with_attachments, import_markdown_dir_with_attachments, link_summary,
-    load_store, now_unix, orphan_notes, outgoing_links, parse_markdown, related_notes,
-    relative_date, rename_note, restore_revision_rewriting_links, rewrite_inbound_links,
-    save_store, slugify, EditorBuffer, Id, Resolution, SearchIndex, Span, Store, View,
+    load_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
+    related_notes, relative_date, rename_note, restore_revision_rewriting_links,
+    rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
+    ChromeKey, EditorBuffer, Id, Locale, Resolution, SearchIndex, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -562,6 +563,10 @@ enum Focus {
     Tag,
     /// Renaming the notebook with this id (Enter/Esc finishes).
     Notebook(Id),
+    /// Typing the import folder path (Library panel picker).
+    ImportPath,
+    /// Typing the sync folder path (Library panel).
+    SyncPath,
 }
 
 /// Inspector panels over the editor (History / Links / Library).
@@ -601,7 +606,7 @@ fn theme_seg_rect(i: usize, w: f32) -> Rect {
 }
 fn new_note_rect(list: Rect) -> Rect {
     // Width scales with the label or "New Note" clips at 150%.
-    let w = 104.0 * text_scale();
+    let w = 132.0 * text_scale(); // widest locale label (fr/de/es)
     Rect::new(
         list.right() - 14.0 - w,
         list.y() + 14.0,
@@ -638,8 +643,24 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
     )
 }
 
+/// Expand a leading `~/` (picker presets and typed paths use
+/// it; without this it resolves as a literal `~` folder beside
+/// the store). Bare `~` and `~/...` only — no `~user`.
+fn expand_home(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" || s.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(s[1..].trim_start_matches('/'));
+        }
+    }
+    path.to_path_buf()
+}
+
 struct App {
     theme: Theme,
+    locale: Locale,
+    import_path: String,
+    sync_path: String,
     store: Store,
     index: SearchIndex,
     view: View,
@@ -697,6 +718,9 @@ impl App {
         let selected = store.list(&View::All).first().map(|n| n.id);
         let mut app = Self {
             theme,
+            locale: Locale::from_env(),
+            import_path: String::new(),
+            sync_path: String::new(),
             store,
             index,
             view: View::All,
@@ -707,7 +731,7 @@ impl App {
             status: if demo {
                 "Demo data — edits are not saved. Use --store PATH for a real notebook.".into()
             } else {
-                "Ready · local-first · sync manifest ready".into()
+                tr_chrome(Locale::from_env(), ChromeKey::Ready).into()
             },
             store_path,
             demo,
@@ -735,6 +759,10 @@ impl App {
         };
         app.sync_buffers();
         app
+    }
+
+    fn tr(&self, key: ChromeKey) -> &'static str {
+        tr_chrome(self.locale, key)
     }
 
     /// Load the selected note into the editing buffers when the
@@ -1077,9 +1105,23 @@ impl App {
             }
             Some("import") => {
                 self.panel = Some(Panel::Library);
+                self.import_path = "~/Documents/notes-export".into();
+                self.focus = Focus::ImportPath;
                 self.status =
-                    "Import reads crabby-notes-import/ beside the store, attachments included."
+                    "Import picker: type any folder path, Enter imports .md + attachments.".into();
+            }
+            Some("sync") => {
+                self.panel = Some(Panel::Library);
+                self.sync_path = "~/Sync/crabby-notes".into();
+                self.focus = Focus::SyncPath;
+                self.status =
+                    "Folder sync: manifest + hash-verified blobs, conflicts keep both copies."
                         .into();
+            }
+            Some("locale-fr") => {
+                self.locale = Locale::Fr;
+                self.panel = Some(Panel::Library);
+                self.status = self.tr(ChromeKey::Ready).into();
             }
             Some("search-filters") => {
                 self.query = "is:pinned has:attachment".into();
@@ -1276,6 +1318,81 @@ impl App {
     }
 
     /// Inspector-panel actions (also used by the GUI tests).
+    /// Folder sync round (Library panel / Enter in sync path).
+    /// Demo data never syncs; a real store is required so the
+    /// sync-state sidecar has somewhere honest to live.
+    fn sync_folder_action(&mut self, now: i64) {
+        let Some(store_path) = self.store_path.clone() else {
+            self.status =
+                "Folder sync needs a real store: start with --store PATH (demo never syncs)."
+                    .into();
+            return;
+        };
+        let base = store_path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picked = self.sync_path.trim();
+        let dir = if picked.is_empty() {
+            base.join("crabby-notes-sync")
+        } else {
+            let p = expand_home(&PathBuf::from(picked));
+            if p.is_absolute() {
+                p
+            } else {
+                base.join(p)
+            }
+        };
+        let device = std::env::var("CRABBY_NOTES_DEVICE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "this-device".into());
+        let mut state = match load_sync_state(&store_path, &device) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("Folder sync refused: {e}");
+                return;
+            }
+        };
+        match sync_with_folder(
+            &mut self.store,
+            &mut state,
+            &dir,
+            now,
+            Some(&base),
+            &crabby_notes::civil_date(now),
+        ) {
+            Ok(report) => {
+                if let Err(e) = save_sync_state(&store_path, &state) {
+                    self.status = format!("Synced but sync-state save failed: {e}");
+                    return;
+                }
+                let msg = format!(
+                    "Folder sync {}: pushed {}, pulled {}, deleted {}, conflicts {}, unchanged {}{}",
+                    dir.display(),
+                    report.pushed,
+                    report.apply.pulled.len(),
+                    report.apply.pull_deleted.len(),
+                    report.apply.conflicts.len(),
+                    report.unchanged,
+                    if report.attachments_missing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " ({} attachment files missing)",
+                            report.attachments_missing.len()
+                        )
+                    }
+                );
+                self.buf_note = None;
+                self.after_change(msg);
+                self.panel = Some(Panel::Library);
+                self.sync_buffers();
+            }
+            Err(e) => self.status = format!("Folder sync failed: {e}"),
+        }
+    }
+
     fn panel_action(&mut self, id: &str) {
         let now = now_unix();
         match id {
@@ -1384,7 +1501,20 @@ impl App {
                     .as_ref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .unwrap_or_else(|| PathBuf::from("."));
-                let dir = base.join("crabby-notes-import");
+                // Picker field wins; empty keeps the historical
+                // crabby-notes-import/ beside-the-store default.
+                // Relative picker paths resolve beside the store.
+                let picked = self.import_path.trim();
+                let dir = if picked.is_empty() {
+                    base.join("crabby-notes-import")
+                } else {
+                    let p = expand_home(&PathBuf::from(picked));
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        base.join(p)
+                    }
+                };
                 if !dir.is_dir() {
                     self.status = format!(
                         "No import folder yet: create {} and put .md files in it, then Import again.",
@@ -1423,6 +1553,15 @@ impl App {
                     }
                 }
             }
+            "import-path" => {
+                self.focus = Focus::ImportPath;
+                self.status = "Type the import folder path, Enter imports, Esc cancels.".into();
+            }
+            "sync-path" => {
+                self.focus = Focus::SyncPath;
+                self.status = "Type the sync folder path, Enter syncs, Esc cancels.".into();
+            }
+            "sync-folder" => self.sync_folder_action(now),
             _ => {
                 if let Some(rest) = id.strip_prefix("rev-") {
                     if let Some((action, n)) = rest.split_once(':') {
@@ -1544,6 +1683,8 @@ impl App {
             "search" => self.focus = Focus::Search,
             "title" => self.focus = Focus::Title,
             "body" => self.focus = Focus::Body,
+            "import-path" => self.focus = Focus::ImportPath,
+            "sync-path" => self.focus = Focus::SyncPath,
             "add-tag" => {
                 if self.focus != Focus::Tag {
                     self.tag_input.clear();
@@ -1608,7 +1749,10 @@ impl App {
             Key::Tab => {
                 // Tab out of a tag / notebook-name entry
                 // confirms it first, like Enter.
-                if matches!(self.focus, Focus::Tag | Focus::Notebook(_)) {
+                if matches!(
+                    self.focus,
+                    Focus::Tag | Focus::Notebook(_) | Focus::ImportPath | Focus::SyncPath
+                ) {
                     self.confirm_field();
                 }
                 let outcome = self.a11y.handle_key(if modifiers.shift {
@@ -1627,7 +1771,12 @@ impl App {
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End
                 if !matches!(
                     self.focus,
-                    Focus::Title | Focus::Body | Focus::Tag | Focus::Notebook(_)
+                    Focus::Title
+                        | Focus::Body
+                        | Focus::Tag
+                        | Focus::Notebook(_)
+                        | Focus::ImportPath
+                        | Focus::SyncPath
                 ) && !(self.focus == Focus::Search && matches!(key, Key::Up | Key::Down)) =>
             {
                 // Up/Down in search keep moving the note
@@ -1709,6 +1858,14 @@ impl App {
                             self.commit_buffers();
                             self.focus = Focus::Body;
                         }
+                    }
+                    "import-path" => {
+                        self.import_path = text;
+                        self.focus = Focus::ImportPath;
+                    }
+                    "sync-path" => {
+                        self.sync_path = text;
+                        self.focus = Focus::SyncPath;
                     }
                     "add-tag" => {
                         self.tag_input = text
@@ -1850,6 +2007,9 @@ impl App {
                             || id == "export-all"
                             || id == "export-notebook"
                             || id == "import-dir"
+                            || id == "import-path"
+                            || id == "sync-path"
+                            || id == "sync-folder"
                     })
                     .unwrap_or(false);
                 if bg.contains(pt) && !on_panel_control {
@@ -1897,6 +2057,20 @@ impl App {
                     }
                 }
             }
+            Focus::ImportPath => {
+                for ch in s.chars() {
+                    if !ch.is_control() {
+                        self.import_path.push(ch);
+                    }
+                }
+            }
+            Focus::SyncPath => {
+                for ch in s.chars() {
+                    if !ch.is_control() {
+                        self.sync_path.push(ch);
+                    }
+                }
+            }
             Focus::Notebook(id) => {
                 if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
                     // First typed character replaces the placeholder name.
@@ -1938,6 +2112,12 @@ impl App {
             Focus::Tag => {
                 self.tag_input.pop();
             }
+            Focus::ImportPath => {
+                self.import_path.pop();
+            }
+            Focus::SyncPath => {
+                self.sync_path.pop();
+            }
             Focus::Notebook(id) => {
                 if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
                     nb.name.pop();
@@ -1972,6 +2152,14 @@ impl App {
                 }
                 self.tag_input.clear();
                 self.focus = Focus::None;
+            }
+            Focus::ImportPath => {
+                self.focus = Focus::None;
+                self.panel_action("import-dir");
+            }
+            Focus::SyncPath => {
+                self.focus = Focus::None;
+                self.panel_action("sync-folder");
             }
             Focus::Notebook(id) => {
                 let empty = self
@@ -2037,7 +2225,10 @@ fn panel_label(app: &App, id: &str) -> String {
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
         "export-notebook" => "Export notebook live notes as markdown".into(),
-        "import-dir" => "Import markdown notes from crabby-notes-import folder".into(),
+        "import-dir" => "Import markdown notes from the import folder".into(),
+        "import-path" => format!("Import folder path, {}", app.import_path),
+        "sync-path" => format!("Sync folder path, {}", app.sync_path),
+        "sync-folder" => "Sync with folder".into(),
         _ => {
             if let Some(rest) = id.strip_prefix("rev-") {
                 if let Some((action, n)) = rest.split_once(':') {
@@ -2294,7 +2485,11 @@ fn register_hits(app: &mut App, w: f32, h: f32) {
                 continue;
             }
             let label = panel_label(app, &id);
-            app.hits.push_semantic(rect, id, HitMeta::button(label));
+            let mut meta = HitMeta::button(label);
+            if id == "import-path" || id == "sync-path" {
+                meta = meta.role(ui::Role::TextField);
+            }
+            app.hits.push_semantic(rect, id, meta);
         }
     }
 }
@@ -2536,12 +2731,18 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     let x = l.sidebar.x() + 20.0;
     let mut y = l.sidebar.y() + 16.0;
 
-    section_label(text, p, x, y + 10.0, "LIBRARY");
+    section_label(
+        text,
+        p,
+        x,
+        y + 10.0,
+        &app.tr(ChromeKey::Library).to_uppercase(),
+    );
     y += 22.0;
     let rows: [(View, &str, Icon); 3] = [
-        (View::All, "All Notes", Icon::Note),
-        (View::Pinned, "Pinned", Icon::Pin),
-        (View::Unfiled, "Unfiled", Icon::Book),
+        (View::All, app.tr(ChromeKey::AllNotes), Icon::Note),
+        (View::Pinned, app.tr(ChromeKey::Pinned), Icon::Pin),
+        (View::Unfiled, app.tr(ChromeKey::Unfiled), Icon::Book),
     ];
     for (view, label, ic) in rows {
         let count = app.store.count(&view);
@@ -2550,7 +2751,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     }
 
     y += 12.0;
-    section_label(text, p, x, y + 10.0, "NOTEBOOKS");
+    section_label(text, p, x, y + 10.0, app.tr(ChromeKey::Notebooks));
     let nb_rect = new_notebook_rect(l.sidebar, y);
     app.new_notebook_rect = Some(nb_rect);
     p.rounded_rect(
@@ -2602,7 +2803,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
     }
 
     y += 12.0;
-    section_label(text, p, x, y + 10.0, "TAGS");
+    section_label(text, p, x, y + 10.0, app.tr(ChromeKey::Tags));
     y += 22.0;
     let tags = app.store.tag_counts();
     if tags.is_empty() {
@@ -2654,7 +2855,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         l,
         bottom,
         View::Archived,
-        "Archived",
+        app.tr(ChromeKey::Archived),
         archived,
         Some(Icon::Archive),
         None,
@@ -2667,7 +2868,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &P
         l,
         bottom + nav_row_h() + 6.0,
         View::Trash,
-        "Trash",
+        app.tr(ChromeKey::Trash),
         trash,
         Some(Icon::Trash),
         None,
@@ -2733,7 +2934,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     );
     text.draw_styled(
         p,
-        "New Note",
+        app.tr(ChromeKey::NewNote),
         nr.x() + 32.0,
         nr.center().y + 4.5,
         13.5,
@@ -2764,7 +2965,7 @@ fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal,
     if app.query.is_empty() {
         text.draw(
             p,
-            "Search notes, #tags, is:pinned…",
+            &format!("{}, #tags, is:pinned…", app.tr(ChromeKey::SearchNotes)),
             sr.x() + 38.0,
             sr.center().y + 4.5,
             13.0,
@@ -3684,9 +3885,9 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     pal.ink,
                     true,
                 );
-                y += 30.0;
+                y += 24.0;
             }
-            y += 6.0;
+            y += 2.0;
             panel_heading(text, p, x, y + 8.0, "Attachments", pal);
             y += 20.0;
             for line in text.wrap_plain(&audit.summary(), 12.0, inner_w, 3) {
@@ -3702,74 +3903,100 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 pal.faint,
             );
             y += 34.0;
-            panel_heading(text, p, x, y + 8.0, "Export", pal);
-            y += 20.0;
-            text.draw(
-                p,
-                &text.fit(
-                    "Markdown files plus attachment copies; earlier exports are never overwritten.",
-                    11.5,
-                    inner_w,
-                ),
-                x,
-                y + 12.0,
-                11.5,
-                pal.muted,
-            );
-            y += 24.0;
+            panel_heading(text, p, x, y + 8.0, app.tr(ChromeKey::Export), pal);
+            y += 18.0;
             panel_button(
                 app,
                 text,
                 p,
-                Rect::new(x, y, inner_w, 38.0),
-                "Export all notes (.md)",
+                Rect::new(x, y, inner_w, 34.0),
+                app.tr(ChromeKey::ExportAll),
                 "export-all".into(),
                 pal,
                 true,
             );
-            y += 50.0;
+            y += 42.0;
             let notebook_label = match app.view {
                 View::Notebook(id) => app
                     .store
                     .notebook(id)
                     .map(|nb| format!("Export {} notebook (.md)", nb.name))
-                    .unwrap_or_else(|| "Export notebook (.md)".into()),
-                _ => "Export notebook (.md)".into(),
+                    .unwrap_or_else(|| app.tr(ChromeKey::ExportNotebook).into()),
+                _ => app.tr(ChromeKey::ExportNotebook).into(),
             };
             panel_button(
                 app,
                 text,
                 p,
-                Rect::new(x, y, inner_w, 38.0),
+                Rect::new(x, y, inner_w, 34.0),
                 &notebook_label,
                 "export-notebook".into(),
                 pal,
                 false,
             );
-            y += 50.0;
-            panel_button(
-                app,
-                text,
-                p,
-                Rect::new(x, y, inner_w, 38.0),
-                "Import notes (.md)",
-                "import-dir".into(),
-                pal,
-                false,
-            );
-            y += 50.0;
-            text.draw(
-                p,
-                &text.fit(
-                    "Import reads crabby-notes-import/ beside the store; notebook export is live notes only.",
-                    11.5,
-                    inner_w,
+            y += 44.0;
+            // Import picker: editable folder path (empty = the
+            // historical crabby-notes-import/ beside the store).
+            for (label_key, value, id, focused) in [
+                (
+                    ChromeKey::ImportFolder,
+                    app.import_path.clone(),
+                    "import-path",
+                    app.focus == Focus::ImportPath,
                 ),
-                x,
-                y + 12.0,
-                11.5,
-                pal.faint,
-            );
+                (
+                    ChromeKey::SyncFolder,
+                    app.sync_path.clone(),
+                    "sync-path",
+                    app.focus == Focus::SyncPath,
+                ),
+            ] {
+                text.draw(p, app.tr(label_key), x, y + 12.0, 11.5, pal.muted);
+                y += 16.0;
+                let field = Rect::new(x, y, inner_w, 32.0);
+                p.rounded_rect(field, 8.0, pal.field);
+                p.border(
+                    field,
+                    8.0,
+                    if focused { 2.0 } else { 1.0 },
+                    if focused { CRAB } else { pal.border },
+                );
+                let shown = if value.is_empty() {
+                    if id == "import-path" {
+                        "crabby-notes-import/ (default)".to_string()
+                    } else {
+                        "crabby-notes-sync/ (default)".to_string()
+                    }
+                } else {
+                    format!("{value}{}", if focused { "|" } else { "" })
+                };
+                text.draw(
+                    p,
+                    &text.fit(&shown, 12.5, inner_w - 20.0),
+                    x + 10.0,
+                    y + 21.0,
+                    12.5,
+                    if value.is_empty() { pal.faint } else { pal.ink },
+                );
+                app.panel_rects.push((field, id.into()));
+                y += 40.0;
+                let (btn, action) = if id == "import-path" {
+                    (app.tr(ChromeKey::ImportNotes), "import-dir")
+                } else {
+                    (app.tr(ChromeKey::SyncNow), "sync-folder")
+                };
+                panel_button(
+                    app,
+                    text,
+                    p,
+                    Rect::new(x, y, inner_w, 34.0),
+                    btn,
+                    action.into(),
+                    pal,
+                    false,
+                );
+                y += 42.0;
+            }
         }
     }
 }
@@ -4111,6 +4338,9 @@ struct Args {
     store: Option<PathBuf>,
     demo: bool,
     help: bool,
+    locale: Option<Locale>,
+    import_dir: Option<PathBuf>,
+    sync_folder: Option<PathBuf>,
 }
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
@@ -4119,6 +4349,9 @@ fn parse_args() -> Result<Args, String> {
         store: None,
         demo: false,
         help: false,
+        locale: None,
+        import_dir: None,
+        sync_folder: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -4147,6 +4380,17 @@ fn parse_args() -> Result<Args, String> {
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--locale" => {
+                let v = value(&mut it, "--locale")?;
+                a.locale = Some(
+                    Locale::parse(&v)
+                        .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
+                );
+            }
+            "--import-dir" => a.import_dir = Some(PathBuf::from(value(&mut it, "--import-dir")?)),
+            "--sync-folder" => {
+                a.sync_folder = Some(PathBuf::from(value(&mut it, "--sync-folder")?))
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -4156,7 +4400,8 @@ fn parse_args() -> Result<Args, String> {
 const HELP: &str = "\
 Crabby Notes — notebooks, tags and markdown notes on the Crabby engine
 
-Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
+Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo] [--locale en|fr|de|es]
+                    [--import-dir DIR] [--sync-folder DIR]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -4165,6 +4410,9 @@ Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
                    env CRABBY_NOTES_STORE works too)
   --demo           Seeded demo notes, never saved (the default
                    when no --store is given)
+  --locale <code>  Chrome language en|fr|de|es (env CRABBY_NOTES_LOCALE)
+  --import-dir <d> Import .md notes (+attachments) from DIR into --store, exit
+  --sync-folder <d> Folder-sync --store with DIR (manifest+blobs), exit
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_NOTES_RENDER works too)
   --help           This text
@@ -4181,7 +4429,7 @@ Edits autosave. \"+ Notebook\" creates a notebook (type to rename),
 \"+ Tag\" adds a tag. Renaming a note (finish with Enter or by
 clicking away) rewrites inbound [[wiki links]] to the new title.
 Env CRABBY_NOTES_RENDER_STATE=edit|tag|history|links|rename|restore-links|
- library|export|export-notebook|import|search|search-filters|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
+ library|export|export-notebook|import|sync|locale-fr|search|search-filters|phrase-search|archived|notebook|no-matches|a11y-focus|pinned|trash|
 tag-view|unfiled|new-note
 renders those states for screenshots.
 History / Links / Library chips open inspector panels
@@ -4243,7 +4491,89 @@ fn main() {
         }
     };
 
+    let mut store = store;
+    if args.import_dir.is_some() || args.sync_folder.is_some() {
+        let Some(path) = &store_path else {
+            eprintln!("crabby-notes: --import-dir/--sync-folder need --store PATH");
+            std::process::exit(2);
+        };
+        let base = path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(dir) = &args.import_dir {
+            match import_markdown_dir_with_attachments(
+                &mut store,
+                &expand_home(dir),
+                &base,
+                now_unix(),
+            ) {
+                Ok(r) => println!(
+                    "imported {} notes, {} attachment files from {}",
+                    r.note_ids.len(),
+                    r.attachments_copied.len(),
+                    dir.display()
+                ),
+                Err(e) => {
+                    eprintln!("crabby-notes: import failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(dir) = &args.sync_folder {
+            let device = std::env::var("CRABBY_NOTES_DEVICE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "this-device".into());
+            let mut state = match load_sync_state(path, &device) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("crabby-notes: folder sync refused: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match sync_with_folder(
+                &mut store,
+                &mut state,
+                &expand_home(dir),
+                now_unix(),
+                Some(&base),
+                &crabby_notes::civil_date(now_unix()),
+            ) {
+                Ok(r) => {
+                    if let Err(e) = save_sync_state(path, &state) {
+                        eprintln!("crabby-notes: sync-state save failed: {e}");
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "folder sync {}: pushed {} pulled {} deleted {} conflicts {} unchanged {}",
+                        dir.display(),
+                        r.pushed,
+                        r.apply.pulled.len(),
+                        r.apply.pull_deleted.len(),
+                        r.apply.conflicts.len(),
+                        r.unchanged
+                    );
+                }
+                Err(e) => {
+                    eprintln!("crabby-notes: folder sync failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Err(e) = save_store(&store, path) {
+            eprintln!("crabby-notes: cannot save {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut app = App::new(theme_from(kind), store, store_path, demo);
+    if let Some(locale) = args.locale {
+        app.locale = locale;
+        if !app.demo {
+            app.status = app.tr(ChromeKey::Ready).into();
+        }
+    }
     let text = Text::load();
 
     if let Some(path) = args
