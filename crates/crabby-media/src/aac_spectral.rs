@@ -38,8 +38,10 @@
 //! [`AacRawDataBlock::sbr_error`] and the block decodes
 //! without band replication for that frame.
 //!
-//! What is not: coupling channel elements, program config
-//! elements, AAC Main prediction, LTP data, SSR gain control
+//! Program config elements are parsed and exposed on the
+//! block (layout, mixdown flags, comment); they carry no
+//! audio. What is not: coupling channel elements,
+//! AAC Main prediction, LTP data, SSR gain control
 //! and error-resilient (ER) syntax are rejected with an
 //! honest `Unsupported`, never silently misparsed. The
 //! 960/120-sample frame lengths are likewise not handled
@@ -261,9 +263,9 @@ pub struct AacChannel {
 }
 
 /// Syntactic element kind in a `raw_data_block`, for the
-/// elements this parser walks. Coupling (CCE) and program
-/// config (PCE) elements are rejected before a span is
-/// recorded, so they have no variant here.
+/// elements this parser walks. Coupling (CCE) elements are
+/// rejected before a span is recorded, so they have no
+/// variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AacElementKind {
     SingleChannel,
@@ -271,6 +273,47 @@ pub enum AacElementKind {
     Lfe,
     DataStream,
     Fill,
+    ProgramConfig,
+}
+
+/// One element reference inside a program config element:
+/// whether it is a channel pair and its instance tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AacPceElement {
+    pub is_cpe: bool,
+    pub tag: u8,
+}
+
+/// Parsed `program_config_element` (ISO/IEC 14496-3
+/// table 4.4): the in-stream channel layout declaration
+/// used when the transport signals channel configuration
+/// 0. It carries no audio; decoders use it to name/order
+/// the channel elements that follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AacProgramConfig {
+    pub tag: u8,
+    pub profile: u8,
+    pub sampling_frequency_index: u8,
+    pub front: Vec<AacPceElement>,
+    pub side: Vec<AacPceElement>,
+    pub back: Vec<AacPceElement>,
+    pub lfe_tags: Vec<u8>,
+    pub assoc_data_tags: Vec<u8>,
+    /// (independently-switched flag, tag) per valid CCE.
+    pub coupling: Vec<(bool, u8)>,
+    pub mono_mixdown_element: Option<u8>,
+    pub stereo_mixdown_element: Option<u8>,
+    /// (matrix_mixdown_idx, pseudo_surround_enable)
+    pub matrix_mixdown: Option<(u8, bool)>,
+    pub comment: Vec<u8>,
+}
+
+impl AacProgramConfig {
+    /// Total audio channels the layout declares (CPE = 2).
+    pub fn channel_count(&self) -> usize {
+        let pairs = self.front.iter().chain(&self.side).chain(&self.back);
+        pairs.map(|e| if e.is_cpe { 2 } else { 1 }).sum::<usize>() + self.lfe_tags.len()
+    }
 }
 
 /// Bit span of one syntactic element inside a raw data
@@ -327,6 +370,8 @@ pub struct AacRawDataBlock {
     /// ADTS per-block CRC, when present, starts there).
     /// False when parsing stopped by running out of bits.
     pub terminated: bool,
+    /// Program config element present in this block, if any.
+    pub program_config: Option<AacProgramConfig>,
 }
 
 /// Location of one SBR extension payload inside a raw
@@ -890,6 +935,87 @@ fn parse_ics(
 // raw_data_block
 // ------------------------------------------------------------------
 
+/// Parse a `program_config_element` (the element id is
+/// already consumed). All counts come from fixed-width
+/// fields, so allocations are bounded by construction.
+fn parse_program_config(bits: &mut Bits) -> DecodeResult<AacProgramConfig> {
+    let tag = bits.get(4)? as u8;
+    let profile = bits.get(2)? as u8;
+    let sampling_frequency_index = bits.get(4)? as u8;
+    let num_front = bits.get(4)? as usize;
+    let num_side = bits.get(4)? as usize;
+    let num_back = bits.get(4)? as usize;
+    let num_lfe = bits.get(2)? as usize;
+    let num_assoc = bits.get(3)? as usize;
+    let num_cc = bits.get(4)? as usize;
+    let mono_mixdown_element = if bits.flag()? {
+        Some(bits.get(4)? as u8)
+    } else {
+        None
+    };
+    let stereo_mixdown_element = if bits.flag()? {
+        Some(bits.get(4)? as u8)
+    } else {
+        None
+    };
+    let matrix_mixdown = if bits.flag()? {
+        let idx = bits.get(2)? as u8;
+        let pseudo = bits.flag()?;
+        Some((idx, pseudo))
+    } else {
+        None
+    };
+    let read_elements = |bits: &mut Bits, n: usize| -> DecodeResult<Vec<AacPceElement>> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let is_cpe = bits.flag()?;
+            let tag = bits.get(4)? as u8;
+            out.push(AacPceElement { is_cpe, tag });
+        }
+        Ok(out)
+    };
+    let front = read_elements(bits, num_front)?;
+    let side = read_elements(bits, num_side)?;
+    let back = read_elements(bits, num_back)?;
+    let mut lfe_tags = Vec::with_capacity(num_lfe);
+    for _ in 0..num_lfe {
+        lfe_tags.push(bits.get(4)? as u8);
+    }
+    let mut assoc_data_tags = Vec::with_capacity(num_assoc);
+    for _ in 0..num_assoc {
+        assoc_data_tags.push(bits.get(4)? as u8);
+    }
+    let mut coupling = Vec::with_capacity(num_cc);
+    for _ in 0..num_cc {
+        let ind_sw = bits.flag()?;
+        let cc_tag = bits.get(4)? as u8;
+        coupling.push((ind_sw, cc_tag));
+    }
+    // byte_alignment(), then comment_field_bytes + data.
+    let skip = (8 - bits.pos % 8) % 8;
+    bits.get(skip)?;
+    let comment_len = bits.get(8)? as usize;
+    let mut comment = Vec::with_capacity(comment_len);
+    for _ in 0..comment_len {
+        comment.push(bits.get(8)? as u8);
+    }
+    Ok(AacProgramConfig {
+        tag,
+        profile,
+        sampling_frequency_index,
+        front,
+        side,
+        back,
+        lfe_tags,
+        assoc_data_tags,
+        coupling,
+        mono_mixdown_element,
+        stereo_mixdown_element,
+        matrix_mixdown,
+        comment,
+    })
+}
+
 /// Decode one AAC `raw_data_block` (the payload of one ADTS
 /// frame or MP4 sample) for the given profile and
 /// sampling-frequency index (0..=12). Channels come back in
@@ -931,6 +1057,7 @@ pub fn decode_raw_data_block_with_state(
     let mut sbr_error: Option<String> = None;
     let mut sbr_payloads = Vec::new();
     let mut last_channel_element: Option<u8> = None;
+    let mut program_config: Option<AacProgramConfig> = None;
     let mut elements: Vec<AacElementSpan> = Vec::new();
     let mut terminated = false;
 
@@ -1161,9 +1288,13 @@ pub fn decode_raw_data_block_with_state(
                 ))
             }
             5 => {
-                return Err(DecodeError::Unsupported(
-                    "AAC program config elements are not implemented".into(),
-                ))
+                program_config = Some(parse_program_config(&mut bits)?);
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::ProgramConfig,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: None,
+                });
             }
             _ => unreachable!("3-bit element id"),
         }
@@ -1185,6 +1316,7 @@ pub fn decode_raw_data_block_with_state(
         bits_consumed: bits.pos,
         elements,
         terminated,
+        program_config,
     })
 }
 
@@ -2545,8 +2677,55 @@ mod tests {
     }
 
     #[test]
+    fn program_config_element_parses_layout_and_comment() {
+        // PCE (front SCE tag 0, comment "hi") before the
+        // synthetic mono SCE: layout exposed, audio intact.
+        let mut w = Writer::default();
+        w.put(5, 3); // PCE
+        w.put(0, 4); // tag
+        w.put(1, 2); // profile LC
+        w.put(4, 4); // 44.1 kHz
+        w.put(1, 4); // num_front
+        w.put(0, 4); // num_side
+        w.put(0, 4); // num_back
+        w.put(0, 2); // num_lfe
+        w.put(0, 3); // num_assoc
+        w.put(0, 4); // num_cc
+        w.flag(false); // mono mixdown
+        w.flag(false); // stereo mixdown
+        w.flag(false); // matrix mixdown
+        w.flag(false); // front[0] is SCE
+        w.put(0, 4); // front[0] tag
+        while w.bits.len() % 8 != 0 {
+            w.flag(false); // byte_alignment
+        }
+        w.put(2, 8);
+        w.put(u32::from(b'h'), 8);
+        w.put(u32::from(b'i'), 8);
+        for byte in synthetic_mono() {
+            w.put(u32::from(byte), 8);
+        }
+        let block = decode_raw_data_block(&w.bytes(), AacProfile::Lc, 4).unwrap();
+        let pce = block.program_config.expect("PCE parsed");
+        assert_eq!(pce.profile, 1);
+        assert_eq!(pce.sampling_frequency_index, 4);
+        assert_eq!(
+            pce.front,
+            vec![AacPceElement {
+                is_cpe: false,
+                tag: 0
+            }]
+        );
+        assert_eq!(pce.channel_count(), 1);
+        assert_eq!(pce.comment, b"hi");
+        assert_eq!(block.elements[0].kind, AacElementKind::ProgramConfig);
+        assert_eq!(block.channels.len(), 1);
+        assert_eq!(&block.channels[0].quantized[..4], &[1, -2, -3, 4]);
+    }
+
+    #[test]
     fn malformed_blocks_error_without_panic() {
-        // Empty, END only, coupling, PCE, reserved cb 12,
+        // Empty, END only, coupling, reserved cb 12,
         // max_sfb too large, truncated spectral data.
         assert!(decode_raw_data_block(&[], AacProfile::Lc, 4).is_err());
         assert!(decode_raw_data_block(&[0b1110_0000], AacProfile::Lc, 4).is_err());
