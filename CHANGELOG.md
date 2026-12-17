@@ -127,6 +127,12 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+### Recovery bundle (2026-12-17, Tejaswi lane)
+- **Recovery**: En/Fr/De/Es UI i18n, persisted theme/section/
+  locale prefs, SuiteA11y semantic hits with Tab/Enter and
+  focus ring, agent `health`/`export` (CSV inventory) and
+  plan-only `plan_retention` verbs, `--locale`/`--export-csv`
+  CLI, crate README. Destructive paths remain disabled.
 
 ### Device Manager whole vertical bundle (2026-12-17)
 - Bluetooth adapter enumeration and driver module-version
