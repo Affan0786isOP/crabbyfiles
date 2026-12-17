@@ -816,6 +816,7 @@ pub enum ExportFormat {
     Jpeg,
     Ppm,
     Bmp,
+    Qoi,
 }
 
 impl ExportFormat {
@@ -825,7 +826,8 @@ impl ExportFormat {
             ExportFormat::Png => ExportFormat::Jpeg,
             ExportFormat::Jpeg => ExportFormat::Ppm,
             ExportFormat::Ppm => ExportFormat::Bmp,
-            ExportFormat::Bmp => ExportFormat::Png,
+            ExportFormat::Bmp => ExportFormat::Qoi,
+            ExportFormat::Qoi => ExportFormat::Png,
         }
     }
 }
@@ -837,6 +839,7 @@ impl ExportFormat {
             ExportFormat::Jpeg => "jpg",
             ExportFormat::Ppm => "ppm",
             ExportFormat::Bmp => "bmp",
+            ExportFormat::Qoi => "qoi",
         }
     }
 
@@ -856,6 +859,7 @@ impl ExportFormat {
             ExportFormat::Jpeg => crate::jpeg_encode::encode_jpeg(img, jpeg_quality),
             ExportFormat::Ppm => encode_ppm(img),
             ExportFormat::Bmp => encode_bmp(img),
+            ExportFormat::Qoi => crate::formats::encode_qoi(img),
         }
     }
 }
@@ -1156,7 +1160,10 @@ mod tests {
         assert_eq!((back.width, back.height), (7, 3));
         assert_eq!(ExportFormat::Png.next(), ExportFormat::Jpeg);
         assert_eq!(ExportFormat::Jpeg.next(), ExportFormat::Ppm);
-        assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Png);
+        assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Qoi);
+        assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Png);
+        let qoi = ExportFormat::Qoi.encode(&src);
+        assert_eq!(crate::formats::decode_qoi(&qoi).unwrap().pixels, src.pixels);
     }
     #[test]
     fn export_write_never_overwrites_existing_copy() {
