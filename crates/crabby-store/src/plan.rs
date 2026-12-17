@@ -99,7 +99,12 @@ pub fn build_install_plan_with_space(
     let mut steps = Vec::new();
     let mut blockers = Vec::new();
 
-    if entry.availability == Availability::Planned || !entry.installable() {
+    // A signature-verified manifest entry outranks a stale local
+    // Planned label (merge_remote_catalog flips it to Available);
+    // without one, planned means nothing can install.
+    if (entry.availability == Availability::Planned || !entry.installable())
+        && !(manifest_verified && manifest.is_some())
+    {
         blockers.push("Planned app: no build exists yet, so nothing can install.".into());
         steps.push(step(
             "Availability",
@@ -117,6 +122,31 @@ pub fn build_install_plan_with_space(
         };
     }
 
+    if let Some(m) = manifest {
+        if m.app_id != entry.id {
+            blockers.push(format!(
+                "Manifest entry is for {}, not {}; refusing to plan from it.",
+                m.app_id, entry.id
+            ));
+            steps.push(step(
+                "Manifest entry",
+                "Entry app id does not match this app.".into(),
+                PlanStepStatus::Blocked,
+            ));
+            return InstallPlan {
+                headline: format!("{} cannot install from that manifest entry", entry.name),
+                can_proceed_real: false,
+                simulated_only: false,
+                download_bytes: None,
+                space: None,
+                steps,
+                blockers,
+            };
+        }
+    }
+    if state.is_busy() {
+        blockers.push("Another operation for this app is already in progress.".into());
+    }
     let installed = state.installed_version().cloned();
     let target = manifest
         .map(|m| m.version.clone())
@@ -127,6 +157,29 @@ pub fn build_install_plan_with_space(
             .zip(target.as_ref())
             .is_some_and(|(i, t)| t > i);
 
+    if let (Some(inst), Some(tgt)) = (&installed, &target) {
+        if tgt < inst && manifest_verified {
+            // Downgrades ride the rollback planner with consent,
+            // never the ordinary install plan.
+            blockers.push(format!(
+                "Manifest lists v{tgt}, older than installed v{inst}; use the rollback flow, not install."
+            ));
+            steps.push(step(
+                "Downgrade",
+                "Older than installed; rollback needs explicit confirmation.".into(),
+                PlanStepStatus::Blocked,
+            ));
+            return InstallPlan {
+                headline: format!("{} v{tgt} is older than installed v{inst}", entry.name),
+                can_proceed_real: false,
+                simulated_only: false,
+                download_bytes: None,
+                space: None,
+                steps,
+                blockers,
+            };
+        }
+    }
     // A yanked offered build blocks the plan outright, even
     // when it is also the installed build (never report a
     // revoked install as simply up to date). Only a verified
@@ -283,7 +336,7 @@ pub fn build_install_plan_with_space(
         match verified_entry {
             Some(m) => format!(
                 "Hash must match {}… before staging.",
-                &m.sha256_hex[..m.sha256_hex.len().min(12)]
+                m.sha256_hex.chars().take(12).collect::<String>()
             ),
             None => "Nothing real to verify in a simulated download.".into(),
         },
@@ -529,6 +582,29 @@ mod tests {
         };
         let plan = build_install_plan(&entry(), &failed, Some(&m), true);
         assert!(plan.blockers[0].contains("hash mismatch"));
+        assert!(!plan.can_proceed_real);
+    }
+
+    #[test]
+    fn plan_blocks_downgrade_mismatch_and_busy() {
+        let mut m = manifest_entry();
+        m.version = Version::parse("0.1.0").unwrap();
+        let state = InstallState::Installed {
+            version: Version::parse("0.1.3").unwrap(),
+        };
+        let plan = build_install_plan(&entry(), &state, Some(&m), true);
+        assert!(!plan.can_proceed_real);
+        assert!(plan.blockers.iter().any(|b| b.contains("rollback")));
+        let mut wrong = manifest_entry();
+        wrong.app_id = "com.crabbyfiles.mail".into();
+        let plan = build_install_plan(&entry(), &InstallState::NotInstalled, Some(&wrong), true);
+        assert!(!plan.can_proceed_real);
+        let busy = InstallState::Downloading {
+            target: Version::parse("0.2.0").unwrap(),
+            progress: crate::DownloadProgress::new(10),
+            updating_from: None,
+        };
+        let plan = build_install_plan(&entry(), &busy, Some(&manifest_entry()), true);
         assert!(!plan.can_proceed_real);
     }
 }
