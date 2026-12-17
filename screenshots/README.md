@@ -43,7 +43,7 @@ Backup whole-app round (2026-12-17, PR #225) added editor-new/editor-edit/editor
 - [apps/clock](#appsclock) — 75 shots. Crabby Clock
 - [apps/devmgr](#appsdevmgr) — 15 shots. Crabby Device Manager
 - [apps/diskmgr](#appsdiskmgr) — 9 shots. Crabby Disk Management
-- [apps/eventviewer](#appseventviewer) — 6 shots. Crabby Event Viewer
+- [apps/eventviewer](#appseventviewer) — 21 shots. Crabby Event Viewer
 - [apps/firewall](#appsfirewall) — 18 shots. Crabby Firewall
 - [apps/image-viewer](#appsimageviewer) — 78 shots. Crabby Image Viewer and EXIF
 - [apps/installer](#appsinstaller) — 15 shots. Crabby Installer prototype (dry-run, Light/Dark/Glass)
@@ -1788,6 +1788,52 @@ Crabby Event Viewer. Suite polish round 2: `eventviewer-light/dark/glass.png` re
 
 ### morning5-eventviewer-light.png
 <img src="apps/eventviewer/morning5-eventviewer-light.png" width="720" alt="morning5-eventviewer-light.png">
+
+### eventviewer-empty-dark.png
+<img src="apps/eventviewer/eventviewer-empty-dark.png" width="720" alt="eventviewer-empty-dark.png">
+
+### eventviewer-empty-glass.png
+<img src="apps/eventviewer/eventviewer-empty-glass.png" width="720" alt="eventviewer-empty-glass.png">
+
+### eventviewer-empty-light.png
+<img src="apps/eventviewer/eventviewer-empty-light.png" width="720" alt="eventviewer-empty-light.png">
+
+### eventviewer-filtered-dark.png
+<img src="apps/eventviewer/eventviewer-filtered-dark.png" width="720" alt="eventviewer-filtered-dark.png">
+
+### eventviewer-filtered-glass.png
+<img src="apps/eventviewer/eventviewer-filtered-glass.png" width="720" alt="eventviewer-filtered-glass.png">
+
+### eventviewer-filtered-light.png
+<img src="apps/eventviewer/eventviewer-filtered-light.png" width="720" alt="eventviewer-filtered-light.png">
+
+### eventviewer-following-dark.png
+<img src="apps/eventviewer/eventviewer-following-dark.png" width="720" alt="eventviewer-following-dark.png">
+
+### eventviewer-following-glass.png
+<img src="apps/eventviewer/eventviewer-following-glass.png" width="720" alt="eventviewer-following-glass.png">
+
+### eventviewer-following-light.png
+<img src="apps/eventviewer/eventviewer-following-light.png" width="720" alt="eventviewer-following-light.png">
+
+### eventviewer-locale-fr-dark.png
+<img src="apps/eventviewer/eventviewer-locale-fr-dark.png" width="720" alt="eventviewer-locale-fr-dark.png">
+
+### eventviewer-locale-fr-glass.png
+<img src="apps/eventviewer/eventviewer-locale-fr-glass.png" width="720" alt="eventviewer-locale-fr-glass.png">
+
+### eventviewer-locale-fr-light.png
+<img src="apps/eventviewer/eventviewer-locale-fr-light.png" width="720" alt="eventviewer-locale-fr-light.png">
+
+### eventviewer-views-dark.png
+<img src="apps/eventviewer/eventviewer-views-dark.png" width="720" alt="eventviewer-views-dark.png">
+
+### eventviewer-views-glass.png
+<img src="apps/eventviewer/eventviewer-views-glass.png" width="720" alt="eventviewer-views-glass.png">
+
+### eventviewer-views-light.png
+<img src="apps/eventviewer/eventviewer-views-light.png" width="720" alt="eventviewer-views-light.png">
+
 
 ## apps/firewall
 
