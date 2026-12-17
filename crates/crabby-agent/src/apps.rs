@@ -1672,6 +1672,229 @@ impl SemanticApp for PaintApp {
 }
 
 /// Host-supplied options for registering the full suite: the
+// ------------------------------------------------------------ office
+
+/// Crabby Office (Writer/Sheets/Slides) over
+/// `crabby_office::OfficeAgent`. The adapter holds in-process
+/// models (demo documents unless the host constructs it with
+/// live state via [`OfficeApp::new`]); mutations affect that
+/// state only and never touch files — the facade deliberately
+/// has no file, network or shell action, so opening/saving/
+/// exporting stay host/user actions. Bus grants are
+/// deny-by-default and every write verb requires confirmation;
+/// the facade capability is granted read-write here because the
+/// bus gate is the deciding layer (same stance as calculator);
+/// the six read verbs are sensitive (document titles/headings,
+/// cell inputs/values, speaker notes are personal content, like
+/// text_editor.read_document/search), so `readonly` cannot read
+/// them and bus audit detail is redacted,
+/// and the facade still bounds text and audits every attempt.
+pub struct OfficeApp {
+    agent: crabby_office::OfficeAgent,
+    doc: crabby_office::Document,
+    sheets: Vec<crabby_office::Sheet>,
+    deck: crabby_office::Deck,
+}
+
+impl OfficeApp {
+    pub fn new(
+        doc: crabby_office::Document,
+        sheets: Vec<crabby_office::Sheet>,
+        deck: crabby_office::Deck,
+    ) -> OfficeApp {
+        let mut agent = crabby_office::OfficeAgent::new();
+        agent.set_capability(crabby_office::Capability::ReadWrite);
+        OfficeApp {
+            agent,
+            doc,
+            sheets,
+            deck,
+        }
+    }
+
+    /// Demo documents, labelled as such by the models
+    /// themselves; used by `register_suite`.
+    pub fn demo() -> OfficeApp {
+        OfficeApp::new(
+            crabby_office::Document::demo(),
+            vec![crabby_office::Sheet::demo()],
+            crabby_office::Deck::demo(),
+        )
+    }
+
+    fn run(&mut self, action: crabby_office::OfficeAction) -> Result<CallOutcome, BusError> {
+        let write = action.is_write();
+        let mut models = crabby_office::OfficeModels {
+            doc: &mut self.doc,
+            sheets: &mut self.sheets,
+            deck: &mut self.deck,
+        };
+        let summary = self.agent.execute(&mut models, action).map_err(classify)?;
+        let result = Json::obj(vec![("summary", Json::s(&summary))]);
+        if write {
+            // The facade has no undo; say so instead of faking a
+            // token. In-window Ctrl+Z still covers user edits.
+            Ok(CallOutcome::mutated(
+                result,
+                None,
+                Some("not undoable through the agent bus".into()),
+            ))
+        } else {
+            Ok(CallOutcome::read(result))
+        }
+    }
+}
+
+impl SemanticApp for OfficeApp {
+    fn app_id(&self) -> &'static str {
+        "office"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc_sensitive(
+                "office",
+                "writer_summary",
+                "Writer document title, word/block counts and headings (in-process state) (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_find",
+                "Case-insensitive find in the Writer document: match count + block indexes (sensitive: document content, explicit grant)",
+                schema(&[("needle", "string", true)]),
+            ),
+            desc(
+                "office",
+                "writer_append_paragraph",
+                "Append a paragraph to the Writer document (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("text", "string", true)]),
+            ),
+            desc(
+                "office",
+                "writer_replace_all",
+                "Replace all occurrences in the Writer document (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("needle", "string", true), ("replacement", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_summary",
+                "Workbook sheet names, used ranges and active sheet (in-process state) (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_get_cell",
+                "Input + displayed value of one cell, e.g. B2 (sheet is a 0-based tab index) (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true), ("addr", "string", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_set_cell",
+                "Set one cell's input (value or =formula) (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("addr", "string", true),
+                    ("input", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_summary",
+                "Deck title, slide count and slide titles (in-process state) (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_notes",
+                "Speaker notes of one slide (0-based index) (sensitive: document content, explicit grant)",
+                schema(&[("slide", "integer", true)]),
+            ),
+            desc(
+                "office",
+                "slides_add",
+                "Append a Title+Content slide (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("title", "string", true), ("body", "string", true)]),
+            ),
+            desc(
+                "office",
+                "slides_set_notes",
+                "Set speaker notes of one slide (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("slide", "integer", true), ("notes", "string", true)]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        _confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        use crabby_office::OfficeAction as A;
+        let idx = |key: &str| -> Result<usize, BusError> {
+            usize::try_from(arg_u64(args, key)?).map_err(|_| BusError::InvalidInput {
+                reason: format!("{key} index out of range"),
+            })
+        };
+        let action = match action {
+            "writer_summary" => A::WriterSummary,
+            "writer_find" => A::WriterFind {
+                needle: arg_str(args, "needle")?.to_string(),
+            },
+            "writer_append_paragraph" => A::WriterAppendParagraph {
+                text: arg_str(args, "text")?.to_string(),
+            },
+            "writer_replace_all" => A::WriterReplaceAll {
+                needle: arg_str(args, "needle")?.to_string(),
+                replacement: arg_str(args, "replacement")?.to_string(),
+            },
+            "sheets_summary" => A::SheetsSummary,
+            "sheets_get_cell" => A::SheetGetCell {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+            },
+            "sheets_set_cell" => A::SheetSetCell {
+                sheet: idx("sheet")?,
+                addr: arg_str(args, "addr")?.to_string(),
+                input: arg_str(args, "input")?.to_string(),
+            },
+            "slides_summary" => A::SlidesSummary,
+            "slides_notes" => A::SlideNotes {
+                slide: idx("slide")?,
+            },
+            "slides_add" => A::SlideAdd {
+                title: arg_str(args, "title")?.to_string(),
+                body: arg_str(args, "body")?.to_string(),
+            },
+            "slides_set_notes" => A::SlideSetNotes {
+                slide: idx("slide")?,
+                notes: arg_str(args, "notes")?.to_string(),
+            },
+            other => {
+                return Err(BusError::InvalidInput {
+                    reason: format!("unknown office action {other:?}"),
+                })
+            }
+        };
+        self.run(action)
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        Err(BusError::InvalidInput {
+            reason: "office agent mutations are not undoable through the bus".into(),
+        })
+    }
+}
+
 /// ONE options struct every facade family reads from (files
 /// policy/roots, TTEV capabilities, P1 opt-ins), so adding a
 /// facade family extends this struct instead of growing
@@ -1731,6 +1954,7 @@ pub fn register_suite(
     )));
     let mut ttev = options.ttev.clone();
     ttev.clipboard = Some(shared_clipboard);
+    registry.register(Box::new(OfficeApp::demo()));
     crate::ttev::register_ttev(registry, &ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
     crate::shell_apps::register_shell_suite(registry, &options.actor);

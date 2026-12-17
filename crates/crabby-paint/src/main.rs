@@ -6969,6 +6969,15 @@ fn parse_args() -> Result<Args, String> {
                 let v = value(&mut it, "--locale")?;
                 a.locale = Some(crabby_paint::strings::resolve_language(Some(&v), |_| None)?);
             }
+            other if !other.starts_with('-') => {
+                // Positional path: desktop-entry %F open.
+                if a.open.is_some() {
+                    return Err(format!(
+                        "multiple files given ({other:?}); open one at a time (try --help)"
+                    ));
+                }
+                a.open = Some(other.to_string());
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -6979,7 +6988,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                     [--open PATH] [--locale en|es|fr|de]
+                     [--open PATH | PATH] [--locale en|es|fr|de]
                      [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom|pan|i18n-es|locale-fr]
                     [--render out.png]
 
@@ -6987,7 +6996,9 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
                    env CRABBY_PAINT_THEME works too)
   --demo           Seeded demo artwork, labelled
   --open <path>    Open an image file (PNG/JPEG/GIF/WebP/BMP
-                   via the engine decoder)
+                   via the engine decoder) or .crabbypaint
+                   project; a bare positional PATH does the
+                   same (desktop-entry %F)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
   --locale <tag>   Chrome language en|es|fr|de; regional
