@@ -2147,9 +2147,9 @@ impl App {
     /// Flip/rotate/scale/nudge the selection's contents on
     /// the active layer. One undo step on success; a refused
     /// transform (its bounding box would leave the canvas)
-    /// changes nothing and pushes no history. Text objects
-    /// and the layer mask are not transformed — like the
-    /// adjustments, this acts on layer pixels only.
+    /// changes nothing and pushes no history. The layer mask
+    /// and text objects fully inside the selection transform
+    /// with the pixels (see `Layer::transform_selection`).
     fn selection_transform(&mut self, transform: SelectionTransform, done: &str) {
         let Some(sel) = self.selection else {
             self.status = "Select a region first (Select tool).".into();
@@ -2159,8 +2159,8 @@ impl App {
         let clear = if self.doc.active == 0 { BACKGROUND } else { 0 };
         match self
             .doc
-            .active_canvas_mut()
-            .transform_region(sel, transform, clear)
+            .active_layer_mut()
+            .transform_selection(sel, transform, clear)
         {
             Some(dest) => {
                 self.history.push(&snapshot);
