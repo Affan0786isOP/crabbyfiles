@@ -48,6 +48,8 @@
 //!   CRABBY_MEDIA_SEEK_SECS=n            seek before headless render
 //!   CRABBY_MEDIA_THEME=light|dark|glass
 //!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart
+//!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent
+//!     (screenshot states; unknown names are inert)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,7 +177,7 @@ impl Text {
 }
 
 // ---------- app state ----------
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
     Library,
     Songs,
@@ -3036,6 +3038,62 @@ Left/Right seek 10s, M mute, CC pill cycles subtitles. Real
 folders restore the last session paused - never autoplay.
 ";
 
+/// Screenshot render states (`CRABBY_MEDIA_RENDER_STATE`), the
+/// same tested pattern as Clock/Archive/Backup: drive real
+/// model state for Light/Dark/Glass gallery trios. Unknown
+/// names are inert and return `false`.
+fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
+    match state {
+        // Focused search with a query nothing matches: empty
+        // list with the "No matches - Esc clears" hint.
+        Some("search-no-matches") => {
+            app.view = View::Songs;
+            app.query = "xylophone-zzz".into();
+            app.search_focus = true;
+            app.scroll = 0;
+            app.selected = None;
+            app.status = "No matches - Esc clears the search.".into();
+            true
+        }
+        // Shuffle + repeat-one transport with a full Up-next
+        // queue (SHUFFLE pill, repeat "1" badge).
+        Some("queue-shuffle") => {
+            app.view = View::Library;
+            app.query.clear();
+            app.search_focus = false;
+            app.scroll = 0;
+            app.player.set_shuffle(true);
+            app.player.repeat = RepeatMode::One;
+            app.status = "Shuffle on - repeat one.".into();
+            true
+        }
+        // Recently played view, populated by actually playing
+        // the first few audio tracks through the player.
+        Some("recent") => {
+            app.view = View::Songs;
+            app.query.clear();
+            app.search_focus = false;
+            let ids: Vec<u64> = app
+                .library
+                .tracks()
+                .iter()
+                .filter(|t| t.kind == MediaKind::Audio)
+                .take(4)
+                .map(|t| t.id)
+                .collect();
+            for id in ids {
+                app.play_track(id);
+            }
+            app.view = View::Recent;
+            app.scroll = 0;
+            app.selected = app.player.current_id();
+            app.status = "Recently played.".into();
+            true
+        }
+        _ => false,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -3114,6 +3172,10 @@ fn main() {
         }
     }
     let mut app = App::new(view, kind, &folders, state_path);
+    apply_render_state(
+        &mut app,
+        std::env::var("CRABBY_MEDIA_RENDER_STATE").ok().as_deref(),
+    );
     let text = Text::load();
 
     if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
@@ -3293,4 +3355,49 @@ fn main() {
         window.present(fb.pixels(), pw, ph);
     }
     app.save_state_now();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app() -> App {
+        App::new(View::Library, ThemeKind::Light, &[], None)
+    }
+
+    #[test]
+    fn render_states_drive_search_queue_recent_and_unknown_is_inert() {
+        // Unknown / absent states change nothing.
+        let mut app = demo_app();
+        let (view, query, shuffle) = (app.view, app.query.clone(), app.player.shuffle);
+        assert!(!apply_render_state(&mut app, Some("no-such-state")));
+        assert!(!apply_render_state(&mut app, None));
+        assert_eq!(app.view, view);
+        assert_eq!(app.query, query);
+        assert_eq!(app.player.shuffle, shuffle);
+
+        // Search with no matches: focused query, empty list.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("search-no-matches")));
+        assert_eq!(app.view, View::Songs);
+        assert!(app.search_focus);
+        assert!(!app.query.is_empty());
+        assert!(app.visible().is_empty());
+
+        // Shuffle + repeat-one with a non-empty Up-next queue.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("queue-shuffle")));
+        assert!(app.player.shuffle);
+        assert_eq!(app.player.repeat, RepeatMode::One);
+        assert!(!app.player.up_next(5).is_empty());
+        assert!(app.player.current_id().is_some());
+
+        // Recently played: playing tracks populates the view.
+        let mut app = demo_app();
+        assert!(apply_render_state(&mut app, Some("recent")));
+        assert_eq!(app.view, View::Recent);
+        assert!(app.recent.ids().len() >= 4);
+        assert_eq!(app.visible().len(), app.recent.ids().len());
+        assert_eq!(app.selected, app.player.current_id());
+    }
 }
