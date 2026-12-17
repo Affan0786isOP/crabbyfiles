@@ -147,10 +147,14 @@ pub use permissions::{
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rar::{
-    extract_rar, extract_rar_volumes, extract_rar_volumes_with_report, extract_rar_with_report,
-    is_rar4, is_rar5, list_rar, list_rar_volumes, load_rar_volume_set,
-    load_rar_volume_set_with_limit, next_rar_volume_name, rar_first_volume_name,
-    rar_volume_name_for, read_rar_entry, read_rar_entry_volumes, RarEntry, RarVolumeSet,
+    extract_rar, extract_rar_volumes, extract_rar_volumes_with_password,
+    extract_rar_volumes_with_report, extract_rar_with_password, extract_rar_with_report, is_rar4,
+    is_rar5, list_rar, list_rar_volumes, list_rar_volumes_with_password, list_rar_with_password,
+    load_rar_volume_set, load_rar_volume_set_with_limit,
+    load_rar_volume_set_with_limit_and_password, load_rar_volume_set_with_password,
+    next_rar_volume_name, rar_first_volume_name, rar_volume_name_for, read_rar_entry,
+    read_rar_entry_index_with_password, read_rar_entry_volumes,
+    read_rar_entry_volumes_with_password, read_rar_entry_with_password, RarEntry, RarVolumeSet,
     MAX_RAR_VOLUMES, MAX_RAR_VOLUME_SET_BYTES,
 };
 pub use rename::{
