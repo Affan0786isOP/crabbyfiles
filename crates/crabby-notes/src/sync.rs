@@ -239,9 +239,14 @@ pub fn build_manifest(
 // ---------------------------------------------------------- serialize
 
 fn escape(s: &str) -> String {
+    // `,` and `=` are structural inside the vector-clock and
+    // attachment-hash fields, so they are escaped too: a device id
+    // containing either must round-trip, not corrupt the clock.
     s.replace('\\', "\\\\")
         .replace('\t', "\\t")
         .replace('\n', "\\n")
+        .replace(',', "\\,")
+        .replace('=', "\\=")
 }
 fn unescape(s: &str) -> Result<String> {
     let mut out = String::new();
@@ -252,6 +257,8 @@ fn unescape(s: &str) -> Result<String> {
                 Some('\\') => out.push('\\'),
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
+                Some(',') => out.push(','),
+                Some('=') => out.push('='),
                 other => return Err(SyncError(format!("bad escape \\{other:?}"))),
             }
         } else {
@@ -259,6 +266,27 @@ fn unescape(s: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Split on unescaped commas (the clock / hash list separator).
+fn split_unescaped_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b',' => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 pub fn serialize_manifest(m: &SyncManifest) -> String {
@@ -311,16 +339,45 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 }
                 let mut clock = VectorClock::new();
                 if !fields[5].is_empty() {
-                    for part in fields[5].split(',') {
-                        let (d, n) = part
-                            .rsplit_once('=')
-                            .ok_or_else(|| SyncError("bad vector clock".into()))?;
-                        clock.insert(
-                            unescape(d)?,
-                            n.parse()
-                                .map_err(|_| SyncError("bad vector clock".into()))?,
-                        );
+                    for part in split_unescaped_commas(fields[5]) {
+                        // Last unescaped '=' separates device from count.
+                        let bytes = part.as_bytes();
+                        let mut eq = None;
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            match bytes[i] {
+                                b'\\' => i += 2,
+                                b'=' => {
+                                    eq = Some(i);
+                                    i += 1;
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                        let eq = eq.ok_or_else(|| SyncError("bad vector clock".into()))?;
+                        let (d, n) = (&part[..eq], &part[eq + 1..]);
+                        if clock
+                            .insert(
+                                unescape(d)?,
+                                n.parse()
+                                    .map_err(|_| SyncError("bad vector clock".into()))?,
+                            )
+                            .is_some()
+                        {
+                            return Err(SyncError(format!("duplicate clock device for {sync_id}")));
+                        }
                     }
+                }
+                let attachment_hashes: Vec<String> = if fields[6].is_empty() {
+                    Vec::new()
+                } else {
+                    fields[6].split(',').map(str::to_string).collect()
+                };
+                if attachment_hashes
+                    .iter()
+                    .any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    return Err(SyncError(format!("bad attachment hash for {sync_id}")));
                 }
                 let record = SyncRecord {
                     sync_id: sync_id.clone(),
@@ -334,11 +391,7 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                         _ => return Err(SyncError("bad deleted flag".into())),
                     },
                     clock,
-                    attachment_hashes: if fields[6].is_empty() {
-                        Vec::new()
-                    } else {
-                        fields[6].split(',').map(str::to_string).collect()
-                    },
+                    attachment_hashes,
                 };
                 if manifest.records.insert(sync_id.clone(), record).is_some() {
                     return Err(SyncError(format!("duplicate sync_id {sync_id}")));
@@ -414,6 +467,17 @@ pub fn plan_merge(
         let (lc, rc) = (changed(l), changed(r));
         let action = match (l, r) {
             (Some(l), Some(r)) if l.content_hash == r.content_hash && l.deleted == r.deleted => {
+                if lc || rc {
+                    MergeAction::Converged(id.clone())
+                } else {
+                    MergeAction::Unchanged(id.clone())
+                }
+            }
+            // Delete-vs-delete converges even when the tombstones
+            // carry different last-content hashes (each side deleted
+            // a different version): deletion is the agreed outcome,
+            // never a conflict copy of a note both sides removed.
+            (Some(l), Some(r)) if l.deleted && r.deleted => {
                 if lc || rc {
                     MergeAction::Converged(id.clone())
                 } else {
@@ -587,5 +651,30 @@ mod tests {
             .any(|a| matches!(a, MergeAction::Conflict { sync_id, .. } if sync_id == "d")));
         assert!(plan.contains(&MergeAction::Push("e".into())));
         assert!(plan.contains(&MergeAction::Pull("f".into())));
+    }
+
+    #[test]
+    fn delete_vs_delete_converges_and_manifest_escapes_are_strict() {
+        // Both sides deleted, tombstones carry different hashes.
+        let base = manifest("laptop", &[("a", "aa", false)]);
+        let local = manifest("laptop", &[("a", "a1", true)]);
+        let remote = manifest("phone", &[("a", "a2", true)]);
+        let plan = plan_merge(&base, &local, &remote, &BTreeMap::new(), "2026-12-17");
+        assert_eq!(plan, vec![MergeAction::Converged("a".into())]);
+
+        // Device ids containing the clock field's structural
+        // characters round-trip instead of corrupting the clock.
+        let mut m = manifest("lap,top=1", &[("a", "aa", false)]);
+        m.records.get_mut("a").unwrap().clock =
+            [("lap,top=1".into(), 3), ("phone".into(), 1)].into();
+        m.records.get_mut("a").unwrap().attachment_hashes = vec!["b".repeat(64)];
+        assert_eq!(parse_manifest(&serialize_manifest(&m)).unwrap(), m);
+
+        // Strictness: malformed attachment hash and duplicate clock
+        // device are errors, not silently accepted records.
+        let text = serialize_manifest(&m);
+        assert!(parse_manifest(&text.replace(&"b".repeat(64), "not-a-hash")).is_err());
+        let dup = text.replace("phone=1", "lap\\,top\\=1=9");
+        assert!(parse_manifest(&dup).is_err());
     }
 }

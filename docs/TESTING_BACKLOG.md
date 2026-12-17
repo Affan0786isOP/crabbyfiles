@@ -224,17 +224,17 @@ app, the testing still owed before the app can be called done.
 ### Terminal (Remy)
 
 - [ ] Standard end gate for the completed app
-- [ ] Whole-app run (remy/terminal-whole) owed tests, check off
-      only with evidence: theme persistence round-trip +
-      settings-panel theme control; session save/load through
-      the atomic owner-only library path (no raw write/read in
-      main); Unix spawn env isolation (execve, TERM/COLORTERM
-      only in child, no process-env mutation), chdir-failure
-      and NUL-arg refusal, Drop with wedged reader; OSC 7 cwd
-      at the aligned 16 KiB payload cap; strict CLI errors;
-      profile-import input/profile/field caps and sanitized
-      CLI output; settings + split-down Light/Dark/Glass
-      screenshot pass with exact gallery recount
+- [x] Whole-app run (remy/terminal-whole) owed tests:
+      theme persistence round-trip + settings-panel theme
+      control, atomic owner-only save/load wiring, execve
+      child-env isolation (real bash PTY), aligned 16 KiB
+      OSC payload cap, profile-import caps, settings +
+      split-down Light/Dark/Glass screenshots with exact
+      gallery recount — evidenced in the PR end gate
+- [ ] Whole-app run leftovers needing real hardware/other
+      lanes: chdir-failure/NUL-arg/Drop-wedged-reader fault
+      injection, Windows ConPTY write path, standalone
+      i18n (suite catalog extraction is chief lane)
 - [ ] Real Windows ConPTY + PowerShell (pwsh → powershell → cmd
       preference) on Roshan's machine
 - [ ] XTWINOPS/selection/scrollback behavior against reference
