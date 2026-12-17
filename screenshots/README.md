@@ -217,6 +217,15 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ### archive-create-7z-light.png
 <img src="apps/archive/archive-create-7z-light.png" width="720" alt="archive-create-7z-light.png">
 
+### archive-filtered-dark.png
+<img src="apps/archive/archive-filtered-dark.png" width="720" alt="archive-filtered-dark.png">
+
+### archive-filtered-glass.png
+<img src="apps/archive/archive-filtered-glass.png" width="720" alt="archive-filtered-glass.png">
+
+### archive-filtered-light.png
+<img src="apps/archive/archive-filtered-light.png" width="720" alt="archive-filtered-light.png">
+
 ### archive-dark.png
 <img src="apps/archive/archive-dark.png" width="720" alt="archive-dark.png">
 
@@ -243,6 +252,24 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 
 ### archive-mtime-restore-light.png
 <img src="apps/archive/archive-mtime-restore-light.png" width="720" alt="archive-mtime-restore-light.png">
+
+### archive-multi-select-dark.png
+<img src="apps/archive/archive-multi-select-dark.png" width="720" alt="archive-multi-select-dark.png">
+
+### archive-multi-select-glass.png
+<img src="apps/archive/archive-multi-select-glass.png" width="720" alt="archive-multi-select-glass.png">
+
+### archive-multi-select-light.png
+<img src="apps/archive/archive-multi-select-light.png" width="720" alt="archive-multi-select-light.png">
+
+### archive-no-matches-dark.png
+<img src="apps/archive/archive-no-matches-dark.png" width="720" alt="archive-no-matches-dark.png">
+
+### archive-no-matches-glass.png
+<img src="apps/archive/archive-no-matches-glass.png" width="720" alt="archive-no-matches-glass.png">
+
+### archive-no-matches-light.png
+<img src="apps/archive/archive-no-matches-light.png" width="720" alt="archive-no-matches-light.png">
 
 ### archive-password-dark.png
 <img src="apps/archive/archive-password-dark.png" width="720" alt="archive-password-dark.png">

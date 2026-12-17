@@ -1399,6 +1399,9 @@ nothing here claims real-Windows/Mac proof.
    Clock a11y + Notes scales/a11y; Calendar 45 after the
    day/agenda/search states round (issue #11, demo data,
    Light/Dark/Glass, visually inspected); gallery 1099 PNGs, index
+   Clock a11y + Notes scales/a11y; Archive 37 after the
+   filtered/multi-select/no-matches listing-states round
+   (issue #11); gallery 1099 PNGs, index
    counts verified against disk, all PNGs referenced in
    the index; sha256 audit finds only the round-5
    media-aac-huffman trio byte-identical to media-aac-synth.
