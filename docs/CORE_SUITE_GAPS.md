@@ -766,7 +766,10 @@ nothing here claims real-Windows/Mac proof.
 
 ## Remaining, ranked
 
-1. Media decode depth: SILK/Hybrid Opus, AAC Huffman
+1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer
+   stage-1 parsing landed: header/LBRR/stereo weights/frame
+   type/gains/LSF stage-1 on libopus fixtures; LSF stage-2,
+   pitch/LTP, excitation, LPC synthesis still missing), AAC Huffman
    spectral/scalefactor decoding + TNS/PNS/MS tools (ADTS
    index, config parsing, dequantizer and IMDCT/filterbank
    landed round 4; still indexed-only until Huffman lands),
