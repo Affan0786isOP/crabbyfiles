@@ -1082,6 +1082,7 @@ mod windows {
         ace_size: u16,
     }
 
+    #[link(name = "advapi32")]
     extern "system" {
         fn GetNamedSecurityInfoW(
             name: *const u16,
