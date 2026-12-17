@@ -94,7 +94,9 @@ new dependencies). Container/codec work is reused read-only from
 - Light / Dark / Glass themes, Windows-familiar toolbar + table +
   sidebar layout, drop an archive to open it, drop files to queue.
 - Containment: open is size-capped (512 MiB) with a listed-entry
-  cap; read/preview/test enforce the decompression-bomb budget
+  cap; preview refuses entries declaring over 64 MiB (named
+  limit, extract instead) rather than decoding them into RAM;
+  read/preview/test enforce the decompression-bomb budget
   before inflating; extraction decode-verifies every entry
   (CRC + decoded size vs listing) before writing anything, so a
   corrupt or size-lying entry leaves no partial tree (I/O errors

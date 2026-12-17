@@ -62,6 +62,26 @@ version (currently 0.2.0, pre-release; packaging prep on
   long action-result statuses remain English (honest limit).
   French locale Light/Dark/Glass screenshot trio added.
 
+### Viewer/Archive hardening + render decoder caps (2026-12-17)
+- **Render**: PNG/BMP/PPM/GIF decoders enforce a 100M-pixel
+  cap from header geometry (u64 math, before allocation);
+  BMP/PPM data-length pre-checks; GIF frame-count (10k) and
+  composited-pixel (128M) caps mirroring APNG. Crafted huge
+  headers are named errors, not OOM/abort.
+- **Image Viewer**: sidecar writes (`.crabbyedit`,
+  `.crabby-library`, GUI + agent) are atomic and refuse
+  planted symlinks; image reads bounded 512 MiB, sidecars
+  4 MiB/64 KiB (oversized ignored+reported, never partial);
+  library sidecar line/field/tag/member caps; gallery scan
+  capped 5000 with truncation surfaced in status; recents/
+  slideshow prefs bounded-load + atomic 0600 no-clobber save;
+  export fsyncs before reporting success.
+- **Archive**: preview refuses entries declaring over
+  64 MiB with a named limit (extract instead) instead of
+  decoding gigabytes into RAM to classify a head; prefs
+  bounded-load + atomic 0600 symlink-refusing no-clobber
+  save. Extraction budget and agent 1 MiB cap unchanged.
+
 ### Store Leap-1 finalization (chief, 2026-12-17)
 - **Store**: manifest completed (hand-written long description
   — first in the suite, validator-enforced — honest no-claim

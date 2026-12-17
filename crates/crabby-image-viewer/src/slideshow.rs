@@ -146,16 +146,16 @@ impl SlideshowSettings {
     }
 
     pub fn load(path: &std::path::Path) -> Self {
-        std::fs::read_to_string(path)
+        crate::safeio::read_text_bounded(path, crate::safeio::MAX_PREFS_BYTES, "slideshow settings")
             .map(|t| Self::from_text(&t))
             .unwrap_or_default()
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, self.clamped().to_text())
+        crate::safeio::write_prefs_atomic(path, &self.clamped().to_text())
     }
 
     /// Status fragment, e.g. `5s · loop off · shuffle on`.
