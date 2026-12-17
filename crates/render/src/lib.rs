@@ -21,6 +21,6 @@ pub mod webp;
 pub use framebuffer::Framebuffer;
 pub use image::{decode_image, Image, ImageError};
 pub use painter::{CornerRadii, Painter};
-pub use pdf::{is_pdf, render_pdf_first_page, PdfDocument};
+pub use pdf::{is_pdf, render_pdf_first_page, PdfDocument, PdfOptionalContentGroup};
 pub use scene::{Scene, SceneStats};
 pub use svg::{decode_svg, is_svg};

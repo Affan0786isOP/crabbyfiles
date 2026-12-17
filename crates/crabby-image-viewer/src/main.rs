@@ -22,6 +22,11 @@
 //!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
 //!   crabby-image-viewer --demo --render out.ppm --view exif
+//!   CRABBY_UI_SCALE=125|150 --demo --render out.ppm
+//! Display scale: the logical size stays fixed (1280x800 by
+//! default) while the framebuffer and painter scale follow
+//! `CRABBY_UI_SCALE`, so 125% renders 1600x1000 and 150%
+//! renders 1920x1200 of real scaled painting, not an upscale.
 //!
 //! Accessibility (issue #9, same pattern as Archive/Backup):
 //! every painted control is registered each frame in one
@@ -73,6 +78,46 @@ fn status_h() -> f32 {
 }
 const INFO_W: f32 = 308.0;
 const EDIT_W: f32 = 330.0;
+
+/// Display/UI scale (1.0 = 100%) from the shared density
+/// settings (`CRABBY_UI_SCALE` in screenshot QA). Headless
+/// renders paint at this scale into a proportionally larger
+/// framebuffer with the logical size fixed, matching the live
+/// window's `scale_factor` path.
+fn ui_scale() -> f32 {
+    crabby_suite_ui::current_density().ui()
+}
+
+/// Sub-linear growth for fixed layout geometry at display
+/// scale: text grows with the full scale, so panels, toolbar
+/// buttons and the filmstrip must grow too or labels truncate
+/// (at 150% "Gallery"/"Albums"/"Rotate"/"Theme" ellipsised in
+/// fixed-width buttons), but growing them at the full rate
+/// would crowd out the photo. `rate` is the fraction of the
+/// scale excess applied.
+fn grown(base: f32, scale: f32, rate: f32) -> f32 {
+    base * (1.0 + (scale - 1.0).max(0.0) * rate)
+}
+
+fn info_w() -> f32 {
+    grown(INFO_W, ui_scale(), 0.55)
+}
+fn edit_w() -> f32 {
+    grown(EDIT_W, ui_scale(), 0.5)
+}
+fn film_h() -> f32 {
+    grown(FILM_H, ui_scale(), 0.35)
+}
+
+/// Physical framebuffer size for a logical size at display
+/// scale (1280x800 -> 1600x1000 at 125%, 1920x1200 at 150%).
+fn render_physical_size(logical: (u32, u32), scale: f32) -> (u32, u32) {
+    let scale = scale.max(0.1);
+    (
+        ((logical.0 as f32 * scale).round() as u32).max(1),
+        ((logical.1 as f32 * scale).round() as u32).max(1),
+    )
+}
 
 // ---------- text (same pattern as crabby-shell) ----------
 struct Text {
@@ -214,6 +259,9 @@ struct App {
     resample: Resample,
     /// Keyboard-focused slider row in the Edit panel (Tab).
     edit_focus: usize,
+    /// Last sidecar text written for the current photo, so
+    /// autosave only touches disk when edits actually change.
+    sidecar_written: Option<String>,
     preview_cache: Option<(usize, EditStack, Filter, Image)>,
     album_filter: Option<Vec<usize>>,
     album_title: String,
@@ -291,6 +339,7 @@ impl App {
             export_max_dim: 0,
             resample: Resample::Bicubic,
             edit_focus: 0,
+            sidecar_written: None,
             preview_cache: None,
             album_filter: None,
             album_title: String::new(),
@@ -410,6 +459,7 @@ impl App {
         self.error = None;
         self.history = EditHistory::default();
         self.filter = Filter::None;
+        self.sidecar_written = None;
         self.preview_cache = None;
         self.compare_before = false;
         self.transform = ViewTransform::default();
@@ -443,8 +493,23 @@ impl App {
         if self.tiff_page == 0 {
             if let Ok(text) = std::fs::read_to_string(&sidecar) {
                 if let Some(stack) = EditStack::from_sidecar(&text) {
-                    if !stack.is_identity() {
+                    // The filter rides in the same sidecar as an
+                    // extra line EditStack ignores (forward
+                    // compatible); a filter-only sidecar counts.
+                    let filter = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("filter "))
+                        .and_then(|name| {
+                            FILTERS
+                                .iter()
+                                .find(|(_, label)| *label == name.trim())
+                                .map(|(f, _)| *f)
+                        })
+                        .unwrap_or(Filter::None);
+                    if !stack.is_identity() || !filter.is_none() {
                         self.history = EditHistory::new(stack);
+                        self.filter = filter;
+                        self.sidecar_written = Some(text);
                         self.status = "Edits loaded from sidecar".into();
                     }
                 }
@@ -1016,6 +1081,50 @@ impl App {
         Some(rendered)
     }
 
+    /// Sidecar text for the current edit stack + filter.
+    fn edit_sidecar_text(&self) -> String {
+        let label = FILTERS
+            .iter()
+            .find(|(f, _)| *f == self.filter)
+            .map(|(_, label)| *label)
+            .unwrap_or("None");
+        format!("{}filter {label}\n", self.history.current().to_sidecar())
+    }
+
+    /// Autosave crop/rotation/flips/adjustments/filter to the
+    /// `.crabbyedit` sidecar as soon as they change, not only
+    /// on export, so closing the viewer never loses an edit.
+    /// Identity edits remove the sidecar. Demo items and
+    /// TIFF pages past page 0 never write. Best-effort: a
+    /// read-only folder keeps the in-memory edit. Returns
+    /// true when disk was touched.
+    fn persist_edit_sidecar(&mut self) -> bool {
+        if self.tiff_page != 0 {
+            return false;
+        }
+        let Some(path) = self.current().and_then(|i| i.path.clone()) else {
+            return false;
+        };
+        let sidecar = format!("{}.crabbyedit", path.display());
+        if self.history.current().is_identity() && self.filter.is_none() {
+            if self.sidecar_written.take().is_some() {
+                let _ = std::fs::remove_file(&sidecar);
+                return true;
+            }
+            return false;
+        }
+        let text = self.edit_sidecar_text();
+        if self.sidecar_written.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        if std::fs::write(&sidecar, &text).is_ok() {
+            self.sidecar_written = Some(text);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Export through the real pipeline (edit stack -> filter ->
     /// resize-to-fit -> encode) next to the original (demo:
     /// current directory) and persist the sidecar. Formats are
@@ -1055,7 +1164,10 @@ impl App {
             Ok(()) => {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
                     let sidecar = format!("{}.crabbyedit", path.display());
-                    let _ = std::fs::write(&sidecar, stack.to_sidecar());
+                    let text = self.edit_sidecar_text();
+                    if std::fs::write(&sidecar, &text).is_ok() {
+                        self.sidecar_written = Some(text);
+                    }
                 }
                 let quality_note = if self.export_format == ExportFormat::Jpeg {
                     format!(" q{}", self.export_jpeg_quality)
@@ -1076,9 +1188,9 @@ impl App {
 
 fn right_w(app: &App) -> f32 {
     if app.edit_open {
-        EDIT_W
+        edit_w()
     } else if app.info {
-        INFO_W
+        info_w()
     } else {
         0.0
     }
@@ -1115,7 +1227,7 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
         return Rect::new(0.0, 0.0, (w - right_w(app)).max(50.0), h);
     }
     let film = if app.items.len() > 1 && !app.albums_open {
-        FILM_H
+        film_h()
     } else {
         0.0
     };
@@ -1158,12 +1270,19 @@ fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
         ),
         (Action::Theme, "Theme".into(), 62.0),
     ];
-    let total: f32 = defs.iter().map(|d| d.2 + 6.0).sum();
+    // Buttons grow sub-linearly with display scale so their
+    // (fully scaled) labels keep fitting; the row stays inside
+    // the density-scaled title band instead of a fixed 34px.
+    let factor = grown(1.0, ui_scale(), 0.6);
+    let gap = 6.0 * factor;
+    let total: f32 = defs.iter().map(|d| d.2 * factor + gap).sum();
+    let bh = (top_h() * 0.63).clamp(34.0, 54.0);
+    let by = (top_h() - bh) / 2.0;
     let mut x = w - total - 8.0;
     defs.into_iter()
         .map(|(action, label, bw)| {
-            let r = Rect::new(x, 10.0, bw, 34.0);
-            x += bw + 6.0;
+            let r = Rect::new(x, by, bw * factor, bh);
+            x += bw * factor + gap;
             (r, action, label)
         })
         .collect()
@@ -1173,19 +1292,24 @@ fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
     if app.items.len() < 2 || app.grid || app.albums_open || !app.chrome {
         return Vec::new();
     }
-    let cell_w = 104.0;
+    let cell_w = grown(104.0, ui_scale(), 0.35);
     let visible = ((w - 24.0) / cell_w).floor().max(1.0) as usize;
     let start = app
         .index
         .saturating_sub(visible / 2)
         .min(app.items.len().saturating_sub(visible));
-    let y = h - status_h() - FILM_H + 8.0;
+    let y = h - status_h() - film_h() + 8.0;
     (start..(start + visible).min(app.items.len()))
         .enumerate()
         .map(|(slot, i)| {
             (
                 i,
-                Rect::new(12.0 + slot as f32 * cell_w, y, cell_w - 8.0, FILM_H - 16.0),
+                Rect::new(
+                    12.0 + slot as f32 * cell_w,
+                    y,
+                    cell_w - 8.0,
+                    film_h() - 16.0,
+                ),
             )
         })
         .collect()
@@ -1496,6 +1620,11 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 EditBtn::FlipV => HitMeta::button("Flip vertical")
                     .role(ui::Role::ToggleButton)
                     .checked(stack.flip_v),
+                EditBtn::RotateEdit => HitMeta::button(format!(
+                    "Rotate edit 90 degrees clockwise (now {} degrees)",
+                    stack.quarter_turns as u32 * 90
+                ))
+                .shortcut("Q"),
                 EditBtn::Compare => HitMeta::button("Compare before edit")
                     .role(ui::Role::ToggleButton)
                     .checked(app.compare_before),
@@ -1522,7 +1651,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     } else if app.info {
         let top = if app.chrome { top_h() } else { 0.0 };
         let bottom = if app.chrome { h - status_h() } else { h };
-        let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+        let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
         let layout = curation_layout(panel, bottom);
         let entry = app.current_entry();
         let favorite = entry.map(|e| e.favorite).unwrap_or(false);
@@ -1804,6 +1933,7 @@ fn poll_a11y_commands(app: &mut App) -> bool {
                         let start = app.history.current();
                         edit_slider_value(app, i.min(9), value as f32);
                         app.history.commit_from(edit_slider_label(i.min(9)), start);
+                        app.persist_edit_sidecar();
                     }
                 }
             }
@@ -1932,7 +2062,8 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         suite::CRAB.with_alpha(210),
     );
     // Gradient crab app tile (drawn mark, never a letter/emoji).
-    let tile = Rect::new(12.0, top_h() / 2.0 - 16.0, 32.0, 32.0);
+    let tile_s = grown(32.0, ui_scale(), 0.6);
+    let tile = Rect::new(12.0, top_h() / 2.0 - tile_s / 2.0, tile_s, tile_s);
     p.rounded_rect_gradient(tile, 9.0, pal.accent_top, pal.accent);
     p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
     suite::crab_mark(
@@ -1942,13 +2073,25 @@ fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         Color::WHITE,
     );
     let buttons = toolbar(app, w);
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - 60.0;
+    let title_x = tile.right() + 10.0;
+    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 12.0;
     let title = app
         .current()
         .map(|i| i.name.clone())
         .unwrap_or_else(|| "Crabby Image Viewer".into());
-    let title = text.fit(&title, 16.0, title_max.max(40.0));
-    text.draw(p, &title, 54.0, top_h() / 2.0 + 6.0, 16.0, pal.on_chrome);
+    // Title type grows sub-linearly at display scale: at the
+    // full rate the filename ellipsised beside the wider
+    // toolbar even though the band had room for it.
+    let title_size = 16.0 / grown(1.0, ui_scale(), 0.65);
+    let title = text.fit(&title, title_size, title_max.max(40.0));
+    text.draw(
+        p,
+        &title,
+        title_x,
+        top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
+        title_size,
+        pal.on_chrome,
+    );
     for (r, action, label) in buttons {
         let active = match action {
             Action::Gallery => app.grid,
@@ -2210,7 +2353,7 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         return;
     }
     let theme = app.theme;
-    let strip = Rect::new(0.0, h - status_h() - FILM_H, w, FILM_H);
+    let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
     // Navy filmstrip tray matching the toolbar/status chrome.
     let pal = app.a11y.palette(theme.kind);
     let (top, bottom) = if theme.is_glass() {
@@ -2723,8 +2866,8 @@ struct EditLayout {
 fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
-        panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
-        sliders_top: top + 136.0,
+        panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
+        sliders_top: top + grown(136.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
         // options still fit the panel at large densities.
         slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
@@ -2768,6 +2911,7 @@ enum EditBtn {
     Reset,
     FlipH,
     FlipV,
+    RotateEdit,
     Compare,
     Export,
     Aspect(usize),
@@ -2816,14 +2960,15 @@ fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> 
     let row3 = [
         (EditBtn::FlipH, "Flip H"),
         (EditBtn::FlipV, "Flip V"),
+        (EditBtn::RotateEdit, "Rotate"),
         (EditBtn::Compare, "Before"),
     ];
     for (i, (btn, label)) in row3.iter().enumerate() {
         out.push((
             Rect::new(
-                x + i as f32 * (inner / 3.0),
+                x + i as f32 * (inner / 4.0),
                 y + 80.0,
-                inner / 3.0 - 6.0,
+                inner / 4.0 - 6.0,
                 32.0,
             ),
             *btn,
@@ -3116,23 +3261,36 @@ struct CurationLayout {
 }
 
 fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
+    // Card geometry grows sub-linearly with display scale so
+    // the scaled labels ("Favorited", album button) keep
+    // fitting their controls at 125%/150%.
+    let f = grown(1.0, ui_scale(), 0.45);
+    let card_h = 178.0 * f;
     let card = Rect::new(
         panel.x() + 14.0,
-        bottom - 192.0,
+        bottom - card_h - 14.0,
         panel.width() - 28.0,
-        178.0,
+        card_h,
     );
     let x = card.x() + 14.0;
     let inner = card.width() - 28.0;
+    let fav_w = grown(118.0, ui_scale(), 0.6);
+    let star_w = grown(26.0, ui_scale(), 0.45);
+    let add_w = grown(58.0, ui_scale(), 0.6);
     CurationLayout {
         card,
-        favorite: Rect::new(x, card.y() + 36.0, 118.0, 34.0),
+        favorite: Rect::new(x, card.y() + 36.0 * f, fav_w, 34.0 * f),
         stars: std::array::from_fn(|i| {
-            Rect::new(x + 128.0 + i as f32 * 26.0, card.y() + 36.0, 24.0, 34.0)
+            Rect::new(
+                x + fav_w + 10.0 + i as f32 * star_w,
+                card.y() + 36.0 * f,
+                star_w - 2.0,
+                34.0 * f,
+            )
         }),
-        tag_field: Rect::new(x, card.y() + 94.0, inner - 66.0, 34.0),
-        tag_add: Rect::new(x + inner - 58.0, card.y() + 94.0, 58.0, 34.0),
-        album: Rect::new(x, card.y() + 136.0, inner, 34.0),
+        tag_field: Rect::new(x, card.y() + 94.0 * f, inner - add_w - 8.0, 34.0 * f),
+        tag_add: Rect::new(x + inner - add_w, card.y() + 94.0 * f, add_w, 34.0 * f),
+        album: Rect::new(x, card.y() + 136.0 * f, inner, 34.0 * f),
     }
 }
 
@@ -3150,11 +3308,12 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         },
     );
     p.border(card, 12.0, 1.0, theme.border);
+    let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
         "Library",
         card.x() + 14.0,
-        card.y() + 24.0,
+        card.y() + 24.0 * f,
         14.0,
         theme.text,
     );
@@ -3191,7 +3350,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         draw_star(
             p,
             r.center(),
-            10.0,
+            grown(10.0, ui_scale(), 0.45),
             if filled {
                 ACCENT
             } else {
@@ -3212,7 +3371,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
         p,
         &tag_line,
         card.x() + 14.0,
-        card.y() + 86.0,
+        card.y() + 86.0 * f,
         12.0,
         theme.text_muted,
     );
@@ -3293,7 +3452,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
 fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     let layout = curation_layout(panel, bottom);
     if layout.favorite.contains(pt) {
         app.toggle_favorite();
@@ -3316,7 +3475,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = app.theme;
     let top = if app.chrome { top_h() } else { 0.0 };
     let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
     if theme.is_glass() {
         p.glass_panel(
             panel,
@@ -3333,14 +3492,22 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         1.0,
         theme.border,
     );
-    text.draw(p, "Info", panel.x() + 18.0, top + 34.0, 19.0, theme.text);
+    let f = grown(1.0, ui_scale(), 0.5);
+    text.draw(
+        p,
+        "Info",
+        panel.x() + 18.0,
+        top + 34.0 * f,
+        19.0,
+        theme.text,
+    );
     let name = app.current().map(|i| i.name.clone()).unwrap_or_default();
-    let name = text.fit(&name, 13.0, INFO_W - 36.0);
+    let name = text.fit(&name, 13.0, panel.width() - 36.0);
     text.draw(
         p,
         &name,
         panel.x() + 18.0,
-        top + 58.0,
+        top + 58.0 * f,
         13.0,
         theme.text_muted,
     );
@@ -3379,24 +3546,28 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             "No EXIF metadata in this image.",
             panel.x() + 18.0,
-            top + 96.0,
+            top + 96.0 * f,
             13.0,
             theme.text_muted,
         );
     }
-    let mut y = top + 88.0;
+    let mut y = top + 88.0 * f;
     for (label, value) in rows {
-        if y > bottom - 212.0 {
+        if y > bottom - grown(178.0, ui_scale(), 0.45) - 30.0 {
             break;
         }
         text.draw(p, &label, panel.x() + 18.0, y, 12.5, theme.text_faint);
-        let value = text.fit(&value, 13.5, INFO_W - 140.0);
+        // Value gets whatever the (scaled) label leaves, so
+        // long values stop ellipsising at 125%/150% just
+        // because the reserve was a fixed 140px.
+        let label_w = text.width(&label, 12.5);
+        let value = text.fit(&value, 13.5, (panel.width() - 48.0 - label_w).max(40.0));
         let vw = text.width(&value, 13.5);
         text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, theme.text);
-        y += 27.0;
+        y += 27.0 * grown(1.0, ui_scale(), 0.25);
         p.line(
-            Point::new(panel.x() + 18.0, y - 18.0),
-            Point::new(panel.right() - 18.0, y - 18.0),
+            Point::new(panel.x() + 18.0, y - 18.0 * f),
+            Point::new(panel.right() - 18.0, y - 18.0 * f),
             1.0,
             theme.border.with_alpha(90),
         );
@@ -3446,15 +3617,6 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
             .into()
     };
-    let hint = text.fit(&hint, 12.5, w * 0.44);
-    text.draw(
-        p,
-        &hint,
-        w / 2.0 - text.width(&hint, 12.5) / 2.0,
-        bar.center().y + 4.5,
-        12.5,
-        pal.on_chrome_muted,
-    );
     let right = if app.image.is_none() {
         String::new()
     } else {
@@ -3477,6 +3639,24 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.5,
         pal.on_chrome,
     );
+    // Hint gets the space actually left between the left and
+    // right segments (a fixed 44% of width ellipsised it at
+    // 125%/150% even when the bar had room), centred in it.
+    let left_end = 14.0 + text.width(&left, 12.5);
+    let right_start = w - text.width(&right, 12.5) - 14.0;
+    let avail = (right_start - left_end - 32.0).max(0.0);
+    if avail > 60.0 {
+        let hint = text.fit(&hint, 12.5, avail);
+        let hint_w = text.width(&hint, 12.5);
+        text.draw(
+            p,
+            &hint,
+            left_end + (right_start - left_end - hint_w) / 2.0,
+            bar.center().y + 4.5,
+            12.5,
+            pal.on_chrome_muted,
+        );
+    }
 }
 
 // ---------- input ----------
@@ -3524,11 +3704,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    if app.edit_open && x >= w - EDIT_W {
+    if app.edit_open && x >= w - edit_w() {
         edit_panel_click(app, pt, w, h);
         return;
     }
-    if app.info && x >= w - INFO_W {
+    if app.info && x >= w - info_w() {
         if !curation_click(app, pt, w, h) {
             app.tag_focus = false;
         }
@@ -3626,7 +3806,75 @@ fn edit_slider_nudge(app: &mut App, dir: f32) {
     let start = app.history.current();
     edit_slider_value(app, i, frac);
     app.history.commit_from(edit_slider_label(i), start);
+    app.persist_edit_sidecar();
     app.status = format!("{} (Tab focus, arrows adjust)", edit_slider_label(i));
+}
+
+/// Reset the focused slider to its neutral value (Home in the
+/// Edit panel), as one undoable commit.
+fn edit_slider_reset(app: &mut App) {
+    let i = app.edit_focus.min(9);
+    let start = app.history.current();
+    let mut next = start;
+    if i < 9 {
+        next.adj.set_slider(i, 0.0);
+    } else {
+        next.straighten_deg = 0.0;
+    }
+    app.history.replace_current(next);
+    app.history
+        .commit_from(format!("Reset {}", edit_slider_label(i)), start);
+    app.preview_cache = None;
+    app.persist_edit_sidecar();
+    app.status = format!("{} reset to neutral", edit_slider_label(i));
+}
+
+/// Cycle the crop aspect preset (X in the Edit panel): the
+/// preset after the one whose centered crop matches the
+/// current crop, wrapping; Free clears to the full frame.
+fn edit_cycle_aspect(app: &mut App) {
+    let Some(img) = &app.image else { return };
+    let (iw, ih) = (img.width, img.height);
+    let stack = app.history.current();
+    let cur = AspectPreset::ALL.iter().position(|preset| {
+        let crop = match preset.ratio(iw, ih) {
+            Some(ratio) => CropRect::centered_aspect(iw, ih, Some(ratio)),
+            None => CropRect::FULL,
+        };
+        (crop.x - stack.crop.x).abs() < 0.001
+            && (crop.y - stack.crop.y).abs() < 0.001
+            && (crop.w - stack.crop.w).abs() < 0.001
+            && (crop.h - stack.crop.h).abs() < 0.001
+    });
+    // Advance to the next preset that actually changes the
+    // crop (Original on an uncropped photo is the full frame,
+    // so it must not swallow a keypress).
+    let start = cur.map_or(0, |i| i + 1);
+    let mut chosen = None;
+    for step in 0..AspectPreset::ALL.len() {
+        let preset = AspectPreset::ALL[(start + step) % AspectPreset::ALL.len()];
+        let crop = match preset.ratio(iw, ih) {
+            Some(ratio) => CropRect::centered_aspect(iw, ih, Some(ratio)),
+            None => CropRect::FULL,
+        };
+        if (crop.w - stack.crop.w).abs() > 0.001 || (crop.h - stack.crop.h).abs() > 0.001 {
+            chosen = Some((preset, crop));
+            break;
+        }
+    }
+    let Some((next_preset, crop)) = chosen else {
+        return;
+    };
+    let mut next = stack;
+    next.crop = crop;
+    if app
+        .history
+        .apply(format!("Crop {}", next_preset.label()), next)
+    {
+        app.preview_cache = None;
+        app.persist_edit_sidecar();
+        app.status = format!("Crop aspect: {} (X cycles)", next_preset.label());
+    }
 }
 
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
@@ -3644,6 +3892,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             let frac = (pt.x - track.x()) / track.width();
             edit_slider_value(app, i, frac);
             app.history.commit_from(edit_slider_label(i), start);
+            app.persist_edit_sidecar();
             return;
         }
     }
@@ -3694,6 +3943,17 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 next.flip_v = !next.flip_v;
                 app.history.apply("Flip vertical", next);
                 app.preview_cache = None;
+            }
+            EditBtn::RotateEdit => {
+                let mut next = stack;
+                next.quarter_turns = (next.quarter_turns + 1) % 4;
+                if app.history.apply("Rotate 90\u{b0}", next) {
+                    app.status = format!(
+                        "Edit rotation {} degrees (saved in sidecar)",
+                        app.history.current().quarter_turns as u32 * 90
+                    );
+                    app.preview_cache = None;
+                }
             }
             EditBtn::Compare => app.compare_before = !app.compare_before,
             EditBtn::Export => app.export_edited(),
@@ -3771,6 +4031,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 }
             }
         }
+        app.persist_edit_sidecar();
         return;
     }
 }
@@ -3880,6 +4141,37 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         }
     }
     let focused = app.a11y.focused_id().map(str::to_string);
+    // Edit undo/redo from the keyboard router itself (the
+    // window handler also maps these; routing here keeps the
+    // behaviour identical in tests and headless states).
+    if modifiers.ctrl && app.edit_open {
+        if let Key::Char(c) = key {
+            match c.to_ascii_lowercase() {
+                'z' if modifiers.shift => {
+                    if let Some(label) = app.history.redo() {
+                        app.status = format!("Redid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                'z' => {
+                    if let Some(label) = app.history.undo() {
+                        app.status = format!("Undid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                'y' => {
+                    if let Some(label) = app.history.redo() {
+                        app.status = format!("Redid {label}");
+                        app.preview_cache = None;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
     // Enter/Space activate the focused control; with no focus
     // they keep their legacy meanings below.
     if matches!(key, Key::Enter | Key::Space) && focused.is_some() {
@@ -3925,6 +4217,42 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
         {
             edit_slider_nudge(app, if key == Key::Left { -1.0 } else { 1.0 });
             return false;
+        }
+        // Edit-panel keyboard depth: Up/Down move between
+        // sliders, PageUp/PageDown coarse-nudge, Home resets
+        // the focused slider to neutral. Only while the panel
+        // owns focus (no focus or a slider), so photo/group
+        // navigation elsewhere is unchanged.
+        if app.edit_open
+            && (focused.is_none()
+                || focused
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("edit-slider:")))
+        {
+            match key {
+                Key::Up | Key::Down => {
+                    let delta = if key == Key::Up { 9 } else { 1 };
+                    app.edit_focus = (app.edit_focus + delta) % 10;
+                    let id = format!("edit-slider:{}", app.edit_focus);
+                    if !app.a11y.focus(&id) {
+                        app.pending_focus = Some(id);
+                    }
+                    app.status = format!(
+                        "{} slider (Up/Down choose, arrows adjust, Home resets)",
+                        edit_slider_label(app.edit_focus)
+                    );
+                    return false;
+                }
+                Key::PageUp | Key::PageDown => {
+                    edit_slider_nudge(app, if key == Key::PageUp { 5.0 } else { -5.0 });
+                    return false;
+                }
+                Key::Home => {
+                    edit_slider_reset(app);
+                    return false;
+                }
+                _ => {}
+            }
         }
         if in_group {
             match app.a11y.handle_key(nav_key) {
@@ -4020,6 +4348,34 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             ']' => app.set_tiff_page(1),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
+            'x' if app.edit_open => edit_cycle_aspect(app),
+            'h' if app.edit_open => {
+                let mut next = app.history.current();
+                next.flip_h = !next.flip_h;
+                if app.history.apply("Flip horizontal", next) {
+                    app.preview_cache = None;
+                    app.status = "Flip horizontal toggled".into();
+                }
+            }
+            'j' if app.edit_open => {
+                let mut next = app.history.current();
+                next.flip_v = !next.flip_v;
+                if app.history.apply("Flip vertical", next) {
+                    app.preview_cache = None;
+                    app.status = "Flip vertical toggled".into();
+                }
+            }
+            'q' if app.edit_open => {
+                let mut next = app.history.current();
+                next.quarter_turns = (next.quarter_turns + 1) % 4;
+                if app.history.apply("Rotate 90\u{b0}", next) {
+                    app.preview_cache = None;
+                    app.status = format!(
+                        "Edit rotation {} degrees (Q rotates, saved in sidecar)",
+                        app.history.current().quarter_turns as u32 * 90
+                    );
+                }
+            }
             'f' if app.edit_open => {
                 let cur = FILTERS
                     .iter()
@@ -4037,6 +4393,9 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             _ => {}
         },
         _ => {}
+    }
+    if app.edit_open {
+        app.persist_edit_sidecar();
     }
     false
 }
@@ -4092,7 +4451,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow, P pause/replay animation,\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: Tab/Shift+Tab focus controls, Enter/Space activate, Alt+letter jumps, scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate view, F immersive, T theme, Space slideshow, P pause/replay animation,\nE edit panel (Up/Down sliders, arrows adjust, PgUp/PgDn coarse, Home reset slider, X crop aspect, H/J flip, Q rotate edit, Ctrl+Z/Y undo/redo),\n[ ] TIFF page, 0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -4185,7 +4544,7 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// the real app model into the surface being captured, and
 /// unknown names are inert. States: viewer (default), gallery,
 /// albums, library, edit, anim, apng, exif/info, zoom, empty,
-/// error, slideshow, tiff-pages.
+/// error, slideshow, tiff-pages, edit-crop.
 fn apply_render_state(app: &mut App, state: &str) {
     match state {
         "gallery" | "grid" => app.grid = true,
@@ -4346,6 +4705,25 @@ fn apply_render_state(app: &mut App, state: &str) {
             app.status.clear();
             app.rebuild_library();
         }
+        "edit-crop" => {
+            // Crop/rotate edit state driven through the real
+            // keyboard path: X cycles aspect to 1:1, Q adds a
+            // quarter turn, Down focuses Brightness, Right
+            // nudges it. Sidecar autosave is a no-op for demo
+            // items, so the shot writes nothing.
+            app.edit_open = true;
+            app.info = false;
+            app.grid = false;
+            app.albums_open = false;
+            let vp = Rect::new(0.0, 0.0, 1280.0, 800.0);
+            key_mod(app, Key::Char('x'), Modifiers::NONE, vp);
+            key_mod(app, Key::Char('q'), Modifiers::NONE, vp);
+            key_mod(app, Key::Down, Modifiers::NONE, vp);
+            key_mod(app, Key::Right, Modifiers::NONE, vp);
+            app.status =
+                "Crop 1:1 + edit rotation 90\u{b0} \u{b7} X aspect \u{b7} Q rotate \u{b7} autosaved to sidecar"
+                    .into();
+        }
         "slideshow" => {
             // Playing slideshow through the real toolbar
             // action: Pause button active, status + deadline
@@ -4460,12 +4838,19 @@ fn main() {
     apply_render_state(&mut app, &args.view);
     let text = Text::load();
     if let Some(path) = &args.render {
+        // Display scale: logical size fixed, framebuffer and
+        // painter scale follow CRABBY_UI_SCALE (125% ->
+        // 1600x1000, 150% -> 1920x1200 at the default size),
+        // the same painting path as the live window's
+        // scale_factor. Not an image upscale.
         let (w, h) = args.size;
-        let mut fb = Framebuffer::new(w, h);
+        let scale = ui_scale();
+        let (pw, ph) = render_physical_size((w, h), scale);
+        let mut fb = Framebuffer::new(pw, ph);
         if args.view == "a11y-focus" {
             // Warm draw registers the controls; Tab to the
             // filmstrip so the focus ring is visible in the shot.
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             let vp = viewport(&app, w as f32, h as f32);
             for _ in 0..40 {
                 if app
@@ -4478,7 +4863,7 @@ fn main() {
                 key_mod(&mut app, Key::Tab, Modifiers::NONE, vp);
             }
         }
-        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         if app.status == "__zoom__" {
             app.status.clear();
             let vp = viewport(&app, w as f32, h as f32);
@@ -4489,9 +4874,9 @@ fn main() {
                 3.0,
             );
             app.info = true;
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         }
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let mut ppm = format!("P6\n{pw} {ph}\n255\n").into_bytes();
         for px in fb.pixels() {
             ppm.extend_from_slice(&[
                 ((px >> 16) & 0xff) as u8,
@@ -4582,7 +4967,7 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                if app.edit_open && (x as f32) >= w as f32 - EDIT_W {
+                if app.edit_open && (x as f32) >= w as f32 - edit_w() {
                     let layout = edit_layout(w as f32, h as f32);
                     for i in 0..10 {
                         let track = edit_slider_track(&layout, i);
@@ -4614,6 +4999,7 @@ fn main() {
             }) => {
                 if let Some((index, start)) = app.edit_drag.take() {
                     app.history.commit_from(edit_slider_label(index), start);
+                    app.persist_edit_sidecar();
                     app.drag = None;
                     app.dragged = false;
                     // Skip the click path: the drag already applied.
@@ -4676,12 +5062,14 @@ fn main() {
                             if let Some(label) = app.history.undo() {
                                 app.status = format!("Undid {label}");
                                 app.preview_cache = None;
+                                app.persist_edit_sidecar();
                             }
                         }
                         Key::Char('y') | Key::Char('Y') => {
                             if let Some(label) = app.history.redo() {
                                 app.status = format!("Redid {label}");
                                 app.preview_cache = None;
+                                app.persist_edit_sidecar();
                             }
                         }
                         Key::Char('c') | Key::Char('C') => {
@@ -4765,6 +5153,36 @@ mod gui_wiring_tests {
     use super::*;
 
     #[test]
+    fn display_scale_framebuffer_dimensions_and_sublinear_layout() {
+        // Logical size fixed; physical framebuffer scales.
+        assert_eq!(render_physical_size((1280, 800), 1.0), (1280, 800));
+        assert_eq!(render_physical_size((1280, 800), 1.25), (1600, 1000));
+        assert_eq!(render_physical_size((1280, 800), 1.5), (1920, 1200));
+        // Panels grow at display scale but sub-linearly, so the
+        // photo keeps the majority of the logical width.
+        let info125 = grown(INFO_W, 1.25, 0.55);
+        let info150 = grown(INFO_W, 1.5, 0.55);
+        assert!(INFO_W < info125 && info125 < info150);
+        assert!(info150 < INFO_W * 1.5);
+        assert!(1280.0 - info150 > 800.0);
+        // Toolbar buttons grow enough for scaled labels while
+        // leaving room for the title at 150%.
+        let widths = [
+            68.0, 66.0, 48.0, 36.0, 36.0, 36.0, 62.0, 36.0, 44.0, 44.0, 64.0, 52.0, 56.0, 62.0,
+        ];
+        let factor150 = grown(1.0, 1.5, 0.6);
+        let total150: f32 = widths
+            .iter()
+            .map(|bw| bw * factor150 + 6.0 * factor150)
+            .sum();
+        assert!(total150 > widths.iter().sum::<f32>());
+        assert!(1280.0 - total150 - 8.0 > 180.0, "title room {total150}");
+        // 100% is untouched.
+        assert_eq!(grown(INFO_W, 1.0, 0.55), INFO_W);
+        assert_eq!(grown(1.0, 1.0, 0.6), 1.0);
+    }
+
+    #[test]
     fn filter_and_export_options_drive_pipeline() {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         app.open_demo();
@@ -4804,6 +5222,94 @@ mod gui_wiring_tests {
             Rect::new(0.0, 0.0, 900.0, 700.0),
         );
         assert!(app.history.current().adj.exposure_ev > before);
+    }
+
+    #[test]
+    fn edit_panel_keyboard_depth_focus_coarse_reset_aspect_flip_rotate_undo() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        app.edit_open = true;
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        // Up/Down move slider focus (wrapping), not photos.
+        let index = app.index;
+        key(&mut app, Key::Down, false, area);
+        assert_eq!(app.edit_focus, 1);
+        assert_eq!(app.index, index);
+        key(&mut app, Key::Up, false, area);
+        key(&mut app, Key::Up, false, area);
+        assert_eq!(app.edit_focus, 9, "focus wraps to Straighten");
+        // PageUp coarse-nudges straighten by 5 steps (0.2 of range).
+        key(&mut app, Key::PageUp, false, area);
+        assert!(app.history.current().straighten_deg > 5.0);
+        // Home resets the focused slider to neutral.
+        key(&mut app, Key::Home, false, area);
+        assert_eq!(app.history.current().straighten_deg, 0.0);
+        // X cycles crop aspect away from full frame, then on.
+        key(&mut app, Key::Char('x'), false, area);
+        assert!(!app.history.current().crop.is_full());
+        let first = app.history.current().crop;
+        key(&mut app, Key::Char('x'), false, area);
+        assert_ne!(app.history.current().crop, first);
+        // H/J flips, Q quarter-turn rotation (edit stack, not view).
+        key(&mut app, Key::Char('h'), false, area);
+        key(&mut app, Key::Char('j'), false, area);
+        key(&mut app, Key::Char('q'), false, area);
+        let stack = app.history.current();
+        assert!(stack.flip_h && stack.flip_v);
+        assert_eq!(stack.quarter_turns, 1);
+        assert_eq!(app.transform.rotation, Rotation::Deg0);
+        // Ctrl+Z / Ctrl+Y undo and redo through the key router.
+        key(&mut app, Key::Char('z'), true, area);
+        assert_eq!(app.history.current().quarter_turns, 0);
+        key(&mut app, Key::Char('y'), true, area);
+        assert_eq!(app.history.current().quarter_turns, 1);
+        // Rotate button exists in the panel layout.
+        let layout = edit_layout(1280.0, 800.0);
+        assert!(edit_buttons(&app, &layout)
+            .iter()
+            .any(|(_, b, _)| *b == EditBtn::RotateEdit));
+    }
+
+    #[test]
+    fn crop_rotate_filter_autosave_sidecar_and_reload() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-edit-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan-pages.tiff");
+        std::fs::write(&path, demo_multipage_tiff()).unwrap();
+        let sidecar = dir.join("scan-pages.tiff.crabbyedit");
+        let _ = std::fs::remove_file(&sidecar);
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_paths(vec![path.clone()], 0);
+        app.edit_open = true;
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        // Crop (X), edit rotation (Q) and filter (F) autosave
+        // without any export.
+        key(&mut app, Key::Char('x'), false, area);
+        key(&mut app, Key::Char('q'), false, area);
+        key(&mut app, Key::Char('f'), false, area);
+        let text = std::fs::read_to_string(&sidecar).expect("sidecar autosaved");
+        assert!(text.contains("crop "), "{text}");
+        assert!(text.contains("turns 1"), "{text}");
+        assert!(text.contains("filter Blur"), "{text}");
+        // Reload: stack + filter restored from the sidecar.
+        let mut app2 = App::new(suite::theme_for(ThemeKind::Light));
+        app2.open_paths(vec![path.clone()], 0);
+        assert_eq!(app2.history.current().quarter_turns, 1);
+        assert!(!app2.history.current().crop.is_full());
+        assert_eq!(app2.filter, Filter::GaussianBlur { sigma: 2.0 });
+        assert_eq!(app2.status, "Edits loaded from sidecar");
+        // Reset removes the sidecar (identity edits persist as
+        // absence, not a stale file).
+        app2.edit_open = true;
+        let layout = edit_layout(1280.0, 800.0);
+        let (rect, _, _) = edit_buttons(&app2, &layout)
+            .into_iter()
+            .find(|(_, b, _)| *b == EditBtn::Reset)
+            .unwrap();
+        edit_panel_click(&mut app2, rect.center(), 1280.0, 800.0);
+        assert!(!sidecar.exists(), "identity reset removes sidecar");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4929,6 +5435,18 @@ mod gui_wiring_tests {
         assert!(app.slideshow);
         assert_eq!(app.status, "Slideshow playing (Space to pause)");
         assert!(app.image.is_some());
+
+        // Edit-crop: real keyboard path (X aspect, Q rotate,
+        // Down focus, Right nudge) in the Edit panel.
+        let mut crop_app = App::new(suite::theme_for(ThemeKind::Light));
+        crop_app.open_demo();
+        apply_render_state(&mut crop_app, "edit-crop");
+        assert!(crop_app.edit_open);
+        assert_eq!(crop_app.history.current().quarter_turns, 1);
+        assert!(!crop_app.history.current().crop.is_full());
+        assert_eq!(crop_app.edit_focus, 1);
+        assert!(crop_app.history.current().adj.brightness > 0.0);
+        assert!(crop_app.status.contains("Crop 1:1"));
 
         // Unknown names are inert.
         let index = app.index;

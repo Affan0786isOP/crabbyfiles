@@ -32,6 +32,11 @@
 //!   markdown export
 //! - [`forms`] — AcroForm field parsing, validated filling,
 //!   XFDF/FDF export and XFDF import
+//! - [`optional_content`] — layer visibility evaluation
+//!   (catalog `/OCProperties`, default configuration,
+//!   OCMD policies and `/VE` expressions) shared by flat
+//!   and layout extraction; rendering applies the same
+//!   rules in the render crate
 //! - [`extract`] — layout-aware text extraction: positioned
 //!   runs (CTM/form-matrix aware, Form XObjects entered via a
 //!   resolver the scan layer supplies per page) grouped into
@@ -65,6 +70,7 @@ pub mod extract;
 pub mod forms;
 pub mod json;
 pub mod linearized;
+pub mod optional_content;
 pub mod outline_nav;
 pub mod password_prompt;
 pub mod print;
@@ -83,14 +89,15 @@ pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{
-    extract_runs, extract_runs_with_forms, layout_lines, layout_text, FormResolver, ResolvedForm,
-    TextLine, TextRun, TextWord,
+    extract_runs, extract_runs_with_forms, extract_runs_with_optional_content, layout_lines,
+    layout_text, FormResolver, PropertyDictResolver, ResolvedForm, TextLine, TextRun, TextWord,
 };
 pub use forms::{parse_form, FieldKind, FieldValue, Form, FormField};
 pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,
 };
+pub use optional_content::{OptionalContent, OptionalContentGroup};
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,
     outline_rows, prev_section_page, search_outline, section_progress, visible_rows, HitGroup,

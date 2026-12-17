@@ -158,8 +158,16 @@ tool shortcuts.
   (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
 - The agent API is a library facade with permissions,
-  confirmation and audit; it is not a network endpoint until
+  confirmation and a bounded audit trail (1024 entries, with
+  a dropped count); it is not a network endpoint until
   a suite agent bus with caller authentication exists.
+  Export never overwrites, creates the file owner-only on
+  Unix, and removes a partial file on write failure;
+  undo/redo are gated facade verbs, so hosts should not
+  drive the canvas/history fields directly. Read denials
+  are not facade-audited (host bus audit covers calls), and
+  the public canvas/history/permissions fields still let a
+  host bypass the facade entirely.
 
 ## Core (`src/lib.rs`)
 
@@ -170,9 +178,17 @@ tool shortcuts.
   demo artwork drawn with the same primitives.
 - `document` — layered document: named layers with
   visibility, opacity, 12 blend modes, paintable masks and
-  retained editable text objects, merge-down (bakes text),
-  flatten, selection geometry, and bounded whole-document
-  undo history (byte-capped).
+  retained editable text objects (capped at 512 per layer,
+  matching the project format; ids are never reissued),
+  merge-down (bakes text), flatten, selection geometry, and
+  bounded whole-document undo history (byte cap across
+  undo+redo combined, plus a 256-entry cap per stack; one
+  snapshot is always kept). Hostile model values are
+  contained rather than trusted: non-finite opacity reads
+  as invisible, non-finite mask stamps and invalid text
+  objects are refused, extreme selection geometry cannot
+  overflow, and mismatched layer sizes refuse merge-down
+  instead of truncating.
 - `text_tool` / `font_picker` — text entry + object
   rendering from the model, and the system family catalog.
 - `paint_ops` — brush dynamics (pressure/velocity/taper/
@@ -183,7 +199,8 @@ tool shortcuts.
   checked, atomic save that cannot write an unopenable
   project or truncate the previous one).
 - `agent` — semantic facade: info/pick reads, export/clear/
-  filter control behind permissions + confirmation, audit.
+  filter/undo/redo control behind permissions + confirmation,
+  bounded sanitised audit, hostile-geometry canvas refused.
 - `png` — dependency-free PNG writer (screenshot QA + export).
 
 ## Tests
