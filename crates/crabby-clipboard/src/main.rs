@@ -13,8 +13,23 @@
 //! copies made while the app is closed are not recorded.
 //! Sensitive-looking entries are masked and never written to
 //! the store file.
+//!
+//! Keyboard / assistive tech: Tab and Shift+Tab move through
+//! every control (theme switcher, capture/watch, filters,
+//! manual add, search, entry list and its pin/copy buttons,
+//! detail actions, transform row, insights) with a visible
+//! focus ring; arrows move within the filter and entry-list
+//! roving groups (selection follows focus); Enter or Space
+//! activates the focused control. Controls register accessible
+//! names/roles/states via `push_semantic`, so the same registry
+//! serves pointer, keyboard and the semantics tree, which is
+//! published to the AT-SPI bridge on Unix (issue #9: Orca
+//! screen-reader pass) so AT can browse roles and invoke
+//! actions. Sensitive entries are named by their masked
+//! preview only. Not yet verified with a real screen reader.
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -28,20 +43,20 @@ use crabby_clipboard::{
     encode_png_argb, load_history, masked_preview, relative_time, save_history,
 };
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Filter {
     All,
     Pinned,
     Kind(EntryKind),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Focus {
     None,
     Search,
@@ -52,6 +67,12 @@ struct App {
     kind: ThemeKind,
     hover: Point,
     hits: Hits,
+    /// Keyboard focus / semantics / high-contrast wiring over
+    /// the shared hit registry (see `crabby_suite_ui::a11y`).
+    a11y: SuiteA11y,
+    /// Bridge rendezvous: published tree snapshot + AT command
+    /// queue (AT-SPI on Unix; see issue #9).
+    a11y_shared: ui::A11yShared,
     status: String,
     demo: bool,
     frozen_now: Option<i64>,
@@ -80,6 +101,8 @@ impl App {
             kind,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
+            a11y: SuiteA11y::load(),
+            a11y_shared: ui::A11yShared::new(),
             status: String::new(),
             demo,
             frozen_now: demo.then_some(DEMO_NOW_UNIX),
@@ -209,7 +232,285 @@ impl App {
             self.focus = Focus::None;
             return;
         };
+        // Disabled controls are registered so AT can announce
+        // them, but a pointer click must not activate one.
+        if self
+            .hits
+            .entries()
+            .any(|(_, hid, meta)| hid == id && meta.disabled)
+        {
+            return;
+        }
+        // Focus follows the pointer so a following Tab continues
+        // from the clicked control (ring stays suppressed for
+        // pointer modality unless always-visible is set).
+        self.a11y.pointer_focus(&id);
         self.activate(&id);
+    }
+
+    /// Text fields take editing focus when keyboard/AT focus
+    /// lands on them; moving to any other control ends editing.
+    fn sync_edit_focus(&mut self, id: &str) {
+        match id {
+            "search-field" => self.focus = Focus::Search,
+            "manual-field" => self.focus = Focus::Manual,
+            _ => {
+                if self.focus != Focus::None {
+                    self.focus = Focus::None;
+                }
+            }
+        }
+    }
+
+    fn focus_control(&mut self, id: &str) -> bool {
+        if self.a11y.focus(id) {
+            self.sync_edit_focus(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selection follows focus in the roving groups (theme
+    /// radios, filters, entry list), matching the platform
+    /// pattern; text fields take editing focus.
+    fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
+        if let A11yKeyOutcome::Focused(id) = outcome {
+            self.sync_edit_focus(&id);
+            if id.starts_with("theme:")
+                || id.starts_with("filter:")
+                || id.starts_with("entry:")
+                || id.starts_with("insights-entry:")
+            {
+                self.activate(&id);
+            }
+        }
+    }
+
+    /// Keyboard routing: Tab/Shift+Tab traverse every control,
+    /// arrows/Home/End/PageUp/PageDown move within/between
+    /// controls, Alt+letter mnemonics jump, Enter/Space
+    /// activates the focused control. Legacy shortcuts keep
+    /// working: Ctrl+F/T/U/P, Up/Down selection (in search or
+    /// with nothing focused), Enter copies, Delete removes.
+    /// Returns true when the key was consumed.
+    fn handle_key(&mut self, key: PKey, modifiers: Modifiers) -> bool {
+        if modifiers.alt && !modifiers.primary() {
+            if let PKey::Char(c) = key {
+                let outcome = self.a11y.handle_key(A11yKey::AccessKey(c));
+                let moved = matches!(outcome, A11yKeyOutcome::Focused(_));
+                self.after_focus_move(outcome);
+                return moved;
+            }
+            return false;
+        }
+        if modifiers.primary() {
+            match key {
+                PKey::Char(c) if c.eq_ignore_ascii_case(&'f') => {
+                    self.focus = Focus::Search;
+                    self.focus_control("search-field");
+                    true
+                }
+                PKey::Char(c) if c.eq_ignore_ascii_case(&'t') => {
+                    self.activate("transform-next");
+                    true
+                }
+                PKey::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                    self.activate("transform-apply");
+                    true
+                }
+                PKey::Char(c) if c.eq_ignore_ascii_case(&'p') => {
+                    if let Some(id) = self.selected {
+                        self.activate(&format!("act-pin:{id}"));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match key {
+                PKey::Tab => {
+                    let outcome = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    // Tabbing onto a roving group lands on its
+                    // selected member without re-activating it;
+                    // only text fields take editing focus.
+                    if let A11yKeyOutcome::Focused(id) = outcome {
+                        self.sync_edit_focus(&id);
+                    }
+                    true
+                }
+                PKey::Backspace => match self.focus {
+                    Focus::Search => {
+                        self.query.pop();
+                        self.list_scroll = 0;
+                        true
+                    }
+                    Focus::Manual => {
+                        self.manual_text.pop();
+                        true
+                    }
+                    Focus::None => false,
+                },
+                PKey::Enter => match self.focus {
+                    Focus::Manual => {
+                        self.activate("manual-add");
+                        true
+                    }
+                    // Legacy: Enter in search copies the
+                    // selected entry instead of re-activating
+                    // the search field itself.
+                    Focus::Search => {
+                        if let Some(id) = self.selected {
+                            self.copy_entry(id);
+                        }
+                        true
+                    }
+                    Focus::None => match self.a11y.handle_key(A11yKey::Enter) {
+                        A11yKeyOutcome::Activate(id) => {
+                            self.activate(&id);
+                            true
+                        }
+                        _ => {
+                            if let Some(id) = self.selected {
+                                self.copy_entry(id);
+                            }
+                            true
+                        }
+                    },
+                },
+                PKey::Space if self.focus == Focus::None => {
+                    match self.a11y.handle_key(A11yKey::Space) {
+                        A11yKeyOutcome::Activate(id) => {
+                            self.activate(&id);
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                PKey::Escape => {
+                    if self.focus == Focus::Search && !self.query.is_empty() {
+                        self.query.clear();
+                    }
+                    self.focus = Focus::None;
+                    true
+                }
+                PKey::Down | PKey::Up
+                    if self.focus == Focus::Search || self.a11y.focused_id().is_none() =>
+                {
+                    self.move_selection(if key == PKey::Down { 1 } else { -1 });
+                    true
+                }
+                PKey::Left
+                | PKey::Right
+                | PKey::Up
+                | PKey::Down
+                | PKey::Home
+                | PKey::End
+                | PKey::PageUp
+                | PKey::PageDown
+                    if self.focus == Focus::None =>
+                {
+                    let nav = match key {
+                        PKey::Left => A11yKey::Left,
+                        PKey::Right => A11yKey::Right,
+                        PKey::Up => A11yKey::Up,
+                        PKey::Down => A11yKey::Down,
+                        PKey::Home => A11yKey::Home,
+                        PKey::End => A11yKey::End,
+                        PKey::PageUp => A11yKey::PageUp,
+                        _ => A11yKey::PageDown,
+                    };
+                    let outcome = self.a11y.handle_key(nav);
+                    self.after_focus_move(outcome);
+                    true
+                }
+                PKey::Delete if self.focus == Focus::None => {
+                    if let Some(id) = self.selected {
+                        self.activate(&format!("act-delete:{id}"));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    /// Drain AT commands queued by the bridge (AT-SPI Action /
+    /// EditableText / Selection, issue #9) and route them
+    /// through the same activation paths as keyboard input, so
+    /// Orca operation cannot diverge from keyboard behaviour.
+    /// Returns true when anything changed.
+    fn poll_a11y_commands(&mut self) -> bool {
+        let commands = self.a11y_shared.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        for command in commands {
+            match command {
+                ui::A11yCommand::Activate { action_id } => {
+                    self.a11y.pointer_focus(&action_id);
+                    self.activate(&action_id);
+                }
+                ui::A11yCommand::Focus { action_id } => {
+                    if self.focus_control(&action_id)
+                        && (action_id.starts_with("theme:")
+                            || action_id.starts_with("filter:")
+                            || action_id.starts_with("entry:"))
+                    {
+                        self.activate(&action_id);
+                    }
+                }
+                ui::A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                    "search-field" => {
+                        self.query = text.chars().take(120).collect();
+                        self.list_scroll = 0;
+                        self.selected = self.visible().first().map(|e| e.id);
+                        self.focus = Focus::Search;
+                    }
+                    "manual-field" => {
+                        self.manual_text = text.chars().take(500).collect();
+                        self.focus = Focus::Manual;
+                    }
+                    _ => {}
+                },
+                ui::A11yCommand::SelectChild {
+                    action_id, index, ..
+                } => {
+                    // Selection containers are the semantic
+                    // groups (Theme, Filter, Entries): resolve
+                    // the child index through the published tree.
+                    let tree = self
+                        .a11y
+                        .semantic_tree("Crabby Clipboard", Rect::new(0.0, 0.0, 1280.0, 820.0));
+                    let mut stack = vec![&tree];
+                    let mut target = None;
+                    while let Some(node) = stack.pop() {
+                        if node.action_id.as_deref() == Some(action_id.as_str()) {
+                            target = node.children.get(index).and_then(|c| c.action_id.clone());
+                            break;
+                        }
+                        stack.extend(node.children.iter());
+                    }
+                    if let Some(id) = target {
+                        self.a11y.pointer_focus(&id);
+                        self.activate(&id);
+                    }
+                }
+                // No range values, multi-selection or caret
+                // control in Clipboard: honestly unhandled
+                // rather than faked (the bridge only advertises
+                // the interfaces the tree supports).
+                ui::A11yCommand::SetTextSelection { .. }
+                | ui::A11yCommand::SetValue { .. }
+                | ui::A11yCommand::SelectAll { .. }
+                | ui::A11yCommand::ClearSelection { .. } => {}
+            }
+        }
+        true
     }
 
     fn activate(&mut self, id: &str) {
@@ -233,7 +534,10 @@ impl App {
             self.list_scroll = 0;
             return;
         }
-        if let Some(n) = id.strip_prefix("entry:") {
+        if let Some(n) = id
+            .strip_prefix("entry:")
+            .or_else(|| id.strip_prefix("insights-entry:"))
+        {
             if let Ok(eid) = n.parse::<u64>() {
                 self.selected = Some(eid);
                 if self.revealed != Some(eid) {
@@ -246,8 +550,8 @@ impl App {
             if let Some((action, n)) = rest.split_once(':') {
                 if let Ok(eid) = n.parse::<u64>() {
                     match action {
-                        "copy" => self.copy_entry(eid),
-                        "pin" => {
+                        "copy" | "copy-detail" => self.copy_entry(eid),
+                        "pin" | "pin-detail" => {
                             if let Some(pinned) = self.history.toggle_pin(eid) {
                                 self.status = if pinned {
                                     "Pinned. Pinned entries survive Clear and the size cap.".into()
@@ -257,7 +561,7 @@ impl App {
                                 self.persist();
                             }
                         }
-                        "delete" => {
+                        "delete" | "delete-detail" => {
                             if self.history.delete(eid) {
                                 if self.selected == Some(eid) {
                                     self.selected = self.visible().first().map(|e| e.id);
@@ -266,7 +570,12 @@ impl App {
                                 self.persist();
                             }
                         }
-                        "reveal" => {
+                        "reveal" | "reveal-detail" => {
+                            // Reveal is only meaningful (and only
+                            // enabled) for sensitive entries.
+                            if !self.history.get(eid).map(|e| e.sensitive).unwrap_or(false) {
+                                return;
+                            }
                             self.revealed = if self.revealed == Some(eid) {
                                 None
                             } else {
@@ -563,7 +872,9 @@ fn pin_icon(p: &mut Painter, c: Point, color: Color, filled: bool) {
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    // Accessibility settings (high contrast, reduced
+    // transparency) resolve through the shared surface.
+    let pal = app.a11y.palette(app.kind);
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
@@ -603,7 +914,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Point::new(main_x + 24.0, cy + 21.0),
         pal.faint,
     );
-    app.hits.push(search, "search-field");
+    let search_label = if app.query.is_empty() {
+        "Search history".to_string()
+    } else {
+        format!("Search history, {}", app.query)
+    };
+    app.hits.push_semantic(
+        search,
+        "search-field",
+        HitMeta::button(search_label)
+            .role(ui::Role::TextField)
+            .access_key('f')
+            .shortcut("Ctrl+F"),
+    );
     if app.demo {
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 42.0;
@@ -653,6 +976,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.kind,
         &pal,
     );
+    // One registry for pointer, keyboard and AT: sync this
+    // frame's controls, then paint the focus ring on top.
+    app.a11y.sync_hits(&app.hits);
+    app.a11y.draw_focus_ring(&mut p, &pal);
+    // Publish the audited snapshot for the AT-SPI bridge
+    // (issue #9). Audit issues are a test concern; publishing
+    // never blocks drawing.
+    if let (Some(node), _issues) = app
+        .a11y
+        .publish("Crabby Clipboard", Rect::new(0.0, 0.0, w, h))
+    {
+        app.a11y_shared.set(node);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -687,7 +1023,11 @@ fn draw_sidebar(
         capture.contains(app.hover),
         14.5,
     );
-    app.hits.push(capture, "capture");
+    app.hits.push_semantic(
+        capture,
+        "capture",
+        HitMeta::button("Capture now").access_key('c'),
+    );
     let watch = Rect::new(x + 16.0, y + 68.0, w - 32.0, 38.0);
     // Watch toggle drawn manually for sidebar contrast.
     p.rounded_rect(
@@ -719,7 +1059,14 @@ fn draw_sidebar(
         10.0,
         Color::WHITE,
     );
-    app.hits.push(watch, "watch");
+    app.hits.push_semantic(
+        watch,
+        "watch",
+        HitMeta::button("Watch clipboard")
+            .role(ui::Role::ToggleButton)
+            .checked(app.watch)
+            .access_key('w'),
+    );
     text.draw(
         p,
         "Polls while this window is open.",
@@ -805,7 +1152,17 @@ fn draw_sidebar(
             Filter::Pinned => "filter:pinned".to_string(),
             Filter::Kind(k) => format!("filter:{}", k.label()),
         };
-        app.hits.push(r, id);
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(format!(
+                "Filter: {label}, {count} {}",
+                if count == 1 { "entry" } else { "entries" }
+            ))
+            .role(ui::Role::ListItem)
+            .selected(active)
+            .group("Filter"),
+        );
         cy += 27.0;
     }
 
@@ -841,7 +1198,16 @@ fn draw_sidebar(
             ink
         },
     );
-    app.hits.push(field, "manual-field");
+    let manual_label = if app.manual_text.is_empty() {
+        "Add manually".to_string()
+    } else {
+        format!("Add manually, {}", app.manual_text)
+    };
+    app.hits.push_semantic(
+        field,
+        "manual-field",
+        HitMeta::button(manual_label).role(ui::Role::TextField),
+    );
     cy += 48.0;
     let add = Rect::new(x + 16.0, cy, w - 32.0, 36.0);
     chrome::button(
@@ -854,7 +1220,8 @@ fn draw_sidebar(
         add.contains(app.hover),
         13.5,
     );
-    app.hits.push(add, "manual-add");
+    app.hits
+        .push_semantic(add, "manual-add", HitMeta::button("Add to history"));
 
     // History stats + sensitive panic button.
     let stats = app.history.stats();
@@ -885,9 +1252,15 @@ fn draw_sidebar(
         clear_sensitive.contains(app.hover),
         13.5,
     );
-    if stats.sensitive > 0 {
-        app.hits.push(clear_sensitive, "clear-sensitive");
-    }
+    app.hits.push_semantic(
+        clear_sensitive,
+        "clear-sensitive",
+        HitMeta::button(format!(
+            "Clear sensitive entries, {} present",
+            stats.sensitive
+        ))
+        .disabled(stats.sensitive == 0),
+    );
     let clear = Rect::new(x + 16.0, y + h - 112.0, w - 32.0, 36.0);
     chrome::button(
         text,
@@ -899,7 +1272,11 @@ fn draw_sidebar(
         clear.contains(app.hover),
         13.5,
     );
-    app.hits.push(clear, "clear-unpinned");
+    app.hits.push_semantic(
+        clear,
+        "clear-unpinned",
+        HitMeta::button("Clear unpinned entries"),
+    );
     let lines = text.wrap(
         "Sensitive entries are masked, never saved, and expire after 1 hour. No background watcher.",
         11.5,
@@ -1021,9 +1398,47 @@ fn draw_list(
             copy_r.contains(app.hover),
             11.5,
         );
-        app.hits.push(r, format!("entry:{}", entry.id));
-        app.hits.push(pin_r, format!("act-pin:{}", entry.id));
-        app.hits.push(copy_r, format!("act-copy:{}", entry.id));
+        // Accessible name uses the (masked for sensitive
+        // entries) preview only: the secret itself never
+        // reaches the semantics tree.
+        let mut entry_label = format!(
+            "{}, {}, {}, {}",
+            entry.preview(),
+            entry.kind.label(),
+            relative_time(now, entry.created_unix),
+            entry.source.label()
+        );
+        if entry.pinned {
+            entry_label.push_str(", pinned");
+        }
+        if entry.sensitive {
+            entry_label.push_str(", sensitive, masked");
+        }
+        app.hits.push_semantic(
+            r,
+            format!("entry:{}", entry.id),
+            HitMeta::button(entry_label)
+                .role(ui::Role::ListItem)
+                .selected(selected)
+                .group("Entries"),
+        );
+        app.hits.push_semantic(
+            pin_r,
+            format!("act-pin:{}", entry.id),
+            HitMeta::button(format!(
+                "{} entry: {}",
+                if entry.pinned { "Unpin" } else { "Pin" },
+                entry.preview()
+            ))
+            .role(ui::Role::ToggleButton)
+            .checked(entry.pinned)
+            .shortcut("Ctrl+P"),
+        );
+        app.hits.push_semantic(
+            copy_r,
+            format!("act-copy:{}", entry.id),
+            HitMeta::button(format!("Copy entry: {}", entry.preview())),
+        );
         cy += row_h;
     }
     if visible.len() > app.list_scroll + ((h / row_h) as usize) {
@@ -1101,7 +1516,14 @@ fn draw_detail(
             r.contains(app.hover),
             12.5,
         );
-        app.hits.push(r, "insights");
+        app.hits.push_semantic(
+            r,
+            "insights",
+            HitMeta::button("History insights")
+                .role(ui::Role::ToggleButton)
+                .checked(app.insights)
+                .access_key('i'),
+        );
     }
     let mut chip_x = x + 18.0 + text.width(entry.kind.label(), 13.5) + 26.0;
     if entry.pinned {
@@ -1304,9 +1726,22 @@ fn draw_detail(
         let label_r = Rect::new(x + 148.0, ty, w - 148.0 - 196.0, row_h);
         let next_r = Rect::new(label_r.right() + 6.0, ty, 38.0, row_h);
         let apply_r = Rect::new(x + w - 142.0, ty, 122.0, row_h);
-        for (r, label, id) in [
-            (prev_r, "<", "transform-prev"),
-            (next_r, ">", "transform-next"),
+        for (r, label, id, name) in [
+            (
+                prev_r,
+                "<",
+                "transform-prev",
+                "Previous transform".to_string(),
+            ),
+            (
+                next_r,
+                ">",
+                "transform-next",
+                format!(
+                    "Next transform, current {}",
+                    Transform::ALL[app.transform_index].label()
+                ),
+            ),
         ] {
             p.rounded_rect(r, 9.0, pal.field);
             p.border(r, 9.0, 1.0, pal.border);
@@ -1319,7 +1754,11 @@ fn draw_detail(
                 pal.ink,
                 true,
             );
-            app.hits.push(r, id);
+            let mut meta = HitMeta::button(name);
+            if id == "transform-next" {
+                meta = meta.shortcut("Ctrl+T");
+            }
+            app.hits.push_semantic(r, id, meta);
         }
         p.rounded_rect(label_r, 9.0, pal.field);
         p.border(label_r, 9.0, 1.0, pal.border);
@@ -1343,18 +1782,30 @@ fn draw_detail(
             apply_r.contains(app.hover),
             12.5,
         );
-        if can {
-            app.hits.push(apply_r, "transform-apply");
-        }
+        app.hits.push_semantic(
+            apply_r,
+            "transform-apply",
+            HitMeta::button(format!(
+                "Apply {} transform as new entry{}",
+                tlabel,
+                if can {
+                    ""
+                } else {
+                    ", unavailable for sensitive entries"
+                }
+            ))
+            .disabled(!can)
+            .shortcut("Ctrl+U"),
+        );
     }
     // Actions.
     let by = y + h - 58.0;
     let bw = (w - 40.0 - 24.0) / 4.0;
     let actions: [(&str, String, Btn); 4] = [
-        ("Copy", format!("act-copy:{}", entry.id), Btn::Accent),
+        ("Copy", format!("act-copy-detail:{}", entry.id), Btn::Accent),
         (
             if entry.pinned { "Unpin" } else { "Pin" },
-            format!("act-pin:{}", entry.id),
+            format!("act-pin-detail:{}", entry.id),
             Btn::Normal,
         ),
         (
@@ -1367,21 +1818,50 @@ fn draw_detail(
             } else {
                 "Reveal"
             },
-            format!("act-reveal:{}", entry.id),
+            format!("act-reveal-detail:{}", entry.id),
             if entry.sensitive {
                 Btn::Normal
             } else {
                 Btn::Disabled
             },
         ),
-        ("Delete", format!("act-delete:{}", entry.id), Btn::Danger),
+        (
+            "Delete",
+            format!("act-delete-detail:{}", entry.id),
+            Btn::Danger,
+        ),
     ];
     for (i, (label, id, style)) in actions.iter().enumerate() {
         let r = Rect::new(x + 20.0 + i as f32 * (bw + 8.0), by, bw, 40.0);
         chrome::button(text, p, r, label, *style, pal, r.contains(app.hover), 13.5);
-        if *style != Btn::Disabled {
-            app.hits.push(r, id.clone());
+        // Distinct ids from the list-row pin/copy buttons so
+        // focus/AT lookup is unambiguous; disabled actions are
+        // registered (announced) but skipped by traversal.
+        let name = match i {
+            0 => format!("Copy selected entry: {}", entry.preview()),
+            1 => format!(
+                "{} selected entry: {}",
+                if entry.pinned { "Unpin" } else { "Pin" },
+                entry.preview()
+            ),
+            2 if entry.sensitive => format!(
+                "{} sensitive entry",
+                if revealed { "Hide" } else { "Reveal" }
+            ),
+            2 => "Reveal, only for sensitive entries".to_string(),
+            _ => format!("Delete selected entry: {}", entry.preview()),
+        };
+        let mut meta = HitMeta::button(name).disabled(*style == Btn::Disabled);
+        if i == 1 {
+            meta = meta
+                .role(ui::Role::ToggleButton)
+                .checked(entry.pinned)
+                .shortcut("Ctrl+P");
         }
+        if i == 2 && entry.sensitive {
+            meta = meta.role(ui::Role::ToggleButton).checked(revealed);
+        }
+        app.hits.push_semantic(r, id.clone(), meta);
     }
 }
 
@@ -1400,7 +1880,13 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
     p.border(r, 14.0, 1.2, pal.border);
     // Background hit first; overlay buttons pushed later win
     // (Hits::hit is topmost-last), clicks never fall through.
-    app.hits.push(r, "insights-bg");
+    app.hits.push_semantic(
+        r,
+        "insights-bg",
+        HitMeta::button("History insights panel")
+            .role(ui::Role::Dialog)
+            .disabled(true),
+    );
     text.draw_bold(
         p,
         "History insights",
@@ -1420,7 +1906,11 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         close.contains(app.hover),
         12.5,
     );
-    app.hits.push(close, "insights-close");
+    app.hits.push_semantic(
+        close,
+        "insights-close",
+        HitMeta::button("Close history insights"),
+    );
     let stats = app.history.stats();
     let x = r.x() + 20.0;
     let inner = pw - 40.0;
@@ -1530,7 +2020,24 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
                 CRAB,
                 true,
             );
-            app.hits.push(row, format!("entry:{}", entry.id));
+            app.hits.push_semantic(
+                row,
+                format!("insights-entry:{}", entry.id),
+                HitMeta::button(format!(
+                    "{}, {}, copied {} {}",
+                    entry.preview(),
+                    entry.kind.label(),
+                    entry.copy_count,
+                    if entry.copy_count == 1 {
+                        "time"
+                    } else {
+                        "times"
+                    }
+                ))
+                .role(ui::Role::ListItem)
+                .selected(app.selected == Some(entry.id))
+                .group("Most copied"),
+            );
             y += 54.0;
         }
     }
@@ -1557,7 +2064,11 @@ fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, c
         prune.contains(app.hover),
         13.5,
     );
-    app.hits.push(prune, "prune-now");
+    app.hits.push_semantic(
+        prune,
+        "prune-now",
+        HitMeta::button("Prune expired entries now"),
+    );
 }
 
 // ---------- args + main ----------
@@ -1628,12 +2139,15 @@ Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
 
 Capture now reads the clipboard once; Watch polls while the
 window is open. There is no background watcher, so copies
-made while the app is closed are not recorded. Ctrl+F
-search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
-The detail pane previews the selected transform before
-Apply; Insights shows kind breakdown, most-copied entries
-and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
-transform-preview|search|sensitive renders those states.
+made while the app is closed are not recorded. Tab/Shift+Tab
+move through every control with a visible focus ring, arrows
+move in the filter/entry lists, Enter/Space activates;
+Ctrl+F search, Up/Down select, Enter copy, Ctrl+P pin,
+Delete removes. The detail pane previews the selected
+transform before Apply; Insights shows kind breakdown,
+most-copied entries and retention. Env
+CRABBY_CLIPBOARD_RENDER_STATE=insights|transform-preview|
+search|sensitive|a11y-focus renders those states.
 ";
 
 fn main() {
@@ -1700,6 +2214,10 @@ fn main() {
                 app.selected = app.visible().first().map(|e| e.id);
                 app.status = "Ranked search: kind:, #pin, \"phrase\" and -exclude terms.".into();
             }
+            Ok("a11y-focus") => {
+                app.status =
+                    "Keyboard focus on Capture now. Tab moves, Enter or Space activates.".into();
+            }
             Ok("sensitive") => {
                 if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
                     app.selected = Some(e.id);
@@ -1713,6 +2231,17 @@ fn main() {
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
+        if std::env::var("CRABBY_CLIPBOARD_RENDER_STATE").as_deref() == Ok("a11y-focus") {
+            // Warm draw registers the controls; Tab through to
+            // Capture now so the focus ring is visible.
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+            for _ in 0..24 {
+                if app.a11y.focused_id() == Some("capture") {
+                    break;
+                }
+                app.handle_key(PKey::Tab, Modifiers::NONE);
+            }
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
         if let Some(parent) = PathBuf::from(&path).parent() {
@@ -1738,6 +2267,19 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // AT-SPI bridge (issue #9): serves the published tree and
+    // queues Action/EditableText/Selection commands back to
+    // the app. Graceful when no a11y bus is present;
+    // CRABBY_A11Y_DISABLE=1 opts out, as in Explorer/Clock.
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Crabby Clipboard"),
+            app.a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     let mut dirty = true;
     let mut last_poll = Instant::now();
     let mut last_prune = Instant::now();
@@ -1809,58 +2351,13 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                let primary = modifiers.primary();
-                match key {
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
-                        app.focus = Focus::Search
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'t') => {
-                        app.activate("transform-next")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'u') => {
-                        app.activate("transform-apply")
-                    }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'p') => {
-                        if let Some(id) = app.selected {
-                            app.activate(&format!("act-pin:{id}"));
-                        }
-                    }
-                    PKey::Backspace => match app.focus {
-                        Focus::Search => {
-                            app.query.pop();
-                            app.list_scroll = 0;
-                        }
-                        Focus::Manual => {
-                            app.manual_text.pop();
-                        }
-                        Focus::None => {}
-                    },
-                    PKey::Enter => match app.focus {
-                        Focus::Manual => app.activate("manual-add"),
-                        _ => {
-                            if let Some(id) = app.selected {
-                                app.copy_entry(id);
-                            }
-                        }
-                    },
-                    PKey::Escape => {
-                        if app.focus == Focus::Search && !app.query.is_empty() {
-                            app.query.clear();
-                        }
-                        app.focus = Focus::None;
-                    }
-                    PKey::Down => app.move_selection(1),
-                    PKey::Up => app.move_selection(-1),
-                    PKey::Delete if app.focus == Focus::None => {
-                        if let Some(id) = app.selected {
-                            app.activate(&format!("act-delete:{id}"));
-                        }
-                    }
-                    _ => {}
-                }
+                app.handle_key(key, modifiers);
                 dirty = true;
             }
             _ => {}
+        }
+        if app.poll_a11y_commands() {
+            dirty = true;
         }
         if let Some(copy) = app.pending_copy.take() {
             window.set_clipboard_text(copy);
@@ -1990,5 +2487,219 @@ mod gui_wiring_tests {
         assert_eq!(app.history.sensitive_count(), 0);
         assert_eq!(app.history.pinned_count(), 2);
         assert!(app.status.contains("removed 1"), "{}", app.status);
+    }
+
+    fn drawn_app() -> App {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        app
+    }
+
+    fn redraw(app: &mut App) {
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(app, &text, &mut fb, 1280.0, 820.0, 1.0);
+    }
+
+    #[test]
+    fn keyboard_tab_traversal_and_activation_parity() {
+        // Tab reaches Capture now (theme group is an early
+        // stop); Enter activates it like a click (issue #9).
+        let mut app = drawn_app();
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            app.handle_key(PKey::Tab, Modifiers::NONE);
+            redraw(&mut app);
+            if let Some(id) = app.a11y.focused_id() {
+                seen.push(id.to_string());
+            }
+            if app.a11y.focused_id() == Some("capture") {
+                break;
+            }
+        }
+        assert_eq!(app.a11y.focused_id(), Some("capture"), "{seen:?}");
+        assert!(seen.iter().any(|id| id.starts_with("theme:")), "{seen:?}");
+        assert!(app.handle_key(PKey::Enter, Modifiers::NONE));
+        assert!(app.capture_requested && app.want_capture);
+        // Shift+Tab moves backwards.
+        let before = app.a11y.focused_id().unwrap().to_string();
+        app.handle_key(
+            PKey::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_ne!(app.a11y.focused_id(), Some(before.as_str()));
+        // Alt+W mnemonic jumps to the Watch toggle; Space flips it.
+        let mut app = drawn_app();
+        assert!(app.handle_key(
+            PKey::Char('w'),
+            Modifiers {
+                alt: true,
+                ..Modifiers::NONE
+            }
+        ));
+        assert_eq!(app.a11y.focused_id(), Some("watch"));
+        assert!(!app.watch);
+        assert!(app.handle_key(PKey::Space, Modifiers::NONE));
+        assert!(app.watch);
+        // Legacy Up/Down selection still works with nothing
+        // focused, and Enter in search still copies.
+        let mut app = drawn_app();
+        let first = app.selected;
+        assert!(app.handle_key(PKey::Down, Modifiers::NONE));
+        assert_ne!(app.selected, first);
+        app.focus = Focus::Search;
+        assert!(app.handle_key(PKey::Enter, Modifiers::NONE));
+        assert!(app.pending_copy.is_some());
+    }
+
+    #[test]
+    fn roving_arrows_select_filter_and_entry() {
+        let mut app = drawn_app();
+        assert!(app.focus_control("filter:all"));
+        app.handle_key(PKey::Down, Modifiers::NONE);
+        assert_eq!(app.a11y.focused_id(), Some("filter:pinned"));
+        assert_eq!(app.filter, Filter::Pinned, "selection follows focus");
+        redraw(&mut app);
+        // Entry list: arrowing selects the next visible entry.
+        let mut app = drawn_app();
+        let first = app.visible()[0].id;
+        let second = app.visible()[1].id;
+        assert!(app.focus_control(&format!("entry:{first}")));
+        app.handle_key(PKey::Down, Modifiers::NONE);
+        assert_eq!(
+            app.a11y.focused_id(),
+            Some(format!("entry:{second}").as_str())
+        );
+        assert_eq!(app.selected, Some(second));
+    }
+
+    #[test]
+    fn atspi_tree_roles_names_audit_and_no_secret_leak() {
+        let app = drawn_app();
+        let (node, issues) = app
+            .a11y
+            .publish("Crabby Clipboard", Rect::new(0.0, 0.0, 1280.0, 820.0));
+        assert!(
+            issues.iter().all(|i| i.severity != ui::Severity::Error),
+            "{issues:?}"
+        );
+        let node = node.expect("published tree");
+        let role_name = |id: &str| {
+            let n = node
+                .find_by_action_id(id)
+                .unwrap_or_else(|| panic!("missing node {id}"));
+            (
+                ui::atspi::AtspiRole::from_role(n.role).name(),
+                n.name.clone(),
+                n.state.selected,
+                n.state.checked,
+                n.state.disabled,
+            )
+        };
+        assert_eq!(role_name("theme:light").0, "radio button");
+        assert!(role_name("theme:light").3, "active theme checked");
+        assert_eq!(role_name("watch").0, "toggle button");
+        assert_eq!(role_name("search-field").0, "entry");
+        assert_eq!(role_name("manual-field").0, "entry");
+        assert_eq!(role_name("filter:all").0, "list item");
+        assert!(role_name("filter:all").2, "active filter selected");
+        let first = app.visible()[0].id;
+        let entry = role_name(&format!("entry:{first}"));
+        assert_eq!(entry.0, "list item");
+        assert!(entry.1.contains("crabbyfiles.com/creators"), "{}", entry.1);
+        assert!(entry.2, "selected entry");
+        // The sensitive demo entry is named by its masked
+        // preview only; its text never reaches the tree.
+        let secret = app
+            .history
+            .entries
+            .iter()
+            .find(|e| e.sensitive)
+            .expect("demo secret");
+        let secret_node = role_name(&format!("entry:{}", secret.id));
+        assert!(
+            secret_node.1.contains("sensitive, masked"),
+            "{}",
+            secret_node.1
+        );
+        assert!(!secret_node.1.contains(&secret.text), "{}", secret_node.1);
+        // Bridge snapshot is the same tree.
+        let (snapshot, _gen) = app.a11y_shared.snapshot();
+        assert!(snapshot
+            .expect("bridge snapshot")
+            .find_by_action_id("capture")
+            .is_some());
+    }
+
+    #[test]
+    fn at_commands_route_through_activation() {
+        let mut app = drawn_app();
+        app.a11y_shared.push_command(ui::A11yCommand::Activate {
+            action_id: "watch".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert!(app.watch);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "search-field".into(),
+            text: "kind:url".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.query, "kind:url");
+        assert_eq!(app.focus, Focus::Search);
+        app.a11y_shared.push_command(ui::A11yCommand::SetText {
+            action_id: "manual-field".into(),
+            text: "hello clipboard".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.manual_text, "hello clipboard");
+        // Selection on the Filter group applies that filter
+        // (index 1 = Pinned).
+        let mut app = drawn_app();
+        app.a11y_shared.push_command(ui::A11yCommand::SelectChild {
+            action_id: "group:Filter".into(),
+            index: 1,
+            mode: ui::SelectMode::Replace,
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.filter, Filter::Pinned);
+        // Focus command on a filter also applies it.
+        app.a11y_shared.push_command(ui::A11yCommand::Focus {
+            action_id: "filter:all".into(),
+        });
+        assert!(app.poll_a11y_commands());
+        assert_eq!(app.filter, Filter::All);
+        assert!(!app.poll_a11y_commands(), "queue drained");
+    }
+
+    #[test]
+    fn every_control_named_unique_and_audited() {
+        // No plain-push controls left in Clipboard (including
+        // the insights overlay): every hit has a human name,
+        // ids are unique for focus/AT lookup, and the tree
+        // passes the semantics audit without errors.
+        for insights in [false, true] {
+            let mut app = drawn_app();
+            app.insights = insights;
+            redraw(&mut app);
+            let mut ids: Vec<&str> = Vec::new();
+            for (_rect, id, meta) in app.hits.entries() {
+                assert_ne!(meta.label, id, "insights={insights}: unnamed {id}");
+                assert!(!meta.label.trim().is_empty(), "insights={insights}: {id}");
+                assert!(!ids.contains(&id), "insights={insights}: duplicate id {id}");
+                ids.push(id);
+            }
+            let (_node, issues) = app
+                .a11y
+                .publish("Crabby Clipboard", Rect::new(0.0, 0.0, 1280.0, 820.0));
+            assert!(
+                issues.iter().all(|i| i.severity != ui::Severity::Error),
+                "insights={insights}: {issues:?}"
+            );
+        }
     }
 }
