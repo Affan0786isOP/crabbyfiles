@@ -27,9 +27,10 @@
 //!   (seconds on a machine with thousands of faces), so the
 //!   GUI builds the catalog lazily on first open and caches
 //!   it for the session.
-//! - Paint has no on-disk settings mechanism yet, so the
-//!   chosen family persists for the session (across entries
-//!   and tool switches), not across restarts.
+//! - The chosen family name persists across restarts in
+//!   Paint's settings file (GUI-owned; this module only
+//!   resolves names). A restored name that is no longer
+//!   installed falls back honestly via `resolve`.
 
 use std::path::PathBuf;
 
