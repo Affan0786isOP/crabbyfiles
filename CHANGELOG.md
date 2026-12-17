@@ -20,6 +20,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   depth/overnight4 trios removed, import/library/scale
   trios recaptured. Limits: no network sync protocol, sync
   folder not encrypted by the app, screen-reader proof owed.
+### Viewer Leap 1 finalization (2026-12-17)
+- **Image Viewer**: ICC A2B0 LUT profiles (lut8/lut16, XYZ/Lab
+  PCS) now convert to sRGB; chrome i18n en/fr/de/es
+  (`--locale`); AVIF/HEIC explicit open is a named refusal;
+  `apps/viewer/app.toml` finalized (associations, honest
+  limits, hand-written long description in crate README).
+
+### Tasks Leap-1 finalization (2026-12-17)
+- **Task Manager i18n depth**: actions, confirmations, column
+  headers, search prompts, startup enable/disable and short
+  status labels now translated En/Fr/De/Es (was tabs/labels
+  only); locale-fr trio recaptured. Longer status sentences,
+  OS errors and the shared suite header remain English.
+- **Manifest**: `apps/tasks/app.toml` finalized — accent
+  confirmed, long copy hand-written in the crate README,
+  honest Windows/macOS/i18n limits recorded.
+
+### Disk Management bundle (2026-12-17)
+- Read-only GPT/MBR/hybrid partition-table parser with CRC32
+  verification (`--table`), `/etc/fstab` model (`--fstab`),
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 362 to 364).
+  Destructive actions remain disabled and never execute.
 ### PDF Leap-1 finalization (2026-12-17)
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
@@ -168,6 +192,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+### Security Center bundle (2026-12-17)
+- **Backup signal**: new Backup category aggregated from the
+  Crabby Backup jobs file (none = not verified, empty/disabled/
+  manual-only = needs attention, enabled+scheduled = still not
+  verified — configuration is not proof of a successful run).
+- **ClamAV signature freshness** probed from signature-database
+  mtime (fresh/attention/at-risk bands, none found = not verified).
+- **Agent verbs**: `security.health` and
+  `security.recommendations` dispatched on the bus behind the
+  existing read scopes; health is never true while anything is
+  unverified.
+- **i18n**: En/Es/Fr/De window chrome (`--locale`/`CRABBY_LOCALE`);
+  probe evidence stays English verbatim.
+- **Accessibility**: SuiteA11y semantic hits for nav/theme/
+  refresh/about and page controls, keyboard focus/activation
+  through the pointer click path, modal focus containment,
+  live-region status announcements.
+
 ### Recovery bundle (2026-12-17, Tejaswi lane)
 - **Recovery**: En/Fr/De/Es UI i18n, persisted theme/section/
   locale prefs, SuiteA11y semantic hits with Tab/Enter and
