@@ -1,6 +1,68 @@
 # Work Tracker
 
-Updated: 2026-12-15
+Updated: 2026-12-17 (dashboard + CI truth pass, chief shared duty)
+
+## Truth pass 2026-12-17 ~15:30 EST (main b7ca2cf7)
+
+Evidence-based recount; method noted per number. No CI-green
+claim is made for current main.
+
+- Core suite whole-app runs merged: 18/19. Chief 7/7
+  (Explorer #229, Browser #227, Mail #221, Calendar #226,
+  Backup #225, Office #215, Store #231); Tejaswi 6/6
+  (Media #224, PDF #222, Archive #217, Notes #214,
+  Image Viewer #216, Task Manager #230); Remy 5/6
+  (Paint/Text Editor/Terminal/Calculator/Clock via landing
+  e5993d76, PRs #212/#218/#219/#220/#223). Clipboard #228
+  still open at this recount, so 19/19 is not claimed.
+  Also merged since: standalone app.toml manifests #232
+  (19 manifests) and Firewall bundle #233; Device Manager
+  #234 open. "Whole-app merged" means the run landed, not
+  that its TESTING_BACKLOG end gate / real-hardware proof
+  is done.
+- Gallery: 1823 screenshots, exact. Script recount on
+  b7ca2cf7: header 1823 == `<img>` refs 1823 (unique) ==
+  PNGs on disk 1823 == TOC sum 1823 across 71 folders,
+  per-folder TOC counts all match disk, no missing,
+  unreferenced, or duplicate refs.
+- Full-vision checklist percentage: not reproducible from
+  this repo. The 53,280-item checklist lives outside the
+  repo (workspace file, all items unchecked there) and the
+  percentage dashboard is an external tracker space, so no
+  percentage is asserted here. Earlier figures (e.g.
+  11.27% / 6,005 of 53,280 on 2026-12-17 morning) came from
+  that external tracker and cannot be recounted from repo
+  state; treat them as tracker-reported, not repo-verified.
+  Repo-verifiable progress is the 18/19 whole-app count,
+  gallery, and TESTING_BACKLOG counts below.
+- TESTING_BACKLOG.md: sections present for all 19 core
+  apps (7 chief + 6 Tejaswi + 6 Remy) plus Firewall and
+  Shared platform. Before this pass: 110 unchecked,
+  24 checked. This pass adds the missing standalone
+  app.toml manifest owed items (3 unchecked).
+- CI on main: NOT green on current main, and no completed
+  CI success on main since 62b96e02 (2026-12-17T05:29Z).
+  Last completed CI failure: 9f0b9053 run 50067153576
+  (2026-12-17T13:44Z, Linux/Windows/macOS/Nix jobs failed,
+  Build passed; 459 commits behind b7ca2cf7). Since then
+  every main CI run is cancelled or queued: ci.yml sets
+  concurrency cancel-in-progress, and merge cadence is
+  faster than CI duration, so each push cancels the
+  previous run before it completes. Current main b7ca2cf7:
+  CI run 50149019302 queued at recount. Packaging: last
+  completed success 6a017230 (2026-12-17T16:58Z); 39 main
+  runs queued at recount (38 Packaging + 1 CI), none in
+  progress on main. Cancelled is not failure, but it is
+  also not evidence: the whole-app wave has no completed
+  CI verdict on any of its merge SHAs. Fix options for
+  owners: pause merges long enough for one CI run to
+  finish on a fixed SHA, or scope cancel-in-progress so
+  main runs are not cancelled by the next push. Packaging
+  has no concurrency group, hence the queued backlog;
+  adding cancel-in-progress there would lose path-filtered
+  coverage when a later push does not retrigger it, so it
+  was not changed in this pass.
+
 
 | Phase | Status | Notes |
 |---|---|---|

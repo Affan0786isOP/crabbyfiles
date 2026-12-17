@@ -10,8 +10,9 @@ version (currently 0.2.0, pre-release; packaging prep on
 ### Disk Management bundle (2026-12-17)
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
-  persisted theme/locale/selected-disk prefs, En/Fr/De/Es labels,
-  agent `diskmgr.health`/`diskmgr.fstab` verbs (catalog 352 to 354).
+  persisted theme/locale/selected-disk prefs, En/Fr/De/Es label
+  model (GUI chrome wiring owed), agent `diskmgr.health`/
+  `diskmgr.fstab` read-only verbs (catalog 357 to 359).
   Destructive actions remain disabled and never execute.
 
 ### Browser whole-app run (chief, 2026-12-17)
@@ -126,6 +127,16 @@ version (currently 0.2.0, pre-release; packaging prep on
   `set_rule_enabled` verbs, unavailable/new-rule/delete/locale
   screenshot states. No fake enforcement: mutations remain sealed,
   confirmation-gated plans; real Windows/Mac proof still owed.
+
+### Device Manager whole vertical bundle (2026-12-17)
+- Bluetooth adapter enumeration and driver module-version
+  properties; problems-only filter (Ctrl+P, `--problems`);
+  CSV/text inventory export (Ctrl+E, `--export`);
+  en/fr/de/es chrome i18n (`--locale`, labels only);
+  preferences persistence (theme/locale/category/filter);
+  agent verbs health/categories/diagnose/export/
+  accessibility_tree. Enable/disable/uninstall privilege
+  limits unchanged and honest (sysfs errors surfaced).
 
 ### Remy whole-app integration landing (2026-12-17)
 - **Terminal** (PR #212): theme persisted in the session file

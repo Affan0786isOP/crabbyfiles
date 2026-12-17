@@ -460,7 +460,18 @@ app, the testing still owed before the app can be called done.
 - [ ] 4K-sector GPT, hybrid MBR, backup-header recovery cases
 - [ ] SMART/NVMe health attributes (not implemented)
 - [ ] Real Windows/macOS volume enumeration proof
-- [ ] Screen-reader pass; i18n beyond chrome labels
+- [ ] Screen-reader pass; wire i18n label model into GUI chrome
+## Standalone app.toml manifests (2026-12-17, PR #232)
+
+- [ ] Validator/generator drift check wired into CI or the
+      integration gate (generated listing/website metadata
+      regenerated and diffed, not just produced once)
+- [ ] Manifest claims audited per app against shipped
+      binaries (status/URL vocabulary, entry points exist,
+      no capability claimed that the app does not have)
+- [ ] Store/website consumption of generated metadata
+      verified end to end once a consumer exists; until
+      then manifests are schema proof, not a live listing
 
 ## Shared platform (chief lane, shared duty)
 
@@ -485,3 +496,10 @@ app, the testing still owed before the app can be called done.
       release; no C/framework/webview regression
 - [ ] Performance/RAM on real hardware (VM/CI numbers are not
       real-hardware proof)
+
+## Device Manager bundle (2026-12-17)
+- [ ] Real Bluetooth adapter + driver-version sysfs proof on
+      hardware with hci devices (VM may expose none)
+- [ ] Screen-reader pass over accessibility_tree model
+      (Orca/UIA/VoiceOver); i18n beyond chrome labels
+- [ ] Enable/disable/uninstall on real Windows/macOS hardware

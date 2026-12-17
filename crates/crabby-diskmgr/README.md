@@ -9,7 +9,7 @@ Bundle additions: read-only GPT/MBR/hybrid partition-table parser
 with header/entry CRC32 verification and type-GUID names
 (`--table <device-or-image>`, never writes), `/etc/fstab` model
 (`--fstab`), persisted theme/locale/selected-disk preferences,
-En/Fr/De/Es labels, agent `diskmgr.health` / `diskmgr.fstab` verbs.
+En/Fr/De/Es label model (not yet wired into GUI chrome), agent `diskmgr.health` / `diskmgr.fstab` verbs.
 
 Safety: format/create/delete/resize are described, risk-labelled and
 typed-confirmation-gated but DISABLED — they never execute, including
@@ -18,4 +18,4 @@ decides) and refuse system mounts.
 
 Limits: no SMART attribute reading, no LVM/RAID/ZFS pool model, GPT
 probe assumes 512-byte sectors unless caller supplies otherwise,
-i18n covers chrome labels only, screen-reader proof owed.
+i18n label model only (GUI wiring owed), screen-reader proof owed.
