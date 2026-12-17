@@ -21,7 +21,8 @@ pub use crabby_suite_ui::png;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
 pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
-    EntryKind, History, HistoryStats, RetentionPolicy, Source,
+    EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,
+    MAX_ENTRY_BYTES,
 };
 pub use persist::{
     backup_path, deserialize_history, deserialize_history_with_report, load_history,

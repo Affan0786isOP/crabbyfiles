@@ -60,7 +60,11 @@ entries and retention with a prune-now action.
 
 - `model` — entries, classification, sensitive detection,
   history with dedupe/pin/cap/search, relative times, demo
-  seed (fake token, labelled, shows masking).
+  seed (fake token, labelled, shows masking). Unpinned
+  entries are bounded by count (200) *and* by total text
+  bytes (16 MiB default byte budget, oldest unpinned
+  dropped first; pinned exempt from both, sensitive
+  entries count toward the budget while in memory).
 - `persist` — line-oriented store v2 (v1 still loads;
   source now preserved), durable atomic save (unique temp,
   fsync, rename, directory fsync), per-line corruption
@@ -74,7 +78,11 @@ entries and retention with a prune-now action.
   parses at all always wins as the newer file. Only when
   neither file can be read is the store left untouched
   with saving disabled for the session rather than
-  overwritten.
+  overwritten. A save whose serialised form would exceed
+  the 64 MiB load bound (possible only via many large
+  pinned entries, which are cap-exempt) is refused before
+  either file is touched, so the previous loadable store
+  and backup survive.
 - `agent` — semantic facade: masked list/search, audited
   sensitive reads, add/delete/clear behind permissions +
   confirmation.
