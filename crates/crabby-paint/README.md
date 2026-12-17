@@ -6,8 +6,12 @@ layers), flood fill, gradient, line/rectangle/rounded/
 ellipse/triangle/star shapes, rectangular selection with
 copy/cut/paste/crop and content transforms (Select tool:
 flip H/V, rotate 90 CW/CCW, scale 50%/200% about the
-centre with premultiplied-alpha bilinear resampling,
-arrow-key nudge 1px / Shift 10px, Ctrl+A select all), layers with visibility/opacity/blend
+centre, eight-handle drag scaling — corners and edge
+midpoints, anchored opposite edge, Shift keeps aspect on
+corners, preview outline with a single commit on release,
+Esc cancels — all with premultiplied-alpha bilinear
+resampling, arrow-key nudge 1px / Shift 10px, Ctrl+A
+select all), layers with visibility/opacity/blend
 modes/merge, colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
@@ -88,8 +92,14 @@ tool shortcuts.
   (flips/rotations/moves are pixel-exact), and a
   transform whose result would leave the canvas is
   refused outright, mutating nothing, rather than
-  clipped. There is no free-angle rotate, skew, or
-  drag-handle scaling yet.
+  clipped. Drag-handle scaling previews the outline only
+  (no live pixel preview) and commits once on release;
+  handles clamp inside the canvas at a minimum 1x1 and
+  never flip past their anchor, edge handles ignore
+  Shift, and text glyphs distort under a non-uniform
+  drag (em size follows the vertical factor) until
+  re-edit re-renders them. There is no free-angle rotate
+  or skew yet.
 - PNG/BMP export flattens layers (text included); use
   Save Project (`.crabbypaint`, uncompressed v2 with
   checksum; v1 files still open) to keep layers/masks/

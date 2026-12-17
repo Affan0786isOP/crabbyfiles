@@ -119,6 +119,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   tested (`hybrid_corrupt_*`); an Acrobat-produced corpus
   and a true hybrid producer file remain owed (no such
   producer on the VM, provenance not faked). No UI change.
+### Added (Paint selection drag-handle scaling, issue #13)
+- **Paint**: the rectangular selection's eight handles
+  (corners + edge midpoints) now drag-scale the selection
+  contents on the active layer — pixels, mask, and fully
+  inside text together, premultiplied-alpha bilinear
+  resampling, anchored opposite edge, minimum 1x1 with no
+  flip, clamped inside the canvas, Shift keeps aspect on
+  corners, preview outline with one commit/undo step on
+  release and Esc to cancel. Honest limits: outline-only
+  preview, edge handles ignore Shift, text glyphs distort
+  under non-uniform drags until re-edit. No new
+  dependencies; selection Light/Dark/Glass screenshots
+  re-rendered in place showing all eight handles.
 
 ### Integrated (chief round 10 + worker PR #63, 2026-12-17)
 - **Chief integration**: ten round-10 depth branches plus
