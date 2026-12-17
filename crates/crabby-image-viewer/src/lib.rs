@@ -3,8 +3,9 @@
 //! frameworks, no webview).
 //!
 //! The library half is window-free and fully unit-tested:
-//! - [`anim`]: animated GIF/WebP playback model (composited
-//!   frames, loop counts, pause/replay) over the render decoders.
+//! - [`anim`]: animated GIF/WebP/APNG playback model (composited
+//!   frames, loop counts, pause/replay) over the render decoders
+//!   plus an own APNG compositor (dispose/blend ops).
 //! - [`gallery`]: sibling-image discovery, natural sort, navigation.
 //! - [`view`]: zoom/pan/rotate transform + bilinear blitter.
 //! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/TIFF.

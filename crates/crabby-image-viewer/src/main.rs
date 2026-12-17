@@ -4,7 +4,7 @@
 //!
 //! Open a photo and its whole folder becomes the gallery: filmstrip
 //! + grid, wheel zoom to cursor, drag pan, double-click fit/100%,
-//! rotate, animated GIF/WebP playback (loop counts honoured,
+//! rotate, animated GIF/WebP/APNG playback (loop counts honoured,
 //! P pauses/replays), EXIF info panel, slideshow,
 //! drag-and-drop and clipboard paste. Albums surface searches /
 //! sorts / filters the photo library (favorites, star ratings,
@@ -3305,10 +3305,11 @@ fn main() {
                 "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
                     .into();
         }
-        "anim" => {
+        "anim" | "apng" => {
             // Synthetic 3-frame animation (labelled demo frames)
             // so screenshot QA shows the real chip + info rows;
-            // real GIF/WebP files take the decode_animation path.
+            // real GIF/WebP/APNG files take the decode_animation
+            // path. The "apng" view shows the APNG chip/info rows.
             let frames: Vec<AnimFrame> = (0..3)
                 .map(|i| AnimFrame {
                     image: synthetic_photo(i, 1600, 1067),
@@ -3316,7 +3317,11 @@ fn main() {
                 })
                 .collect();
             let anim = Animation {
-                kind: AnimKind::WebP,
+                kind: if args.view == "apng" {
+                    AnimKind::Apng
+                } else {
+                    AnimKind::WebP
+                },
                 width: 1600,
                 height: 1067,
                 frames,
