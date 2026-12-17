@@ -53,6 +53,14 @@
 //! inflate in [`crate::gzip`]. JavaScript runs in the own subset
 //! interpreter in [`crate::js`].
 //!
+//! JS `fetch()` ([`fetch_api`]) carries a real request init:
+//! method, custom headers (forbidden hop-by-hop/identity headers
+//! refused), string/`URLSearchParams`/`FormData` bodies, and
+//! `redirect: follow|manual|error`; the `Response` exposes
+//! status/statusText/headers and resolves (not rejects) on
+//! non-2xx, as in browsers. Fetch-API requests bypass the HTTP
+//! cache (custom headers make cache reuse unsafe here).
+//!
 //! Cookies and the HTTP cache live in [`crate::netstate`] and are
 //! wired into fetch: `Set-Cookie` is stored (including on
 //! redirects), matching cookies are sent, fresh cache entries are
@@ -9887,6 +9895,12 @@ pub struct Fetched {
     /// `body` is the lossy text view of the same payload).
     pub bytes: Vec<u8>,
     pub is_html: bool,
+    /// Response headers as sent (names lowercased by the parser
+    /// only where noted; duplicates preserved, e.g. Set-Cookie).
+    /// JS `Response.headers` filters forbidden names out.
+    pub headers: Vec<(String, String)>,
+    /// Reason phrase from the status line ("OK", "Not Found"...).
+    pub status_text: String,
     pub truncated: bool,
     /// Served from the HTTP cache (fresh, or revalidated by 304).
     pub from_cache: bool,
@@ -9931,6 +9945,9 @@ enum FetchKind {
     /// payload returned as bytes, content type sniffed by the
     /// decoder (image/font magic), not trusted from headers.
     Binary,
+    /// JS `fetch()`: any content type, non-2xx is a response
+    /// (not an error), cache bypassed, custom headers/body.
+    FetchApi,
 }
 
 /// Process-wide cookie jar + HTTP cache. In-memory by default;
@@ -10020,12 +10037,30 @@ impl RequestContext {
     }
 }
 
-/// One HTTP request to send (form submissions carry a body).
+/// Redirect handling for one request (fetch `redirect` init).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    #[default]
+    Follow,
+    /// Return the 3xx response itself.
+    Manual,
+    /// Fail on any redirect.
+    Error,
+}
+
+/// One HTTP request to send (form submissions and JS `fetch()`
+/// carry a body and custom headers).
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
     pub method: String,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    /// Custom headers. Forbidden names (Host, Content-Length,
+    /// Cookie, Connection, Proxy-*, Sec-*, User-Agent,
+    /// Content-Type -- use `content_type`) are dropped at send
+    /// time; values with CR/LF are dropped whole.
+    pub headers: Vec<(String, String)>,
+    pub redirect: RedirectMode,
 }
 
 impl HttpRequest {
@@ -10034,6 +10069,8 @@ impl HttpRequest {
             method: "GET".into(),
             content_type: None,
             body: Vec::new(),
+            headers: Vec::new(),
+            redirect: RedirectMode::Follow,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -10041,10 +10078,47 @@ impl HttpRequest {
             method: "POST".into(),
             content_type: Some(content_type.to_string()),
             body,
+            headers: Vec::new(),
+            redirect: RedirectMode::Follow,
         }
     }
     fn is_get(&self) -> bool {
         self.method.eq_ignore_ascii_case("GET")
+    }
+    fn is_get_or_head(&self) -> bool {
+        self.is_get() || self.method.eq_ignore_ascii_case("HEAD")
+    }
+}
+
+/// Standard reason phrase, for responses rebuilt from cache or
+/// synthesized locally (data:/file:) where no status line exists.
+pub fn status_text_for(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
     }
 }
 
@@ -10100,6 +10174,19 @@ pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fet
         url,
         FetchKind::Subresource,
         &HttpRequest::get(),
+        &RequestContext::subresource(Some(top_level_url)),
+    )
+}
+
+/// JS `fetch()` request: any method/headers/body, any response
+/// content type, non-2xx resolves as a response, redirects per
+/// `request.redirect`, HTTP cache bypassed (see module docs).
+/// Only http/https carry a body; file/data refuse non-GET.
+pub fn fetch_api(url: &str, top_level_url: &str, request: &HttpRequest) -> FetchResult<Fetched> {
+    fetch_kind(
+        url,
+        FetchKind::FetchApi,
+        request,
         &RequestContext::subresource(Some(top_level_url)),
     )
 }
@@ -10203,6 +10290,7 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
             false
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
+        _ if kind == FetchKind::FetchApi => false,
         other => {
             return Err(FetchError::Unsupported(format!(
                 "data:{other} cannot be rendered; only text/html and text/plain data URLs"
@@ -10237,7 +10325,16 @@ fn fetch_data(url: &str, kind: FetchKind) -> FetchResult<Fetched> {
             decode_body(&bytes, charset_of(&meta_lower))
         },
         bytes,
-        is_html,
+        is_html: is_html && kind != FetchKind::FetchApi,
+        headers: vec![(
+            "content-type".into(),
+            if mime.is_empty() {
+                "text/plain".into()
+            } else {
+                mime.to_string()
+            },
+        )],
+        status_text: "OK".into(),
         truncated: false,
         from_cache: false,
     })
@@ -10294,6 +10391,8 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
             ),
             bytes: Vec::new(),
             is_html: true,
+            headers: vec![("content-type".into(), "text/html".into())],
+            status_text: "OK".into(),
             truncated: entries.len() > 500,
             from_cache: false,
         });
@@ -10342,6 +10441,15 @@ fn fetch_file(parsed: &crate::url::ParsedUrl, kind: FetchKind) -> FetchResult<Fe
         },
         bytes: bytes.to_vec(),
         is_html: is_html && kind == FetchKind::Document,
+        headers: vec![(
+            "content-type".into(),
+            if is_html && kind == FetchKind::Document {
+                "text/html".into()
+            } else {
+                "text/plain".into()
+            },
+        )],
+        status_text: "OK".into(),
         truncated,
         from_cache: false,
     })
@@ -10601,6 +10709,7 @@ fn fetch_http_via(
 fn fetched_from_parts(
     url: &str,
     status: u16,
+    status_text: &str,
     headers: &[(String, String)],
     body: &[u8],
     kind: FetchKind,
@@ -10627,6 +10736,7 @@ fn fetched_from_parts(
             false
         }
         other if kind == FetchKind::Binary && (is_binary_mime(other) || other.is_empty()) => false,
+        _ if kind == FetchKind::FetchApi => false,
         other => {
             return Err(FetchError::Unsupported(format!(
                 "content type {other} cannot be rendered by the engine slice yet"
@@ -10655,9 +10765,84 @@ fn fetched_from_parts(
         },
         bytes: body_bytes.to_vec(),
         is_html,
+        headers: headers.to_vec(),
+        status_text: if status_text.is_empty() {
+            status_text_for(status).to_string()
+        } else {
+            status_text.to_string()
+        },
         truncated,
         from_cache,
     })
+}
+
+/// Custom request headers that may go on the wire. Forbidden
+/// (fetch spec): hop-by-hop and identity headers a page must
+/// not forge -- Host/Content-Length/Connection/Cookie/
+/// User-Agent/Origin/Referer/Proxy-*/Sec-*/Content-Type (the
+/// typed `content_type` field owns that one). Names must be
+/// HTTP tokens; values with CR/LF/NUL are dropped whole rather
+/// than escaped, so header injection cannot split the request.
+fn sanitized_custom_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    const FORBIDDEN: &[&str] = &[
+        "host",
+        "content-length",
+        "content-type",
+        "connection",
+        "cookie",
+        "cookie2",
+        "user-agent",
+        "origin",
+        "referer",
+        "accept-encoding",
+        "accept-language",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "via",
+        "date",
+        "expect",
+        "keep-alive",
+    ];
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        let lower = name.trim().to_ascii_lowercase();
+        let token = !lower.is_empty()
+            && lower.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            });
+        if !token
+            || FORBIDDEN.contains(&lower.as_str())
+            || lower.starts_with("proxy-")
+            || lower.starts_with("sec-")
+            || value.contains(['\r', '\n', '\0'])
+        {
+            continue;
+        }
+        // Later duplicates replace earlier ones (Headers.set
+        // semantics already combined appends upstream).
+        out.retain(|(k, _)| !k.eq_ignore_ascii_case(&lower));
+        out.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    out
 }
 
 fn fetch_http_via_ctx(
@@ -10680,13 +10865,16 @@ fn fetch_http_via_ctx(
     // HTTP cache: fresh GET entries never touch the network;
     // stale ones revalidate with their validators.
     let mut stale_entry: Option<crate::netstate::CacheEntry> = None;
-    if request.is_get() {
+    // Fetch-API requests bypass the cache: custom headers/body
+    // make a stored GET response the wrong answer.
+    if request.is_get() && kind != FetchKind::FetchApi {
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
                 return fetched_from_parts(
                     url,
                     entry.status,
+                    "",
                     &entry.headers,
                     &entry.body,
                     kind,
@@ -10724,6 +10912,7 @@ fn fetch_http_via_ctx(
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Binary => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,font/woff,font/woff2,font/ttf,font/otf,application/octet-stream;q=0.5,*/*;q=0.1",
+        FetchKind::FetchApi => "*/*",
     };
     let cookie_header = {
         let state = lock_net();
@@ -10734,13 +10923,19 @@ fn fetch_http_via_ctx(
         );
         state.cookies.cookie_header(url, &cookie_ctx, now)
     };
+    let custom = sanitized_custom_headers(&request.headers);
     let mut head = format!(
         "{} {target} HTTP/1.1\r\nHost: {host_header}\r\n{proxy_auth}\
-         User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n\
-         Accept: {accept}\r\n\
-         Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n",
+         User-Agent: CrabbyBrowser/0.1 (pure Rust engine; JS subset)\r\n",
         request.method.to_ascii_uppercase()
     );
+    if !custom.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        head.push_str(&format!("Accept: {accept}\r\n"));
+    }
+    head.push_str("Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\n");
+    for (name, value) in &custom {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
     if let Some(cookie) = &cookie_header {
         head.push_str(&format!("Cookie: {cookie}\r\n"));
     }
@@ -10752,7 +10947,7 @@ fn fetch_http_via_ctx(
             head.push_str(&format!("If-Modified-Since: {lm}\r\n"));
         }
     }
-    if !request.is_get() || !request.body.is_empty() {
+    if !request.is_get_or_head() || !request.body.is_empty() {
         if let Some(ct) = &request.content_type {
             head.push_str(&format!("Content-Type: {ct}\r\n"));
         }
@@ -10813,9 +11008,17 @@ fn fetch_http_via_ctx(
         }
     }
 
-    if response.status == 304 {
+    if response.status == 304 && kind != FetchKind::FetchApi {
         if let Some(entry) = lock_net().cache.revalidated(url, &response.headers, now) {
-            return fetched_from_parts(url, entry.status, &entry.headers, &entry.body, kind, true);
+            return fetched_from_parts(
+                url,
+                entry.status,
+                "",
+                &entry.headers,
+                &entry.body,
+                kind,
+                true,
+            );
         }
         return Err(FetchError::Http {
             status: 304,
@@ -10823,7 +11026,18 @@ fn fetch_http_via_ctx(
         });
     }
 
-    if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
+        && response.header("location").is_some()
+        && request.redirect == RedirectMode::Error
+    {
+        return Err(FetchError::Unsupported(format!(
+            "redirect ({}) refused by redirect: error",
+            response.status
+        )));
+    }
+    if matches!(response.status, 301 | 302 | 303 | 307 | 308)
+        && request.redirect == RedirectMode::Follow
+    {
         if let Some(location) = response.header("location") {
             let next = resolve_url(url, location)
                 .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
@@ -10835,19 +11049,26 @@ fn fetch_http_via_ctx(
             // 303 always becomes GET; 301/302 turn POST into GET
             // (browser behavior); 307/308 preserve method + body.
             let next_request = if response.status == 303
-                || (matches!(response.status, 301 | 302) && !request.is_get())
+                || (matches!(response.status, 301 | 302) && !request.is_get_or_head())
             {
-                HttpRequest::get()
+                // Body dropped; custom headers survive (content-*
+                // is forbidden in `headers`, so nothing stale).
+                let mut get = HttpRequest::get();
+                get.headers = request.headers.clone();
+                get.redirect = request.redirect;
+                get
             } else {
                 request.clone()
             };
             return fetch_http_via_ctx(&next, redirects + 1, proxy, kind, &next_request, ctx);
         }
     }
-    if !(200..300).contains(&response.status) {
+    // Navigation/subresource loads fail on non-2xx; fetch()
+    // resolves with the response (ok=false), per spec.
+    if !(200..300).contains(&response.status) && kind != FetchKind::FetchApi {
         return Err(FetchError::Http {
             status: response.status,
-            reason: response.reason,
+            reason: response.reason.clone(),
         });
     }
     // Content-Encoding: gzip/deflate decoded by the own inflate
@@ -10861,7 +11082,7 @@ fn fetch_http_via_ctx(
                     .map_err(FetchError::Unsupported)?;
         }
     }
-    if request.is_get() {
+    if request.is_get() && kind != FetchKind::FetchApi {
         // Store the decoded body; netstate strips Set-Cookie and
         // Content-Encoding so a cache hit never replays either.
         lock_net().cache.store(
@@ -10872,7 +11093,7 @@ fn fetch_http_via_ctx(
             now,
             false,
         );
-    } else {
+    } else if !request.is_get_or_head() && (200..300).contains(&response.status) {
         // Successful unsafe method invalidates the target URI
         // (RFC 9111 4.4).
         lock_net().cache.invalidate(url);
@@ -10880,6 +11101,7 @@ fn fetch_http_via_ctx(
     fetched_from_parts(
         url,
         response.status,
+        &response.reason,
         &response.headers,
         &response_body,
         kind,
@@ -12038,6 +12260,57 @@ mod tests {
         let fetched = crate::forms::submit_form(&form, None).unwrap();
         assert_eq!(fetched.final_url, format!("http://127.0.0.1:{port}/home"));
         assert!(fetched.body.contains("Welcome"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_api_custom_headers_forbidden_dropped_and_manual_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            assert!(req.starts_with("PUT /thing HTTP/1.1"), "{req}");
+            assert!(req.contains("x-custom: kept"), "{req}");
+            // Forbidden identity/hop-by-hop headers never reach
+            // the wire, and a CRLF value cannot split the request.
+            assert!(
+                !req.to_ascii_lowercase().contains("cookie: forged"),
+                "{req}"
+            );
+            assert!(!req.contains("Injected"), "{req}");
+            assert_eq!(req.matches("Host:").count(), 1, "{req}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /elsewhere\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let request = HttpRequest {
+            method: "PUT".into(),
+            content_type: Some("text/plain".into()),
+            body: b"payload".to_vec(),
+            headers: vec![
+                ("x-custom".into(), "kept".into()),
+                ("Cookie".into(), "forged=1".into()),
+                ("Host".into(), "evil.example".into()),
+                ("x-bad".into(), "a\r\nInjected: yes".into()),
+            ],
+            redirect: RedirectMode::Manual,
+        };
+        let fetched = fetch_api(
+            &format!("http://127.0.0.1:{port}/thing"),
+            &format!("http://127.0.0.1:{port}/"),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(fetched.status, 308);
+        assert_eq!(fetched.status_text, "Permanent Redirect");
+        assert!(fetched
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/elsewhere"));
         server.join().unwrap();
     }
 

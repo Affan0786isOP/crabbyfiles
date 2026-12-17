@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|fetch|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -643,6 +643,8 @@ const RADIUS_DEMO_HTML: &str = include_str!("../tests/fixtures/border-radius.htm
 const RADIUS_DEMO_URL: &str = "https://example.com/border-radius.html";
 const CONTAIN_DEMO_HTML: &str = include_str!("../tests/fixtures/contain.html");
 const CONTAIN_DEMO_URL: &str = "https://example.com/contain.html";
+const FETCH_DEMO_HTML: &str = include_str!("../tests/fixtures/fetch.html");
+const FETCH_DEMO_URL: &str = "https://example.com/fetch.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1073,6 +1075,12 @@ impl App {
                     .set(&b.key, b.max_x() * 0.4, b.max_y() * 0.45);
             }
         }
+    }
+
+    /// Fetch/FormData/URLSearchParams fixture (--page fetch):
+    /// rows only exist after the async script settles.
+    fn load_fetch_demo_page(&mut self) {
+        self.load_fixture_page(FETCH_DEMO_HTML, FETCH_DEMO_URL);
     }
 
     fn apply_media_env(&self, doc: &mut Document) {
@@ -5871,6 +5879,7 @@ fn apply_page(app: &mut App, page: &str) {
         "rootoverflow" => app.load_root_overflow_demo_page(),
         "radius" => app.load_radius_demo_page(),
         "contain" => app.load_contain_demo_page(),
+        "fetch" => app.load_fetch_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
