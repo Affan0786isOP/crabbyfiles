@@ -53,15 +53,37 @@
 //! used. Split compressed entries decode once their fragments are
 //! merged from a complete volume set.
 //!
+//! RAR5 encryption (version 0, AES-256-CBC) is supported for
+//! **stored** entries through the `*_with_password` APIs: the
+//! file encryption extra record (KDF count, salt, IV, optional
+//! password check value, tweaked-checksum flag) is parsed,
+//! PBKDF2-HMAC-SHA256 derives the AES key (2^kdf_count rounds),
+//! the hash key (+16 rounds, for tweaked CRC-32 verification via
+//! HMAC-SHA256) and the password check value (+32 rounds, folded
+//! to 8 bytes), and the reassembled ciphertext is decrypted and
+//! CRC-verified — split stored encrypted entries included.
+//! Encrypted RAR5 headers (archive encryption header, then each
+//! header as a clear IV plus AES-256-CBC header padded to 16
+//! bytes) list/read/extract with a password; without one they
+//! refuse as password-required, and a wrong password is caught
+//! by the check value when present (otherwise by the header
+//! CRC). The password is used as its raw (UTF-8) bytes and is
+//! never retained.
+//!
 //! Honest limits: RAR4 compressed entries (unpack versions
-//! 15/20/26/29, incl. PPMd/VM filters), RAR 7.0 algorithm-version-1
-//! entries, and solid compressed entries (their dictionary and
-//! tables continue from earlier files, which the per-entry read
-//! API does not carry) still list with full metadata; reading one
-//! returns [`ArchiveError::Unsupported`]. An entry whose unpacked
-//! size is unknown is capped at 1 GiB decoded. Encrypted headers/files
-//! are likewise `Unsupported`, never silently mis-decoded; stored
-//! data is CRC-32-verified on read. Symlink/hardlink entries (RAR5
+//! 15/20/26/29, incl. PPMd/VM filters), RAR 7.0
+//! algorithm-version-1 entries, solid compressed entries
+//! (their dictionary and tables continue from earlier files,
+//! which the per-entry read API does not carry), and
+//! compressed+encrypted RAR5 entries (decryption is wired
+//! for stored data only) still list with full metadata;
+//! reading one returns [`ArchiveError::Unsupported`]. An
+//! entry whose unpacked size is unknown is capped at 1 GiB
+//! decoded. RAR4 AES-128 encryption (entry or header) is
+//! detection-only `Unsupported`. Stored data is
+//! CRC-32-verified on read (tweaked CRC when the RAR5 record
+//! says so; BLAKE2sp hash records are not verified).
+//! Symlink/hardlink entries (RAR5
 //! redirection extra record, RAR4 Unix symlink mode) are listed
 //! but never created on disk, mirroring the TAR reader. There is
 //! no RAR writer (the format is proprietary). Stored mtimes
@@ -153,6 +175,11 @@ pub struct RarEntry {
     /// Offset of the (first) data area within its volume's bytes.
     data_offset: usize,
     data_crc32: Option<u32>,
+    /// Parsed RAR5 file encryption record, when present and
+    /// well-formed. `None` for unencrypted entries, RAR4
+    /// encryption (detection-only), and malformed records
+    /// (listed as encrypted, refused on read).
+    encryption: Option<Rar5Encryption>,
     /// Data fragments in volume order. A single-volume listing has
     /// exactly one fragment in volume 0; a merged multi-volume
     /// entry has one fragment per volume it spans, and an entry
@@ -170,6 +197,29 @@ pub struct RarEntry {
     /// though `algorithm_version` alone would usually imply it.
     is_rar5: bool,
 }
+
+/// RAR5 file encryption record (extra record type 1), also the
+/// shape of the archive encryption header minus the IV: version
+/// 0 is AES-256-CBC, keys from PBKDF2-HMAC-SHA256 over the
+/// password bytes and `salt` with 2^`kdf_count` iterations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rar5Encryption {
+    version: u64,
+    /// Flag 0x0002: stored checksums are tweaked (HMAC-keyed)
+    /// instead of plain, so contents cannot be guessed from them.
+    tweaked_checksums: bool,
+    kdf_count: u8,
+    salt: [u8; 16],
+    iv: [u8; 16],
+    /// 8-byte password check value plus its 4-byte checksum,
+    /// when flag 0x0001 is set.
+    check_value: Option<[u8; 12]>,
+}
+
+/// Cap on the PBKDF2 log2 iteration count we will run. WinRAR's
+/// default is 15; the format lets readers refuse counts past a
+/// threshold, and an unbounded count is a CPU DoS in a header.
+const MAX_KDF_COUNT: u8 = 24;
 
 /// One volume's slice of an entry's packed data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +253,31 @@ impl RarEntry {
             && self.split_complete
             && self.link_target.is_none()
             && (self.method == 0 || (self.is_rar5 && self.algorithm_version == 0 && !self.solid))
+    }
+
+    /// True when this is a stored RAR5 AES-256 encrypted entry
+    /// that a password can actually decrypt (as opposed to
+    /// compressed or RAR4 encryption, which stays list-only).
+    /// The password-aware readers still verify the password
+    /// check value and the data CRC before returning bytes.
+    pub fn is_decryptable_stored(&self) -> bool {
+        self.method == 0
+            && self.split_complete
+            && self.link_target.is_none()
+            && !self.unknown_size
+            && self
+                .encryption
+                .as_ref()
+                .is_some_and(|e| e.version == 0 && e.kdf_count <= MAX_KDF_COUNT)
+    }
+
+    /// True when the stored CRC-32 is a tweaked (password-keyed)
+    /// checksum rather than the plain data CRC-32, so listing
+    /// surfaces do not present it as a plain content checksum.
+    pub fn checksum_tweaked(&self) -> bool {
+        self.encryption
+            .as_ref()
+            .is_some_and(|e| e.tweaked_checksums)
     }
 
     /// Number of volume fragments this entry's data spans in the
@@ -313,48 +388,197 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct BlockHeader {
+/// Keys derived from one RAR5 password/salt pair: the AES-256
+/// key, the hash key for tweaked checksums, and the 8-byte
+/// password check value.
+struct Rar5Keys {
+    key: [u8; 32],
+    hash_key: [u8; 32],
+    check_value: [u8; 8],
+}
+
+/// PBKDF2-HMAC-SHA256 with the RAR5 snapshot points: the AES key
+/// is the derived block after 2^kdf_count iterations, the hash
+/// key after 16 more, and the password check value is the block
+/// after 32 more, folded from 32 bytes to 8 by XOR. One U-chain
+/// with running XOR accumulation yields all three snapshots.
+fn derive_rar5_keys(password: &[u8], salt: &[u8; 16], kdf_count: u8) -> Result<Rar5Keys> {
+    if kdf_count > MAX_KDF_COUNT {
+        return Err(ArchiveError::Unsupported(
+            "rar5 kdf count exceeds the supported threshold",
+        ));
+    }
+    let base = 1u32 << kdf_count;
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes()); // PBKDF2 block index 1
+    let mut u = foundation::crypto::hmac_sha256(password, &salt_block);
+    let mut t = u;
+    let mut key = [0u8; 32];
+    let mut hash_key = [0u8; 32];
+    let mut check_full = [0u8; 32];
+    for iteration in 1..=base + 32 {
+        if iteration == base {
+            key = t;
+        }
+        if iteration == base + 16 {
+            hash_key = t;
+        }
+        if iteration == base + 32 {
+            check_full = t;
+            break;
+        }
+        u = foundation::crypto::hmac_sha256(password, &u);
+        for i in 0..32 {
+            t[i] ^= u[i];
+        }
+    }
+    let mut check_value = [0u8; 8];
+    for i in 0..8 {
+        check_value[i] =
+            check_full[i] ^ check_full[i + 8] ^ check_full[i + 16] ^ check_full[i + 24];
+    }
+    Ok(Rar5Keys {
+        key,
+        hash_key,
+        check_value,
+    })
+}
+
+/// Verify a derived check value against the stored 12 bytes
+/// (8-byte value + 4-byte SHA-256-prefix checksum of it). A
+/// value mismatch with a valid checksum is a wrong password; a
+/// mismatch with a broken checksum is corrupt data, so the two
+/// are reported distinctly. A matching value is accepted even
+/// if the checksum bytes differ (the header CRC already covers
+/// the record; the value itself is the password proof).
+fn verify_rar5_check_value(keys: &Rar5Keys, stored: Option<&[u8; 12]>, what: &str) -> Result<()> {
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    if keys.check_value == stored[..8] {
+        return Ok(());
+    }
+    let digest = foundation::crypto::sha256(&stored[..8]);
+    if digest[..4] == stored[8..12] {
+        Err(ArchiveError::Invalid(match what {
+            "headers" => "wrong password for rar encrypted headers",
+            _ => "wrong password for rar encrypted entry",
+        }))
+    } else {
+        Err(ArchiveError::Invalid(
+            "rar password check value is corrupt (checksum mismatch)",
+        ))
+    }
+}
+
+/// AES-256-CBC decryption over the audited foundation block
+/// cipher (the CBC construction is ours, like 7z's). Input must
+/// be a whole number of blocks; callers truncate padding.
+fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() % 16 != 0 {
+        return Err(ArchiveError::Invalid(
+            "rar encrypted data is not a whole number of AES blocks",
+        ));
+    }
+    let cipher =
+        foundation::aes::Aes::new(key).ok_or(ArchiveError::Invalid("rar AES key length"))?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = *iv;
+    for chunk in data.chunks_exact(16) {
+        let block: [u8; 16] = chunk.try_into().unwrap();
+        let decrypted = cipher.decrypt_block(&block);
+        out.extend(decrypted.iter().zip(previous.iter()).map(|(a, b)| a ^ b));
+        previous = block;
+    }
+    Ok(out)
+}
+
+/// Tweaked CRC-32: HMAC-SHA256 under the hash key over the plain
+/// CRC's little-endian bytes, folded into 32 bits by XOR.
+fn tweaked_crc32(crc: u32, hash_key: &[u8; 32]) -> u32 {
+    let digest = foundation::crypto::hmac_sha256(hash_key, &crc.to_le_bytes());
+    let mut out = 0u32;
+    for (i, byte) in digest.iter().enumerate() {
+        out ^= (*byte as u32) << ((i & 3) * 8);
+    }
+    out
+}
+
+/// Parse a file encryption extra record payload (version, flags,
+/// KDF count byte, salt, IV, optional check value). `None` when
+/// malformed: the entry still lists as encrypted and is refused
+/// on read, rather than failing the whole listing.
+fn parse_encryption_record(payload: &[u8]) -> Option<Rar5Encryption> {
+    let mut reader = Reader::new(payload);
+    let version = reader.vint().ok()?;
+    let flags = reader.vint().ok()?;
+    let kdf_count = *reader.take(1).ok()?.first()?;
+    let salt: [u8; 16] = reader.take(16).ok()?.try_into().ok()?;
+    let iv: [u8; 16] = reader.take(16).ok()?.try_into().ok()?;
+    let check_value = if flags & 0x0001 != 0 {
+        Some(reader.take(12).ok()?.try_into().ok()?)
+    } else {
+        None
+    };
+    Some(Rar5Encryption {
+        version,
+        tweaked_checksums: flags & 0x0002 != 0,
+        kdf_count,
+        salt,
+        iv,
+        check_value,
+    })
+}
+
+/// One parsed RAR5 block: header fields/extra copied out (so an
+/// encrypted header's plaintext and a plain header share one
+/// shape), plus the data area's range in the archive bytes.
+struct BlockView {
     header_type: u64,
     flags: u64,
-    /// Header fields after the common prefix, excluding extra area.
-    fields: std::ops::Range<usize>,
-    extra: std::ops::Range<usize>,
+    fields: Vec<u8>,
+    extra: Vec<u8>,
     data: std::ops::Range<usize>,
     /// Offset just past this block (header + data area).
     next: usize,
 }
 
-/// Parse one block header at `offset` (pointing at its CRC32).
-/// Returns `Ok(None)` at a clean end of input.
-fn parse_block(data: &[u8], offset: usize) -> Result<Option<BlockHeader>> {
-    if offset >= data.len() {
-        return Ok(None);
+struct ParsedHeader {
+    header_type: u64,
+    flags: u64,
+    fields: Vec<u8>,
+    extra: Vec<u8>,
+    data_size: u64,
+    /// Plaintext header length: CRC32 + size field + header body.
+    header_len: usize,
+}
+
+/// Parse a plaintext header starting at its CRC32. `bytes` may
+/// run past the header (archive bytes, or padded decrypted
+/// header); only the header itself is consumed and CRC-checked.
+fn parse_header_bytes(bytes: &[u8]) -> Result<ParsedHeader> {
+    if bytes.len() < 5 {
+        return Err(ArchiveError::Invalid("rar header truncated"));
     }
-    if data.len() - offset < 5 {
-        return Err(ArchiveError::Invalid(
-            "rar trailing bytes after last header",
-        ));
-    }
-    let stored_crc = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(bytes[..4].try_into().unwrap());
     // The header-size vint follows the CRC; the CRC covers the size
     // field through the end of the extra area (not the data area).
-    let mut size_reader = Reader::new(&data[offset + 4..]);
+    let mut size_reader = Reader::new(&bytes[4..]);
     let header_size = size_reader.vint()?;
     if header_size > MAX_HEADER_SIZE {
         return Err(ArchiveError::Invalid("rar header size implausible"));
     }
-    let size_field_len = size_reader.pos;
-    let header_start = offset + 4 + size_field_len;
+    let header_start = 4 + size_reader.pos;
     let header_end = header_start
         .checked_add(header_size as usize)
         .ok_or(ArchiveError::Invalid("rar header overflow"))?;
-    let header = data
+    let header = bytes
         .get(header_start..header_end)
         .ok_or(ArchiveError::Invalid("rar header truncated"))?;
-    if crc32(&data[offset + 4..header_end]) != stored_crc {
+    if crc32(&bytes[4..header_end]) != stored_crc {
         return Err(ArchiveError::Invalid("rar header crc mismatch"));
     }
-
     let mut reader = Reader::new(header);
     let header_type = reader.vint()?;
     let flags = reader.vint()?;
@@ -377,18 +601,88 @@ fn parse_block(data: &[u8], offset: usize) -> Result<Option<BlockHeader>> {
             "rar header fields overrun extra area",
         ));
     }
-    let data_start = header_end;
+    Ok(ParsedHeader {
+        header_type,
+        flags,
+        fields: header[reader.pos..fields_end].to_vec(),
+        extra: header[fields_end..].to_vec(),
+        data_size,
+        header_len: header_end,
+    })
+}
+
+/// Parse one block at `offset`. With `header_key`, headers are
+/// encrypted: a clear 16-byte IV, then the AES-256-CBC header
+/// padded to a 16-byte boundary; the data area follows in the
+/// clear (file data carries its own encryption record). Returns
+/// `Ok(None)` at a clean end of input.
+fn parse_block(
+    data: &[u8],
+    offset: usize,
+    header_key: Option<&[u8; 32]>,
+) -> Result<Option<BlockView>> {
+    if offset >= data.len() {
+        return Ok(None);
+    }
+    let (parsed, data_start) = match header_key {
+        None => {
+            if data.len() - offset < 5 {
+                return Err(ArchiveError::Invalid(
+                    "rar trailing bytes after last header",
+                ));
+            }
+            let parsed = parse_header_bytes(&data[offset..])?;
+            let data_start = offset + parsed.header_len;
+            (parsed, data_start)
+        }
+        Some(key) => {
+            // Decrypt the first block to learn the header size
+            // (CRC32 + at most a 3-byte size vint fits inside it),
+            // then decrypt the whole padded header.
+            let iv: [u8; 16] = data
+                .get(offset..offset + 16)
+                .ok_or(ArchiveError::Invalid("rar encrypted header truncated"))?
+                .try_into()
+                .unwrap();
+            let first_cipher = data
+                .get(offset + 16..offset + 32)
+                .ok_or(ArchiveError::Invalid("rar encrypted header truncated"))?;
+            let first = aes256_cbc_decrypt(key, &iv, first_cipher)?;
+            let mut size_reader = Reader::new(first.get(4..).unwrap_or(&[]));
+            let header_size = size_reader.vint().map_err(|_| {
+                ArchiveError::Invalid("wrong password or corrupt encrypted rar header")
+            })?;
+            if header_size > MAX_HEADER_SIZE {
+                return Err(ArchiveError::Invalid(
+                    "wrong password or corrupt encrypted rar header",
+                ));
+            }
+            let plain_len = 4 + size_reader.pos + header_size as usize;
+            let padded_len = plain_len.div_ceil(16) * 16;
+            let cipher = data
+                .get(offset + 16..offset + 16 + padded_len)
+                .ok_or(ArchiveError::Invalid("rar encrypted header truncated"))?;
+            let plain = aes256_cbc_decrypt(key, &iv, cipher)?;
+            let parsed = parse_header_bytes(&plain).map_err(|e| match e {
+                ArchiveError::Invalid("rar header crc mismatch") => {
+                    ArchiveError::Invalid("wrong password or corrupt encrypted rar header")
+                }
+                other => other,
+            })?;
+            (parsed, offset + 16 + padded_len)
+        }
+    };
     let data_end = data_start
-        .checked_add(data_size as usize)
+        .checked_add(parsed.data_size as usize)
         .ok_or(ArchiveError::Invalid("rar data area overflow"))?;
     if data_end > data.len() {
         return Err(ArchiveError::Invalid("rar data area truncated"));
     }
-    Ok(Some(BlockHeader {
-        header_type,
-        flags,
-        fields: header_start + reader.pos..header_start + fields_end,
-        extra: header_start + fields_end..header_end,
+    Ok(Some(BlockView {
+        header_type: parsed.header_type,
+        flags: parsed.flags,
+        fields: parsed.fields,
+        extra: parsed.extra,
         data: data_start..data_end,
         next: data_end,
     }))
@@ -416,8 +710,8 @@ fn parse_extra_records(extra: &[u8]) -> Result<Vec<(u64, &[u8])>> {
     Ok(records)
 }
 
-fn parse_file_header(data: &[u8], block: &BlockHeader, service: bool) -> Result<Option<RarEntry>> {
-    let mut reader = Reader::new(&data[block.fields.clone()]);
+fn parse_file_header(block: &BlockView, service: bool) -> Result<Option<RarEntry>> {
+    let mut reader = Reader::new(&block.fields);
     let file_flags = reader.vint()?;
     let unpacked_size = reader.vint()?;
     let attributes = reader.vint()?;
@@ -465,11 +759,15 @@ fn parse_file_header(data: &[u8], block: &BlockHeader, service: bool) -> Result<
     };
 
     let mut encrypted = false;
+    let mut encryption = None;
     let mut link_target = None;
     let mut mtime = mtime;
-    for (record_type, payload) in parse_extra_records(&data[block.extra.clone()])? {
+    for (record_type, payload) in parse_extra_records(&block.extra)? {
         match record_type {
-            EXTRA_ENCRYPTION => encrypted = true,
+            EXTRA_ENCRYPTION => {
+                encrypted = true;
+                encryption = parse_encryption_record(payload);
+            }
             EXTRA_HASH => {} // BLAKE2sp; CRC32 already verified on read.
             EXTRA_TIME => {
                 // Flags: 0x01 unix format, 0x02 mtime, 0x04 ctime,
@@ -530,6 +828,7 @@ fn parse_file_header(data: &[u8], block: &BlockHeader, service: bool) -> Result<
         link_target,
         data_offset: block.data.start,
         data_crc32,
+        encryption,
         fragments: vec![RarFragment {
             volume: 0,
             offset: block.data.start,
@@ -802,6 +1101,7 @@ fn parse_rar4_file_header(
         link_target,
         data_offset: offset + header.len(),
         data_crc32: Some(file_crc),
+        encryption: None,
         fragments: vec![RarFragment {
             volume: 0,
             offset: offset + header.len(),
@@ -922,9 +1222,52 @@ fn parse_volume_rar4(data: &[u8], mut offset: usize) -> Result<VolumeParse> {
     })
 }
 
+/// Parse the archive encryption header's fields (version,
+/// flags, KDF count byte, salt, optional check value) and derive
+/// the header key, verifying the password check value when the
+/// header carries one.
+fn header_encryption_key(fields: &[u8], password: Option<&[u8]>) -> Result<[u8; 32]> {
+    let password = password.ok_or(ArchiveError::Unsupported(
+        "rar encrypted headers (password required)",
+    ))?;
+    let mut reader = Reader::new(fields);
+    let version = reader.vint()?;
+    if version != 0 {
+        return Err(ArchiveError::Unsupported(
+            "rar5 header encryption version (only AES-256 version 0 is supported)",
+        ));
+    }
+    let flags = reader.vint()?;
+    let kdf_count = *reader
+        .take(1)
+        .map_err(|_| ArchiveError::Invalid("rar encryption header truncated"))?
+        .first()
+        .unwrap();
+    let salt: [u8; 16] = reader
+        .take(16)
+        .map_err(|_| ArchiveError::Invalid("rar encryption header truncated"))?
+        .try_into()
+        .unwrap();
+    let check_value = if flags & 0x0001 != 0 {
+        Some(
+            reader
+                .take(12)
+                .map_err(|_| ArchiveError::Invalid("rar encryption header truncated"))?
+                .try_into()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let keys = derive_rar5_keys(password, &salt, kdf_count)?;
+    verify_rar5_check_value(&keys, check_value.as_ref(), "headers")?;
+    Ok(keys.key)
+}
+
 /// Walk all blocks of one volume, returning its entries and
-/// volume-set facts.
-fn parse_volume(data: &[u8]) -> Result<VolumeParse> {
+/// volume-set facts. `password` decrypts RAR5 encrypted headers
+/// when present (and is otherwise unused at listing time).
+fn parse_volume(data: &[u8], password: Option<&[u8]>) -> Result<VolumeParse> {
     let (signature_at, is_rar5) =
         find_signature(data).ok_or(ArchiveError::Invalid("rar signature not found"))?;
     if !is_rar5 {
@@ -936,14 +1279,24 @@ fn parse_volume(data: &[u8]) -> Result<VolumeParse> {
     let mut is_volume = false;
     let mut volume_number = None;
     let mut more_volumes = false;
-    while let Some(block) = parse_block(data, offset)? {
+    let mut header_key: Option<[u8; 32]> = None;
+    while let Some(block) = parse_block(data, offset, header_key.as_ref())? {
         offset = block.next;
         match block.header_type {
+            HEADER_ENCRYPTION => {
+                // Only valid straight after the signature, before
+                // the main header; every following header is
+                // encrypted under the derived key.
+                if saw_main || header_key.is_some() || !entries.is_empty() {
+                    return Err(ArchiveError::Invalid("rar encryption header out of place"));
+                }
+                header_key = Some(header_encryption_key(&block.fields, password)?);
+            }
             HEADER_MAIN => {
                 // Archive flags vint: 0x0001 volume set, 0x0002
                 // volume-number field present (0-based), 0x0004
                 // solid, 0x0008 recovery record, 0x0010 locked.
-                let mut reader = Reader::new(&data[block.fields.clone()]);
+                let mut reader = Reader::new(&block.fields);
                 let archive_flags = reader.vint()?;
                 is_volume = archive_flags & 0x0001 != 0;
                 if archive_flags & 0x0002 != 0 {
@@ -952,23 +1305,18 @@ fn parse_volume(data: &[u8]) -> Result<VolumeParse> {
                 saw_main = true;
             }
             HEADER_FILE => {
-                if let Some(entry) = parse_file_header(data, &block, false)? {
+                if let Some(entry) = parse_file_header(&block, false)? {
                     entries.push(entry);
                 }
             }
             HEADER_SERVICE => {
                 // Parsed for structural validation, not listed.
-                let _ = parse_file_header(data, &block, true)?;
-            }
-            HEADER_ENCRYPTION => {
-                return Err(ArchiveError::Unsupported(
-                    "rar encrypted headers (password-protected archive)",
-                ));
+                let _ = parse_file_header(&block, true)?;
             }
             HEADER_END => {
                 // End flags vint: 0x0001 more volumes follow,
                 // 0x0002 volume-number field present.
-                let mut reader = Reader::new(&data[block.fields.clone()]);
+                let mut reader = Reader::new(&block.fields);
                 let end_flags = reader.vint()?;
                 more_volumes = end_flags & 0x0001 != 0;
                 break;
@@ -993,8 +1341,8 @@ fn parse_volume(data: &[u8]) -> Result<VolumeParse> {
     })
 }
 
-fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
-    Ok(parse_volume(data)?.entries)
+fn parse_entries(data: &[u8], password: Option<&[u8]>) -> Result<Vec<RarEntry>> {
+    Ok(parse_volume(data, password)?.entries)
 }
 
 /// List a RAR5 or RAR4 archive's file entries. Every entry lists
@@ -1003,7 +1351,14 @@ fn parse_entries(data: &[u8]) -> Result<Vec<RarEntry>> {
 /// set); use [`list_rar_volumes`] / [`load_rar_volume_set`] for
 /// the merged logical entries.
 pub fn list_rar(data: &[u8]) -> Result<Vec<RarEntry>> {
-    parse_entries(data)
+    list_rar_with_password(data, None)
+}
+
+/// [`list_rar`] with an optional password, required only when
+/// the RAR5 headers themselves are encrypted (entry-encrypted
+/// archives list without one; the password is not retained).
+pub fn list_rar_with_password(data: &[u8], password: Option<&[u8]>) -> Result<Vec<RarEntry>> {
+    parse_entries(data, password)
 }
 
 // ---------- RAR5 compressed-stream decoder ----------
@@ -1580,14 +1935,13 @@ fn copy_match(
 /// Shared read path over an entry's fragments. `volumes` is the
 /// byte slice of each volume in set order (a single-element slice
 /// for a plain archive).
-fn read_entry_fragments(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
+fn read_entry_fragments(
+    volumes: &[&[u8]],
+    entry: &RarEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     if entry.is_dir {
         return Ok(Vec::new());
-    }
-    if entry.encrypted {
-        return Err(ArchiveError::Unsupported(
-            "rar encrypted file (password-protected entry)",
-        ));
     }
     if entry.link_target.is_some() {
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
@@ -1614,9 +1968,11 @@ fn read_entry_fragments(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> 
             ));
         }
     }
-    // Reassemble the packed fragments in volume order. The total
-    // allocation is bounded by the supplied volume bytes: every
-    // fragment must lie inside its volume.
+    // Reassemble the packed fragments in volume order (ciphertext
+    // for an encrypted entry: CBC chains across the whole entry,
+    // however the volumes sliced it). The total allocation is
+    // bounded by the supplied volume bytes: every fragment must
+    // lie inside its volume.
     let mut bytes = Vec::new();
     for fragment in &entry.fragments {
         let volume = volumes.get(fragment.volume).ok_or_else(|| {
@@ -1639,61 +1995,164 @@ fn read_entry_fragments(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> 
             "rar entry fragment sizes do not add up",
         ));
     }
-    let bytes = if entry.method == 0 {
-        if !entry.unknown_size && bytes.len() as u64 != entry.size {
-            return Err(ArchiveError::Invalid(
-                "rar stored entry packed/unpacked size mismatch",
-            ));
+    if !entry.encrypted {
+        let plain = if entry.method == 0 {
+            if !entry.unknown_size && bytes.len() as u64 != entry.size {
+                return Err(ArchiveError::Invalid(
+                    "rar stored entry packed/unpacked size mismatch",
+                ));
+            }
+            bytes
+        } else {
+            decompress_rar5(
+                &bytes,
+                if entry.unknown_size {
+                    None
+                } else {
+                    Some(entry.size)
+                },
+            )?
+        };
+        if let Some(expected) = entry.data_crc32 {
+            let actual = crc32(&plain);
+            if actual != expected {
+                return Err(ArchiveError::CrcMismatch { expected, actual });
+            }
         }
-        bytes
-    } else {
-        decompress_rar5(
-            &bytes,
-            if entry.unknown_size {
-                None
-            } else {
-                Some(entry.size)
-            },
-        )?
+        return Ok(plain);
+    }
+    if entry.method != 0 {
+        // Compressed+encrypted: the AES path below is wired for
+        // stored data only; refuse honestly rather than feeding
+        // ciphertext to the decompressor or vice versa.
+        return Err(ArchiveError::Unsupported(
+            "rar compressed+encrypted entry (decryption not supported for this format)",
+        ));
+    }
+    // Encrypted stored entry: RAR5 AES-256 only. RAR4 encryption
+    // and malformed records have no parsed record to decrypt with.
+    let Some(encryption) = &entry.encryption else {
+        return Err(ArchiveError::Unsupported(
+            "rar encrypted file (decryption not supported for this format)",
+        ));
     };
+    if encryption.version != 0 {
+        return Err(ArchiveError::Unsupported(
+            "rar5 file encryption version (only AES-256 version 0 is supported)",
+        ));
+    }
+    if entry.unknown_size {
+        return Err(ArchiveError::Unsupported(
+            "rar encrypted entry with unknown unpacked size",
+        ));
+    }
+    let password = password.ok_or(ArchiveError::Unsupported(
+        "rar encrypted entry (password required)",
+    ))?;
+    if entry.packed_size < entry.size || entry.packed_size >= entry.size + 16 {
+        return Err(ArchiveError::Invalid(
+            "rar encrypted entry packed size is not the padded unpacked size",
+        ));
+    }
+    let keys = derive_rar5_keys(password, &encryption.salt, encryption.kdf_count)?;
+    verify_rar5_check_value(&keys, encryption.check_value.as_ref(), "entry")?;
+    let mut plain = aes256_cbc_decrypt(&keys.key, &encryption.iv, &bytes)?;
+    plain.truncate(entry.size as usize);
     if let Some(expected) = entry.data_crc32 {
-        let actual = crc32(&bytes);
+        let plain_crc = crc32(&plain);
+        let actual = if encryption.tweaked_checksums {
+            tweaked_crc32(plain_crc, &keys.hash_key)
+        } else {
+            plain_crc
+        };
         if actual != expected {
+            // With no password check value, a CRC failure is how
+            // a wrong password surfaces; say so instead of
+            // returning garbage or a bare CRC mismatch.
+            if encryption.check_value.is_none() {
+                return Err(ArchiveError::Invalid(
+                    "wrong password or corrupt rar encrypted entry",
+                ));
+            }
             return Err(ArchiveError::CrcMismatch { expected, actual });
         }
     }
-    Ok(bytes)
+    Ok(plain)
 }
 
 /// Read one entry's bytes from a single-volume archive. Stored
-/// entries and non-solid RAR5 algorithm-version-0 compressed
-/// entries can be read (unencrypted, non-split, non-link); the
-/// data CRC32 is verified when the header carries one. An entry from a merged volume set whose data lies in (or
-/// spans) later volumes is refused here — use
+/// entries, non-solid RAR5 algorithm-version-0 compressed
+/// entries, and (with [`read_rar_entry_with_password`]) RAR5
+/// AES-256 encrypted stored entries can be read; the data
+/// CRC32 is verified when the header carries one. An entry
+/// from a merged volume set whose data lies in (or spans)
+/// later volumes is refused here — use
 /// [`read_rar_entry_volumes`].
 pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
+    read_rar_entry_with_password(data, entry, None)
+}
+
+/// [`read_rar_entry`] with an optional password for RAR5
+/// AES-256 encrypted stored entries (unencrypted entries ignore
+/// it). A wrong password fails on the password check value, or
+/// on the data CRC when the record carries no check value.
+pub fn read_rar_entry_with_password(
+    data: &[u8],
+    entry: &RarEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     if entry.fragments.iter().any(|f| f.volume != 0) {
         return Err(ArchiveError::Unsupported(
             "rar multi-volume entry (split across volumes; open the volume set)",
         ));
     }
-    read_entry_fragments(&[data], entry)
+    read_entry_fragments(&[data], entry, password)
+}
+
+/// List and read the entry at `index` in one call, with an
+/// optional password — the shape header-encrypted archives need,
+/// since even listing them requires the password.
+pub fn read_rar_entry_index_with_password(
+    data: &[u8],
+    index: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let entries = list_rar_with_password(data, password)?;
+    let entry = entries
+        .get(index)
+        .ok_or(ArchiveError::Invalid("archive entry index"))?;
+    read_rar_entry_with_password(data, entry, password)
 }
 
 /// Read one merged entry's bytes from a complete volume set
 /// (volumes in set order, as passed to [`list_rar_volumes`]).
-/// Stored and RAR5-compressed entries are reassembled across
-/// volumes, decoded and CRC-32 verified; RAR4-compressed, solid,
-/// RAR 7.0 and encrypted entries stay `Unsupported`.
+/// Stored, RAR5-compressed, and (with
+/// [`read_rar_entry_volumes_with_password`]) RAR5 AES-256
+/// encrypted stored entries are reassembled across volumes,
+/// decoded/decrypted and CRC-32 verified; RAR4-compressed,
+/// solid, RAR 7.0 and compressed+encrypted entries stay
+/// `Unsupported`.
 pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
-    read_entry_fragments(volumes, entry)
+    read_rar_entry_volumes_with_password(volumes, entry, None)
+}
+
+/// [`read_rar_entry_volumes`] with an optional password for
+/// RAR5 AES-256 encrypted stored entries, split or not: the
+/// ciphertext fragments reassemble first, then decrypt as one
+/// CBC stream under the entry's IV.
+pub fn read_rar_entry_volumes_with_password(
+    volumes: &[&[u8]],
+    entry: &RarEntry,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    read_entry_fragments(volumes, entry, password)
 }
 
 /// Merge per-volume fragment listings into logical entries,
 /// validating split continuity: a split-after fragment must be
 /// its volume's last file entry, the next volume must open with
 /// the matching split-before fragment (same name, unpacked size,
-/// method, encryption and CRC), and the set must end complete —
+/// method and encryption record), and the set must end complete —
 /// a dangling split or a "more volumes" end header on the last
 /// supplied volume is [`ArchiveError::MissingVolume`].
 fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
@@ -1752,12 +2211,9 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                     || entry.algorithm_version != whole.algorithm_version
                     || entry.solid != whole.solid
                     || entry.encrypted != whole.encrypted
+                    || entry.encryption != whole.encryption
                     || entry.is_dir != whole.is_dir
                     || (!entry.unknown_size && !whole.unknown_size && entry.size != whole.size)
-                    || matches!(
-                        (entry.data_crc32, whole.data_crc32),
-                        (Some(a), Some(b)) if a != b
-                    )
                 {
                     return Err(ArchiveError::Invalid(
                         "rar split continuation does not match the entry it continues",
@@ -1767,7 +2223,11 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
                     .packed_size
                     .checked_add(entry.packed_size)
                     .ok_or(ArchiveError::Invalid("rar packed size overflow"))?;
-                if whole.data_crc32.is_none() {
+                // Fragment CRCs need not agree: non-final RAR5
+                // fragments may carry their packed fragment's CRC
+                // instead of the full-data CRC, which the final
+                // fragment carries. The latest fragment wins.
+                if entry.data_crc32.is_some() {
                     whole.data_crc32 = entry.data_crc32;
                 }
                 whole.fragments.extend(entry.fragments);
@@ -1821,12 +2281,23 @@ fn merge_volumes(parsed: Vec<VolumeParse>) -> Result<Vec<RarEntry>> {
 /// once, with its full unpacked size, total packed size, and
 /// `split` set. Compressed/encrypted split entries list merged
 /// too; RAR5-compressed ones then read through the merged
-/// fragments. An incomplete set is
+/// fragments and stored encrypted ones decrypt with a
+/// password. An incomplete set is
 /// [`ArchiveError::MissingVolume`].
 pub fn list_rar_volumes(volumes: &[&[u8]]) -> Result<Vec<RarEntry>> {
+    list_rar_volumes_with_password(volumes, None)
+}
+
+/// [`list_rar_volumes`] with an optional password for
+/// header-encrypted RAR5 volumes (each volume carries its own
+/// archive encryption header).
+pub fn list_rar_volumes_with_password(
+    volumes: &[&[u8]],
+    password: Option<&[u8]>,
+) -> Result<Vec<RarEntry>> {
     let parsed = volumes
         .iter()
-        .map(|data| parse_volume(data))
+        .map(|data| parse_volume(data, password))
         .collect::<Result<Vec<_>>>()?;
     merge_volumes(parsed)
 }
@@ -1892,13 +2363,37 @@ fn extract_entries(
 /// (RAR4-compressed/solid/encrypted/split); link entries are
 /// skipped, never created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
-    Ok(extract_rar_with_report(data, dest)?.written)
+    extract_rar_with_password(data, dest, None)
 }
 
 /// [`extract_rar`] keeping the modification-time report.
 pub fn extract_rar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
-    let entries = parse_entries(data)?;
-    extract_entries(&entries, dest, &|entry| read_rar_entry(data, entry))
+    extract_rar_with_report_and_password(data, dest, None)
+}
+
+/// [`extract_rar`] with an optional password for header- and
+/// entry-encrypted RAR5 archives. The pre-check decodes (and
+/// CRC-verifies) every entry before writing, so a wrong
+/// password leaves `dest` unwritten.
+pub fn extract_rar_with_password(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<Vec<PathBuf>> {
+    Ok(extract_rar_with_report_and_password(data, dest, password)?.written)
+}
+
+/// [`extract_rar_with_password`] keeping the
+/// modification-time report.
+pub fn extract_rar_with_report_and_password(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport> {
+    let entries = parse_entries(data, password)?;
+    extract_entries(&entries, dest, &|entry| {
+        read_rar_entry_with_password(data, entry, password)
+    })
 }
 
 /// Extract a complete RAR volume set (volume bytes in set order)
@@ -1908,14 +2403,35 @@ pub fn extract_rar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
 /// bomb-budget pre-checks as [`extract_rar`] — nothing is
 /// written unless every entry checks out.
 pub fn extract_rar_volumes(volumes: &[&[u8]], dest: &Path) -> Result<Vec<PathBuf>> {
-    Ok(extract_rar_volumes_with_report(volumes, dest)?.written)
+    extract_rar_volumes_with_password(volumes, dest, None)
 }
 
-/// [`extract_rar_volumes`] keeping the modification-time report.
+/// [`extract_rar_volumes`] keeping the modification-time
+/// report.
 pub fn extract_rar_volumes_with_report(volumes: &[&[u8]], dest: &Path) -> Result<ExtractionReport> {
-    let entries = list_rar_volumes(volumes)?;
+    extract_rar_volumes_with_report_and_password(volumes, dest, None)
+}
+
+/// [`extract_rar_volumes`] with an optional password for
+/// header- and entry-encrypted RAR5 volume sets.
+pub fn extract_rar_volumes_with_password(
+    volumes: &[&[u8]],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<Vec<PathBuf>> {
+    Ok(extract_rar_volumes_with_report_and_password(volumes, dest, password)?.written)
+}
+
+/// [`extract_rar_volumes_with_password`] keeping the
+/// modification-time report.
+pub fn extract_rar_volumes_with_report_and_password(
+    volumes: &[&[u8]],
+    dest: &Path,
+    password: Option<&[u8]>,
+) -> Result<ExtractionReport> {
+    let entries = list_rar_volumes_with_password(volumes, password)?;
     extract_entries(&entries, dest, &|entry| {
-        read_rar_entry_volumes(volumes, entry)
+        read_rar_entry_volumes_with_password(volumes, entry, password)
     })
 }
 
@@ -2122,29 +2638,63 @@ impl RarVolumeSet {
 
     /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
     /// reassembling split data across volumes with CRC-32
-    /// verification. RAR4-compressed/solid/encrypted entries are
-    /// `Unsupported`.
+    /// verification. RAR4-compressed/solid and
+    /// compressed+encrypted entries are `Unsupported`;
+    /// encrypted stored entries need
+    /// [`RarVolumeSet::read_entry_with_password`].
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
+        self.read_entry_with_password(index, None)
+    }
+
+    /// [`RarVolumeSet::read_entry`] with an optional password
+    /// for RAR5 AES-256 encrypted stored entries.
+    pub fn read_entry_with_password(
+        &self,
+        index: usize,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let entry = self
             .entries
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        read_rar_entry_volumes(&volumes, entry)
+        read_rar_entry_volumes_with_password(&volumes, entry, password)
     }
 
     /// Extract the whole set under `dest` with the same zip-slip
     /// and bomb-budget pre-checks as [`extract_rar`].
     pub fn extract(&self, dest: &Path) -> Result<Vec<PathBuf>> {
-        Ok(self.extract_with_report(dest)?.written)
+        self.extract_with_password(dest, None)
     }
 
     /// [`RarVolumeSet::extract`] keeping the modification-time
     /// report.
     pub fn extract_with_report(&self, dest: &Path) -> Result<ExtractionReport> {
+        self.extract_with_report_and_password(dest, None)
+    }
+
+    /// [`RarVolumeSet::extract`] with an optional password for
+    /// RAR5 AES-256 encrypted stored entries.
+    pub fn extract_with_password(
+        &self,
+        dest: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .extract_with_report_and_password(dest, password)?
+            .written)
+    }
+
+    /// [`RarVolumeSet::extract_with_password`] keeping the
+    /// modification-time report.
+    pub fn extract_with_report_and_password(
+        &self,
+        dest: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
         extract_entries(&self.entries, dest, &|entry| {
-            read_rar_entry_volumes(&volumes, entry)
+            read_rar_entry_volumes_with_password(&volumes, entry, password)
         })
     }
 }
@@ -2184,6 +2734,17 @@ pub fn load_rar_volume_set(path: &Path) -> Result<RarVolumeSet> {
 
 /// [`load_rar_volume_set`] with an explicit total-bytes cap.
 pub fn load_rar_volume_set_with_limit(path: &Path, max_total_bytes: u64) -> Result<RarVolumeSet> {
+    load_rar_volume_set_with_limit_and_password(path, max_total_bytes, None)
+}
+
+/// [`load_rar_volume_set_with_limit`] with an optional password
+/// for header-encrypted RAR5 volumes. The password is used to
+/// list the set and then dropped, never stored in it.
+pub fn load_rar_volume_set_with_limit_and_password(
+    path: &Path,
+    max_total_bytes: u64,
+    password: Option<&[u8]>,
+) -> Result<RarVolumeSet> {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2224,7 +2785,7 @@ pub fn load_rar_volume_set_with_limit(path: &Path, max_total_bytes: u64) -> Resu
         }
         let data = read_volume_file(&volume_path, max_total_bytes.saturating_sub(total))?;
         total += data.len() as u64;
-        let volume = parse_volume(&data)?;
+        let volume = parse_volume(&data, password)?;
         if index > 1 && !volume.is_volume {
             return Err(ArchiveError::Invalid(
                 "rar continuation volume does not declare itself part of a volume set",
@@ -2518,6 +3079,114 @@ mod tests {
         data.extend_from_slice(&[0u8; 32]);
         assert!(is_rar4(&data));
         assert!(list_rar(&data).is_err());
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        hex.trim()
+            .as_bytes()
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    // Fixtures generated independently of this crate (Python
+    // hashlib.pbkdf2_hmac + hmac for the tweaked CRC, openssl
+    // AES-256-CBC), password "p\u{e4}ssw\u{f6}rd-rar5" as UTF-8
+    // bytes, KDF count 12. Entry fixture: stored secret.txt
+    // (114 bytes, tweaked CRC), a plain public.txt neighbour,
+    // and a compressed+encrypted packed-secret.bin.
+    const RAR5_ENTRY_CRYPT_HEX: &str = include_str!("rar5_fixture_entry_crypt.hex");
+    // Header-encrypted fixture: archive encryption header, then
+    // IV + AES-256-CBC main/file/end headers; hidden/name.txt
+    // (43 bytes) data encrypted under its own record, plain CRC.
+    const RAR5_HEADER_CRYPT_HEX: &str = include_str!("rar5_fixture_header_crypt.hex");
+    const RAR5_PASSWORD: &[u8] = "p\u{e4}ssw\u{f6}rd-rar5".as_bytes();
+
+    #[test]
+    fn rar5_kdf_matches_hashcat_example() {
+        // hashcat mode 13000 example: password "hashcat", KDF
+        // count 15; the check value is the published one.
+        let salt: [u8; 16] = hex_bytes("74575567518807622265582327032280")
+            .try_into()
+            .unwrap();
+        let keys = derive_rar5_keys(b"hashcat", &salt, 15).unwrap();
+        assert_eq!(keys.check_value, hex_bytes("9843834ed0f7c754").as_slice());
+        assert!(derive_rar5_keys(b"x", &salt, MAX_KDF_COUNT + 1).is_err());
+    }
+
+    #[test]
+    fn rar5_encrypted_stored_entry_decrypts() {
+        let data = hex_bytes(RAR5_ENTRY_CRYPT_HEX);
+        // Lists without a password, encryption flagged honestly.
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].encrypted && entries[0].is_decryptable_stored());
+        assert!(entries[0].checksum_tweaked());
+        assert!(!entries[0].is_stored());
+        assert!(!entries[1].encrypted);
+        assert!(entries[2].encrypted && !entries[2].is_decryptable_stored());
+        // No password: password-required, never garbage.
+        let err = read_rar_entry(&data, &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        // Wrong password: caught by the check value.
+        let err = read_rar_entry_with_password(&data, &entries[0], Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        // Correct password: exact plaintext, tweaked CRC verified.
+        let plain = read_rar_entry_with_password(&data, &entries[0], Some(RAR5_PASSWORD)).unwrap();
+        assert_eq!(plain, b"stored secret contents, RAR5 AES-256!\n".repeat(3));
+        // Unencrypted neighbour ignores the password.
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR5_PASSWORD)).unwrap(),
+            b"public neighbour\n"
+        );
+        // Compressed+encrypted stays Unsupported even with the
+        // password: decryption is wired for stored data only
+        // (compressed+encrypted stays list-only for now).
+        assert!(matches!(
+            read_rar_entry_with_password(&data, &entries[2], Some(RAR5_PASSWORD)),
+            Err(ArchiveError::Unsupported(_))
+        ));
+        // Extract with the password aborts unwritten on the
+        // compressed entry (pre-check), so nothing is written.
+        let dest = std::env::temp_dir().join(format!("crabby-rar-crypt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar_with_password(&data, &dest, Some(RAR5_PASSWORD)).is_err());
+        assert!(!dest.join("secret.txt").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rar5_encrypted_headers_need_password_to_list() {
+        let data = hex_bytes(RAR5_HEADER_CRYPT_HEX);
+        let err = list_rar(&data).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = list_rar_with_password(&data, Some(b"wrong")).unwrap_err();
+        assert!(err.to_string().contains("wrong password"), "{err}");
+        let entries = list_rar_with_password(&data, Some(RAR5_PASSWORD)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hidden/name.txt");
+        assert!(entries[0].encrypted && entries[0].is_decryptable_stored());
+        assert!(!entries[0].checksum_tweaked());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(RAR5_PASSWORD)).unwrap(),
+            b"header-encrypted archive payload 0123456789"
+        );
+        assert_eq!(
+            read_rar_entry_index_with_password(&data, 0, Some(RAR5_PASSWORD)).unwrap(),
+            b"header-encrypted archive payload 0123456789"
+        );
+        // Extract end to end; wrong password writes nothing.
+        let dest = std::env::temp_dir().join(format!("crabby-rar-hcrypt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar_with_password(&data, &dest, Some(b"wrong")).is_err());
+        assert!(!dest.join("hidden/name.txt").exists());
+        let written = extract_rar_with_password(&data, &dest, Some(RAR5_PASSWORD)).unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            fs::read(dest.join("hidden/name.txt")).unwrap(),
+            b"header-encrypted archive payload 0123456789"
+        );
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]
@@ -3119,6 +3788,63 @@ mod tests {
         assert!(list_rar_volumes(&[&v1, &v2, &v3, &v3]).is_err());
         // Volumes out of order: volume numbers betray it.
         assert!(list_rar_volumes(&[&v2, &v1, &v3]).is_err());
+    }
+
+    #[test]
+    fn rar5_split_encrypted_stored_decrypts_across_volumes() {
+        // Ciphertext sliced mid-block across two volumes; the
+        // fragments reassemble before CBC decryption. Crypto
+        // itself is proven by the Python fixtures above; this
+        // covers split reassembly + merge of identical records.
+        let plain: Vec<u8> = (0u8..100).collect();
+        let salt = [0x42u8; 16];
+        let iv = [0x24u8; 16];
+        let keys = derive_rar5_keys(RAR5_PASSWORD, &salt, 10).unwrap();
+        let cipher = foundation::aes::Aes::new(&keys.key).unwrap();
+        let mut padded = plain.clone();
+        padded.resize(112, 0);
+        let mut ciphertext = Vec::new();
+        let mut previous = iv;
+        for chunk in padded.chunks_exact(16) {
+            let block: [u8; 16] = std::array::from_fn(|i| chunk[i] ^ previous[i]);
+            previous = cipher.encrypt_block(&block);
+            ciphertext.extend_from_slice(&previous);
+        }
+        let mut record_payload = Vec::new();
+        vint(&mut record_payload, 0); // version AES-256
+        vint(&mut record_payload, 0x0003); // check value + tweaked CRC
+        record_payload.push(10); // KDF count
+        record_payload.extend_from_slice(&salt);
+        record_payload.extend_from_slice(&iv);
+        record_payload.extend_from_slice(&keys.check_value);
+        record_payload.extend_from_slice(&foundation::crypto::sha256(&keys.check_value)[..4]);
+        let record = extra_record(EXTRA_ENCRYPTION, &record_payload);
+        let tweaked = tweaked_crc32(crc32(&plain), &keys.hash_key);
+        let mut a = split_spec("secret.bin", &ciphertext[..50], &plain, FLAG_SPLIT_AFTER);
+        a.crc_override = Some(tweaked);
+        a.extra = record.clone();
+        let mut b = split_spec("secret.bin", &ciphertext[50..], &plain, FLAG_SPLIT_BEFORE);
+        b.crc_override = Some(tweaked);
+        b.extra = record;
+        let v1 = rar5_volume(0, &[file_block(&a)], true);
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].split && entries[0].is_decryptable_stored());
+        let err = read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert_eq!(
+            read_rar_entry_volumes_with_password(&[&v1, &v2], &entries[0], Some(RAR5_PASSWORD))
+                .unwrap(),
+            plain
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar-mv-crypt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar_volumes_with_password(&[&v1, &v2], &dest, Some(b"wrong")).is_err());
+        assert!(!dest.join("secret.bin").exists());
+        extract_rar_volumes_with_password(&[&v1, &v2], &dest, Some(RAR5_PASSWORD)).unwrap();
+        assert_eq!(fs::read(dest.join("secret.bin")).unwrap(), plain);
+        let _ = fs::remove_dir_all(&dest);
     }
 
     #[test]
