@@ -100,7 +100,10 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
         ("devmgr", "perform")
             | ("diskmgr", "execute")
             | ("services", "request_action")
-            | ("firewall", "create_rule" | "delete_rule" | "set_enabled" | "set_rule_enabled")
+            | (
+                "firewall",
+                "create_rule" | "delete_rule" | "set_enabled" | "set_rule_enabled"
+            )
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
