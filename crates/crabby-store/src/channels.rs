@@ -641,6 +641,7 @@ mod tests {
         Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "crabby-notes".into(),
                 version: v(version),

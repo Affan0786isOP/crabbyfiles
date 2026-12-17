@@ -18,6 +18,14 @@
 //! - With no pinned key configured, manifest loading and
 //!   installs are refused outright (the shipped app pins no
 //!   production key yet and must keep saying so).
+//! - A manifest at a partial staged-rollout wave does not
+//!   offer (or install) updates to a device outside the wave:
+//!   the host supplies the persisted local device id via
+//!   [`AgentApi::with_device_id`], the bucket math is local,
+//!   and with no device id configured a partial wave fails
+//!   closed instead of silently bypassing the publisher's
+//!   staging. Fresh installs are not rollout-gated, matching
+//!   the GUI (the wave stages update offers).
 //! - Honest scope: this drives the install *state machine*
 //!   after real signature/hash verification. There is still
 //!   no network downloader or on-disk installer in P1, and
@@ -32,8 +40,8 @@ use std::path::Path;
 
 use crate::{
     apply_update_offers, assess_manifest_freshness, builtin_catalog, check_updates,
-    generated_at_epoch, load_signed_manifest_file, verify_artifact, Catalog, InstallState,
-    Manifest, ManifestFreshness, Store, StoreEvent, UpdateOffer,
+    generated_at_epoch, load_signed_manifest_file, rollout_bucket, verify_artifact, Catalog,
+    InstallState, Manifest, ManifestFreshness, Store, StoreEvent, UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,6 +93,8 @@ pub struct ManifestSummary {
     pub channel: String,
     pub generated_at: String,
     pub entries: usize,
+    /// Publisher staged-rollout wave (100 = all devices).
+    pub rollout_percent: u8,
     pub digest_hex: String,
 }
 
@@ -98,6 +108,10 @@ pub struct AgentApi {
     /// (fixed-width UTC, lexical = chronological).
     last_manifest_at: Option<String>,
     verified_manifest: Option<Manifest>,
+    /// Host-supplied persisted local device id for staged-
+    /// rollout bucketing. Empty = not configured (partial
+    /// waves then fail closed for updates). Never transmitted.
+    device_id: String,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -115,9 +129,37 @@ impl AgentApi {
             expected_channel: expected_channel.into(),
             last_manifest_at: None,
             verified_manifest: None,
+            device_id: String::new(),
             permissions,
             audit: Vec::new(),
         }
+    }
+
+    /// Supply the persisted local device id (see
+    /// `crabby_store::state::StoreState::device_id`) so partial
+    /// rollout waves bucket this device the same way the GUI
+    /// does. The id is used only for local bucket math.
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        self.device_id = device_id.into();
+        self
+    }
+
+    /// Why an *update* to `app_id` under `manifest` is deferred
+    /// by the staged-rollout wave, if it is.
+    fn rollout_deferral(&self, manifest: &Manifest, app_id: &str) -> Option<String> {
+        let wave = manifest.effective_rollout_percent();
+        if wave >= 100 {
+            return None;
+        }
+        if self.device_id.is_empty() {
+            return Some(format!(
+                "staged rollout wave {wave}% and no device id configured by host; refusing to bypass staging"
+            ));
+        }
+        let bucket = rollout_bucket(app_id, &self.device_id);
+        (bucket >= wave).then(|| {
+            format!("staged rollout: this device bucket {bucket} is outside the {wave}% wave")
+        })
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -175,7 +217,12 @@ impl AgentApi {
             .into_iter()
             .map(|(id, v)| (id.clone(), v.clone()))
             .collect();
-        Ok(check_updates(&installed, manifest))
+        // Offers are updates by construction, so the wave
+        // applies: deferred apps are not offered yet.
+        Ok(check_updates(&installed, manifest)
+            .into_iter()
+            .filter(|o| self.rollout_deferral(manifest, &o.app_id).is_none())
+            .collect())
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -286,6 +333,7 @@ impl AgentApi {
             channel: manifest.channel.clone(),
             generated_at: manifest.generated_at.clone(),
             entries: manifest.entries.len(),
+            rollout_percent: manifest.effective_rollout_percent(),
             digest_hex: crate::hex_encode(&foundation::crypto::sha256(&manifest.canonical_bytes())),
         }
     }
@@ -418,7 +466,10 @@ impl AgentApi {
             .into_iter()
             .map(|(id, v)| (id.clone(), v.clone()))
             .collect();
-        let offers = check_updates(&installed, &manifest);
+        let offers: Vec<UpdateOffer> = check_updates(&installed, &manifest)
+            .into_iter()
+            .filter(|o| self.rollout_deferral(&manifest, &o.app_id).is_none())
+            .collect();
         let known: Vec<String> = self.catalog.apps.iter().map(|a| a.id.clone()).collect();
         apply_update_offers(&mut self.store, &offers, &known);
         self.log(
@@ -474,6 +525,13 @@ impl AgentApi {
         if let Some(installed) = self.store.state(app_id).installed_version().cloned() {
             if entry.version <= installed {
                 return Err(refuse(self, format!("refused: manifest version {} is not newer than installed {installed} (no downgrade/reinstall)", entry.version)));
+            }
+            // An update under a partial rollout wave: same gate
+            // as the GUI's offer evaluation. Fresh installs (no
+            // installed version) are not wave-gated.
+            let manifest = self.verified_manifest.as_ref().expect("checked above");
+            if let Some(reason) = self.rollout_deferral(manifest, app_id) {
+                return Err(refuse(self, format!("refused: {reason}")));
             }
         }
         if !verify_artifact(artifact, &entry) {
@@ -576,6 +634,7 @@ mod tests {
         let manifest = Manifest {
             channel: channel.into(),
             generated_at: generated_at.into(),
+            rollout_percent: None,
             entries: vec![ManifestEntry {
                 app_id: "com.crabbyfiles.files".into(),
                 version: Version::parse("0.1.4").unwrap(),
@@ -668,6 +727,7 @@ mod tests {
             let manifest = Manifest {
                 channel: "stable".into(),
                 generated_at: "2026-12-16T00:00:00Z".into(),
+                rollout_percent: None,
                 entries: vec![ManifestEntry {
                     app_id: "com.crabbyfiles.files".into(),
                     version: Version::parse("0.1.3").unwrap(),
@@ -695,6 +755,83 @@ mod tests {
             .uninstall("com.crabbyfiles.files", false, 1_797_379_200 + 208)
             .is_err());
         api.uninstall("com.crabbyfiles.files", true, 1_797_379_200 + 209)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_rollout_wave_gates_agent_updates_not_fresh_installs() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-agent-rollout-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let now = 1_797_379_200 + 90_000; // after the staged manifest's generated-at
+                                          // Install v0.1.4 from a full-wave manifest first.
+        let full = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
+        let mut api =
+            AgentApi::new(Some(pubkey), "stable", perms).with_device_id("demo-device-0001");
+        api.load_manifest(&full, true, now).unwrap();
+        api.install("com.crabbyfiles.files", ARTIFACT, true, now + 1)
+            .unwrap();
+        // v0.1.5 at a 65% wave: Files bucket for the demo id is
+        // 69, outside the wave, so the update is neither offered
+        // nor installable through the agent.
+        let staged = {
+            let manifest = Manifest {
+                channel: "stable".into(),
+                generated_at: "2026-12-17T00:00:00Z".into(),
+                rollout_percent: Some(65),
+                entries: vec![ManifestEntry {
+                    app_id: "com.crabbyfiles.files".into(),
+                    version: Version::parse("0.1.5").unwrap(),
+                    size_bytes: ARTIFACT.len() as u64,
+                    sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                    url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.5.zip".into(),
+                    release_notes: "Staged".into(),
+                    deltas: Vec::new(),
+                }],
+            };
+            let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+            let path = dir.join("manifest-staged.txt");
+            std::fs::write(&path, signed.to_text()).unwrap();
+            path
+        };
+        api.load_manifest(&staged, true, now + 2).unwrap();
+        assert_eq!(api.verified_manifest_summary().unwrap().rollout_percent, 65);
+        assert!(api.update_offers().unwrap().is_empty());
+        let err = api
+            .install("com.crabbyfiles.files", ARTIFACT, true, now + 3)
+            .unwrap_err();
+        assert!(err.contains("staged rollout"), "{err}");
+        assert_eq!(
+            api.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|v| v.to_string()),
+            Some("0.1.4".into())
+        );
+        // No device id configured: a partial wave fails closed
+        // for updates instead of bypassing staging.
+        let mut anon = AgentApi::new(Some(pubkey), "stable", perms);
+        anon.store
+            .set_installed("com.crabbyfiles.files", Version::parse("0.1.4").unwrap());
+        anon.load_manifest(&staged, true, now + 4).unwrap();
+        assert!(anon.update_offers().unwrap().is_empty());
+        let err = anon
+            .install("com.crabbyfiles.files", ARTIFACT, true, now + 5)
+            .unwrap_err();
+        assert!(err.contains("no device id"), "{err}");
+        // Fresh install under the same wave is not gated.
+        let mut fresh =
+            AgentApi::new(Some(pubkey), "stable", perms).with_device_id("demo-device-0001");
+        fresh.load_manifest(&staged, true, now + 6).unwrap();
+        fresh
+            .install("com.crabbyfiles.files", ARTIFACT, true, now + 7)
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
