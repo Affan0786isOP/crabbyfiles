@@ -13,6 +13,16 @@
 //! audited. Audit details carry ids, titles and word counts,
 //! never body text.
 //!
+//! Revision history is exposed with the same split: listing
+//! revision metadata needs only `can_read`, but reading a
+//! revision body or its diff (diff lines are body text) needs
+//! `can_read_sensitive` and is audited, and snapshot / restore
+//! / restore-as-new-note / pin are control verbs (confirmation
+//! when required, refused on trashed notes). Restoring is a
+//! content overwrite, so the model's pre-restore snapshot keeps
+//! it undoable and a restored title rewrites inbound wiki
+//! links exactly like a rename.
+//!
 //! There is deliberately no purge or empty-trash verb (trash
 //! and restore only, like the file agent API), no notebook
 //! deletion, and no attachment or import verbs: those touch
@@ -23,7 +33,7 @@
 //! user threw away. Library facade only, not a network service
 //! or MCP endpoint; see README.
 
-use crate::model::{Id, Note, Notebook, Store, View};
+use crate::model::{Id, Note, NoteRevision, Notebook, RevisionDiff, Store, View};
 use crate::search::SearchIndex;
 
 /// Cap on rows returned by one read, so a single call cannot
@@ -61,6 +71,22 @@ pub struct SearchHit {
     /// Body snippet centred on the match; empty without the
     /// body grant (title/tag matches only then).
     pub snippet: String,
+}
+
+/// Revision metadata for a history list. Carries no body text
+/// or excerpt, so `can_read` suffices; the body itself is
+/// behind `read_revision`'s sensitive grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionSummary {
+    pub id: Id,
+    pub note_id: Id,
+    pub title: String,
+    pub notebook_id: Option<Id>,
+    pub tags: Vec<String>,
+    pub saved_at: i64,
+    pub label: Option<String>,
+    pub pinned: bool,
+    pub word_count: usize,
 }
 
 pub struct AgentApi {
@@ -342,7 +368,7 @@ impl AgentApi {
                 "Search titles/tags (full text, audited, with body grant)",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "read_note",
@@ -419,7 +445,56 @@ impl AgentApi {
                 "Rename a notebook",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
+            ),
+            info(
+                "list_revisions",
+                "List a note's revision history (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "read_revision",
+                "Read one revision body (audited)",
+                p.can_read_sensitive,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "diff_revision",
+                "Diff a revision against the current note (audited; lines are body text)",
+                p.can_read_sensitive,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "snapshot_revision",
+                "Snapshot a note's current content, optionally labelled",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "restore_revision",
+                "Restore a note from a revision (pre-restore state is snapshotted)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "restore_revision_as_new_note",
+                "Restore a revision as a new note, leaving the current note untouched",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_revision_pinned",
+                "Pin or unpin a revision (pinned revisions are exempt from pruning)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "purge_note",
@@ -785,6 +860,372 @@ impl AgentApi {
         }
     }
 
+    /// Revision history of a note, newest first, metadata only
+    /// (no bodies), so `can_read` suffices and nothing is
+    /// audited — same footing as `list_notes`.
+    pub fn list_revisions(&self, note_id: Id) -> Result<Vec<RevisionSummary>, String> {
+        self.read_gate()?;
+        if self.store.note(note_id).is_none() {
+            return Err(format!("no note with id {note_id}"));
+        }
+        Ok(self
+            .store
+            .revisions_for(note_id)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|r| RevisionSummary {
+                id: r.id,
+                note_id: r.note_id,
+                title: r.title.clone(),
+                notebook_id: r.notebook_id,
+                tags: r.tags.clone(),
+                saved_at: r.saved_at,
+                label: r.label.clone(),
+                pinned: r.pinned,
+                word_count: r.word_count(),
+            })
+            .collect())
+    }
+
+    /// Shared validation for the revision verbs: the note must
+    /// exist and the revision must belong to it (a revision id
+    /// from another note is never acted on). Returns clones so
+    /// callers can mutate the store afterwards.
+    fn revision_of(
+        &mut self,
+        action: &str,
+        note_id: Id,
+        revision_id: Id,
+        now: i64,
+    ) -> Result<(Note, NoteRevision), String> {
+        let Some(note) = self.store.note(note_id).cloned() else {
+            self.log(
+                now,
+                action,
+                format!("no note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no note with id {note_id}"));
+        };
+        match self.store.revision(revision_id) {
+            Some(rev) if rev.note_id == note_id => Ok((note, rev.clone())),
+            _ => {
+                self.log(
+                    now,
+                    action,
+                    format!("no revision {revision_id} on note {note_id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no revision {revision_id} on note {note_id}"))
+            }
+        }
+    }
+
+    /// Read one revision in full, body included. Sensitive:
+    /// needs `can_read_sensitive` and is audited either way;
+    /// the audit detail carries ids/titles/word counts only.
+    pub fn read_revision(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        now: i64,
+    ) -> Result<NoteRevision, String> {
+        if !self.permissions.can_read_sensitive {
+            self.log(
+                now,
+                "read_revision",
+                format!("refused revision read of note {note_id}: no body permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read note bodies".into());
+        }
+        let (_, revision) = self.revision_of("read_revision", note_id, revision_id, now)?;
+        self.log(
+            now,
+            "read_revision",
+            format!(
+                "read revision {revision_id} of note {note_id} {:?} ({} words)",
+                revision.title,
+                revision.word_count()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(revision)
+    }
+
+    /// Line diff between a revision and the note's current
+    /// content. The added/removed lines are body text, so this
+    /// is gated and audited exactly like `read_revision`; the
+    /// audit detail carries line counts only.
+    pub fn diff_revision(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        now: i64,
+    ) -> Result<RevisionDiff, String> {
+        if !self.permissions.can_read_sensitive {
+            self.log(
+                now,
+                "diff_revision",
+                format!("refused revision diff of note {note_id}: no body permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read note bodies".into());
+        }
+        // Validate ownership here so a bad id is audited as a
+        // refusal, then let the model compute the diff.
+        self.revision_of("diff_revision", note_id, revision_id, now)?;
+        let diff = self
+            .store
+            .diff_revision(note_id, revision_id)
+            .expect("revision validated above");
+        self.log(
+            now,
+            "diff_revision",
+            format!(
+                "diffed revision {revision_id} of note {note_id} against current ({})",
+                diff.summary()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(diff)
+    }
+
+    /// Snapshot a note's current content, optionally labelled.
+    /// Returns the revision id, or `None` when the content is
+    /// identical to the newest revision and no label was given
+    /// (a label is applied to that newest revision instead of
+    /// minting a duplicate). Refused on trashed notes, like
+    /// `update_note`.
+    pub fn snapshot_revision(
+        &mut self,
+        note_id: Id,
+        label: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Option<Id>, String> {
+        self.gate("snapshot_revision", confirmed, now)?;
+        let Some(note) = self.store.note(note_id).cloned() else {
+            self.log(
+                now,
+                "snapshot_revision",
+                format!("no note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no note with id {note_id}"));
+        };
+        if note.trashed {
+            self.log(
+                now,
+                "snapshot_revision",
+                format!("refused snapshot of trashed note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err("note is in Trash; restore it before snapshotting".into());
+        }
+        let id = match label {
+            Some(label) => self.store.snapshot_labeled(note_id, label, now),
+            None => self.store.snapshot_revision(note_id, now),
+        };
+        self.log(
+            now,
+            "snapshot_revision",
+            match id {
+                Some(rev) => format!(
+                    "note {note_id} {:?} snapshotted as revision {rev}{}",
+                    note.display_title(),
+                    label
+                        .map(|l| format!(" labelled {l:?}"))
+                        .unwrap_or_default()
+                ),
+                None => format!(
+                    "note {note_id} {:?} unchanged since newest revision; no snapshot taken",
+                    note.display_title()
+                ),
+            },
+            true,
+            "revisions are pruned by age unless pinned; pinning is a separate verb",
+        );
+        Ok(id)
+    }
+
+    /// Restore a note's content from one of its revisions. The
+    /// pre-restore state is snapshotted first (model guarantee),
+    /// so the restore is itself undoable by restoring that
+    /// snapshot. A restored title that differs from the current
+    /// one is a rename: inbound `[[wiki links]]` are rewritten
+    /// (or the skip reported in the audit), exactly as in
+    /// `update_note`. Refused on trashed notes.
+    pub fn restore_revision(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("restore_revision", confirmed, now)?;
+        let (note, revision) = self.revision_of("restore_revision", note_id, revision_id, now)?;
+        if note.trashed {
+            self.log(
+                now,
+                "restore_revision",
+                format!("refused revision restore on trashed note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err("note is in Trash; restore it before restoring a revision".into());
+        }
+        let old_title = note.title.clone();
+        if !self.store.restore_revision(note_id, revision_id, now) {
+            self.log(
+                now,
+                "restore_revision",
+                format!("cannot restore revision {revision_id} on note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "cannot restore revision {revision_id} on note {note_id}"
+            ));
+        }
+        let link_note = if old_title.trim() != revision.title.trim() {
+            match crate::links::rewrite_inbound_links(
+                &mut self.store,
+                note_id,
+                &old_title,
+                &revision.title,
+                now,
+            ) {
+                Some(report) if report.links_rewritten > 0 => format!(
+                    "; {} inbound link(s) in {} note(s) rewritten to the restored title",
+                    report.links_rewritten,
+                    report.notes_touched.len()
+                ),
+                Some(report) => match report.skipped {
+                    Some(skip) => {
+                        format!("; inbound links not rewritten ({})", skip.describe())
+                    }
+                    None => String::new(),
+                },
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        self.log(
+            now,
+            "restore_revision",
+            format!(
+                "note {note_id} {:?} ({} words) restored from revision {revision_id} {:?} ({} words){link_note}",
+                old_title,
+                note.word_count(),
+                revision.title,
+                revision.word_count()
+            ),
+            true,
+            "the pre-restore state was snapshotted first; restore that revision to undo",
+        );
+        Ok(())
+    }
+
+    /// Restore a revision as a *new* note ("branch this old
+    /// draft"), leaving the current note untouched. Refused
+    /// when the source note is trashed, so trashed content
+    /// cannot be quietly resurrected under a new id.
+    pub fn restore_revision_as_new_note(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Id, String> {
+        self.gate("restore_revision_as_new_note", confirmed, now)?;
+        let (note, revision) =
+            self.revision_of("restore_revision_as_new_note", note_id, revision_id, now)?;
+        if note.trashed {
+            self.log(
+                now,
+                "restore_revision_as_new_note",
+                format!("refused revision copy from trashed note {note_id}"),
+                false,
+                "no state changed",
+            );
+            return Err("note is in Trash; restore it before copying a revision".into());
+        }
+        match self
+            .store
+            .restore_revision_as_new_note(note_id, revision_id, now)
+        {
+            Some(new_id) => {
+                self.log(
+                    now,
+                    "restore_revision_as_new_note",
+                    format!(
+                        "revision {revision_id} of note {note_id} {:?} restored as new note {new_id} ({} words)",
+                        revision.title,
+                        revision.word_count()
+                    ),
+                    true,
+                    "trash the new note to undo",
+                );
+                Ok(new_id)
+            }
+            None => {
+                self.log(
+                    now,
+                    "restore_revision_as_new_note",
+                    format!("cannot copy revision {revision_id} on note {note_id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!(
+                    "cannot copy revision {revision_id} on note {note_id}"
+                ))
+            }
+        }
+    }
+
+    /// Pin/unpin a revision (pinned = exempt from the per-note
+    /// prune cap). The revision must belong to `note_id`.
+    pub fn set_revision_pinned(
+        &mut self,
+        note_id: Id,
+        revision_id: Id,
+        pinned: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_revision_pinned", confirmed, now)?;
+        self.revision_of("set_revision_pinned", note_id, revision_id, now)?;
+        if self.store.set_revision_pinned(revision_id, pinned) {
+            self.log(
+                now,
+                "set_revision_pinned",
+                format!("revision {revision_id} of note {note_id} pinned={pinned}"),
+                true,
+                "set pinned back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "set_revision_pinned",
+                format!("no revision {revision_id} on note {note_id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no revision {revision_id} on note {note_id}"))
+        }
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -976,6 +1417,14 @@ mod tests {
         assert!(!find("read_note").allowed);
         assert!(!find("purge_note").allowed);
         assert!(!find("export_notes").allowed);
+        // History verbs follow the same permission split.
+        assert!(find("list_revisions").allowed);
+        assert!(!find("read_revision").allowed);
+        assert!(!find("diff_revision").allowed);
+        assert!(!find("snapshot_revision").allowed);
+        assert!(!find("restore_revision").allowed);
+        assert!(!find("restore_revision_as_new_note").allowed);
+        assert!(!find("set_revision_pinned").allowed);
     }
 
     #[test]
@@ -1002,5 +1451,162 @@ mod tests {
         let nb = notebooks[0].id;
         let (_, filtered, _) = api.export_notes(Some(nb), false, now).unwrap();
         assert!(filtered.iter().all(|n| n.notebook_id == Some(nb)));
+    }
+
+    fn history_api() -> (AgentApi, Id) {
+        // One note with two content states, plus a linker note.
+        let mut store = Store::new();
+        let id = store.create_note("Plan", "alpha body secretline", None, 1_000);
+        store.create_note("Linker", "see [[Plan]]", None, 1_000);
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        (AgentApi::new(store, perms), id)
+    }
+
+    #[test]
+    fn revision_metadata_needs_read_only_and_carries_no_body() {
+        let (mut api, id) = history_api();
+        let now = 2_000;
+        // Edit so a revision of the original exists.
+        api.update_note(id, Some("Plan v2"), Some("beta body"), true, now)
+            .unwrap();
+        let revs = api.list_revisions(id).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].title, "Plan");
+        assert_eq!(revs[0].word_count, 3);
+        assert!(!revs[0].pinned);
+        // No read permission, no history metadata.
+        api.permissions.can_read = false;
+        assert!(api.list_revisions(id).is_err());
+        api.permissions.can_read = true;
+        assert!(api.list_revisions(999_999).is_err());
+        // Body-bearing verbs stay behind the sensitive grant,
+        // and the refusals are audited.
+        let rev = revs[0].id;
+        assert!(api.read_revision(id, rev, now).is_err());
+        assert!(api.diff_revision(id, rev, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "read_revision" && !e.ok));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "diff_revision" && !e.ok));
+    }
+
+    #[test]
+    fn revision_read_and_diff_are_sensitive_and_audited_without_bodies() {
+        let (mut api, id) = history_api();
+        let now = 2_000;
+        api.update_note(id, None, Some("beta body"), true, now)
+            .unwrap();
+        let rev = api.list_revisions(id).unwrap()[0].id;
+        api.permissions.can_read_sensitive = true;
+        let revision = api.read_revision(id, rev, now).unwrap();
+        assert_eq!(revision.body, "alpha body secretline");
+        let diff = api.diff_revision(id, rev, now).unwrap();
+        assert_eq!(diff.removed, vec!["alpha body secretline".to_string()]);
+        assert_eq!(diff.added, vec!["beta body".to_string()]);
+        // Audit details never carry body text.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secretline") && !e.detail.contains("beta body")));
+        // A revision id from another note is refused, not read.
+        let other = api
+            .store
+            .notes
+            .iter()
+            .find(|n| n.id != id)
+            .map(|n| n.id)
+            .unwrap();
+        assert!(api.read_revision(other, rev, now).is_err());
+        assert!(api.diff_revision(id, 999_999, now).is_err());
+    }
+
+    #[test]
+    fn snapshot_restore_pin_and_copy_flow_with_link_rewrite() {
+        let (mut api, id) = history_api();
+        let now = 2_000;
+        // Confirmation is required for every control verb.
+        assert!(api.snapshot_revision(id, None, false, now).is_err());
+        let rev = api
+            .snapshot_revision(id, Some("before rewrite"), true, now)
+            .unwrap()
+            .unwrap();
+        // Unchanged content + no label: honest no-op.
+        assert_eq!(api.snapshot_revision(id, None, true, now).unwrap(), None);
+        api.set_revision_pinned(id, rev, true, true, now).unwrap();
+        assert!(api.list_revisions(id).unwrap()[0].pinned);
+        // Rename + rewrite, then restore: title/body come back,
+        // inbound links follow the restored title, and the
+        // pre-restore state is snapshotted (undoable restore).
+        api.update_note(id, Some("Plan v2"), Some("beta body"), true, now + 200)
+            .unwrap();
+        assert!(api
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("[[Plan v2]]")));
+        api.restore_revision(id, rev, true, now + 400).unwrap();
+        let note = api.store.note(id).unwrap();
+        assert_eq!(note.title, "Plan");
+        assert_eq!(note.body, "alpha body secretline");
+        assert!(api
+            .store
+            .notes
+            .iter()
+            .any(|n| n.body.contains("see [[Plan]]")));
+        let entry = api
+            .audit()
+            .iter()
+            .rev()
+            .find(|e| e.action == "restore_revision")
+            .unwrap();
+        assert!(entry.ok);
+        assert!(
+            entry
+                .detail
+                .contains("1 inbound link(s) in 1 note(s) rewritten"),
+            "audit detail: {}",
+            entry.detail
+        );
+        assert!(!entry.detail.contains("secretline"));
+        // History now also holds the pre-restore (Plan v2) state.
+        assert!(api
+            .list_revisions(id)
+            .unwrap()
+            .iter()
+            .any(|r| r.title == "Plan v2"));
+        // Restore-as-new-note branches without touching the source.
+        let copy = api
+            .restore_revision_as_new_note(id, rev, true, now + 600)
+            .unwrap();
+        assert_eq!(api.store.note(copy).unwrap().title, "Plan (restored)");
+        assert_eq!(api.store.note(id).unwrap().title, "Plan");
+    }
+
+    #[test]
+    fn revision_control_verbs_refuse_trashed_notes() {
+        let (mut api, id) = history_api();
+        let now = 2_000;
+        let rev = api.snapshot_revision(id, None, true, now).unwrap().unwrap();
+        api.trash_note(id, true, now).unwrap();
+        assert!(api.snapshot_revision(id, None, true, now).is_err());
+        assert!(api.restore_revision(id, rev, true, now).is_err());
+        assert!(api
+            .restore_revision_as_new_note(id, rev, true, now)
+            .is_err());
+        // Pinning is metadata housekeeping and stays available.
+        api.set_revision_pinned(id, rev, true, true, now).unwrap();
+        // Read-only agents cannot snapshot/restore at all.
+        api.permissions.can_control = false;
+        assert!(api.snapshot_revision(id, None, true, now).is_err());
+        assert!(api.restore_revision(id, rev, true, now).is_err());
     }
 }

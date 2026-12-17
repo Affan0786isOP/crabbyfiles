@@ -91,7 +91,12 @@ not an image or emoji.
   as title), single-note and whole-directory.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
-  behind permissions + confirmation.
+  behind permissions + confirmation, and revision history
+  (metadata list on `can_read`; revision body/diff reads audited
+  behind the body grant; snapshot / restore / restore-as-new-note
+  / pin as confirmed control verbs, refused on trashed notes,
+  restore snapshotting the pre-restore state and rewriting
+  inbound wiki links when the restored title differs).
 - `png` — dependency-free PNG writer for headless screenshot QA.
 - `links` — `[[Title]]`/`[[Title|alias]]`/`[[Title#Heading]]` wiki
   links (code spans/fences excluded), backlinks, broken/ambiguous
@@ -122,10 +127,10 @@ exists.
 
 ## Not yet (honest stubs)
 
-- No agent history/restore verbs yet (restoring is a content
-  overwrite, so it needs the same permission + confirmation
-  design as other control verbs first). The GUI History panel
-  covers restore / restore-as-copy / pin / snapshot.
+- The agent history verbs live in the library facade; wiring
+  them into the suite agent bus (`crabby-agent`) is a follow-up,
+  as is GUI restore rewriting inbound wiki links the way agent
+  restore (and rename) already does.
 
 ## Tests
 
