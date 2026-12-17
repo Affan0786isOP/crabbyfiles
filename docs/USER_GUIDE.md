@@ -205,6 +205,12 @@ nothing else to install.
 
 ## Keyboard shortcuts
 
+Explorer shortcuts, verified against the app (issue #6). `Ctrl` is
+the primary modifier; the Meta/Cmd key is accepted in its place.
+Most shortcuts act on the file list and do nothing while a text
+field, dialog, or the terminal pane owns the keyboard, except where
+noted.
+
 | Shortcut | Action |
 |---|---|
 | Ctrl+L | Focus address bar (selects all) |
@@ -212,6 +218,7 @@ nothing else to install.
 | Ctrl+Shift+F | Search everywhere (global index) |
 | Ctrl+S (in Search everywhere) | Save search as collection |
 | Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+Shift+T | Reopen last closed tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Shift+P | Command palette |
 | Ctrl+A | Select all |
@@ -219,25 +226,41 @@ nothing else to install.
 | Ctrl+Shift+C | Copy path |
 | Ctrl+Shift+N | New folder |
 | Ctrl+H | Show/hide hidden files |
+| Ctrl+Shift+V | Toggle preview pane |
 | F2 | Rename |
 | F5 | Refresh |
-| F6 or Tab (dual pane) | Switch pane |
-| Space | Quick Look |
-| Enter | Open selection |
+| F6 | Switch pane (turns dual pane on if it was off) |
+| Tab / Shift+Tab | Move keyboard focus between controls |
+| Space | Quick Look (or activate the focused control) |
+| Enter | Open selection (or activate the focused control) |
 | Backspace | Up one folder |
-| Delete | Move to Trash |
+| Alt+↑ | Up one folder |
+| Alt+← / Alt+→ | Back / forward in tab history |
+| Delete | Move to Trash (asks first if confirm-delete is on) |
 | ↑ / ↓ (Shift extends) | Move selection |
-| Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
+| PageUp / PageDown (Shift extends) | Move selection by 10 |
+| Home / End (Shift extends) | First / last item |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | List / Grid / Columns / Gallery view |
 | Ctrl+` | Toggle terminal pane |
 | Ctrl+, | Settings |
 | Ctrl+Shift+D | Toggle drag shelf |
 | Ctrl+Alt+V | Paste clipboard as file |
 | Alt+Enter | Properties dialog |
 | ← / → | Move selection (grid/gallery); back / drill in (columns) |
-| Esc | Clear search / close dialog / quit |
-| Ctrl+Z / Ctrl+Y | Undo / redo file operation (text fields: text undo) |
+| Esc | Close dialog/overlay, clear search or keyboard focus; quit when nothing is left to clear |
+| Ctrl+Z | Undo file operation (text fields: text undo) |
+| Ctrl+Shift+Z / Ctrl+Y | Redo file operation (text fields: text redo) |
+| Type letters | Type-ahead select in the file list |
+| Alt+letter | Access keys focus controls (see `docs/ACCESSIBILITY.md`) |
 
-In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
+Contextual shortcuts: while browsing inside an archive,
+Ctrl+E extracts the selection, Ctrl+Shift+E extracts everything,
+and Esc closes the archive. While connected to a network share,
+Esc disconnects. In Quick Look, ←/→/↑/↓ move between items and
+Space/Enter/Esc close it.
+
+In text fields: Home/End, Shift+arrows to select, Ctrl+A select all,
+Ctrl+Z/Ctrl+Y text undo/redo.
 
 ## Settings
 
