@@ -145,6 +145,39 @@ pub struct AacChannel {
     pub unapplied_tools: AacUnappliedTools,
 }
 
+/// Syntactic element kind in a `raw_data_block`, for the
+/// elements this parser walks. Coupling (CCE) and program
+/// config (PCE) elements are rejected before a span is
+/// recorded, so they have no variant here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AacElementKind {
+    SingleChannel,
+    ChannelPair,
+    Lfe,
+    DataStream,
+    Fill,
+}
+
+/// Bit span of one syntactic element inside a raw data
+/// block. `content_start_bit` is the first bit after the
+/// 3-bit `id_syn_ele` (the element instance tag for channel
+/// elements); `content_end_bit` is one past the element's
+/// last bit. These spans are what ADTS CRC verification
+/// feeds on: the protected region is defined per element
+/// (first 192 bits of SCE/CPE/CCE/LFE, first 128 bits of a
+/// CPE's second ICS, all of PCE/DSE, `id_syn_ele` excluded),
+/// so element boundaries must survive parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AacElementSpan {
+    pub kind: AacElementKind,
+    pub content_start_bit: usize,
+    pub content_end_bit: usize,
+    /// Channel-pair only: bit offset where the second
+    /// `individual_channel_stream` (its `global_gain`)
+    /// starts, for the extra 128 protected bits.
+    pub second_ics_start_bit: Option<usize>,
+}
+
 /// A decoded `raw_data_block` (one ADTS frame payload, or one
 /// MP4 sample): channels in element order.
 #[derive(Clone, Debug)]
@@ -155,6 +188,13 @@ pub struct AacRawDataBlock {
     pub unapplied_tools: AacUnappliedTools,
     /// Bits consumed by elements (excluding final padding).
     pub bits_consumed: usize,
+    /// Element spans in stream order (see [`AacElementSpan`]).
+    pub elements: Vec<AacElementSpan>,
+    /// True when an END element terminated the block, so
+    /// `bits_consumed` is the exact end of the syntax (the
+    /// ADTS per-block CRC, when present, starts there).
+    /// False when parsing stopped by running out of bits.
+    pub terminated: bool,
 }
 
 // ------------------------------------------------------------------
@@ -718,12 +758,15 @@ pub fn decode_raw_data_block(
     let mut channels: Vec<AacChannel> = Vec::new();
     let mut ms_applied = false;
     let mut tools = AacUnappliedTools::default();
+    let mut elements: Vec<AacElementSpan> = Vec::new();
+    let mut terminated = false;
 
     loop {
         if bits.remaining() < 3 {
             break;
         }
         let element_id = bits.get(3)?;
+        let content_start_bit = bits.pos;
         match element_id {
             0 => {
                 // single_channel_element
@@ -731,6 +774,12 @@ pub fn decode_raw_data_block(
                 let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
                 tools.merge(ch.unapplied_tools);
                 channels.push(ch);
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::SingleChannel,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: None,
+                });
             }
             1 => {
                 // channel_pair_element
@@ -769,6 +818,7 @@ pub fn decode_raw_data_block(
                     sampling_frequency_index,
                     common_ics.as_ref(),
                 )?;
+                let second_ics_start_bit = bits.pos;
                 let mut right = parse_ics(
                     &mut bits,
                     profile,
@@ -783,6 +833,12 @@ pub fn decode_raw_data_block(
                 tools.merge(right.unapplied_tools);
                 channels.push(left);
                 channels.push(right);
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::ChannelPair,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: Some(second_ics_start_bit),
+                });
             }
             3 => {
                 // lfe_channel_element
@@ -790,6 +846,12 @@ pub fn decode_raw_data_block(
                 let ch = parse_ics(&mut bits, profile, sampling_frequency_index, None)?;
                 tools.merge(ch.unapplied_tools);
                 channels.push(ch);
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::Lfe,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: None,
+                });
             }
             4 => {
                 // data_stream_element: skip its bytes.
@@ -804,6 +866,12 @@ pub fn decode_raw_data_block(
                     bits.get(skip)?;
                 }
                 bits.get(count * 8)?;
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::DataStream,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: None,
+                });
             }
             6 => {
                 // fill_element
@@ -816,8 +884,17 @@ pub fn decode_raw_data_block(
                     return Err(DecodeError::Invalid("AAC fill element count 0".into()));
                 }
                 bits.get(count * 8)?;
+                elements.push(AacElementSpan {
+                    kind: AacElementKind::Fill,
+                    content_start_bit,
+                    content_end_bit: bits.pos,
+                    second_ics_start_bit: None,
+                });
             }
-            7 => break, // end element; padding follows
+            7 => {
+                terminated = true;
+                break; // end element; padding follows
+            }
             2 => {
                 return Err(DecodeError::Unsupported(
                     "AAC coupling channel elements are not implemented".into(),
@@ -842,6 +919,8 @@ pub fn decode_raw_data_block(
         ms_applied,
         unapplied_tools: tools,
         bits_consumed: bits.pos,
+        elements,
+        terminated,
     })
 }
 
@@ -1286,6 +1365,78 @@ mod tests {
             let _ = decode_raw_data_block(&data, AacProfile::Lc, 4);
         }
         assert!(decode_raw_data_block(&mono, AacProfile::Lc, 13).is_err());
+    }
+
+    #[test]
+    fn element_spans_and_termination_are_recorded() {
+        // Synthetic mono block: one SCE, END-terminated, span
+        // starts after the 3-bit id and ends 3 bits before
+        // bits_consumed (the END id itself).
+        let block = decode_raw_data_block(&synthetic_mono(), AacProfile::Lc, 4).unwrap();
+        assert!(block.terminated);
+        assert_eq!(block.elements.len(), 1);
+        let span = block.elements[0];
+        assert_eq!(span.kind, AacElementKind::SingleChannel);
+        assert_eq!(span.content_start_bit, 3);
+        assert_eq!(span.content_end_bit + 3, block.bits_consumed);
+        assert_eq!(span.second_ics_start_bit, None);
+
+        // Stereo fixture frame 1: one CPE whose second ICS
+        // starts strictly inside the element span.
+        let data = include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac");
+        let index = crate::aac::AdtsIndex::parse(data).unwrap();
+        let frame = index.frames()[1];
+        let block = decode_raw_data_block(
+            &data[frame.payload_range()],
+            frame.header.profile,
+            frame.header.sampling_frequency_index,
+        )
+        .unwrap();
+        assert!(block.terminated);
+        assert_eq!(block.elements.len(), 1);
+        let span = block.elements[0];
+        assert_eq!(span.kind, AacElementKind::ChannelPair);
+        let second = span.second_ics_start_bit.unwrap();
+        assert!(second > span.content_start_bit && second < span.content_end_bit);
+    }
+
+    #[test]
+    fn fixture_payload_truncation_and_mutation_never_panic() {
+        // Every truncation and single-byte mutation of a
+        // real stereo CPE payload and a mono SCE payload.
+        // Errors and Unsupported are fine; panics are not.
+        for (data, frame_no) in [
+            (
+                &include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac")[..],
+                1usize,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/aac-lc-mono-ffmpeg.aac")[..],
+                1usize,
+            ),
+        ] {
+            let index = crate::aac::AdtsIndex::parse(data).unwrap();
+            let frame = index.frames()[frame_no];
+            let payload = &data[frame.payload_range()];
+            for cut in 0..=payload.len() {
+                let _ = decode_raw_data_block(
+                    &payload[..cut],
+                    frame.header.profile,
+                    frame.header.sampling_frequency_index,
+                );
+            }
+            for at in 0..payload.len() {
+                for mutated_byte in [payload[at] ^ 0xFF, payload[at] ^ 0x01, 0] {
+                    let mut mutated = payload.to_vec();
+                    mutated[at] = mutated_byte;
+                    let _ = decode_raw_data_block(
+                        &mutated,
+                        frame.header.profile,
+                        frame.header.sampling_frequency_index,
+                    );
+                }
+            }
+        }
     }
     /// Decode an ADTS fixture end to end (spectral stage +
     /// filterbank) and return interleaved PCM plus a census
