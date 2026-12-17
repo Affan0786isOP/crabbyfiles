@@ -40,6 +40,20 @@ expect() { # name, needle, then command producing stdout
     fi
 }
 
+expect_absent() { # name, needle, then command producing stdout
+    name=$1; needle=$2; shift 2
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "SKIP $name ($1 not installed)"
+        return
+    fi
+    if "$@" 2>/dev/null | grep -qF "$needle"; then
+        echo "FAIL $name (unexpected: $needle)"
+        fail=1
+    else
+        echo "OK   $name"
+    fi
+}
+
 for f in gs-r3-128-empty-user.pdf libreoffice-producer.pdf \
          crabby-baked.pdf crabby-signed.pdf; do
     check "pdfinfo $f" pdfinfo "$f"
@@ -60,6 +74,35 @@ expect "lo encrypted r3" "print:no copy:no change:no addNotes:no algorithm:RC4" 
     pdfinfo -upw crabby-user libreoffice-encrypted-r3.pdf
 expect "lo encrypted title" "CrabbyFiles Encrypted Producer Corpus" \
     pdfinfo -opw crabby-owner libreoffice-encrypted-r3.pdf
+
+# Optional-content (layers) cross-check, poppler 24.02.
+# Agreement: BaseState/ON/OFF groups extract exactly as
+# Crabby extracts them (Base/Annotation/Locked visible,
+# Draft hidden). Known divergence, pinned here so a poppler
+# change is noticed, not silently absorbed: poppler ignores
+# /Intent, so the /Design-intent Print marks group listed in
+# /OFF is hidden by pdftotext, while Crabby (ISO 32000
+# intent rules, Acrobat/PDFium behaviour) shows it on screen.
+# The context fixture's Zoom/Language/User /AS applications
+# are not evaluated by pdftotext at all: with BaseState /ON
+# every group extracts, where Crabby at the default context
+# (100% zoom, no locale, no identity) shows only Base. See
+# README.md in this directory for the full table; Acrobat
+# itself is not available on the QA VM and is not claimed.
+check "pdfinfo crabby-layers.pdf" pdfinfo crabby-layers.pdf
+check "pdfinfo crabby-layers-context.pdf" pdfinfo crabby-layers-context.pdf
+expect "layers title" "Title:           Layered Crabby PDF" pdfinfo crabby-layers.pdf
+expect "layers base visible" "Base layer" pdftotext crabby-layers.pdf -
+expect "layers annotation visible" "Annotation layer" pdftotext crabby-layers.pdf -
+expect "layers locked visible" "Locked frame" pdftotext crabby-layers.pdf -
+expect_absent "layers draft hidden" "Draft layer secret" pdftotext crabby-layers.pdf -
+expect_absent "layers print marks poppler intent divergence" "Print marks" pdftotext crabby-layers.pdf -
+expect "context base visible" "Base layer" pdftotext crabby-layers-context.pdf -
+expect "context zoom poppler AS divergence" "Zoom detail layer" pdftotext crabby-layers-context.pdf -
+expect "context language poppler AS divergence" "French layer" pdftotext crabby-layers-context.pdf -
+expect "context user poppler AS divergence" "Reviewer layer" pdftotext crabby-layers-context.pdf -
+check "pdftoppm layers" pdftoppm -png -r 36 -singlefile crabby-layers.pdf "${TMPDIR:-/tmp}/crabby-layers-check"
+check "pdftoppm context layers" pdftoppm -png -r 36 -singlefile crabby-layers-context.pdf "${TMPDIR:-/tmp}/crabby-layers-context-check"
 
 # Signature structure parses in poppler. CMS validation is
 # expected to fail on readers without RFC 8419 Ed25519 CMS

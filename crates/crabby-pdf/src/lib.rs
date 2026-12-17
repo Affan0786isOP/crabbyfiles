@@ -59,6 +59,8 @@
 //! - [`sample`] — generated sample PDFs (plain 3-page,
 //!   object-stream/xref-stream, hybrid-reference, linearized
 //!   and encrypted) for first run, tests and screenshot QA
+//! - [`locale`] — OS locale detection (POSIX environment)
+//!   for Language `/AS` layer context
 //! - [`json`] — own minimal JSON for the sidecar files
 
 pub mod agent;
@@ -71,6 +73,7 @@ pub mod extract;
 pub mod forms;
 pub mod json;
 pub mod linearized;
+pub mod locale;
 pub mod optional_content;
 pub mod outline_nav;
 pub mod password_prompt;
@@ -98,9 +101,10 @@ pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
     SharedObjectHintTable, SharedReference,
 };
+pub use locale::{detect_os_locale, detect_os_locale_from, parse_posix_locale};
 pub use optional_content::{
-    LayerConfiguration, LayerDisplayRow, LayerEvent, LayerUsageContext, LayerUser, LayerUserType,
-    OptionalContent, OptionalContentGroup,
+    parse_layer_identity_input, parse_layer_language_input, LayerConfiguration, LayerDisplayRow,
+    LayerEvent, LayerUsageContext, LayerUser, LayerUserType, OptionalContent, OptionalContentGroup,
 };
 pub use outline_nav::{
     active_row, breadcrumb, group_hits_by_page, highlight_segments, next_section_page,

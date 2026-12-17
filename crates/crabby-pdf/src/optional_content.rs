@@ -22,9 +22,17 @@
 //! hide content in the ordinary viewing context — matching
 //! Acrobat/PDFium, though Poppler 24.02 ignores intent and
 //! hides such a group when it is listed in `/OFF` (verified
-//! against a synthetic fixture; the core BaseState/ON/OFF,
-//! OCMD-policy, `/VE` and nesting behaviour below matches
-//! Poppler's `pdftotext`/`pdftoppm` output on that fixture).
+//! against the committed fixtures in `tests/fixtures/`
+//! (`crabby-layers.pdf`, `crabby-layers-context.pdf`,
+//! re-checked by `check-third-party.sh`); the core
+//! BaseState/ON/OFF, OCMD-policy, `/VE` and nesting
+//! behaviour matches Poppler's `pdftotext`/`pdftoppm`
+//! output, while Poppler additionally does not evaluate
+//! Zoom/Language/User `/AS` applications in `pdftotext`
+//! at all -- every such group extracts under BaseState
+//! `/ON`. Acrobat itself is not available on the QA VM, so
+//! no Acrobat cross-check is claimed; the fixtures are the
+//! files to run through it when one exists).
 //!
 //! Content joins a group through `/OC /name BDC … EMC`
 //! marked content (the name resolves in the current
@@ -65,8 +73,13 @@
 //! versa); with no locale selected, `/Preferred true`
 //! groups show (the document's preferred language) and the
 //! rest hide. The locale is reader state supplied through
-//! [`OptionalContent::set_usage_language`]; the panel offers
-//! exactly the tags the document names. A User category
+//! [`OptionalContent::set_usage_language`], defaulting to
+//! the detected OS locale ([`crate::locale::detect_os_locale`])
+//! until the reader overrides it; the panel accepts
+//! free text (validated/normalised by
+//! [`parse_layer_language_input`]) as well as the tags the
+//! document names, so a reader locale such as `fr-CA` can be
+//! entered against a document that only names `fr`. A User category
 //! application (Table 103) sets each listed group ON when
 //! the reader's selected identity matches the group's
 //! `/Usage /User` entry: `/Type` (`/Ind` individual,
@@ -74,8 +87,12 @@
 //! when present, and the identity name must be one of the
 //! `/Name` strings (case-insensitive, trimmed); with no
 //! identity selected, user-managed groups hide. The panel
-//! offers exactly the identities the document names
-//! ([`OptionalContent::set_usage_user`]). Print and Export `/AS` applications are
+//! accepts free text (`Name`, `Ind:Name`, `Title:Name` or
+//! `Org:Name`, validated by [`parse_layer_identity_input`])
+//! as well as the identities the document names
+//! ([`OptionalContent::set_usage_user`]), so an identity the
+//! document does not list honestly matches nothing rather
+//! than being unenterable. Print and Export `/AS` applications are
 //! precomputed per configuration and applied only on the
 //! print/export paths ([`OptionalContent::event_states`],
 //! [`OptionalContent::with_event_applied`]): a Print event
@@ -308,6 +325,116 @@ impl LayerUser {
     pub fn display(&self) -> String {
         format!("{} ({})", self.name, self.user_type.name())
     }
+}
+
+/// Parse free-text reader-locale entry for Language `/AS`
+/// applications. Empty input means the document default
+/// (`Ok(None)`). A non-empty tag is normalised to BCP 47
+/// casing (`fr_ca` -> `fr-CA`, `zh-hans-cn` ->
+/// `zh-Hans-CN`); malformed tags (spaces, empty or over-long
+/// subtags, a one-letter primary subtag other than the
+/// private-use `x`) are rejected with a reader-facing reason
+/// instead of being silently stored as a locale that can
+/// never match. This is syntax validation only: a well-formed
+/// tag the document does not name is accepted and simply
+/// matches no (or, by primary subtag, a regional) group.
+pub fn parse_layer_language_input(input: &str) -> Result<Option<String>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if input.chars().count() > 64 {
+        return Err("locale tag is too long (64 characters maximum)");
+    }
+    let subtags: Vec<&str> = input.split(['-', '_']).collect();
+    if subtags.len() > 8 {
+        return Err("locale tag has too many subtags");
+    }
+    let primary = subtags[0];
+    if primary.eq_ignore_ascii_case("x") {
+        if subtags.len() < 2 {
+            return Err("private-use locale needs a subtag after x-");
+        }
+    } else if !(2..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return Err("locale must start with a 2-8 letter language code, e.g. fr or fr-CA");
+    }
+    let mut out: Vec<String> = Vec::with_capacity(subtags.len());
+    for (index, subtag) in subtags.iter().enumerate() {
+        if subtag.is_empty()
+            || subtag.len() > 8
+            || !subtag.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("locale subtags must be 1-8 letters or digits separated by -");
+        }
+        let normalised = if index == 0 {
+            subtag.to_ascii_lowercase()
+        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            // Script subtag: Titlecase (Hans, Latn).
+            let lower = subtag.to_ascii_lowercase();
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => lower,
+            }
+        } else if (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+        {
+            // Region subtag: uppercase (CA, 419).
+            subtag.to_ascii_uppercase()
+        } else {
+            subtag.to_ascii_lowercase()
+        };
+        out.push(normalised);
+    }
+    Ok(Some(out.join("-")))
+}
+
+/// Parse free-text reader-identity entry for User `/AS`
+/// applications. Empty input means no identity (`Ok(None)`).
+/// Accepted forms are `Name` (an individual) and
+/// `Ind:Name` / `Title:Name` / `Org:Name` (the long forms
+/// `individual:` / `title:` / `organization:` also work,
+/// case-insensitively). An unrecognised `Type:` prefix is
+/// rejected with the accepted forms named, rather than being
+/// stored as an individual whose name contains a colon and
+/// can never match. Names are trimmed, capped at 128
+/// characters, and may not contain control characters. A
+/// well-formed identity the document does not name is
+/// accepted and matches no user-managed group.
+pub fn parse_layer_identity_input(input: &str) -> Result<Option<LayerUser>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if input.chars().any(char::is_control) {
+        return Err("identity may not contain control characters");
+    }
+    let (user_type, name) = match input.split_once(':') {
+        Some((prefix, rest)) => {
+            let kind =
+                match prefix.trim().to_ascii_lowercase().as_str() {
+                    "ind" | "individual" => LayerUserType::Individual,
+                    "title" => LayerUserType::Title,
+                    "org" | "organization" | "organisation" => LayerUserType::Organization,
+                    _ => return Err(
+                        "identity type must be Ind, Title or Org (e.g. Title:Engineering Manager)",
+                    ),
+                };
+            (kind, rest.trim())
+        }
+        None => (LayerUserType::Individual, input),
+    };
+    if name.is_empty() {
+        return Err("identity name is empty");
+    }
+    if name.chars().count() > 128 {
+        return Err("identity name is too long (128 characters maximum)");
+    }
+    Ok(Some(LayerUser {
+        user_type,
+        name: name.to_string(),
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2891,5 +3018,64 @@ mod tests {
         let mut oc = model(&objects, catalog);
         assert!(oc.select_configuration(2));
         assert_eq!(eff(&oc), [false, true, true, true, true]);
+    }
+
+    #[test]
+    fn free_text_language_and_identity_input_parsing() {
+        // Language: empty = document default; well-formed tags
+        // the document may not name are accepted and
+        // normalised; malformed tags are rejected by name.
+        assert_eq!(parse_layer_language_input("  "), Ok(None));
+        assert_eq!(
+            parse_layer_language_input("fr_ca"),
+            Ok(Some("fr-CA".into()))
+        );
+        assert_eq!(
+            parse_layer_language_input("ZH-hans-cn"),
+            Ok(Some("zh-Hans-CN".into()))
+        );
+        assert_eq!(
+            parse_layer_language_input("es-419"),
+            Ok(Some("es-419".into()))
+        );
+        assert_eq!(
+            parse_layer_language_input("x-crabby"),
+            Ok(Some("x-crabby".into()))
+        );
+        for bad in ["f", "fr CA", "fr--CA", "-fr", "fr-", "fr/Ca", "x", "123"] {
+            assert!(parse_layer_language_input(bad).is_err(), "{bad:?} rejected");
+        }
+        assert!(parse_layer_language_input(&"a".repeat(65)).is_err());
+
+        // Identity: bare name = individual; typed prefixes
+        // (short and long, any case) select the /Type; an
+        // unknown prefix is an error, not a colon-named
+        // individual that can never match.
+        assert_eq!(parse_layer_identity_input(""), Ok(None));
+        assert_eq!(
+            parse_layer_identity_input("  Grace Hopper "),
+            Ok(Some(LayerUser {
+                user_type: LayerUserType::Individual,
+                name: "Grace Hopper".into(),
+            }))
+        );
+        assert_eq!(
+            parse_layer_identity_input("title:Engineering Manager"),
+            Ok(Some(LayerUser {
+                user_type: LayerUserType::Title,
+                name: "Engineering Manager".into(),
+            }))
+        );
+        assert_eq!(
+            parse_layer_identity_input("Organization:Crabby"),
+            Ok(Some(LayerUser {
+                user_type: LayerUserType::Organization,
+                name: "Crabby".into(),
+            }))
+        );
+        for bad in ["Robot:R2", "Title:", "Ind:  ", "Ada\u{7}Lovelace"] {
+            assert!(parse_layer_identity_input(bad).is_err(), "{bad:?} rejected");
+        }
+        assert!(parse_layer_identity_input(&"n".repeat(129)).is_err());
     }
 }

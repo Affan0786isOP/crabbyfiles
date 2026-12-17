@@ -49,7 +49,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_image_viewer::agent::{AgentApi, AgentPermissions};
 use crabby_image_viewer::anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 use crabby_image_viewer::edit::{
-    auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
+    auto_enhance, write_export_new, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat,
+    Histogram,
 };
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
@@ -532,7 +533,7 @@ impl App {
                         })
                         .unwrap_or(Filter::None);
                     if !stack.is_identity() || !filter.is_none() {
-                        self.history = EditHistory::new(stack);
+                        self.history = EditHistory::new_with_filter(stack, filter);
                         self.filter = filter;
                         self.sidecar_written = Some(text);
                         self.status = "Edits loaded from sidecar".into();
@@ -1270,6 +1271,12 @@ impl App {
         format!("{}filter {label}\n", self.history.current().to_sidecar())
     }
 
+    /// The filter is part of edit history; after undo/redo the
+    /// live filter follows the history snapshot.
+    fn sync_filter_from_history(&mut self) {
+        self.filter = self.history.current_filter();
+    }
+
     /// Autosave crop/rotation/flips/adjustments/filter to the
     /// `.crabbyedit` sidecar as soon as they change, not only
     /// on export, so closing the viewer never loses an edit.
@@ -1326,7 +1333,7 @@ impl App {
             self.export_jpeg_quality,
         );
         let item = self.current().cloned();
-        let out_path = match item.as_ref().and_then(|i| i.path.clone()) {
+        let desired_path = match item.as_ref().and_then(|i| i.path.clone()) {
             Some(path) => {
                 let stem = path
                     .file_stem()
@@ -1339,8 +1346,11 @@ impl App {
                 self.export_format.extension()
             )),
         };
-        match std::fs::write(&out_path, bytes) {
-            Ok(()) => {
+        // Never overwrite an earlier export: if the predictable
+        // `-edited` name is taken, a numbered sibling is written
+        // and named in the status line.
+        match write_export_new(&desired_path, &bytes) {
+            Ok(out_path) => {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
                     let sidecar = format!("{}.crabbyedit", path.display());
                     let text = self.edit_sidecar_text();
@@ -1353,8 +1363,13 @@ impl App {
                 } else {
                     String::new()
                 };
+                let kept_note = if out_path != desired_path {
+                    " (earlier export kept)"
+                } else {
+                    ""
+                };
                 self.status = format!(
-                    "Exported {out_w}x{out_h} {}{quality_note} (filter: {}) to {}",
+                    "Exported {out_w}x{out_h} {}{quality_note} (filter: {}) to {}{kept_note}",
                     self.export_format.extension().to_uppercase(),
                     self.filter.label(),
                     out_path.display()
@@ -1757,6 +1772,35 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     // Side panel: Edit sliders + buttons, or Info curation.
     if app.edit_open {
         let layout = edit_layout(w, h);
+        // Histogram summary as an Image-role semantic: channel
+        // means + clipping, matching the drawn RGB panel (the
+        // histogram previously had no accessible presence).
+        let hist_label = match app.edited_preview() {
+            Some(preview) => {
+                let hist = Histogram::compute(&preview);
+                let means = hist.channel_means();
+                let (black, white) = hist.clipped();
+                format!(
+                    "RGB histogram of edited preview. Mean red {:.0}, green {:.0}, blue {:.0} of 255. Clipped {:.1}% black, {:.1}% white",
+                    means[0],
+                    means[1],
+                    means[2],
+                    black * 100.0,
+                    white * 100.0
+                )
+            }
+            None => "RGB histogram: no image".to_string(),
+        };
+        app.hits.push_semantic(
+            Rect::new(
+                layout.panel.x() + 16.0,
+                layout.panel.y() + 60.0,
+                layout.panel.width() - 32.0,
+                66.0,
+            ),
+            "edit-histogram",
+            HitMeta::button(hist_label).role(ui::Role::Image),
+        );
         let stack = app.history.current();
         let sliders = stack.adj.sliders();
         for i in 0..10 {
@@ -2393,7 +2437,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 "AFTER"
             };
             let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
-            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(165));
+            p2.rounded_rect(pill, 13.0, Color::BLACK.with_alpha(205));
             text.centered(&mut p2, label, pill, 12.0, Color::WHITE);
         }
         return;
@@ -2442,7 +2486,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         let label = player.chip_label();
         let cw = text.width(&label, 12.0) + 28.0;
         let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(165));
+        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(205));
         p.circle(
             Point::new(chip.x() + 15.0, chip.center().y),
             4.0,
@@ -2469,7 +2513,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         );
         let cw = text.width(&label, 12.0) + 28.0;
         let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(165));
+        p.rounded_rect(chip, 14.0, Color::BLACK.with_alpha(205));
         p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ACCENT);
         text.draw(
             p,
@@ -2660,7 +2704,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
             }
             if entry.rating > 0 {
                 let pill = Rect::new(img_rect.x() + 8.0, img_rect.y() + 8.0, 46.0, 22.0);
-                p.rounded_rect(pill, 11.0, Color::BLACK.with_alpha(165));
+                p.rounded_rect(pill, 11.0, Color::BLACK.with_alpha(205));
                 draw_star(
                     &mut p,
                     Point::new(pill.x() + 14.0, pill.center().y),
@@ -3245,7 +3289,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     let x = panel.x() + 16.0;
     text.draw(p, "Edit", x, panel.y() + 32.0, 20.0, theme.text);
     let stack = app.history.current();
-    let state = if stack.is_identity() {
+    let state = if stack.is_identity() && app.filter.is_none() {
         "Original · no edits".to_string()
     } else {
         format!(
@@ -3265,22 +3309,40 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(&preview);
-        let bars = hist.luma_bars(72);
-        let bw = (hist_rect.width() - 16.0) / bars.len() as f32;
-        for (i, v) in bars.iter().enumerate() {
+        // RGB channels (common-normalized, translucent so
+        // overlaps read as mixes) with the luma shape overlaid
+        // as a narrow pale bar; edge bins keep the accent
+        // clipping warning colour on the luma overlay.
+        let channels = hist.channel_bars(72);
+        let luma = hist.luma_bars(72);
+        let bw = (hist_rect.width() - 16.0) / luma.len() as f32;
+        let channel_colors = [
+            Color::rgb(0xff, 0x5a, 0x5a).with_alpha(205),
+            Color::rgb(0x51, 0xd8, 0x7a).with_alpha(205),
+            Color::rgb(0x5a, 0x8c, 0xff).with_alpha(205),
+        ];
+        for (channel, color) in channels.iter().zip(channel_colors) {
+            for (i, v) in channel.iter().enumerate() {
+                let bh = (*v).powf(0.55) * (hist_rect.height() - 30.0);
+                let bx = hist_rect.x() + 8.0 + i as f32 * bw;
+                let by = hist_rect.bottom() - 22.0 - bh;
+                p.fill_rect(Rect::new(bx, by, (bw * 0.85).max(1.0), bh.max(1.0)), color);
+            }
+        }
+        for (i, v) in luma.iter().enumerate() {
             let bh = (*v).powf(0.55) * (hist_rect.height() - 30.0);
-            let bx = hist_rect.x() + 8.0 + i as f32 * bw;
+            let bx = hist_rect.x() + 8.0 + i as f32 * bw + bw * 0.3;
             let by = hist_rect.bottom() - 22.0 - bh;
-            let color = if i < 4 || i > bars.len() - 5 {
+            let color = if i < 4 || i > luma.len() - 5 {
                 ACCENT
             } else {
-                Color::rgb(0xd8, 0xe2, 0xec)
+                Color::rgb(0xd8, 0xe2, 0xec).with_alpha(110)
             };
-            p.fill_rect(Rect::new(bx, by, (bw * 0.8).max(1.0), bh.max(1.0)), color);
+            p.fill_rect(Rect::new(bx, by, (bw * 0.3).max(1.0), bh.max(1.0)), color);
         }
         let (black, white) = hist.clipped();
         let clip = format!(
-            "Histogram · clipped {:.1}% black · {:.1}% white",
+            "RGB histogram · clipped {:.1}% black · {:.1}% white",
             black * 100.0,
             white * 100.0
         );
@@ -4086,12 +4148,14 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             EditBtn::Undo => {
                 if let Some(label) = app.history.undo() {
                     app.status = format!("Undid {label}");
+                    app.sync_filter_from_history();
                     app.preview_cache = None;
                 }
             }
             EditBtn::Redo => {
                 if let Some(label) = app.history.redo() {
                     app.status = format!("Redid {label}");
+                    app.sync_filter_from_history();
                     app.preview_cache = None;
                 }
             }
@@ -4106,10 +4170,10 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 }
             }
             EditBtn::Reset => {
-                let had_filter = !app.filter.is_none();
-                app.filter = Filter::None;
-                if app.history.reset() || had_filter {
-                    app.status = "Edits and filter reset".into();
+                // One undoable step clearing stack + filter.
+                if app.history.reset() {
+                    app.sync_filter_from_history();
+                    app.status = "Edits and filter reset (Ctrl+Z undoes)".into();
                     app.preview_cache = None;
                 }
             }
@@ -4139,10 +4203,16 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             EditBtn::Compare => app.compare_before = !app.compare_before,
             EditBtn::Export => app.export_edited(),
             EditBtn::Filter(i) => {
-                app.filter = FILTERS[i].0;
-                app.preview_cache = None;
+                let filter = FILTERS[i].0;
+                if app
+                    .history
+                    .apply_with_filter(format!("Filter {}", FILTERS[i].1), stack, filter)
+                {
+                    app.sync_filter_from_history();
+                    app.preview_cache = None;
+                }
                 app.status = format!(
-                    "Filter: {} (preview + export; original untouched)",
+                    "Filter: {} (preview + export; Ctrl+Z undoes; original untouched)",
                     app.filter.label()
                 );
             }
@@ -4217,7 +4287,8 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     }
 }
 
-#[cfg(test)]
+// Not cfg(test): headless render states drive the real keyboard
+// path through this wrapper, so the binary needs it too.
 fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
     key_mod(
         app,
@@ -4331,6 +4402,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 'z' if modifiers.shift => {
                     if let Some(label) = app.history.redo() {
                         app.status = format!("Redid {label}");
+                        app.sync_filter_from_history();
                         app.preview_cache = None;
                     }
                     return false;
@@ -4338,6 +4410,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 'z' => {
                     if let Some(label) = app.history.undo() {
                         app.status = format!("Undid {label}");
+                        app.sync_filter_from_history();
                         app.preview_cache = None;
                     }
                     return false;
@@ -4345,6 +4418,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                 'y' => {
                     if let Some(label) = app.history.redo() {
                         app.status = format!("Redid {label}");
+                        app.sync_filter_from_history();
                         app.preview_cache = None;
                     }
                     return false;
@@ -4605,9 +4679,16 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
                     .iter()
                     .position(|(f, _)| *f == app.filter)
                     .unwrap_or(0);
-                app.filter = FILTERS[(cur + 1) % FILTERS.len()].0;
-                app.preview_cache = None;
-                app.status = format!("Filter: {}", app.filter.label());
+                let (filter, label) = FILTERS[(cur + 1) % FILTERS.len()];
+                let stack = app.history.current();
+                if app
+                    .history
+                    .apply_with_filter(format!("Filter {label}"), stack, filter)
+                {
+                    app.sync_filter_from_history();
+                    app.preview_cache = None;
+                }
+                app.status = format!("Filter: {} (Ctrl+Z undoes)", app.filter.label());
             }
             'f' => app.chrome = !app.chrome,
             '+' | '=' => app.zoom_by(vp, vp.center(), 1.25),
@@ -4769,7 +4850,7 @@ fn demo_multipage_tiff() -> Vec<u8> {
 /// unknown names are inert. States: viewer (default), gallery,
 /// albums, library, edit, anim, apng, exif/info, zoom, empty,
 /// error, slideshow, slideshow-controls, slideshow-settings,
-/// tiff-pages, edit-crop.
+/// tiff-pages, edit-crop, edit-rgb.
 fn apply_render_state(app: &mut App, state: &str) {
     match state {
         "gallery" | "grid" => app.grid = true,
@@ -4798,16 +4879,28 @@ fn apply_render_state(app: &mut App, state: &str) {
             stack.adj.vignette = 0.35;
             stack.straighten_deg = -1.5;
             app.history.apply("Crop 3:2", stack);
-            app.filter = Filter::Sharpen {
-                amount: 1.2,
-                sigma: 1.0,
-            };
+            app.history.apply_with_filter(
+                "Filter Sharpen",
+                stack,
+                Filter::Sharpen {
+                    amount: 1.2,
+                    sigma: 1.0,
+                },
+            );
+            app.sync_filter_from_history();
             app.export_format = ExportFormat::Jpeg;
             app.export_jpeg_quality = DEFAULT_JPEG_QUALITY;
             app.export_max_dim = 2048;
             app.status =
                 "Non-destructive edit + Sharpen filter · export JPG Q90 · original untouched"
                     .into();
+        }
+        "edit-rgb" => {
+            // Edit panel with the RGB histogram: same real edit
+            // state as "edit", status naming the new surface.
+            apply_render_state(app, "edit");
+            app.status =
+                "RGB histogram · filter is an undoable step · export never overwrites".into();
         }
         "anim" | "apng" => {
             // Synthetic 3-frame animation (labelled demo frames)
@@ -5337,6 +5430,7 @@ fn main() {
                         Key::Char('z') | Key::Char('Z') => {
                             if let Some(label) = app.history.undo() {
                                 app.status = format!("Undid {label}");
+                                app.sync_filter_from_history();
                                 app.preview_cache = None;
                                 app.persist_edit_sidecar();
                             }
@@ -5344,6 +5438,7 @@ fn main() {
                         Key::Char('y') | Key::Char('Y') => {
                             if let Some(label) = app.history.redo() {
                                 app.status = format!("Redid {label}");
+                                app.sync_filter_from_history();
                                 app.preview_cache = None;
                                 app.persist_edit_sidecar();
                             }
@@ -5472,6 +5567,19 @@ mod gui_wiring_tests {
         edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
         assert_eq!(app.filter, Filter::Invert);
         assert!(app.edited_preview().is_some());
+        // The filter is an undoable history step: Ctrl+Z removes
+        // it, Ctrl+Y brings it back (previously filter changes
+        // bypassed history entirely).
+        let vp = Rect::new(0.0, 0.0, 900.0, 700.0);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        key_mod(&mut app, Key::Char('z'), ctrl, vp);
+        assert_eq!(app.filter, Filter::None);
+        assert!(app.status.contains("Filter Invert"), "{}", app.status);
+        key_mod(&mut app, Key::Char('y'), ctrl, vp);
+        assert_eq!(app.filter, Filter::Invert);
         // Format / JPEG quality / size / resample cycle honestly.
         for btn in [
             EditBtn::Format,
@@ -5983,6 +6091,28 @@ mod gui_wiring_tests {
         assert_eq!(crop_app.edit_focus, 1);
         assert!(crop_app.history.current().adj.brightness > 0.0);
         assert!(crop_app.status.contains("Crop 1:1"));
+
+        // Edit-rgb: RGB histogram state + accessible summary.
+        let mut rgb_app = App::new(suite::theme_for(ThemeKind::Light));
+        rgb_app.open_demo();
+        apply_render_state(&mut rgb_app, "edit-rgb");
+        assert!(rgb_app.edit_open);
+        assert!(!rgb_app.filter.is_none());
+        sync_a11y(&mut rgb_app, 1280.0, 800.0);
+        let hist_meta = rgb_app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "edit-histogram")
+            .map(|(_, _, m)| m)
+            .expect("histogram semantic");
+        assert_eq!(hist_meta.role, ui::Role::Image);
+        assert!(
+            hist_meta.label.contains("RGB histogram")
+                && hist_meta.label.contains("Mean red")
+                && hist_meta.label.contains("Clipped"),
+            "{}",
+            hist_meta.label
+        );
 
         // Unknown names are inert.
         let index = app.index;

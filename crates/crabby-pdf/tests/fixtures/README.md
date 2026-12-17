@@ -70,6 +70,43 @@ defect reported in the scan error (see the
 and `render`). That recovery is Crabby behaviour pinned
 by tests, not producer interop proof.
 
+## Optional-content (layers) cross-check fixtures
+
+- `crabby-layers.pdf`, `crabby-layers-context.pdf` — the
+  generated layered and context-managed-layers samples
+  (`sample::layered_sample_pdf` /
+  `sample::context_sample_pdf`), committed byte-for-byte; an
+  in-repo test asserts the fixture bytes still equal the
+  generators, so the external results below cannot drift
+  away from the files. Checked 2026-12-17 with poppler
+  24.02 (`pdfinfo` / `pdftotext` / `pdftoppm`, re-runnable
+  via `check-third-party.sh`):
+
+  | Group | Crabby (default context) | Poppler 24.02 `pdftotext` |
+  | --- | --- | --- |
+  | Base artwork, Annotations, Locked frame (`/ON`) | visible | visible |
+  | Draft watermark (`/OFF`) | hidden | hidden |
+  | Print marks (`/OFF`, `/Intent /Design`) | visible on screen (intent-exempt) | hidden (intent ignored) |
+  | Zoom detail (`/AS` Zoom 150%-400%) | hidden at 100%, visible in range | visible (Zoom `/AS` not evaluated) |
+  | French text (`/AS` Language `fr`, not preferred) | hidden by default, visible for `fr`/`fr-CA` | visible (Language `/AS` not evaluated) |
+  | Reviewer notes (`/AS` User `Ind` Ada/Grace) | hidden with no identity, visible for a named individual | visible (User `/AS` not evaluated) |
+
+  So the core BaseState/ON/OFF behaviour agrees with
+  Poppler, and the divergences are exactly the two already
+  documented in `src/optional_content.rs`: Poppler ignores
+  `/Intent`, and `pdftotext` does not evaluate Zoom /
+  Language / User `/AS` usage applications (BaseState `/ON`
+  therefore leaves every context group visible). Crabby
+  follows the ISO 32000 intent and usage-application rules
+  (the Acrobat/PDFium behaviour for intent). Acrobat
+  itself is **not** available on the QA VM, so no Acrobat
+  result is claimed here: an Acrobat-produced/checked
+  layers corpus remains owed, and these fixtures are the
+  files to run through it when one exists. The script pins
+  Poppler's current output (including the divergences) so a
+  future Poppler change fails loudly instead of silently
+  changing the cross-check baseline.
+
 ## Crabby-written updates (outbound)
 
 Generated 2026-12-17 from the built-in sample document

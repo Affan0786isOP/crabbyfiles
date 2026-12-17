@@ -16,6 +16,10 @@
 
 use render::Image;
 
+use crate::filters::Filter;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
 /// Normalized crop rectangle (0..=1 fractions of the source).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CropRect {
@@ -374,13 +378,19 @@ impl EditStack {
     }
 }
 
-/// Labeled undo/redo over [`EditStack`] snapshots. Applying a new
-/// edit clears the redo branch, as in every mainstream editor.
+/// Labeled undo/redo over [`EditStack`] snapshots plus the spatial
+/// [`Filter`], which is part of the same edit: choosing a filter
+/// used to bypass history entirely, so Ctrl+Z after a filter
+/// change undid an earlier adjustment instead (or did nothing),
+/// and Reset's filter clearing could not be undone at all.
+/// Applying a new edit clears the redo branch, as in every
+/// mainstream editor.
 #[derive(Clone, Debug)]
 pub struct EditHistory {
-    past: Vec<(String, EditStack)>,
+    past: Vec<(String, EditStack, Filter)>,
     current: EditStack,
-    future: Vec<(String, EditStack)>,
+    current_filter: Filter,
+    future: Vec<(String, EditStack, Filter)>,
 }
 
 impl Default for EditHistory {
@@ -391,9 +401,17 @@ impl Default for EditHistory {
 
 impl EditHistory {
     pub fn new(initial: EditStack) -> Self {
+        EditHistory::new_with_filter(initial, Filter::None)
+    }
+
+    /// History whose starting state already carries a filter
+    /// (sidecar load): the loaded filter is the baseline, not an
+    /// undoable step.
+    pub fn new_with_filter(initial: EditStack, filter: Filter) -> Self {
         EditHistory {
             past: Vec::new(),
             current: initial.clamped(),
+            current_filter: filter,
             future: Vec::new(),
         }
     }
@@ -402,34 +420,56 @@ impl EditHistory {
         self.current
     }
 
-    /// Record a new state. No-op (returns false) when unchanged, so
-    /// slider jitter at the same value does not flood history.
+    pub fn current_filter(&self) -> Filter {
+        self.current_filter
+    }
+
+    /// Record a new stack state, keeping the current filter.
+    /// No-op (returns false) when unchanged, so slider jitter at
+    /// the same value does not flood history.
     pub fn apply(&mut self, label: impl Into<String>, next: EditStack) -> bool {
+        self.apply_with_filter(label, next, self.current_filter)
+    }
+
+    /// Record a new stack + filter state as one undo step.
+    /// A filter-only change (same stack) still records.
+    pub fn apply_with_filter(
+        &mut self,
+        label: impl Into<String>,
+        next: EditStack,
+        filter: Filter,
+    ) -> bool {
         let next = next.clamped();
-        if next == self.current {
+        if next == self.current && filter == self.current_filter {
             return false;
         }
-        self.past.push((label.into(), self.current));
+        self.past
+            .push((label.into(), self.current, self.current_filter));
         // Cap history so a long session cannot grow unbounded.
         if self.past.len() > 100 {
             self.past.remove(0);
         }
         self.current = next;
+        self.current_filter = filter;
         self.future.clear();
         true
     }
 
     pub fn undo(&mut self) -> Option<String> {
-        let (label, prev) = self.past.pop()?;
-        self.future.push((label.clone(), self.current));
+        let (label, prev, prev_filter) = self.past.pop()?;
+        self.future
+            .push((label.clone(), self.current, self.current_filter));
         self.current = prev;
+        self.current_filter = prev_filter;
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
-        let (label, next) = self.future.pop()?;
-        self.past.push((label.clone(), self.current));
+        let (label, next, next_filter) = self.future.pop()?;
+        self.past
+            .push((label.clone(), self.current, self.current_filter));
         self.current = next;
+        self.current_filter = next_filter;
         Some(label)
     }
 
@@ -445,13 +485,13 @@ impl EditHistory {
     pub fn labels(&self) -> Vec<String> {
         // `past` stores the label of the edit that moved away from
         // each snapshot; the current state's label is the last one.
-        self.past.iter().map(|(l, _)| l.clone()).collect()
+        self.past.iter().map(|(l, _, _)| l.clone()).collect()
     }
 
     /// Live-drag support: replace the current state without
     /// recording history (slider scrubbing), then
     /// [`EditHistory::commit_from`] once on release so one drag is
-    /// one undo step.
+    /// one undo step. The filter is untouched by slider drags.
     pub fn replace_current(&mut self, next: EditStack) {
         self.current = next.clamped();
     }
@@ -460,7 +500,8 @@ impl EditHistory {
         if self.current == start.clamped() {
             return false;
         }
-        self.past.push((label.into(), start.clamped()));
+        self.past
+            .push((label.into(), start.clamped(), self.current_filter));
         if self.past.len() > 100 {
             self.past.remove(0);
         }
@@ -468,8 +509,9 @@ impl EditHistory {
         true
     }
 
+    /// Reset stack and filter together, as one undoable step.
     pub fn reset(&mut self) -> bool {
-        self.apply("Reset all edits", EditStack::default())
+        self.apply_with_filter("Reset all edits", EditStack::default(), Filter::None)
     }
 }
 
@@ -673,17 +715,66 @@ impl Histogram {
 
     /// Downsampled luma bins for drawing (max-normalized 0..=1).
     pub fn luma_bars(&self, bars: usize) -> Vec<f32> {
+        Self::downsample(&self.luma, bars)
+    }
+
+    /// Downsampled R/G/B bins for drawing, normalized against a
+    /// common maximum across the three channels so channel
+    /// heights stay comparable (a weak blue channel must not
+    /// draw as tall as a dominant red one). The panel previously
+    /// drew luma only even though the per-channel bins were
+    /// already computed.
+    pub fn channel_bars(&self, bars: usize) -> [Vec<f32>; 3] {
+        if bars == 0 {
+            return [Vec::new(), Vec::new(), Vec::new()];
+        }
+        let raw: [Vec<u32>; 3] = [&self.r, &self.g, &self.b].map(|bins| {
+            let mut out = vec![0u32; bars];
+            for (i, &n) in bins.iter().enumerate() {
+                out[i * bars / 256] += n;
+            }
+            out
+        });
+        let max = raw
+            .iter()
+            .flat_map(|c| c.iter())
+            .max()
+            .copied()
+            .unwrap_or(0) as f32;
+        raw.map(|c| {
+            c.iter()
+                .map(|&n| if max > 0.0 { n as f32 / max } else { 0.0 })
+                .collect()
+        })
+    }
+
+    fn downsample(bins: &[u32; 256], bars: usize) -> Vec<f32> {
         if bars == 0 {
             return Vec::new();
         }
         let mut out = vec![0u32; bars];
-        for (i, &n) in self.luma.iter().enumerate() {
+        for (i, &n) in bins.iter().enumerate() {
             out[i * bars / 256] += n;
         }
         let max = *out.iter().max().unwrap_or(&1) as f32;
         out.iter()
             .map(|&n| if max > 0.0 { n as f32 / max } else { 0.0 })
             .collect()
+    }
+
+    /// Mean R/G/B values (0..=255) of the histogrammed image,
+    /// for the accessible histogram summary.
+    pub fn channel_means(&self) -> [f32; 3] {
+        if self.total == 0 {
+            return [0.0; 3];
+        }
+        [&self.r, &self.g, &self.b].map(|bins| {
+            bins.iter()
+                .enumerate()
+                .map(|(v, &n)| v as f64 * n as f64)
+                .sum::<f64>() as f32
+                / self.total as f32
+        })
     }
 }
 
@@ -817,6 +908,54 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
         out.extend(std::iter::repeat(0u8).take(pad));
     }
     out
+}
+
+/// Write an exported copy without ever overwriting an existing
+/// file. The desired path is tried first with `create_new`; when
+/// it (or a numbered sibling) already exists, `-2`, `-3`, ...
+/// is inserted before the extension. Returns the path actually
+/// written, so the UI can name it honestly. This matters because
+/// the default export name (`<stem>-edited.<ext>`) is predictable:
+/// re-exporting after more edits used to silently clobber the
+/// previous export, which may be the only copy of that edit.
+pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    for n in 1..=999u32 {
+        let candidate = if n == 1 {
+            desired.to_path_buf()
+        } else {
+            let stem = desired
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "photo".into());
+            let name = match desired.extension() {
+                Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
+                None => format!("{stem}-{n}"),
+            };
+            desired.with_file_name(name)
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                // If the write itself fails, do not leave a
+                // truncated file masquerading as an export.
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "999 numbered export copies already exist",
+    ))
 }
 
 #[cfg(test)]
@@ -1018,5 +1157,110 @@ mod tests {
         assert_eq!(ExportFormat::Png.next(), ExportFormat::Jpeg);
         assert_eq!(ExportFormat::Jpeg.next(), ExportFormat::Ppm);
         assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Png);
+    }
+    #[test]
+    fn export_write_never_overwrites_existing_copy() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-viewer-export-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let desired = dir.join("photo-edited.png");
+        // First export takes the desired name.
+        assert_eq!(write_export_new(&desired, b"one").unwrap(), desired);
+        // Second export must not clobber it: numbered sibling,
+        // first file's bytes intact.
+        let second = write_export_new(&desired, b"two").unwrap();
+        assert_eq!(second, dir.join("photo-edited-2.png"));
+        assert_eq!(std::fs::read(&desired).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        // A pre-existing -2 is skipped too, and extensionless
+        // names number the same way.
+        let third = write_export_new(&desired, b"three").unwrap();
+        assert_eq!(third, dir.join("photo-edited-3.png"));
+        let bare = dir.join("photo-edited");
+        std::fs::write(&bare, b"x").unwrap();
+        assert_eq!(
+            write_export_new(&bare, b"y").unwrap(),
+            dir.join("photo-edited-2")
+        );
+        // Missing parent directory is an honest error, not a
+        // silently invented path.
+        assert!(write_export_new(&dir.join("nope/x.png"), b"z").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn history_filter_changes_are_undoable_steps() {
+        let mut hist = EditHistory::default();
+        // Filter-only change records even with an identity stack.
+        assert!(hist.apply_with_filter(
+            "Filter Sharpen",
+            EditStack::default(),
+            Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0
+            }
+        ));
+        assert!(!hist.current_filter().is_none());
+        // Re-choosing the same filter is a no-op.
+        assert!(!hist.apply_with_filter(
+            "Filter Sharpen",
+            EditStack::default(),
+            Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0
+            }
+        ));
+        // A stack edit on top keeps the filter; undoing it keeps
+        // the filter, undoing again removes the filter.
+        let mut s = EditStack::default();
+        s.adj.brightness = 0.2;
+        assert!(hist.apply("Brightness", s));
+        assert_eq!(hist.undo().as_deref(), Some("Brightness"));
+        assert!(!hist.current_filter().is_none());
+        assert_eq!(hist.undo().as_deref(), Some("Filter Sharpen"));
+        assert!(hist.current_filter().is_none());
+        assert_eq!(hist.redo().as_deref(), Some("Filter Sharpen"));
+        assert!(!hist.current_filter().is_none());
+        // Reset clears stack + filter as one undoable step.
+        assert!(hist.reset());
+        assert!(hist.current().is_identity() && hist.current_filter().is_none());
+        assert_eq!(hist.undo().as_deref(), Some("Reset all edits"));
+        assert!(!hist.current_filter().is_none());
+        // Sidecar-loaded filter is the baseline, not a step.
+        let loaded = EditHistory::new_with_filter(EditStack::default(), Filter::Invert);
+        assert!(!loaded.can_undo());
+        assert_eq!(loaded.current_filter(), Filter::Invert);
+    }
+    #[test]
+    fn histogram_channel_bars_and_means() {
+        // Pure red: R peaks at the right edge, G/B at the left,
+        // means are exact.
+        let red = img(20, 10, 0xffff_0000);
+        let hist = Histogram::compute(&red);
+        assert_eq!(hist.channel_means(), [255.0, 0.0, 0.0]);
+        let [r, g, b] = hist.channel_bars(16);
+        assert_eq!(r.len(), 16);
+        assert_eq!(r[15], 1.0);
+        assert_eq!(r[0], 0.0);
+        assert_eq!(g[0], 1.0);
+        assert_eq!(b[0], 1.0);
+        // Common normalization: half as many blue pixels draw
+        // half as tall as red, not equally tall.
+        let mut pixels = vec![0xffff_0000; 100];
+        pixels.extend(vec![0xff00_00ff; 50]);
+        let mixed = Histogram::compute(&Image::new(150, 1, pixels));
+        let [r, _, b] = mixed.channel_bars(16);
+        // Common max is the shared zero bin (150 px); red's
+        // peak is 100/150, blue's exactly half of red's.
+        assert!((r[15] - 100.0 / 150.0).abs() < 0.001);
+        assert!((b[15] - r[15] / 2.0).abs() < 0.001, "blue bar {}", b[15]);
+        let means = mixed.channel_means();
+        assert!((means[0] - 170.0).abs() < 0.01);
+        assert_eq!(means[1], 0.0);
+        assert!((means[2] - 85.0).abs() < 0.01);
+        // Empty image: zeros, no panic.
+        let empty = Histogram::compute(&Image::new(0, 0, Vec::new()));
+        assert_eq!(empty.channel_means(), [0.0; 3]);
+        assert!(empty.channel_bars(0)[0].is_empty());
     }
 }

@@ -795,8 +795,16 @@ pub fn hostname() -> String {
 
 pub const HISTORY_LEN: usize = 60;
 
-/// Keeps the previous sample so CPU% is a real delta, plus a rolling
-/// history of total CPU% / memory% for the graphs.
+/// Samples averaged into one long-history point. At the
+/// window's 1s refresh, [`HISTORY_LEN`] long points cover
+/// about ten minutes; the label in the UI says "10s avg"
+/// rather than claiming a wall-clock span the sample rate
+/// does not guarantee (manual refreshes sample faster).
+pub const LONG_HISTORY_BUCKET: usize = 10;
+
+/// Keeps the previous sample so CPU% is a real delta, plus rolling
+/// histories for the graphs: total CPU% / memory% (short and
+/// downsampled long), and per-core CPU%.
 #[derive(Default)]
 pub struct Tracker {
     prev_ticks: HashMap<u32, u64>,
@@ -806,6 +814,16 @@ pub struct Tracker {
     pub core_pct: Vec<f32>,
     pub cpu_history: Vec<f32>,
     pub mem_history: Vec<f32>,
+    /// Per-core CPU% history, aligned with `core_pct`.
+    /// Resized when the reported core count changes (hotplug,
+    /// sampler switch): new cores start empty, vanished
+    /// cores are dropped rather than shown stale.
+    pub core_history: Vec<Vec<f32>>,
+    /// Downsampled history: one point per
+    /// [`LONG_HISTORY_BUCKET`] samples, the bucket average.
+    pub cpu_long_history: Vec<f32>,
+    pub mem_long_history: Vec<f32>,
+    long_bucket: (f32, f32, usize),
 }
 
 impl Tracker {
@@ -835,6 +853,19 @@ impl Tracker {
 
         push_history(&mut self.cpu_history, self.cpu_pct);
         push_history(&mut self.mem_history, snap.mem.used_pct());
+        self.core_history.resize_with(self.core_pct.len(), Vec::new);
+        for (history, pct) in self.core_history.iter_mut().zip(&self.core_pct) {
+            push_history(history, *pct);
+        }
+        let (cpu_sum, mem_sum, n) = &mut self.long_bucket;
+        *cpu_sum += self.cpu_pct.clamp(0.0, 100.0);
+        *mem_sum += snap.mem.used_pct().clamp(0.0, 100.0);
+        *n += 1;
+        if *n >= LONG_HISTORY_BUCKET {
+            push_history(&mut self.cpu_long_history, *cpu_sum / *n as f32);
+            push_history(&mut self.mem_long_history, *mem_sum / *n as f32);
+            self.long_bucket = (0.0, 0.0, 0);
+        }
 
         let dt = dt_secs.max(0.05) as f64;
         let rows: Vec<ProcRow> = snap
@@ -864,6 +895,38 @@ fn push_history(h: &mut Vec<f32>, v: f32) {
     if h.len() > HISTORY_LEN {
         h.remove(0);
     }
+}
+
+/// Summary of a history window for the Performance headers.
+/// `None` for an empty window: no samples means no average
+/// to report, never a fabricated 0%.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryStats {
+    pub min: f32,
+    pub avg: f32,
+    pub peak: f32,
+    pub count: usize,
+}
+
+pub fn history_stats(history: &[f32]) -> Option<HistoryStats> {
+    if history.is_empty() {
+        return None;
+    }
+    let mut min = f32::INFINITY;
+    let mut peak = f32::NEG_INFINITY;
+    let mut sum = 0.0f32;
+    for v in history {
+        let v = v.clamp(0.0, 100.0);
+        min = min.min(v);
+        peak = peak.max(v);
+        sum += v;
+    }
+    Some(HistoryStats {
+        min,
+        avg: sum / history.len() as f32,
+        peak,
+        count: history.len(),
+    })
 }
 
 // ---------- sort / filter ----------
@@ -1732,12 +1795,27 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 /// same-named parent (documented, and consistent: expanding
 /// one same-named parent expands them all). Names whose
 /// process is not currently running are retained, so a
-/// collapsed daemon stays collapsed when it next starts.
+/// collapsed daemon stays collapsed when it next starts --
+/// but not forever: `collapsed_unseen` counts consecutive
+/// launches where the name was absent, and a name unseen for
+/// more than [`MAX_COLLAPSED_UNSEEN_LAUNCHES`] launches is
+/// pruned (see [`age_collapsed_names`]), so one-off process
+/// names from long ago cannot accumulate or unexpectedly
+/// collapse a future same-named process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreePrefs {
     pub tree_mode: bool,
     pub collapsed_names: std::collections::BTreeSet<String>,
+    /// Consecutive launches each collapsed name was absent.
+    /// Only names in `collapsed_names` with a count above
+    /// zero are stored; a present name resets to zero.
+    pub collapsed_unseen: std::collections::BTreeMap<String, u32>,
 }
+
+/// Launches a collapsed name may be absent before it is
+/// pruned as stale. Generous: a weekly daemon survives
+/// months of daily launches.
+pub const MAX_COLLAPSED_UNSEEN_LAUNCHES: u32 = 30;
 
 /// Cap so a corrupt or hand-edited file cannot grow state
 /// without bound.
@@ -1765,10 +1843,66 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
             {
                 prefs.collapsed_names.insert(name.to_string());
             }
+            // `collapsed_unseen=<count>\t<name>`: count first
+            // so a name containing '=' or a tab still parses
+            // (split at the first tab only).
+            ("collapsed_unseen", rest) => {
+                if let Some((count, name)) = rest.split_once('\t') {
+                    if let Ok(count) = count.trim().parse::<u32>() {
+                        if count > 0
+                            && !name.is_empty()
+                            && name.chars().count() <= 128
+                            && prefs.collapsed_unseen.len() < MAX_COLLAPSED_NAMES
+                        {
+                            prefs.collapsed_unseen.insert(
+                                name.to_string(),
+                                count.min(MAX_COLLAPSED_UNSEEN_LAUNCHES + 1),
+                            );
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
+    // An unseen count for a name that is not collapsed is
+    // meaningless (hand-edited or partially written file).
     prefs
+        .collapsed_unseen
+        .retain(|name, _| prefs.collapsed_names.contains(name));
+    prefs
+}
+
+/// Age collapsed names by one launch: names present in
+/// `present` reset their unseen count, absent names gain
+/// one, and names absent for more than
+/// [`MAX_COLLAPSED_UNSEEN_LAUNCHES`] consecutive launches
+/// are pruned. Returns the pruned names (sorted). Call once
+/// per launch, after the first process sample.
+pub fn age_collapsed_names(
+    prefs: &mut TreePrefs,
+    present: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut pruned = Vec::new();
+    prefs.collapsed_names.retain(|name| {
+        if present.contains(name) {
+            prefs.collapsed_unseen.remove(name);
+            true
+        } else {
+            let count = prefs.collapsed_unseen.entry(name.clone()).or_insert(0);
+            *count += 1;
+            if *count > MAX_COLLAPSED_UNSEEN_LAUNCHES {
+                pruned.push(name.clone());
+                false
+            } else {
+                true
+            }
+        }
+    });
+    prefs
+        .collapsed_unseen
+        .retain(|name, _| prefs.collapsed_names.contains(name));
+    pruned
 }
 
 pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
@@ -1784,6 +1918,11 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
         // rather than writing an unparseable file.
         if !name.contains(['\n', '\r']) {
             out.push_str(&format!("collapsed={name}\n"));
+        }
+    }
+    for (name, count) in &prefs.collapsed_unseen {
+        if *count > 0 && prefs.collapsed_names.contains(name) && !name.contains(['\n', '\r']) {
+            out.push_str(&format!("collapsed_unseen={count}\t{name}\n"));
         }
     }
     out
@@ -2131,6 +2270,7 @@ mod tests {
             collapsed_names: ["bash".to_string(), "weird=name".to_string()]
                 .into_iter()
                 .collect(),
+            collapsed_unseen: [("weird=name".to_string(), 7)].into_iter().collect(),
         };
         assert_eq!(parse_tree_prefs(&serialize_tree_prefs(&prefs)), prefs);
         // Lenient: comments, junk, unknown keys, bad values
@@ -2267,6 +2407,43 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_names_age_and_prune_when_stale() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        let mut prefs = TreePrefs {
+            tree_mode: true,
+            collapsed_names: names(&["daemon", "gone", "shell"]),
+            collapsed_unseen: [("gone".to_string(), MAX_COLLAPSED_UNSEEN_LAUNCHES)]
+                .into_iter()
+                .collect(),
+        };
+        // Present names reset, absent names age by one, and a
+        // name crossing the threshold is pruned and reported.
+        let pruned = age_collapsed_names(&mut prefs, &names(&["daemon", "shell"]));
+        assert_eq!(pruned, vec!["gone".to_string()]);
+        assert_eq!(prefs.collapsed_names, names(&["daemon", "shell"]));
+        assert!(prefs.collapsed_unseen.is_empty());
+        // Absent but under the threshold: retained and aged.
+        let pruned = age_collapsed_names(&mut prefs, &names(&["shell"]));
+        assert!(pruned.is_empty());
+        assert_eq!(prefs.collapsed_unseen.get("daemon"), Some(&1));
+        // Seeing it again resets the count without pruning.
+        age_collapsed_names(&mut prefs, &names(&["daemon", "shell"]));
+        assert!(prefs.collapsed_unseen.is_empty());
+        // Junk unseen lines are ignored; counts for names
+        // that are not collapsed are dropped; over-large
+        // counts clamp so the next absent launch prunes.
+        let parsed = parse_tree_prefs(
+            "collapsed=a\ncollapsed_unseen=999\ta\ncollapsed_unseen=x\tb\n\
+             collapsed_unseen=3\tnot-collapsed\ncollapsed_unseen=0\ta\n",
+        );
+        assert_eq!(
+            parsed.collapsed_unseen.get("a"),
+            Some(&(MAX_COLLAPSED_UNSEEN_LAUNCHES + 1))
+        );
+        assert_eq!(parsed.collapsed_unseen.len(), 1);
+    }
+
+    #[test]
     fn tracker_cpu_deltas_and_history_cap() {
         let mut snap = SystemSnapshot {
             cpu: CpuTimes {
@@ -2314,6 +2491,38 @@ mod tests {
         }
         assert_eq!(t.cpu_history.len(), HISTORY_LEN);
         assert_eq!(snap.thread_count(), 2);
+        // Per-core history is capped and aligned; long
+        // history holds one averaged point per bucket
+        // (102 samples -> 10 full buckets).
+        assert_eq!(t.core_history.len(), 1);
+        assert_eq!(t.core_history[0].len(), HISTORY_LEN);
+        assert_eq!(t.cpu_long_history.len(), 10);
+        assert_eq!(t.mem_long_history.len(), 10);
+        assert!(t.mem_long_history.iter().all(|v| *v == 50.0));
+        // Core count change: new core starts its own
+        // history, vanished cores are dropped.
+        snap.cores.push(CpuTimes {
+            total: 600,
+            idle: 450,
+        });
+        t.update(&snap, 1.0);
+        assert_eq!(t.core_history.len(), 2);
+        assert_eq!(t.core_history[1].len(), 1);
+        snap.cores.clear();
+        t.update(&snap, 1.0);
+        assert!(t.core_history.is_empty());
+    }
+
+    #[test]
+    fn history_stats_empty_and_window() {
+        assert_eq!(history_stats(&[]), None);
+        let stats = history_stats(&[10.0, 30.0, 20.0]).unwrap();
+        assert_eq!(
+            (stats.min, stats.avg, stats.peak, stats.count),
+            (10.0, 20.0, 30.0, 3)
+        );
+        // Out-of-range samples clamp like the graphs do.
+        assert_eq!(history_stats(&[250.0]).unwrap().peak, 100.0);
     }
 
     #[test]
