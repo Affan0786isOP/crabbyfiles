@@ -52,8 +52,8 @@
 //! history behind its own grant).
 
 pub mod agent;
-pub mod downloads;
 pub mod autofill;
+pub mod downloads;
 pub mod engine;
 pub mod forms;
 pub mod gzip;
@@ -81,26 +81,26 @@ pub use autofill::{
     classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
     FieldKind, FillDecision, PlannedFill,
 };
+pub use downloads::{
+    decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
+    save_download, unique_path, DownloadReason, NavigationDisposition,
+};
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
-    document_cookie, effective_overflow, fetch, fetch_api, fetch_binary, fetch_binary_from,
-    fetch_from, fetch_request, fetch_subresource, fetch_subresource_from, image_url_for,
-    is_blocked_link, layout_document, layout_document_viewport,
+    document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
+    fetch_binary_from, fetch_from, fetch_request, fetch_subresource, fetch_subresource_from,
+    image_url_for, is_blocked_link, layout_document, layout_document_viewport,
     layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
     parse_html, parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
     resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb, set_block_third_party_cookies,
     set_document_cookie, status_text_for, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear,
     ClipRect, Combinator, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Display,
-    element_at_path, Document, Element, Node, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
-    Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Offset, Overflow, Paint,
-    Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox,
-    ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet,
-    TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB,
-    SCROLLBAR_W,
-};
-pub use downloads::{
-    decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    save_download, unique_path, DownloadReason, NavigationDisposition,
+    Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
+    HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node, Offset,
+    Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip,
+    ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule,
+    StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
+    MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
@@ -108,8 +108,8 @@ pub use forms::{
     SelectOption, Submission,
 };
 pub use js::{
-    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime,
-    DispatchOutcome, PageRuntime, ScriptReport,
+    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime, DispatchOutcome,
+    PageRuntime, ScriptReport,
 };
 pub use library::{
     filename_from_url, history_day_label, human_bytes, sanitize_filename, Bookmark, Bookmarks,

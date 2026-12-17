@@ -3091,7 +3091,6 @@ impl PageRuntime {
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
     }
-
 }
 
 /// Outcome of one shell-dispatched page event.
@@ -3353,10 +3352,9 @@ impl<'d> Interp<'d> {
                         }
                     }
                     Err(Flow::Throw(value)) => {
-                        outcome.errors.push(format!(
-                            "{event_type} handler: {}",
-                            describe_thrown(&value)
-                        ));
+                        outcome
+                            .errors
+                            .push(format!("{event_type} handler: {}", describe_thrown(&value)));
                     }
                     Err(_) => {}
                 }
@@ -6548,19 +6546,17 @@ impl<'d> Interp<'d> {
                 }
                 Ok(Value::Undefined)
             }),
-            "removeEventListener" => {
-                Value::native("removeEventListener", |interp, _t, args| {
-                    if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        let event = event.to_js_string();
-                        interp.listeners.retain(|l| {
-                            !(l.target.is_none()
-                                && l.event == event
-                                && same_handler(&l.handler, handler))
-                        });
-                    }
-                    Ok(Value::Undefined)
-                })
-            }
+            "removeEventListener" => Value::native("removeEventListener", |interp, _t, args| {
+                if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                    let event = event.to_js_string();
+                    interp.listeners.retain(|l| {
+                        !(l.target.is_none()
+                            && l.event == event
+                            && same_handler(&l.handler, handler))
+                    });
+                }
+                Ok(Value::Undefined)
+            }),
             _ => Value::Undefined,
         }
     }
@@ -6777,12 +6773,7 @@ impl<'d> Interp<'d> {
                     let event_type = object_get_own(&event, "type")
                         .map(|v| v.to_js_string())
                         .unwrap_or_default();
-                    let outcome = interp.dispatch_event(
-                        target.as_deref(),
-                        &event_type,
-                        None,
-                        None,
-                    );
+                    let outcome = interp.dispatch_event(target.as_deref(), &event_type, None, None);
                     Ok(Value::Bool(!outcome.default_prevented))
                 })
             }
@@ -9719,10 +9710,7 @@ impl<'d> Interp<'d> {
             set(
                 event_ctor,
                 Value::native(event_ctor, |_i, _t, args| {
-                    let event_type = args
-                        .first()
-                        .map(|v| v.to_js_string())
-                        .unwrap_or_default();
+                    let event_type = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                     let init = args.get(1).cloned().unwrap_or(Value::Undefined);
                     let detail = object_get_own(&init, "detail").unwrap_or(Value::Null);
                     Ok(Value::obj(vec![
@@ -9732,15 +9720,11 @@ impl<'d> Interp<'d> {
                         ("detail".into(), detail),
                         (
                             "preventDefault".into(),
-                            Value::native("preventDefault", |_i, _t, _a| {
-                                Ok(Value::Undefined)
-                            }),
+                            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
                         ),
                         (
                             "stopPropagation".into(),
-                            Value::native("stopPropagation", |_i, _t, _a| {
-                                Ok(Value::Undefined)
-                            }),
+                            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
                         ),
                     ]))
                 }),
@@ -10005,9 +9989,8 @@ fn make_local_storage(origin: Option<String>) -> Value {
             )
         }
         None => {
-            let map: std::rc::Rc<
-                std::cell::RefCell<std::collections::BTreeMap<String, String>>,
-            > = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+            let map: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
             make_session_storage(map)
         }
     }
@@ -10210,9 +10193,7 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
 /// events into the page after load. A runtime is returned
 /// even when the page has no scripts, so inline `on*`
 /// handlers still work.
-pub fn run_document_scripts_with_runtime(
-    doc: &mut Document,
-) -> (ScriptReport, PageRuntime) {
+pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, PageRuntime) {
     let mut scripts = Vec::new();
     collect_scripts(&doc.root.clone(), &mut scripts);
     let mut report = ScriptReport::default();

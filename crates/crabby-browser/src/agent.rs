@@ -691,9 +691,8 @@ impl AgentApi {
         dest_dir: Option<&std::path::Path>,
     ) -> Result<Download, String> {
         self.gate_destructive("start_download", confirmed, now)?;
-        let scheme_ok = url.starts_with("https://")
-            || url.starts_with("http://")
-            || url.starts_with("file://");
+        let scheme_ok =
+            url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://");
         if !scheme_ok || crate::engine::is_blocked_link(url) {
             self.log(
                 now,
@@ -763,8 +762,7 @@ impl AgentApi {
         if fetched.truncated {
             return Ok(fail(
                 self,
-                "Download failed: larger than the 32 MiB download limit; nothing was saved"
-                    .into(),
+                "Download failed: larger than the 32 MiB download limit; nothing was saved".into(),
             ));
         }
         if !(200..300).contains(&fetched.status) {
@@ -781,8 +779,7 @@ impl AgentApi {
             .unwrap_or_else(|| crate::downloads::downloads_dir(None));
         match crate::downloads::save_download(&dir, &filename, &fetched.bytes) {
             Ok(path) => {
-                self.downloads
-                    .complete(id, total, &path.to_string_lossy());
+                self.downloads.complete(id, total, &path.to_string_lossy());
                 let warning = if crate::downloads::is_executable_name(&filename) {
                     " (executable file type - verify before opening)"
                 } else {

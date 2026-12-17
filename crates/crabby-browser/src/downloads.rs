@@ -277,8 +277,24 @@ pub fn is_executable_name(filename: &str) -> bool {
     let ext = lower.rsplit('.').next().unwrap_or("");
     matches!(
         ext,
-        "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "ps1" | "vbs" | "js" | "jar" | "app"
-            | "dmg" | "pkg" | "deb" | "rpm" | "sh" | "run" | "bin"
+        "exe"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "vbs"
+            | "js"
+            | "jar"
+            | "app"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "sh"
+            | "run"
+            | "bin"
     )
 }
 

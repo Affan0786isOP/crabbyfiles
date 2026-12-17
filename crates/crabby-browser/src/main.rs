@@ -796,19 +796,14 @@ impl App {
 
     /// Activate the a11y-focused control (Enter/Space).
     fn a11y_activate(&mut self, id: &str) {
-        let Some(index) = id
-            .strip_prefix('a')
-            .and_then(|n| n.parse::<usize>().ok())
-        else {
+        let Some(index) = id.strip_prefix('a').and_then(|n| n.parse::<usize>().ok()) else {
             return;
         };
         if let Some(Some(action)) = self.a11y_actions.get(index).cloned() {
             self.apply(action);
         } else if index >= self.a11y_control_start {
             let control_index = index - self.a11y_control_start;
-            if let Some((rect, control)) =
-                self.control_rects.get(control_index).cloned()
-            {
+            if let Some((rect, control)) = self.control_rects.get(control_index).cloned() {
                 self.apply_control(&control, 0.5, rect);
             }
         }
@@ -866,10 +861,8 @@ impl App {
             None,
             now - 120,
         );
-        self.downloads.fail(
-            failed,
-            "Download failed: server returned 404 Not Found",
-        );
+        self.downloads
+            .fail(failed, "Download failed: server returned 404 Not Found");
         let paused = self.downloads.start(
             "https://example.com/files/field-guide.pdf",
             Some(18_874_368),
@@ -975,12 +968,9 @@ impl App {
     /// saved path). The current page is left untouched.
     fn handle_download(&mut self, fetched: Fetched, filename: String, reason: DownloadReason) {
         let total = fetched.bytes.len() as u64;
-        let id = self.downloads.start_named(
-            &fetched.final_url,
-            &filename,
-            Some(total),
-            now_secs(),
-        );
+        let id = self
+            .downloads
+            .start_named(&fetched.final_url, &filename, Some(total), now_secs());
         if fetched.truncated {
             let msg = format!(
                 "Download failed: {filename} is larger than the 32 MiB download limit; nothing was saved"
@@ -998,13 +988,12 @@ impl App {
             self.status = msg;
             return;
         }
-        let override_dir = std::env::var_os("CRABBY_BROWSER_DOWNLOADS")
-            .map(std::path::PathBuf::from);
+        let override_dir =
+            std::env::var_os("CRABBY_BROWSER_DOWNLOADS").map(std::path::PathBuf::from);
         let dir = downloads_dir(override_dir.as_deref());
         match save_download(&dir, &filename, &fetched.bytes) {
             Ok(path) => {
-                self.downloads
-                    .complete(id, total, &path.to_string_lossy());
+                self.downloads.complete(id, total, &path.to_string_lossy());
                 let warn = if is_executable_name(&filename) {
                     " Warning: this file type can run programs; only open it if you trust the source."
                 } else {
@@ -1087,8 +1076,7 @@ impl App {
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
                     doc.load_webfonts();
-                    let (report, page_runtime) =
-                        run_document_scripts_with_runtime(&mut doc);
+                    let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
                     self.script_dialogs.extend(report.alert_messages);
@@ -1447,17 +1435,12 @@ impl App {
                     format!("Script navigation to a blocked scheme was refused: {target}");
                 return;
             }
-            if self.script_nav_chain.len() >= 5
-                || self.script_nav_chain.contains(&target)
-            {
-                self.status = format!(
-                    "Script navigation stopped (loop protection): {target}"
-                );
+            if self.script_nav_chain.len() >= 5 || self.script_nav_chain.contains(&target) {
+                self.status = format!("Script navigation stopped (loop protection): {target}");
                 return;
             }
             self.script_nav_chain.push(target.clone());
-            self.pending_initiator =
-                Some(self.session.active().current.url.clone());
+            self.pending_initiator = Some(self.session.active().current.url.clone());
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
@@ -1504,8 +1487,7 @@ impl App {
             .get(&control.key)
             .cloned()
             .unwrap_or_else(|| control.value.clone());
-        let outcome =
-            self.dispatch_page(Some(&control.path), event, None, Some(&value));
+        let outcome = self.dispatch_page(Some(&control.path), event, None, Some(&value));
         // Script may have rewritten the control's value.
         if let Some(page) = &self.page {
             if let Some(el) = element_at_path(&page.doc.root, &control.path) {
@@ -2067,7 +2049,12 @@ impl App {
 
     /// DOM path of the nth <form> in the loaded page.
     fn form_path(&self, index: usize) -> Option<Vec<usize>> {
-        fn walk(el: &Element, path: &mut Vec<usize>, want: usize, seen: &mut usize) -> Option<Vec<usize>> {
+        fn walk(
+            el: &Element,
+            path: &mut Vec<usize>,
+            want: usize,
+            seen: &mut usize,
+        ) -> Option<Vec<usize>> {
             if el.tag == "form" {
                 if *seen == want {
                     return Some(path.clone());
@@ -2746,7 +2733,10 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::MenuItem(name) => (name.replace('-', " "), Role::MenuItem),
         Action::Toggle(name) => (name.replace('-', " "), Role::CheckBox),
         Action::Tracking(level) => (format!("Tracking protection {level:?}"), Role::RadioButton),
-        Action::Engine(engine) => (format!("Search engine {}", engine.name()), Role::RadioButton),
+        Action::Engine(engine) => (
+            format!("Search engine {}", engine.name()),
+            Role::RadioButton,
+        ),
         Action::ClearOpen => (app.tr("clear_data"), Role::Button),
         Action::ClearToggle(name) => (format!("Clear {name}"), Role::CheckBox),
         Action::ClearConfirm => (app.tr("clear_now"), Role::Button),
@@ -2849,7 +2839,6 @@ fn sync_a11y(app: &mut App, p: &mut Painter) {
     app.a11y.draw_focus_ring(p, &pal);
 }
 
-
 /// Modal `alert()` dialog from a page script. Opaque dialog
 /// surface in every theme, Glass included.
 fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -2936,7 +2925,15 @@ fn draw_script_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f3
         );
     }
     let ok = Rect::new(rect.right() - 140.0, rect.bottom() - 60.0, 112.0, 38.0);
-    button(app, text, p, ok, &app.tr("ok"), true, Action::ScriptDialogOk);
+    button(
+        app,
+        text,
+        p,
+        ok,
+        &app.tr("ok"),
+        true,
+        Action::ScriptDialogOk,
+    );
 }
 
 /// Print preview: sheet preview left, settings right (Edge-like).
@@ -6552,7 +6549,15 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         hit(app, row, Action::ClearToggle(name));
     }
     let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
-    button(app, text, p, cancel, &app.tr("cancel"), false, Action::ClearCancel);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        &app.tr("cancel"),
+        false,
+        Action::ClearCancel,
+    );
     let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
     button(
         app,
@@ -6656,8 +6661,7 @@ fn apply_page(app: &mut App, page: &str) {
         "a11y-focus" => {
             app.navigate_input(InternalPage::Start.url());
             app.a11y_focus_pending = true;
-            app.status =
-                "Keyboard focus: Tab / Shift+Tab moves, Enter or Space activates".into();
+            app.status = "Keyboard focus: Tab / Shift+Tab moves, Enter or Space activates".into();
         }
         "i18n" => {
             app.set_language("es");
@@ -6680,8 +6684,7 @@ fn apply_page(app: &mut App, page: &str) {
             app.load_js_demo_page();
             app.script_dialogs
                 .push_back("Your changes were saved by the page script.".into());
-            app.script_dialogs
-                .push_back("Second queued dialog.".into());
+            app.script_dialogs.push_back("Second queued dialog.".into());
         }
         "reader" => {
             app.load_demo_page();
@@ -7102,12 +7105,7 @@ fn main() {
                             value = value.chars().take(max).collect();
                         }
                         app.form_state.set_value(&control.key, value.clone());
-                        app.dispatch_page(
-                            Some(&control.path),
-                            "input",
-                            None,
-                            Some(&value),
-                        );
+                        app.dispatch_page(Some(&control.path), "input", None, Some(&value));
                         app.follow_script_navigation();
                     }
                 } else if app.find_open {
@@ -7125,9 +7123,7 @@ fn main() {
             }) => {
                 dirty = true;
                 let primary = modifiers.primary();
-                if !app.script_dialogs.is_empty()
-                    && matches!(key, Key::Enter | Key::Escape)
-                {
+                if !app.script_dialogs.is_empty() && matches!(key, Key::Enter | Key::Escape) {
                     app.script_dialogs.pop_front();
                 } else if app.picker_key(key) {
                     // consumed by the open picker
@@ -7144,8 +7140,7 @@ fn main() {
                         A11yKey::Tab
                     });
                     if let A11yKeyOutcome::Focused(_) = outcome {
-                        app.status =
-                            "Keyboard focus moved (Enter or Space activates)".into();
+                        app.status = "Keyboard focus moved (Enter or Space activates)".into();
                     }
                 } else if matches!(key, Key::Enter | Key::Space)
                     && !app.address_focused

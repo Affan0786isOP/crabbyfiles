@@ -286,10 +286,7 @@ impl Profile {
                         state,
                         started: fields[6].parse::<u64>().unwrap_or(0),
                         error: fields.get(7).map(|e| unescape(e)).filter(|e| !e.is_empty()),
-                        saved_path: fields
-                            .get(8)
-                            .map(|e| unescape(e))
-                            .filter(|e| !e.is_empty()),
+                        saved_path: fields.get(8).map(|e| unescape(e)).filter(|e| !e.is_empty()),
                     });
                     true
                 }
