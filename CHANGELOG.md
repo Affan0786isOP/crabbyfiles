@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added (Image Viewer animated WebP playback, 2026-12-17)
+- **Image Viewer**: animated WebP files now play every
+  composited frame instead of silently showing the first
+  frame. New window-free `anim` module unifies GIF and WebP
+  playback (format-neutral frames/delays/loop count over the
+  render decoders) with a pure playback state machine:
+  authored per-frame delays (20 ms floor), loop counts
+  honoured for both formats (GIF NETSCAPE2.0 and WebP ANIM;
+  a GIF with no looping extension now plays once per spec
+  instead of looping forever), finite animations hold their
+  last frame, and `P` pauses/resumes/replays. Canvas chip
+  shows format, frame position and loop behaviour; Info
+  panel gains Animation/Frame rows; `--info` prints the
+  animation summary. Light/Dark/Glass
+  `apps/image-viewer/viewer-anim-*.png` (demo view with
+  labelled synthetic frames). Limits: frames are fully
+  composited in memory (no streaming), APNG still shows its
+  default image, no new dependencies.
+
 ### Added (Clipboard screenshot states, 2026-12-17)
 - **Clipboard**: three new QA render states
   (`CRABBY_CLIPBOARD_RENDER_STATE=pinned|watch|revealed`)

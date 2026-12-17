@@ -2,7 +2,9 @@
 
 Standalone photo viewer on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
-no webview). Gallery/filmstrip, zoom/pan/rotate, EXIF info
+no webview). Gallery/filmstrip, zoom/pan/rotate, animated GIF/WebP
+playback (authored delays and loop counts honoured, `P`
+pauses/replays, canvas chip + Info rows), EXIF info
 panel, slideshow, an Albums surface (folder/month/favorites/
 top-rated/user groupings over a ratings/tags/favorites library
 model, with a search/filter/sort control bar — text, favorites,
@@ -28,7 +30,7 @@ deps): standard Annex K quant/Huffman tables, quality 1–100
 available in the library API), alpha flattened onto white since
 JPEG has no alpha channel. Progressive/arithmetic/CMYK JPEG
 encode is not claimed. The library half is window-free and
-unit-tested (`gallery`, `view`, `exif`, `edit`, `filters`,
+unit-tested (`anim`, `gallery`, `view`, `exif`, `edit`, `filters`,
 `library`, `jpeg_encode` modules).
 
 ```sh
