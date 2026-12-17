@@ -1459,6 +1459,14 @@ impl SemanticApp for PaintApp {
             ),
             desc(
                 "paint",
+                "health",
+                "Canvas/history/audit counts, permission and export-grant flags (no pixel content or paths)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "paint",
                 "export",
                 "Export PNG/BMP inside the host-granted export root; never overwrites",
                 true,
@@ -1476,7 +1484,7 @@ impl SemanticApp for PaintApp {
             desc(
                 "paint",
                 "apply_filter",
-                "invert|grayscale|blur|flip-horizontal|flip-vertical|rotate-90 (undoable)",
+                "invert|grayscale|sepia|blur|sharpen|flip-horizontal|flip-vertical|rotate-90|rotate-90-ccw (undoable)",
                 true,
                 true,
                 schema(&[("name", "string", true)]),
@@ -1501,20 +1509,39 @@ impl SemanticApp for PaintApp {
                     ("can_redo", Json::Bool(info.can_redo)),
                 ])))
             }
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("width", Json::Num(h.width as f64)),
+                    ("height", Json::Num(h.height as f64)),
+                    ("pixels", Json::Num(h.pixels as f64)),
+                    ("undo_depth", Json::Num(h.undo_depth as f64)),
+                    ("redo_depth", Json::Num(h.redo_depth as f64)),
+                    ("can_undo", Json::Bool(h.can_undo)),
+                    ("can_redo", Json::Bool(h.can_redo)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    ("export_granted", Json::Bool(self.export_root.is_some())),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                    ("consistent", Json::Bool(h.consistent)),
+                ])))
+            }
             "pick" => {
-                let x =
-                    args.get("x")
-                        .and_then(Json::as_i64)
-                        .ok_or_else(|| BusError::InvalidInput {
-                            reason: "missing integer argument \"x\"".into(),
-                        })? as i32;
-                let y =
-                    args.get("y")
-                        .and_then(Json::as_i64)
-                        .ok_or_else(|| BusError::InvalidInput {
-                            reason: "missing integer argument \"y\"".into(),
-                        })? as i32;
-                let color = self.api.pick(x, y).map_err(classify)?;
+                // try_from, never `as`: 2^32 must not wrap to a
+                // valid in-canvas coordinate.
+                let coord = |key: &str| -> Result<i32, BusError> {
+                    let raw = args.get(key).and_then(Json::as_i64).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!("missing integer argument {key:?}"),
+                        }
+                    })?;
+                    i32::try_from(raw).map_err(|_| BusError::InvalidInput {
+                        reason: format!("argument {key:?} out of range"),
+                    })
+                };
+                let color = self.api.pick(coord("x")?, coord("y")?).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "color",
                     Json::Num(color as f64),
@@ -1526,7 +1553,16 @@ impl SemanticApp for PaintApp {
                         reason: "paint export is not granted (no export root configured)".into(),
                     });
                 };
-                let dest = PathBuf::from(arg_str(args, "path")?);
+                let raw_path = arg_str(args, "path")?;
+                // Cap and reject control characters before any
+                // filesystem work or error echo (log injection /
+                // unbounded caller strings); the facade rechecks.
+                if raw_path.len() > 4096 || raw_path.chars().any(|c| c.is_control()) {
+                    return Err(BusError::InvalidInput {
+                        reason: "export path too long or contains control characters".into(),
+                    });
+                }
+                let dest = PathBuf::from(raw_path);
                 let parent = dest
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
@@ -1537,14 +1573,11 @@ impl SemanticApp for PaintApp {
                 })?;
                 let canonical_parent =
                     std::fs::canonicalize(&parent).map_err(|_| BusError::NotFound {
-                        reason: format!("export parent {}", parent.display()),
+                        reason: "export parent directory not found".into(),
                     })?;
                 if !canonical_parent.starts_with(&canonical_root) {
                     return Err(BusError::PermissionDenied {
-                        reason: format!(
-                            "export path {} is outside the granted export root",
-                            dest.display()
-                        ),
+                        reason: "export path is outside the granted export root".into(),
                     });
                 }
                 let resolved = canonical_parent.join(dest.file_name().ok_or_else(|| {
@@ -1576,19 +1609,37 @@ impl SemanticApp for PaintApp {
                 ))
             }
             "clear" => {
-                let color = arg_u64(args, "color")? as u32;
+                // try_from, never `as`: >u32::MAX must not wrap
+                // to a different colour than the caller named.
+                let color =
+                    u32::try_from(arg_u64(args, "color")?).map_err(|_| BusError::InvalidInput {
+                        reason: "argument \"color\" out of range (ARGB u32)".into(),
+                    })?;
+                let depth_before = self.api.health().map_err(classify)?.undo_depth;
                 self.api.clear(color, confirmed, now).map_err(classify)?;
+                // A no-op clear (already that colour) pushes no
+                // history; issuing a token would let undo revert
+                // an earlier, unrelated change.
+                let changed = self.api.health().map_err(classify)?.undo_depth > depth_before;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("color", Json::Num(color as f64))]),
-                    Some(UndoToken {
+                    changed.then(|| UndoToken {
                         description: "Restore canvas before clear".into(),
                         payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
                     }),
-                    None,
+                    (!changed).then(|| "canvas already that colour; nothing to undo".to_string()),
                 ))
             }
             "apply_filter" => {
-                let name = arg_str(args, "name")?.to_string();
+                let name = arg_str(args, "name")?;
+                // Bounded before allocation/echo (the result and
+                // undo description repeat the name); facade caps too.
+                if name.len() > 64 {
+                    return Err(BusError::InvalidInput {
+                        reason: "filter name too long".into(),
+                    });
+                }
+                let name = name.to_string();
                 self.api
                     .apply_filter(&name, confirmed, now)
                     .map_err(classify)?;
@@ -1606,10 +1657,12 @@ impl SemanticApp for PaintApp {
             }),
         }
     }
-    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        if token.payload.get("op").and_then(Json::as_str) == Some("canvas_undo")
-            && self.api.history.undo(&mut self.api.canvas)
-        {
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        if token.payload.get("op").and_then(Json::as_str) == Some("canvas_undo") {
+            // Through the facade (gate + audit + canvas
+            // sanitising), never by driving history/canvas
+            // fields directly around it.
+            self.api.host_undo(now).map_err(classify)?;
             return Ok(Json::obj(vec![("canvas_restored", Json::Bool(true))]));
         }
         Err(BusError::Failed {
@@ -1692,4 +1745,139 @@ pub fn register_suite(
 /// Read-only files policy helper for hosts/tests.
 pub fn read_only_policy(root: PathBuf) -> AgentPolicy {
     AgentPolicy::default().grant(root, Access::ReadOnly)
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    fn paint_app(export_root: Option<PathBuf>) -> PaintApp {
+        PaintApp::new(crabby_paint::Canvas::new(4, 3, 0xff10_2030), export_root)
+    }
+
+    #[test]
+    fn health_shape_counts_flags_only() {
+        let mut app = paint_app(None);
+        let out = app.call("health", &Json::obj(vec![]), false, 1).unwrap();
+        let r = &out.result;
+        assert_eq!(r.get("width").and_then(Json::as_u64), Some(4));
+        assert_eq!(r.get("height").and_then(Json::as_u64), Some(3));
+        assert_eq!(r.get("pixels").and_then(Json::as_u64), Some(12));
+        assert_eq!(r.get("undo_depth").and_then(Json::as_u64), Some(0));
+        assert_eq!(r.get("redo_depth").and_then(Json::as_u64), Some(0));
+        assert_eq!(r.get("audit_entries").and_then(Json::as_u64), Some(0));
+        assert_eq!(r.get("audit_dropped").and_then(Json::as_u64), Some(0));
+        assert_eq!(r.get("export_granted").and_then(Json::as_bool), Some(false));
+        assert_eq!(r.get("can_read").and_then(Json::as_bool), Some(true));
+        assert_eq!(r.get("can_control").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            r.get("require_confirmation").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(r.get("consistent").and_then(Json::as_bool), Some(true));
+        // No pixel content, no paths.
+        assert!(r.get("color").is_none() && r.get("path").is_none());
+        assert!(out.undo.is_none());
+        // Descriptor: read, no confirmation.
+        let d = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.id == "paint.health")
+            .unwrap();
+        assert!(!d.mutates && !d.requires_confirmation && !d.sensitive);
+        // Export grant flips only the flag.
+        let mut granted = paint_app(Some(PathBuf::from("/tmp")));
+        let out = granted
+            .call("health", &Json::obj(vec![]), false, 1)
+            .unwrap();
+        assert_eq!(
+            out.result.get("export_granted").and_then(Json::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn hostile_args_do_not_truncate() {
+        let mut app = paint_app(Some(PathBuf::from("/tmp")));
+        // 2^32 would wrap to x=0 under `as i32`.
+        for (x, y) in [
+            (4294967296.0, 0.0),
+            (0.0, -4294967296.0),
+            (2147483648.0, 0.0),
+        ] {
+            let err = app
+                .call(
+                    "pick",
+                    &Json::obj(vec![("x", Json::Num(x)), ("y", Json::Num(y))]),
+                    false,
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "({x},{y})");
+        }
+        // 2^32 would wrap to colour 0 under `as u32`.
+        let err = app
+            .call(
+                "clear",
+                &Json::obj(vec![("color", Json::Num(4294967296.0))]),
+                true,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        // Oversized filter name / export path refused up front.
+        let long = "x".repeat(65);
+        let err = app
+            .call(
+                "apply_filter",
+                &Json::obj(vec![("name", Json::s(&long))]),
+                true,
+                3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        let long_path = format!("{}.png", "a".repeat(4096));
+        let err = app
+            .call(
+                "export",
+                &Json::obj(vec![("path", Json::s(&long_path))]),
+                true,
+                4,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        let err = app
+            .call(
+                "export",
+                &Json::obj(vec![("path", Json::s("bad\nname.png"))]),
+                true,
+                5,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        // Nothing mutated by any of the above.
+        let out = app.call("health", &Json::obj(vec![]), false, 6).unwrap();
+        assert_eq!(out.result.get("undo_depth").and_then(Json::as_u64), Some(0));
+    }
+
+    #[test]
+    fn noop_clear_issues_no_undo_token() {
+        let mut app = paint_app(None);
+        let clear = |app: &mut PaintApp, color: f64, now: i64| {
+            app.call(
+                "clear",
+                &Json::obj(vec![("color", Json::Num(color))]),
+                true,
+                now,
+            )
+            .unwrap()
+        };
+        let out = clear(&mut app, 0xffff_ffff as f64, 1);
+        assert!(out.undo.is_some());
+        // Already white: no token, so bus undo cannot revert
+        // the first clear through this call.
+        let out = clear(&mut app, 0xffff_ffff as f64, 2);
+        assert!(out.undo.is_none());
+        assert!(out.note.is_some());
+    }
 }
