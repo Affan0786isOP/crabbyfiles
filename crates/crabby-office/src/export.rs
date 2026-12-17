@@ -18,8 +18,8 @@
 //! both, bar charts become labelled shapes, not an editable
 //! chart part/object, and there are no transitions,
 //! animations or image shapes to write (the model has none). Merged cells and column widths are
-//! written to `.ods` (the `.xlsx` writer does not emit merges
-//! yet). XLSX formula text is written as typed in Sheets, so
+//! written to both `.xlsx` (`<mergeCells>` after `<sheetData>`,
+//! covered cells style-only) and `.ods`. XLSX formula text is written as typed in Sheets, so
 //! Crabby-only aliases (e.g. `AVG`) show `#NAME?` in Excel
 //! until edited; ODS formulas are converted to OpenFormula
 //! (`of:=SUM([.A1:.A3])`, `AVG` -> `AVERAGE`). Cached values
@@ -790,6 +790,24 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     let mut sheet = sheet.clone();
     sheet.recalc();
 
+    // Merges fully inside the Excel grid; a merge reaching past
+    // it is dropped rather than written invalid.
+    let mut merges: Vec<(CellAddr, CellAddr)> = sheet
+        .merges
+        .iter()
+        .copied()
+        .filter(|(a, b)| a.col <= b.col && a.row <= b.row && b.col <= 16_383 && b.row <= 1_048_575)
+        .collect();
+    merges.sort_by_key(|(a, _)| (a.row, a.col));
+    let covered = |addr: CellAddr| {
+        merges.iter().any(|(a, b)| {
+            addr != *a
+                && addr.col >= a.col
+                && addr.col <= b.col
+                && addr.row >= a.row
+                && addr.row <= b.row
+        })
+    };
     let mut cells: Vec<(CellAddr, &crate::sheet::Cell)> = sheet
         .cells
         .iter()
@@ -803,14 +821,29 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
          xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
          xmlns:r=\"{OFFICE_REL}\">"
     );
-    if let (Some(first), Some(last)) = (cells.first(), cells.last()) {
-        let min_col = cells.iter().map(|(a, _)| a.col).min().unwrap_or(0);
-        let max_col = cells.iter().map(|(a, _)| a.col).max().unwrap_or(0);
-        out.push_str(&format!(
-            "<dimension ref=\"{}:{}\"/>",
-            CellAddr::new(min_col, first.0.row).name(),
-            CellAddr::new(max_col, last.0.row).name()
-        ));
+    {
+        // Dimension spans cells and merges (a merge anchor may
+        // be empty while its covered range still extends the
+        // used area, as Excel writes it).
+        let mut lo: Option<CellAddr> = None;
+        let mut hi: Option<CellAddr> = None;
+        for addr in cells
+            .iter()
+            .map(|(a, _)| *a)
+            .chain(merges.iter().flat_map(|(a, b)| [*a, *b]))
+        {
+            lo = Some(match lo {
+                None => addr,
+                Some(l) => CellAddr::new(l.col.min(addr.col), l.row.min(addr.row)),
+            });
+            hi = Some(match hi {
+                None => addr,
+                Some(h) => CellAddr::new(h.col.max(addr.col), h.row.max(addr.row)),
+            });
+        }
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            out.push_str(&format!("<dimension ref=\"{}:{}\"/>", lo.name(), hi.name()));
+        }
     }
     out.push_str("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>");
     out.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>");
@@ -842,7 +875,13 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         }
         let xf = styles.xf_index(&cell.format);
         let value = sheet.value(*addr);
-        if cell.is_formula() {
+        if covered(*addr) {
+            // Only the merge anchor carries a value in Excel;
+            // covered cells keep formatting only.
+            if xf != 0 {
+                out.push_str(&format!("<c r=\"{}\" s=\"{xf}\"/>", addr.name()));
+            }
+        } else if cell.is_formula() {
             // Formula text as typed (without the leading =),
             // plus the cached result. A text result is t="str"
             // with the literal string, not a shared string.
@@ -884,7 +923,18 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
     if current_row.is_some() {
         out.push_str("</row>");
     }
-    out.push_str("</sheetData></worksheet>");
+    out.push_str("</sheetData>");
+    if !merges.is_empty() {
+        // CT_Worksheet sequence: mergeCells follows sheetData
+        // (before conditionalFormatting etc., which we never
+        // emit).
+        out.push_str(&format!("<mergeCells count=\"{}\">", merges.len()));
+        for (a, b) in &merges {
+            out.push_str(&format!("<mergeCell ref=\"{}:{}\"/>", a.name(), b.name()));
+        }
+        out.push_str("</mergeCells>");
+    }
+    out.push_str("</worksheet>");
     out
 }
 
@@ -4371,6 +4421,61 @@ mod tests {
             CellValue::Text("Second sheet".into())
         );
         assert_eq!(notes.format(CellAddr::new(2, 4)).num_fmt, NumFmt::Percent);
+    }
+
+    #[test]
+    fn xlsx_merges_round_trip() {
+        let mut sheet = Sheet::new("Merged");
+        sheet.set(CellAddr::new(0, 0), "Quarterly report");
+        sheet.set(CellAddr::new(1, 0), "dropped by merge");
+        sheet.set(CellAddr::new(0, 1), "Region");
+        sheet.set(CellAddr::new(3, 3), "42");
+        assert!(sheet.merge_cells(CellAddr::new(0, 0), CellAddr::new(2, 0)));
+        // Vertical merge with a styled covered cell, and an
+        // empty-anchor merge extending past the last cell.
+        assert!(sheet.merge_cells(CellAddr::new(3, 1), CellAddr::new(3, 3)));
+        sheet.set_format(
+            CellAddr::new(3, 2),
+            CellFormat {
+                fill: Some(0xFFF2CC),
+                ..Default::default()
+            },
+        );
+        assert!(sheet.merge_cells(CellAddr::new(0, 5), CellAddr::new(4, 6)));
+        let bytes = export_xlsx(&[sheet], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains(
+                "<mergeCells count=\"3\"><mergeCell ref=\"A1:C1\"/>\
+                 <mergeCell ref=\"D2:D4\"/><mergeCell ref=\"A6:E7\"/></mergeCells>"
+            ),
+            "{xml}"
+        );
+        // Schema order: mergeCells after sheetData.
+        assert!(
+            xml.find("</sheetData>").unwrap() < xml.find("<mergeCells").unwrap(),
+            "{xml}"
+        );
+        // Dimension spans the empty-anchor merge.
+        assert!(xml.contains("<dimension ref=\"A1:E7\"/>"), "{xml}");
+        // Covered value never written; covered style kept.
+        assert!(!xml.contains("dropped by merge"), "{xml}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport merges");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            back[0].merges,
+            vec![
+                // Model order is (col, row) sorted.
+                (CellAddr::new(0, 0), CellAddr::new(2, 0)),
+                (CellAddr::new(0, 5), CellAddr::new(4, 6)),
+                (CellAddr::new(3, 1), CellAddr::new(3, 3)),
+            ]
+        );
+        assert_eq!(
+            back[0].value(CellAddr::new(0, 0)),
+            CellValue::Text("Quarterly report".into())
+        );
+        assert_eq!(back[0].format(CellAddr::new(3, 2)).fill, Some(0xFFF2CC));
     }
 
     #[test]

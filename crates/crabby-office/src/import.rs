@@ -2033,7 +2033,6 @@ fn xlsx_sheet(
     total_cells: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
-        ("mergedCells", "merged cells imported unmerged"),
         (
             "conditionalFormatting",
             "conditional formatting not imported",
@@ -2064,9 +2063,19 @@ fn xlsx_sheet(
             }
         }
     }
-    let Some(data) = root.child("sheetData") else {
-        sheet.dirty = false;
-        return Ok(sheet);
+    let empty_data;
+    let data = match root.child("sheetData") {
+        Some(data) => data,
+        None => {
+            // A sheet can still carry merges (and column widths)
+            // with no cell data.
+            empty_data = Xml {
+                name: "sheetData".into(),
+                attrs: Vec::new(),
+                children: Vec::new(),
+            };
+            &empty_data
+        }
     };
     // Shared-formula masters: si -> (formula, master address).
     let mut shared_formulas: HashMap<String, (String, CellAddr)> = HashMap::new();
@@ -2208,6 +2217,49 @@ fn xlsx_sheet(
                 }
                 None => {}
             }
+        }
+    }
+    // Merged ranges: <mergeCells><mergeCell ref="A1:C2"/></...>.
+    // Only the top-left anchor holds a value in Excel, so any
+    // value a covered cell carries is dropped (formatting is
+    // kept) and reported; invalid, single-cell, out-of-grid or
+    // overlapping ranges are skipped and reported, never faked.
+    if let Some(merged) = root.child("mergeCells") {
+        let mut skipped = false;
+        let mut dropped_values = false;
+        for mc in merged.children_named("mergeCell") {
+            let range = mc.attr("ref").and_then(|r| {
+                let (a, b) = r.split_once(':')?;
+                Some((CellAddr::parse(a.trim())?, CellAddr::parse(b.trim())?))
+            });
+            let Some((a, b)) = range else {
+                skipped = true;
+                continue;
+            };
+            let lo = CellAddr::new(a.col.min(b.col), a.row.min(b.row));
+            let hi = CellAddr::new(a.col.max(b.col), a.row.max(b.row));
+            if hi.col > 16_383 || hi.row > 1_048_575 || !sheet.add_merge(lo, hi) {
+                skipped = true;
+                continue;
+            }
+            for (addr, cell) in sheet.cells.iter_mut() {
+                if *addr != lo
+                    && addr.col >= lo.col
+                    && addr.col <= hi.col
+                    && addr.row >= lo.row
+                    && addr.row <= hi.row
+                    && !cell.input.is_empty()
+                {
+                    cell.input.clear();
+                    dropped_values = true;
+                }
+            }
+        }
+        if skipped {
+            w.push("some merged ranges were invalid or overlapping and were skipped");
+        }
+        if dropped_values {
+            w.push("values in cells covered by a merge were dropped (anchor kept)");
         }
     }
     sheet.recalc();
@@ -4166,6 +4218,76 @@ mod tests {
         );
         assert!(
             report.warnings.iter().any(|w| w.contains("date/time")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn xlsx_merged_cells_import_with_honest_warnings() {
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        // A1:C1 valid (B1 carries a covered value), B1:D2
+        // overlaps it, E1:E1 single-cell, F1 bogus ref,
+        // G2:H3 valid. Second sheet shape: merges, no sheetData.
+        let sheet1 = r#"<worksheet xmlns="urn:x"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Title</t></is></c>
+<c r="B1"><v>99</v></c></row>
+<row r="2"><c r="G2"><v>1</v></c></row>
+</sheetData>
+<mergeCells count="5">
+<mergeCell ref="A1:C1"/><mergeCell ref="B1:D2"/>
+<mergeCell ref="E1:E1"/><mergeCell ref="bogus"/>
+<mergeCell ref="H3:G2"/>
+</mergeCells></worksheet>"#;
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let (sheets, report) = import_xlsx_bytes(&bytes).unwrap();
+        assert_eq!(
+            sheets[0].merges,
+            vec![
+                (CellAddr::new(0, 0), CellAddr::new(2, 0)),
+                (CellAddr::new(6, 1), CellAddr::new(7, 2)),
+            ],
+            "valid merges kept, reversed ref normalized"
+        );
+        assert_eq!(
+            sheets[0].value(CellAddr::new(0, 0)),
+            CellValue::Text("Title".into())
+        );
+        assert_eq!(
+            sheets[0].value(CellAddr::new(1, 0)),
+            CellValue::Empty,
+            "covered value dropped"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid or overlapping")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("covered by a merge")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("unmerged")),
             "{:?}",
             report.warnings
         );

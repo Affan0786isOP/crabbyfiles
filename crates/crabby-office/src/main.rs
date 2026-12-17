@@ -247,6 +247,21 @@ fn main() {
         // Screenshot QA: second worksheet tab active.
         app.switch_sheet(1);
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("merge") {
+        // Screenshot QA: a merged title row plus a Shift-selected
+        // range ready to merge, on the demo sheet.
+        app.mode = AppMode::Sheets;
+        app.sheet.set(
+            crabby_office::sheet::CellAddr::new(0, 9),
+            "Merged title across A10:E10",
+        );
+        app.sheet.merge_cells(
+            crabby_office::sheet::CellAddr::new(0, 9),
+            crabby_office::sheet::CellAddr::new(4, 9),
+        );
+        app.sheet.selected = crabby_office::sheet::CellAddr::new(0, 11);
+        app.extend_selection_to(crabby_office::sheet::CellAddr::new(3, 12));
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");
@@ -299,9 +314,13 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                app.click(Point::new(x as f32, y as f32));
+                if modifiers.shift {
+                    app.click_extend(Point::new(x as f32, y as f32));
+                } else {
+                    app.click(Point::new(x as f32, y as f32));
+                }
                 dirty = true;
             }
             Some(Event::Text(s)) => {
@@ -364,9 +383,13 @@ fn main() {
                         };
                         app.status = format!("{} — Tab cycles the three apps.", app.mode.name());
                     }
+                    PKey::Left if modifiers.shift => app.extend_selection(-1, 0),
                     PKey::Left => app.move_selection(-1, 0),
+                    PKey::Right if modifiers.shift => app.extend_selection(1, 0),
                     PKey::Right => app.move_selection(1, 0),
+                    PKey::Up if modifiers.shift => app.extend_selection(0, -1),
                     PKey::Up => app.move_selection(0, -1),
+                    PKey::Down if modifiers.shift => app.extend_selection(0, 1),
                     PKey::Down => app.move_selection(0, 1),
                     _ => {}
                 }
