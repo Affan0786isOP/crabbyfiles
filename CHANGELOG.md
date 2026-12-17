@@ -12,6 +12,33 @@ version (currently 0.2.0, pre-release; packaging prep on
   added; `packaging/aur/check-aur.py` static drift guard wired
   into packaging tests + Packaging workflow. Honest limit: no
   makepkg/namcap on VM/CI; clean-chroot run on real Arch owed.
+### Added (SILK/Hybrid Opus stage-1+2 parsing, 2026-12-17)
+- **Media**: new `silk` module parses the Opus LP layer
+  (RFC 6716 §4.2) through the first frame's LCG seed:
+  config derivation (bandwidth, internal rate,
+  frames/subframes, LPC order), VAD/LBRR header bits,
+  per-frame LBRR flags, stereo prediction weights (Q13)
+  and mid-only flag, frame type, subframe log/linear gains,
+  normalized-LSF stage-1 index, stage-2 residuals with
+  backwards-prediction dequantization, LSF interpolation
+  factor, pitch lag/contour, LTP periodicity/filter taps/
+  scaling, and LCG seed, reusing the CELT range decoder.
+  Verified on new FFmpeg/libopus fixtures (SILK NB, NB
+  60 ms, NB/WB 10 ms, MB, WB stereo with FEC/LBRR, Hybrid
+  SWB); voiced pitch lags land in range, interpolation
+  factor and stage-2 residual distributions match their
+  PDFs, which a desynced stream would not reproduce.
+  plus the existing Hybrid/SILK fixture; header bits match
+  the RFC's MSB-extraction property. This is not PCM
+  synthesis: LSF reconstruction/stabilization, excitation,
+  LPC/LTP synthesis, unmixing, resampling, and the Hybrid
+  CELT band remain missing, and Opus stays indexed-only
+  (`decodable()` false). Tables transcribed from RFC 6716
+  Tables 4, 6–22, 26, 29–43; provenance of the remaining
+  SILK tables (stage-1 codebooks, excitation) is a
+  coordinator decision. No UI
+  change, no screenshots, no new dependencies.
+
 ### Added / Fixed (PDF linearized hint-stream decoding, 2026-12-16)
 - **PDF**: Annex F hint-stream contents are now decoded and
   cross-validated, closing the linearized placeholder limit.
