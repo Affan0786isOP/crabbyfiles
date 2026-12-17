@@ -10,13 +10,14 @@
 //! Honest capability notes (P1):
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
-//!   RAR5/RAR4 stored entries (compressed RAR entries list only),
-//!   including split-volume sets opened from disk: opening any
+//!   RAR5 stored/compressed and RAR4 stored entries (RAR4
+//!   compressed and solid entries list only), including
+//!   split-volume sets opened from disk: opening any
 //!   `.partN.rar` / legacy `.rar`/`.rNN` volume loads the whole
 //!   set from beside it (a missing volume errors naming the
-//!   expected file), split stored entries reassemble with CRC
-//!   verification, and compressed/encrypted split entries list
-//!   merged but stay unreadable.
+//!   expected file), split stored and RAR5-compressed entries
+//!   reassemble and decode with CRC verification, and encrypted
+//!   split entries list merged but stay unreadable.
 //! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
 //!   Copy when that would not shrink it or at Store level; empty
@@ -1077,8 +1078,8 @@ fn rar_entry_views(
                     ", split across volumes (list only)"
                 });
             }
-            if e.method != 0 {
-                detail.push_str(", compressed entries list only");
+            if e.method != 0 && !e.is_readable() && !e.encrypted {
+                detail.push_str(", compressed entry lists only");
             }
             if let Some(target) = &e.link_target {
                 detail.push_str(&format!(", link to {target}"));
