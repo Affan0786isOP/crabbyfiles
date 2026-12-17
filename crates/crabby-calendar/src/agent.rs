@@ -29,13 +29,21 @@
 //! attendees and returns it in-band, explicitly `sent: false`
 //! — there is no mail transport or organizer identity here,
 //! so nothing is ever actually sent by this facade, and
-//! attendees cannot be set through this API. Library facade
-//! only, not a network service or
+//! attendees cannot be set through this API. `health` is a
+//! counts-only read (no titles/descriptions/locations) with
+//! honest limits (no hosted sync; CalDAV live-server interop
+//! unproven and not exercised here). `create_calendar` is a
+//! confirmation-gated mutation with a unique (case-insensitive)
+//! name; there is still no calendar deletion, so it cannot be
+//! undone through this facade. `upcoming_reminders` reports
+//! reminder triggers without titles unless the details grant
+//! is held (then the read is audited, like `get_event`).
+//! Library facade only, not a network service or
 //! MCP endpoint; see README.
 
 use crate::datetime::DateTime;
 use crate::ics::{parse_ics, write_ics, write_invitation_ics};
-use crate::model::{Calendar, CalendarStore, Event, Occurrence};
+use crate::model::{Calendar, CalendarStore, Event, EventStatus, Occurrence};
 
 /// Cap on rows returned by one read.
 pub const MAX_RESULTS: usize = 500;
@@ -45,6 +53,21 @@ pub const MAX_WINDOW_DAYS: i64 = 366;
 /// Caps on one `import_ics` call: input size and events added.
 pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 pub const MAX_IMPORT_EVENTS: usize = 500;
+/// Longest calendar name `create_calendar` accepts (chars).
+pub const MAX_CALENDAR_NAME_CHARS: usize = 100;
+/// Colour a calendar gets when `create_calendar` is not given
+/// one (`#RRGGBB`, the model's colour format).
+pub const DEFAULT_CALENDAR_COLOR_HEX: &str = "#2563EB";
+/// Default reminder for a new calendar when the caller does
+/// not pick one; matches [`Calendar::new`].
+pub const DEFAULT_CALENDAR_REMINDER_MINUTES: i64 = 15;
+/// Largest default reminder `create_calendar` accepts (one
+/// week before the event start).
+pub const MAX_DEFAULT_REMINDER_MINUTES: i64 = 7 * 24 * 60;
+/// Rows `upcoming_reminders` returns when no limit is given,
+/// and the hard cap on an explicit limit.
+pub const DEFAULT_UPCOMING_REMINDERS: usize = 20;
+pub const MAX_UPCOMING_REMINDERS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -112,6 +135,59 @@ pub struct Invitation {
     pub warnings: Vec<String>,
 }
 
+/// Next occurrence in a [`CalendarHealth`] summary: timing and
+/// calendar only, never the title/location/description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextOccurrence {
+    pub event_id: String,
+    pub calendar_id: String,
+    pub start: DateTime,
+    pub end: DateTime,
+    pub all_day: bool,
+    pub is_recurring: bool,
+}
+
+/// Counts-only calendar health. No event titles, descriptions,
+/// locations, or attendees are ever included; `limits` states
+/// what this facade does not do (hosted sync, proven CalDAV
+/// interop, notification delivery) so callers do not overclaim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarHealth {
+    pub calendars: usize,
+    pub visible_calendars: usize,
+    pub events: usize,
+    pub recurring_events: usize,
+    pub events_with_reminders: usize,
+    /// Earliest non-cancelled occurrence (visible calendars)
+    /// overlapping or after the requested instant, searched at
+    /// most [`MAX_WINDOW_DAYS`] days ahead.
+    pub next_occurrence: Option<NextOccurrence>,
+    /// Earliest reminder trigger at/after the requested
+    /// instant, searched at most [`MAX_WINDOW_DAYS`] days ahead.
+    pub next_reminder_trigger: Option<DateTime>,
+    pub limits: Vec<String>,
+}
+
+/// One upcoming reminder firing. `title` is `Some` only when
+/// the caller holds `can_read_details` (and that read is
+/// audited); otherwise titles are withheld. `minutes_before`
+/// is `None` for absolute triggers, which fire at `trigger`
+/// rather than at an offset from the occurrence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpcomingReminder {
+    pub event_id: String,
+    pub calendar_id: String,
+    pub title: Option<String>,
+    pub occurrence_start: DateTime,
+    pub trigger: DateTime,
+    pub minutes_before: Option<i64>,
+    pub absolute: bool,
+    /// VALARM action name (`DISPLAY`/`EMAIL`/`AUDIO`).
+    pub action: &'static str,
+    pub repeat_index: u32,
+    pub repeat_count: u32,
+}
+
 pub struct AgentApi {
     pub store: CalendarStore,
     pub permissions: AgentPermissions,
@@ -164,6 +240,147 @@ impl AgentApi {
     pub fn list_calendars(&self) -> Result<Vec<Calendar>, String> {
         self.read_gate()?;
         Ok(self.store.calendars.clone())
+    }
+
+    /// Counts-only health summary as of `from`: calendar/event
+    /// counts, the next occurrence and next reminder trigger
+    /// within [`MAX_WINDOW_DAYS`] days, and honest limits. No
+    /// titles, descriptions, locations, or attendees leak, so
+    /// this needs only `can_read` and is not audited (like
+    /// `list_calendars`).
+    pub fn health(&self, from: DateTime) -> Result<CalendarHealth, String> {
+        self.read_gate()?;
+        let horizon = from.add_days(MAX_WINDOW_DAYS);
+        let next_occurrence = self
+            .store
+            .occurrences_between(from, horizon)
+            .into_iter()
+            .find(|o| o.status != EventStatus::Cancelled && o.end > from)
+            .map(|o| NextOccurrence {
+                event_id: o.event_id,
+                calendar_id: o.calendar_id,
+                start: o.start,
+                end: o.end,
+                all_day: o.all_day,
+                is_recurring: o.is_recurring,
+            });
+        let next_reminder_trigger = self
+            .store
+            .reminders_between(from, horizon)
+            .first()
+            .map(|r| r.trigger);
+        Ok(CalendarHealth {
+            calendars: self.store.calendars.len(),
+            visible_calendars: self.store.calendars.iter().filter(|c| c.visible).count(),
+            events: self.store.events.len(),
+            recurring_events: self
+                .store
+                .events
+                .iter()
+                .filter(|e| e.recurrence.is_some())
+                .count(),
+            events_with_reminders: self
+                .store
+                .events
+                .iter()
+                .filter(|e| !e.reminders.is_empty())
+                .count(),
+            next_occurrence,
+            next_reminder_trigger,
+            limits: vec![
+                "local store only: no hosted sync; this facade syncs nothing to any server"
+                    .into(),
+                "CalDAV interop is unproven: no live CalDAV server has been verified, and this facade does not exercise CalDAV"
+                    .into(),
+                format!(
+                    "next occurrence/reminder searched at most {MAX_WINDOW_DAYS} days ahead; anything later is not reported"
+                ),
+                "counts and timing only: no event titles, descriptions, locations, or attendees"
+                    .into(),
+                "reminder delivery is host-side: this facade reports triggers, it does not fire notifications"
+                    .into(),
+                "no calendar deletion verb: a created calendar cannot be removed through this facade"
+                    .into(),
+            ],
+        })
+    }
+
+    /// Reminder firings at/after `from`, earliest trigger first,
+    /// searched at most [`MAX_WINDOW_DAYS`] days ahead and
+    /// capped at [`MAX_UPCOMING_REMINDERS`] rows (`limit`
+    /// defaults to [`DEFAULT_UPCOMING_REMINDERS`]; repeat
+    /// firings are separate rows). Titles are withheld unless
+    /// the caller holds `can_read_details`, in which case the
+    /// read is audited like [`Self::get_event`].
+    pub fn upcoming_reminders(
+        &mut self,
+        from: DateTime,
+        limit: Option<usize>,
+        now: i64,
+    ) -> Result<Vec<UpcomingReminder>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "upcoming_reminders",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the calendar".into());
+        }
+        let cap = limit
+            .unwrap_or(DEFAULT_UPCOMING_REMINDERS)
+            .min(MAX_UPCOMING_REMINDERS);
+        let details = self.permissions.can_read_details;
+        let mut due = self
+            .store
+            .reminders_between(from, from.add_days(MAX_WINDOW_DAYS));
+        // reminders_between already sorts by trigger; keep the
+        // ordering guarantee explicit before capping.
+        due.sort_by(|a, b| {
+            a.trigger
+                .cmp(&b.trigger)
+                .then_with(|| a.event_id.cmp(&b.event_id))
+                .then_with(|| a.occurrence_start.cmp(&b.occurrence_start))
+                .then_with(|| a.repeat_index.cmp(&b.repeat_index))
+        });
+        due.truncate(cap);
+        let out: Vec<UpcomingReminder> = due
+            .into_iter()
+            .map(|r| UpcomingReminder {
+                calendar_id: self
+                    .store
+                    .event(&r.event_id)
+                    .map(|e| e.calendar_id.clone())
+                    .unwrap_or_default(),
+                title: if details { Some(r.title) } else { None },
+                event_id: r.event_id,
+                occurrence_start: r.occurrence_start,
+                trigger: r.trigger,
+                minutes_before: if r.absolute {
+                    None
+                } else {
+                    Some(r.minutes_before)
+                },
+                absolute: r.absolute,
+                action: r.action.ics_name(),
+                repeat_index: r.repeat_index,
+                repeat_count: r.repeat_count,
+            })
+            .collect();
+        if details {
+            self.log(
+                now,
+                "upcoming_reminders",
+                format!(
+                    "title-inclusive reminder read: {} firings returned",
+                    out.len()
+                ),
+                true,
+                "read-only",
+            );
+        }
+        Ok(out)
     }
 
     /// Occurrences overlapping `[start, end)`. The window is
@@ -482,6 +699,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "health",
+                "Counts-only calendar health with honest limits (no titles/descriptions)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "occurrences_between",
                 "Occurrences in a window (max 366 days)",
                 p.can_read,
@@ -500,6 +724,13 @@ impl AgentApi {
                 "Search series by title/location (descriptions too, audited, with details grant)",
                 p.can_read,
                 false,
+                read_reason.clone(),
+            ),
+            info(
+                "upcoming_reminders",
+                "Upcoming reminder triggers, capped (titles only with details grant, audited)",
+                p.can_read,
+                false,
                 read_reason,
             ),
             info(
@@ -515,6 +746,13 @@ impl AgentApi {
                 p.can_read_details,
                 false,
                 details_reason,
+            ),
+            info(
+                "create_calendar",
+                "Create a calendar (unique name; no calendar deletion verb)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "create_event",
@@ -678,6 +916,119 @@ impl AgentApi {
             "delete the imported events to undo",
         );
         Ok((imported, skipped, parsed.warnings))
+    }
+
+    /// Create a calendar. Same gate as `create_event` (control
+    /// permission, confirmation when the host requires it) and
+    /// every refusal is audited. The name is trimmed, must be
+    /// non-empty and at most [`MAX_CALENDAR_NAME_CHARS`] chars,
+    /// and must not duplicate an existing calendar name
+    /// case-insensitively. `color_hex` must be `#RRGGBB` when
+    /// given (stored upper-cased; defaults to
+    /// [`DEFAULT_CALENDAR_COLOR_HEX`]).
+    /// `default_reminder_minutes` must be within
+    /// `0..=`[`MAX_DEFAULT_REMINDER_MINUTES`] when given
+    /// (defaults to [`DEFAULT_CALENDAR_REMINDER_MINUTES`]).
+    /// The id is allocated here and never collides, so the raw
+    /// store's replace-by-id cannot overwrite a calendar. There
+    /// is no calendar deletion in this facade, so creation
+    /// cannot be undone through it.
+    pub fn create_calendar(
+        &mut self,
+        name: &str,
+        color_hex: Option<&str>,
+        default_reminder_minutes: Option<i64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Calendar, String> {
+        self.gate("create_calendar", confirmed, now)?;
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "create_calendar", detail, false, "no state changed");
+            err
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(refuse(
+                self,
+                "refused calendar with empty name".into(),
+                "calendar name must not be empty".into(),
+            ));
+        }
+        if name.chars().count() > MAX_CALENDAR_NAME_CHARS {
+            return Err(refuse(
+                self,
+                format!("refused overlong calendar name ({} chars)", name.chars().count()),
+                format!("calendar name too long (max {MAX_CALENDAR_NAME_CHARS} characters)"),
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(refuse(
+                self,
+                "refused calendar name with control characters".into(),
+                "calendar name must not contain control characters".into(),
+            ));
+        }
+        if self
+            .store
+            .calendars
+            .iter()
+            .any(|c| c.name.trim().to_lowercase() == name.to_lowercase())
+        {
+            return Err(refuse(
+                self,
+                format!("refused duplicate calendar name {name:?}"),
+                format!("a calendar named {name:?} already exists"),
+            ));
+        }
+        let color_hex = match color_hex {
+            None => DEFAULT_CALENDAR_COLOR_HEX.to_string(),
+            Some(raw) => {
+                let hex = raw.strip_prefix('#').unwrap_or("");
+                if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(refuse(
+                        self,
+                        format!("refused bad calendar colour {raw:?}"),
+                        format!("color_hex must be #RRGGBB, got {raw:?}"),
+                    ));
+                }
+                format!("#{}", hex.to_ascii_uppercase())
+            }
+        };
+        let default_reminder_minutes = match default_reminder_minutes {
+            None => Some(DEFAULT_CALENDAR_REMINDER_MINUTES),
+            Some(minutes) if (0..=MAX_DEFAULT_REMINDER_MINUTES).contains(&minutes) => {
+                Some(minutes)
+            }
+            Some(minutes) => {
+                return Err(refuse(
+                    self,
+                    format!("refused default reminder {minutes} minutes"),
+                    format!(
+                        "default_reminder_minutes must be between 0 and {MAX_DEFAULT_REMINDER_MINUTES}"
+                    ),
+                ));
+            }
+        };
+        let id = loop {
+            let candidate = format!("agent-calendar-{}", self.next_id);
+            self.next_id += 1;
+            if self.store.calendar(&candidate).is_none() {
+                break candidate;
+            }
+        };
+        let mut calendar = Calendar::new(&id, name, &color_hex);
+        calendar.default_reminder_minutes = default_reminder_minutes;
+        self.store.add_calendar(calendar.clone());
+        self.log(
+            now,
+            "create_calendar",
+            format!(
+                "calendar {id} {name:?} colour {color_hex} default reminder {default_reminder_minutes:?} minutes"
+            ),
+            true,
+            "no calendar deletion in this facade; remove it in the app to undo",
+        );
+        Ok(calendar)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1039,6 +1390,247 @@ mod tests {
         assert!(find("delete_event").requires_confirmation);
         assert!(!find("import_ics").allowed);
         assert!(!find("send_invitation").allowed && find("send_invitation").requires_confirmation);
+        assert!(find("health").allowed && !find("health").requires_confirmation);
+        assert!(find("upcoming_reminders").allowed);
+        assert!(!find("create_calendar").allowed && find("create_calendar").requires_confirmation);
+        assert_eq!(actions.len(), 14);
+    }
+
+    #[test]
+    fn health_counts_limits_and_no_titles() {
+        let api = demo_api(AgentPermissions::default());
+        let health = api.health(at(2026, 12, 15, 0, 0)).unwrap();
+        assert_eq!(health.calendars, api.store.calendars.len());
+        assert_eq!(health.visible_calendars, health.calendars);
+        assert_eq!(health.events, api.store.events.len());
+        assert_eq!(
+            health.recurring_events,
+            api.store
+                .events
+                .iter()
+                .filter(|e| e.recurrence.is_some())
+                .count()
+        );
+        assert!(health.recurring_events >= 1);
+        assert!(health.events_with_reminders >= 1);
+        let next = health.next_occurrence.as_ref().unwrap();
+        assert!(next.end > at(2026, 12, 15, 0, 0));
+        assert!(health.next_reminder_trigger.is_some());
+        assert!(health.limits.iter().any(|l| l.contains("no hosted sync")));
+        assert!(health.limits.iter().any(|l| l.contains("CalDAV")));
+        // Counts/timing only: no demo title or description leaks.
+        let rendered = format!("{health:?}");
+        for event in &api.store.events {
+            assert!(!rendered.contains(&event.title), "{}", event.title);
+            if !event.description.is_empty() {
+                assert!(!rendered.contains(&event.description));
+            }
+        }
+        // Hidden calendars drop out of the visible count.
+        let mut api = demo_api(AgentPermissions::default());
+        api.store.calendars[0].visible = false;
+        let health = api.health(at(2026, 12, 15, 0, 0)).unwrap();
+        assert_eq!(health.visible_calendars, health.calendars - 1);
+        // No read permission, no health.
+        let denied = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.health(at(2026, 12, 15, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn create_calendar_gating_and_validation() {
+        let now = 1_700_000_100;
+        // Read-only grant cannot create, even confirmed.
+        let mut denied = demo_api(AgentPermissions::default());
+        assert!(denied
+            .create_calendar("Projects", None, None, true, now)
+            .is_err());
+        assert_eq!(denied.store.calendars.len(), 4);
+        // Control + confirmation required: unconfirmed refused.
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        assert!(api
+            .create_calendar("Projects", None, None, false, now)
+            .is_err());
+        // Validation refusals store nothing.
+        for bad_name in ["", "   ", "work", "WORK", " Work "] {
+            assert!(
+                api.create_calendar(bad_name, None, None, true, now).is_err(),
+                "{bad_name:?}"
+            );
+        }
+        let overlong = "x".repeat(MAX_CALENDAR_NAME_CHARS + 1);
+        assert!(api.create_calendar(&overlong, None, None, true, now).is_err());
+        for bad_color in ["red", "2563EB", "#12345", "#1234567", "#GGGGGG", ""] {
+            assert!(
+                api.create_calendar("Projects", Some(bad_color), None, true, now)
+                    .is_err(),
+                "{bad_color:?}"
+            );
+        }
+        for bad_reminder in [-1, MAX_DEFAULT_REMINDER_MINUTES + 1] {
+            assert!(api
+                .create_calendar("Projects", None, Some(bad_reminder), true, now)
+                .is_err());
+        }
+        assert_eq!(api.store.calendars.len(), 4);
+        assert!(api.audit().iter().all(|e| !e.ok));
+        // Valid create: trimmed name, colour upper-cased.
+        let created = api
+            .create_calendar("  Projects  ", Some("#a1b2c3"), Some(30), true, now)
+            .unwrap();
+        assert_eq!(created.name, "Projects");
+        assert_eq!(created.color_hex, "#A1B2C3");
+        assert_eq!(created.default_reminder_minutes, Some(30));
+        assert!(created.visible);
+        assert_eq!(api.store.calendars.len(), 5);
+        assert_eq!(api.store.calendar(&created.id).unwrap(), &created);
+        // Defaults fill colour and reminder; ids never collide.
+        let second = api.create_calendar("Travel", None, None, true, now).unwrap();
+        assert_eq!(second.color_hex, DEFAULT_CALENDAR_COLOR_HEX);
+        assert_eq!(
+            second.default_reminder_minutes,
+            Some(DEFAULT_CALENDAR_REMINDER_MINUTES)
+        );
+        assert_ne!(second.id, created.id);
+        // The new name is now taken, case-insensitively.
+        assert!(api.create_calendar("projects", None, None, true, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "create_calendar" && e.ok));
+    }
+
+    fn reminder_api(perms: AgentPermissions) -> AgentApi {
+        use crate::datetime::TimeZone;
+        use crate::model::{Calendar, CalendarStore, Reminder};
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        let mut early = Event::new(
+            "early",
+            "work",
+            "Early sync",
+            at(2026, 12, 16, 9, 0),
+            at(2026, 12, 16, 9, 30),
+        );
+        early.reminders = vec![Reminder::display(30)];
+        store.add_event(early);
+        let mut later = Event::new(
+            "later",
+            "work",
+            "Later review",
+            at(2026, 12, 16, 10, 0),
+            at(2026, 12, 16, 11, 0),
+        );
+        later.reminders = vec![
+            Reminder::display(15),
+            Reminder::display(60),
+            Reminder::display_at(at(2026, 12, 16, 8, 0), TimeZone::floating()),
+        ];
+        store.add_event(later);
+        AgentApi::new(store, perms)
+    }
+
+    #[test]
+    fn upcoming_reminders_ordering_cap_and_title_gating() {
+        let now = 1_700_000_100;
+        let mut api = reminder_api(AgentPermissions::default());
+        let due = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
+            .unwrap();
+        // Earliest trigger first: absolute 08:00, then 08:30
+        // (30 before 09:00), 09:00 (60 before 10:00), 09:45.
+        let triggers: Vec<DateTime> = due.iter().map(|r| r.trigger).collect();
+        assert_eq!(
+            triggers,
+            vec![
+                at(2026, 12, 16, 8, 0),
+                at(2026, 12, 16, 8, 30),
+                at(2026, 12, 16, 9, 0),
+                at(2026, 12, 16, 9, 45),
+            ]
+        );
+        assert_eq!(due[0].event_id, "later");
+        assert!(due[0].absolute && due[0].minutes_before.is_none());
+        assert_eq!(due[1].event_id, "early");
+        assert_eq!(due[1].minutes_before, Some(30));
+        assert!(due.iter().all(|r| r.calendar_id == "work"));
+        // No details grant: titles withheld, read not audited.
+        assert!(due.iter().all(|r| r.title.is_none()));
+        assert!(api.audit().is_empty());
+        // Explicit limit caps after ordering; past triggers are
+        // excluded by moving `from` forward.
+        let capped = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(2), now)
+            .unwrap();
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[1].trigger, at(2026, 12, 16, 8, 30));
+        let after = api
+            .upcoming_reminders(at(2026, 12, 16, 9, 30), None, now)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].trigger, at(2026, 12, 16, 9, 45));
+        // Details grant: titles included and the read audited.
+        api.permissions.can_read_details = true;
+        let titled = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(1), now)
+            .unwrap();
+        assert_eq!(titled[0].title.as_deref(), Some("Later review"));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "upcoming_reminders" && e.ok));
+        // No read permission: refused and audited.
+        let mut denied = reminder_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
+            .is_err());
+        assert!(denied.audit().iter().any(|e| !e.ok));
+    }
+
+    #[test]
+    fn upcoming_reminders_hard_cap_and_default_limit() {
+        use crate::model::{Calendar, CalendarStore, Reminder};
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#2563EB"));
+        for i in 0..150 {
+            let start = at(2026, 12, 16, 0, 0).add_minutes(i * 10 + 60);
+            let mut event = Event::new(
+                format!("ev-{i}"),
+                "work",
+                format!("Event {i}"),
+                start,
+                start.add_minutes(5),
+            );
+            event.reminders = vec![Reminder::display(15)];
+            store.add_event(event);
+        }
+        let mut api = AgentApi::new(store, AgentPermissions::default());
+        let now = 1_700_000_100;
+        let defaulted = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), None, now)
+            .unwrap();
+        assert_eq!(defaulted.len(), DEFAULT_UPCOMING_REMINDERS);
+        let capped = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(500), now)
+            .unwrap();
+        assert_eq!(capped.len(), MAX_UPCOMING_REMINDERS);
+        assert!(capped
+            .windows(2)
+            .all(|w| w[0].trigger <= w[1].trigger));
+        let empty = api
+            .upcoming_reminders(at(2026, 12, 16, 0, 0), Some(0), now)
+            .unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]

@@ -253,6 +253,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "search_events"
                 | "send_invitation"
                 | "occurrences_between"
+                // Titles ride along when the host enabled the
+                // details grant, so keep it out of `readonly`
+                // like the other title-bearing calendar reads.
+                // (`health` is counts-only and stays readonly.)
+                | "upcoming_reminders"
         ) | (
             "notes",
             "read_note"
@@ -1759,6 +1764,7 @@ impl SemanticApp for CalendarApp {
             self.catalog(),
             &[
                 verb("list_calendars", false, &[]),
+                verb("health", false, &[("from_unix", "integer", false)]),
                 verb(
                     "occurrences_between",
                     false,
@@ -1780,6 +1786,14 @@ impl SemanticApp for CalendarApp {
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
                 ),
+                verb(
+                    "upcoming_reminders",
+                    false,
+                    &[
+                        ("from_unix", "integer", false),
+                        ("limit", "integer", false),
+                    ],
+                ),
                 verb("get_event", false, &[("id", "string", true)]),
                 verb(
                     "export_ics",
@@ -1787,6 +1801,15 @@ impl SemanticApp for CalendarApp {
                     &[
                         ("calendar_id", "string", true),
                         ("dtstamp_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "create_calendar",
+                    true,
+                    &[
+                        ("name", "string", true),
+                        ("color_hex", "string", false),
+                        ("default_reminder_minutes", "integer", false),
                     ],
                 ),
                 verb(
@@ -1857,6 +1880,51 @@ impl SemanticApp for CalendarApp {
                     .collect();
                 ok_read(Json::obj(vec![("calendars", Json::Arr(items))]))
             }
+            "health" => {
+                let from = match opt_i64(args, "from_unix") {
+                    Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
+                    None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
+                };
+                let health = self.api.health(from).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("calendars", Json::Num(health.calendars as f64)),
+                    (
+                        "visible_calendars",
+                        Json::Num(health.visible_calendars as f64),
+                    ),
+                    ("events", Json::Num(health.events as f64)),
+                    (
+                        "recurring_events",
+                        Json::Num(health.recurring_events as f64),
+                    ),
+                    (
+                        "events_with_reminders",
+                        Json::Num(health.events_with_reminders as f64),
+                    ),
+                    (
+                        "next_occurrence",
+                        match &health.next_occurrence {
+                            Some(next) => Json::obj(vec![
+                                ("event_id", Json::s(&next.event_id)),
+                                ("calendar_id", Json::s(&next.calendar_id)),
+                                ("start", dt_json(next.start)),
+                                ("end", dt_json(next.end)),
+                                ("all_day", Json::Bool(next.all_day)),
+                                ("is_recurring", Json::Bool(next.is_recurring)),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "next_reminder_trigger",
+                        health
+                            .next_reminder_trigger
+                            .map(dt_json)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("limits", strs_json(&health.limits)),
+                ]))
+            }
             "occurrences_between" => {
                 let items: Vec<Json> = self
                     .api
@@ -1920,6 +1988,60 @@ impl SemanticApp for CalendarApp {
                     .collect();
                 ok_read(Json::obj(vec![("events", Json::Arr(items))]))
             }
+            "upcoming_reminders" => {
+                let from = match opt_i64(args, "from_unix") {
+                    Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
+                    None => crabby_calendar::DateTime::from_epoch_seconds_utc(now),
+                };
+                let limit = match opt_i64(args, "limit") {
+                    Some(n) if n < 0 => {
+                        return Err(BusError::InvalidInput {
+                            reason: "limit must not be negative".into(),
+                        });
+                    }
+                    Some(n) => Some(n as usize),
+                    None => None,
+                };
+                // Titles are present only under the details
+                // grant; the facade withholds them otherwise.
+                let titles_included = self.api.permissions.can_read_details;
+                let items: Vec<Json> = self
+                    .api
+                    .upcoming_reminders(from, limit, now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("event_id", Json::s(&r.event_id)),
+                            ("calendar_id", Json::s(&r.calendar_id)),
+                            (
+                                "title",
+                                r.title.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                            ("trigger", dt_json(r.trigger)),
+                            (
+                                "trigger_unix",
+                                Json::Num(r.trigger.epoch_seconds_as_utc() as f64),
+                            ),
+                            ("occurrence_start", dt_json(r.occurrence_start)),
+                            (
+                                "minutes_before",
+                                r.minutes_before
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("absolute", Json::Bool(r.absolute)),
+                            ("action", Json::s(r.action)),
+                            ("repeat_index", Json::Num(r.repeat_index as f64)),
+                            ("repeat_count", Json::Num(r.repeat_count as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("reminders", Json::Arr(items)),
+                    ("titles_included", Json::Bool(titles_included)),
+                ]))
+            }
             "get_event" => {
                 let e = self
                     .api
@@ -1952,6 +2074,40 @@ impl SemanticApp for CalendarApp {
                     .export_ics(arg_str(args, "calendar_id")?, stamp, now)
                     .map_err(classify)?;
                 ok_read(Json::obj(vec![("ics", Json::s(ics))]))
+            }
+            "create_calendar" => {
+                let calendar = self
+                    .api
+                    .create_calendar(
+                        arg_str(args, "name")?,
+                        opt_str(args, "color_hex"),
+                        opt_i64(args, "default_reminder_minutes"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                // No calendar deletion verb exists in the
+                // facade, so there is no exact bus undo; say so
+                // instead of inventing one.
+                ok_mutated(
+                    Json::obj(vec![(
+                        "calendar",
+                        Json::obj(vec![
+                            ("id", Json::s(&calendar.id)),
+                            ("name", Json::s(&calendar.name)),
+                            ("color_hex", Json::s(&calendar.color_hex)),
+                            ("visible", Json::Bool(calendar.visible)),
+                            (
+                                "default_reminder_minutes",
+                                calendar
+                                    .default_reminder_minutes
+                                    .map(|n| Json::Num(n as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ]),
+                    )]),
+                    "no calendar deletion verb in this facade; remove the calendar in the app to undo",
+                )
             }
             "create_event" => {
                 let id = self
