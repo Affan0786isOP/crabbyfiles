@@ -2518,6 +2518,14 @@ impl App {
                 SelectionTransform::Rotate(-15.0),
                 "Selection rotated 15 degrees counter-clockwise",
             ),
+            "sel-skew-h" => self.selection_transform(
+                SelectionTransform::SkewHorizontal(15.0),
+                "Selection skewed horizontally 15 degrees",
+            ),
+            "sel-skew-v" => self.selection_transform(
+                SelectionTransform::SkewVertical(15.0),
+                "Selection skewed vertically 15 degrees",
+            ),
             "sel-none" => {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
@@ -4516,7 +4524,7 @@ fn draw_tools(
     if app.tool == Tool::Select && cy + 96.0 < y + h {
         chrome::heading(text, p, "Transform", x + 14.0, cy + 14.0, pal);
         cy += 24.0;
-        let actions: [(&str, &str); 8] = [
+        let actions: [(&str, &str); 10] = [
             ("Flip H", "sel-flip-h"),
             ("Flip V", "sel-flip-v"),
             ("CW 90", "sel-rot-cw"),
@@ -4525,6 +4533,8 @@ fn draw_tools(
             ("CCW 15", "sel-rot-ccw15"),
             ("50%", "sel-scale-half"),
             ("200%", "sel-scale-double"),
+            ("Skew H", "sel-skew-h"),
+            ("Skew V", "sel-skew-v"),
         ];
         for (i, (label, id)) in actions.iter().enumerate() {
             let col = i % 3;
@@ -4546,11 +4556,15 @@ fn draw_tools(
                 pal,
                 r.contains(app.hover),
             );
-            if enabled {
-                app.hits.push(r, *id);
-            }
+            app.hits.push_semantic(
+                r,
+                *id,
+                HitMeta::button(format!("Selection transform {label}"))
+                    .group("Transform")
+                    .disabled(!enabled),
+            );
         }
-        cy += 114.0;
+        cy += 152.0;
         if cy + 28.0 < y + h {
             text.draw(
                 p,

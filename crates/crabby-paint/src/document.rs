@@ -750,6 +750,41 @@ impl Layer {
                     obj.raster_origin_x = dest.x + (orx as f32 * f).round() as i32;
                     obj.raster_origin_y = dest.y + (ory as f32 * f).round() as i32;
                 }
+                SelectionTransform::SkewHorizontal(degrees)
+                | SelectionTransform::SkewVertical(degrees) => {
+                    // The object's centre shears with the
+                    // pixels; glyphs stay upright, as with
+                    // flip/rotate (the raster is not sheared,
+                    // honestly — re-edit re-renders upright).
+                    let horizontal =
+                        matches!(transform, SelectionTransform::SkewHorizontal(_));
+                    let t = degrees.to_radians().tan();
+                    let sc = (
+                        clipped.x as f32 + (sw - 1.0) / 2.0,
+                        clipped.y as f32 + (sh - 1.0) / 2.0,
+                    );
+                    let dc = (
+                        dest.x as f32 + (dest.width as f32 - 1.0) / 2.0,
+                        dest.y as f32 + (dest.height as f32 - 1.0) / 2.0,
+                    );
+                    let shear = |px: f32, py: f32| {
+                        let (ox, oy) = (px - sc.0, py - sc.1);
+                        if horizontal {
+                            (dc.0 + ox + t * oy, dc.1 + oy)
+                        } else {
+                            (dc.0 + ox, dc.1 + oy + t * ox)
+                        }
+                    };
+                    let (cx, cy) = shear(obj.x + obj.width / 2.0, obj.y + obj.height / 2.0);
+                    obj.x = cx - obj.width / 2.0;
+                    obj.y = cy - obj.height / 2.0;
+                    let (rcx, rcy) = shear(
+                        obj.raster_origin_x as f32 + (rw as f32 - 1.0) / 2.0,
+                        obj.raster_origin_y as f32 + (rh as f32 - 1.0) / 2.0,
+                    );
+                    obj.raster_origin_x = (rcx - (rw as f32 - 1.0) / 2.0).round() as i32;
+                    obj.raster_origin_y = (rcy - (rh as f32 - 1.0) / 2.0).round() as i32;
+                }
                 SelectionTransform::ScaleTo(_) => {
                     // Non-uniform drag-handle scale: position
                     // and bounds scale per axis; the em size
@@ -891,6 +926,36 @@ fn transform_mask_fragment(
                 .map(|px| ((px >> 24) & 0xff) as f32 / 255.0)
                 .collect();
             (values, coverage, rotated.width, rotated.height)
+        }
+        SelectionTransform::SkewHorizontal(degrees)
+        | SelectionTransform::SkewVertical(degrees) => {
+            // Same packed-grayscale reuse as Rotate, so mask
+            // and pixels share one shear geometry; resampled
+            // alpha is the coverage.
+            let packed = Canvas::from_pixels(
+                w,
+                h,
+                frag.iter()
+                    .map(|&v| 0xff00_0000 | (v as u32) << 16 | (v as u32) << 8 | v as u32)
+                    .collect(),
+            )
+            .expect("mask fragment is w*h");
+            let skewed = packed.skewed(
+                matches!(transform, SelectionTransform::SkewHorizontal(_)),
+                degrees,
+            );
+            debug_assert_eq!((skewed.width, skewed.height), (dest_w, dest_h));
+            let values = skewed
+                .pixels
+                .iter()
+                .map(|px| ((px >> 16) & 0xff) as u8)
+                .collect();
+            let coverage = skewed
+                .pixels
+                .iter()
+                .map(|px| ((px >> 24) & 0xff) as f32 / 255.0)
+                .collect();
+            (values, coverage, skewed.width, skewed.height)
         }
         SelectionTransform::Scale(_) | SelectionTransform::ScaleTo(_) => {
             let mut out = vec![255u8; (dest_w * dest_h) as usize];

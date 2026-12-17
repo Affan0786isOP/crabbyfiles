@@ -210,6 +210,21 @@ pub enum SelectionTransform {
     ScaleTo(crate::document::Selection),
     /// Shift the contents by whole pixels (arrow-key nudge).
     Move(i32, i32),
+    /// Horizontal shear about the selection centre, in
+    /// degrees: rows shift sideways proportionally to their
+    /// distance from the centre row (positive shifts
+    /// lower rows right, upper rows left). Bilinear premultiplied resampling, composited
+    /// over the widened bounding box like free-angle
+    /// rotation. Non-finite angles and |angle| >= 80 degrees
+    /// (tan explodes, fragment would be mostly empty) are
+    /// refused.
+    SkewHorizontal(f32),
+    /// Vertical shear about the selection centre, in
+    /// degrees: columns shift down proportionally to their
+    /// distance from the centre column (positive shifts
+    /// right-hand columns down). Same resampling,
+    /// compositing and refusal rules as `SkewHorizontal`.
+    SkewVertical(f32),
 }
 
 impl SelectionTransform {
@@ -741,6 +756,69 @@ impl Canvas {
         out
     }
 
+    /// Shear by `degrees` about the centre, returning the
+    /// smallest axis-aligned canvas that holds the result.
+    /// Horizontal shear shifts each row sideways by
+    /// tan(degrees) * (row - centre row); vertical shear
+    /// shifts each column down likewise. Inverse mapping
+    /// with bilinear sampling in premultiplied alpha, as in
+    /// `rotated`; samples outside the source are
+    /// transparent. A non-finite or >= 80 degree angle
+    /// returns a 1x1 transparent canvas (callers that must
+    /// refuse check first, as `transform_region` does).
+    pub fn skewed(&self, horizontal: bool, degrees: f32) -> Canvas {
+        if !degrees.is_finite() || degrees.abs() >= 80.0 {
+            return Canvas::new(1, 1, 0);
+        }
+        let t = degrees.to_radians().tan();
+        let (w, h) = (self.width as f32, self.height as f32);
+        let (dw, dh) = if horizontal {
+            (((w + t.abs() * (h - 1.0)) - 1e-4).ceil().max(1.0) as u32, self.height)
+        } else {
+            (self.width, ((h + t.abs() * (w - 1.0)) - 1e-4).ceil().max(1.0) as u32)
+        };
+        let (dw, dh) = (dw.min(MAX_CANVAS_DIM), dh.min(MAX_CANVAS_DIM));
+        let mut out = Canvas::new(dw, dh, 0);
+        let (scx, scy) = ((w - 1.0) / 2.0, (h - 1.0) / 2.0);
+        let (dcx, dcy) = ((dw as f32 - 1.0) / 2.0, (dh as f32 - 1.0) / 2.0);
+        for dy in 0..dh {
+            for dx in 0..dw {
+                let (ox, oy) = (dx as f32 - dcx, dy as f32 - dcy);
+                // Inverse shear: undo the row/column shift.
+                let (sx, sy) = if horizontal {
+                    (scx + ox - t * oy, scy + oy)
+                } else {
+                    (scx + ox, scy + oy - t * ox)
+                };
+                let x0 = sx.floor() as i32;
+                let y0 = sy.floor() as i32;
+                let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                let mut acc = [0f32; 4];
+                for (px, weight) in [
+                    (self.get(x0, y0), (1.0 - fx) * (1.0 - fy)),
+                    (self.get(x0 + 1, y0), fx * (1.0 - fy)),
+                    (self.get(x0, y0 + 1), (1.0 - fx) * fy),
+                    (self.get(x0 + 1, y0 + 1), fx * fy),
+                ] {
+                    let Some(px) = px else { continue };
+                    let a = ((px >> 24) & 0xff) as f32;
+                    acc[0] += a * weight;
+                    for (i, shift) in [16u32, 8, 0].iter().enumerate() {
+                        acc[i + 1] += ((px >> shift) & 0xff) as f32 * a / 255.0 * weight;
+                    }
+                }
+                let a = acc[0].round().clamp(0.0, 255.0) as u32;
+                out.pixels[(dy * dw + dx) as usize] = if a == 0 {
+                    0
+                } else {
+                    let chan = |v: f32| (v * 255.0 / acc[0]).round().clamp(0.0, 255.0) as u32;
+                    (a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3])
+                };
+            }
+        }
+        out
+    }
+
     pub fn invert(&mut self) {
         for px in &mut self.pixels {
             *px = (*px & 0xff00_0000) | (!*px & 0x00ff_ffff);
@@ -1210,6 +1288,18 @@ impl Canvas {
                 }
                 frag = frag.scaled(dest.width, dest.height);
                 dest
+            }
+            SelectionTransform::SkewHorizontal(degrees)
+            | SelectionTransform::SkewVertical(degrees) => {
+                if !degrees.is_finite() || degrees.abs() >= 80.0 {
+                    return None;
+                }
+                frag = frag.skewed(
+                    matches!(transform, SelectionTransform::SkewHorizontal(_)),
+                    degrees,
+                );
+                composite = true;
+                centred(sel, frag.width, frag.height)
             }
             SelectionTransform::Move(dx, dy) => crate::document::Selection {
                 x: sel.x.checked_add(dx)?,
@@ -2198,6 +2288,59 @@ mod tests {
             c.get(dest.x + dest.width as i32 - 3, dest.y + 1),
             Some(WHITE)
         );
+    }
+
+    #[test]
+    fn selection_skew_shears_and_refuses_hostile_angles() {
+        // 45-degree horizontal shear of a 4x4 block widens
+        // the bbox by (h-1)*tan = 3, centre stays; lower
+        // rows shift right, upper rows left.
+        let mut c = Canvas::new(20, 20, WHITE);
+        c.rect_shape(8, 8, 11, 11, 1.0, RED, true);
+        let sel = Selection { x: 8, y: 8, width: 4, height: 4 };
+        let dest = c
+            .transform_region(sel, SelectionTransform::SkewHorizontal(45.0), WHITE)
+            .unwrap();
+        assert_eq!(dest, Selection { x: 7, y: 8, width: 7, height: 4 });
+        assert_eq!(c.get(7, 8), Some(RED), "top row shifted left");
+        assert_eq!(c.get(13, 11), Some(RED), "bottom row shifted right");
+        assert_eq!(c.get(13, 8), Some(WHITE), "top-right corner uncovered");
+        assert_eq!(c.get(7, 11), Some(WHITE), "bottom-left corner uncovered");
+        // Vertical shear is the transpose.
+        let mut c = Canvas::new(20, 20, WHITE);
+        c.rect_shape(8, 8, 11, 11, 1.0, RED, true);
+        let dest = c
+            .transform_region(sel, SelectionTransform::SkewVertical(45.0), WHITE)
+            .unwrap();
+        assert_eq!(dest, Selection { x: 8, y: 7, width: 4, height: 7 });
+        assert_eq!(c.get(8, 7), Some(RED), "left column shifted up");
+        assert_eq!(c.get(11, 13), Some(RED), "right column shifted down");
+        // Zero degrees is identity; hostile angles and a
+        // bbox leaving the canvas refuse without mutating.
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.set(2, 2, RED);
+        let before = c.pixels.clone();
+        assert_eq!(
+            c.transform_region(sel, SelectionTransform::SkewHorizontal(0.0), WHITE),
+            Some(sel)
+        );
+        for bad in [f32::NAN, f32::INFINITY, 80.0, -90.0] {
+            assert_eq!(
+                c.transform_region(sel, SelectionTransform::SkewVertical(bad), WHITE),
+                None,
+                "degrees {bad}"
+            );
+        }
+        assert_eq!(
+            c.transform_region(
+                Selection { x: 0, y: 0, width: 4, height: 4 },
+                SelectionTransform::SkewHorizontal(45.0),
+                WHITE
+            ),
+            None,
+            "bbox would leave the canvas"
+        );
+        assert_eq!(c.pixels, before, "identity + refusals do not mutate");
     }
 
     #[test]
