@@ -87,9 +87,15 @@ cargo run -p crabby-text-editor -- [FILE...]
   definition, Shift+F12 find all references (bottom panel with
   file:line + source preview per row, sorted/de-duplicated,
   Up/Down + Enter or click to jump, Esc closes), Shift+Alt+F
-  format selection/document as one undo step. Only capabilities
-  the server actually offers are used; rename/code actions/
-  semantic tokens are not implemented and not advertised.
+  format selection/document as one undo step. Document sync
+  follows the server's declared kind: incremental servers
+  (`textDocumentSync.change: 2`, static or dynamically
+  registered) get single range edits computed by
+  prefix/suffix diff, full-sync servers get the whole
+  document, and sync-none servers get no change events. Only
+  capabilities the server actually offers are used; rename/
+  code actions/semantic tokens are not implemented and not
+  advertised.
 
 ## Agent API
 
