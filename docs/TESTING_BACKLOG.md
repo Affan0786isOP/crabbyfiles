@@ -409,6 +409,13 @@ app, the testing still owed before the app can be called done.
       hits, focus order, modal containment, live announcements.
 - [ ] Vault master-password GUI entry; SHA-1 TOTP; per-app
       permission enumeration; IPC transport for write scopes.
+- [ ] Security persistence/quarantine hardening (2026-12-17)
+      on real Windows/macOS: `0600`/dir-fsync are unix-only,
+      case-insensitive-filesystem guard behavior and
+      cross-device quarantine/restore copy paths are
+      unit-tested on Linux only. Rename-phase mixed-generation
+      state save remains possible on failure (staged, each file
+      whole, verified on load; no transaction claimed).
 
 ### Recovery (Tejaswi, system-tools bundle)
 
