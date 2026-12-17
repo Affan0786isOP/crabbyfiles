@@ -27,7 +27,7 @@ use crabby_notifications::model::{
     future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
     Notification, Source, Urgency,
 };
-use crabby_notifications::{all_bridges, encode_png_argb};
+use crabby_notifications::{all_bridges, encode_png_argb, Locale};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -61,6 +61,8 @@ struct App {
     scroll: f32,
     test_counter: usize,
     collapsed_groups: std::collections::HashSet<String>,
+    locale: Locale,
+    store_mtime: Option<std::time::SystemTime>,
 }
 
 impl App {
@@ -133,6 +135,8 @@ impl App {
             scroll: 0.0,
             test_counter: 0,
             collapsed_groups: std::collections::HashSet::new(),
+            locale: Locale::En,
+            store_mtime: None,
         }
     }
 
@@ -148,8 +152,11 @@ impl App {
             return;
         }
         if let Some(path) = &self.store_path {
-            if let Err(e) = crabby_notifications::save(&self.center, path) {
-                self.status = format!("Could not save: {e}");
+            match crabby_notifications::save(&self.center, path) {
+                Ok(()) => {
+                    self.store_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                }
+                Err(e) => self.status = format!("Could not save: {e}"),
             }
         }
     }
@@ -158,6 +165,20 @@ impl App {
     fn tick(&mut self) {
         if self.demo {
             return;
+        }
+        // Shared-store merge: --serve-dbus and --post write the
+        // same file; reload when it changes under us.
+        if let Some(path) = &self.store_path {
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            if mtime.is_some() && mtime != self.store_mtime {
+                if self.store_mtime.is_some() {
+                    if let Ok(loaded) = crabby_notifications::load(path) {
+                        self.center = loaded;
+                        self.status = "Reloaded shared notification store.".into();
+                    }
+                }
+                self.store_mtime = mtime;
+            }
         }
         let now = self.now();
         // Weekday + minute-of-day for quiet hours/schedules.
@@ -567,7 +588,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         16.0,
         tabs_y,
-        &TABS,
+        &app.locale.tabs(),
         app.tab,
         &pal,
         app.hover,
@@ -577,7 +598,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let now = app.now();
     let unread = app.center.unread(now);
     if unread > 0 {
-        let label = format!("{unread} unread");
+        let label = format!("{unread} {}", app.locale.t("unread"));
         let cw = text.width(&label, 11.5) + 20.0;
         let r = Rect::new(w - 16.0 - cw, tabs_y + 5.0, cw, 24.0);
         p.rounded_rect(r, 12.0, CRAB);
@@ -595,7 +616,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 42.0;
         let unread_w = if unread > 0 {
-            text.width(&format!("{unread} unread"), 11.5) + 28.0
+            text.width(&format!("{unread} {}", app.locale.t("unread")), 11.5) + 28.0
         } else {
             0.0
         };
@@ -1887,6 +1908,21 @@ struct Args {
     store: Option<PathBuf>,
     focus: Option<FocusMode>,
     dialog: Option<String>,
+    locale: Option<Locale>,
+    post: Option<PostArgs>,
+    summary: bool,
+    dump_a11y: bool,
+}
+
+#[derive(Default)]
+struct PostArgs {
+    app_id: String,
+    app_name: Option<String>,
+    title: String,
+    body: String,
+    urgency: Option<Urgency>,
+    group: Option<String>,
+    category: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1900,6 +1936,10 @@ fn parse_args() -> Result<Args, String> {
         store: None,
         focus: None,
         dialog: None,
+        locale: None,
+        post: None,
+        summary: false,
+        dump_a11y: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1951,6 +1991,45 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("unknown dialog {v:?} (details|clear)")),
                 }
             }
+            "--locale" => {
+                let v = value(&mut it, "--locale")?;
+                a.locale = Some(
+                    Locale::parse(&v)
+                        .ok_or_else(|| format!("unknown locale {v:?} (en|fr|de|es)"))?,
+                );
+            }
+            "--summary" => a.summary = true,
+            "--dump-a11y" => a.dump_a11y = true,
+            "--post" => a.post = Some(PostArgs::default()),
+            "--app-id" => {
+                let v = value(&mut it, "--app-id")?;
+                a.post.get_or_insert_with(PostArgs::default).app_id = v;
+            }
+            "--app-name" => {
+                let v = value(&mut it, "--app-name")?;
+                a.post.get_or_insert_with(PostArgs::default).app_name = Some(v);
+            }
+            "--title" => {
+                let v = value(&mut it, "--title")?;
+                a.post.get_or_insert_with(PostArgs::default).title = v;
+            }
+            "--body" => {
+                let v = value(&mut it, "--body")?;
+                a.post.get_or_insert_with(PostArgs::default).body = v;
+            }
+            "--urgency" => {
+                let v = value(&mut it, "--urgency")?;
+                a.post.get_or_insert_with(PostArgs::default).urgency =
+                    Some(Urgency::parse(&v).ok_or_else(|| format!("unknown urgency {v:?}"))?);
+            }
+            "--group" => {
+                let v = value(&mut it, "--group")?;
+                a.post.get_or_insert_with(PostArgs::default).group = Some(v);
+            }
+            "--category" => {
+                let v = value(&mut it, "--category")?;
+                a.post.get_or_insert_with(PostArgs::default).category = Some(v);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1986,16 +2065,23 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    is emitted when actions are invoked through
                    the server API; this headless mode logs
                    Notify/close/expire events.
+  --post --app-id ID --title T [--app-name N] [--body B]
+                   [--urgency low|normal|critical] [--group K]
+                   Post into the shared store (default path or
+                   --store) and exit; prints id + delivery.
+  --summary        Print store counts (no bodies) and exit
+  --dump-a11y      Print semantic accessibility tree and exit
+  --locale <name>  Chrome locale en|fr|de|es (content untranslated)
   --help           This text
 
-Honest limits: the D-Bus server center is not merged with the
-GUI center yet. Windows toast and macOS bridges are designed
+GUI, --serve-dbus and --post share one store file (last writer
+wins; no lock yet). Windows toast and macOS bridges are designed
 stubs with tested payload conversion; see the Platform tab.
 ";
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus() -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2025,7 +2111,17 @@ fn run_serve_dbus() -> i32 {
             }
         }
     });
-    let mut server = crabby_notifications::NotificationServer::default();
+    let store = store.unwrap_or_else(crabby_notifications::default_store_path);
+    let center = crabby_notifications::load(&store).unwrap_or_default();
+    let mut server = crabby_notifications::NotificationServer::new(center);
+    let save_store = |server: &crabby_notifications::NotificationServer| {
+        if let Some(parent) = store.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = crabby_notifications::save(&server.center, &store) {
+            eprintln!("crabby-notifications: could not save store: {e}");
+        }
+    };
     loop {
         while let Ok(line) = rx.try_recv() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -2056,6 +2152,7 @@ fn run_serve_dbus() -> i32 {
             for line in server.event_log.drain(..) {
                 println!("{line}");
             }
+            save_store(&server);
             // Flush queued signals promptly, not on next bus call.
             for signal in server.drain_signals() {
                 if let Err(e) = conn.send_signal(
@@ -2077,6 +2174,7 @@ fn run_serve_dbus() -> i32 {
             now,
         ) {
             Ok(_) => {
+                save_store(&server);
                 for line in server.event_log.drain(..) {
                     println!("{line}");
                 }
@@ -2090,7 +2188,7 @@ fn run_serve_dbus() -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus() -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
@@ -2109,7 +2207,80 @@ fn main() {
         return;
     }
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus());
+        std::process::exit(run_serve_dbus(args.store.clone()));
+    }
+    let shared_store = args
+        .store
+        .clone()
+        .or_else(|| std::env::var_os("CRABBY_NOTIFICATIONS_STORE").map(PathBuf::from))
+        .unwrap_or_else(crabby_notifications::default_store_path);
+    if let Some(post) = &args.post {
+        if post.app_id.is_empty() || post.title.is_empty() {
+            eprintln!("crabby-notifications: --post needs --app-id and --title");
+            std::process::exit(2);
+        }
+        let mut new = NewNotification::new(
+            &post.app_id,
+            post.app_name.as_deref().unwrap_or(&post.app_id),
+            &post.title,
+            &post.body,
+        );
+        if let Some(u) = post.urgency {
+            new.urgency = u;
+        }
+        if let Some(g) = &post.group {
+            new = new.group(g);
+        }
+        if let Some(c) = &post.category {
+            new = new.category(c);
+        }
+        match crabby_notifications::post_to_store(
+            &shared_store,
+            new,
+            crabby_notifications::now_unix(),
+        ) {
+            Ok(out) => {
+                println!(
+                    "id={} delivery={} replaced={}",
+                    out.id
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "none".into()),
+                    out.delivery.label(),
+                    out.replaced
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.summary {
+        match crabby_notifications::store_summary_line(
+            &shared_store,
+            crabby_notifications::now_unix(),
+        ) {
+            Ok(line) => {
+                println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("crabby-notifications: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.dump_a11y {
+        let center = crabby_notifications::load(&shared_store).unwrap_or_default();
+        for line in crabby_notifications::inbox_lines(
+            &center,
+            crabby_notifications::now_unix(),
+            args.locale.unwrap_or(Locale::En),
+        ) {
+            println!("{line}");
+        }
+        return;
     }
     let kind = args
         .theme
@@ -2132,6 +2303,9 @@ fn main() {
             .or_else(|| std::env::var_os("CRABBY_NOTIFICATIONS_STORE").map(PathBuf::from))
     };
     let mut app = App::new(kind, demo, store, args.focus);
+    if let Some(locale) = args.locale {
+        app.locale = locale;
+    }
     if let Some(tab) = args.tab {
         app.tab = tab;
     }

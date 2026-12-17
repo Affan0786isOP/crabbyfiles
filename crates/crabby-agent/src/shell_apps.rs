@@ -905,6 +905,7 @@ impl NotificationsApp {
                 can_invoke_actions: true,
                 can_manage_focus: true,
                 can_manage_permissions: true,
+                can_post: true,
                 require_confirmation: true,
             },
         ))
@@ -941,7 +942,18 @@ impl SemanticApp for NotificationsApp {
             .iter()
             .map(|a| {
                 let (mutates, input) = match a.name {
-                    "list" | "summary" | "history" => (false, schema(&[])),
+                    "list" | "summary" | "history" | "health" => (false, schema(&[])),
+                    "post" => (
+                        true,
+                        schema(&[
+                            ("app_id", "string", true),
+                            ("app_name", "string", false),
+                            ("title", "string", true),
+                            ("body", "string", false),
+                            ("urgency", "string", false),
+                            ("group", "string", false),
+                        ]),
+                    ),
                     "dismiss" => (true, schema(&[("id", "integer", true)])),
                     "snooze" => (
                         true,
@@ -1025,6 +1037,45 @@ impl SemanticApp for NotificationsApp {
                     ("history", Json::Num(s.history as f64)),
                     ("focus", Json::s(s.focus.label())),
                 ]))
+            }
+            "health" => {
+                let line = self.api.health(now).map_err(err)?;
+                read(Json::obj(vec![("health", Json::s(line))]))
+            }
+            "post" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let mut new = crabby_notifications::model::NewNotification::new(
+                    &app_id,
+                    opt_str(args, "app_name").unwrap_or(&app_id),
+                    arg_str(args, "title")?,
+                    opt_str(args, "body").unwrap_or(""),
+                );
+                if let Some(u) = opt_str(args, "urgency") {
+                    new.urgency =
+                        crabby_notifications::model::Urgency::parse(u).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!("unknown urgency {u:?} (low|normal|critical)"),
+                            }
+                        })?;
+                }
+                if let Some(g) = opt_str(args, "group") {
+                    new = new.group(g);
+                }
+                let outcome = self.api.post(new, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        (
+                            "id",
+                            outcome
+                                .id
+                                .map(|v| Json::Num(v as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("delivery", Json::s(outcome.delivery.label())),
+                        ("replaced", Json::Bool(outcome.replaced)),
+                    ]),
+                    "dismiss the posted id to undo",
+                )
             }
             "history" => {
                 let n = self.api.history(now).map_err(err)?.len();
@@ -4104,6 +4155,9 @@ impl SemanticApp for RecoveryApp {
             desc("recovery", "list", "Providers, restore points, boot and reset options", false, false, schema(&[])),
             desc("recovery", "get", "Get one recovery object by id (provider:/boot:/reset:/backup:/point)", false, false, schema(&[("id", "string", true)])),
             desc("recovery", "plan_create", "Plan restore-point creation (plan only; execution is disabled, admin ack/typed phrase never taken from agent args)", true, true, schema(&[("provider_id", "string", true), ("label", "string", false)])),
+            desc("recovery", "health", "Readiness score, reasons and evidence-based recommendations", false, false, schema(&[])),
+            desc("recovery", "export", "Inventory export as CSV (providers, points, backups)", false, false, schema(&[])),
+            desc("recovery", "plan_retention", "Plan restore-point retention thinning (plan only; pruning disabled)", true, true, schema(&[("keep_last", "number", false)])),
             desc("recovery", "plan_drive", "Plan a recovery drive (plan only; writing is disabled)", true, true, schema(&[("label", "string", false)])),
         ]
     }
@@ -4119,6 +4173,13 @@ impl SemanticApp for RecoveryApp {
             "summary" => read(self.dispatch("recovery.summary", "", "")?),
             "list" => read(self.dispatch("recovery.list", "", "")?),
             "get" => read(self.dispatch("recovery.get", arg_str(args, "id")?, "")?),
+            "health" => read(self.dispatch("recovery.health", "", "")?),
+            "export" => read(self.dispatch("recovery.export", "", "")?),
+            "plan_retention" => {
+                let keep = args.get("keep_last").and_then(|v| v.as_f64()).map(|n| (n as i64).to_string()).unwrap_or_default();
+                let result = self.dispatch("recovery.plan_retention", "", &keep)?;
+                mutated(result, "plan only; nothing pruned, nothing to undo")
+            }
             "plan_create" => {
                 let result = self.dispatch(
                     "recovery.plan_create",
