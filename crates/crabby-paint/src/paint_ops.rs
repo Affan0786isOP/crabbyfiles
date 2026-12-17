@@ -19,8 +19,12 @@
 //!
 //! Honest limits: no tilt/rotation dynamics, no textured tips, and
 //! pressure is only as real as the platform layer reports it.
+//! Non-finite inputs (NaN pressure/coordinates/parameters) are
+//! sanitised or skipped rather than poisoning the canvas, and a
+//! single dynamic stroke lays at most [`MAX_STROKE_STAMPS`]
+//! stamps, so hostile point lists cannot hang the app.
 
-use crate::canvas::{blend_over, lerp_color, Canvas};
+use crate::canvas::{blend_over, clamp_or, clip_segment, lerp_color, Canvas};
 use crate::document::Selection;
 
 /// One sampled pointer point along a stroke.
@@ -47,8 +51,12 @@ impl StrokePoint {
         Self {
             x,
             y,
-            pressure: pressure.clamp(0.0, 1.0),
-            dt_ms: dt_ms.max(0.0),
+            pressure: clamp_or(pressure, 0.0, 1.0, 0.0),
+            dt_ms: if dt_ms.is_finite() {
+                dt_ms.max(0.0)
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -96,17 +104,20 @@ impl Default for BrushDynamics {
 
 impl BrushDynamics {
     pub fn clamped(self) -> Self {
+        // NaN fields fall back to the plain-brush defaults
+        // instead of propagating into radius/alpha.
+        let d = BrushDynamics::default();
         Self {
-            radius: self.radius.clamp(0.5, 256.0),
-            hardness: self.hardness.clamp(0.0, 1.0),
-            opacity: self.opacity.clamp(0.0, 1.0),
-            spacing: self.spacing.clamp(0.05, 1.0),
-            pressure_size: self.pressure_size.clamp(0.0, 1.0),
-            pressure_opacity: self.pressure_opacity.clamp(0.0, 1.0),
-            velocity_thinning: self.velocity_thinning.clamp(0.0, 1.0),
-            taper_in: self.taper_in.clamp(0.0, 0.5),
-            taper_out: self.taper_out.clamp(0.0, 0.5),
-            min_factor: self.min_factor.clamp(0.0, 1.0),
+            radius: clamp_or(self.radius, 0.5, 256.0, d.radius),
+            hardness: clamp_or(self.hardness, 0.0, 1.0, d.hardness),
+            opacity: clamp_or(self.opacity, 0.0, 1.0, d.opacity),
+            spacing: clamp_or(self.spacing, 0.05, 1.0, d.spacing),
+            pressure_size: clamp_or(self.pressure_size, 0.0, 1.0, d.pressure_size),
+            pressure_opacity: clamp_or(self.pressure_opacity, 0.0, 1.0, d.pressure_opacity),
+            velocity_thinning: clamp_or(self.velocity_thinning, 0.0, 1.0, d.velocity_thinning),
+            taper_in: clamp_or(self.taper_in, 0.0, 0.5, d.taper_in),
+            taper_out: clamp_or(self.taper_out, 0.0, 0.5, d.taper_out),
+            min_factor: clamp_or(self.min_factor, 0.0, 1.0, d.min_factor),
         }
     }
 
@@ -115,11 +126,12 @@ impl BrushDynamics {
     /// 0..=1 position along the whole stroke (for taper).
     pub fn factors(&self, pressure: f32, speed_px_per_ms: f32, arc_frac: f32) -> (f32, f32) {
         let d = self.clamped();
-        let p = pressure.clamp(0.0, 1.0);
+        let p = clamp_or(pressure, 0.0, 1.0, 0.0);
+        let arc_frac = clamp_or(arc_frac, 0.0, 1.0, 0.5);
         let size_p = 1.0 - d.pressure_size + d.pressure_size * p;
         let alpha_p = 1.0 - d.pressure_opacity + d.pressure_opacity * p;
         // Velocity: 0 px/ms = full, >= 4 px/ms = maximally thinned.
-        let v = (speed_px_per_ms.max(0.0) / 4.0).clamp(0.0, 1.0);
+        let v = (clamp_or(speed_px_per_ms, 0.0, f32::MAX, 0.0) / 4.0).clamp(0.0, 1.0);
         let size_v = 1.0 - d.velocity_thinning * 0.75 * v;
         // Taper envelopes (smoothstep-ish linear ramps).
         let mut taper = 1.0f32;
@@ -150,12 +162,19 @@ pub struct Stabilizer {
 impl Stabilizer {
     pub fn new(smoothing: f32) -> Self {
         Self {
-            smoothing: smoothing.clamp(0.0, 0.95),
+            smoothing: clamp_or(smoothing, 0.0, 0.95, 0.0),
             current: None,
         }
     }
     pub fn push(&mut self, x: f32, y: f32) -> (f32, f32) {
-        let k = 1.0 - self.smoothing;
+        if !x.is_finite() || !y.is_finite() {
+            // Never let a non-finite sample poison the state:
+            // report the last good point (or the sample itself
+            // when there is none, so callers can skip it).
+            return self.current.unwrap_or((x, y));
+        }
+        // `smoothing` is a public field; re-clamp on use.
+        let k = 1.0 - clamp_or(self.smoothing, 0.0, 0.95, 0.0);
         let out = match self.current {
             None => (x, y),
             Some((cx, cy)) => (cx + (x - cx) * k, cy + (y - cy) * k),
@@ -165,6 +184,10 @@ impl Stabilizer {
     }
     /// Remaining points to reach (x, y) exactly, for pen-up flush.
     pub fn finish(&mut self, x: f32, y: f32) -> Vec<(f32, f32)> {
+        if !x.is_finite() || !y.is_finite() {
+            self.current = None;
+            return Vec::new();
+        }
         let mut pts = Vec::new();
         for _ in 0..64 {
             let (cx, cy) = self.push(x, y);
@@ -181,73 +204,148 @@ impl Stabilizer {
     }
 }
 
+/// Most stamps one dynamic stroke will lay. A full diagonal
+/// of the largest canvas at minimum spacing needs ~23k, so
+/// this only bites on hostile/runaway point lists.
+pub const MAX_STROKE_STAMPS: usize = 262_144;
+
 /// Draw a dynamic stroke through `points`, interpolating stamps at
-/// the configured spacing. Returns the number of stamps laid.
-/// A single point is a dot (taper does not erase a deliberate dot:
-/// arc fraction is treated as mid-stroke).
+/// the configured spacing. Returns the number of stamps actually
+/// laid (zero-alpha taper stamps are not counted). A single point
+/// is a dot (taper does not erase a deliberate dot: arc fraction
+/// is treated as mid-stroke).
+///
+/// Segments with non-finite endpoints are skipped, and each
+/// segment is clipped to the canvas grown by the brush radius
+/// before interpolating, so a stroke that starts far off-canvas
+/// still paints its visible part promptly instead of stepping
+/// through empty space. The endpoint stamp is not duplicated
+/// when interpolation already landed on it (which used to
+/// double-darken translucent stroke ends).
 pub fn stroke_dynamic(
     canvas: &mut Canvas,
     points: &[StrokePoint],
     color: u32,
     dynamics: BrushDynamics,
 ) -> usize {
-    if points.is_empty() || dynamics.opacity <= 0.0 {
+    let d = dynamics.clamped();
+    if points.is_empty() || d.opacity <= 0.0 {
         return 0;
     }
-    let d = dynamics.clamped();
-    // Cumulative arc length for taper fractions.
+    // Cumulative arc length for taper fractions. Non-finite
+    // segments contribute no length and are skipped below.
+    // Arc lengths in f64: at 1e9 coordinates an f32 arc
+    // cannot even represent one spacing step, so the stamp
+    // grid would stop advancing.
     let mut seg_len = Vec::with_capacity(points.len());
-    let mut total = 0.0f32;
+    let mut total = 0.0f64;
     for w in points.windows(2) {
-        let l = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt();
+        let l = ((w[1].x as f64 - w[0].x as f64).powi(2) + (w[1].y as f64 - w[0].y as f64).powi(2))
+            .sqrt();
+        let l = if l.is_finite() { l } else { 0.0 };
         seg_len.push(l);
         total += l;
     }
-    let stamp_at = |canvas: &mut Canvas, x: f32, y: f32, pressure: f32, speed: f32, arc: f32| {
-        let frac = if total > 0.0 { arc / total } else { 0.5 };
+    let mut stamps = 0usize;
+    // Returns whether a stamp was laid; the caller counts.
+    let stamp_at = |canvas: &mut Canvas,
+                    x: f32,
+                    y: f32,
+                    pressure: f32,
+                    speed: f32,
+                    arc: f64,
+                    stamps_so_far: usize|
+     -> bool {
+        if stamps_so_far >= MAX_STROKE_STAMPS {
+            return false;
+        }
+        let frac = if total > 0.0 {
+            (arc / total) as f32
+        } else {
+            0.5
+        };
         let (radius, alpha) = d.factors(pressure, speed, frac);
         if alpha <= 0.003 {
-            return;
+            return false;
         }
         let base_a = ((color >> 24) & 0xff) as f32;
         let a = (base_a * alpha).round() as u32;
         if a == 0 {
-            return;
+            return false;
         }
         canvas.stamp(x, y, radius, (color & 0x00ff_ffff) | (a << 24), d.hardness);
+        true
     };
-    let mut stamps = 0usize;
-    let first = points[0];
-    stamp_at(canvas, first.x, first.y, first.pressure, 0.0, 0.0);
-    stamps += 1;
-    let mut arc = 0.0f32;
-    let mut carry = 0.0f32; // distance since last stamp
+    let step = (d.radius * d.spacing).max(0.5) as f64;
+    let margin = d.radius + 1.0;
+    let mut arc = 0.0f64;
+    // Arc distance of the next interpolated stamp; the first
+    // stamp sits at arc 0 (or is skipped by taper/clipping).
+    let mut next = 0.0f64;
+    let mut last_stamped_arc = f64::NEG_INFINITY;
     for (i, w) in points.windows(2).enumerate() {
         let (a, b) = (w[0], w[1]);
         let len = seg_len[i];
         if len <= 0.0 {
             continue;
         }
-        let speed = if b.dt_ms > 0.0 { len / b.dt_ms } else { 0.0 };
-        let step = (d.radius * d.spacing).max(0.5);
-        let mut travelled = step - carry;
-        while travelled <= len {
-            let t = travelled / len;
-            let x = a.x + (b.x - a.x) * t;
-            let y = a.y + (b.y - a.y) * t;
-            let pressure = a.pressure + (b.pressure - a.pressure) * t;
-            stamp_at(canvas, x, y, pressure, speed, arc + travelled);
-            stamps += 1;
-            travelled += step;
+        let speed = if b.dt_ms.is_finite() && b.dt_ms > 0.0 {
+            (len / b.dt_ms as f64) as f32
+        } else {
+            0.0
+        };
+        if let Some((t0, t1)) = clip_segment(
+            a.x,
+            a.y,
+            b.x,
+            b.y,
+            -margin,
+            -margin,
+            canvas.width as f32 + margin,
+            canvas.height as f32 + margin,
+        ) {
+            // Jump the stamp grid to the visible part of the
+            // segment, keeping the spacing phase.
+            let visible_start = arc + t0 * len;
+            if next < visible_start {
+                next = (visible_start / step).ceil() * step;
+            }
+            let visible_end = arc + t1 * len;
+            while next <= visible_end && stamps < MAX_STROKE_STAMPS {
+                let t = (next - arc) / len;
+                let x = (a.x as f64 + (b.x as f64 - a.x as f64) * t) as f32;
+                let y = (a.y as f64 + (b.y as f64 - a.y as f64) * t) as f32;
+                let pa = clamp_or(a.pressure, 0.0, 1.0, 0.0);
+                let pb = clamp_or(b.pressure, 0.0, 1.0, 0.0);
+                if stamp_at(canvas, x, y, pa + (pb - pa) * t as f32, speed, next, stamps) {
+                    stamps += 1;
+                    last_stamped_arc = next;
+                }
+                next += step;
+            }
         }
-        carry = len - (travelled - step);
         arc += len;
+        if stamps >= MAX_STROKE_STAMPS {
+            return stamps;
+        }
     }
-    // Always land a final stamp at the exact end point.
-    if points.len() > 1 {
+    // Land a final stamp at the exact end point, unless the
+    // grid already put one there (or taper erased it).
+    if points.len() == 1 || total <= 0.0 {
+        // A dot: one point, or several coincident points.
+        let p = points[0];
+        if p.x.is_finite() && p.y.is_finite() {
+            if stamp_at(canvas, p.x, p.y, p.pressure, 0.0, 0.0, stamps) {
+                stamps += 1;
+            }
+        }
+    } else if (total - last_stamped_arc).abs() > 1e-4 {
         let last = points[points.len() - 1];
-        stamp_at(canvas, last.x, last.y, last.pressure, 0.0, total);
-        stamps += 1;
+        if last.x.is_finite() && last.y.is_finite() {
+            if stamp_at(canvas, last.x, last.y, last.pressure, 0.0, total, stamps) {
+                stamps += 1;
+            }
+        }
     }
     stamps
 }
@@ -261,15 +359,23 @@ pub enum GradientKind {
     Radial,
 }
 
-/// Sample a multi-stop gradient at `t` (0..=1). Stops are
-/// `(position, argb)`; they are sorted, clamped, and the ends extend
-/// flat. Empty stops = transparent black.
-pub fn gradient_color(stops: &[(f32, u32)], t: f32) -> u32 {
-    if stops.is_empty() {
+/// Stops sorted by clamped position, with non-finite
+/// positions dropped. Sorted once per fill: sampling used to
+/// re-sort (and allocate) for every pixel.
+fn sorted_stops(stops: &[(f32, u32)]) -> Vec<(f32, u32)> {
+    let mut sorted: Vec<(f32, u32)> = stops
+        .iter()
+        .filter(|(p, _)| p.is_finite())
+        .map(|(p, c)| (p.clamp(0.0, 1.0), *c))
+        .collect();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    sorted
+}
+
+fn sample_sorted(sorted: &[(f32, u32)], t: f32) -> u32 {
+    if sorted.is_empty() || !t.is_finite() {
         return 0;
     }
-    let mut sorted: Vec<(f32, u32)> = stops.iter().map(|(p, c)| (p.clamp(0.0, 1.0), *c)).collect();
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let t = t.clamp(0.0, 1.0);
     if t <= sorted[0].0 {
         return sorted[0].1;
@@ -277,23 +383,39 @@ pub fn gradient_color(stops: &[(f32, u32)], t: f32) -> u32 {
     if t >= sorted[sorted.len() - 1].0 {
         return sorted[sorted.len() - 1].1;
     }
-    for w in sorted.windows(2) {
-        if t >= w[0].0 && t <= w[1].0 {
-            let span = (w[1].0 - w[0].0).max(1e-6);
-            return lerp_color(w[0].1, w[1].1, (t - w[0].0) / span);
-        }
-    }
-    sorted[sorted.len() - 1].1
+    // Binary search for the segment containing t.
+    let idx = sorted.partition_point(|(p, _)| *p <= t);
+    let (p1, c1) = sorted[idx];
+    let (p0, c0) = sorted[idx - 1];
+    let span = (p1 - p0).max(1e-6);
+    lerp_color(c0, c1, (t - p0) / span)
+}
+
+/// Sample a multi-stop gradient at `t` (0..=1). Stops are
+/// `(position, argb)`; they are sorted, clamped, and the ends extend
+/// flat. Empty stops (or a non-finite `t`) = transparent black.
+pub fn gradient_color(stops: &[(f32, u32)], t: f32) -> u32 {
+    sample_sorted(&sorted_stops(stops), t)
 }
 
 /// Fill the canvas (or a selection within it) with a gradient,
 /// alpha-blended over existing pixels. Returns pixels written.
+/// A non-finite linear angle fills nothing.
 pub fn gradient_fill(
     canvas: &mut Canvas,
     selection: Option<Selection>,
     stops: &[(f32, u32)],
     kind: GradientKind,
 ) -> usize {
+    if let GradientKind::Linear { angle_deg } = kind {
+        if !angle_deg.is_finite() {
+            return 0;
+        }
+    }
+    let sorted = sorted_stops(stops);
+    if sorted.is_empty() {
+        return 0;
+    }
     let region = match selection {
         Some(sel) => match sel.clipped(canvas.width, canvas.height) {
             Some(r) => r,
@@ -325,7 +447,7 @@ pub fn gradient_fill(
                     (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / max_r).clamp(0.0, 1.0)
                 }
             };
-            let color = gradient_color(stops, t);
+            let color = sample_sorted(&sorted, t);
             if (color >> 24) & 0xff > 0 {
                 let i = (y as u32 * canvas.width + x as u32) as usize;
                 canvas.pixels[i] = blend_over(canvas.pixels[i], color);
@@ -474,5 +596,117 @@ mod tests {
         );
         assert_eq!(c3.get(5, 10), Some(BLACK));
         assert_eq!(c3.get(15, 10), Some(WHITE));
+    }
+    #[test]
+    fn dynamic_stroke_clips_counts_and_caps() {
+        // Entering from far off-canvas paints the visible part
+        // with a bounded stamp count.
+        let mut c = Canvas::new(40, 20, WHITE);
+        let pts = [StrokePoint::new(-1.0e9, 10.0), StrokePoint::new(20.0, 10.0)];
+        let stamps = stroke_dynamic(&mut c, &pts, BLACK, BrushDynamics::default());
+        assert!(stamps > 0 && stamps < 1000, "stamps {stamps}");
+        assert_eq!(c.get(10, 10), Some(BLACK));
+        // Non-finite points/parameters paint nothing and the
+        // count only includes stamps actually laid.
+        let mut c = Canvas::new(20, 20, WHITE);
+        assert_eq!(
+            stroke_dynamic(
+                &mut c,
+                &[StrokePoint::new(f32::NAN, 10.0)],
+                BLACK,
+                BrushDynamics::default()
+            ),
+            0
+        );
+        assert!(c.pixels.iter().all(|p| *p == WHITE));
+        let nan_dyn = BrushDynamics {
+            radius: f32::NAN,
+            opacity: f32::NAN,
+            ..Default::default()
+        };
+        let (r, a) = nan_dyn.factors(f32::NAN, f32::NAN, f32::NAN);
+        assert!(r.is_finite() && a.is_finite());
+        // Coincident points still make a dot.
+        let mut c = Canvas::new(20, 20, WHITE);
+        assert_eq!(
+            stroke_dynamic(
+                &mut c,
+                &[StrokePoint::new(10.0, 10.0), StrokePoint::new(10.0, 10.0)],
+                BLACK,
+                BrushDynamics::default()
+            ),
+            1
+        );
+        assert_eq!(c.get(10, 10), Some(BLACK));
+        // Endpoint is not double-stamped: a translucent stroke
+        // whose grid lands exactly on the end has the same end
+        // alpha as a single stamp there.
+        let d = BrushDynamics {
+            radius: 4.0,
+            spacing: 1.0, // step = radius; length 20 lands on grid,
+            // and the previous stamp cannot reach the end pixel
+            ..Default::default()
+        };
+        let mut c = Canvas::new(40, 20, WHITE);
+        stroke_dynamic(
+            &mut c,
+            &[StrokePoint::new(5.0, 10.0), StrokePoint::new(25.0, 10.0)],
+            0x8000_0000,
+            d,
+        );
+        let mut single = Canvas::new(40, 20, WHITE);
+        single.stamp(25.0, 10.0, 4.0, 0x8000_0000, d.hardness);
+        assert_eq!(c.get(25, 10), single.get(25, 10));
+        // Runaway point list is capped.
+        let mut c = Canvas::new(64, 64, WHITE);
+        let pts: Vec<StrokePoint> = (0..5000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    StrokePoint::new(2.0, 32.0)
+                } else {
+                    StrokePoint::new(62.0, 32.0)
+                }
+            })
+            .collect();
+        let stamps = stroke_dynamic(
+            &mut c,
+            &pts,
+            BLACK,
+            BrushDynamics {
+                radius: 0.5,
+                spacing: 0.05,
+                ..Default::default()
+            },
+        );
+        assert!(stamps <= MAX_STROKE_STAMPS, "stamps {stamps}");
+    }
+
+    #[test]
+    fn stabilizer_and_gradient_sanitise_non_finite() {
+        let mut s = Stabilizer::new(f32::NAN);
+        assert_eq!(s.push(3.0, 4.0), (3.0, 4.0));
+        assert_eq!(s.push(f32::NAN, 0.0), (3.0, 4.0), "state not poisoned");
+        assert_eq!(s.push(9.0, 1.0), (9.0, 1.0));
+        assert!(s.finish(f32::INFINITY, 0.0).is_empty());
+        // Gradient: NaN angle / NaN stops / NaN t paint nothing.
+        let mut c = Canvas::new(10, 10, WHITE);
+        assert_eq!(
+            gradient_fill(
+                &mut c,
+                None,
+                &[(0.0, BLACK), (1.0, WHITE)],
+                GradientKind::Linear {
+                    angle_deg: f32::NAN
+                }
+            ),
+            0
+        );
+        assert!(c.pixels.iter().all(|p| *p == WHITE));
+        assert_eq!(gradient_color(&[(f32::NAN, BLACK)], 0.5), 0);
+        assert_eq!(gradient_color(&[(0.0, BLACK), (1.0, WHITE)], f32::NAN), 0);
+        // Duplicate-position stops form a hard edge.
+        let stops = [(0.0, BLACK), (0.5, BLACK), (0.5, WHITE), (1.0, WHITE)];
+        assert_eq!(gradient_color(&stops, 0.49), BLACK);
+        assert_eq!(gradient_color(&stops, 0.51), WHITE);
     }
 }
