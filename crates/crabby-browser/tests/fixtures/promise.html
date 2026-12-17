@@ -1,0 +1,97 @@
+<!doctype html>
+<html>
+<head>
+<title>Crabby Promise Combinators Demo</title>
+<style>
+  body { background: #f3efe4; color: #223; font-family: Arial, sans-serif; }
+  .card { background: #ffffff; border: 1px solid #d8d2c4; padding: 20px 24px; max-width: 680px; margin: 14px auto; }
+  .card h1 { color: navy; font-size: 27px; margin: 4px 0 8px 0; }
+  .card h2 { color: #b34a12; font-size: 17px; margin: 14px 0 6px 0; }
+  #status { background: rgb(255, 243, 214); padding: 10px 12px; }
+  .row { padding: 5px 0; border-bottom: 1px solid #eee5d2; }
+  .note { color: #5a6472; font-size: 13px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #141a24; color: #e8e4d8; }
+    .card { background: #1e2735; border-color: #33415a; }
+    .card h1 { color: #9db8e8; }
+    .card h2 { color: #f08a4b; }
+    #status { background: #2c2a1e; }
+    .row { border-bottom-color: #2c3850; }
+    .note { color: #9aa7ba; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="headline">Promise demo has not run yet</h1>
+  <p id="status">Waiting for the script below to run in the Crabby JS subset.</p>
+  <h2>What ran on this page</h2>
+  <div id="rows"></div>
+  <p class="note">Offline fixture: every row is produced by page script.
+  Pending promises settle from timers during the load drain, so
+  combinators, adoption, finally and queueMicrotask ordering are
+  exercised exactly as a real page would observe them.</p>
+</div>
+<script>
+  function row(label, detail) {
+    const div = document.createElement("div");
+    div.className = "row";
+    div.textContent = label + " -- " + detail;
+    document.getElementById("rows").appendChild(div);
+  }
+  function later(value) {
+    return new Promise(resolve => setTimeout(() => resolve(value), 1));
+  }
+  async function main() {
+    const thenable = { then(resolve) { resolve("thenable"); } };
+    const all = await Promise.all([later("tide"), Promise.resolve("pool"), 42, thenable]);
+    row("Promise.all", all.join(", ") + " (input order kept)");
+
+    row("Promise.race", await Promise.race([later("slow"), Promise.resolve("fast")]) + " wins");
+
+    row("Promise.any", await Promise.any([Promise.reject("no"), later("rescued")]));
+    try {
+      await Promise.any([Promise.reject("a"), later(Promise.reject("b"))]);
+    } catch (e) {
+      row("Promise.any all rejected", e.name + ": " + e.errors.join(","));
+    }
+
+    const settled = await Promise.allSettled([later("ok"), Promise.reject("bad")]);
+    row("Promise.allSettled",
+        settled.map(s => s.status + "=" + (s.value || s.reason)).join(", "));
+
+    let finallyArgs = "not called";
+    const kept = await later("kept").finally(function () {
+      finallyArgs = arguments.length + " args";
+      return later("ignored");
+    });
+    let reason = "";
+    try {
+      await Promise.reject("original reason").finally(() => later("also ignored"));
+    } catch (e) { reason = e; }
+    row("finally", kept + ", " + reason + ", callback got " + finallyArgs);
+
+    const adopted = await Promise.resolve(1).then(() => later("adopted"));
+    const { promise, resolve } = Promise.withResolvers();
+    setTimeout(() => resolve("withResolvers"), 1);
+    row("adoption", adopted + " + " + (await promise));
+
+    const order = [];
+    queueMicrotask(() => order.push("microtask"));
+    Promise.resolve().then(() => order.push("then"));
+    order.push("sync");
+    await later(null);
+    order.push("after timer");
+    row("queueMicrotask order", order.join(", "));
+
+    document.getElementById("headline").textContent =
+      "Promise combinators are real";
+    document.getElementById("status").textContent =
+      "all/race/any/allSettled over pending promises, thenable " +
+      "assimilation, finally semantics and queueMicrotask all " +
+      "settled during the load drain.";
+  }
+  main();
+</script>
+</body>
+</html>

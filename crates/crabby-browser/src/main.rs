@@ -645,6 +645,8 @@ const CONTAIN_DEMO_HTML: &str = include_str!("../tests/fixtures/contain.html");
 const CONTAIN_DEMO_URL: &str = "https://example.com/contain.html";
 const FETCH_DEMO_HTML: &str = include_str!("../tests/fixtures/fetch.html");
 const FETCH_DEMO_URL: &str = "https://example.com/fetch.html";
+const PROMISE_DEMO_HTML: &str = include_str!("../tests/fixtures/promise.html");
+const PROMISE_DEMO_URL: &str = "https://example.com/promise.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -1081,6 +1083,12 @@ impl App {
     /// rows only exist after the async script settles.
     fn load_fetch_demo_page(&mut self) {
         self.load_fixture_page(FETCH_DEMO_HTML, FETCH_DEMO_URL);
+    }
+
+    /// Promise combinators fixture (--page promise): rows only
+    /// exist after the async script settles.
+    fn load_promise_demo_page(&mut self) {
+        self.load_fixture_page(PROMISE_DEMO_HTML, PROMISE_DEMO_URL);
     }
 
     fn apply_media_env(&self, doc: &mut Document) {
@@ -5812,7 +5820,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|radius|contain|fetch|promise|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5880,6 +5888,7 @@ fn apply_page(app: &mut App, page: &str) {
         "radius" => app.load_radius_demo_page(),
         "contain" => app.load_contain_demo_page(),
         "fetch" => app.load_fetch_demo_page(),
+        "promise" => app.load_promise_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

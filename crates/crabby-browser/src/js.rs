@@ -12,7 +12,9 @@
 //! `FormData` bodies, redirect modes; `Response` with
 //! status/statusText/headers/text/json/clone, non-2xx
 //! resolves) plus `Headers`/`FormData`/`URLSearchParams`,
-//! returning a minimal `Promise`, timers drained after load, and
+//! returning a `Promise` (adoption/thenable assimilation,
+//! `then`/`catch`/`finally`, `all`/`race`/`any`/`allSettled`/
+//! `withResolvers`, `queueMicrotask`), timers drained after load, and
 //! DOM hooks (`getElementById`, `querySelector(All)`,
 //! `textContent`/`innerHTML`, attributes, `classList`, `style`,
 //! `createElement`/`appendChild`, `document.title`/`write`,
@@ -50,7 +52,7 @@
 //! by a step budget and call-depth cap so a hostile or broken
 //! page cannot hang the browser.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -269,6 +271,7 @@ impl Value {
             (Value::RegExp(a), Value::RegExp(b)) => Rc::ptr_eq(a, b),
             (Value::Class(a), Value::Class(b)) => Rc::ptr_eq(a, b),
             (Value::Native(a), Value::Native(b)) => Rc::ptr_eq(a, b),
+            (Value::Promise(a), Value::Promise(b)) => Rc::ptr_eq(a, b),
             (Value::Element(a), Value::Element(b)) => a == b,
             (Value::Detached(a), Value::Detached(b)) => a == b,
             (Value::Document, Value::Document) | (Value::Window, Value::Window) => true,
@@ -2681,10 +2684,19 @@ pub fn parse_script(source: &str) -> Result<Vec<Stmt>, String> {
 
 // ------------------------------------------------------------------ interp
 
-struct Microtask {
-    callback: Option<Value>,
-    arg: Result<Value, Value>,
-    target: Rc<RefCell<PromiseState>>,
+enum Microtask {
+    /// A `then` reaction: run `callback` (or pass the settlement
+    /// through when `None`) and resolve `target` with the result,
+    /// adopting it if it is a promise/thenable.
+    Then {
+        callback: Option<Value>,
+        arg: Result<Value, Value>,
+        target: Rc<RefCell<PromiseState>>,
+    },
+    /// A bare job (`queueMicrotask`, thenable assimilation):
+    /// called with no arguments; a throw is an uncaught error,
+    /// reported by the drain, and does not stop the queue.
+    Job(Value),
 }
 
 pub struct Interp<'d> {
@@ -2787,7 +2799,9 @@ impl<'d> Interp<'d> {
             while !self.microtasks.is_empty() {
                 progressed = true;
                 let task = self.microtasks.remove(0);
-                self.run_microtask(task);
+                if let Some(error) = self.run_microtask(task) {
+                    errors.push(error);
+                }
             }
             if !self.timers.is_empty() {
                 progressed = true;
@@ -2812,7 +2826,9 @@ impl<'d> Interp<'d> {
         while !self.microtasks.is_empty() {
             progressed = true;
             let task = self.microtasks.remove(0);
-            self.run_microtask(task);
+            if let Some(error) = self.run_microtask(task) {
+                errors.push(error);
+            }
         }
         if !self.timers.is_empty() {
             progressed = true;
@@ -2835,8 +2851,10 @@ impl<'d> Interp<'d> {
     /// error -- the tree-walker has no suspended continuation to
     /// resume later.
     fn await_value(&mut self, value: Value) -> JsResult<Value> {
-        let Value::Promise(state) = value else {
-            return Ok(value);
+        // `await` assimilates thenables exactly like
+        // `Promise.resolve` does; plain values settle at once.
+        let Value::Promise(state) = promise_resolve_value(self, value) else {
+            unreachable!("promise_resolve_value always returns a promise")
         };
         for _ in 0..1000 {
             if let Some(settled) = state.borrow().settled.clone() {
@@ -2858,18 +2876,39 @@ impl<'d> Interp<'d> {
         }
     }
 
-    fn run_microtask(&mut self, task: Microtask) {
-        let result = match (&task.callback, &task.arg) {
-            (Some(cb), Ok(value)) | (Some(cb), Err(value)) => {
-                match self.call_value(cb, Value::Undefined, std::slice::from_ref(value)) {
-                    Ok(returned) => Ok(returned),
-                    Err(Flow::Throw(thrown)) => Err(thrown),
-                    Err(_) => Ok(Value::Undefined),
+    fn run_microtask(&mut self, task: Microtask) -> Option<String> {
+        match task {
+            Microtask::Job(callback) => match self.call_value(&callback, Value::Undefined, &[]) {
+                Ok(_) => None,
+                Err(Flow::Throw(thrown)) => {
+                    Some(format!("microtask: {}", describe_thrown(&thrown)))
                 }
+                Err(_) => None,
+            },
+            Microtask::Then {
+                callback,
+                arg,
+                target,
+            } => {
+                let result = match (&callback, &arg) {
+                    (Some(cb), Ok(value)) | (Some(cb), Err(value)) => {
+                        match self.call_value(cb, Value::Undefined, std::slice::from_ref(value)) {
+                            Ok(returned) => Ok(returned),
+                            Err(Flow::Throw(thrown)) => Err(thrown),
+                            Err(_) => Ok(Value::Undefined),
+                        }
+                    }
+                    (None, arg) => arg.clone(),
+                };
+                // A reaction returning a promise/thenable adopts
+                // it instead of fulfilling with the promise itself.
+                match result {
+                    Ok(value) => resolve_promise(self, &target, value),
+                    Err(reason) => settle_promise(self, &target, Err(reason)),
+                }
+                None
             }
-            (None, arg) => arg.clone(),
-        };
-        settle_promise(self, &task.target, result);
+        }
     }
 
     // ---------------------------------------------------------- exec
@@ -3571,7 +3610,11 @@ impl<'d> Interp<'d> {
                     // a throw becomes a rejection. The body ran
                     // synchronously (await pumps the drain).
                     Ok(match result {
-                        Ok(value) => resolved_promise(value),
+                        Ok(value) => {
+                            let state = new_promise_state();
+                            resolve_promise(self, &state, value);
+                            Value::Promise(state)
+                        }
                         Err(Flow::Throw(thrown)) => rejected_promise(thrown),
                         Err(flow) => return Err(flow),
                     })
@@ -3640,28 +3683,19 @@ impl<'d> Interp<'d> {
                 other => Value::obj(vec![("value".into(), other)]),
             },
             "Promise" => {
-                let state = Rc::new(RefCell::new(PromiseState {
-                    settled: None,
-                    waiters: Vec::new(),
-                }));
-                if matches!(arg0, Value::Func(_) | Value::Native(_)) {
-                    let resolve_state = state.clone();
-                    let resolve = Value::native("resolve", move |interp, _this, args| {
-                        let value = args.first().cloned().unwrap_or(Value::Undefined);
-                        settle_promise(interp, &resolve_state, Ok(value));
-                        Ok(Value::Undefined)
-                    });
-                    let reject_state = state.clone();
-                    let reject = Value::native("reject", move |interp, _this, args| {
-                        let value = args.first().cloned().unwrap_or(Value::Undefined);
-                        settle_promise(interp, &reject_state, Err(value));
-                        Ok(Value::Undefined)
-                    });
-                    if let Err(Flow::Throw(thrown)) =
-                        self.call_value(&arg0, Value::Undefined, &[resolve, reject])
-                    {
-                        settle_promise(self, &state, Err(thrown));
-                    }
+                if !is_callable(&arg0) {
+                    return Err(type_error(
+                        "Promise constructor: executor is not a function".into(),
+                    ));
+                }
+                let state = new_promise_state();
+                let (resolve, reject, _claimed) = promise_resolving_pair(state.clone());
+                if let Err(Flow::Throw(thrown)) =
+                    self.call_value(&arg0, Value::Undefined, &[resolve, reject])
+                {
+                    // Ignored if the executor already resolved or
+                    // rejected (settle_promise keeps the first).
+                    settle_promise(self, &state, Err(thrown));
                 }
                 Value::Promise(state)
             }
@@ -3730,6 +3764,18 @@ impl<'d> Interp<'d> {
                 };
                 make_entry_list(EntryListKind::FormData, entries)
             }
+            "AggregateError" => {
+                let errors = match &arg0 {
+                    Value::Array(items) => items.borrow().clone(),
+                    _ => Vec::new(),
+                };
+                let message = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                Value::obj(vec![
+                    ("name".into(), Value::Str("AggregateError".into())),
+                    ("message".into(), Value::Str(message)),
+                    ("errors".into(), Value::arr(errors)),
+                ])
+            }
             "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => {
                 Value::obj(vec![
                     ("name".into(), Value::Str(name.clone())),
@@ -3791,7 +3837,14 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some(name @ ("Headers" | "FormData" | "URLSearchParams")) => {
             entry_list_type(left).as_deref() == Some(name)
         }
-        Some("Error") => matches!(left, Value::Object(_)),
+        Some(
+            name @ ("Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError"
+            | "AggregateError"),
+        ) => {
+            matches!(left, Value::Object(_))
+                && (name == "Error"
+                    || matches!(object_get_own(left, "name"), Some(Value::Str(ref n)) if n == name))
+        }
         _ => false,
     }
 }
@@ -4588,12 +4641,311 @@ fn settle_promise(
             Ok(_) => on_ok,
             Err(_) => on_err,
         };
-        interp.microtasks.push(Microtask {
+        interp.microtasks.push(Microtask::Then {
             callback,
             arg: result.clone(),
             target,
         });
     }
+}
+
+fn new_promise_state() -> Rc<RefCell<PromiseState>> {
+    Rc::new(RefCell::new(PromiseState {
+        settled: None,
+        waiters: Vec::new(),
+    }))
+}
+
+fn is_callable(value: &Value) -> bool {
+    matches!(value, Value::Func(_) | Value::Native(_) | Value::Class(_))
+}
+
+/// Attach a reaction to `state`: queued as a microtask at once
+/// when already settled, otherwise stored as a waiter. The
+/// reaction's return value resolves `target` (with adoption).
+fn subscribe_promise(
+    interp: &mut Interp,
+    state: &Rc<RefCell<PromiseState>>,
+    on_ok: Option<Value>,
+    on_err: Option<Value>,
+    target: Rc<RefCell<PromiseState>>,
+) {
+    let settled = state.borrow().settled.clone();
+    match settled {
+        Some(result) => {
+            let callback = match &result {
+                Ok(_) => on_ok,
+                Err(_) => on_err,
+            };
+            interp.microtasks.push(Microtask::Then {
+                callback,
+                arg: result,
+                target,
+            });
+        }
+        None => state.borrow_mut().waiters.push((on_ok, on_err, target)),
+    }
+}
+
+/// The spec's resolving functions for one promise: the first
+/// call wins, later resolve/reject calls are ignored even while
+/// adoption of a pending promise/thenable is still in flight.
+fn promise_resolving_pair(state: Rc<RefCell<PromiseState>>) -> (Value, Value, Rc<Cell<bool>>) {
+    let claimed = Rc::new(Cell::new(false));
+    let resolve_claimed = claimed.clone();
+    let resolve_state = state.clone();
+    let resolve = Value::native("resolve", move |interp, _this, args| {
+        if !resolve_claimed.replace(true) {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            resolve_promise(interp, &resolve_state, value);
+        }
+        Ok(Value::Undefined)
+    });
+    let reject_claimed = claimed.clone();
+    let reject = Value::native("reject", move |interp, _this, args| {
+        if !reject_claimed.replace(true) {
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            settle_promise(interp, &state, Err(value));
+        }
+        Ok(Value::Undefined)
+    });
+    (resolve, reject, claimed)
+}
+
+/// Resolve `state` with `value`, adopting promises and
+/// assimilating thenables (objects/classes with a callable
+/// `then`, called from a fresh microtask job as in the spec).
+/// Resolving a promise with itself rejects with a TypeError;
+/// a throwing `then` getter rejects with the thrown value.
+fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value: Value) {
+    if state.borrow().settled.is_some() {
+        return;
+    }
+    match value {
+        Value::Promise(other) => {
+            if Rc::ptr_eq(state, &other) {
+                settle_promise(
+                    interp,
+                    state,
+                    Err(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("Chaining cycle detected for promise".into()),
+                        ),
+                    ])),
+                );
+            } else {
+                subscribe_promise(interp, &other, None, None, state.clone());
+            }
+        }
+        Value::Object(_) | Value::Class(_) => {
+            let then = match interp.get_prop(&value, "then") {
+                Ok(then) => then,
+                Err(Flow::Throw(thrown)) => {
+                    settle_promise(interp, state, Err(thrown));
+                    return;
+                }
+                Err(_) => Value::Undefined,
+            };
+            if is_callable(&then) {
+                let target = state.clone();
+                let job = Value::native("thenable job", move |interp, _this, _args| {
+                    let (resolve, reject, claimed) = promise_resolving_pair(target.clone());
+                    if let Err(Flow::Throw(thrown)) =
+                        interp.call_value(&then, value.clone(), &[resolve, reject])
+                    {
+                        if !claimed.replace(true) {
+                            settle_promise(interp, &target, Err(thrown));
+                        }
+                    }
+                    Ok(Value::Undefined)
+                });
+                interp.microtasks.push(Microtask::Job(job));
+            } else {
+                settle_promise(interp, state, Ok(value));
+            }
+        }
+        other => settle_promise(interp, state, Ok(other)),
+    }
+}
+
+/// `Promise.resolve(value)`: identity for a real promise,
+/// otherwise a fresh promise resolved (adopting) with `value`.
+fn promise_resolve_value(interp: &mut Interp, value: Value) -> Value {
+    if matches!(value, Value::Promise(_)) {
+        return value;
+    }
+    let state = new_promise_state();
+    resolve_promise(interp, &state, value);
+    Value::Promise(state)
+}
+
+fn aggregate_error(errors: Vec<Value>) -> Value {
+    Value::obj(vec![
+        ("name".into(), Value::Str("AggregateError".into())),
+        (
+            "message".into(),
+            Value::Str("All promises were rejected".into()),
+        ),
+        ("errors".into(), Value::arr(errors)),
+    ])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    All,
+    Race,
+    Any,
+    AllSettled,
+}
+
+struct CombinatorState {
+    remaining: usize,
+    done: bool,
+    slots: Vec<Option<Value>>,
+    errors: Vec<Option<Value>>,
+}
+
+/// `Promise.all`/`race`/`any`/`allSettled` over an iterable
+/// input (array or string in this subset; anything else is a
+/// rejected TypeError, never a synchronous throw). Each input
+/// is wrapped with `Promise.resolve` semantics, so pending
+/// promises, plain values and thenables all participate, and
+/// results keep input order regardless of settlement order.
+fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> Value {
+    let items: Vec<Value> = match input {
+        Value::Array(items) => items.borrow().clone(),
+        Value::Str(text) => text.chars().map(|c| Value::Str(c.to_string())).collect(),
+        other => {
+            return rejected_promise(Value::obj(vec![
+                ("name".into(), Value::Str("TypeError".into())),
+                (
+                    "message".into(),
+                    Value::Str(format!("{} is not iterable", other.to_js_string())),
+                ),
+            ]));
+        }
+    };
+    let target = new_promise_state();
+    if items.is_empty() {
+        match kind {
+            Combinator::All | Combinator::AllSettled => {
+                settle_promise(interp, &target, Ok(Value::arr(Vec::new())));
+            }
+            Combinator::Any => {
+                settle_promise(interp, &target, Err(aggregate_error(Vec::new())));
+            }
+            Combinator::Race => {} // pending forever, per spec
+        }
+        return Value::Promise(target);
+    }
+    let count = items.len();
+    let shared = Rc::new(RefCell::new(CombinatorState {
+        remaining: count,
+        done: false,
+        slots: vec![None; count],
+        errors: vec![None; count],
+    }));
+    for (index, item) in items.into_iter().enumerate() {
+        let wrapped = promise_resolve_value(interp, item);
+        let Value::Promise(state) = wrapped else {
+            unreachable!("promise_resolve_value always returns a promise")
+        };
+        let make_handler = |fulfilled: bool| {
+            let shared = shared.clone();
+            let target = target.clone();
+            Value::native("combinator reaction", move |interp, _this, args| {
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                let outcome = {
+                    let mut shared = shared.borrow_mut();
+                    if shared.done {
+                        None
+                    } else {
+                        match (kind, fulfilled) {
+                            (Combinator::Race, true) => {
+                                shared.done = true;
+                                Some(Ok(value))
+                            }
+                            (Combinator::Race, false) => {
+                                shared.done = true;
+                                Some(Err(value))
+                            }
+                            (Combinator::All, false) => {
+                                shared.done = true;
+                                Some(Err(value))
+                            }
+                            (Combinator::Any, true) => {
+                                shared.done = true;
+                                Some(Ok(value))
+                            }
+                            (Combinator::All, true) => {
+                                shared.slots[index] = Some(value);
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Ok(Value::arr(
+                                        shared
+                                            .slots
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                            (Combinator::Any, false) => {
+                                shared.errors[index] = Some(value);
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Err(aggregate_error(
+                                        shared
+                                            .errors
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                            (Combinator::AllSettled, _) => {
+                                shared.slots[index] = Some(if fulfilled {
+                                    Value::obj(vec![
+                                        ("status".into(), Value::Str("fulfilled".into())),
+                                        ("value".into(), value),
+                                    ])
+                                } else {
+                                    Value::obj(vec![
+                                        ("status".into(), Value::Str("rejected".into())),
+                                        ("reason".into(), value),
+                                    ])
+                                });
+                                shared.remaining -= 1;
+                                (shared.remaining == 0).then(|| {
+                                    Ok(Value::arr(
+                                        shared
+                                            .slots
+                                            .iter_mut()
+                                            .map(|slot| slot.take().unwrap_or(Value::Undefined))
+                                            .collect(),
+                                    ))
+                                })
+                            }
+                        }
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    settle_promise(interp, &target, outcome);
+                }
+                Ok(Value::Undefined)
+            })
+        };
+        subscribe_promise(
+            interp,
+            &state,
+            Some(make_handler(true)),
+            Some(make_handler(false)),
+            new_promise_state(),
+        );
+    }
+    Value::Promise(target)
 }
 
 fn resolved_promise(value: Value) -> Value {
@@ -5584,54 +5936,84 @@ fn regexp_prop(re: Rc<RegExpValue>, name: &str) -> Value {
 
 fn promise_prop(state: Rc<RefCell<PromiseState>>, name: &str) -> Value {
     match name {
-        "then" | "catch" | "finally" => {
-            let kind = name.to_string();
+        "then" | "catch" => {
+            let is_catch = name == "catch";
             Value::native(name, move |interp, _t, args| {
-                let target = Rc::new(RefCell::new(PromiseState {
-                    settled: None,
-                    waiters: Vec::new(),
-                }));
-                let on_ok = if kind == "catch" {
-                    None
+                let target = new_promise_state();
+                let callable = |value: Option<&Value>| value.cloned().filter(is_callable);
+                let (on_ok, on_err) = if is_catch {
+                    (None, callable(args.first()))
                 } else {
-                    args.first()
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
+                    (callable(args.first()), callable(args.get(1)))
                 };
-                let on_err = if kind == "then" {
-                    args.get(1)
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
-                } else if kind == "catch" {
-                    args.first()
-                        .cloned()
-                        .filter(|v| matches!(v, Value::Func(_) | Value::Native(_)))
-                } else {
-                    None
-                };
-                let settled = state.borrow().settled.clone();
-                match settled {
-                    Some(result) => {
-                        let callback = match &result {
-                            Ok(_) => on_ok,
-                            Err(_) => on_err,
-                        };
-                        interp.microtasks.push(Microtask {
-                            callback,
-                            arg: result,
-                            target: target.clone(),
-                        });
-                    }
-                    None => {
-                        state
-                            .borrow_mut()
-                            .waiters
-                            .push((on_ok, on_err, target.clone()));
-                    }
-                }
+                subscribe_promise(interp, &state, on_ok, on_err, target.clone());
                 Ok(Value::Promise(target))
             })
         }
+        "finally" => Value::native("finally", move |interp, _t, args| {
+            let target = new_promise_state();
+            let Some(callback) = args.first().cloned().filter(is_callable) else {
+                // Non-callable: plain pass-through, per spec.
+                subscribe_promise(interp, &state, None, None, target.clone());
+                return Ok(Value::Promise(target));
+            };
+            // The callback runs with no arguments on either
+            // settlement; the original settlement then propagates
+            // unless the callback throws or returns a rejected
+            // promise/thenable (a returned pending one delays it).
+            let make_handler = |fulfilled: bool| {
+                let callback = callback.clone();
+                let target = target.clone();
+                Value::native("finally reaction", move |interp, _this, args| {
+                    let original = if fulfilled {
+                        Ok(args.first().cloned().unwrap_or(Value::Undefined))
+                    } else {
+                        Err(args.first().cloned().unwrap_or(Value::Undefined))
+                    };
+                    match interp.call_value(&callback, Value::Undefined, &[]) {
+                        Ok(returned) => {
+                            let wait = new_promise_state();
+                            resolve_promise(interp, &wait, returned);
+                            let ok_target = target.clone();
+                            let on_ok =
+                                Value::native("finally propagate", move |interp, _this, _args| {
+                                    settle_promise(interp, &ok_target, original.clone());
+                                    Ok(Value::Undefined)
+                                });
+                            let err_target = target.clone();
+                            let on_err =
+                                Value::native("finally replace", move |interp, _this, args| {
+                                    let reason = args.first().cloned().unwrap_or(Value::Undefined);
+                                    settle_promise(interp, &err_target, Err(reason));
+                                    Ok(Value::Undefined)
+                                });
+                            subscribe_promise(
+                                interp,
+                                &wait,
+                                Some(on_ok),
+                                Some(on_err),
+                                new_promise_state(),
+                            );
+                        }
+                        Err(Flow::Throw(thrown)) => {
+                            settle_promise(interp, &target, Err(thrown));
+                        }
+                        Err(_) => {
+                            settle_promise(interp, &target, original);
+                        }
+                    }
+                    Ok(Value::Undefined)
+                })
+            };
+            subscribe_promise(
+                interp,
+                &state,
+                Some(make_handler(true)),
+                Some(make_handler(false)),
+                new_promise_state(),
+            );
+            Ok(Value::Promise(target))
+        }),
         _ => Value::Undefined,
     }
 }
@@ -7320,8 +7702,9 @@ impl<'d> Interp<'d> {
                 vec![
                     (
                         "resolve".into(),
-                        Value::native("resolve", |_i, _t, args| {
-                            Ok(resolved_promise(
+                        Value::native("resolve", |interp, _t, args| {
+                            Ok(promise_resolve_value(
+                                interp,
                                 args.first().cloned().unwrap_or(Value::Undefined),
                             ))
                         }),
@@ -7336,34 +7719,54 @@ impl<'d> Interp<'d> {
                     ),
                     (
                         "all".into(),
-                        Value::native("all", |_i, _t, args| {
-                            // Subset: resolves when every input is
-                            // already settled (fetch is synchronous
-                            // here, so this covers the common case);
-                            // pending inputs leave it pending.
-                            let items = match args.first() {
-                                Some(Value::Array(items)) => items.borrow().clone(),
-                                _ => Vec::new(),
-                            };
-                            let mut values = Vec::new();
-                            for item in items {
-                                match item {
-                                    Value::Promise(state) => match &state.borrow().settled {
-                                        Some(Ok(value)) => values.push(value.clone()),
-                                        Some(Err(err)) => return Ok(rejected_promise(err.clone())),
-                                        None => {
-                                            return Ok(Value::Promise(Rc::new(RefCell::new(
-                                                PromiseState {
-                                                    settled: None,
-                                                    waiters: Vec::new(),
-                                                },
-                                            ))))
-                                        }
-                                    },
-                                    other => values.push(other),
-                                }
-                            }
-                            Ok(resolved_promise(Value::arr(values)))
+                        Value::native("all", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::All,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "race".into(),
+                        Value::native("race", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::Race,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "any".into(),
+                        Value::native("any", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::Any,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "allSettled".into(),
+                        Value::native("allSettled", |interp, _t, args| {
+                            Ok(promise_combinator(
+                                interp,
+                                Combinator::AllSettled,
+                                args.first().unwrap_or(&Value::Undefined),
+                            ))
+                        }),
+                    ),
+                    (
+                        "withResolvers".into(),
+                        Value::native("withResolvers", |_i, _t, _args| {
+                            let state = new_promise_state();
+                            let (resolve, reject, _claimed) = promise_resolving_pair(state.clone());
+                            Ok(Value::obj(vec![
+                                ("promise".into(), Value::Promise(state)),
+                                ("resolve".into(), resolve),
+                                ("reject".into(), reject),
+                            ]))
                         }),
                     ),
                 ],
@@ -7375,6 +7778,7 @@ impl<'d> Interp<'d> {
             "RangeError",
             "ReferenceError",
             "SyntaxError",
+            "AggregateError",
         ] {
             set(name, ctor_object(name, Vec::new()));
         }
@@ -7444,6 +7848,18 @@ impl<'d> Interp<'d> {
                     .alerts
                     .push(args.first().map(|v| v.to_js_string()).unwrap_or_default());
                 Ok(Value::Undefined)
+            }),
+        );
+        set(
+            "queueMicrotask",
+            Value::native("queueMicrotask", |interp, _t, args| match args.first() {
+                Some(callback) if is_callable(callback) => {
+                    interp.microtasks.push(Microtask::Job(callback.clone()));
+                    Ok(Value::Undefined)
+                }
+                _ => Err(type_error(
+                    "queueMicrotask: callback is not a function".into(),
+                )),
             }),
         );
         for timer_name in ["setTimeout", "setInterval", "requestAnimationFrame"] {
@@ -8298,6 +8714,190 @@ mod tests {
             "{}",
             doc.plain_text()
         );
+    }
+
+    #[test]
+    fn promise_combinators_over_pending_inputs() {
+        let (doc, report) = run(&page(
+            r#"
+            function later(value) {
+              return new Promise(resolve => setTimeout(() => resolve(value), 1));
+            }
+            async function main() {
+              const out = [];
+              const all = await Promise.all(
+                [later("a"), Promise.resolve("b"), 3, later("d")]);
+              out.push("all=" + all.join(","));
+              out.push("race=" + await Promise.race([later("slow"), Promise.resolve("fast")]));
+              out.push("racePending=" + await Promise.race([later("first"), later("second")]));
+              out.push("any=" + await Promise.any([Promise.reject("no"), later("yes")]));
+              try {
+                await Promise.any([Promise.reject("x"), later(Promise.reject("y"))]);
+              } catch (e) {
+                out.push("anyErr=" + e.name + ":" + e.errors.join(",") + ":" +
+                  (e instanceof AggregateError));
+              }
+              const settled = await Promise.allSettled(
+                [later("ok"), Promise.reject("bad"), 7]);
+              out.push("settled=" + settled.map(
+                s => s.status + "=" + (s.value !== undefined ? s.value : s.reason)
+              ).join(","));
+              out.push("emptyAll=" + (await Promise.all([])).length);
+              out.push("emptySettled=" + (await Promise.allSettled([])).length);
+              try { await Promise.any([]); } catch (e) {
+                out.push("emptyAny=" + e.name + ":" + e.errors.length);
+              }
+              let raceEmptySettled = false;
+              Promise.race([]).then(() => { raceEmptySettled = true; });
+              out.push("stringAll=" + (await Promise.all("ab")).join(","));
+              await later(null);
+              out.push("raceEmptyPending=" + !raceEmptySettled);
+              document.getElementById("h").textContent = out.join(" ");
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "all=a,b,3,d race=fast racePending=first any=yes \
+                 anyErr=AggregateError:x,y:true \
+                 settled=fulfilled=ok,rejected=bad,fulfilled=7 \
+                 emptyAll=0 emptySettled=0 emptyAny=AggregateError:0 \
+                 stringAll=a,b raceEmptyPending=true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_finally_adoption_and_thenables() {
+        let (doc, report) = run(&page(
+            r#"
+            function later(value) {
+              return new Promise(resolve => setTimeout(() => resolve(value), 1));
+            }
+            async function main() {
+              const out = [];
+              // then returning a pending promise adopts it.
+              out.push(await Promise.resolve(1).then(() => later("adopted")));
+              // Executor resolving with a promise adopts it, and a
+              // later reject call is ignored.
+              out.push(await new Promise((resolve, reject) => {
+                resolve(later("executor"));
+                reject("ignored");
+              }));
+              // Thenable assimilation, incl. a throwing then getter.
+              out.push(await Promise.resolve({ then(resolve) { resolve("thenable"); } }));
+              out.push(await { then(resolve) { resolve("awaited thenable"); } });
+              const evil = { get then() { throw new Error("getter boom"); } };
+              try { await Promise.resolve(evil); } catch (e) {
+                out.push("getter=" + e.message);
+              }
+              // finally: no argument, original settlement kept on
+              // both paths, returned promise delays but its value
+              // is ignored; throwing/rejecting finally replaces it.
+              let finallyArgs = -1;
+              out.push(await later("kept").finally(function () {
+                finallyArgs = arguments.length;
+                return later("ignored");
+              }));
+              out.push("finallyArgs=" + finallyArgs);
+              try {
+                await Promise.reject("original").finally(() => later("ignored"));
+              } catch (e) { out.push("finallyReason=" + e); }
+              try {
+                await Promise.resolve("x").finally(() => { throw new Error("fin throw"); });
+              } catch (e) { out.push("finallyThrow=" + e.message); }
+              try {
+                await Promise.resolve("x").finally(() => Promise.reject("fin reject"));
+              } catch (e) { out.push("finallyReject=" + e); }
+              out.push(await Promise.resolve("passthrough").finally(null));
+              // Self-resolution is a TypeError rejection.
+              const { promise, resolve } = Promise.withResolvers();
+              resolve(promise);
+              try { await promise; } catch (e) { out.push("cycle=" + e.name); }
+              const second = Promise.withResolvers();
+              setTimeout(() => second.resolve("withResolvers"), 1);
+              out.push(await second.promise);
+              // Promise.resolve identity; async return is a fresh
+              // adopting promise.
+              const inner = Promise.resolve("inner");
+              out.push("identity=" + (Promise.resolve(inner) === inner));
+              async function returnsInner() { return inner; }
+              out.push("asyncFresh=" + (returnsInner() !== inner));
+              document.getElementById("h").textContent = out.join(" ");
+            }
+            main();
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "adopted executor thenable awaited thenable getter=getter boom \
+                 kept finallyArgs=0 finallyReason=original \
+                 finallyThrow=fin throw finallyReject=fin reject passthrough \
+                 cycle=TypeError withResolvers identity=true asyncFresh=true"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_queue_microtask_and_rejected_inputs() {
+        let (doc, report) = run(&page(
+            r#"
+            const order = [];
+            queueMicrotask(() => order.push("microtask"));
+            Promise.resolve().then(() => order.push("then"));
+            setTimeout(() => {
+              order.push("timer");
+              document.getElementById("h").textContent = order.join(",");
+            }, 1);
+            order.push("sync");
+            let queueError = "";
+            try { queueMicrotask("nope"); } catch (e) { queueError = e.name; }
+            let executorError = "";
+            try { new Promise(42); } catch (e) { executorError = e.name; }
+            // Non-iterable combinator input rejects, never throws.
+            Promise.all(42).catch(e => order.push("allNonIterable=" + e.name));
+            Promise.race(null).catch(e => order.push("raceNonIterable=" + e.name));
+            order.push(queueError + "/" + executorError);
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "sync,TypeError/TypeError,microtask,then,\
+                 allNonIterable=TypeError,raceNonIterable=TypeError,timer"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn promise_fixture_page_settles_via_script() {
+        let html = include_str!("../tests/fixtures/promise.html");
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.ran, 1);
+        let text = doc.plain_text();
+        for expected in [
+            "Promise combinators are real",
+            "Promise.all -- tide, pool, 42, thenable",
+            "Promise.race -- fast wins",
+            "Promise.any -- rescued",
+            "Promise.any all rejected -- AggregateError: a,b",
+            "Promise.allSettled -- fulfilled=ok, rejected=bad",
+            "finally -- kept, original reason, callback got 0 args",
+            "adoption -- adopted + withResolvers",
+            "queueMicrotask order -- sync, microtask, then, after timer",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
     }
 
     #[test]
