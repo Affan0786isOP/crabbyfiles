@@ -70,6 +70,8 @@ struct App {
     store_path: Option<PathBuf>,
     /// Selected text transform for the detail panel.
     transform_index: usize,
+    /// Insights overlay (kind breakdown, most copied, retention).
+    insights: bool,
 }
 
 impl App {
@@ -95,6 +97,7 @@ impl App {
             want_capture: false,
             store_path,
             transform_index: 1,
+            insights: false,
         };
         if demo {
             app.history = demo_history(DEMO_NOW_UNIX);
@@ -356,6 +359,33 @@ impl App {
                     }
                 }
             }
+            "insights" => {
+                self.insights = !self.insights;
+                self.status = if self.insights {
+                    "History insights: kinds, most copied and retention.".into()
+                } else {
+                    "Insights closed.".into()
+                };
+            }
+            "insights-close" => self.insights = false,
+            "insights-bg" => {}
+            "prune-now" => {
+                let removed = self
+                    .history
+                    .prune_expired(self.now(), RetentionPolicy::default());
+                if self
+                    .selected
+                    .map(|id| self.history.get(id).is_none())
+                    .unwrap_or(false)
+                {
+                    self.selected = self.visible().first().map(|e| e.id);
+                }
+                self.status = format!(
+                    "Retention prune removed {removed} expired entr{} (pinned kept).",
+                    if removed == 1 { "y" } else { "ies" }
+                );
+                self.persist();
+            }
             "search-field" => self.focus = Focus::Search,
             "manual-field" => self.focus = Focus::Manual,
             "manual-add" => {
@@ -373,6 +403,14 @@ impl App {
                 self.focus = Focus::None;
             }
         }
+    }
+
+    /// Live preview of the selected transform on the selected
+    /// entry. Sensitive entries are refused by the engine, so
+    /// the preview can never leak a transformed secret.
+    fn transform_preview(&self) -> Option<Result<String, String>> {
+        let entry = self.selected.and_then(|id| self.history.get(id))?;
+        Some(apply_transform(entry, Transform::ALL[self.transform_index]))
     }
 
     fn move_selection(&mut self, delta: i32) {
@@ -597,6 +635,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         glass,
     );
+    if app.insights {
+        draw_insights(app, text, &mut p, w, cy, ch, &pal);
+    }
     let right = if app.watch {
         "Watching clipboard (poll while open)"
     } else {
@@ -1044,6 +1085,24 @@ fn draw_detail(
         return;
     };
     chrome::heading(text, p, entry.kind.label(), x + 18.0, y + 32.0, pal);
+    {
+        let r = Rect::new(x + w - 112.0, y + 14.0, 94.0, 30.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            "Insights",
+            if app.insights {
+                Btn::Accent
+            } else {
+                Btn::Normal
+            },
+            pal,
+            r.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(r, "insights");
+    }
     let mut chip_x = x + 18.0 + text.width(entry.kind.label(), 13.5) + 26.0;
     if entry.pinned {
         chip_x += chrome::chip(text, p, "Pinned", chip_x, y + 16.0, pal) + 8.0;
@@ -1083,7 +1142,7 @@ fn draw_detail(
             cy += 12.0;
             continue;
         }
-        for line in text.wrap(para, 14.5, w - 40.0, 3) {
+        for line in text.wrap(para, 14.5, w - 76.0, 3) {
             if cy > y + h - 236.0 {
                 break;
             }
@@ -1183,6 +1242,48 @@ fn draw_detail(
             pal.muted,
             false,
         );
+    }
+    // Transform preview: see the result (or the refusal)
+    // before applying; Apply still adds a new entry.
+    {
+        let strip = Rect::new(x + 18.0, y + h - 206.0, w - 36.0, 86.0);
+        p.rounded_rect(strip, 10.0, pal.card);
+        p.border(strip, 10.0, 1.0, pal.border);
+        let tlabel = Transform::ALL[app.transform_index].label();
+        text.draw_bold(
+            p,
+            &format!("Preview · {tlabel}"),
+            strip.x() + 14.0,
+            strip.y() + 22.0,
+            12.0,
+            pal.muted,
+        );
+        let (body, color) = match app.transform_preview() {
+            Some(Ok(result)) if result == entry.text => (
+                "No change — Apply would add nothing.".to_string(),
+                pal.muted,
+            ),
+            Some(Ok(result)) => (result, pal.ink),
+            Some(Err(e)) => (format!("Refused: {e}."), pal.danger),
+            None => (String::new(), pal.muted),
+        };
+        let mut ly = strip.y() + 44.0;
+        for para in body.split('\n').take(2) {
+            for line in text.wrap(para, 13.0, strip.width() - 28.0, 2) {
+                if ly > strip.bottom() - 8.0 {
+                    break;
+                }
+                text.draw(
+                    p,
+                    &text.fit(&line, 13.0, strip.width() - 28.0),
+                    strip.x() + 14.0,
+                    ly,
+                    13.0,
+                    color,
+                );
+                ly += 18.0;
+            }
+        }
     }
     // Transform row: cycle the engine transform, apply as a
     // new entry (original kept; sensitive entries refused).
@@ -1284,6 +1385,181 @@ fn draw_detail(
     }
 }
 
+fn draw_insights(app: &mut App, text: &Text, p: &mut Painter, w: f32, cy: f32, ch: f32, pal: &Pal) {
+    // Opaque overlay over the list/detail right side.
+    let pw = 540.0f32.min(w - 300.0);
+    let r = Rect::new(w - 16.0 - pw, cy + 56.0, pw, ch - 56.0);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 5.0),
+        14.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(r, 14.0, pal.paper);
+    p.border(r, 14.0, 1.2, pal.border);
+    // Background hit first; overlay buttons pushed later win
+    // (Hits::hit is topmost-last), clicks never fall through.
+    app.hits.push(r, "insights-bg");
+    text.draw_bold(
+        p,
+        "History insights",
+        r.x() + 20.0,
+        r.y() + 32.0,
+        17.0,
+        pal.ink,
+    );
+    let close = Rect::new(r.right() - 92.0, r.y() + 14.0, 74.0, 32.0);
+    chrome::button(
+        text,
+        p,
+        close,
+        "Close",
+        Btn::Normal,
+        pal,
+        close.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(close, "insights-close");
+    let stats = app.history.stats();
+    let x = r.x() + 20.0;
+    let inner = pw - 40.0;
+    let mut y = r.y() + 58.0;
+    text.draw(
+        p,
+        &format!(
+            "{} entries · {} pinned · {} sensitive · {} copies from here",
+            stats.total, stats.pinned, stats.sensitive, stats.total_copies
+        ),
+        x,
+        y,
+        12.5,
+        pal.muted,
+    );
+    y += 30.0;
+    chrome::heading(text, p, "By kind", x, y, pal);
+    y += 14.0;
+    let max_kind = EntryKind::ALL
+        .iter()
+        .map(|k| app.history.count_kind(*k))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    for kind in EntryKind::ALL {
+        let count = app.history.count_kind(kind);
+        if count == 0 {
+            continue;
+        }
+        text.draw(p, kind.label(), x, y + 15.0, 12.5, pal.muted);
+        let bar = Rect::new(x + 86.0, y + 4.0, inner - 130.0, 12.0);
+        p.rounded_rect(bar, 6.0, pal.chip);
+        p.rounded_rect(
+            Rect::new(
+                bar.x(),
+                bar.y(),
+                (bar.width() * count as f32 / max_kind as f32).max(12.0),
+                12.0,
+            ),
+            6.0,
+            CRAB,
+        );
+        text.draw_right(
+            p,
+            &count.to_string(),
+            x + inner,
+            y + 15.0,
+            12.5,
+            pal.ink,
+            true,
+        );
+        y += 26.0;
+    }
+    y += 12.0;
+    chrome::heading(text, p, "Most copied", x, y, pal);
+    y += 14.0;
+    let most: Vec<Entry> = app.history.most_copied(4).into_iter().cloned().collect();
+    if most.iter().all(|e| e.copy_count == 0) {
+        text.draw(
+            p,
+            "Nothing copied from here yet.",
+            x,
+            y + 16.0,
+            12.5,
+            pal.muted,
+        );
+        y += 30.0;
+    } else {
+        for entry in &most {
+            let row = Rect::new(x, y, inner, 46.0);
+            p.rounded_rect(
+                row,
+                9.0,
+                if row.contains(app.hover) {
+                    pal.chip
+                } else {
+                    pal.card
+                },
+            );
+            p.border(row, 9.0, 1.0, pal.border);
+            text.draw_bold(
+                p,
+                &text.fit(&entry.preview(), 13.0, inner - 120.0),
+                x + 12.0,
+                y + 20.0,
+                13.0,
+                pal.ink,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "{} · {}",
+                    entry.kind.label(),
+                    relative_time(app.now(), entry.created_unix)
+                ),
+                x + 12.0,
+                y + 38.0,
+                11.5,
+                pal.muted,
+            );
+            text.draw_right(
+                p,
+                &format!("{}x", entry.copy_count),
+                x + inner - 12.0,
+                y + 28.0,
+                14.0,
+                CRAB,
+                true,
+            );
+            app.hits.push(row, format!("entry:{}", entry.id));
+            y += 54.0;
+        }
+    }
+    y += 10.0;
+    chrome::heading(text, p, "Retention", x, y, pal);
+    y += 14.0;
+    for line in text.wrap(
+        "Ordinary entries expire after 30 days, sensitive after 1 hour; pinned entries are kept. Sensitive entries are never written to disk.",
+        12.5,
+        inner,
+        3,
+    ) {
+        text.draw(p, &line, x, y + 16.0, 12.5, pal.muted);
+        y += 18.0;
+    }
+    let prune = Rect::new(x, (y + 12.0).min(r.bottom() - 54.0), inner, 38.0);
+    chrome::button(
+        text,
+        p,
+        prune,
+        "Prune expired now",
+        Btn::Normal,
+        pal,
+        prune.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(prune, "prune-now");
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -1354,6 +1630,10 @@ Capture now reads the clipboard once; Watch polls while the
 window is open. There is no background watcher, so copies
 made while the app is closed are not recorded. Ctrl+F
 search, Up/Down select, Enter copy, Ctrl+P pin, Delete removes.
+The detail pane previews the selected transform before
+Apply; Insights shows kind breakdown, most-copied entries
+and retention. Env CRABBY_CLIPBOARD_RENDER_STATE=insights|
+transform-preview|search|sensitive renders those states.
 ";
 
 fn main() {
@@ -1392,6 +1672,44 @@ fn main() {
     let mut app = App::new(kind, demo, store);
     let text = Text::load();
 
+    if render.is_some() {
+        match std::env::var("CRABBY_CLIPBOARD_RENDER_STATE").as_deref() {
+            Ok("insights") => {
+                app.insights = true;
+                app.status = "History insights: kinds, most copied and retention.".into();
+            }
+            Ok("transform-preview") => {
+                // Meeting note + slugify shows a real preview.
+                if let Some(e) = app
+                    .history
+                    .entries
+                    .iter()
+                    .find(|e| e.text.starts_with("Meeting"))
+                {
+                    app.selected = Some(e.id);
+                }
+                app.transform_index = Transform::ALL
+                    .iter()
+                    .position(|t| *t == Transform::Slugify)
+                    .unwrap_or(0);
+                app.status = "Transform preview: Apply adds a new entry, original kept.".into();
+            }
+            Ok("search") => {
+                app.query = "kind:url #pin".into();
+                app.focus = Focus::Search;
+                app.selected = app.visible().first().map(|e| e.id);
+                app.status = "Ranked search: kind:, #pin, \"phrase\" and -exclude terms.".into();
+            }
+            Ok("sensitive") => {
+                if let Some(e) = app.history.entries.iter().find(|e| e.sensitive) {
+                    app.selected = Some(e.id);
+                }
+                app.revealed = None;
+                app.status = "Sensitive entry masked, never stored, transform refused.".into();
+            }
+            _ => {}
+        }
+    }
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);
@@ -1629,5 +1947,48 @@ mod gui_wiring_tests {
         app.activate("clear-sensitive");
         assert_eq!(app.history.sensitive_count(), 0);
         assert!(app.status.contains("Cleared 1 sensitive"), "{}", app.status);
+    }
+    #[test]
+    fn insights_prune_and_transform_preview() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        app.activate("insights");
+        assert!(app.insights);
+        // Demo copy counts rank the creators URL first.
+        let most = app.history.most_copied(1);
+        assert!(most[0].text.contains("crabbyfiles.com/creators"));
+        assert_eq!(most[0].copy_count, 6);
+        // Preview matches what Apply would add; sensitive refuses.
+        app.transform_index = Transform::ALL
+            .iter()
+            .position(|t| *t == Transform::Slugify)
+            .unwrap();
+        if let Some(e) = app
+            .history
+            .entries
+            .iter()
+            .find(|e| e.text.starts_with("Meeting"))
+        {
+            app.selected = Some(e.id);
+        }
+        let preview = app.transform_preview().unwrap().unwrap();
+        assert!(preview.starts_with("meeting-moved-to-friday"), "{preview}");
+        if let Some(secret) = app
+            .history
+            .entries
+            .iter()
+            .find(|e| e.sensitive)
+            .map(|e| e.id)
+        {
+            app.selected = Some(secret);
+            assert!(app.transform_preview().unwrap().is_err());
+        }
+        // Prune expires the demo sensitive entry (seeded 2.5 h
+        // ago, past the 1-hour sensitive limit); pinned stay.
+        let before = app.history.entries.len();
+        app.activate("prune-now");
+        assert_eq!(app.history.entries.len(), before - 1);
+        assert_eq!(app.history.sensitive_count(), 0);
+        assert_eq!(app.history.pinned_count(), 2);
+        assert!(app.status.contains("removed 1"), "{}", app.status);
     }
 }

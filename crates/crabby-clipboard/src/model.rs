@@ -1018,6 +1018,18 @@ pub fn demo_history(now_unix: i64) -> History {
             if *pinned {
                 h.toggle_pin(id);
             }
+            // Seeded copy counts so Most-copied / insights have
+            // something honest to rank in demo data.
+            let copies = match *text {
+                t if t.starts_with("https://") => 6,
+                t if t.contains('@') => 4,
+                t if t.starts_with("cargo ") => 3,
+                t if t.starts_with('#') => 2,
+                _ => 0,
+            };
+            if let Some(e) = h.entries.iter_mut().find(|e| e.id == id) {
+                e.copy_count = copies;
+            }
         }
     }
     h

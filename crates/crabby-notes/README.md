@@ -34,6 +34,14 @@ not an image or emoji.
   editor to update checklist state in the markdown source.
 - Search is full-text (title/tags/body, prefix matching,
   `#tag` filters, AND semantics).
+- Search results are ranked and show the match snippet and
+  score on each card.
+- History / Links / Library chips (Ctrl+H/L/E) open inspector
+  panels: revision history with restore / restore-as-copy /
+  pin / snapshot, outgoing + backlinks + related notes with
+  broken-link and orphan health, and library totals with an
+  attachment audit and export-all-markdown (never overwrites
+  an earlier export folder).
 - Pin / Archive / Trash / Export (markdown) from the editor
   toolbar; Ctrl+N new note, Ctrl+F search, Ctrl+S save,
   Up/Down move in the list, Delete trashes the selected note.
