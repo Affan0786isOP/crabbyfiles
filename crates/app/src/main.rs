@@ -558,6 +558,10 @@ struct TabState {
     anchor: Option<usize>, // index into visible
     scroll: f32,
     status: String,
+    /// Last listing error for this tab (permission denied,
+    /// vanished folder, ...), shown as an in-content error
+    /// card, not only truncated in the status bar.
+    load_error: Option<String>,
 }
 
 impl TabState {
@@ -572,6 +576,7 @@ impl TabState {
             anchor: None,
             scroll: 0.0,
             status: String::new(),
+            load_error: None,
         }
     }
     fn title(&self) -> String {
@@ -1118,6 +1123,7 @@ impl App {
         self.load_started = false;
         self.load_done = false;
         self.load_gen = self.loader.load_streaming(path);
+        self.tab().load_error = None;
         self.tab().status = i18n::t("main.loading");
         self.sync_title();
     }
@@ -1183,6 +1189,7 @@ impl App {
                     // The status bar already shows "N items shown";
                     // a count-only status would duplicate it.
                     let _ = total;
+                    state.load_error = None;
                     state.status = String::new();
                     self.load_done = true;
                     changed = true;
@@ -1196,6 +1203,11 @@ impl App {
                         "common.cannot_open",
                         &[("name", &path.display().to_string()), ("error", &message)],
                     );
+                    state.load_error = Some(state.status.clone());
+                    if is_active {
+                        let msg = state.status.clone();
+                        self.announce(msg, true);
+                    }
                     self.load_done = true;
                     changed = true;
                 }
@@ -2593,6 +2605,16 @@ impl App {
         // `w` is the content right edge (preview pane may occupy the rest).
         let t = &self.theme;
         let tab = self.tab_ref();
+        if let Some(state) = self.content_state(tab, true) {
+            let rect = Rect::new(
+                self.content_left(self.win_w),
+                top,
+                w - self.content_left(self.win_w),
+                content_h,
+            );
+            self.draw_content_state(p, text, rect, &state);
+            return;
+        }
         let rtl = i18n::is_rtl();
         let list_x = self.content_left(self.win_w);
         let list_w = w - list_x;
@@ -2694,6 +2716,16 @@ impl App {
     fn draw_grid(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
         let t = &self.theme;
         let tab = self.tab_ref();
+        if let Some(state) = self.content_state(tab, true) {
+            let rect = Rect::new(
+                self.content_left(self.win_w),
+                top,
+                w - self.content_left(self.win_w),
+                content_h,
+            );
+            self.draw_content_state(p, text, rect, &state);
+            return;
+        }
         let list_x = self.content_left(self.win_w);
         let cols = grid_cols(w - list_x);
         let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
@@ -3300,7 +3332,7 @@ impl App {
                             if r.contains(p) {
                                 if label == "…" {
                                     let items = self.breadcrumb_elided(text, w);
-                                    self.crumb_overflow = Some(CrumbOverflow { items, anchor: r });
+                                    self.crumb_overflow = Some(CrumbOverflow::new(items, r));
                                 } else {
                                     self.crumb_overflow = None;
                                     self.navigate(path);
