@@ -20,8 +20,8 @@ binary_name = "crabby-media"
 
 [associations]
 status = "proposed-owner-confirm"  # not yet registered with any OS
-extensions = ["mp3", "wav", "flac", "ogg", "mp4", "mkv", "webm"]
-mime_types = ["audio/mpeg", "video/mp4"]
+extensions = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm", "avi"]
+mime_types = ["audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/flac", "audio/ogg", "video/mp4", "video/quicktime", "video/x-matroska", "video/webm", "video/x-msvideo"]
 default_for = []  # owner decision per platform; empty = claim nothing
 
 [platforms]
@@ -30,7 +30,7 @@ status = "not-yet-standalone-released"
 
 [listing]
 short_description = "A music and video player with a local library, on Crabby's pure-Rust engine — no C codec stack."
-long_description_status = "owner-fill-in"  # hand-written per tier 1/2 app; never generated boilerplate
+long_description_status = "owner-fill-in"  # draft copy in crates/crabby-media/README.md
 keywords = ["media player", "music player", "video player"]
 license = "MIT"
 homepage = "https://crabbyfiles.com"
@@ -49,7 +49,7 @@ update_channel = "media-stable"
 tag_prefix = "media-v"
 
 [limits]
-honest_limits = ["Codec coverage is pure-Rust and narrower than VLC/ffmpeg-based players.", "Not yet released as a standalone download."]
+honest_limits = ["Codec coverage is pure-Rust and narrower than VLC/ffmpeg-based players: Opus SILK/Hybrid and AAC coupling (CCE) not synthesized; multichannel AAC indexed-only.", "Windows/macOS audio output backends not yet implemented; Linux ALSA/pipe or decode-only.", "Not yet released as a standalone download."]
 
 [owner]
-todo = ["Confirm accent color (proposal).", "Confirm exact codec list before listing copy names formats."]
+todo = ["Confirm accent color (proposal)."]

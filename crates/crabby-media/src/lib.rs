@@ -120,6 +120,7 @@ pub mod demo;
 pub mod flac;
 pub mod h264;
 pub mod h264_recon;
+pub mod i18n;
 pub mod library;
 pub mod matroska;
 pub mod mp3;
@@ -166,9 +167,9 @@ pub use aac_sbr::{
 pub use aac_spectral::{
     aac_tns_lpc_coefficients, aac_tns_max_bands, aac_tns_max_order,
     aac_tns_reflection_coefficients, decode_raw_data_block, decode_raw_data_block_with_state,
-    decode_spectral_tuple, AacChannel, AacElementKind, AacElementSpan, AacIcsInfo, AacPceElement,
-    AacProgramConfig, AacRawDataBlock, AacTnsFilter, AacTools, AacToolsState, AacUnappliedTools,
-    SbrPayloadSpan,
+    decode_spectral_tuple, scan_program_config, AacChannel, AacElementKind, AacElementSpan,
+    AacIcsInfo, AacPceElement, AacProgramConfig, AacRawDataBlock, AacTnsFilter, AacTools,
+    AacToolsState, AacUnappliedTools, SbrPayloadSpan,
 };
 pub use aac_synth::{
     aac_imdct, aac_inverse_quantize, aac_window, AacFilterbank, AacWindowSequence, AacWindowShape,

@@ -69,6 +69,7 @@ use crabby_media::analysis::{
     WaveBucket,
 };
 use crabby_media::demo::demo_library;
+use crabby_media::i18n::Locale;
 use crabby_media::persist;
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
@@ -198,17 +199,17 @@ enum View {
 }
 
 impl View {
-    fn title(self) -> &'static str {
-        match self {
-            View::Library => "Library",
-            View::Songs => "Songs",
-            View::Videos => "Videos",
-            View::Albums => "Albums",
-            View::Artists => "Artists",
-            View::Playlists => "Playlists",
-            View::Recent => "Recently played",
-            View::Smart => "Smart playlists",
-        }
+    fn title_in(self, l: Locale) -> &'static str {
+        l.tr(match self {
+            View::Library => "library",
+            View::Songs => "songs",
+            View::Videos => "videos",
+            View::Albums => "albums",
+            View::Artists => "artists",
+            View::Playlists => "playlists",
+            View::Recent => "recent",
+            View::Smart => "smart",
+        })
     }
 }
 
@@ -218,6 +219,7 @@ struct App {
     player: Player,
     recent: RecentlyPlayed,
     theme: Theme,
+    locale: Locale,
     view: View,
     query: String,
     selected: Option<u64>,
@@ -293,6 +295,7 @@ impl App {
             spec_loud: None,
             spec_label: String::new(),
             theme,
+            locale: Locale::from_env(),
             view,
             query: String::new(),
             selected: None,
@@ -1247,7 +1250,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         pill(
             p,
             text,
-            "DEMO DATA",
+            app.locale.tr("demo"),
             56.0 * v + text.width("Crabby Media", 17.0) + 12.0 * v,
             (title_h() - pill_h()) / 2.0,
             CRAB,
@@ -1285,12 +1288,11 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         text.draw_fit(
             p,
             if app.search_focus {
-                "Type to search - Esc clears"
+                app.locale.tr("search_focus")
             } else if v > 1.05 {
-                // Shorter placeholder fits whole at 125%/150%.
-                "Search title or artist"
+                app.locale.tr("search_short")
             } else {
-                "Search title, artist, album (Ctrl+F)"
+                app.locale.tr("search")
             },
             sr.x() + 34.0 * v,
             sr.center().y + 4.5 * v,
@@ -1311,8 +1313,8 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     }
     // Theme segmented control
     for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
+        (app.locale.tr("light"), ThemeKind::Light),
+        (app.locale.tr("dark"), ThemeKind::Dark),
         ("Glass", ThemeKind::Glass),
     ]
     .iter()
@@ -1357,7 +1359,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     }
     text.draw(
         p,
-        "BROWSE",
+        app.locale.tr("browse"),
         20.0 * v,
         title_h() + 34.0 * v,
         11.0,
@@ -1365,14 +1367,42 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     );
     let lib = &app.library;
     let nav: [(View, &str, usize); 8] = [
-        (View::Library, "Library", lib.len()),
-        (View::Songs, "Songs", lib.count_kind(MediaKind::Audio)),
-        (View::Videos, "Videos", lib.count_kind(MediaKind::Video)),
-        (View::Albums, "Albums", lib.albums().len()),
-        (View::Artists, "Artists", lib.artists().len()),
-        (View::Playlists, "Playlists", app.playlists.len()),
-        (View::Recent, "Recently played", app.recent.ids().len()),
-        (View::Smart, "Smart playlists", app.smart.len()),
+        (View::Library, View::Library.title_in(app.locale), lib.len()),
+        (
+            View::Songs,
+            View::Songs.title_in(app.locale),
+            lib.count_kind(MediaKind::Audio),
+        ),
+        (
+            View::Videos,
+            View::Videos.title_in(app.locale),
+            lib.count_kind(MediaKind::Video),
+        ),
+        (
+            View::Albums,
+            View::Albums.title_in(app.locale),
+            lib.albums().len(),
+        ),
+        (
+            View::Artists,
+            View::Artists.title_in(app.locale),
+            lib.artists().len(),
+        ),
+        (
+            View::Playlists,
+            View::Playlists.title_in(app.locale),
+            app.playlists.len(),
+        ),
+        (
+            View::Recent,
+            View::Recent.title_in(app.locale),
+            app.recent.ids().len(),
+        ),
+        (
+            View::Smart,
+            View::Smart.title_in(app.locale),
+            app.smart.len(),
+        ),
     ];
     for (i, (view, label, count)) in nav.iter().enumerate() {
         let r = nav_rect(i);
@@ -1490,7 +1520,14 @@ fn draw_main(
 ) {
     let v = layout_s();
     let x = main.x() + 24.0 * v;
-    text.draw(p, app.view.title(), x, main.y() + 42.0 * v, 26.0, ink);
+    text.draw(
+        p,
+        app.view.title_in(app.locale),
+        x,
+        main.y() + 42.0 * v,
+        26.0,
+        ink,
+    );
     if app.view == View::Smart {
         draw_smart(app, text, p, main, ink, muted, line_c, dark);
         return;
@@ -2299,7 +2336,14 @@ fn draw_right(
     let max_up = (((right.height() - reserve) / pitch).floor() as i32).clamp(1, 5) as usize;
     let up_next = app.player.up_next(max_up);
     if up_next.is_empty() {
-        text.draw(p, "Queue is empty", x, y + 18.0 * v, 13.0, muted);
+        text.draw(
+            p,
+            app.locale.tr("queue_empty"),
+            x,
+            y + 18.0 * v,
+            13.0,
+            muted,
+        );
         y += 34.0 * v;
     }
     for id in &up_next {
@@ -3245,7 +3289,7 @@ fn probe(
 const HELP: &str = "\
 Crabby Media - music/video library and player on the Crabby engine
 
-Usage: crabby-media [folder ...] [--state PATH] [--no-state]
+Usage: crabby-media [folder ...] [--state PATH] [--no-state] [--locale en|fr|de|es]
        crabby-media --probe <file> [--resample <hz>] [--dump-pcm <f>]
                     [--dump-frame <f.ppm>]
 
@@ -3445,6 +3489,12 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             app.status = "Keyboard: Down selects, - volume, S shuffle.".into();
             true
         }
+        Some("locale-fr") => {
+            app.locale = Locale::Fr;
+            app.view = View::Library;
+            app.status = "Bibliothèque (français).".into();
+            true
+        }
         _ => false,
     }
 }
@@ -3509,6 +3559,13 @@ fn main() {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--no-state" => state_path = None,
+            "--locale" => match it.next() {
+                Some(v) => std::env::set_var("CRABBY_MEDIA_LOCALE", v),
+                None => {
+                    eprintln!("crabby-media: --locale needs en|fr|de|es");
+                    std::process::exit(2);
+                }
+            },
             "--state" => match it.next() {
                 Some(path) => state_path = Some(PathBuf::from(path)),
                 None => {
