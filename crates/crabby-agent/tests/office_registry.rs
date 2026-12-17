@@ -9,6 +9,9 @@ fn registry(grants: &[&str]) -> Registry {
     let opts = HostOptions {
         grants: grants.iter().map(|g| g.to_string()).collect(),
         actor: "test".into(),
+        // Registry-level confirmed path, as in bus.rs/host.rs
+        // helpers; host-token approval is covered by host.rs.
+        trust_client_confirmation: true,
         ..Default::default()
     };
     opts.build_registry().unwrap()
@@ -61,9 +64,10 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
             100,
         )
         .unwrap();
+    // Registry::call returns the outcome result Json directly
+    // (the {"result": ...} wrapper exists only at MCP/host layer).
     let summary = out
-        .get("result")
-        .and_then(|r| r.get("summary"))
+        .get("summary")
         .and_then(Json::as_str)
         .unwrap_or_default();
     assert!(summary.contains("words"), "{summary}");
@@ -102,7 +106,7 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
             100,
         )
         .unwrap_err();
-    assert_ne!(err.code(), "permission_denied", "grant passed: {err:?}");
+    assert_eq!(err.code(), "needs_confirmation", "grant passed: {err:?}");
 
     // Grant + confirmation writes, and the read sees it.
     reg.call(
@@ -129,9 +133,10 @@ fn office_reads_under_readonly_writes_need_grant_and_confirmation() {
             100,
         )
         .unwrap();
+    // Registry::call returns the outcome result Json directly
+    // (the {"result": ...} wrapper exists only at MCP/host layer).
     let summary = out
-        .get("result")
-        .and_then(|r| r.get("summary"))
+        .get("summary")
         .and_then(Json::as_str)
         .unwrap_or_default();
     assert!(summary.contains("42"), "{summary}");
