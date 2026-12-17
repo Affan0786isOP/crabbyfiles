@@ -617,7 +617,7 @@ impl AudioSpecificConfig {
             return Some(ga.samples_per_frame());
         }
         match self.audio_object_type {
-            1..=7 | 17 | 19..=23 | 39 => Some(1024),
+            1..=7 | 17 | 19..=23 | 29 | 39 => Some(1024),
             _ => None,
         }
     }

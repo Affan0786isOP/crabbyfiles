@@ -759,6 +759,24 @@ fn export_notes_markdown<'a>(
     dir: &Path,
     notes: impl Iterator<Item = &'a Note>,
 ) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    let mut used: HashSet<String> = HashSet::new();
+    let mut written = Vec::new();
+    for note in notes {
+        let base = slugify(note.display_title());
+        let mut name = format!("{base}.md");
+        let mut n = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{base}-{n}.md");
+            n += 1;
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, export_note_markdown(store, note))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 /// What an export-all run wrote: the note files, the attachment
 /// files copied alongside them, and the attachment paths that
 /// could not be copied (missing on disk, or an unsafe recorded
