@@ -256,6 +256,7 @@ app, the testing still owed before the app can be called done.
 
 ### PDF (Tejaswi)
 
+- [x] Inline filespecs, cross-run search rects, chrome i18n (Leap-1)
 - [ ] Standard end gate for the completed app
 - [ ] Acrobat-produced corpus (hard wall: no Acrobat on the VM)
       and a true hybrid `/XRefStm` producer file
