@@ -2257,6 +2257,67 @@ mod tests {
     }
 
     #[test]
+    fn sevenzip_py7zr_interop_open_read_extract() {
+        // Third-party interop through the app model: archives
+        // written by py7zr 1.1.4 (provenance in core's
+        // sevenzip tests / docs/CORE_SUITE_GAPS.md), not the
+        // spec-built fixtures above.
+        let hello = b"py7zr-written AES-256 interop fixture for CrabbyFiles.\n".repeat(8);
+        // AES-encrypted entries, plain header.
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_py7zr_aes.hex"
+        ));
+        let doc = ArchiveDoc::open_bytes("py7zr-aes.7z".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::SevenZip);
+        assert_eq!(doc.entries.len(), 3);
+        assert_eq!(doc.entries[0].method, "AES-256+LZMA2");
+        assert!(doc.has_encrypted());
+        let err = doc.read_entry(0).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let err = doc.read_entry_with_password(0, Some(b"wrong")).unwrap_err();
+        assert!(
+            err.to_string().contains("wrong password or corrupt"),
+            "{err}"
+        );
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"py7zr-secret"))
+                .unwrap(),
+            hello
+        );
+        let report = doc.test_integrity_with_password(Some(b"py7zr-secret"));
+        assert!(report.is_clean(), "{:?}", report.results);
+        let dir = tempdir("7z-py7zr-aes");
+        let dest = dir.join("out");
+        let report = doc
+            .extract_all_with_password(&dest, Overwrite::Replace, Some(b"py7zr-secret"))
+            .unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), hello);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Header-encrypted ("encrypt file names"): cannot list
+        // without the password, opens and extracts with it.
+        let bytes = hex_fixture(include_str!(
+            "../../core/src/sevenzip_fixture_py7zr_aes_header.hex"
+        ));
+        let err = ArchiveDoc::open_bytes("py7zr-hdr.7z".into(), bytes.clone()).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        let doc = ArchiveDoc::open_bytes_with_password(
+            "py7zr-hdr.7z".into(),
+            bytes,
+            Some(b"py7zr-header"),
+        )
+        .unwrap();
+        assert_eq!(doc.entries.len(), 3);
+        assert_eq!(doc.entries[0].name, "hello.txt");
+        assert_eq!(
+            doc.read_entry_with_password(0, Some(b"py7zr-header"))
+                .unwrap(),
+            hello
+        );
+    }
+
+    #[test]
     fn integrity_test_catches_corruption() {
         let mut bytes = create_archive(
             CreateSpec {
