@@ -142,8 +142,12 @@
 //! after the first data entry solid, even if a writer omitted
 //! the per-file solid flag there.
 //!
-//! Honest limits: RAR4 PPMd blocks and VM-filter programs (the
-//! same limits as libarchive's RAR reader), RAR4 compressed
+//! Honest limits: RAR4 PPMd blocks (stage 1: the block header
+//! -- model order, memory, escape symbol -- is parsed and
+//! validated and the variant-H range decoder and
+//! escape-estimation primitives are in place, but context-model
+//! symbol decoding is not implemented yet, so a PPMd block
+//! still refuses by name) and VM-filter programs, RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
 //! 1.5/2.x algorithms), RAR 7.0 algorithm-version-1 entries,
 //! solid compressed entries, encrypted or not (their dictionary
@@ -2592,8 +2596,253 @@ fn copy_match(
 // (archive_read_support_format_rar.c): byte-aligned blocks with
 // a PPMd/LZ flag, delta-coded Huffman table lengths, command
 // codes, distance cache and low-distance repeats. Written from
-// that behaviour, not from UnRAR. PPMd blocks and VM-filter
-// programs are `Unsupported`, as they are there.
+// that behaviour, not from UnRAR. VM-filter programs are
+// `Unsupported`, as they are there. PPMd stage 1 (below) parses
+// and validates the PPMd block header and lands the variant-H
+// range decoder and escape-estimation primitives; the context
+// model that drives them to symbols is the next stage, so a
+// PPMd block still refuses by name, now after its header has
+// been checked rather than at the flag bit.
+
+// ---------- PPMd variant H, stage 1: block header + coder ----------
+//
+// A PPMd block starts byte-aligned: a 1 bit, then 7 flag bits.
+// Flag 0x20 resets the model: a memory byte follows (the model
+// gets (byte + 1) MiB, 1-256 MiB) and the low 5 flag bits give
+// the model order as value + 1, stretched above 16 by
+// 16 + (order - 16) * 3 (so orders 2..=64; order 1 is not a
+// model and is corrupt). Flag 0x40 says an escape byte follows
+// the memory byte; without it the escape symbol is 2. The
+// escape symbol, when the model emits it, introduces a control
+// code (new block / end of file / filter / short match) in the
+// symbol stream. Without the reset flag the block continues a
+// model an earlier block (or, solid, an earlier file) built.
+//
+// The coder is Subbotin's carry-less range decoder as RAR
+// drives it, not 7-Zip's: low/code/range are 32-bit, the code
+// register loads 4 bytes up front, and renormalisation shifts a
+// byte in while the top byte of [low, low + range) is settled,
+// or, when range falls below 0x8000 with the top byte unsettled,
+// first clamps range to the distance from low to the next
+// 0x8000 boundary (that clamp is what makes it carry-less).
+// Escape estimation is PPMd's: SEE contexts (25 x 16 in the
+// full model) for multi-symbol contexts and adaptive binary
+// probabilities (scale 2^14) for single-symbol ones, with the
+// expected-escape table seeding a fresh context's escape
+// frequency from the binary probability that just escaped.
+// Constants and update rules are Dmitry Shkarin's public-domain
+// PPMd variant H (2001), as Igor Pavlov's public-domain Ppmd7
+// restates them; the code here is written from those rules.
+
+/// Parsed PPMd block header. `order`/`memory_bytes` are present
+/// only on a model-reset block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // stage 1: parsed/validated; model stage consumes it
+struct PpmdBlockHeader {
+    reset: bool,
+    order: Option<u8>,
+    memory_bytes: Option<u32>,
+    escape: u8,
+}
+
+/// Parse the 7 flag bits and any parameter bytes after a PPMd
+/// block's leading 1 bit (already consumed). Leaves `reader`
+/// byte-aligned at the range-coded symbol stream.
+fn parse_ppmd_block_header(reader: &mut BitReader) -> Result<PpmdBlockHeader> {
+    let total_bits = reader.data.len() * 8;
+    let truncated = ArchiveError::Invalid("rar4 truncated data in PPMd block header");
+    if reader.pos + 7 > total_bits {
+        return Err(truncated);
+    }
+    let flags = reader.bits(7);
+    let reset = flags & 0x20 != 0;
+    let mut order = None;
+    let mut memory_bytes = None;
+    if reset {
+        if reader.pos + 8 > total_bits {
+            return Err(truncated);
+        }
+        let memory = reader.bits(8);
+        memory_bytes = Some((memory + 1) << 20);
+        let mut max_order = (flags & 0x1f) + 1;
+        if max_order > 16 {
+            max_order = 16 + (max_order - 16) * 3;
+        }
+        if max_order < 2 {
+            return Err(ArchiveError::Invalid("rar4 PPMd block with model order 1"));
+        }
+        order = Some(max_order as u8);
+    }
+    let escape = if flags & 0x40 != 0 {
+        if reader.pos + 8 > total_bits {
+            return Err(truncated);
+        }
+        reader.bits(8) as u8
+    } else {
+        2
+    };
+    Ok(PpmdBlockHeader {
+        reset,
+        order,
+        memory_bytes,
+        escape,
+    })
+}
+
+/// Carry-less range decoder over a packed slice. `pos` is the
+/// next byte to shift into `code`; the model stage reads symbols
+/// through `threshold`/`decode`/`decode_bit` exactly as the
+/// encoder wrote them.
+#[allow(dead_code)] // stage 1 primitive; symbol decode is the next stage
+struct PpmdRangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    low: u32,
+    code: u32,
+    range: u32,
+}
+
+#[allow(dead_code)]
+impl<'a> PpmdRangeDecoder<'a> {
+    /// Start at byte `pos`, loading the 4-byte code register.
+    fn new(data: &'a [u8], pos: usize) -> Result<Self> {
+        if pos + 4 > data.len() {
+            return Err(ArchiveError::Invalid(
+                "rar4 truncated data in PPMd range decoder",
+            ));
+        }
+        let code = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        Ok(Self {
+            data,
+            pos: pos + 4,
+            low: 0,
+            code,
+            range: 0xffff_ffff,
+        })
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        loop {
+            if self.range == 0 {
+                return Err(ArchiveError::Invalid("rar4 PPMd range coder underflow"));
+            }
+            if self.low ^ self.low.wrapping_add(self.range) < 1 << 24 {
+                // Top byte of the interval is settled: shift it out.
+            } else if self.range < 0x8000 {
+                // Unsettled but narrow: clamp to the next 0x8000
+                // boundary so no carry can reach emitted bytes.
+                self.range = self.low.wrapping_neg() & 0x7fff;
+                if self.range == 0 {
+                    return Err(ArchiveError::Invalid("rar4 PPMd range coder underflow"));
+                }
+            } else {
+                return Ok(());
+            }
+            let byte = *self.data.get(self.pos).ok_or(ArchiveError::Invalid(
+                "rar4 truncated data in PPMd range decoder",
+            ))?;
+            self.pos += 1;
+            self.code = (self.code << 8) | u32::from(byte);
+            self.range <<= 8;
+            self.low <<= 8;
+        }
+    }
+
+    /// Scale `range` to a model total and return where the code
+    /// falls in it; the caller picks the symbol whose
+    /// [start, start + size) contains the threshold, then calls
+    /// `decode(start, size)`.
+    fn threshold(&mut self, total: u32) -> u32 {
+        self.range /= total;
+        self.code.wrapping_sub(self.low) / self.range
+    }
+
+    fn decode(&mut self, start: u32, size: u32) -> Result<()> {
+        self.low = self.low.wrapping_add(start.wrapping_mul(self.range));
+        self.range = self.range.wrapping_mul(size);
+        self.normalize()
+    }
+
+    /// Decode one binary decision whose outcome-0 probability is
+    /// `prob0` on the 2^14 scale. Returns true for outcome 1
+    /// (in PPMd terms: the single-symbol context escaped).
+    fn decode_bit(&mut self, prob0: u32) -> Result<bool> {
+        let bound = (self.range >> 14) * prob0;
+        let bit = self.code.wrapping_sub(self.low) >= bound;
+        if bit {
+            self.low = self.low.wrapping_add(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        self.normalize()?;
+        Ok(bit)
+    }
+}
+
+/// One secondary-escape-estimation context. The full model holds
+/// a 25 x 16 table of these, indexed by the non-excluded symbol
+/// count and context shape; stage 1 lands the cell arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct PpmdSee {
+    summ: u16,
+    shift: u8,
+    count: u8,
+}
+
+#[allow(dead_code)]
+impl PpmdSee {
+    /// Initial cell for table row `index` (0..25).
+    fn new(index: u32) -> Self {
+        Self {
+            summ: ((5 * index + 10) << 3) as u16,
+            shift: 3,
+            count: 4,
+        }
+    }
+
+    /// Escape frequency estimate; consumes it from the sum, as
+    /// the encoder's identical computation does. The `r == 1`
+    /// bump keeps a barely-seen context's escape at 2.
+    fn escape_freq(&mut self) -> u32 {
+        let r = u32::from(self.summ >> self.shift);
+        self.summ -= r as u16;
+        r + u32::from(r == 1)
+    }
+
+    /// Age the cell after a symbol is found through it: the sum
+    /// doubles (and the shift grows) on a lengthening period,
+    /// up to shift 7.
+    fn update(&mut self) {
+        if self.shift < 7 {
+            self.count -= 1;
+            if self.count == 0 {
+                self.summ <<= 1;
+                self.count = 3 << self.shift;
+                self.shift += 1;
+            }
+        }
+    }
+}
+
+/// Expected escape frequency by the top 4 bits of the binary
+/// probability that just escaped (prob >> 10 on the 2^14 scale).
+#[allow(dead_code)]
+const PPMD_EXP_ESCAPE: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2];
+
+/// Adapt a binary-context probability (2^14 scale) after its
+/// outcome: toward the outcome by the PPMd mean step. `escaped`
+/// is outcome 1 (the context's one symbol was not the byte).
+#[allow(dead_code)]
+fn ppmd_bin_prob_update(prob: u16, escaped: bool) -> u16 {
+    let mean = (u32::from(prob) + 32) >> 7;
+    if escaped {
+        (u32::from(prob) - mean) as u16
+    } else {
+        (u32::from(prob) + 128 - mean) as u16
+    }
+}
 
 const RAR4_MAIN: usize = 299;
 const RAR4_OFFSET: usize = 60;
@@ -2654,8 +2903,13 @@ fn parse_rar4_tables(
         ));
     }
     if reader.bits(1) != 0 {
+        // PPMd block: parse and validate its header (order,
+        // memory, escape symbol) so a corrupt header is named
+        // as such; symbol decoding through the variant-H
+        // context model is the next stage.
+        let _header = parse_ppmd_block_header(reader)?;
         return Err(ArchiveError::Unsupported(
-            "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
+            "rar4 PPMd compressed block (PPMd variant H context-model symbol decoding is not implemented; only LZSS/Huffman blocks can be extracted)",
         ));
     }
     if reader.bits(1) == 0 {
@@ -7386,6 +7640,269 @@ mod tests {
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
+    }
+
+    // ---- PPMd variant H stage 1 (header + coder primitives) ----
+    //
+    // Fixtures are spec-built bit streams; the range-decoder and
+    // SEE expected values were computed independently of this
+    // code (hand arithmetic on the published coder rules), not
+    // captured from it. No WinRAR/7-Zip PPMd stream exists on
+    // this VM, so nothing here claims interop: symbol decoding
+    // through the context model is the next stage.
+
+    #[test]
+    fn rar4_ppmd_block_header_parsing() {
+        // Reset, order 6 (low bits 5), 16 MiB (memory byte 15),
+        // default escape 2. First byte: PPMd bit + flags 0x25.
+        let data = [0xa5, 15, 0x40, 0, 0, 0];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(
+            header,
+            PpmdBlockHeader {
+                reset: true,
+                order: Some(6),
+                memory_bytes: Some(16 << 20),
+                escape: 2,
+            }
+        );
+        assert_eq!(reader.pos, 16);
+
+        // Reset + explicit escape, order 16, 1 MiB: flags 0x6f,
+        // memory byte precedes the escape byte.
+        let data = [0xef, 0, 200];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(header.order, Some(16));
+        assert_eq!(header.memory_bytes, Some(1 << 20));
+        assert_eq!(header.escape, 200);
+        assert_eq!(reader.pos, 24);
+
+        // Order stretching above 16: code 16 -> 19, code 31 -> 64;
+        // memory byte 255 -> 256 MiB.
+        for (code, order) in [(16u8, 19u8), (31, 64)] {
+            let data = [0x80 | 0x20 | code, 255];
+            let mut reader = BitReader {
+                data: &data,
+                pos: 1,
+            };
+            let header = parse_ppmd_block_header(&mut reader).unwrap();
+            assert_eq!(header.order, Some(order));
+            assert_eq!(header.memory_bytes, Some(256 << 20));
+        }
+
+        // No reset: explicit escape only, model continues.
+        let data = [0xc0, 7];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(
+            header,
+            PpmdBlockHeader {
+                reset: false,
+                order: None,
+                memory_bytes: None,
+                escape: 7,
+            }
+        );
+
+        // No reset, no escape byte: defaults, nothing consumed
+        // past the flag byte.
+        let data = [0x80];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert!(!header.reset);
+        assert_eq!(header.escape, 2);
+        assert_eq!(reader.pos, 8);
+
+        // Order 1 on a reset block is corrupt, not a model.
+        let data = [0xa0, 0];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        assert!(matches!(
+            parse_ppmd_block_header(&mut reader),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Truncated parameter bytes are Invalid, distinctly from
+        // the Unsupported a well-formed PPMd block still gets.
+        for data in [&[0xa5][..], &[0xef, 0][..], &[0xc0][..]] {
+            let mut reader = BitReader { data, pos: 1 };
+            assert!(
+                matches!(
+                    parse_ppmd_block_header(&mut reader),
+                    Err(ArchiveError::Invalid(_))
+                ),
+                "{data:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rar4_ppmd_range_decoder_vectors() {
+        // Code register loads big-endian; threshold/decode pairs
+        // chosen consistently (start <= threshold < start+size),
+        // states computed independently.
+        let data = [0x40, 0, 0, 0, 0x80, 0xff, 0x12, 0x34];
+        let mut rc = PpmdRangeDecoder::new(&data, 0).unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0, 0x4000_0000, 0xffff_ffff, 4)
+        );
+
+        assert_eq!(rc.threshold(4), 1);
+        rc.decode(1, 1).unwrap();
+        assert_eq!((rc.low, rc.range, rc.pos), (0x3fff_ffff, 0x3fff_ffff, 4));
+
+        assert_eq!(rc.threshold(2), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!((rc.low, rc.range), (0x3fff_ffff, 0x1fff_ffff));
+
+        assert_eq!(rc.threshold(256), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(rc.range, 0x001f_ffff);
+
+        assert_eq!(rc.threshold(16), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(rc.range, 0x0001_ffff);
+
+        // Narrow range with unsettled top byte: the carry-less
+        // clamp (range = distance to the next 0x8000 boundary)
+        // fires twice, shifting in 0x80 then 0xff.
+        assert_eq!(rc.threshold(1000), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0xffff_0000, 0x0000_80ff, 0x0001_0000, 6)
+        );
+
+        // Binary decisions on the 2^14 probability scale.
+        let mut rc = PpmdRangeDecoder::new(&data, 0).unwrap();
+        assert!(!rc.decode_bit(8192).unwrap());
+        assert_eq!((rc.low, rc.range), (0, 0x7fff_e000));
+        assert!(rc.decode_bit(4096).unwrap());
+        assert_eq!((rc.low, rc.range), (0x1fff_f000, 0x5fff_f000));
+        assert!(!rc.decode_bit(16383).unwrap());
+        assert_eq!((rc.low, rc.range), (0x1fff_f000, 0x5ffe_4001));
+        assert!(rc.decode_bit(1).unwrap());
+        assert_eq!((rc.low, rc.range), (0x2001_6ff9, 0x5ffc_c008));
+
+        // Clamp in isolation: range 0x4000 below an unsettled top
+        // byte clamps to 0x100 before shifting.
+        let tail = [0x5a, 0xa5];
+        let mut rc = PpmdRangeDecoder {
+            data: &tail,
+            pos: 0,
+            low: 0x00ff_ff00,
+            code: 0x00ff_ff80,
+            range: 0x4000,
+        };
+        rc.normalize().unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0xffff_0000, 0xffff_805a, 0x0001_0000, 1)
+        );
+
+        // Truncation and underflow are Invalid, never a guess.
+        assert!(matches!(
+            PpmdRangeDecoder::new(&[0x40, 0, 0], 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        let mut rc = PpmdRangeDecoder {
+            data: &[],
+            pos: 0,
+            low: 0,
+            code: 0,
+            range: 0,
+        };
+        assert!(matches!(rc.normalize(), Err(ArchiveError::Invalid(_))));
+    }
+
+    #[test]
+    fn rar4_ppmd_see_and_bin_prob_vectors() {
+        // SEE row 0: summ 80, shift 3; escape estimate 10 leaves
+        // summ 70. Four updates exhaust the count: summ doubles,
+        // period lengthens to 24, shift grows to 4.
+        let mut see = PpmdSee::new(0);
+        assert_eq!((see.summ, see.shift, see.count), (80, 3, 4));
+        assert_eq!(see.escape_freq(), 10);
+        assert_eq!(see.summ, 70);
+        for _ in 0..4 {
+            see.update();
+        }
+        assert_eq!((see.summ, see.shift, see.count), (140, 4, 24));
+        assert_eq!(see.escape_freq(), 8);
+        assert_eq!(see.summ, 132);
+
+        // SEE row 24 (largest): summ 1040, estimate 130.
+        let mut see = PpmdSee::new(24);
+        assert_eq!(see.summ, 1040);
+        assert_eq!(see.escape_freq(), 130);
+        assert_eq!(see.summ, 910);
+
+        // The r == 1 bump: a drained cell still escapes at 2.
+        let mut see = PpmdSee {
+            summ: 8,
+            shift: 3,
+            count: 4,
+        };
+        assert_eq!(see.escape_freq(), 2);
+        assert_eq!(see.summ, 7);
+
+        // Binary probability adaptation, mean step (8192+32)>>7=64.
+        assert_eq!(ppmd_bin_prob_update(8192, false), 8256);
+        assert_eq!(ppmd_bin_prob_update(8192, true), 8128);
+        assert_eq!(ppmd_bin_prob_update(16384, false), 16384 + 128 - 128);
+        assert_eq!(PPMD_EXP_ESCAPE[0], 25);
+        assert_eq!(PPMD_EXP_ESCAPE[15], 2);
+        assert_eq!(PPMD_EXP_ESCAPE[8192 >> 10], 4);
+    }
+
+    #[test]
+    fn rar4_ppmd_wellformed_header_still_refuses_by_name() {
+        // Reset/order-6/16 MiB header plus range-coder bytes: the
+        // header validates, then the block refuses naming the
+        // unimplemented context-model symbol decoding, and
+        // extraction writes nothing.
+        let packed = [0xa5, 15, 0x40, 0, 0, 0, 0x80];
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"ppm.txt",
+            &packed,
+            b"some text",
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(
+            read_rar_entry(&data, &entries[0]),
+            "context-model symbol decoding is not implemented",
+        );
+        assert_extract_writes_nothing(&data, "rar4-ppmd", "rar4 PPMd");
+
+        // A truncated PPMd header (reset flag, memory byte
+        // missing) is corrupt data, not Unsupported.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"ppm.txt",
+            &[0xa5],
+            b"some text",
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
     }
 
     #[test]
