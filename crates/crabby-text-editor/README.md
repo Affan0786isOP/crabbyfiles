@@ -2,9 +2,10 @@
 
 Standalone tabbed editor on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
-no webview). Syntax highlighting, find/replace, undo/redo, Ctrl+G go-to-line
-(`42` or `42:7`, clamped, with a toolbar button), Light/Dark/Glass
-themes (Theme button cycles all three);
+no webview). Syntax highlighting, find/replace (plain and regex), undo/redo,
+Ctrl+G go-to-line (`42` or `42:7`, clamped, with a toolbar
+button), soft word wrap (Alt+Z), a Ctrl+Shift+P command palette,
+Light/Dark/Glass themes (Theme button cycles all three);
 the library half (`src/lib.rs`) is pure logic, unit-tested
 headlessly, and `src/main.rs` is presentation + input.
 
@@ -87,8 +88,8 @@ cargo run -p crabby-text-editor -- [FILE...]
   a hostile snippet pack cannot hang or flood the editor.
   Expansion is one-shot: mirrors and transforms use the
   placeholder's initial value and do not re-evaluate live
-  while typing, and multi-line bodies insert as authored (not
-  re-indented to the cursor line). Built-ins per language;
+  while typing. Multi-line bodies re-indent to the caret line,
+  tabstops shifted to match. Built-ins per language;
   type a prefix (`fn`, `impl`, `for`, `test`, `def`, …) and
   press Tab, then Tab through placeholders (mirrors are one
   stop, not visited per occurrence).
@@ -136,6 +137,46 @@ cargo run -p crabby-text-editor -- [FILE...]
   they can outlive the tab they were searched in (the same file
   already holds unsaved buffer text; `CRABBY_EDIT_SESSION=off`
   disables all persistence). Undo history is not restored.
+- **Regex find/replace** (`.*` toggle in the find bar): the
+  snippet-transform Pike-VM subset (no lookahead/backreferences;
+  unsupported constructs are an error in the status bar, never a
+  silent literal search). `^`/`$` are line anchors, `.` does not
+  cross lines, the case toggle applies, whole-word is ignored.
+  Replace expands `$0`/`$&`, `$1`–`$99`, `${name}`, `$$`, `` $` ``
+  and `$'`; all expansions are computed before any edit, and
+  match/step/expansion caps error honestly instead of hanging.
+- **Word wrap** (`src/wrap.rs`, Wrap button / Alt+Z, persisted):
+  word-boundary breaks (long words hard-break), tab-aware visual
+  columns, segments partition the line exactly so caret/mouse
+  mapping is a plain offset. Up/Down follow display rows,
+  Home/End go to the row edge first, horizontal scrolling is
+  off while wrap is on, and the scroll unit stays the logical
+  line (wheel scrolling jumps by lines, not rows).
+- **Command palette** (Ctrl+Shift+P): subsequence-filtered
+  command list (Up/Down/Enter/Esc, clickable, a11y-named rows)
+  over sort lines asc/desc, join lines, move lines
+  (Ctrl+Shift+Up/Down), upper/lower/title case, trim trailing
+  whitespace, ensure final newline, go to matching bracket
+  (Ctrl+Shift+\\; the pair is also boxed at the caret, strings
+  and comments skipped), detected-indentation report, fold/
+  unfold all, save all (Ctrl+Alt+S) and the existing actions.
+  Every command is one undo step and a no-op command takes no
+  undo step and does not dirty the buffer. The status bar shows
+  detected indentation (tabs / N spaces / mixed) and wrap/regex
+  state. Highlight spans, find matches, outline count and the
+  matching bracket are cached by text hash, not recomputed per
+  frame.
+- **Save safety** (`src/save.rs`): GUI save, save-as and the
+  agent facade share one atomic write (create_new temp in the
+  same directory, synced, renamed over the destination;
+  permissions preserved, symlinks written through, read-only
+  files refused) so a crash or write failure leaves the
+  previous file intact. Save-as onto an existing file that is
+  not the tab's own path needs a second Enter to confirm the
+  overwrite (dangling symlinks count as existing). Save-all
+  saves every dirty pathed tab and names failures and untitled
+  tabs instead of inventing filenames.
+
 - **External changes**: files changed on disk by another program
   are detected (mtime+size, checked every 2s); clean tabs reload
   in place keeping caret/scroll, dirty tabs warn once per change
@@ -184,6 +225,11 @@ on failure), save-as never overwrites another existing file
 write unrepresentable characters as `?` is refused, and
 `rename_file` renames within the file's own directory only.
 `format_document` is a conservative whitespace formatter.
+`replace_all_regex` (control + body grants, counts-only audit),
+`sort_lines`, `trim_trailing_whitespace` and `document_stats`
+(line/word counts + detected indentation, body grant) cover the
+palette commands agents may run; wrap/palette/theme settings
+remain user-only.
 Tabs, queries, inserts and document growth are capped.
 There is no delete/run/settings verb — see `actions()` for
 the full catalog.

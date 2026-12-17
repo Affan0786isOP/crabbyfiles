@@ -33,6 +33,74 @@ version (currently 0.2.0, pre-release; packaging prep on
   synchronous fetch, JS/CSS subsets, no service-worker
   wiring or WOFF2, partial i18n, no screen-reader or
   real-hardware proof yet.
+### Calendar whole-app run (chief, 2026-12-17)
+- **Calendar**: RECURRENCE-ID override components now link to
+  their series (shared UID, distinct internal id, overridden
+  occurrence excluded on the master) instead of replacing the
+  series on import; detach creates a proper override and
+  restore removes it. ORGANIZER / CATEGORIES / URL / TRANSP /
+  SEQUENCE import, export and persist; attendee addresses are
+  preserved (no bogus `mailto:` for display names). CalDAV
+  sync groups components by UID (one resource = master +
+  overrides) for hashing, upload, download and delete.
+  Local free/busy computation + agent `free_busy` action.
+  Year view (12 mini months, density dots, named day cells),
+  locale month/weekday/view names (en/es/fr/de via
+  `CRABBY_LOCALE`/`LANG`), a two-page event editor
+  (location/notes/attendees/all-day/timezone/recurrence
+  freq+interval+end/status-busy, custom BYxxx rules preserved
+  unless replaced; reminders on their own page), and calendar
+  management (add/rename/colour/default reminder/delete with
+  confirm) from the sidebar. Honest remaining limits: no
+  VTODO/VJOURNAL, no drag-to-move/resize, recurrence editor
+  covers plain freq/interval/count (complex rules preserved,
+  not edited), real CalDAV/Google/Apple/Outlook interop and
+  real Windows/Mac proof still owed (see
+  docs/TESTING_BACKLOG.md).
+### Remy whole-app integration landing (2026-12-17)
+- **Terminal** (PR #212): theme persisted in the session file
+  with a Settings theme control; Unix spawn rebuilt on
+  `execve` with an explicitly built child environment,
+  absolute-PATH-only program resolution, failed `chdir`
+  exits 126; bounded profile import and strict CLI state;
+  shell-integration scanner/dispatch caps aligned at 16 KiB.
+- **Calculator** (PR #218): complete en/es/fr/de i18n,
+  GUI session persistence (additive v1 `ui-*` records,
+  strict refusal), live-region a11y announcements, engine
+  depth (erf/erfc/sinc/lgamma, compensated statistics) and
+  new agent verbs (convert_typed, stats, graph_roots,
+  graph_integrate, date_diff, programmer).
+- **Paint** (PR #219): selection skew, canvas resize with
+  anchors, layer rename, settings v2 persistence, recent
+  files, unsaved-changes guard, bounded open and atomic
+  export with overwrite confirmation, undoable layer ops,
+  en/es/fr/de chrome i18n, new agent verbs (draw_rect, draw_line,
+  flood_fill, resize).
+- **Clock** (PR #220): 85-city world catalogue with search
+  aliases and paging, Israel/Chile/Cuba DST families, NOAA
+  sunrise/sunset solar module, en/es/de/fr/pt i18n,
+  repeating timers, store v5, stopwatch and further agent
+  verbs (search_world_cities, city_detail, extend_timer,
+  configure_focus, stopwatch family, next_timer).
+- **Text Editor** (PR #223): atomic GUI save/save-as with
+  overwrite confirmation, session 0600 wiring, regex
+  find/replace on the bounded Pike VM, word wrap, command
+  palette, grapheme movement, editing commands, indent
+  detection, and four new agent verbs (replace_all_regex,
+  sort_lines, trim_trailing_whitespace, document_stats).
+  Integration also wired the already-merged PDF
+  list_attachments/extract_attachment, Archive health,
+  Mail accounts/export/import/unsubscribe/invite/RSVP and
+  Media queue/next/previous verbs into the crabby-agent
+  adapter tables (registry build panicked without them);
+  registry catalog is 338 (319 + 4 editor + 2 PDF + 1
+  Archive + 1 Image Viewer read_color_profile + 8 Mail +
+  3 Media), verified by the bus registry test.
+- Gallery 1711 to 1752 PNGs (+41 from the five apps on
+  top of the Office/Mail/Media landings), index recounted
+  refs == disk, no missing/stale/duplicate refs. CI runs
+  once on this landing push; no real-Windows/Mac proof
+  yet.
 
 ### Mail whole-app completion (chief, 2026-12-17)
 - **Multi-account**: account switcher (add/edit/switch),
