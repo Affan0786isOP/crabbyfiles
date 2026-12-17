@@ -243,7 +243,16 @@ pub fn require_secure_url(url: &str) -> Result<Url> {
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    // Whole 127.0.0.0/8 is loopback, plus localhost names.
+    let host = host.trim_end_matches('.');
+    host == "localhost"
+        || host == "::1"
+        || host == "[::1]"
+        || (host.split('.').count() == 4
+            && host.split('.').next() == Some("127")
+            && host
+                .split('.')
+                .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn url_to_string(url: &Url) -> String {
@@ -408,26 +417,49 @@ fn marker_text(
     )
 }
 
-fn parse_marker(text: &str) -> Result<(String, Version, String, u64)> {
+fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u64)> {
+    // Same strictness as the library audit parser: exact header,
+    // each field once, no unknown lines except source:, canonical
+    // version/size/hash spellings, bounded size.
     let mut lines = text.lines();
-    if lines.next() != Some("crabby-store-staged v1") {
+    if lines.next() != Some(header) {
         return invalid("bad staged marker header");
     }
     let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
     for line in lines {
-        if let Some(v) = line.strip_prefix("app: ") {
-            app = Some(v.to_string());
+        let slot = if let Some(v) = line.strip_prefix("app: ") {
+            app.replace(v.to_string()).map(|_| ())
         } else if let Some(v) = line.strip_prefix("version: ") {
-            version = Version::parse(v);
+            match Version::parse(v).filter(|parsed| parsed.raw == v) {
+                Some(parsed) => version.replace(parsed).map(|_| ()),
+                None => return invalid("bad staged marker version"),
+            }
         } else if let Some(v) = line.strip_prefix("sha256: ") {
-            sha = Some(v.to_ascii_lowercase());
+            if v != v.to_ascii_lowercase() {
+                return invalid("staged marker sha256 is not canonical");
+            }
+            sha.replace(v.to_string()).map(|_| ())
         } else if let Some(v) = line.strip_prefix("size: ") {
-            size = v.parse::<u64>().ok();
+            match v.parse::<u64>() {
+                Ok(n) if n.to_string() == v && n <= MAX_ARTIFACT_BYTES => {
+                    size.replace(n).map(|_| ())
+                }
+                _ => return invalid("bad staged marker size"),
+            }
+        } else if line.starts_with("source: ") {
+            None
+        } else {
+            return invalid(format!("unknown staged marker line {line:?}"));
+        };
+        if slot.is_some() {
+            return invalid("duplicate staged marker field");
         }
     }
     match (app, version, sha, size) {
         (Some(a), Some(v), Some(s), Some(n))
-            if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            if crate::state::valid_app_id(&a)
+                && s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
             Ok((a, v, s, n))
         }
@@ -453,14 +485,30 @@ fn verify_bytes(entry: &ManifestEntry, bytes: &[u8]) -> Result<()> {
 }
 
 fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
-    let bytes = fs::read(path)?;
-    if bytes.len() as u64 != size {
+    // Streaming: a 512 MiB artifact must not be loaded whole
+    // just to re-hash it (install does this three times).
+    let mut file = fs::File::open(path)?;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        len = len.saturating_add(n as u64);
+        if len > MAX_ARTIFACT_BYTES {
+            return invalid("artifact exceeds size cap");
+        }
+    }
+    if len != size {
         return Err(RemoteError::HashMismatch {
             expected: format!("{size} bytes"),
-            actual: format!("{} bytes", bytes.len()),
+            actual: format!("{len} bytes"),
         });
     }
-    let actual = hex_encode(&foundation::crypto::sha256(&bytes));
+    let actual = hex_encode(&hasher.finalize());
     if actual != sha256_hex.to_ascii_lowercase() {
         return Err(RemoteError::HashMismatch {
             expected: sha256_hex.to_ascii_lowercase(),
@@ -474,8 +522,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -489,6 +550,30 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
     fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when any existing component of `<root>/<app>/<version>`
+/// below the root is a symlink: staging/installing/uninstalling
+/// must never write or delete through a planted link into another
+/// directory. The root itself is the caller's chosen home.
+fn ensure_no_symlink_components(root: &Path, app_id: &str, version: &Version) -> Result<()> {
+    for dir in [root.join(app_id), root.join(app_id).join(&version.raw)] {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return invalid(format!(
+                    "refusing to use non-directory {} in store home",
+                    dir.display()
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -541,6 +626,7 @@ pub fn stage_artifact_bytes(
         return invalid(format!("artifact for {} exceeds size cap", entry.app_id));
     }
     verify_bytes(entry, bytes)?;
+    ensure_no_symlink_components(stage_root, &entry.app_id, &entry.version)?;
     let dir = stage_dir_for(stage_root, &entry.app_id, &entry.version)?;
     let staged_path = dir.join("artifact.bin");
     ensure_space(
@@ -584,7 +670,7 @@ pub fn pending_staged(
         return Ok(None);
     }
     let text = fs::read_to_string(&marker_path)?;
-    let (m_app, m_version, sha, size) = parse_marker(&text)?;
+    let (m_app, m_version, sha, size) = parse_marker(&text, "crabby-store-staged v1")?;
     if m_app != app_id || m_version != *version {
         return invalid("staged marker does not match requested app/version");
     }
@@ -601,6 +687,7 @@ pub fn pending_staged(
 }
 
 pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Result<()> {
+    ensure_no_symlink_components(stage_root, app_id, version)?;
     let dir = stage_dir_for(stage_root, app_id, version)?;
     let _ = fs::remove_file(dir.join("artifact.bin"));
     let _ = fs::remove_file(dir.join("staged.txt"));
@@ -634,6 +721,7 @@ pub fn install_staged(
             "staged artifact does not match the verified manifest entry; refusing install",
         );
     }
+    ensure_no_symlink_components(install_root, app_id, version)?;
     let dest_dir = {
         safe_component(app_id)?;
         safe_component(&version.raw)?;
@@ -705,7 +793,7 @@ pub fn download_and_stage(
         return Err(RemoteError::Cancelled);
     }
     let bytes = if entry.url.contains("://") {
-        let body = fetch_bytes(client, &entry.url, MAX_ARTIFACT_BYTES)?;
+        let body = fetch_bytes(client, &entry.url, entry.size_bytes)?;
         prog.advance_to(body.len() as u64);
         if !progress(prog) {
             return Err(RemoteError::Cancelled);
@@ -755,8 +843,10 @@ fn read_file_with_progress(
             break;
         }
         out.extend_from_slice(&buf[..n]);
-        if out.len() as u64 > MAX_ARTIFACT_BYTES {
-            return invalid("artifact exceeds size cap");
+        if out.len() as u64 > total.min(MAX_ARTIFACT_BYTES) {
+            // Stop at the signed size: a local file larger than
+            // the manifest entry can never verify.
+            return invalid("artifact exceeds signed size");
         }
         prog.advance_to(out.len() as u64);
         if !progress(prog) {
@@ -853,7 +943,7 @@ pub fn download_delta_and_stage(
         return Err(RemoteError::Cancelled);
     }
     let delta_bytes = if delta_entry.url.contains("://") {
-        let body = fetch_bytes(client, &delta_entry.url, MAX_ARTIFACT_BYTES)?;
+        let body = fetch_bytes(client, &delta_entry.url, delta_entry.size_bytes)?;
         prog.advance_to(body.len() as u64);
         if !progress(prog) {
             return Err(RemoteError::Cancelled);
@@ -935,6 +1025,18 @@ pub fn load_cached_manifest(
     }))
 }
 
+/// Epoch of the cached manifest when its signature verifies,
+/// regardless of freshness. An expired-but-genuine cache still
+/// proves "nothing older than this was accepted"; a cache whose
+/// signature fails proves nothing and returns `None` (a fresh
+/// fetch then overwrites it, so key rotation or a tampered cache
+/// cannot brick update checks forever).
+pub fn cached_manifest_epoch(cache_dir: &Path, public_key: &[u8; 32]) -> Option<i64> {
+    let path = cache_dir.join(CACHE_FILE);
+    let manifest = crate::load_signed_manifest_file(&path, public_key).ok()?;
+    generated_at_epoch(&manifest.generated_at)
+}
+
 /// Anti-rollback gate for a freshly fetched manifest against the
 /// cache: returns the epoch to record as last-seen on success.
 /// A replayed older signed manifest is refused even though its
@@ -1012,11 +1114,21 @@ pub fn check_remote_updates_gated(
     now_epoch: i64,
 ) -> Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness)> {
     let signed = fetch_remote_signed_manifest(client, &config.manifest_url, &config.public_key)?;
-    let cached = load_cached_manifest(cache_dir, &config.public_key, now_epoch, last_seen_epoch)?;
+    // An expired or tampered cache must not brick the check: the
+    // fresh manifest is gated against the persisted clock and,
+    // when the cache signature still verifies, its epoch too.
+    let cached = load_cached_manifest(cache_dir, &config.public_key, now_epoch, last_seen_epoch)
+        .ok()
+        .flatten();
+    let cache_epoch = cached_manifest_epoch(cache_dir, &config.public_key);
+    let effective_last_seen = [last_seen_epoch, cache_epoch]
+        .into_iter()
+        .flatten()
+        .max();
     let freshness = gate_fetched_manifest(
         &signed.manifest,
         cached.as_ref().map(|c| &c.manifest),
-        last_seen_epoch,
+        effective_last_seen,
         channel,
         now_epoch,
     )?;
@@ -1032,6 +1144,7 @@ pub fn check_remote_updates_gated(
 pub fn uninstall_artifact(install_root: &Path, app_id: &str, version: &Version) -> Result<bool> {
     safe_component(app_id)?;
     safe_component(&version.raw)?;
+    ensure_no_symlink_components(install_root, app_id, version)?;
     let dir = install_root.join(app_id).join(&version.raw);
     let Ok(meta) = fs::symlink_metadata(&dir) else {
         return Ok(false);
@@ -1742,5 +1855,19 @@ mod tests {
         // Unsafe components never reach the filesystem.
         assert!(uninstall_artifact(&dir.join("install"), "../escape", &entry.version).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_host_range_and_marker_strictness() {
+        assert!(is_loopback_host("127.0.0.2"));
+        assert!(is_loopback_host("localhost."));
+        assert!(!is_loopback_host("127.0.0.1.evil.example"));
+        assert!(!is_loopback_host("example.com"));
+        let good = "crabby-store-staged v1\napp: com.crabbyfiles.files\nversion: 1.0.0\nsha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize: 3\nsource: test\n";
+        assert!(parse_marker(good, "crabby-store-staged v1").is_ok());
+        let dup = format!("{good}size: 3\n");
+        assert!(parse_marker(&dup, "crabby-store-staged v1").is_err());
+        let unknown = format!("{good}evil: 1\n");
+        assert!(parse_marker(&unknown, "crabby-store-staged v1").is_err());
     }
 }
