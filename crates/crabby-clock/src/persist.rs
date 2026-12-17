@@ -47,19 +47,19 @@ pub const HEADER: &str = "crabby-clock-alarms 1";
 /// or runaway store inside the byte limit cannot materialise
 /// unbounded records (or be written in a form the loader
 /// would refuse).
-pub const MAX_ALARMS: usize = 4096;
-pub const MAX_TIMERS: usize = 4096;
-pub const MAX_PINNED_CITIES: usize = 256;
+pub const MAX_ALARMS: usize = 1_000;
+pub const MAX_TIMERS: usize = 1_000;
+pub const MAX_PINNED_CITIES: usize = 100;
 pub const MAX_LAPS: usize = 10_000;
-pub const MAX_LABEL_CHARS: usize = 1024;
+pub const MAX_LABEL_CHARS: usize = 256;
 pub const MAX_CITY_CHARS: usize = 256;
 /// Longest timer duration the store carries (GUI presets are
 /// an hour, custom entry a day, the agent facade 7 days).
-pub const MAX_TIMER_DURATION_MS: i64 = 366 * 24 * 60 * 60 * 1000;
+pub const MAX_TIMER_DURATION_MS: i64 = 30 * 86_400_000;
 /// Stopwatch accumulated/lap totals and focus lifetime total
 /// caps, far beyond a human lifetime of use, so model
 /// arithmetic on restored values cannot overflow.
-pub const MAX_STOPWATCH_MS: i64 = 10 * 366 * 24 * 60 * 60 * 1000;
+pub const MAX_STOPWATCH_MS: i64 = 366 * 86_400_000;
 pub const MAX_FOCUSED_MS: i64 = 100 * 366 * 24 * 60 * 60 * 1000;
 /// Absolute instants are capped at 9999-12-31 so restored
 /// end/start arithmetic (`end - now`) cannot overflow.
@@ -539,14 +539,6 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 .parse()
                 .map_err(|_| parse("timer remaining"))?;
             let ends: i64 = next("timer end")?.parse().map_err(|_| parse("timer end"))?;
-            if !(0..=MAX_TIMER_DURATION_MS).contains(&duration)
-                || !(0..=MAX_TIMER_DURATION_MS).contains(&remaining)
-                || !(-1..=MAX_UNIX_MS).contains(&ends)
-                || (state == TimerState::Running) != (ends >= 0)
-                || (state == TimerState::Paused && remaining > duration)
-            {
-                return Err(parse("timer duration/remaining/end"));
-            }
             let label = clean_label(parts.next().unwrap_or(""));
             if label.chars().count() > MAX_LABEL_CHARS {
                 return Err(parse("timer label over cap"));
@@ -556,6 +548,23 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             } else {
                 label
             };
+            if !(1..=MAX_TIMER_DURATION_MS).contains(&duration)
+                || !(0..=duration).contains(&remaining)
+                || !(-1..=MAX_UNIX_MS).contains(&ends)
+            {
+                return Err(parse("timer duration/remaining/end"));
+            }
+            // State/remaining/end must agree, as the writer emits
+            // them; a corrupt combination is refused, not repaired.
+            let consistent = match state {
+                TimerState::Idle => remaining == duration && ends == -1,
+                TimerState::Running => ends >= 0,
+                TimerState::Paused => ends == -1,
+                TimerState::Finished => remaining == 0 && ends == -1,
+            };
+            if !consistent {
+                return Err(parse("timer state/remaining/end"));
+            }
             store.timers.push(CountdownTimer::restore(
                 id,
                 label,
@@ -572,7 +581,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             seen_seen = true;
             store.last_seen_unix = rest
                 .trim()
-                .parse()
+                .parse::<i64>()
                 .ok()
                 .filter(|v| (0..=MAX_UNIX_SECS).contains(v))
                 .ok_or_else(|| parse("seen timestamp"))?;
@@ -615,7 +624,10 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             }
             snoozed.push(id);
             match store.alarms.iter_mut().find(|a| a.id == id) {
-                Some(alarm) => alarm.snooze_until_unix = Some(until),
+                Some(alarm) if alarm.snooze_until_unix.is_none() => {
+                    alarm.snooze_until_unix = Some(until)
+                }
+                Some(_) => return Err(parse("duplicate snooze record")),
                 None => return Err(parse("snooze for unknown alarm")),
             }
         } else if let Some(rest) = line.strip_prefix("stopwatch ") {
@@ -631,7 +643,9 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let started: i64 = parts
                 .next()
                 .and_then(|v| v.parse().ok())
-                .filter(|v| (-1..=MAX_UNIX_MS).contains(v))
+                .filter(|v| {
+                    (-1..=MAX_UNIX_MS).contains(v) && *v <= now_ms.saturating_add(86_400_000)
+                })
                 .ok_or_else(|| parse("stopwatch start"))?;
             if parts.next().is_some() || sw_accumulated.is_some() {
                 return Err(parse("stopwatch record"));
@@ -673,11 +687,11 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 total_ms,
             });
         } else if let Some(rest) = line.strip_prefix("focus ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
             if seen_focus {
                 return Err(parse("duplicate focus record"));
             }
             seen_focus = true;
+            let parts: Vec<&str> = rest.split_whitespace().collect();
             // v4 appends remaining-ms and ends-at-ms; the 9-field
             // v2/v3 record carries no run state and restores Idle,
             // exactly as those versions behaved when written.
@@ -692,27 +706,27 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             let completed_in_set = num(5, "completed in set")?;
             let completed_total = num(6, "completed total")?;
             let focused_ms_total = num(7, "focused total")?;
+            let focus_mins = num(0, "focus minutes")?;
+            let short_mins = num(1, "short break")?;
+            let long_mins = num(2, "long break")?;
             // Minute ranges are the model's own clamps; a store
             // outside them was not written by Clock. Totals are
-            // capped so the u32 casts below cannot truncate.
-            if !(1..=240).contains(&num(0, "focus minutes")?)
-                || !(1..=120).contains(&num(1, "short break")?)
-                || !(1..=180).contains(&num(2, "long break")?)
+            // capped so the u32 casts below cannot truncate, and
+            // focused time cannot exceed completed sessions.
+            if !(1..=240).contains(&focus_mins)
+                || !(1..=120).contains(&short_mins)
+                || !(1..=180).contains(&long_mins)
                 || !(1..=12).contains(&cycles)
                 || completed_in_set < 0
                 || completed_in_set >= cycles
                 || !(0..=u32::MAX as i64).contains(&completed_total)
                 || !(0..=MAX_FOCUSED_MS).contains(&focused_ms_total)
+                || focused_ms_total as i128 > completed_total as i128 * 240 * 60_000
             {
                 return Err(parse("focus totals"));
             }
             let state = state_from_key(parts[8]).ok_or_else(|| parse("focus state"))?;
-            let mut f = FocusSession::new(
-                num(0, "focus minutes")?,
-                num(1, "short break")?,
-                num(2, "long break")?,
-                cycles as u32,
-            );
+            let mut f = FocusSession::new(focus_mins, short_mins, long_mins, cycles as u32);
             f.phase = FocusPhase::from_key(parts[4]).ok_or_else(|| parse("focus phase"))?;
             f.completed_in_set = completed_in_set as u32;
             f.completed_total = completed_total as u32;
@@ -720,9 +734,16 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             if parts.len() == 11 {
                 let remaining = num(9, "focus remaining")?;
                 let ends = num(10, "focus end")?;
+                let phase_ms = f.phase_duration_ms();
+                let consistent = match state {
+                    TimerState::Running => ends >= 0 && remaining <= phase_ms,
+                    TimerState::Paused => ends == -1 && remaining <= phase_ms,
+                    TimerState::Idle => ends == -1 && remaining == phase_ms,
+                    TimerState::Finished => ends == -1 && remaining == 0,
+                };
                 if !(0..=7 * 24 * 60 * 60 * 1000).contains(&remaining)
                     || !(-1..=MAX_UNIX_MS).contains(&ends)
-                    || (state == TimerState::Running) != (ends >= 0)
+                    || !consistent
                 {
                     return Err(parse("focus remaining/end"));
                 }
@@ -752,8 +773,13 @@ fn parse_prefs(rest: &str) -> Option<ClockPrefs> {
     let mut hour12 = None;
     let mut sort = None;
     let mut custom = None;
+    let mut seen_keys: Vec<&str> = Vec::new();
     for field in fields.split_whitespace() {
         let (key, value) = field.split_once('=')?;
+        if seen_keys.contains(&key) {
+            return None;
+        }
+        seen_keys.push(key);
         match key {
             "hour12" if hour12.is_none() => hour12 = Some(parse_flag(value)?),
             "sort" if sort.is_none() => sort = Some(parse_flag(value)?),
@@ -803,7 +829,7 @@ fn validate_store(store: &Store) -> Result<(), String> {
         {
             return Err("timer id is zero, maximal or duplicated; refusing to save".into());
         }
-        if !(0..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
+        if !(1..=MAX_TIMER_DURATION_MS).contains(&t.duration_ms) {
             return Err("timer duration out of range; refusing to save".into());
         }
         if clean_label(&t.label).chars().count() > MAX_LABEL_CHARS {
@@ -1303,6 +1329,41 @@ mod store_tests {
         ] {
             assert!(deserialize_store(bad, 0).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn corrupt_records_are_refused_not_repaired() {
+        for bad in [
+            // duplicate ids / records
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nalarm 1 08:30 0000000 1 B\n",
+            "crabby-clock-store 4\ntimer 1 60000 idle 60000 -1 A\ntimer 1 60000 idle 60000 -1 B\n",
+            "crabby-clock-store 4\nseen 1\nseen 2\n",
+            "crabby-clock-store 4\nseen -1\n",
+            "crabby-clock-store 4\nprefs hour12=1 hour12=0 sort=0 custom=5 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=0 selected=\n",
+            "crabby-clock-store 4\nprefs hour12=1 sort=0 custom=99999 selected=\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\nfocus 25 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            // timer state/remaining/end inconsistencies + bounds
+            "crabby-clock-store 4\ntimer 1 60000 running 60000 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 paused 60001 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 60000 finished 1 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 -5 idle 0 -1 A\n",
+            "crabby-clock-store 4\ntimer 1 999999999999 idle 999999999999 -1 A\n",
+            // focus ranges/totals/consistency (no silent clamping)
+            "crabby-clock-store 4\nfocus 999 5 15 4 focus 0 0 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 999999999 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 9999999999 0 idle 1500000 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 paused 9999999 -1\n",
+            "crabby-clock-store 4\nfocus 25 5 15 4 focus 0 0 0 running 1000 -1\n",
+            // snooze / stopwatch corruption
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 -5\n",
+            "crabby-clock-store 4\nalarm 1 07:30 0000000 1 A\nsnooze 1 100\nsnooze 1 200\n",
+            "crabby-clock-store 4\nstopwatch 999999999999 -1\n",
+            "crabby-clock-store 4\nstopwatch 0 -1\nlap 9223372036854775807 9223372036854775807\n",
+        ] {
+            assert!(deserialize_store(bad, 1_000_000).is_err(), "{bad:?}");
+        }
+        assert!(deserialize_alarms(&"x".repeat(MAX_STORE_BYTES as usize + 1)).is_err());
     }
 
     #[test]

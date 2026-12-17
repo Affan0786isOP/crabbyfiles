@@ -2,12 +2,14 @@
 //! (oldest scrollback line first, live screen last), so it is
 //! unit-tested without a PTY or a window.
 //!
-//! Matching is *smart-case* (like Windows Terminal / VS Code):
-//! an all-lowercase query matches case-insensitively, any
-//! uppercase letter makes it case-sensitive. Columns are cell
-//! (char) indices, matching the grid the UI paints. Matches do
-//! not overlap: `aa` in `aaa` is one match, then scanning
-//! resumes after it.
+//! Matching defaults to *smart-case* (like Windows Terminal /
+//! VS Code): an all-lowercase query matches case-insensitively,
+//! any uppercase letter makes it case-sensitive. The find bar's
+//! Aa toggle cycles smart -> sensitive -> insensitive, and its
+//! W toggle restricts matches to whole words (see
+//! [`SearchOptions`]). Columns are cell (char) indices,
+//! matching the grid the UI paints. Matches do not overlap:
+//! `aa` in `aaa` is one match, then scanning resumes after it.
 
 /// One match: absolute line (0 = oldest scrollback line),
 /// starting cell column, and length in cells.
@@ -16,6 +18,57 @@ pub struct SearchMatch {
     pub line: usize,
     pub col: usize,
     pub len: usize,
+}
+
+/// Case handling for find. `Smart` is the default (see module
+/// docs); the other two are explicit overrides from the find
+/// bar's Aa toggle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseMode {
+    #[default]
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+impl CaseMode {
+    /// Aa toggle order: smart -> sensitive -> insensitive.
+    pub fn cycle(self) -> Self {
+        match self {
+            CaseMode::Smart => CaseMode::Sensitive,
+            CaseMode::Sensitive => CaseMode::Insensitive,
+            CaseMode::Insensitive => CaseMode::Smart,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            CaseMode::Smart => "smart case",
+            CaseMode::Sensitive => "match case",
+            CaseMode::Insensitive => "ignore case",
+        }
+    }
+    fn sensitive(self, query: &str) -> bool {
+        match self {
+            CaseMode::Smart => query.chars().any(|c| c.is_uppercase()),
+            CaseMode::Sensitive => true,
+            CaseMode::Insensitive => false,
+        }
+    }
+}
+
+/// Find options from the find bar toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case: CaseMode,
+    /// Only matches bounded by non-word characters (or line
+    /// edges). A query edge that is itself a non-word character
+    /// imposes no constraint on that side, so `error:` still
+    /// matches in `error: boom` but not in `xerror: boom`.
+    pub whole_word: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 fn fold(c: char, sensitive: bool) -> Vec<char> {
@@ -30,10 +83,19 @@ fn fold(c: char, sensitive: bool) -> Vec<char> {
 /// Empty / whitespace-only queries match nothing (a find bar
 /// full of spaces would otherwise highlight the whole grid).
 pub fn find_matches(lines: &[String], query: &str) -> Vec<SearchMatch> {
+    find_matches_with(lines, query, SearchOptions::default())
+}
+
+/// [`find_matches`] with explicit case / whole-word options.
+pub fn find_matches_with(
+    lines: &[String],
+    query: &str,
+    options: SearchOptions,
+) -> Vec<SearchMatch> {
     if query.trim().is_empty() {
         return Vec::new();
     }
-    let sensitive = query.chars().any(|c| c.is_uppercase());
+    let sensitive = options.case.sensitive(query);
     let needle: Vec<char> = query.chars().flat_map(|c| fold(c, sensitive)).collect();
     let qlen = query.chars().count();
     let mut out = Vec::new();
@@ -48,9 +110,21 @@ pub fn find_matches(lines: &[String], query: &str) -> Vec<SearchMatch> {
                 cols.push(col);
             }
         }
+        let cells: Vec<char> = line.chars().collect();
+        let whole_word_ok = |col: usize| -> bool {
+            if !options.whole_word {
+                return true;
+            }
+            let q: Vec<char> = query.chars().collect();
+            let before_ok = !is_word_char(q[0]) || col == 0 || !is_word_char(cells[col - 1]);
+            let end = col + qlen;
+            let after_ok =
+                !is_word_char(q[q.len() - 1]) || end >= cells.len() || !is_word_char(cells[end]);
+            before_ok && after_ok
+        };
         let mut i = 0usize;
         while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()] == needle[..] {
+            if hay[i..i + needle.len()] == needle[..] && whole_word_ok(cols[i]) {
                 out.push(SearchMatch {
                     line: line_idx,
                     col: cols[i],
@@ -151,6 +225,62 @@ mod tests {
         // misplace the following match.
         let l2 = lines(&["İstanbul crabby"]);
         assert_eq!(find_matches(&l2, "crabby")[0].col, 9);
+    }
+
+    #[test]
+    fn case_mode_overrides() {
+        let l = lines(&["Error error ERROR"]);
+        let opts = |case| SearchOptions {
+            case,
+            whole_word: false,
+        };
+        // Smart: lowercase query insensitive (3), mixed sensitive.
+        assert_eq!(
+            find_matches_with(&l, "error", opts(CaseMode::Smart)).len(),
+            3
+        );
+        assert_eq!(
+            find_matches_with(&l, "Error", opts(CaseMode::Smart)).len(),
+            1
+        );
+        // Sensitive: even lowercase query is exact.
+        let m = find_matches_with(&l, "error", opts(CaseMode::Sensitive));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].col, 6);
+        // Insensitive: even uppercase query folds.
+        assert_eq!(
+            find_matches_with(&l, "ERROR", opts(CaseMode::Insensitive)).len(),
+            3
+        );
+        assert_eq!(CaseMode::Smart.cycle(), CaseMode::Sensitive);
+        assert_eq!(CaseMode::Sensitive.cycle(), CaseMode::Insensitive);
+        assert_eq!(CaseMode::Insensitive.cycle(), CaseMode::Smart);
+    }
+
+    #[test]
+    fn whole_word_boundaries() {
+        let l = lines(&["error errors xerror error: (error) error_code error2"]);
+        let opts = SearchOptions {
+            case: CaseMode::Smart,
+            whole_word: true,
+        };
+        let cols: Vec<usize> = find_matches_with(&l, "error", opts)
+            .iter()
+            .map(|m| m.col)
+            .collect();
+        // error, error: , (error) match; errors/xerror/error_code/
+        // error2 do not (underscore and digits are word chars).
+        assert_eq!(cols, vec![0, 20, 28]);
+        // Non-word query edge imposes no constraint that side.
+        let m = find_matches_with(&lines(&["error: xerror:"]), "error:", opts);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].col, 0);
+        // Whole word at line edges and with unicode neighbours.
+        assert_eq!(
+            find_matches_with(&lines(&["caf\u{e9} error"]), "error", opts).len(),
+            1
+        );
+        assert!(find_matches_with(&lines(&["errors"]), "error", opts).is_empty());
     }
 
     #[test]

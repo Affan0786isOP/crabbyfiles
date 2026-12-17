@@ -612,6 +612,7 @@ mod tests {
         let manifest = crate::Manifest {
             channel: "stable".into(),
             generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
             rollout_percent: Some(65),
             entries: Vec::new(),
         };

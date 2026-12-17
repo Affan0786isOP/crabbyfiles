@@ -40,7 +40,7 @@
 //! record, the RAR4 salt), the reserved compression flags and
 //! the unknown-size flag, so fragments from different entries
 //! cannot silently merge. Entries a password cannot help with
-//! (solid, malformed/unknown encryption, pre-AES, ...) refuse
+//! (malformed/unknown encryption, pre-AES, ...) refuse
 //! by exact combination — generation, split/unsplit, stored/
 //! compressed — in [`RarEntry::unsupported_reason`], and
 //! header-encrypted volumes name their generation and, when a
@@ -52,8 +52,8 @@
 //! Single-volume [`list_rar`] still lists a lone volume's
 //! fragments, and reading a fragment through it is `Unsupported`.
 //!
-//! Compressed RAR5 entries (algorithm version 0, methods 1-5,
-//! non-solid) decode through the LZSS + Huffman stream the format
+//! Compressed RAR5 entries (algorithm version 0, methods 1-5)
+//! decode through the LZSS + Huffman stream the format
 //! carries: a chain of blocks (flags/checksum/size header; a block
 //! may carry fresh Huffman tables or reuse the previous block's),
 //! nibble-coded bit-length alphabet (20 symbols, 15 = escape) for
@@ -66,11 +66,24 @@
 //! unfiltered bytes). This follows the behaviour of libarchive's
 //! BSD-licensed RAR5 reader (Antoniak); the UnRAR source was not
 //! used. Split compressed entries decode once their fragments are
-//! merged from a complete volume set.
+//! merged from a complete volume set. Solid entries (per-file
+//! flag, or archive-level declaration marking every entry after
+//! the first data entry) decode in archive order through a
+//! dictionary chain: the window of earlier files' unpacked
+//! bytes (stored and decrypted entries feed it too), the Huffman
+//! tables a block may reuse from the previous file, the distance
+//! cache and the last match length all carry across entries
+//! until a non-solid entry resets the chain. Reading one solid
+//! entry rebuilds that chain from the last reset; extract
+//! decodes sequentially, once per pass. Per-entry CRC/BLAKE2sp
+//! verification is unchanged, and an earlier entry that cannot
+//! decode fails the solid target with no partial output.
 //!
 //! RAR5 encryption (version 0, AES-256-CBC) is supported for
-//! stored entries and for non-solid algorithm-version-0
-//! compressed entries (decrypt-then-unpack) through the
+//! stored entries and for algorithm-version-0
+//! compressed entries, solid included (decrypt-then-unpack
+//! against the dictionary chain; the verified plaintext feeds
+//! the window), through the
 //! `*_with_password` APIs: the
 //! file encryption extra record (KDF count, salt, IV, optional
 //! password check value, tweaked-checksum flag) is parsed,
@@ -90,7 +103,7 @@
 //! never retained.
 //!
 //! Compressed RAR4 entries with unpack version 29 (the RAR
-//! 2.9-4.x algorithm, methods 1-5, non-solid) decode through
+//! 2.9-4.x algorithm, methods 1-5) decode through
 //! their LZSS + Huffman stream: byte-aligned blocks, each block
 //! either PPMd or LZ (a keep-table flag says whether the 404
 //! code lengths -- 299 literal/length, 60 distance-slot, 17
@@ -101,13 +114,34 @@
 //! VM-filter (257) / repeat-last-match (258) / repeat-distance
 //! (259-262) / short-match (263-270, length 2) / long-match
 //! (>=271) commands, a 4-entry distance cache, and the
-//! low-distance repeat-16 mechanism. This follows the behaviour
-//! of libarchive's BSD-licensed RAR reader; the UnRAR source was
-//! not used. Split compressed entries decode once their
-//! fragments are merged from a complete volume set.
+//! low-distance repeat-16 mechanism. PPMd blocks decode through
+//! the variant-H context model (suffix contexts, SEE escape
+//! estimation, binary contexts, masking, rescale, and the unit
+//! sub-allocator whose layout decides model restarts) driven
+//! by RAR's carry-less range decoder, with the escape symbol
+//! dispatching literal-escape, new-block (switching between
+//! PPMd and LZ mid-file), end-of-file, match and run codes; a
+//! VM filter reached through an escape still refuses by name.
+//! This follows the behaviour of libarchive's BSD-licensed RAR
+//! reader and Shkarin's/Pavlov's public-domain PPMd variant H;
+//! the UnRAR source was not used. PPMd fixtures are spec-built
+//! (an independent encoder), so no WinRAR interop is claimed.
+//! Split compressed entries decode once their fragments are
+//! merged from a complete volume set. Solid RAR4 entries
+//! carry the dictionary chain, the delta length-table base,
+//! low-offset state and the PPMd context model (a non-reset
+//! PPMd block in a later file continues the model; the range
+//! coder restarts from each file's packed bytes and the
+//! trailing escape pair at each PPMd file's end is consumed
+//! so the model updates exactly as the encoder's did); an LZ
+//! file's end marker decides whether the next solid file
+//! starts with fresh tables or reuses the previous file's
+//! directly, and a stream ending without the marker leaves
+//! the next file to carry its own block header.
 //!
-//! Encrypted RAR4 entries (stored, and non-solid
-//! unpack-version-29 compressed via decrypt-then-unpack) and
+//! Encrypted RAR4 entries (stored, and
+//! unpack-version-29 compressed via decrypt-then-unpack, solid
+//! included) and
 //! encrypted RAR4 headers
 //! (unpack version 29+, the AES-128 generation) decrypt with a
 //! password through the `*_with_password` APIs: the RAR 3.x
@@ -121,20 +155,19 @@
 //! Header-encrypted archives carry an 8-byte salt before each
 //! encrypted header (header padded to 16 bytes, cipher
 //! re-initialised per header); file data keeps its own per-file
-//! salt. Solid encrypted entries and pre-AES
+//! salt. Pre-AES
 //! unpack versions (15/20/26) stay `Unsupported` even with the
 //! password. A wrong password on a compressed entry surfaces as
 //! wrong-password-or-corrupt (the decrypted stream fails to
-//! unpack or its CRC fails), except that a PPMd block or VM
-//! filter inside a correctly decrypted stream still reports
-//! `Unsupported`.
+//! unpack or its CRC fails), except that a VM filter inside a
+//! correctly decrypted stream still reports `Unsupported`.
 
 //!
-//! Header-detectable refusals (solid, unknown/reserved
+//! Header-detectable refusals (unknown/reserved
 //! compression method or algorithm/unpack version, reserved
 //! compression-information flags) are reported up front by
 //! [`RarEntry::unsupported_reason`] before any decoding, in the
-//! list, read, integrity-test and extract paths alike; PPMd and
+//! list, read, integrity-test and extract paths alike;
 //! VM-filter commands are only detectable inside the packed
 //! stream, so those refuse by name when reached and no partial
 //! output is returned or written. An archive-level solid flag
@@ -142,15 +175,11 @@
 //! after the first data entry solid, even if a writer omitted
 //! the per-file solid flag there.
 //!
-//! Honest limits: RAR4 PPMd blocks and VM-filter programs (the
-//! same limits as libarchive's RAR reader), RAR4 compressed
+//! Honest limits: VM-filter programs (including one reached
+//! through a PPMd escape), RAR4 compressed
 //! entries with unpack versions 15/20/26 (the older RAR
-//! 1.5/2.x algorithms), RAR 7.0 algorithm-version-1 entries,
-//! solid compressed entries, encrypted or not (their dictionary
-//! and tables
-//! continue from earlier files, which the per-entry read API
-//! does not carry), still list with full metadata; reading one
-//! returns
+//! 1.5/2.x algorithms) and RAR 7.0 algorithm-version-1 entries
+//! still list with full metadata; reading one returns
 //! [`ArchiveError::Unsupported`] naming the exact feature (see
 //! [`RarEntry::unsupported_reason`]; a decryptable encrypted
 //! entry has no such reason — it needs its password, not a
@@ -161,7 +190,11 @@
 //! carries a file-hash record (both tweaked — HMAC-SHA256 under
 //! the hash key — when the RAR5 encryption record says so; a
 //! mismatch is [`ArchiveError::HashMismatch`] and the data is
-//! never returned). For a split entry every non-final
+//! never returned). Solid fixtures are spec-built synthetic
+//! streams (no rar/unrar/7z tool on the build VM); interop with
+//! a WinRAR-produced solid archive is still owed, and RAR5
+//! filter ranges in a solid entry are read as addressing that
+//! entry, not the dictionary window. For a split entry every non-final
 //! fragment's hash record covers that fragment's packed bytes
 //! and is verified as such; the final fragment's covers the
 //! whole unpacked data. An unknown future hash-record type is
@@ -353,18 +386,18 @@ impl RarEntry {
     /// Why this entry cannot be extracted even with the
     /// complete volume set and (for encrypted entries) the
     /// correct password, when that is knowable from its header
-    /// alone: solid compressed data, an unknown/reserved
+    /// alone: an unknown/reserved
     /// compression method (including an unknown RAR4 method
     /// byte), algorithm or unpack version, reserved
     /// compression-information flags, or an encrypted entry a
-    /// password cannot help with (solid, malformed or
+    /// password cannot help with (malformed or
     /// unknown-version encryption record, implausible KDF
     /// count, unknown unpacked size, pre-AES cipher, missing
     /// salt), named distinctly for stored vs compressed and
     /// split-volume vs unsplit entries in both generations.
     /// `None` does not promise the packed stream decodes: a
-    /// RAR4 PPMd block or VM-filter command is only visible
-    /// inside the stream and refuses by name at read time, and
+    /// RAR4 VM-filter command is only visible inside the
+    /// stream and refuses by name at read time, and
     /// a decryptable encrypted entry still needs its password
     /// (password-required is not unsupported). Stored entries
     /// at recognized old unpack versions have no reason
@@ -396,11 +429,6 @@ impl RarEntry {
             if self.method > 5 {
                 return Some(
                     "rar5 unknown compression method (only stored and methods 1-5 can be extracted)",
-                );
-            }
-            if self.solid && self.method != 0 {
-                return Some(
-                    "rar5 solid compressed entry (dictionary continues from earlier files)",
                 );
             }
             return None;
@@ -436,9 +464,6 @@ impl RarEntry {
             return Some(
                 "rar4 unknown unpack version (only versions 15, 20, 26 and 29 are recognized)",
             );
-        }
-        if self.solid && self.method != 0 {
-            return Some("rar4 solid compressed entry (dictionary continues from earlier files)");
         }
         None
     }
@@ -487,12 +512,6 @@ impl RarEntry {
                     (false, (false, false)) => "rar5 encrypted compressed entry at unknown compression algorithm version (only RAR 5.0 entries can be extracted; password cannot help)",
                 });
             }
-            if self.solid && self.method != 0 {
-                return Some(match self.split {
-                    true => "rar5 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                    false => "rar5 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                });
-            }
             let Some(encryption) = &self.encryption else {
                 // Malformed/truncated record: listed as encrypted
                 // (main's listing resilience), refused precisely
@@ -539,16 +558,6 @@ impl RarEntry {
                 });
             }
         }
-        if self.solid {
-            // Compressed solid and stored solid alike stay
-            // list-only when encrypted (main's read path).
-            return Some(match kind {
-                (true, true) => "rar4 encrypted split-volume solid stored entry (dictionary continues from earlier files; password cannot help)",
-                (true, false) => "rar4 encrypted split-volume solid compressed entry (dictionary continues from earlier files; password cannot help)",
-                (false, true) => "rar4 encrypted solid stored entry (dictionary continues from earlier files; password cannot help)",
-                (false, false) => "rar4 encrypted solid compressed entry (dictionary continues from earlier files; password cannot help)",
-            });
-        }
         if self.algorithm_version < 29 {
             return Some(match kind {
                 (true, true) => "rar4 encrypted split-volume stored entry from the pre-AES cipher generation (unpack version below 29; password cannot help)",
@@ -591,10 +600,11 @@ impl RarEntry {
     }
 
     /// True when this entry's bytes can be read: stored, a
-    /// non-solid RAR5 algorithm-version-0 compressed entry, or a
-    /// non-solid RAR4 unpack-version-29 compressed entry (a
-    /// PPMd block or VM filter inside such an entry still
-    /// refuses at read time); unencrypted, not a link, and every
+    /// RAR5 algorithm-version-0 compressed entry, or a
+    /// RAR4 unpack-version-29 compressed entry, solid entries
+    /// included (their read rebuilds the dictionary chain; a
+    /// VM filter inside such an entry still refuses at read
+    /// time); unencrypted, not a link, and every
     /// fragment present (use [`read_rar_entry`] for a
     /// single-volume listing, [`read_rar_entry_volumes`] /
     /// [`RarVolumeSet::read_entry`] for a merged multi-volume
@@ -612,13 +622,14 @@ impl RarEntry {
     /// True when this is an encrypted entry that a password can
     /// actually decrypt (and unpack, when compressed): RAR5
     /// AES-256 (encryption record version 0, sane KDF count;
-    /// compressed entries must be non-solid algorithm version 0)
-    /// or RAR4 AES-128 (non-solid, per-file salt present; stored
+    /// compressed entries must be algorithm version 0)
+    /// or RAR4 AES-128 (per-file salt present; stored
     /// entries unpack version 29+ — the AES generation, older
     /// versions used other ciphers — compressed entries exactly
     /// unpack version 29, the only compressed algorithm the
-    /// reader decodes). Solid encrypted entries stay list-only,
-    /// as do RAR4 PPMd/VM-filter streams (only detectable after
+    /// reader decodes). Solid encrypted entries decrypt the
+    /// same way and unpack against the dictionary chain; RAR4
+    /// VM-filter streams stay list-only (only detectable after
     /// decryption). The password-aware readers still verify the
     /// RAR5 password check value (when present) and the data
     /// CRC before returning bytes.
@@ -632,15 +643,15 @@ impl RarEntry {
         }
         if self.is_rar5 {
             !self.unknown_size
-                && (self.method == 0 || (!self.solid && self.algorithm_version == 0))
+                && (self.method == 0 || self.algorithm_version == 0)
                 && self
                     .encryption
                     .as_ref()
                     .is_some_and(|e| e.version == 0 && e.kdf_count <= MAX_KDF_COUNT)
         } else if self.method == 0 {
-            !self.solid && self.algorithm_version >= 29 && self.salt.is_some()
+            self.algorithm_version >= 29 && self.salt.is_some()
         } else {
-            !self.solid && self.algorithm_version == 29 && self.salt.is_some()
+            self.algorithm_version == 29 && self.salt.is_some()
         }
     }
 
@@ -2048,6 +2059,7 @@ impl BitReader<'_> {
 
 /// Canonical Huffman table built from code lengths (0 = unused).
 /// Codes are assigned in (length, symbol) order, as in the format.
+#[derive(Clone)]
 struct Huffman {
     /// Symbols sorted by (length, symbol).
     symbols: Vec<u16>,
@@ -2121,6 +2133,7 @@ impl Huffman {
     }
 }
 
+#[derive(Clone)]
 struct Rar5Tables {
     literal: Huffman,
     distance: Huffman,
@@ -2369,19 +2382,41 @@ fn apply_rar5_filter(out: &mut [u8], raw: &[u8], filter: &Rar5Filter) {
     }
 }
 
-/// Decode a whole RAR5 compressed entry's packed bytes.
-/// `expected` is the unpacked size when the header records one.
+/// Decoder state a solid RAR5 entry inherits from the entries
+/// before it: Huffman tables (a block may reuse the previous
+/// file's by clearing its table-present flag), the distance
+/// cache and the last match length. The dictionary window
+/// itself travels separately in [`SolidChain`].
+#[derive(Default)]
+struct Rar5State {
+    tables: Option<Rar5Tables>,
+    dist_cache: [usize; 4],
+    last_len: usize,
+}
+
 /// Decode a RAR5 compressed stream. `max_trailing` bounds bytes
 /// allowed after the last block: 0 for a plain entry (the packed
 /// size is the stream size), 15 for an encrypted entry (the CBC
 /// padding that rounds the ciphertext up to a 16-byte multiple).
-fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) -> Result<Vec<u8>> {
-    let cap = expected.unwrap_or(MAX_UNKNOWN_UNPACKED);
-    let mut out: Vec<u8> = Vec::new();
+/// `window` is the solid dictionary (earlier files' unpacked
+/// bytes, empty for a non-solid entry): matches may reach back
+/// into it, and `state` carries tables/distance cache across
+/// solid entries. Returns only this entry's bytes (filters
+/// applied; filter ranges address this entry, not the window).
+fn decompress_rar5(
+    packed: &[u8],
+    expected: Option<u64>,
+    max_trailing: usize,
+    window: &[u8],
+    state: &mut Rar5State,
+) -> Result<Vec<u8>> {
+    let base = window.len();
+    let cap = base as u64 + expected.unwrap_or(MAX_UNKNOWN_UNPACKED);
+    let mut out: Vec<u8> = window.to_vec();
     let mut filters: Vec<Rar5Filter> = Vec::new();
-    let mut tables: Option<Rar5Tables> = None;
-    let mut dist_cache = [0usize; 4];
-    let mut last_len = 0usize;
+    let mut tables: Option<Rar5Tables> = state.tables.take();
+    let mut dist_cache = state.dist_cache;
+    let mut last_len = state.last_len;
     let mut at = 0usize;
     let mut saw_last_block = false;
 
@@ -2481,7 +2516,7 @@ fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) ->
                 }
                 256 => {
                     let previous = filters.last().map(|f| (f.start, f.len));
-                    filters.push(parse_rar5_filter(&mut reader, out.len(), previous)?);
+                    filters.push(parse_rar5_filter(&mut reader, out.len() - base, previous)?);
                 }
                 257 => {
                     if last_len != 0 {
@@ -2544,25 +2579,29 @@ fn decompress_rar5(packed: &[u8], expected: Option<u64>, max_trailing: usize) ->
         ));
     }
     if let Some(expected) = expected {
-        if out.len() as u64 != expected {
+        if (out.len() - base) as u64 != expected {
             return Err(ArchiveError::Invalid(
                 "rar5 decoded size does not match the unpacked size",
             ));
         }
     }
+    state.tables = tables;
+    state.dist_cache = dist_cache;
+    state.last_len = last_len;
+    let current = &out[base..];
     if filters.is_empty() {
-        return Ok(out);
+        return Ok(current.to_vec());
     }
     for filter in &filters {
-        if filter.start + filter.len > out.len() {
+        if filter.start + filter.len > current.len() {
             return Err(ArchiveError::Invalid(
                 "rar5 filter range exceeds the decoded data",
             ));
         }
     }
-    let mut filtered = out.clone();
+    let mut filtered = current.to_vec();
     for filter in &filters {
-        apply_rar5_filter(&mut filtered, &out, filter);
+        apply_rar5_filter(&mut filtered, current, filter);
     }
     Ok(filtered)
 }
@@ -2592,8 +2631,1286 @@ fn copy_match(
 // (archive_read_support_format_rar.c): byte-aligned blocks with
 // a PPMd/LZ flag, delta-coded Huffman table lengths, command
 // codes, distance cache and low-distance repeats. Written from
-// that behaviour, not from UnRAR. PPMd blocks and VM-filter
-// programs are `Unsupported`, as they are there.
+// that behaviour, not from UnRAR. VM-filter programs are
+// `Unsupported`, as they are there. PPMd blocks (below) decode
+// through the variant-H context model; only a VM filter
+// reached through a PPMd escape refuses.
+
+// ---------- PPMd variant H, stage 1: block header + coder ----------
+//
+// A PPMd block starts byte-aligned: a 1 bit, then 7 flag bits.
+// Flag 0x20 resets the model: a memory byte follows (the model
+// gets (byte + 1) MiB, 1-256 MiB) and the low 5 flag bits give
+// the model order as value + 1, stretched above 16 by
+// 16 + (order - 16) * 3 (so orders 2..=64; order 1 is not a
+// model and is corrupt). Flag 0x40 says an escape byte follows
+// the memory byte; without it the escape symbol is 2. The
+// escape symbol, when the model emits it, introduces a control
+// code (new block / end of file / filter / short match) in the
+// symbol stream. Without the reset flag the block continues a
+// model an earlier block (or, solid, an earlier file) built.
+//
+// The coder is Subbotin's carry-less range decoder as RAR
+// drives it, not 7-Zip's: low/code/range are 32-bit, the code
+// register loads 4 bytes up front, and renormalisation shifts a
+// byte in while the top byte of [low, low + range) is settled,
+// or, when range falls below 0x8000 with the top byte unsettled,
+// first clamps range to the distance from low to the next
+// 0x8000 boundary (that clamp is what makes it carry-less).
+// Escape estimation is PPMd's: SEE contexts (25 x 16 in the
+// full model) for multi-symbol contexts and adaptive binary
+// probabilities (scale 2^14) for single-symbol ones, with the
+// expected-escape table seeding a fresh context's escape
+// frequency from the binary probability that just escaped.
+// Constants and update rules are Dmitry Shkarin's public-domain
+// PPMd variant H (2001), as Igor Pavlov's public-domain Ppmd7
+// restates them; the code here is written from those rules.
+
+/// Parsed PPMd block header. `order`/`memory_bytes` are present
+/// only on a model-reset block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PpmdBlockHeader {
+    reset: bool,
+    order: Option<u8>,
+    memory_bytes: Option<u32>,
+    escape: u8,
+}
+
+/// Parse the 7 flag bits and any parameter bytes after a PPMd
+/// block's leading 1 bit (already consumed). Leaves `reader`
+/// byte-aligned at the range-coded symbol stream.
+fn parse_ppmd_block_header(reader: &mut BitReader) -> Result<PpmdBlockHeader> {
+    let total_bits = reader.data.len() * 8;
+    let truncated = ArchiveError::Invalid("rar4 truncated data in PPMd block header");
+    if reader.pos + 7 > total_bits {
+        return Err(truncated);
+    }
+    let flags = reader.bits(7);
+    let reset = flags & 0x20 != 0;
+    let mut order = None;
+    let mut memory_bytes = None;
+    if reset {
+        if reader.pos + 8 > total_bits {
+            return Err(truncated);
+        }
+        let memory = reader.bits(8);
+        memory_bytes = Some((memory + 1) << 20);
+        let mut max_order = (flags & 0x1f) + 1;
+        if max_order > 16 {
+            max_order = 16 + (max_order - 16) * 3;
+        }
+        if max_order < 2 {
+            return Err(ArchiveError::Invalid("rar4 PPMd block with model order 1"));
+        }
+        order = Some(max_order as u8);
+    }
+    let escape = if flags & 0x40 != 0 {
+        if reader.pos + 8 > total_bits {
+            return Err(truncated);
+        }
+        reader.bits(8) as u8
+    } else {
+        2
+    };
+    Ok(PpmdBlockHeader {
+        reset,
+        order,
+        memory_bytes,
+        escape,
+    })
+}
+
+/// Carry-less range decoder over a packed slice. `pos` is the
+/// next byte to shift into `code`; the model stage reads symbols
+/// through `threshold`/`decode`/`decode_bit` exactly as the
+/// encoder wrote them.
+struct PpmdRangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    low: u32,
+    code: u32,
+    range: u32,
+}
+
+impl<'a> PpmdRangeDecoder<'a> {
+    /// Start at byte `pos`, loading the 4-byte code register.
+    fn new(data: &'a [u8], pos: usize) -> Result<Self> {
+        if pos + 4 > data.len() {
+            return Err(ArchiveError::Invalid(
+                "rar4 truncated data in PPMd range decoder",
+            ));
+        }
+        let code = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        Ok(Self {
+            data,
+            pos: pos + 4,
+            low: 0,
+            code,
+            range: 0xffff_ffff,
+        })
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        loop {
+            if self.range == 0 {
+                return Err(ArchiveError::Invalid("rar4 PPMd range coder underflow"));
+            }
+            if self.low ^ self.low.wrapping_add(self.range) < 1 << 24 {
+                // Top byte of the interval is settled: shift it out.
+            } else if self.range < 0x8000 {
+                // Unsettled but narrow: clamp to the next 0x8000
+                // boundary so no carry can reach emitted bytes.
+                self.range = self.low.wrapping_neg() & 0x7fff;
+                if self.range == 0 {
+                    return Err(ArchiveError::Invalid("rar4 PPMd range coder underflow"));
+                }
+            } else {
+                return Ok(());
+            }
+            let byte = *self.data.get(self.pos).ok_or(ArchiveError::Invalid(
+                "rar4 truncated data in PPMd range decoder",
+            ))?;
+            self.pos += 1;
+            self.code = (self.code << 8) | u32::from(byte);
+            self.range <<= 8;
+            self.low <<= 8;
+        }
+    }
+
+    /// Scale `range` to a model total and return where the code
+    /// falls in it; the caller picks the symbol whose
+    /// [start, start + size) contains the threshold, then calls
+    /// `decode(start, size)`.
+    fn threshold(&mut self, total: u32) -> u32 {
+        self.range /= total;
+        self.code.wrapping_sub(self.low) / self.range
+    }
+
+    fn decode(&mut self, start: u32, size: u32) -> Result<()> {
+        self.low = self.low.wrapping_add(start.wrapping_mul(self.range));
+        self.range = self.range.wrapping_mul(size);
+        self.normalize()
+    }
+
+    /// Decode one binary decision whose outcome-0 probability is
+    /// `prob0` on the 2^14 scale. Returns true for outcome 1
+    /// (in PPMd terms: the single-symbol context escaped).
+    fn decode_bit(&mut self, prob0: u32) -> Result<bool> {
+        let bound = (self.range >> 14) * prob0;
+        let bit = self.code.wrapping_sub(self.low) >= bound;
+        if bit {
+            self.low = self.low.wrapping_add(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        self.normalize()?;
+        Ok(bit)
+    }
+}
+
+/// One secondary-escape-estimation context. The full model holds
+/// a 25 x 16 table of these, indexed by the non-excluded symbol
+/// count and context shape; stage 1 lands the cell arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PpmdSee {
+    summ: u16,
+    shift: u8,
+    count: u8,
+}
+
+impl PpmdSee {
+    /// Initial cell for table row `index` (0..25).
+    fn new(index: u32) -> Self {
+        Self {
+            summ: ((5 * index + 10) << 3) as u16,
+            shift: 3,
+            count: 4,
+        }
+    }
+
+    /// Escape frequency estimate; consumes it from the sum, as
+    /// the encoder's identical computation does. The `r == 0`
+    /// bump keeps a drained cell's escape at 1, never 0.
+    fn escape_freq(&mut self) -> u32 {
+        let r = u32::from(self.summ >> self.shift);
+        self.summ -= r as u16;
+        r + u32::from(r == 0)
+    }
+
+    /// Age the cell after a symbol is found through it: the sum
+    /// doubles (and the shift grows) on a lengthening period,
+    /// up to shift 7.
+    fn update(&mut self) {
+        if self.shift < 7 {
+            self.count -= 1;
+            if self.count == 0 {
+                self.summ <<= 1;
+                self.count = 3 << self.shift;
+                self.shift += 1;
+            }
+        }
+    }
+}
+
+/// Expected escape frequency by the top 4 bits of the binary
+/// probability that just escaped (prob >> 10 on the 2^14 scale).
+const PPMD_EXP_ESCAPE: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2];
+
+/// Adapt a binary-context probability (2^14 scale) after its
+/// outcome: toward the outcome by the PPMd mean step. `escaped`
+/// is outcome 1 (the context's one symbol was not the byte).
+fn ppmd_bin_prob_update(prob: u16, escaped: bool) -> u16 {
+    let mean = (u32::from(prob) + 32) >> 7;
+    if escaped {
+        (u32::from(prob) - mean) as u16
+    } else {
+        (u32::from(prob) + 128 - mean) as u16
+    }
+}
+
+// ---------- PPMd variant H, stage 2: context model ----------
+//
+// The model is Shkarin's variant H as Pavlov's public-domain
+// Ppmd7 restates it, written here from those rules (no UnRAR
+// source). Layout is part of the format: the encoder's model
+// lives in one block of the declared size, text growing up from
+// the start, state blocks allocated upward and contexts downward
+// from the end, through a unit sub-allocator (12-byte units,
+// free lists by size class, adjacent free blocks glued when the
+// gap runs out). When text meets the units or allocation fails,
+// the model restarts empty -- at exactly the symbol the
+// encoder's did, which is why offsets, not just statistics,
+// must match. The backing store here is sparse (16 KiB pages
+// made on first write) so a header declaring 256 MiB does not
+// allocate 256 MiB for a short file; every offset and restart
+// point is the declared layout's.
+//
+// A context is 12 bytes in that block: symbol count, frequency
+// sum (including the escape share), state-list offset, suffix
+// context offset (the context without its oldest byte). A
+// one-symbol context keeps its state inline where the sum and
+// list offset would be. A state is 6 bytes: symbol, frequency
+// (1..=124, 128 in a binary context), successor -- either the
+// longer context this symbol leads to, or a text offset while
+// that context is still to be created.
+
+const PPMD_UNIT: u32 = 12;
+const PPMD_MAX_FREQ: u32 = 124;
+const PPMD_NUM_INDEXES: usize = 38;
+const PPMD_INIT_BIN_ESC: [u32; 8] = [
+    0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051,
+];
+
+struct PpmdModel {
+    size: u32,
+    align: u32,
+    pages: Vec<Option<Box<[u8; 1 << 14]>>>,
+    text: u32,
+    units_start: u32,
+    lo_unit: u32,
+    hi_unit: u32,
+    top: u32,
+    glue_count: u32,
+    free_list: [u32; PPMD_NUM_INDEXES],
+    indx2units: [u8; PPMD_NUM_INDEXES],
+    units2indx: [u8; 128],
+    ns2indx: [u8; 256],
+    ns2bsindx: [u8; 256],
+    hb2flag: [u8; 256],
+    see: [[PpmdSee; 16]; 25],
+    dummy_see: PpmdSee,
+    bin_summ: [[u16; 64]; 128],
+    min_context: u32,
+    max_context: u32,
+    found_state: u32,
+    order_fall: u32,
+    init_esc: u32,
+    prev_success: u32,
+    max_order: u32,
+    hi_bits_flag: u32,
+    run_length: i32,
+    init_rl: i32,
+}
+
+impl PpmdModel {
+    fn new(size: u32, order: u32) -> Self {
+        let align = 4 - (size & 3);
+        let total = (align + size + PPMD_UNIT) as usize;
+        let mut model = Self {
+            size,
+            align,
+            pages: (0..total.div_ceil(1 << 14)).map(|_| None).collect(),
+            text: 0,
+            units_start: 0,
+            lo_unit: 0,
+            hi_unit: 0,
+            top: 0,
+            glue_count: 0,
+            free_list: [0; PPMD_NUM_INDEXES],
+            indx2units: [0; PPMD_NUM_INDEXES],
+            units2indx: [0; 128],
+            ns2indx: [0; 256],
+            ns2bsindx: [0; 256],
+            hb2flag: [0; 256],
+            see: [[PpmdSee {
+                summ: 0,
+                shift: 3,
+                count: 4,
+            }; 16]; 25],
+            dummy_see: PpmdSee {
+                summ: 0,
+                shift: 7,
+                count: 64,
+            },
+            bin_summ: [[0; 64]; 128],
+            min_context: 0,
+            max_context: 0,
+            found_state: 0,
+            order_fall: 0,
+            init_esc: 0,
+            prev_success: 0,
+            max_order: order,
+            hi_bits_flag: 0,
+            run_length: 0,
+            init_rl: 0,
+        };
+        // Size classes: 1,2,3,4 units four times over in steps
+        // of 1..4, then 4-unit steps to 128.
+        let mut k = 0usize;
+        for index in 0..PPMD_NUM_INDEXES {
+            let step = if index < 12 { index / 4 + 1 } else { 4 };
+            for _ in 0..step {
+                model.units2indx[k] = index as u8;
+                k += 1;
+            }
+            model.indx2units[index] = k as u8;
+        }
+        model.ns2bsindx[1] = 2;
+        for slot in &mut model.ns2bsindx[2..11] {
+            *slot = 4;
+        }
+        for slot in &mut model.ns2bsindx[11..] {
+            *slot = 6;
+        }
+        for i in 0..3 {
+            model.ns2indx[i] = i as u8;
+        }
+        let (mut m, mut left) = (3u8, 1i32);
+        for slot in &mut model.ns2indx[3..] {
+            *slot = m;
+            left -= 1;
+            if left == 0 {
+                m += 1;
+                left = i32::from(m) - 2;
+            }
+        }
+        for slot in &mut model.hb2flag[0x40..] {
+            *slot = 8;
+        }
+        model.restart();
+        model
+    }
+
+    // Sparse backing store. Out-of-range reads return 0 and
+    // writes are dropped: offsets come only from the allocator
+    // and from fields this code wrote, so reaching either means
+    // a corrupt stream has already diverged, and the decode
+    // bounds checks name it Invalid rather than panicking.
+    fn byte(&self, at: u32) -> u8 {
+        match self.pages.get((at >> 14) as usize) {
+            Some(Some(page)) => page[(at & 0x3fff) as usize],
+            _ => 0,
+        }
+    }
+    fn set_byte(&mut self, at: u32, value: u8) {
+        if let Some(slot) = self.pages.get_mut((at >> 14) as usize) {
+            let page = slot.get_or_insert_with(|| Box::new([0; 1 << 14]));
+            page[(at & 0x3fff) as usize] = value;
+        }
+    }
+    fn u16_at(&self, at: u32) -> u32 {
+        u32::from(self.byte(at)) | (u32::from(self.byte(at + 1)) << 8)
+    }
+    fn put16(&mut self, at: u32, value: u32) {
+        self.set_byte(at, value as u8);
+        self.set_byte(at + 1, (value >> 8) as u8);
+    }
+    fn u32_at(&self, at: u32) -> u32 {
+        self.u16_at(at) | (self.u16_at(at + 2) << 16)
+    }
+    fn put32(&mut self, at: u32, value: u32) {
+        self.put16(at, value);
+        self.put16(at + 2, value >> 16);
+    }
+    fn num_stats(&self, ctx: u32) -> u32 {
+        self.u16_at(ctx)
+    }
+    fn set_num_stats(&mut self, ctx: u32, value: u32) {
+        self.put16(ctx, value);
+    }
+    fn summ_freq(&self, ctx: u32) -> u32 {
+        self.u16_at(ctx + 2)
+    }
+    fn set_summ_freq(&mut self, ctx: u32, value: u32) {
+        self.put16(ctx + 2, value);
+    }
+    fn stats(&self, ctx: u32) -> u32 {
+        self.u32_at(ctx + 4)
+    }
+    fn set_stats(&mut self, ctx: u32, value: u32) {
+        self.put32(ctx + 4, value);
+    }
+    fn suffix(&self, ctx: u32) -> u32 {
+        self.u32_at(ctx + 8)
+    }
+    fn set_suffix(&mut self, ctx: u32, value: u32) {
+        self.put32(ctx + 8, value);
+    }
+    fn symbol(&self, state: u32) -> u8 {
+        self.byte(state)
+    }
+    fn freq(&self, state: u32) -> u32 {
+        u32::from(self.byte(state + 1))
+    }
+    fn set_freq(&mut self, state: u32, value: u32) {
+        self.set_byte(state + 1, value as u8);
+    }
+    fn successor(&self, state: u32) -> u32 {
+        self.u32_at(state + 2)
+    }
+    fn set_successor(&mut self, state: u32, value: u32) {
+        self.put32(state + 2, value);
+    }
+    fn copy_state(&mut self, to: u32, from: u32) {
+        for i in 0..6 {
+            let value = self.byte(from + i);
+            self.set_byte(to + i, value);
+        }
+    }
+    fn swap_states(&mut self, a: u32, b: u32) {
+        for i in 0..6 {
+            let (x, y) = (self.byte(a + i), self.byte(b + i));
+            self.set_byte(a + i, y);
+            self.set_byte(b + i, x);
+        }
+    }
+    fn index_of(&self, units: u32) -> usize {
+        self.units2indx[(units - 1) as usize] as usize
+    }
+    fn units_of(&self, index: usize) -> u32 {
+        u32::from(self.indx2units[index])
+    }
+
+    // ---- sub-allocator ----
+    fn insert_node(&mut self, node: u32, index: usize) {
+        let head = self.free_list[index];
+        self.put32(node, head);
+        self.free_list[index] = node;
+    }
+    fn remove_node(&mut self, index: usize) -> u32 {
+        let node = self.free_list[index];
+        self.free_list[index] = self.u32_at(node);
+        node
+    }
+    fn split_block(&mut self, mut block: u32, old_index: usize, new_index: usize) {
+        let count = self.units_of(old_index) - self.units_of(new_index);
+        block += self.units_of(new_index) * PPMD_UNIT;
+        let mut index = self.index_of(count);
+        if self.units_of(index) != count {
+            index -= 1;
+            let k = self.units_of(index);
+            self.insert_node(block + k * PPMD_UNIT, (count - k - 1) as usize);
+        }
+        self.insert_node(block, index);
+    }
+    /// Join adjacent free blocks. Free blocks are threaded
+    /// through a sentinel unit above the model block; a stamp
+    /// of 0 in the first word marks a free block (a live
+    /// context's symbol count is never 0).
+    fn glue_free_blocks(&mut self) {
+        let head = self.top;
+        let mut n = head;
+        self.glue_count = 255;
+        for index in 0..PPMD_NUM_INDEXES {
+            let nu = self.units_of(index);
+            let mut next = self.free_list[index];
+            self.free_list[index] = 0;
+            while next != 0 {
+                let node = next;
+                self.put32(node + 4, n);
+                self.put32(n + 8, next);
+                n = next;
+                next = self.u32_at(node);
+                self.put16(node, 0);
+                self.put16(node + 2, nu);
+            }
+        }
+        self.put16(head, 1);
+        self.put32(head + 4, n);
+        self.put32(n + 8, head);
+        if self.lo_unit != self.hi_unit {
+            self.put16(self.lo_unit, 1);
+        }
+        while n != head {
+            let node = n;
+            let mut nu = self.u16_at(node + 2);
+            loop {
+                let node2 = node + nu * PPMD_UNIT;
+                nu += self.u16_at(node2 + 2);
+                if self.u16_at(node2) != 0 || nu >= 0x1_0000 {
+                    break;
+                }
+                let (prev, next) = (self.u32_at(node2 + 8), self.u32_at(node2 + 4));
+                self.put32(prev + 4, next);
+                self.put32(next + 8, prev);
+                self.put16(node + 2, nu);
+            }
+            n = self.u32_at(node + 4);
+        }
+        n = self.u32_at(head + 4);
+        while n != head {
+            let mut node = n;
+            let next = self.u32_at(node + 4);
+            let mut nu = self.u16_at(node + 2);
+            while nu > 128 {
+                self.insert_node(node, PPMD_NUM_INDEXES - 1);
+                nu -= 128;
+                node += 128 * PPMD_UNIT;
+            }
+            let mut index = self.index_of(nu);
+            if self.units_of(index) != nu {
+                index -= 1;
+                let k = self.units_of(index);
+                self.insert_node(node + k * PPMD_UNIT, (nu - k - 1) as usize);
+            }
+            self.insert_node(node, index);
+            n = next;
+        }
+    }
+    /// Allocate when the free list and the unit gap are empty;
+    /// 0 when the model memory is out (the caller restarts).
+    fn alloc_units_rare(&mut self, index: usize) -> u32 {
+        if self.glue_count == 0 {
+            self.glue_free_blocks();
+            if self.free_list[index] != 0 {
+                return self.remove_node(index);
+            }
+        }
+        let mut at = index;
+        loop {
+            at += 1;
+            if at == PPMD_NUM_INDEXES {
+                let bytes = self.units_of(index) * PPMD_UNIT;
+                self.glue_count -= 1;
+                if self.units_start - self.text > bytes {
+                    self.units_start -= bytes;
+                    return self.units_start;
+                }
+                return 0;
+            }
+            if self.free_list[at] != 0 {
+                break;
+            }
+        }
+        let block = self.remove_node(at);
+        self.split_block(block, at, index);
+        block
+    }
+    fn alloc_units(&mut self, index: usize) -> u32 {
+        if self.free_list[index] != 0 {
+            return self.remove_node(index);
+        }
+        let bytes = self.units_of(index) * PPMD_UNIT;
+        if bytes <= self.hi_unit - self.lo_unit {
+            let block = self.lo_unit;
+            self.lo_unit += bytes;
+            return block;
+        }
+        self.alloc_units_rare(index)
+    }
+    fn shrink_units(&mut self, old: u32, old_nu: u32, new_nu: u32) -> u32 {
+        let (i0, i1) = (self.index_of(old_nu), self.index_of(new_nu));
+        if i0 == i1 {
+            return old;
+        }
+        if self.free_list[i1] != 0 {
+            let block = self.remove_node(i1);
+            for i in 0..new_nu * PPMD_UNIT {
+                let value = self.byte(old + i);
+                self.set_byte(block + i, value);
+            }
+            self.insert_node(old, i0);
+            return block;
+        }
+        self.split_block(old, i0, i1);
+        old
+    }
+
+    /// Empty the model: a root context holding all 256 symbols
+    /// at frequency 1. Units take seven eighths of the declared
+    /// memory from its end down; text takes the rest. The
+    /// expected-escape seed and high-bits flag carry over a
+    /// restart, as in the reference model.
+    fn restart(&mut self) {
+        self.free_list = [0; PPMD_NUM_INDEXES];
+        self.text = self.align;
+        let units = self.size / 8 / PPMD_UNIT * 7 * PPMD_UNIT;
+        self.lo_unit = self.align + self.size - units;
+        self.hi_unit = self.align + self.size;
+        self.top = self.hi_unit;
+        self.units_start = self.lo_unit;
+        self.glue_count = 0;
+        self.order_fall = self.max_order;
+        self.init_rl = -(self.max_order.min(12) as i32) - 1;
+        self.run_length = self.init_rl;
+        self.prev_success = 0;
+        self.hi_unit -= PPMD_UNIT;
+        self.min_context = self.hi_unit;
+        self.max_context = self.hi_unit;
+        self.set_suffix(self.min_context, 0);
+        self.set_num_stats(self.min_context, 256);
+        self.set_summ_freq(self.min_context, 257);
+        self.found_state = self.lo_unit;
+        self.set_stats(self.min_context, self.lo_unit);
+        for i in 0..256u32 {
+            let state = self.lo_unit + i * 6;
+            self.set_byte(state, i as u8);
+            self.set_byte(state + 1, 1);
+            self.set_successor(state, 0);
+        }
+        self.lo_unit += 128 * PPMD_UNIT;
+        for index in 0..128usize {
+            for k in 0..8usize {
+                let value = ((1 << 14) - PPMD_INIT_BIN_ESC[k] / (index as u32 + 2)) as u16;
+                for m in (0..64).step_by(8) {
+                    self.bin_summ[index][k + m] = value;
+                }
+            }
+        }
+        for (index, row) in self.see.iter_mut().enumerate() {
+            for cell in row.iter_mut() {
+                *cell = PpmdSee::new(index as u32);
+            }
+        }
+    }
+
+    /// Find a symbol's state in a context. The reference model
+    /// searches without a bound: when a successor already
+    /// points at a context, the byte read as the following
+    /// symbol is that context's symbol-count low byte, which
+    /// need not be in the list, and the search runs into the
+    /// adjacent model memory -- deterministic because the
+    /// layout and contents match the encoder's exactly; the
+    /// scan stops at the top of the model block.
+    fn find_state(&self, context: u32, symbol: u8) -> Option<u32> {
+        // Page-wise scan: a valid search can run from the state
+        // blocks through the (zero) gap to the contexts at the
+        // top of the model, and must find the same state the
+        // encoder's scan found.
+        let start = self.stats(context);
+        let mut state = start;
+        while state < self.top {
+            let page_index = (state >> 14) as usize;
+            let page_end = ((page_index as u32 + 1) << 14).min(self.top);
+            match self.pages.get(page_index) {
+                Some(Some(page)) => {
+                    let mut at = state;
+                    while at < page_end {
+                        if page[(at & 0x3fff) as usize] == symbol {
+                            return Some(at);
+                        }
+                        at += 6;
+                    }
+                    state = at;
+                }
+                _ => {
+                    if symbol == 0 {
+                        return Some(state);
+                    }
+                    // Skip the zero page, keeping the 6-byte stride.
+                    let skip = page_end - state;
+                    state += skip.div_ceil(6) * 6;
+                }
+            }
+        }
+        None
+    }
+
+    /// Create the successor contexts the found state leads to,
+    /// walking suffixes until a state whose successor is not
+    /// the shared text branch. 0 when memory is out.
+    fn create_successors(&mut self, skip: bool) -> u32 {
+        let mut context = self.min_context;
+        let up_branch = self.successor(self.found_state);
+        if up_branch == 0 {
+            return 0;
+        }
+        let mut states: Vec<u32> = Vec::new();
+        if !skip {
+            states.push(self.found_state);
+        }
+        let symbol = self.symbol(self.found_state);
+        while self.suffix(context) != 0 {
+            context = self.suffix(context);
+            let state = if self.num_stats(context) != 1 {
+                match self.find_state(context, symbol) {
+                    Some(state) => state,
+                    None => return 0,
+                }
+            } else {
+                context + 2
+            };
+            if self.successor(state) != up_branch {
+                context = self.successor(state);
+                if states.is_empty() {
+                    return context;
+                }
+                break;
+            }
+            states.push(state);
+            if states.len() > 64 {
+                return 0;
+            }
+        }
+        let up_symbol = self.byte(up_branch);
+        let up_freq = if self.num_stats(context) == 1 {
+            self.freq(context + 2)
+        } else {
+            let state = match self.find_state(context, up_symbol) {
+                Some(state) => state,
+                None => return 0,
+            };
+            let cf = self.freq(state).saturating_sub(1);
+            let s0 = self
+                .summ_freq(context)
+                .saturating_sub(self.num_stats(context) + cf);
+            if s0 == 0 {
+                // Only reachable on a diverged corrupt stream
+                // (the searched state lies past the list); the
+                // reference model divides by zero here.
+                1
+            } else if 2 * cf <= s0 {
+                if 5 * cf > s0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1 + (2 * cf + 3 * s0 - 1) / (2 * s0)
+            }
+        };
+        while let Some(state) = states.pop() {
+            let child = if self.hi_unit != self.lo_unit {
+                self.hi_unit -= PPMD_UNIT;
+                self.hi_unit
+            } else if self.free_list[0] != 0 {
+                self.remove_node(0)
+            } else {
+                let child = self.alloc_units_rare(0);
+                if child == 0 {
+                    return 0;
+                }
+                child
+            };
+            self.set_num_stats(child, 1);
+            let one = child + 2;
+            self.set_byte(one, up_symbol);
+            self.set_byte(one + 1, up_freq as u8);
+            self.set_successor(one, up_branch + 1);
+            self.set_suffix(child, context);
+            self.set_successor(state, child);
+            context = child;
+        }
+        context
+    }
+
+    /// Learn the found symbol in every context above the one it
+    /// was found in (they escaped, so they lack it), then move
+    /// to the successor context. Memory exhaustion restarts.
+    fn update_model(&mut self) {
+        let found = self.found_state;
+        let symbol = self.symbol(found);
+        let found_freq = self.freq(found);
+        let mut f_successor = self.successor(found);
+        if found_freq < PPMD_MAX_FREQ / 4 && self.suffix(self.min_context) != 0 {
+            let context = self.suffix(self.min_context);
+            if self.num_stats(context) == 1 {
+                let state = context + 2;
+                if self.freq(state) < 32 {
+                    self.set_freq(state, self.freq(state) + 1);
+                }
+            } else {
+                let mut state = self.stats(context);
+                if self.symbol(state) != symbol {
+                    if let Some(found_state) = self.find_state(context, symbol) {
+                        state = found_state;
+                        if self.freq(state) >= self.freq(state - 6) {
+                            self.swap_states(state, state - 6);
+                            state -= 6;
+                        }
+                    }
+                }
+                if self.freq(state) < PPMD_MAX_FREQ - 9 {
+                    self.set_freq(state, self.freq(state) + 2);
+                    let summ = self.summ_freq(context) + 2;
+                    self.set_summ_freq(context, summ);
+                }
+            }
+        }
+        if self.order_fall == 0 {
+            self.min_context = self.create_successors(true);
+            self.max_context = self.min_context;
+            if self.min_context == 0 {
+                self.restart();
+                return;
+            }
+            let min_context = self.min_context;
+            self.set_successor(self.found_state, min_context);
+            return;
+        }
+        self.set_byte(self.text, symbol);
+        self.text += 1;
+        let mut successor = self.text;
+        if self.text >= self.units_start {
+            self.restart();
+            return;
+        }
+        if f_successor != 0 {
+            if f_successor <= successor {
+                let created = self.create_successors(false);
+                if created == 0 {
+                    self.restart();
+                    return;
+                }
+                f_successor = created;
+            }
+            self.order_fall -= 1;
+            if self.order_fall == 0 {
+                successor = f_successor;
+                if self.max_context != self.min_context {
+                    self.text -= 1;
+                }
+            }
+        } else {
+            self.set_successor(self.found_state, successor);
+            f_successor = self.min_context;
+        }
+        let ns = self.num_stats(self.min_context);
+        let s0 = self
+            .summ_freq(self.min_context)
+            .saturating_sub(ns + found_freq.saturating_sub(1));
+        let mut context = self.max_context;
+        let mut steps = 0;
+        while context != self.min_context {
+            steps += 1;
+            if steps > 256 || context == 0 {
+                self.restart();
+                return;
+            }
+            let ns1 = self.num_stats(context);
+            if ns1 != 1 {
+                if ns1 % 2 == 0 {
+                    let old_nu = ns1 / 2;
+                    let index = self.index_of(old_nu);
+                    if index != self.index_of(old_nu + 1) {
+                        let block = self.alloc_units(index + 1);
+                        if block == 0 {
+                            self.restart();
+                            return;
+                        }
+                        let old = self.stats(context);
+                        for i in 0..old_nu * PPMD_UNIT {
+                            let value = self.byte(old + i);
+                            self.set_byte(block + i, value);
+                        }
+                        self.insert_node(old, index);
+                        self.set_stats(context, block);
+                    }
+                }
+                let mut summ = self.summ_freq(context);
+                if 2 * ns1 < ns {
+                    summ += 1;
+                }
+                if 4 * ns1 <= ns && self.summ_freq(context) <= 8 * ns1 {
+                    summ += 2;
+                }
+                self.set_summ_freq(context, summ);
+            } else {
+                let state = self.alloc_units(0);
+                if state == 0 {
+                    self.restart();
+                    return;
+                }
+                self.copy_state(state, context + 2);
+                self.set_stats(context, state);
+                let freq = self.freq(state);
+                let freq = if freq < PPMD_MAX_FREQ / 4 - 1 {
+                    freq << 1
+                } else {
+                    PPMD_MAX_FREQ - 4
+                };
+                self.set_freq(state, freq);
+                let summ = freq + self.init_esc + u32::from(ns > 3);
+                self.set_summ_freq(context, summ);
+            }
+            let cf_raw = 2 * found_freq * (self.summ_freq(context) + 6);
+            let sf = s0 + self.summ_freq(context);
+            let cf = if cf_raw < 6 * sf {
+                let value = 1 + u32::from(cf_raw > sf) + u32::from(cf_raw >= 4 * sf);
+                let summ = self.summ_freq(context) + 3;
+                self.set_summ_freq(context, summ);
+                value
+            } else {
+                let value = 4 + [9, 12, 15]
+                    .iter()
+                    .filter(|&&times| cf_raw >= times * sf)
+                    .count() as u32;
+                let summ = self.summ_freq(context) + value;
+                self.set_summ_freq(context, summ);
+                value
+            };
+            let state = self.stats(context) + ns1 * 6;
+            self.set_successor(state, successor);
+            self.set_byte(state, symbol);
+            self.set_byte(state + 1, cf as u8);
+            self.set_num_stats(context, ns1 + 1);
+            context = self.suffix(context);
+        }
+        self.min_context = f_successor;
+        self.max_context = f_successor;
+    }
+
+    /// Halve the found context's frequencies (the found state
+    /// first, re-sorted), dropping states that reach 0 below
+    /// the highest order; a context left with one symbol goes
+    /// back to inline binary form.
+    fn rescale(&mut self) {
+        let context = self.min_context;
+        let stats = self.stats(context);
+        let mut state = self.found_state;
+        let held: [u8; 6] = std::array::from_fn(|i| self.byte(state + i as u32));
+        while state != stats {
+            self.copy_state(state, state - 6);
+            state -= 6;
+        }
+        for (i, value) in held.iter().enumerate() {
+            self.set_byte(state + i as u32, *value);
+        }
+        let mut esc_freq = self.summ_freq(context) - self.freq(state);
+        let adder = u32::from(self.order_fall != 0);
+        self.set_freq(state, (self.freq(state) + 4 + adder) >> 1);
+        let mut sum_freq = self.freq(state);
+        let mut count = self.num_stats(context) - 1;
+        while count > 0 {
+            count -= 1;
+            state += 6;
+            esc_freq -= self.freq(state);
+            self.set_freq(state, (self.freq(state) + adder) >> 1);
+            sum_freq += self.freq(state);
+            if self.freq(state) > self.freq(state - 6) {
+                let held: [u8; 6] = std::array::from_fn(|i| self.byte(state + i as u32));
+                let mut moved = state;
+                loop {
+                    self.copy_state(moved, moved - 6);
+                    moved -= 6;
+                    if moved == stats || u32::from(held[1]) <= self.freq(moved - 6) {
+                        break;
+                    }
+                }
+                for (i, value) in held.iter().enumerate() {
+                    self.set_byte(moved + i as u32, *value);
+                }
+            }
+        }
+        if self.freq(state) == 0 {
+            let num_stats = self.num_stats(context);
+            let mut zeros = 0;
+            loop {
+                zeros += 1;
+                state -= 6;
+                if self.freq(state) != 0 {
+                    break;
+                }
+            }
+            esc_freq += zeros;
+            self.set_num_stats(context, num_stats - zeros);
+            if self.num_stats(context) == 1 {
+                let mut held: [u8; 6] = std::array::from_fn(|i| self.byte(stats + i as u32));
+                loop {
+                    held[1] -= held[1] >> 1;
+                    esc_freq >>= 1;
+                    if esc_freq <= 1 {
+                        break;
+                    }
+                }
+                self.insert_node(stats, self.index_of((num_stats + 1) >> 1));
+                self.found_state = context + 2;
+                for (i, value) in held.iter().enumerate() {
+                    self.set_byte(self.found_state + i as u32, *value);
+                }
+                return;
+            }
+            let (n0, n1) = ((num_stats + 1) >> 1, (self.num_stats(context) + 1) >> 1);
+            if n0 != n1 {
+                let shrunk = self.shrink_units(stats, n0, n1);
+                self.set_stats(context, shrunk);
+            }
+        }
+        self.set_summ_freq(context, sum_freq + esc_freq - (esc_freq >> 1));
+        self.found_state = self.stats(context);
+    }
+
+    /// Escape frequency for the current context after
+    /// `num_masked` symbols were excluded above it, with the
+    /// SEE cell it came from (`None` = the dummy cell used at
+    /// the 256-symbol root, escape frequency 1).
+    fn make_esc_freq(&mut self, num_masked: u32) -> (Option<(usize, usize)>, u32) {
+        let context = self.min_context;
+        let num_stats = self.num_stats(context);
+        if num_stats == 256 {
+            return (None, 1);
+        }
+        let non_masked = num_stats - num_masked;
+        let suffix = self.suffix(context);
+        let suffix_stats = if suffix == 0 {
+            256
+        } else {
+            self.num_stats(suffix)
+        };
+        let mut index = 0usize;
+        if non_masked + num_stats < suffix_stats {
+            index += 1;
+        }
+        if self.summ_freq(context) < 11 * num_stats {
+            index += 2;
+        }
+        if num_masked > non_masked {
+            index += 4;
+        }
+        index += self.hi_bits_flag as usize;
+        let row = self.ns2indx[(non_masked - 1) as usize] as usize;
+        let freq = self.see[row][index].escape_freq();
+        (Some((row, index)), freq)
+    }
+
+    fn update1_0(&mut self) {
+        let freq = self.freq(self.found_state) + 4;
+        self.set_freq(self.found_state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        }
+        self.prev_success = 1;
+        self.run_length += 1;
+        self.update_model();
+    }
+    fn update1(&mut self) {
+        let state = self.found_state;
+        let freq = self.freq(state) + 4;
+        self.set_freq(state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        } else if freq > self.freq(state - 6) {
+            self.swap_states(state, state - 6);
+            self.found_state = state - 6;
+        }
+        self.run_length = self.init_rl;
+        self.update_model();
+    }
+    fn update_bin(&mut self) {
+        if self.freq(self.found_state) < 128 {
+            let freq = self.freq(self.found_state) + 1;
+            self.set_freq(self.found_state, freq);
+        }
+        self.prev_success = 1;
+        self.run_length += 1;
+        self.update_model();
+    }
+    fn update2(&mut self) {
+        let freq = self.freq(self.found_state) + 4;
+        self.set_freq(self.found_state, freq);
+        let summ = self.summ_freq(self.min_context) + 4;
+        self.set_summ_freq(self.min_context, summ);
+        if freq > PPMD_MAX_FREQ {
+            self.rescale();
+        }
+        self.run_length = self.init_rl;
+        self.update_model();
+    }
+
+    /// Decode one symbol. `Ok(None)` is an escape from the
+    /// root context, which no RAR stream may contain.
+    fn decode_symbol(&mut self, rc: &mut PpmdRangeDecoder) -> Result<Option<u8>> {
+        let invalid = ArchiveError::Invalid("rar4 PPMd symbol out of range");
+        let mut masked = [false; 256];
+        let mut num_masked;
+        if self.num_stats(self.min_context) != 1 {
+            let context = self.min_context;
+            let num_stats = self.num_stats(context);
+            let summ = self.summ_freq(context);
+            if !(2..=256).contains(&num_stats) || summ == 0 {
+                return Err(invalid);
+            }
+            let stats = self.stats(context);
+            let count = rc.threshold(summ);
+            if count >= summ {
+                return Err(invalid);
+            }
+            let mut start = 0;
+            let mut found = None;
+            for i in 0..num_stats {
+                let state = stats + i * 6;
+                let freq = self.freq(state);
+                if count < start + freq {
+                    found = Some((state, start, freq, i));
+                    break;
+                }
+                start += freq;
+            }
+            match found {
+                Some((state, start, freq, 0)) => {
+                    rc.decode(start, freq)?;
+                    self.found_state = state;
+                    let symbol = self.symbol(state);
+                    self.update1_0();
+                    return Ok(Some(symbol));
+                }
+                Some((state, start, freq, _)) => {
+                    rc.decode(start, freq)?;
+                    self.prev_success = 0;
+                    self.found_state = state;
+                    let symbol = self.symbol(state);
+                    self.update1();
+                    return Ok(Some(symbol));
+                }
+                None => {
+                    // The escape share is the remainder of the
+                    // frequency sum.
+                    rc.decode(start, summ - start)?;
+                    self.prev_success = 0;
+                    for i in 0..num_stats {
+                        masked[self.symbol(stats + i * 6) as usize] = true;
+                    }
+                    num_masked = num_stats;
+                }
+            }
+        } else {
+            let context = self.min_context;
+            let one = context + 2;
+            let freq = self.freq(one);
+            if freq == 0 || freq > 128 {
+                return Err(invalid);
+            }
+            self.hi_bits_flag = u32::from(self.hb2flag[self.symbol(self.found_state) as usize]);
+            let suffix = self.suffix(context);
+            let suffix_stats = if suffix == 0 {
+                256
+            } else {
+                self.num_stats(suffix)
+            };
+            if suffix_stats == 0 {
+                return Err(invalid);
+            }
+            let column = self.prev_success as usize
+                + self.ns2bsindx[(suffix_stats - 1) as usize] as usize
+                + self.hi_bits_flag as usize
+                + 2 * self.hb2flag[self.symbol(one) as usize] as usize
+                + ((self.run_length >> 26) & 0x20) as usize;
+            let prob = self.bin_summ[(freq - 1) as usize][column];
+            if !rc.decode_bit(u32::from(prob))? {
+                self.bin_summ[(freq - 1) as usize][column] = ppmd_bin_prob_update(prob, false);
+                self.found_state = one;
+                let symbol = self.symbol(one);
+                self.update_bin();
+                return Ok(Some(symbol));
+            }
+            let prob = ppmd_bin_prob_update(prob, true);
+            self.bin_summ[(freq - 1) as usize][column] = prob;
+            self.init_esc = u32::from(PPMD_EXP_ESCAPE[(prob >> 10) as usize]);
+            masked[self.symbol(one) as usize] = true;
+            self.prev_success = 0;
+            num_masked = 1;
+        }
+        // Escape: fall to shorter contexts, excluding every
+        // symbol a longer context already ruled out, until one
+        // yields the symbol or the root itself escapes.
+        loop {
+            loop {
+                self.order_fall += 1;
+                if self.suffix(self.min_context) == 0 {
+                    return Ok(None);
+                }
+                self.min_context = self.suffix(self.min_context);
+                if self.num_stats(self.min_context) != num_masked {
+                    break;
+                }
+            }
+            let context = self.min_context;
+            let num_stats = self.num_stats(context);
+            if !(2..=256).contains(&num_stats) || num_stats <= num_masked {
+                return Err(invalid);
+            }
+            let (see, esc_freq) = self.make_esc_freq(num_masked);
+            let stats = self.stats(context);
+            let mut sum = 0;
+            for i in 0..num_stats {
+                let state = stats + i * 6;
+                if !masked[self.symbol(state) as usize] {
+                    sum += self.freq(state);
+                }
+            }
+            let count = rc.threshold(sum + esc_freq);
+            if count >= sum + esc_freq {
+                return Err(invalid);
+            }
+            if count < sum {
+                let mut start = 0;
+                let mut found = None;
+                for i in 0..num_stats {
+                    let state = stats + i * 6;
+                    if masked[self.symbol(state) as usize] {
+                        continue;
+                    }
+                    let freq = self.freq(state);
+                    if count < start + freq {
+                        found = Some((state, start, freq));
+                        break;
+                    }
+                    start += freq;
+                }
+                let (state, start, freq) = found.ok_or(invalid)?;
+                rc.decode(start, freq)?;
+                match see {
+                    Some((row, index)) => self.see[row][index].update(),
+                    None => self.dummy_see.update(),
+                }
+                self.found_state = state;
+                let symbol = self.symbol(state);
+                self.update2();
+                return Ok(Some(symbol));
+            }
+            rc.decode(sum, esc_freq)?;
+            match see {
+                Some((row, index)) => {
+                    self.see[row][index].summ = self.see[row][index]
+                        .summ
+                        .wrapping_add((sum + esc_freq) as u16);
+                }
+                None => {
+                    self.dummy_see.summ = self.dummy_see.summ.wrapping_add((sum + esc_freq) as u16);
+                }
+            }
+            for i in 0..num_stats {
+                masked[self.symbol(stats + i * 6) as usize] = true;
+            }
+            num_masked = num_stats;
+        }
+    }
+}
 
 const RAR4_MAIN: usize = 299;
 const RAR4_OFFSET: usize = 60;
@@ -2629,6 +3946,7 @@ const RAR4_OFFSET_BITS: [u32; RAR4_OFFSET] = [
 const RAR4_SHORT_BASES: [usize; 8] = [0, 4, 8, 16, 32, 64, 128, 192];
 const RAR4_SHORT_BITS: [u32; 8] = [2, 2, 3, 4, 5, 6, 6, 6];
 
+#[derive(Clone)]
 struct Rar4Tables {
     main: Huffman,
     offset: Huffman,
@@ -2636,14 +3954,21 @@ struct Rar4Tables {
     length: Huffman,
 }
 
-/// Parse one block's Huffman tables at a byte boundary, updating
-/// `length_table` in place (it is the delta base when the block's
-/// keep-table flag is set, and is zeroed first when it is not).
-/// Leaves `reader` at the first command bit.
-fn parse_rar4_tables(
+enum Rar4Block {
+    Lz(Rar4Tables),
+    Ppmd(PpmdBlockHeader),
+}
+
+/// Parse one block header at a byte boundary: either PPMd
+/// (model order/memory/escape) or LZ Huffman tables, updating
+/// `length_table` in place for the latter (it is the delta base
+/// when the block's keep-table flag is set, and is zeroed first
+/// when it is not). Leaves `reader` at the first command bit
+/// (LZ) or at the range-coded symbol stream (PPMd).
+fn parse_rar4_block(
     reader: &mut BitReader,
     length_table: &mut [u8; RAR4_TABLE_SIZE],
-) -> Result<Rar4Tables> {
+) -> Result<Rar4Block> {
     let total_bits = reader.data.len() * 8;
     // Blocks start byte-aligned; the previous block's last byte
     // is padded.
@@ -2654,9 +3979,7 @@ fn parse_rar4_tables(
         ));
     }
     if reader.bits(1) != 0 {
-        return Err(ArchiveError::Unsupported(
-            "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
-        ));
+        return Ok(Rar4Block::Ppmd(parse_ppmd_block_header(reader)?));
     }
     if reader.bits(1) == 0 {
         length_table.fill(0);
@@ -2767,46 +4090,145 @@ fn parse_rar4_tables(
         at += n;
         Ok(table)
     };
-    Ok(Rar4Tables {
+    Ok(Rar4Block::Lz(Rar4Tables {
         main: take(RAR4_MAIN)?,
         offset: take(RAR4_OFFSET)?,
         low_offset: take(RAR4_LOW_OFFSET)?,
         length: take(RAR4_LENGTH)?,
-    })
+    }))
 }
 
-/// Decode a whole RAR4 unpack-version-29 compressed entry's
-/// packed bytes to exactly `expected` bytes. `dict_size` is the
-/// header's dictionary size (0 = no stated limit beyond the
-/// format's 4 MiB maximum distance).
-fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u8>> {
-    if expected == 0 {
-        // A PPMd block flag is still a named refusal even though
-        // it could only decode to nothing; an LZ end marker or
-        // padding for an empty file is accepted as empty.
-        if packed.first().is_some_and(|byte| byte & 0x80 != 0) {
-            return Err(ArchiveError::Unsupported(
-                "rar4 PPMd compressed block (only LZSS/Huffman blocks can be extracted)",
-            ));
+/// Decoder state a solid RAR4 entry inherits from the entries
+/// before it: Huffman tables and their delta base (the next
+/// file may carry no tables at all when the previous file's
+/// end marker says so, or delta-coded tables against these),
+/// the distance cache, the last match and the low-offset
+/// repeat state. The dictionary window itself travels
+/// separately in [`SolidChain`].
+struct Rar4State {
+    tables: Option<Rar4Tables>,
+    length_table: [u8; RAR4_TABLE_SIZE],
+    dist_cache: [usize; 4],
+    last_len: usize,
+    last_dist: usize,
+    last_low_offset: usize,
+    low_offset_repeats: usize,
+    /// PPMd context model and escape symbol, continued by a
+    /// non-reset PPMd block in a later solid file (only the
+    /// range coder restarts, from that file's packed bytes).
+    ppmd_model: Option<Box<PpmdModel>>,
+    ppmd_escape: u8,
+    /// The next entry's stream starts with a block header
+    /// (true initially, after a PPMd file, and whenever the
+    /// previous LZ file's end marker promised new tables;
+    /// false when it said the tables carry over, so LZ
+    /// commands start immediately).
+    need_tables: bool,
+}
+
+impl Default for Rar4State {
+    fn default() -> Self {
+        Self {
+            tables: None,
+            length_table: [0; RAR4_TABLE_SIZE],
+            dist_cache: [0; 4],
+            last_len: 0,
+            last_dist: 0,
+            last_low_offset: 0,
+            low_offset_repeats: 0,
+            ppmd_model: None,
+            ppmd_escape: 2,
+            need_tables: true,
         }
+    }
+}
+
+/// Decode a RAR4 unpack-version-29 compressed stream to
+/// exactly `expected` bytes for this entry. `dict_size` is the
+/// header's dictionary size (0 = no stated limit beyond the
+/// format's 4 MiB maximum distance). `window` is the solid
+/// dictionary (earlier files' unpacked bytes, empty for a
+/// non-solid entry) and `state` carries tables/caches and
+/// the PPMd model across solid entries. Returns only this
+/// entry's bytes.
+fn decompress_rar4(
+    packed: &[u8],
+    expected: u64,
+    dict_size: u32,
+    window: &[u8],
+    state: &mut Rar4State,
+) -> Result<Vec<u8>> {
+    if expected == 0 && !(state.need_tables && packed.first().is_some_and(|byte| byte & 0x80 != 0))
+    {
+        // An LZ end marker or padding for an empty file is
+        // accepted as empty; a PPMd empty file still has to
+        // carry its escape end-of-file marker, checked below.
+        // (With carried tables the first byte is command
+        // bits, not a block flag.) Chain state is untouched.
         return Ok(Vec::new());
     }
+    let base = window.len();
     let total_bits = packed.len() * 8;
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = window.to_vec();
     let mut reader = BitReader {
         data: packed,
         pos: 0,
     };
-    let mut length_table = [0u8; RAR4_TABLE_SIZE];
-    let mut tables = parse_rar4_tables(&mut reader, &mut length_table)?;
-    let mut dist_cache = [0usize; 4];
-    let mut last_len = 0usize;
-    let mut last_dist = 0usize;
-    let mut last_low_offset = 0usize;
-    let mut low_offset_repeats = 0usize;
+    let mut length_table = state.length_table;
+    // Current block: LZ tables, or PPMd (tables None) with the
+    // model and range decoder below. The model outlives a
+    // block switch and, solid, the file boundary, so a later
+    // non-reset PPMd block continues it; a reset block
+    // replaces it.
+    let mut tables: Option<Rar4Tables>;
+    let mut ppmd_model: Option<Box<PpmdModel>> = state.ppmd_model.take();
+    let mut ppmd_rc: Option<PpmdRangeDecoder> = None;
+    let mut ppmd_escape = state.ppmd_escape;
+    macro_rules! set_block {
+        ($block:expr) => {
+            match $block {
+                Rar4Block::Lz(new_tables) => {
+                    tables = Some(new_tables);
+                    ppmd_rc = None;
+                }
+                Rar4Block::Ppmd(header) => {
+                    if header.reset {
+                        ppmd_model = Some(Box::new(PpmdModel::new(
+                            header.memory_bytes.unwrap_or(1 << 20),
+                            u32::from(header.order.unwrap_or(2)),
+                        )));
+                    } else if ppmd_model.is_none() {
+                        return Err(ArchiveError::Invalid(
+                            "rar4 PPMd block continues a model that was never reset",
+                        ));
+                    }
+                    ppmd_escape = header.escape;
+                    ppmd_rc = Some(PpmdRangeDecoder::new(packed, reader.pos / 8)?);
+                    tables = None;
+                }
+            }
+        };
+    }
+    if state.need_tables {
+        set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
+    } else {
+        // The previous solid file's end marker said its LZ
+        // tables carry over: commands start immediately.
+        tables = state.tables.take();
+        if tables.is_none() {
+            return Err(ArchiveError::Invalid(
+                "rar4 solid entry continues tables that were never sent",
+            ));
+        }
+    }
+    let mut dist_cache = state.dist_cache;
+    let mut last_len = state.last_len;
+    let mut last_dist = state.last_dist;
+    let mut last_low_offset = state.last_low_offset;
+    let mut low_offset_repeats = state.low_offset_repeats;
 
     let check_room = |out: &Vec<u8>, add: usize| -> Result<()> {
-        if out.len() as u64 + add as u64 > expected {
+        if out.len() as u64 + add as u64 > base as u64 + expected {
             return Err(ArchiveError::Invalid(
                 "rar4 decoded data exceeds the unpacked size",
             ));
@@ -2829,11 +4251,105 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
         }};
     }
 
-    while (out.len() as u64) < expected {
+    if expected == 0 {
+        // PPMd empty file: the first symbols must be the escape
+        // end-of-file marker.
+        let model = ppmd_model.as_mut().expect("PPMd block has a model");
+        let rc = ppmd_rc.as_mut().expect("PPMd block has a range decoder");
+        let symbol = model.decode_symbol(rc)?;
+        let code = if symbol == Some(ppmd_escape) {
+            model.decode_symbol(rc)?
+        } else {
+            None
+        };
+        if code != Some(2) {
+            return Err(ArchiveError::Invalid(
+                "rar4 PPMd empty entry without an end-of-file marker",
+            ));
+        }
+        state.ppmd_model = ppmd_model;
+        state.ppmd_escape = ppmd_escape;
+        state.length_table = length_table;
+        state.need_tables = true;
+        return Ok(Vec::new());
+    }
+    while ((out.len() - base) as u64) < expected {
+        if tables.is_none() {
+            // PPMd block: symbols are bytes, except the escape
+            // symbol, which introduces a control code.
+            let model = ppmd_model.as_mut().expect("PPMd block has a model");
+            let rc = ppmd_rc.as_mut().expect("PPMd block has a range decoder");
+            let symbol = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                "rar4 PPMd escape from the root context",
+            ))?;
+            if symbol != ppmd_escape {
+                check_room(&out, 1)?;
+                out.push(symbol);
+                continue;
+            }
+            let code = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                "rar4 PPMd escape from the root context",
+            ))?;
+            match code {
+                // New block follows (LZ or PPMd) at the byte the
+                // range decoder has reached: its read-ahead is
+                // exactly the encoder's flush, so no bytes are
+                // pushed back.
+                0 => {
+                    reader.pos = rc.pos * 8;
+                    set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
+                }
+                // End of file, valid only once every byte is out
+                // (the loop condition excludes that here).
+                2 => {
+                    return Err(ArchiveError::Invalid(
+                        "rar4 compressed stream ends before the unpacked size",
+                    ));
+                }
+                // VM filter program carried in the symbol stream.
+                3 => {
+                    return Err(ArchiveError::Unsupported(
+                        "rar4 VM filter in PPMd block (VM filters are not implemented)",
+                    ));
+                }
+                // Match: 3 offset bytes big-endian, then a
+                // length byte; distance offset+2, length+32.
+                4 => {
+                    let mut offset = 0usize;
+                    for _ in 0..3 {
+                        let byte = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                            "rar4 PPMd escape from the root context",
+                        ))?;
+                        offset = (offset << 8) | usize::from(byte);
+                    }
+                    let length = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                        "rar4 PPMd escape from the root context",
+                    ))?;
+                    emit_match!(usize::from(length) + 32, offset + 2);
+                }
+                // Run: distance 1, length byte + 4.
+                5 => {
+                    let length = model.decode_symbol(rc)?.ok_or(ArchiveError::Invalid(
+                        "rar4 PPMd escape from the root context",
+                    ))?;
+                    emit_match!(usize::from(length) + 4, 1);
+                }
+                // 1 (and anything above 5) is a literal escape byte.
+                _ => {
+                    check_room(&out, 1)?;
+                    out.push(ppmd_escape);
+                }
+            }
+            continue;
+        }
         if reader.pos >= total_bits {
             return Err(ArchiveError::Invalid("rar4 compressed stream truncated"));
         }
-        let symbol = tables.main.decode(&mut reader)?;
+        let symbol = tables
+            .as_ref()
+            .expect("LZ block")
+            .main
+            .decode(&mut reader)?;
         match symbol {
             0..=255 => {
                 check_room(&out, 1)?;
@@ -2853,7 +4369,7 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                         "rar4 compressed stream ends before the unpacked size",
                     ));
                 }
-                tables = parse_rar4_tables(&mut reader, &mut length_table)?;
+                set_block!(parse_rar4_block(&mut reader, &mut length_table)?);
             }
             257 => {
                 return Err(ArchiveError::Unsupported(
@@ -2870,7 +4386,11 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
             259..=262 => {
                 let idx = (symbol - 259) as usize;
                 let dist = dist_cache[idx];
-                let len_slot = tables.length.decode(&mut reader)? as usize;
+                let len_slot = tables
+                    .as_ref()
+                    .expect("LZ block")
+                    .length
+                    .decode(&mut reader)? as usize;
                 let len = RAR4_LENGTH_BASES[len_slot]
                     + 2
                     + reader.bits(RAR4_LENGTH_BITS[len_slot]) as usize;
@@ -2891,7 +4411,11 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                 let mut len = RAR4_LENGTH_BASES[len_slot]
                     + 3
                     + reader.bits(RAR4_LENGTH_BITS[len_slot]) as usize;
-                let dist_slot = tables.offset.decode(&mut reader)? as usize;
+                let dist_slot = tables
+                    .as_ref()
+                    .expect("LZ block")
+                    .offset
+                    .decode(&mut reader)? as usize;
                 let dist_bits = RAR4_OFFSET_BITS[dist_slot];
                 let mut dist = RAR4_OFFSET_BASES[dist_slot] + 1;
                 if dist_bits > 0 {
@@ -2908,7 +4432,12 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
                             low_offset_repeats -= 1;
                             dist += last_low_offset;
                         } else {
-                            let low = tables.low_offset.decode(&mut reader)? as usize;
+                            let low = tables
+                                .as_ref()
+                                .expect("LZ block")
+                                .low_offset
+                                .decode(&mut reader)?
+                                as usize;
                             if low == 16 {
                                 low_offset_repeats = 15;
                                 dist += last_low_offset;
@@ -2937,16 +4466,105 @@ fn decompress_rar4(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u
             ));
         }
     }
-    Ok(out)
+    // The file's end marker, when present, says whether the
+    // next solid file carries new tables: symbol 256, a 0 bit
+    // (file ends), then a bit that is 1 when new tables follow
+    // for the next file and 0 when these tables carry over.
+    // A stream that ends without the marker (padding only)
+    // leaves the next file to start with its own tables.
+    state.need_tables = true;
+    if tables.is_none() {
+        // PPMd block: consume the encoder's trailing escape
+        // pair (end-of-file, or new-block when the next solid
+        // file's first block continues the model) so the model
+        // updates exactly as the encoder's did.
+        let model = ppmd_model.as_mut().expect("PPMd block has a model");
+        let rc = ppmd_rc.as_mut().expect("PPMd block has a range decoder");
+        let symbol = model.decode_symbol(rc)?;
+        let code = if symbol == Some(ppmd_escape) {
+            model.decode_symbol(rc)?
+        } else {
+            None
+        };
+        if !matches!(code, Some(0) | Some(2)) {
+            return Err(ArchiveError::Invalid(
+                "rar4 PPMd stream does not end with an escape marker",
+            ));
+        }
+    } else if reader.pos < total_bits {
+        if let Ok(256) = tables.as_ref().expect("LZ block").main.decode(&mut reader) {
+            if reader.pos < total_bits && reader.bits(1) == 0 && reader.pos < total_bits {
+                state.need_tables = reader.bits(1) == 1;
+            }
+        }
+    }
+    state.tables = tables;
+    state.ppmd_model = ppmd_model;
+    state.ppmd_escape = ppmd_escape;
+    state.length_table = length_table;
+    state.dist_cache = dist_cache;
+    state.last_len = last_len;
+    state.last_dist = last_dist;
+    state.last_low_offset = last_low_offset;
+    state.low_offset_repeats = low_offset_repeats;
+    Ok(out[base..].to_vec())
 }
 
-/// Shared read path over an entry's fragments. `volumes` is the
+/// Standalone decode with an empty window and fresh state
+/// (the non-solid shape), for tests.
+#[cfg(test)]
+fn decompress_rar4_fresh(packed: &[u8], expected: u64, dict_size: u32) -> Result<Vec<u8>> {
+    decompress_rar4(packed, expected, dict_size, &[], &mut Rar4State::default())
+}
+
+/// Solid-archive decoder chain: the dictionary window (earlier
+/// files' unpacked bytes, trimmed to the format's maximum
+/// dictionary) plus each generation's table/cache state. A
+/// non-solid entry resets the chain; solid entries decode
+/// against everything decoded since the last reset, in archive
+/// order. Stored entries feed the window too (their bytes are
+/// part of the dictionary a later solid match may reach into);
+/// directories and links contribute nothing.
+#[derive(Default)]
+struct SolidChain {
+    window: Vec<u8>,
+    rar5: Rar5State,
+    rar4: Rar4State,
+}
+
+impl SolidChain {
+    /// Record a successfully decoded (and CRC-verified) entry
+    /// in the dictionary window, trimmed to the largest
+    /// distance a later match may use.
+    fn absorb(&mut self, entry: &RarEntry, plain: &[u8]) {
+        let max_window = if entry.is_rar5 {
+            64 * 1024 * 1024
+        } else if entry.dict_size != 0 {
+            entry.dict_size as usize
+        } else {
+            4 * 1024 * 1024
+        };
+        self.window.extend_from_slice(plain);
+        if self.window.len() > max_window {
+            let excess = self.window.len() - max_window;
+            self.window.drain(..excess);
+        }
+    }
+}
+
+/// Shared read path over an entry's fragments, decoding against
+/// (and updating) the solid `chain`; callers reading a solid
+/// entry first decode the entries before it in archive order
+/// through the same chain (see [`read_entry_in_context`]),
+/// while a non-solid entry resets the chain and reads
+/// standalone. `volumes` is the
 /// byte slice of each volume in set order (a single-element slice
 /// for a plain archive).
-fn read_entry_fragments(
+fn decode_entry_with_chain(
     volumes: &[&[u8]],
     entry: &RarEntry,
     password: Option<&[u8]>,
+    chain: &mut SolidChain,
 ) -> Result<Vec<u8>> {
     if entry.is_dir {
         return Ok(Vec::new());
@@ -2954,8 +4572,11 @@ fn read_entry_fragments(
     if entry.link_target.is_some() {
         return Err(ArchiveError::Unsupported("rar link entry has no file data"));
     }
+    if !entry.solid {
+        *chain = SolidChain::default();
+    }
     // Header-detectable refusals a password cannot help with
-    // (solid, unknown method/version, malformed/pre-AES/saltless
+    // (unknown method/version, malformed/pre-AES/saltless
     // encryption) come before the split check: such a fragment
     // would still refuse in a complete volume set, so name that
     // feature rather than telling the user to open the set. A
@@ -2978,11 +4599,6 @@ fn read_entry_fragments(
         if !entry.is_rar5 && entry.algorithm_version != 29 {
             return Err(ArchiveError::Unsupported(
                 "rar4 compression unpack version (only unpack version 29 entries can be extracted)",
-            ));
-        }
-        if entry.solid {
-            return Err(ArchiveError::Unsupported(
-                "rar solid compressed entry (dictionary continues from earlier files)",
             ));
         }
     }
@@ -3014,13 +4630,6 @@ fn read_entry_fragments(
         ));
     }
     if entry.encrypted {
-        // Compressed solid entries already refused above; a
-        // solid-flagged RAR4 stored entry stays list-only too.
-        if entry.solid && !entry.is_rar5 {
-            return Err(ArchiveError::Unsupported(
-                "rar solid encrypted entry (dictionary continues from earlier files)",
-            ));
-        }
         if !entry.is_rar5 {
             // RAR4 AES-128 entry: stored (unpack version 29+) or
             // compressed unpack version 29 (checked above),
@@ -3056,8 +4665,15 @@ fn read_entry_fragments(
                 // unpacker never reads (it stops at the unpacked
                 // size). No password-check value exists, so an
                 // unpack failure is wrong-password-or-corrupt;
-                // PPMd/VM refusals stay Unsupported.
-                decompress_rar4(&decrypted, entry.size, entry.dict_size).map_err(|e| match e {
+                // A VM-filter refusal stays Unsupported.
+                decompress_rar4(
+                    &decrypted,
+                    entry.size,
+                    entry.dict_size,
+                    &chain.window,
+                    &mut chain.rar4,
+                )
+                .map_err(|e| match e {
                     ArchiveError::Invalid(_) => {
                         ArchiveError::Invalid("wrong password or corrupt encrypted rar4 entry")
                     }
@@ -3074,9 +4690,10 @@ fn read_entry_fragments(
                     ));
                 }
             }
+            chain.absorb(entry, &plain);
             return Ok(plain);
         }
-        // Encrypted RAR5 entry (stored, or non-solid
+        // Encrypted RAR5 entry (stored, or
         // algorithm-version-0 compressed — checked above):
         // AES-256 only; a malformed
         // record has no parsed encryption record to decrypt with.
@@ -3137,7 +4754,14 @@ fn read_entry_fragments(
             // password surfaces; with one, the password is proven
             // and the stream itself is corrupt, so keep the
             // specific error.
-            decompress_rar5(&decrypted, Some(entry.size), 15).map_err(|e| match e {
+            decompress_rar5(
+                &decrypted,
+                Some(entry.size),
+                15,
+                &chain.window,
+                &mut chain.rar5,
+            )
+            .map_err(|e| match e {
                 ArchiveError::Invalid(_) if encryption.check_value.is_none() => {
                     ArchiveError::Invalid("wrong password or corrupt rar encrypted entry")
                 }
@@ -3176,6 +4800,7 @@ fn read_entry_fragments(
                 other => other,
             })?;
         }
+        chain.absorb(entry, &plain);
         return Ok(plain);
     }
     // Non-final split fragments hash their packed bytes; verify
@@ -3197,9 +4822,17 @@ fn read_entry_fragments(
                 Some(entry.size)
             },
             0,
+            &chain.window,
+            &mut chain.rar5,
         )?
     } else {
-        decompress_rar4(&bytes, entry.size, entry.dict_size)?
+        decompress_rar4(
+            &bytes,
+            entry.size,
+            entry.dict_size,
+            &chain.window,
+            &mut chain.rar4,
+        )?
     };
     if let Some(expected) = entry.data_crc32 {
         let actual = crc32(&bytes);
@@ -3210,15 +4843,78 @@ fn read_entry_fragments(
     if let Some(expected) = &entry.blake2sp {
         verify_blake2sp(&bytes, expected, None)?;
     }
+    chain.absorb(entry, &bytes);
     Ok(bytes)
+}
+
+/// Read `entries[index]` with its solid context: decode from
+/// the last non-solid data entry at or before it (or the first
+/// entry, when every entry is solid-flagged) through the target
+/// in archive order, so the dictionary window and table state
+/// are exactly what the writer left. Earlier entries are
+/// CRC-verified as they decode; one that cannot decode (PPMd,
+/// pre-AES, wrong password, ...) fails the solid read with that
+/// entry's own error, and no partial output is returned.
+fn read_entry_in_context(
+    volumes: &[&[u8]],
+    entries: &[RarEntry],
+    index: usize,
+    password: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let target = entries
+        .get(index)
+        .ok_or(ArchiveError::Invalid("archive entry index"))?;
+    if target.is_dir {
+        return Ok(Vec::new());
+    }
+    if target.link_target.is_some() {
+        return Err(ArchiveError::Unsupported("rar link entry has no file data"));
+    }
+    // The target's own header-detectable refusal (or missing
+    // split fragments) names itself before any predecessor is
+    // decoded for the solid chain.
+    if let Some(reason) = target.unsupported_reason() {
+        return Err(ArchiveError::Unsupported(reason));
+    }
+    if !target.split_complete {
+        return Err(ArchiveError::Unsupported(
+            "rar multi-volume entry (split across volumes; open the volume set)",
+        ));
+    }
+    let start = if target.solid {
+        (0..=index)
+            .rev()
+            .find(|&i| !entries[i].solid && !entries[i].is_dir && entries[i].link_target.is_none())
+            .unwrap_or(0)
+    } else {
+        index
+    };
+    let mut chain = SolidChain::default();
+    let mut result = Vec::new();
+    for entry in &entries[start..=index] {
+        if entry.is_dir || entry.link_target.is_some() {
+            continue;
+        }
+        result = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
+    }
+    Ok(result)
+}
+
+/// Locate `entry` in a fresh listing of the same archive (exact
+/// field equality: a listing of the same bytes reproduces the
+/// entry bit for bit) so a solid read can rebuild its chain.
+fn find_entry_index(entries: &[RarEntry], entry: &RarEntry) -> Option<usize> {
+    entries.iter().position(|candidate| candidate == entry)
 }
 
 /// Read one entry's bytes from a single-volume archive. Stored
 /// entries (incl. RAR5 AES-256 / RAR4 AES-128 encrypted
 /// entries via
-/// [`read_rar_entry_with_password`]), non-solid RAR5
-/// algorithm-version-0 compressed entries and non-solid RAR4
-/// unpack-version-29 compressed entries can be read (non-split,
+/// [`read_rar_entry_with_password`]), RAR5
+/// algorithm-version-0 compressed entries and RAR4
+/// unpack-version-29 compressed entries can be read, solid
+/// entries included (the dictionary chain is rebuilt from the
+/// entries before them; non-split,
 /// non-link); the data CRC32 and BLAKE2sp hash are verified
 /// when the header carries them. An entry from a merged volume set whose data lies in (or
 /// spans) later volumes is refused here — use
@@ -3229,7 +4925,7 @@ pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
 
 /// [`read_rar_entry`] with an optional password (UTF-8 bytes):
 /// RAR5 AES-256 and RAR4 AES-128 encrypted entries (stored, or
-/// non-solid compressed via decrypt-then-unpack)
+/// compressed via decrypt-then-unpack, solid included)
 /// decrypt and CRC-verify; unencrypted entries ignore it. A
 /// wrong RAR5 password fails on the password check value (or
 /// unpack/CRC failure without one); RAR4 has no check value, so
@@ -3244,7 +4940,16 @@ pub fn read_rar_entry_with_password(
             "rar multi-volume entry (split across volumes; open the volume set)",
         ));
     }
-    read_entry_fragments(&[data], entry, password)
+    if entry.solid && !entry.is_dir && entry.link_target.is_none() {
+        // Solid: rebuild the dictionary chain from the entries
+        // before this one in the same archive.
+        let entries = parse_entries(data, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar solid entry (not found in this archive; dictionary context unavailable)",
+        ))?;
+        return read_entry_in_context(&[data], &entries, index, password);
+    }
+    decode_entry_with_chain(&[data], entry, password, &mut SolidChain::default())
 }
 
 /// List and read the entry at `index` in one call, with an
@@ -3256,10 +4961,10 @@ pub fn read_rar_entry_index_with_password(
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let entries = list_rar_with_password(data, password)?;
-    let entry = entries
-        .get(index)
-        .ok_or(ArchiveError::Invalid("archive entry index"))?;
-    read_rar_entry_with_password(data, entry, password)
+    if entries.get(index).is_none() {
+        return Err(ArchiveError::Invalid("archive entry index"));
+    }
+    read_entry_in_context(&[data], &entries, index, password)
 }
 
 /// Read one merged entry's bytes from a complete volume set
@@ -3267,8 +4972,9 @@ pub fn read_rar_entry_index_with_password(
 /// Stored, RAR5-compressed, RAR4 unpack-version-29 compressed
 /// and RAR5 AES-256 / RAR4 AES-128 encrypted entries
 /// are reassembled
-/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified;
-/// solid, RAR 7.0 and older-unpack-version entries stay
+/// across volumes, decoded/decrypted and CRC-32/BLAKE2sp verified,
+/// solid entries included (chain rebuilt across the set);
+/// RAR 7.0 and older-unpack-version entries stay
 /// `Unsupported`.
 pub fn read_rar_entry_volumes(volumes: &[&[u8]], entry: &RarEntry) -> Result<Vec<u8>> {
     read_rar_entry_volumes_with_password(volumes, entry, None)
@@ -3283,7 +4989,14 @@ pub fn read_rar_entry_volumes_with_password(
     entry: &RarEntry,
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    read_entry_fragments(volumes, entry, password)
+    if entry.solid && !entry.is_dir && entry.link_target.is_none() {
+        let entries = list_rar_volumes_with_password(volumes, password)?;
+        let index = find_entry_index(&entries, entry).ok_or(ArchiveError::Unsupported(
+            "rar solid entry (not found in this volume set; dictionary context unavailable)",
+        ))?;
+        return read_entry_in_context(volumes, &entries, index, password);
+    }
+    decode_entry_with_chain(volumes, entry, password, &mut SolidChain::default())
 }
 
 /// Merge per-volume fragment listings into logical entries,
@@ -3497,11 +5210,16 @@ fn split_volume_header_error(error: ArchiveError, in_volume_set: bool) -> Archiv
 /// before writing anything, so a failure never leaves a
 /// half-extracted tree. Link entries are skipped, never created.
 fn extract_entries(
+    volumes: &[&[u8]],
     entries: &[RarEntry],
     dest: &Path,
-    read: &dyn Fn(&RarEntry) -> Result<Vec<u8>>,
+    password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    // Each pass decodes in archive order through one solid
+    // chain, so every entry is decoded once per pass however
+    // many solid entries follow it.
     let mut budget = ExtractionBudget::default();
+    let mut chain = SolidChain::default();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
@@ -3512,12 +5230,13 @@ fn extract_entries(
             Some(entry.packed_size),
         )?;
         if !entry.is_dir {
-            read(entry)?;
+            decode_entry_with_chain(volumes, entry, password, &mut chain)?;
         }
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut chain = SolidChain::default();
     for entry in entries {
         if entry.link_target.is_some() {
             continue;
@@ -3527,7 +5246,7 @@ fn extract_entries(
             mtimes.dir(&path, entry.mtime_unix);
             continue;
         }
-        let bytes = read(entry)?;
+        let bytes = decode_entry_with_chain(volumes, entry, password, &mut chain)?;
         let path = write_contained_file(&dest, &entry.name, &bytes)?;
         // Stamp before applying the stored mode (read-only modes
         // must not block it); chmod does not change mtime.
@@ -3550,7 +5269,7 @@ fn extract_entries(
 /// Extract a single-volume RAR5 or RAR4 archive under `dest`
 /// (zip-slip safe via [`safe_join`]). Fails before writing
 /// anything if any entry cannot be extracted
-/// (solid/encrypted/split/PPMd/VM-filter); link entries are
+/// (encrypted/split/VM-filter); link entries are
 /// skipped, never created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     extract_rar_with_password(data, dest, None)
@@ -3581,9 +5300,7 @@ pub fn extract_rar_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = parse_entries(data, password)?;
-    extract_entries(&entries, dest, &|entry| {
-        read_rar_entry_with_password(data, entry, password)
-    })
+    extract_entries(&[data], &entries, dest, password)
 }
 
 /// Extract a complete RAR volume set (volume bytes in set order)
@@ -3619,9 +5336,7 @@ pub fn extract_rar_volumes_with_password_and_report(
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
     let entries = list_rar_volumes_with_password(volumes, password)?;
-    extract_entries(&entries, dest, &|entry| {
-        read_rar_entry_volumes_with_password(volumes, entry, password)
-    })
+    extract_entries(volumes, &entries, dest, password)
 }
 
 // ---------- volume naming & loading from disk ----------
@@ -3827,8 +5542,9 @@ impl RarVolumeSet {
 
     /// Read the entry at `index` (as in [`RarVolumeSet::entries`]),
     /// reassembling split data across volumes with CRC-32
-    /// verification. Solid/PPMd/VM-filter entries are
-    /// `Unsupported`; encrypted entries need
+    /// verification. VM-filter entries are `Unsupported`;
+    /// solid entries decode in context and encrypted entries
+    /// need
     /// [`RarVolumeSet::read_entry_with_password`].
     pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
         self.read_entry_with_password(index, None)
@@ -3841,12 +5557,11 @@ impl RarVolumeSet {
         index: usize,
         password: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let entry = self
-            .entries
-            .get(index)
-            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        if self.entries.get(index).is_none() {
+            return Err(ArchiveError::Invalid("archive entry index"));
+        }
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        read_rar_entry_volumes_with_password(&volumes, entry, password)
+        read_entry_in_context(&volumes, &self.entries, index, password)
     }
 
     /// Extract the whole set under `dest` with the same zip-slip
@@ -3881,9 +5596,7 @@ impl RarVolumeSet {
         password: Option<&[u8]>,
     ) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        extract_entries(&self.entries, dest, &|entry| {
-            read_rar_entry_volumes_with_password(&volumes, entry, password)
-        })
+        extract_entries(&volumes, &self.entries, dest, password)
     }
 }
 
@@ -4775,8 +6488,8 @@ mod tests {
 
     #[test]
     fn rar4_compressed_encrypted_split_list_only() {
-        // Compressed (method 0x33 = normal): lists, read/extract
-        // are honest Unsupported and nothing is written.
+        // Compressed (method 0x33 = normal) solid garbage: lists,
+        // read/extract fail on the stream and nothing is written.
         let mut spec = rar4_stored(b"packed.txt", b"not really compressed");
         spec.method = 0x33;
         spec.unp_size = Some(1000);
@@ -4787,10 +6500,7 @@ mod tests {
         assert_eq!(entries[0].size, 1000);
         assert!(entries[0].solid);
         assert!(!entries[0].is_stored());
-        assert!(matches!(
-            read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Unsupported(_))
-        ));
+        assert!(read_rar_entry(&data, &entries[0]).is_err());
         let dest = std::env::temp_dir().join(format!("crabby-rar4-test-c-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         assert!(extract_rar(&data, &dest).is_err());
@@ -6273,21 +7983,29 @@ mod tests {
             read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
             Err(ArchiveError::Invalid(_))
         ));
-        // Solid and RAR 7.0 algorithm-version-1 encrypted
-        // compressed entries stay Unsupported even with the
-        // password (and are not marked decryptable).
-        for extra_bits in [0x40u64, 1] {
-            let mut spec = compressed_spec("abc.txt", &cipher, &expected);
-            spec.extra = extra.clone();
-            spec.compression_extra = extra_bits;
-            let data = archive(&[file_block(&spec)]);
-            let entries = list_rar(&data).unwrap();
-            assert!(!entries[0].is_decryptable(), "bits {extra_bits:#x}");
-            assert!(matches!(
-                read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
-                Err(ArchiveError::Unsupported(_))
-            ));
-        }
+        // A solid-flagged first entry decrypts and unpacks
+        // against the empty dictionary; RAR 7.0 algorithm
+        // version 1 stays Unsupported even with the password.
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra.clone();
+        spec.compression_extra = 0x40;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")).unwrap(),
+            expected
+        );
+        let mut spec = compressed_spec("abc.txt", &cipher, &expected);
+        spec.extra = extra.clone();
+        spec.compression_extra = 1;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].is_decryptable());
+        assert!(matches!(
+            read_rar_entry_with_password(&data, &entries[0], Some(b"packed-pw")),
+            Err(ArchiveError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -6405,19 +8123,24 @@ mod tests {
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
 
-        // Solid and RAR 7.0 (algorithm version 1) stay Unsupported
-        // even with a decodable stream, and say so in is_readable.
-        for extra in [0x40u64, 1] {
-            let mut spec = compressed_spec("abc.txt", &packed, &expected);
-            spec.compression_extra = extra;
-            let data = archive(&[file_block(&spec)]);
-            let entries = list_rar(&data).unwrap();
-            assert!(!entries[0].is_readable());
-            assert!(matches!(
-                read_rar_entry(&data, &entries[0]),
-                Err(ArchiveError::Unsupported(_))
-            ));
-        }
+        // A solid-flagged first entry decodes against the empty
+        // dictionary; RAR 7.0 (algorithm version 1) stays
+        // Unsupported even with a decodable stream.
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.compression_extra = 0x40;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        let mut spec = compressed_spec("abc.txt", &packed, &expected);
+        spec.compression_extra = 1;
+        let data = archive(&[file_block(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].is_readable());
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Unsupported(_))
+        ));
 
         // Wrong data CRC over correctly decoded bytes.
         let mut spec = compressed_spec("abc.txt", &packed, &expected);
@@ -6875,9 +8598,20 @@ mod tests {
                 assert_eq!(bytes, expected, "mutated byte {at}");
             }
         }
-        // Solid and pre-29 unpack versions stay Unsupported even
-        // with the password (and are not marked decryptable).
-        for (flags, unp_ver) in [(LHD_SOLID, 29u8), (0, 26), (0, 20)] {
+        // A solid-flagged first entry decrypts against the empty
+        // dictionary; pre-29 unpack versions stay Unsupported
+        // even with the password (not marked decryptable).
+        let mut spec = rar4_compressed_spec(b"abc.txt", &cipher, &expected);
+        spec.flags |= LHD_PASSWORD | LHD_SOLID;
+        spec.salt = true;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)).unwrap(),
+            expected
+        );
+        for (flags, unp_ver) in [(0u16, 26u8), (0, 20)] {
             let mut spec = rar4_compressed_spec(b"abc.txt", &cipher, &expected);
             spec.flags |= LHD_PASSWORD | flags;
             spec.salt = true;
@@ -6893,19 +8627,16 @@ mod tests {
                 Err(ArchiveError::Unsupported(_))
             ));
         }
-        // A PPMd block inside a correctly decrypted stream still
-        // reports Unsupported, not wrong-password-or-corrupt.
-        let mut w = BitWriter::default();
-        w.bits(1, 1); // PPMd flag
-        w.bits(0, 7);
-        w.align();
-        let (data, _) = rar4_encrypted_compressed(&w.bytes, b"some text");
+        // A PPMd block inside a correctly decrypted stream
+        // decodes (spec-built "ab" + EOF stream).
+        let packed = hex_bytes("a30061030a7723f100");
+        let (data, _) = rar4_encrypted_compressed(&packed, b"ab");
         let entries = list_rar(&data).unwrap();
         assert!(entries[0].is_decryptable());
-        assert!(matches!(
-            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)),
-            Err(ArchiveError::Unsupported(_))
-        ));
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[0], Some(RAR4_PW)).unwrap(),
+            b"ab"
+        );
     }
 
     #[test]
@@ -6995,9 +8726,15 @@ mod tests {
     fn rar4_compressed_honest_limits_and_corruption() {
         let (packed, expected) = rar4_abc_packed();
 
-        // Solid and older unpack versions list but refuse, even
-        // with a decodable stream.
-        for (flags, unp_ver) in [(0x00c0 | LHD_SOLID, 29u8), (0x00c0, 20), (0x00c0, 26)] {
+        // A solid-flagged first entry decodes against the empty
+        // dictionary; older unpack versions list but refuse.
+        let mut spec = rar4_compressed_spec(b"abc.txt", &packed, &expected);
+        spec.flags = 0x00c0 | LHD_SOLID;
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
+        for (flags, unp_ver) in [(0x00c0u16, 20u8), (0x00c0, 26)] {
             let mut spec = rar4_compressed_spec(b"abc.txt", &packed, &expected);
             spec.flags = flags;
             spec.unp_ver = unp_ver;
@@ -7010,7 +8747,8 @@ mod tests {
             ));
         }
 
-        // PPMd block: honest Unsupported, nothing extracted.
+        // A PPMd flag with no model reset is corrupt, not a
+        // refusal: PPMd blocks themselves decode.
         let mut w = BitWriter::default();
         w.bits(1, 1); // PPMd flag
         w.bits(0, 7);
@@ -7024,7 +8762,7 @@ mod tests {
         assert!(entries[0].is_readable());
         assert!(matches!(
             read_rar_entry(&data, &entries[0]),
-            Err(ArchiveError::Unsupported(_))
+            Err(ArchiveError::Invalid(_))
         ));
 
         // VM filter symbol: honest Unsupported.
@@ -7100,7 +8838,7 @@ mod tests {
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
     }
 
-    // ---- honest-refusal depth (solid / PPMd / VM / unknown
+    // ---- honest-refusal depth (VM / unknown
     // compression features) ----
     // All fixtures below are synthetic: hand-built headers over
     // the spec-crafted streams above, plus a hand-built minimal
@@ -7134,8 +8872,7 @@ mod tests {
         // A decodable stream under each header feature: refusal
         // must come from the header, before any decoding.
         let (packed, expected) = abc_packed();
-        let cases: [(u64, u64, &str); 6] = [
-            (3, 0x40, "rar5 solid compressed entry"),
+        let cases: [(u64, u64, &str); 5] = [
             (3, 1, "rar 7.0 compression algorithm version 1"),
             (3, 2, "rar unknown compression algorithm version"),
             (6, 0, "rar5 unknown compression method"),
@@ -7193,9 +8930,10 @@ mod tests {
             out.extend_from_slice(&end_header());
             out
         };
-        // First compressed entry is self-contained and reads;
-        // the second is solid by archive declaration alone (its
-        // per-file flag is clear) and refuses by name.
+        // First compressed entry is self-contained; the second
+        // is solid by archive declaration alone (its per-file
+        // flag is clear) and decodes in context (its stream
+        // carries fresh tables and only self-references).
         let data = solid_archive(&[
             file_block(&compressed_spec("one.txt", &packed, &expected)),
             file_block(&compressed_spec("two.txt", &packed, &expected)),
@@ -7203,8 +8941,9 @@ mod tests {
         let entries = list_rar(&data).unwrap();
         assert!(!entries[0].solid && entries[0].is_readable());
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), expected);
-        assert!(entries[1].solid && !entries[1].is_readable());
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(entries[1].unsupported_reason(), None);
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected);
         // A leading directory contributes no dictionary, so the
         // first data entry after it still reads.
         let dir = FileSpec {
@@ -7226,10 +8965,12 @@ mod tests {
         ]);
         let entries = list_rar(&data).unwrap();
         assert!(entries[0].is_readable());
-        assert!(entries[1].solid);
-        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar5 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected);
 
-        // RAR4 MHD_SOLID behaves the same.
+        // RAR4 MHD_SOLID marks the same way, but the RAR4
+        // solid chain is implemented: the second entry reads
+        // against the stored seed's window.
         let packed4 = hex_bytes(RAR4_LZ_PACKED_1);
         let mut out = RAR4_SIGNATURE.to_vec();
         out.extend_from_slice(&rar4_main(MHD_SOLID));
@@ -7242,8 +8983,8 @@ mod tests {
         out.extend_from_slice(&rar4_end());
         let entries = list_rar(&out).unwrap();
         assert!(entries[0].is_readable());
-        assert!(entries[1].solid && !entries[1].is_readable());
-        assert_unsupported(read_rar_entry(&out, &entries[1]), "rar4 solid");
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&out, &entries[1]).unwrap(), RAR4_LZ_PLAIN_1);
     }
 
     #[test]
@@ -7309,15 +9050,15 @@ mod tests {
                 "unknown compression method byte",
             );
         }
-        // Solid RAR4 names the generation.
+        // A solid-flagged first RAR4 entry decodes against the
+        // empty dictionary and has no unsupported reason.
         let mut spec = rar4_compressed_spec(b"packed.txt", &packed, RAR4_LZ_PLAIN_1);
         spec.flags = LHD_SOLID;
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(
-            read_rar_entry(&data, &entries[0]),
-            "rar4 solid compressed entry",
-        );
+        assert!(entries[0].solid && entries[0].is_readable());
+        assert_eq!(entries[0].unsupported_reason(), None);
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), RAR4_LZ_PLAIN_1);
     }
 
     /// Hand-built minimal RAR4 version-29 LZ block: incomplete
@@ -7357,10 +9098,12 @@ mod tests {
         let spec = rar4_compressed_spec(b"packed.txt", &writer.bytes, b"ab");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(
+        // A non-reset PPMd block with no model to continue is
+        // corrupt, and the literal before it is not returned.
+        assert!(matches!(
             read_rar_entry(&data, &entries[0]),
-            "rar4 PPMd compressed block",
-        );
+            Err(ArchiveError::Invalid(_))
+        ));
 
         // VM-filter command after a literal: refused by name,
         // the literal is never returned as partial output.
@@ -7376,16 +9119,1100 @@ mod tests {
         assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
         assert_extract_writes_nothing(&data, "rar4-vm", "rar4 VM filter");
 
-        // PPMd-flagged empty entry refuses; an LZ-marked empty
+        // A PPMd empty entry carrying its escape EOF marker
+        // (order 2, 1 MiB) decodes to empty; a bare PPMd flag
+        // byte with no stream is corrupt. An LZ-marked empty
         // entry is accepted as empty.
+        let packed = hex_bytes("a10001fefc1c");
+        let spec = rar4_compressed_spec(b"empty.txt", &packed, b"");
+        let data = rar4_archive(&[rar4_file(&spec)]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
         let spec = rar4_compressed_spec(b"empty.txt", &[0x80], b"");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
-        assert_unsupported(read_rar_entry(&data, &entries[0]), "rar4 PPMd");
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
         let spec = rar4_compressed_spec(b"empty.txt", &[0x00], b"");
         let data = rar4_archive(&[rar4_file(&spec)]);
         let entries = list_rar(&data).unwrap();
         assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), b"");
+    }
+
+    const PPMD_PLAIN_HEX: &str = concat!(
+        "74686520717569636b2062726f776e20666f78206a756d7073206f7665722074",
+        "6865206c617a7920646f672e2074686520717569636b2062726f776e20666f78",
+        "206a756d7073206f76657220746865206c617a7920646f672e20746865207175",
+        "69636b2062726f776e20666f78206a756d7073206f76657220746865206c617a",
+        "7920646f672e2074686520717569636b2062726f776e20666f78206a756d7073",
+        "206f76657220746865206c617a7920646f672e2074686520717569636b206272",
+        "6f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e",
+        "2074686520717569636b2062726f776e20666f78206a756d7073206f76657220",
+        "746865206c617a7920646f672e2074686520717569636b2062726f776e20666f",
+        "78206a756d7073206f76657220746865206c617a7920646f672e207468652071",
+        "7569636b2062726f776e20666f78206a756d7073206f76657220746865206c61",
+        "7a7920646f672e20616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616161616161616161616161",
+        "6161616161616161616161616161616161616161616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616261626162",
+        "6162616261626162616261626162616261626162616261626162616200010203",
+        "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00010203",
+        "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223",
+        "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f02706163",
+        "6b206d7920626f782077697468206669766520646f7a656e206c6971756f7220",
+        "6a75677321207061636b206d7920626f782077697468206669766520646f7a65",
+        "6e206c6971756f72206a75677321207061636b206d7920626f78207769746820",
+        "6669766520646f7a656e206c6971756f72206a75677321207061636b206d7920",
+        "626f782077697468206669766520646f7a656e206c6971756f72206a75677321",
+        "20"
+    );
+    const PPMD_PACKED_HEX: &str = concat!(
+        "a30073f26f2ce2d39ab06a90381d103f89d90bbb3c35e6c8d65be96e9dda860a",
+        "a4b1a44aa28b347eae4995b3167be4367126ad131c4db2fd528a5bc791ef7910",
+        "bab0ce3242edff5130baa0f8cf301f4f080dcd4ab88ed8b521360df399dd3c84",
+        "d62a225778fff6feb33cdce928cbff2c00b558528d4c7159a50f6c3d519b3992",
+        "424ef2beb049a2f2a58760726b5113e766ca5e06f76e4ce87f460e073b3cae1b",
+        "1c914ee5f6bb5b105a6c9004131e5506faa9ba9533b7f2b077d79d3bdceb553c",
+        "eae87812b26aaa9bcf541b97bbf531f252c7417ad0d0f215e84f34a393c63499",
+        "68dd8bde8e6964a2c3f34f6ca4cd8505cb87012fec4b405dc60107b9596bff6e",
+        "c5ba07ae64ce1062097881ba286216c30ac65e79d9aea63f2ad7f26d9616a7ea",
+        "536be6ed74c19d609e3b8f85e3cf914085ee9f5200"
+    );
+    const PPMD_SMALL_SYMS_HEX: &str = concat!(
+        "6761656664656a67636662676569636a6963666269676a696363646264666661",
+        "68666169676161636a63656267626a636764696a6661646268646963656a6769",
+        "63616365616364666966636766616161686267636166646962686a616168666a",
+        "676964666269636268636664646363656369626961636168636a626569676268",
+        "67636463616666636763636a696467696766626268646a6a64636964666a6563",
+        "6969616567616669696a62626366616568666765686a65656868616568616466",
+        "63616261626a64676863656664656667626a6566616764636263656466676461",
+        "6362696166676661646268636a64656a69666365616262696469696769616963",
+        "6a69666a636867686166616766696a61666868616666676563676a6a616a6268",
+        "62626a63616165646962686868616764646663676a6964686364696a69646368",
+        "61646262696262656a6464656468666867696468696269616969666467686267",
+        "686266646865676a6263646a67656a6361696561686664656167666469656462",
+        "6465696161636a6a636664636a6a656965616467676a67686a69656965696268",
+        "686367616262656667676862676267646a6168636166636563676365666a6667",
+        "6166646a6861666768636a666a6569636868616866646768646a696668656a64",
+        "6766626363696162676366626464616266656a64696a656a6a65666667616a62",
+        "6a68686664656263656169636369646564656661626364616361616367676a67",
+        "6163636969636862666263616266636666646564696667626663656869636963",
+        "67616863656363696a65656561696a666769646762626963686963626a626267",
+        "6361686267656563696964636267636564626667696a656466676561656a6768",
+        "6768626868646a616663696464626a696463636361626361616562696561686a",
+        "6a64666261616762656862626763686668636967646763676664676168666268",
+        "66626a656269646162676669686364656761636263676462646761646a686769",
+        "666a6767656761636266686165616869626968676361626363686a6861666766",
+        "666769696865666762636468686a696266656966686669656966636662626867",
+        "68686a646764646668666767696261666861646163666a616461656769636466",
+        "6666676464686164646a646863616863636869666a6466616263636262666a67",
+        "6a666966646762676468646263636966626265636664696a6861656568666166",
+        "696961666a6461626a636466656868616169626a6a6266646a676669616a6269",
+        "646a656363676a64686663676663666468676865646762646763696a69616a66",
+        "65686166676568626566646961616663636365676962686a626667626a6a6762",
+        "626963616366616464696a646a62676366676562616666686265616465666165",
+        "66616867696861696262696a626765626667626a6667626669616a6966616467",
+        "69626669656665616863616765636a6262646965676167696765626162626264",
+        "6361646463666662646167666268646569686467626467686a65686467666965",
+        "6a6767696261666265656965636967686562676565676169696966676563666a",
+        "6364636662666464676a636661686a6662696168686263656a64696564656369",
+        "686362666261636a6361626963666a6662616265676368656867656863636267",
+        "69676667676161656a656561636767676361616669676868646469656a676965",
+        "626762666a626963676265636663616962656564676a6165666a636465696863",
+        "6669696664696961676161696163656765656562686764646365616963666867",
+        "69616164626a6a696a65686961636861626a6a62646167626566626661646162",
+        "69676763616a616a69686168666a666a63616865676168626969696a65646662",
+        "63676362686666686a6865666362646365666163646569676368666269696a61",
+        "61626765616765616a636a6a626a6a6769666261656164646564686169676369",
+        "63666a61646a6763646464696a6167646763646262676a656663646a64686865",
+        "6866686166696563656466686468626366636464676165616366636765686265",
+        "6769676468696568616a6161626663626662676a636162636368696363656663",
+        "61616669646765676369646a6168666a6a636867656363676a66686562656964",
+        "6661616268666461626468696a6768626669626465646868636665696a676165",
+        "6a626562686864696a6465626562656466616569626565686661686962616568",
+        "6169616268676664676467656a646869656269686261666763626a6265696362",
+        "65686269686768686a69616763626a6564696264666768626868626967626764",
+        "6168646a6a6a6468626668626161676a6665696a61656366656a656363616a65",
+        "6768626663666968646563626a66616968616966646165616a626963696a6962",
+        "6861626468686665616862696561626567666468666a696a6964656864666a64",
+        "6661646569656665696669686567666a61616a69686668656464696568626367",
+        "6764636968636765696164626168666667616667676366626465676663646468",
+        "656a616562686269676265626168626769626a61666a676867646a6363666865",
+        "646a61626368616163666a666a6962616363656a626662656265616162656767",
+        "6162616168656565636465696a686564616665646a626a686269696667616768",
+        "6666636a66666661636863696962686365636762676a6269636a686566626568",
+        "646169676262626a68656862636667666a6968686861636663616a6261646265",
+        "646164626464636a69686a626a62696a68686567616a6369646a686368686363",
+        "6465656266626166686561656562656a66636168666964676964676861626965",
+        "666461656a6969616a6968696567626a646664676a6363636362626168626265",
+        "616161686468626469636863686869656666656365676362626a6a6a68676468",
+        "696867666967696162696869616366686167616a646369636a62646765636168",
+        "676a6a6766636768646969646964676669646a62626462616166696869666363",
+        "636863616962636565626967626a6a646962616a66616463696768626a666a67",
+        "686a6a686562686468696661616261616861646867656a61696a636967646265",
+        "6461686a66626868686a63646a656a6769686662696a67616168666765646562",
+        "686a65656a65616362666368656a6a616a6561666166646169686169666a6a62",
+        "63646a6563696662636867696361656566626663646765686562616666696864",
+        "6564666769666767696462666862686263666a65636765636165656767626165",
+        "6168656a6867646265636169626565666a6267646264626963686763656a6867",
+        "62636564626663646969626562686561686567616269696867616a6265676763",
+        "62666169676a6663616664636866636661626562616162696a616863636a6a68",
+        "6366696966676a6869616762696a676567626a67626665656a63686a61626462",
+        "646566676a62646861636763626a6864686667636461676463616267616a6665",
+        "6a65696561656a656365626665696a6a69646563676969666a6462686362636a",
+        "646663666462626961646a6769686a676a6a6461696169646263686763676566",
+        "686665626a6865636568696a6761666761646767676a6361646666656269656a",
+        "666966686964636463666166666a62616163656a666567636a6a6561686a6a65",
+        "616266646a686a62636966676261616469646666656a61696a63686863636a69",
+        "666765676165666367696369686261626367626662646162666a616a646a616a",
+        "69646965626969666762656967656766646a6366676569656168646263646a68",
+        "61636763696363636a616168666a6866636a64686165616761666a6662656a62",
+        "6469636264646165616166646364676468686367686665626364636568666165",
+        "6962646a65696666626967636266666461686161686668656963656562696364",
+        "66696a6863616a6567696466646a6765646164656765676767646569676a6967",
+        "63656462656963646863666561656a64676a6567626164616767666362616163",
+        "6563686566636668626a6a616562626463616769626863666164666565696669",
+        "6a666668646368616a616a6468696767686367686969636a666a656969616368",
+        "65646664686663636365636464696965616a636a656262656a69686567636965",
+        "68636a64686768616962696961666867666968656a676263656861616a646562",
+        "686661676462666768646261636869626369696a636761696362696968686a68",
+        "68666264696761616963686664666a636366676a676366696962666666636a64",
+        "696864646a656866626861626462626162646564626162616367656967686566",
+        "666a62636964646761656a6763646967656a63626a66616966696163646a6261",
+        "6a68656464666264676565646661676866636667626965696963666366656764",
+        "63696a65676a6265616663636465696962626762686767676267686469656163",
+        "6664666863616963686368666a686561676a6364686766676762676362666161",
+        "636966636462656667686a6a6566656967676361646464686161626565636769",
+        "66616567646a6868696761636962636768676a656162666261686a616a696a67",
+        "686468666867676467616364666565676a676864616a686a6262626a65686264",
+        "626964626566686264656a6165646565666667616661676769616666686a6768",
+        "676369656563616a696a6466636a676765666367666766696868656a66626963",
+        "646a6a6a696a686163666565636164646265616569686767626a6267666a6969",
+        "64676465696669696466656963676a6a6666636364626a69696a646968676166",
+        "636567676a666a65656865686868616a6261676467616868696a666768646767",
+        "636765626665626a6a6361686665666468626566646361666a6368686468696a",
+        "6966626a68676269626a6a61656163676169616468646263696a616666636765",
+        "646765696169676a666866686964686663616263696863626166616567626a63",
+        "646267616a6861636568656a6a6a67666567666365656461676a6a6a6262686a",
+        "64646961686a6769616869696664666869686563676865636361686869696465",
+        "66636565666a656361676a696965656664696562616564656167676a62666669",
+        "6961656a6265646563646a6663696668616865676a646a65636a666167676468",
+        "636165616763636a66696967686769676762666a6563636a6a6a616563636567",
+        "6468676568696a6761656963616a666364686a6a696666636562656667636369",
+        "626961646a616668616463656964696a67656567656a69646168636366616469",
+        "62626562616a67666a67656a6464676466626767616464626862686661696367",
+        "6a6363676562626a636464626365656266686363656864696568626963626a61",
+        "666361676865656a6767616466646866666966666268646167666a636a66656a",
+        "676666686869626a616964616363646367646366696668696363656a65646869",
+        "64616a65646266666468626163686764616566636761646768626464696a6a64",
+        "6267656869666261626966696361676a67656269616968656461626568686164",
+        "646a6664686764646769616a686763626665616861636766656a656764636861",
+        "68676a69656163666567676663616667666468676866626865646563686a6a67",
+        "666664656268646164666765696965696a656163696767666467666967626464",
+        "6a6261626a68696762676661666562666664686969656a6a656465626a666666",
+        "6a61696162656a676169666161666a666163636a68646663656a686266666962",
+        "6561676661666668696567666367666965676563616764696366656961656164",
+        "64666467636166616a6569686863666762616968636263676264636962656166",
+        "6368666961656862646569696a62636a656a6161666767626a63626167616963",
+        "67666962676767636168626961646a6466686865636761656a65686964626269",
+        "6167626168646a68686365696469676a6a696366696769696661676a62646364",
+        "63656266686a66676261676363696266686a686a69696a6a6864616562696a61",
+        "676a696566646266696a676a61636664686462676a676365646a636662696864",
+        "63666762656663646a6263666762656564666463696a66636267676268636169",
+        "6568636369686369686868696a67666667616469616963616862696665626a63",
+        "63616166696a69616a616168626662656967636764686366626464676664686a",
+        "6667646a686a6666666966696168686862636761686568646262666967656668",
+        "676664636365626a6a6a6565686168656a6862666265636a6263626162686268",
+        "656a66646168616a62676866646164636466636a616a61626a6361696264656a",
+        "686466626664666a626462686368636761666965686164666369626966676868",
+        "656362696366656a64676a6563696566616766646567686169616266666a6267",
+        "67676a656765676164626a656866646864666965626667656862616a6862616a",
+        "6468656a65676763626369636662636869636964656468636a66646461676267",
+        "65666465636964676361636265616a676166636a636167686a62686a66646263",
+        "686a61666969666665636569666668676462666966676a6963696a6166616665",
+        "6361646a616361656369616768626867696967646462646966626a6267646169",
+        "6762626761636367696968686a616461646a6169656563686265666467646168",
+        "64646a62646867666365646561676267696967626463696461636a636368686a",
+        "68646668626462696569666269646466696a6465636a6a636a65686767696863",
+        "626a6468646669636a65636369676768626264676667656465646864656a6762",
+        "666969686a626964646a61656361636566676466656a696a6261626963656763",
+        "696a6763666568656867676a656969656161686461656662686a646263636469",
+        "6463676367676566656563666165666563686167626867646365646661646963",
+        "6769626a68666961646463636965646468646269676162646863626367646a61",
+        "63686565686a626a6a6362616467646a62656367696864666266696a67666168",
+        "666365626464646162666364696567676a6767666a6a676862616a6367696265",
+        "656a646a6a6a68666a6867696668646469666964686a61616465656161646161",
+        "686a656662676a68636561616464656563676467696761646765626163666363",
+        "616a66646862686964626a6363686a64696269666366666a6769636165666161",
+        "6a62626463616a64686a656a6465656965666167686462676a67646468696365",
+        "6a61626866686a686a646966616963626265676a6a6761656169676a68616262",
+        "67616267616362656a64636a6a676665696361666763656162676a6966676863",
+        "686a626a63616264656165646862696562686666646565696461626168636369",
+        "64656a66626a666565696968656269616468676a67696a63696a6763676a6968",
+        "6a6166676a6a6a63646a616163676a6764636464696769696569666561656163",
+        "69626361656965636867616269626165686264626962616a63696364636a6162",
+        "6161696969636668626964616564666267626663696264666669626467656965",
+        "6563696369646a6766656863656462646162686366636a6269696161636a6365",
+        "6966656a656a6869696468666968656463686964676962636565696665616766",
+        "656367696a6a696a6a626a6667696962666a6764616364626969646567666268",
+        "6667696a676a6961616962646365686464636669636a62636467616462686763",
+        "6a6467636a61686a686a6a6265636a6666676664656166696661696a6a616a61",
+        "646665616667696466626a63676466646665666a61636a626261676865686764",
+        "6462616767656569656769636461686769636364626766676769636566666262",
+        "6662676763636961636666656269636661656666616662626567666261686769",
+        "66686869616761656369656a6a68616861686862666661666665676468616361",
+        "6a6a696462626168646369626367666664626969676563646a63686669636a68",
+        "68666162646561686167656362636965696a626168686a656a61666a666a666a",
+        "616961646763646364686867636a696561686562626967676262656164636967",
+        "666162676a63616a646566666469656468696168616661696662666466676765",
+        "6764626a6467656461656661646365646262626766656464686163656a616264",
+        "6668656964646a6a6a68636562636667"
+    );
+    const PPMD_SMALL_STREAM_HEX: &str = concat!(
+        "66f88f78de64d9e31777d0b74cbd263f47293d57a0d63de38c96b9df70e81e10",
+        "e1ddeb9de0f2ff78d12bfbee8594a83f152aaad7c5be3a1d42ac5ff4548c3a50",
+        "4e80bcfde58b4387ceaaaef952bb876af11d9632861f8bf6746c49d2a01ea4ca",
+        "4fad7e211580877cf05591cbb78c47f42ba6893cc250fa200a09291176eb0a9f",
+        "2ec793a5f44b3d5772efed20209b60ceadd996d8efeed7724995559591e04294",
+        "8f3e003efa0caa8fa9bfdf7265f51225ec793d64474310bd7ebbc14b7645cdc6",
+        "f8edfaab2c5a64920689d18a13bb407e4116fa6c6877eead4d821654a2575cd0",
+        "14c80c3c333469c0a343f21a5acf20971368319dd3e9caa3e49844b76ee18f0d",
+        "b7012135e170ea76c9b895e44300cc9ce06acd0f5c854b885243187c3a3d6fbd",
+        "7a6b2d48f470ba7a900647abae6bf559b66e9073159fd369d808f6f2fc1d1256",
+        "02eb761675e720381e4044c096845010f0ec40aa8436054e06b451881c1880c8",
+        "fd03c7eb8265a0a4d4a7f4c482dc5f7b3e14703c921688f46cec6a7c6bc16989",
+        "fc0f90b2ce2fbba1a369600d6b8d70e697d0d598eba4a4373845418fb83d8dee",
+        "bfb272dd1e4ef196de97a2181599e387d2a93b4144e5b3ece130ca65992e305f",
+        "0cf9088426e826b8ae129ab87f69ecc45027b0208d879af54d85bd71d0c315d0",
+        "bab41d64090391efd53f730a733f90603a6d614a7df6a4db43d37636f3c834bc",
+        "29afed2c26681fdba434c5e0164b67a1d82551021f0202a96bba4e7f9d0e34f3",
+        "0cd9bfd62479123aa35d2a5d859e135004e40a0511ca2c1af12daca95e293ea2",
+        "594d8cb421627c3862c42534e157485b109b376ed939139035030c0a8592db60",
+        "292558f1e7b8b540d65cbd09b8fe59bd7113737cc64392e22a6c53862e2c41d9",
+        "5e595144d65a325a7b23e5d22ec7ca30a666410ef984c579ef110e511e13b4fc",
+        "af5ec770b429a074bce95e5d39b78e80e8b2bdce87a63eaaf802cc5e32864901",
+        "16a1a2f170ccb8b25885c4c5e5602406a1c9a75db9f70775d40775db806541e5",
+        "21cec6b1e24fe51dcc8fedfd3532883c5906722c69a0ee2ae4e191b2b1d8c204",
+        "dd5a078e6af38949b47c4670fd48ae44a758d9354fe1af91191b8eea7a81e402",
+        "cf48ab11b18dcae48d558091e856813c9aff4de4604e396ab0d240803752eeb9",
+        "b573abfba8a98abf4af1c6ce90a10bcfe136c8587133203ca861ba3a79926f3f",
+        "751bfb96223c3d13ed92e4e5896ec854ed413894b58f77ef0ca71ae8690ecfdc",
+        "d3bef8c2bd0e1f55fcbcd474d994c01eb64d6bcb29bed33eaaa9715020493a3c",
+        "a72509e1259c05162794d4da3389768d26598267703ae72538f57348807e23cc",
+        "ece8d3b3dab43bae2fe1fb30ecd0a09743bd78e22da6b7378533e81313a6d9a7",
+        "55bc56356cef25a5f4fd4d2c593a4f7d8a69db5daf1d230a5b3fbf2336f0295d",
+        "cf71ad0e721a2db62f08d7d277926d419ecae6b4bea941204def7aa13aea2da4",
+        "2c8aa4dc580a3e96b66f8c6fa427dd1a21a7e767289ba981e54b8ce41836f64e",
+        "22345c2e1fd6e1d5ed614b6f1650434bb5f248abf48f5d1e7b57fbdb4b20f3bc",
+        "b0d81baba0a60de76188d570446d8ddc4ecdb2b71edc2d5875b8a16abba318a2",
+        "b8a878b22d18941b8e0fd5ff8cb51a1a8cf5a3c658c5e64234d71bd8c04d8036",
+        "341b07c63f61fc19d955fee7be8699ea89011a76f4d6ea7d324e0491d59f2680",
+        "aeb4f4e00ec154bdd6bb2c7a97862c2957b09b7dd864178aca6895c0d47acd8b",
+        "64e2ffab0ac74f4191391219b904ce6acc2d2f5eb3663605a4c52d45828e826b",
+        "147e77028da3bc3bbf8ad680b9c5b6bf3584bf1f71f1ae0d86088aecc00099cd",
+        "b768d614d5cdeecd2ef5ed80c5d18654a4a554d86497c4e36777563102be8c81",
+        "60fc3efa35d3e4a157de731f36a5dbf6c35af372703a1871ca0f5d726a9398d7",
+        "70246572e39fb2edb175de9fd68fe4248f7e2eaa65278aebfff71bdd4c14bd54",
+        "cf3f5e4fa479c1a714f1066ba10cad7e5f2e936d923bd091235af32c32e8703e",
+        "b99f61dc314963bf9004ada8835ace615f22429d1914f74be2ffd58c16bd13d6",
+        "84ac62c882e63b0a4b0ea0e37c416c02cf8f81620928727d62b7a6ca4d82dd2c",
+        "0730a99fea64d7a2c48c905be382aa65e33978a902102243501b9349681c821a",
+        "34a15381d964f3a71765e7c2f3b3909ec39656bd0f2f1065442e0d0e31f9a033",
+        "444be35ef69f7ca99d1c887eb2971687d026663860c99c5e9d9cc027fc7502e4",
+        "d31dd3f505109b31ae7986068943ebbeb561e722a2de400df59b58e877d04c65",
+        "c50e86af5f6b7aafb201fdf62338f8605798df12c469f60ce7152f31901ea82d",
+        "a58bac0b734d7fe291d21dff04042ffc7221bf62efbdbb18a01d5f833c7ee2ad",
+        "dbf3a9ba07b2f7501389c8c4988d9794f94e705d597328e631f5dbbde42c8a21",
+        "fa4103809ca85315d89b51a4fa28238eee693bf313ca1d75907087f13fd750e6",
+        "48e1eb8441ce2a3b07edd39b4fb2997ba8bfc6cac8bc203ed3ce6be9354cf424",
+        "6cbb479994c8b12f6750a482ec0af8c2317929526e4e134ad51beac42bcaf59a",
+        "f6d45e66dbe2936d8d72385378736d1d541d7182c602ac5a0a422d9c8b2fd666",
+        "8447f9f6303995a2d4ef02bb16c0ffe7cd9ce2c6adbb3fde284cf79b95cf700f",
+        "db7720f440afda6ab05f1052593c79e2144ef1e4029347e8bf5d96f3a7234066",
+        "bab3e512b5928774efe2cecb3b8577741bce693fdc9eb1f09ca3e1ca98bc59f1",
+        "eb42582388fabc67d7cb1e25e11b03cea31d2f0f30522da569e1d82aa3fe6a9f",
+        "81cc484971d6348e09b65a4420fa1ff60ea8115d3299aec8d776ff7df21f6daa",
+        "e18f28af76517f25fb0c0af145746a62ef61e5078390baeda3e9923dd6f04332",
+        "a9b38e50582ea21d5a80926904ff16ab61e66d7fe6ded20516160d4cb08effe7",
+        "d01f69a1813837f9c6895524283290bbf5ce66b32dbd8f642162cbcd3f4f2ea3",
+        "4ec9256f88c1fde5b532a5de1fd48e0947c36836605764f071172416362a05a4",
+        "56705ae163bd79d51c7afe8b53171a4686af82b6586280ce334a5d70bb6ad591",
+        "0f115e19019deabb216827087146a18a329807ef1cfe863ac44d923a6cf65926",
+        "41716bfd3143f8a88fd4ef081468f11e3a7207428f99f55ed1c1d0ba2015d5cb",
+        "1fb0324a57eec7d94a951412db8ef26b395dbfa290f946246eda200e2351e2a9",
+        "b35ffc289532a09950107dfbcacee274fcaf7de217ca6b73f75f055408e710b3",
+        "1ed5040f5f388679b24716d8d14085a14cadbf07ce5fa7a91f8ab622b5966ee8",
+        "3d0df797dbcd925b0ba2aea81aeda6d08843cea831ec6b2d5c5d6ed4cb71239c",
+        "6572ebe65316617ea894366651f5e397db9dd719b23c69c18aa18cb741e62f80",
+        "40e5ff65286e054c66088881a2b6de6acaca8e4a39a1128f66b6ed9d3c8cb2d1",
+        "69429bd7f098ff586188eb5abbf65d67ad26a709e105174f5aa0bfbc7f96e39f",
+        "6a4b4bbf96b1d66fd6523882a0b541671a7d648dfffb9ca505b41851995abed2",
+        "4265220defb6bf959f1a2f5e8977233f0c16b16af518574e580bb0abae3781b2",
+        "ed0f0ffc015597eb2561b03df45eddf51760bf768d0089a1aa065b82089142ea",
+        "3407124422251b3e0bd0892b21082eb29c3e9824e68b1b4d41bbd7517091175d",
+        "8b7cf9693bfafe3db20efd13234be85151060751361ffc1d382e1875bf160f75",
+        "5f7e23496316558200297e1f53a08b52f90ebd2daea41d3468b0b848f2e99e71",
+        "67cb87b9f0f73be9f21a776b37f21901be29bc08854ddb6213413625512f9521",
+        "6f44b8d8e8f0d6b15f7455bc4eb412f6a9f225fb40f14e3bf70d6166d83a451b",
+        "319621b7c8c293487a504483fee037db730fe645d63329536dea6d0d0d112edb",
+        "cebd6f384dcbc0314b79681aef7f0c038bfff81901178f112a5ea22f41948535",
+        "eaded8efc1fe3035104ebe3620df5283d60c12dead6e3f8c96193821913447ea",
+        "bae10c7ddcc00aed7de8176bd14247c0c6ff88eb51ffcd73ea02399403d79c6e",
+        "95ebe6b94834a2ac8db0f478899a5bd8ef43e789d87ab3ccccd6e308c9e81933",
+        "0564d3026a35756a16bc352528b37cf8ad4209561c7ab7e7d782e8b621212720",
+        "bec7ce24484b4d72533272c17f0f42821d279c3c0801032e828c11a4bc453e55",
+        "454bdb2a3820"
+    );
+
+    // ---- PPMd variant H stage 2 (context model + dispatch) ----
+    //
+    // Packed fixtures below were produced by an independent
+    // spec-built PPMd encoder (a separate Python implementation
+    // of the published variant-H model and RAR range coder,
+    // written for these tests), never captured from this code
+    // and not from WinRAR/7-Zip, neither of which exists on
+    // this VM: they verify the model, masking, rescale,
+    // allocator/restart and escape dispatch against that
+    // encoder, and claim no real-archiver interop.
+
+    #[test]
+    fn rar4_ppmd_text_decodes() {
+        // Order 4, 1 MiB model. 1153 bytes: repeated prose,
+        // a 300-byte run and an alternating run (binary
+        // contexts, frequency rescale), bytes 0..64 twice
+        // (escapes to shorter contexts, masking; the escape
+        // byte itself as a literal via code 1), then prose.
+        let packed = hex_bytes(PPMD_PACKED_HEX);
+        let plain = hex_bytes(PPMD_PLAIN_HEX);
+        assert_eq!(
+            decompress_rar4_fresh(&packed, plain.len() as u64, 0).unwrap(),
+            plain
+        );
+        // Through a whole archive, CRC-verified.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"ppm.txt", &packed, &plain,
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[0]).unwrap(), plain);
+    }
+
+    #[test]
+    fn rar4_ppmd_escape_dispatch() {
+        // "abcd", escape-4 match (offset 2 -> distance 4,
+        // length 0+32), "x", escape-5 run (length 10+4),
+        // escape-1 literal escape byte, "end", escape-2 EOF.
+        let packed = hex_bytes("a30061036df51025790887e6c71d824a58755366cbb47a00");
+        let mut expected = b"abcd".to_vec();
+        expected.extend_from_slice(&b"abcd".repeat(8));
+        expected.extend_from_slice(&[b'x'; 15]);
+        expected.push(2);
+        expected.extend_from_slice(b"end");
+        assert_eq!(
+            decompress_rar4_fresh(&packed, expected.len() as u64, 0).unwrap(),
+            expected
+        );
+        // A match distance past the dictionary size is Invalid.
+        assert!(matches!(
+            decompress_rar4_fresh(&packed, expected.len() as u64, 2),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Explicit escape byte 200, order 6: byte 2 is an
+        // ordinary literal, 200 is escaped with code 1.
+        let packed =
+            hex_bytes("e500c86510065506173c11aa8befe0a3d54f3791d684629a833442a66dbad487740300");
+        let plain = b"escape test \xc8 and \x02 bytes \xc8\xc8 end";
+        assert_eq!(
+            decompress_rar4_fresh(&packed, plain.len() as u64, 0).unwrap(),
+            plain
+        );
+
+        // Escape-3 VM filter refuses by name, no partial output.
+        let packed = hex_bytes("a30061030a7c879700");
+        assert_unsupported(
+            decompress_rar4_fresh(&packed, 10, 0),
+            "rar4 VM filter in PPMd block",
+        );
+
+        // EOF before the unpacked size, a non-reset first block
+        // (no model to continue), and a truncated range stream
+        // are all Invalid, distinctly.
+        let packed = hex_bytes("a30061030a7723f100"); // "ab" + EOF
+        assert_eq!(decompress_rar4_fresh(&packed, 2, 0).unwrap(), b"ab");
+        assert!(matches!(
+            decompress_rar4_fresh(&packed, 3, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        assert!(matches!(
+            decompress_rar4_fresh(&[0x80, 0, 0, 0, 0], 1, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        assert!(matches!(
+            decompress_rar4_fresh(&[0xa3, 0, 0x40], 1, 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rar4_ppmd_block_switching() {
+        // PPMd "hello " + escape-0, then an LZ block of 'a's:
+        // the LZ block starts at the byte the range decoder
+        // reached (its read-ahead is the encoder's flush).
+        let mut packed = hex_bytes("a30067fb8354d74c7f6d940000");
+        let mut writer = rar4_minimal_lz_block();
+        for _ in 0..3 {
+            writer.bits(0b00, 2); // literal 'a'
+        }
+        packed.extend_from_slice(&writer.bytes);
+        assert_eq!(decompress_rar4_fresh(&packed, 9, 0).unwrap(), b"hello aaa");
+
+        // LZ 'a', end-of-block with a fresh block following,
+        // byte-aligned PPMd "bc" + EOF.
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b00, 2); // literal 'a'
+        writer.bits(0b01, 2); // end of block
+        writer.bits(1, 1); // a fresh block follows
+        while writer.nbits % 8 != 0 {
+            writer.bits(0, 1);
+        }
+        let mut packed = writer.bytes;
+        packed.extend_from_slice(&hex_bytes("a3006203059424bc00"));
+        assert_eq!(decompress_rar4_fresh(&packed, 3, 0).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn rar4_ppmd_continuation_and_large_declared_model() {
+        // Escape-0 into a non-reset PPMd block: the model
+        // continues across the block switch, only the range
+        // coder restarts.
+        let packed = hex_bytes("a30067fb8354d74c7f6d94000080862fe37c5c00aea000");
+        assert_eq!(
+            decompress_rar4_fresh(&packed, 11, 0).unwrap(),
+            b"hello world"
+        );
+        // Order 64 with a 256 MiB declared model on a 21-byte
+        // file: the sparse backing store decodes it without
+        // allocating the declared size.
+        let packed = hex_bytes("bfff6209457e9ccee8b0ebe5ba3c56b89f7396d7f8ab57422a3c00");
+        assert_eq!(
+            decompress_rar4_fresh(&packed, 21, 0).unwrap(),
+            b"big model, small file"
+        );
+    }
+
+    #[test]
+    fn rar4_ppmd_corruption_never_panics() {
+        // Every truncation and single-byte corruption of the
+        // text fixture: an error, or (only where the output
+        // was already complete / the mutation landed in flush
+        // bytes) the exact output -- never a panic, a hang, or
+        // a wrong-length success.
+        let packed = hex_bytes(PPMD_PACKED_HEX);
+        let plain = hex_bytes(PPMD_PLAIN_HEX);
+        for cut in 0..packed.len() {
+            if let Ok(out) = decompress_rar4_fresh(&packed[..cut], plain.len() as u64, 0) {
+                assert_eq!(out, plain, "truncation at {cut}");
+            }
+        }
+        for i in 0..packed.len() {
+            let mut mutated = packed.clone();
+            mutated[i] ^= 0xff;
+            if let Ok(out) = decompress_rar4_fresh(&mutated, plain.len() as u64, 0) {
+                assert_eq!(out.len(), plain.len(), "mutation at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn rar4_ppmd_small_model_restart_and_allocator() {
+        // A 16 KiB model (below the 1 MiB header minimum, so
+        // driven directly) over 6000 symbols from a 10-symbol
+        // alphabet: text meets the units and the model
+        // restarts, free blocks glue and split, and every
+        // symbol still matches the independent encoder's.
+        let stream = hex_bytes(PPMD_SMALL_STREAM_HEX);
+        let expected = hex_bytes(PPMD_SMALL_SYMS_HEX);
+        let mut model = PpmdModel::new(16 << 10, 4);
+        let mut rc = PpmdRangeDecoder::new(&stream, 0).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..expected.len() {
+            out.push(model.decode_symbol(&mut rc).unwrap().unwrap());
+        }
+        assert_eq!(out, expected);
+    }
+
+    // ---- solid RAR4 chain (dictionary + tables + PPMd model) ----
+    //
+    // The PPMd packed streams are the independent spec-encoder
+    // fixtures above, split at a block boundary across files:
+    // "hello " + escape-0 (new block) in the first file, then a
+    // non-reset PPMd block carrying "world" in the solid second
+    // file. That only decodes if the model (including the
+    // trailing escape pair's updates) continues across the
+    // file boundary while the range coder restarts from the
+    // second file's bytes. No WinRAR-produced solid archive is
+    // claimed; none exists on this VM.
+
+    fn rar4_solid_spec<'a>(
+        name: &'a [u8],
+        packed: &'a [u8],
+        expected: &[u8],
+        solid: bool,
+    ) -> Rar4Spec<'a> {
+        let mut spec = rar4_compressed_spec(name, packed, expected);
+        if solid {
+            spec.flags |= LHD_SOLID;
+        }
+        spec
+    }
+
+    const PPMD_HELLO_PACKED: &str = "a30067fb8354d74c7f6d940000";
+    const PPMD_WORLD_PACKED: &str = "80862fe37c5c00aea000";
+
+    #[test]
+    fn rar4_solid_ppmd_model_continuation_and_reset() {
+        let hello = hex_bytes(PPMD_HELLO_PACKED);
+        let world = hex_bytes(PPMD_WORLD_PACKED);
+        let ab = hex_bytes("a30061030a7723f100"); // reset, "ab" + EOF
+        let empty = hex_bytes("a10001fefc1c"); // reset, EOF only
+                                               // Solid LZ file after the PPMd files: fresh tables, one
+                                               // match reaching back over the whole window
+                                               // ("hello worldab", distance 13, length 11).
+        let table = rar4_table_lengths();
+        let main = rar4_main_lengths();
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 11, 13, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let window_match = w.bytes;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_solid_spec(b"hello.txt", &hello, b"hello ", false)),
+            rar4_file(&rar4_solid_spec(b"world.txt", &world, b"world", true)),
+            rar4_file(&rar4_solid_spec(b"ab.txt", &ab, b"ab", true)),
+            rar4_file(&rar4_solid_spec(b"empty.txt", &empty, b"", true)),
+            rar4_file(&rar4_solid_spec(
+                b"again.txt",
+                &window_match,
+                b"hello world",
+                true,
+            )),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid && entries[0].is_readable());
+        for (index, expected) in [
+            (0, &b"hello "[..]),
+            (1, b"world"),
+            (2, b"ab"),
+            (3, b""),
+            (4, b"hello world"),
+        ] {
+            assert!(entries[index].is_readable(), "entry {index}");
+            assert_eq!(entries[index].unsupported_reason(), None);
+            assert_eq!(
+                read_rar_entry(&data, &entries[index]).unwrap(),
+                expected,
+                "entry {index}"
+            );
+        }
+        // Extract end to end.
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar4-solid-ppmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar(&data, &dest).unwrap();
+        assert_eq!(written.len(), 5);
+        assert_eq!(fs::read(dest.join("world.txt")).unwrap(), b"world");
+        assert_eq!(fs::read(dest.join("again.txt")).unwrap(), b"hello world");
+        let _ = fs::remove_dir_all(&dest);
+
+        // A non-reset PPMd block with no earlier file to
+        // continue is corrupt, not Unsupported.
+        let data = rar4_archive(&[rar4_file(&rar4_solid_spec(
+            b"world.txt",
+            &world,
+            b"world",
+            true,
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // A reset block replaces the model: the "world"
+        // continuation stream no longer decodes after it.
+        let data = rar4_archive(&[
+            rar4_file(&rar4_solid_spec(b"hello.txt", &hello, b"hello ", false)),
+            rar4_file(&rar4_solid_spec(b"ab.txt", &ab, b"ab", true)),
+            rar4_file(&rar4_solid_spec(b"world.txt", &world, b"world", true)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(read_rar_entry(&data, &entries[2]).is_err());
+
+        // A predecessor that fails CRC verification fails the
+        // solid read; no partial output.
+        let mut bad = rar4_solid_spec(b"hello.txt", &hello, b"hello ", false);
+        bad.crc_override = Some(crc32(b"other!"));
+        let data = rar4_archive(&[
+            rar4_file(&bad),
+            rar4_file(&rar4_solid_spec(b"world.txt", &world, b"world", true)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rar4_solid_lz_window_tables_carry_and_reset() {
+        let table = rar4_table_lengths();
+        let main = rar4_main_lengths();
+        // File 0: literals "abc", long match (3, dist 3), end
+        // marker promising the tables carry over (256, 0, 0).
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        for byte in b"abc" {
+            rar4_lit(&mut w, &main, *byte);
+        }
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 3, 3, &mut low);
+        w.code(&main, 256);
+        w.bits(0, 1); // file ends
+        w.bits(0, 1); // tables carry over
+        w.align();
+        let first = w.bytes;
+        // File 1 (solid, no block header): repeat-last match
+        // (cache state from file 0) for "abc", then end marker
+        // promising new tables next file.
+        let mut w = BitWriter::default();
+        w.code(&main, 258); // repeat last match: "abc"
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let second = w.bytes;
+        // File 2 (solid): keep-table block delta-coded against
+        // file 0/1's lengths (all zero deltas), literal 'X',
+        // match back to the window start (dist 10, len 5:
+        // window "abcabcabc", then 'X', so "abcab").
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &table, true);
+        rar4_lit(&mut w, &main, b'X');
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 5, 10, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let third = w.bytes;
+        // File 4 (solid, after a non-solid stored reset):
+        // fresh tables, match over the stored bytes only.
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 6, 6, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let fifth = w.bytes;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_solid_spec(b"one.txt", &first, b"abcabc", false)),
+            rar4_file(&rar4_solid_spec(b"two.txt", &second, b"abc", true)),
+            rar4_file(&rar4_solid_spec(b"three.txt", &third, b"Xabcab", true)),
+            rar4_file(&rar4_stored(b"seed.txt", b"reset!")),
+            rar4_file(&rar4_solid_spec(b"four.txt", &fifth, b"reset!", true)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        for (index, expected) in [
+            (0, &b"abcabc"[..]),
+            (1, b"abc"),
+            (2, b"Xabcab"),
+            (3, b"reset!"),
+            (4, b"reset!"),
+        ] {
+            assert_eq!(
+                read_rar_entry(&data, &entries[index]).unwrap(),
+                expected,
+                "entry {index}"
+            );
+        }
+
+        // A match reaching before the solid window is corrupt.
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 4, 10, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let packed = w.bytes;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"seed.txt", b"abc")),
+            rar4_file(&rar4_solid_spec(b"bad.txt", &packed, b"abcd", true)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rar4_solid_ppmd_encrypted_and_split() {
+        let hello = hex_bytes(PPMD_HELLO_PACKED);
+        let world = hex_bytes(PPMD_WORLD_PACKED);
+        let (key, iv) = rar4_derive_key_iv(RAR4_PW, &[0xabu8; 8]).unwrap();
+        let hello_cipher = aes_cbc_encrypt(&key, &iv, &hello);
+        let world_cipher = aes_cbc_encrypt(&key, &iv, &world);
+        let enc_spec =
+            |name: &'static [u8], cipher: &[u8], plain: &[u8], solid: bool, flags: u16| {
+                let mut spec = rar4_solid_spec(name, cipher, plain, solid);
+                spec.flags |= LHD_PASSWORD | flags;
+                spec.salt = true;
+                rar4_file(&spec)
+            };
+        // Encrypted solid PPMd: each file decrypts under its
+        // own salt, then unpacks against the continuing model.
+        let data = rar4_archive(&[
+            enc_spec(b"hello.txt", &hello_cipher, b"hello ", false, 0),
+            enc_spec(b"world.txt", &world_cipher, b"world", true, 0),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].is_decryptable());
+        assert_eq!(entries[1].unsupported_reason(), None);
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "password required");
+        assert!(
+            read_rar_entry_with_password(&data, &entries[1], Some(b"wrong")).is_err(),
+            "wrong password fails the chain read"
+        );
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR4_PW)).unwrap(),
+            b"world"
+        );
+
+        // Split-volume solid PPMd, encrypted: the solid second
+        // entry's ciphertext is split across volumes; fragments
+        // reassemble, decrypt, and unpack against the model
+        // the first volume's entry built.
+        let half = world_cipher.len() / 2;
+        let v1 = rar4_volume(
+            &[
+                enc_spec(b"hello.txt", &hello_cipher, b"hello ", false, 0),
+                enc_spec(
+                    b"world.txt",
+                    &world_cipher[..half],
+                    b"world",
+                    true,
+                    LHD_SPLIT_AFTER,
+                ),
+            ],
+            true,
+        );
+        let v2 = rar4_volume(
+            &[enc_spec(
+                b"world.txt",
+                &world_cipher[half..],
+                b"world",
+                true,
+                LHD_SPLIT_BEFORE,
+            )],
+            false,
+        );
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].solid && entries[1].split && entries[1].is_decryptable());
+        assert_eq!(
+            read_rar_entry_volumes_with_password(&[&v1, &v2], &entries[1], Some(RAR4_PW)).unwrap(),
+            b"world"
+        );
+        // A lone fragment still names the split, not solid.
+        let lone = list_rar(&v1).unwrap();
+        assert_unsupported(read_rar_entry(&v1, &lone[1]), "rar multi-volume entry");
+
+        // Plain split-volume solid PPMd (no encryption), the
+        // packed stream split mid-range-code.
+        let cut = world.len() / 2;
+        let frag = |part: &[u8], flags: u16| {
+            let mut spec = rar4_solid_spec(b"world.txt", part, b"world", true);
+            spec.flags |= flags;
+            rar4_file(&spec)
+        };
+        let v1 = rar4_volume(
+            &[
+                rar4_file(&rar4_solid_spec(b"hello.txt", &hello, b"hello ", false)),
+                frag(&world[..cut], LHD_SPLIT_AFTER),
+            ],
+            true,
+        );
+        let v2 = rar4_volume(&[frag(&world[cut..], LHD_SPLIT_BEFORE)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert!(entries[1].solid && entries[1].split && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            b"world"
+        );
+    }
+
+    // ---- PPMd variant H stage 1 (header + coder primitives) ----
+    //
+    // Fixtures are spec-built bit streams; the range-decoder and
+    // SEE expected values were computed independently of this
+    // code (hand arithmetic on the published coder rules), not
+    // captured from it.
+
+    #[test]
+    fn rar4_ppmd_block_header_parsing() {
+        // Reset, order 6 (low bits 5), 16 MiB (memory byte 15),
+        // default escape 2. First byte: PPMd bit + flags 0x25.
+        let data = [0xa5, 15, 0x40, 0, 0, 0];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(
+            header,
+            PpmdBlockHeader {
+                reset: true,
+                order: Some(6),
+                memory_bytes: Some(16 << 20),
+                escape: 2,
+            }
+        );
+        assert_eq!(reader.pos, 16);
+
+        // Reset + explicit escape, order 16, 1 MiB: flags 0x6f,
+        // memory byte precedes the escape byte.
+        let data = [0xef, 0, 200];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(header.order, Some(16));
+        assert_eq!(header.memory_bytes, Some(1 << 20));
+        assert_eq!(header.escape, 200);
+        assert_eq!(reader.pos, 24);
+
+        // Order stretching above 16: code 16 -> 19, code 31 -> 64;
+        // memory byte 255 -> 256 MiB.
+        for (code, order) in [(16u8, 19u8), (31, 64)] {
+            let data = [0x80 | 0x20 | code, 255];
+            let mut reader = BitReader {
+                data: &data,
+                pos: 1,
+            };
+            let header = parse_ppmd_block_header(&mut reader).unwrap();
+            assert_eq!(header.order, Some(order));
+            assert_eq!(header.memory_bytes, Some(256 << 20));
+        }
+
+        // No reset: explicit escape only, model continues.
+        let data = [0xc0, 7];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert_eq!(
+            header,
+            PpmdBlockHeader {
+                reset: false,
+                order: None,
+                memory_bytes: None,
+                escape: 7,
+            }
+        );
+
+        // No reset, no escape byte: defaults, nothing consumed
+        // past the flag byte.
+        let data = [0x80];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        let header = parse_ppmd_block_header(&mut reader).unwrap();
+        assert!(!header.reset);
+        assert_eq!(header.escape, 2);
+        assert_eq!(reader.pos, 8);
+
+        // Order 1 on a reset block is corrupt, not a model.
+        let data = [0xa0, 0];
+        let mut reader = BitReader {
+            data: &data,
+            pos: 1,
+        };
+        assert!(matches!(
+            parse_ppmd_block_header(&mut reader),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // Truncated parameter bytes are Invalid.
+        for data in [&[0xa5][..], &[0xef, 0][..], &[0xc0][..]] {
+            let mut reader = BitReader { data, pos: 1 };
+            assert!(
+                matches!(
+                    parse_ppmd_block_header(&mut reader),
+                    Err(ArchiveError::Invalid(_))
+                ),
+                "{data:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rar4_ppmd_range_decoder_vectors() {
+        // Code register loads big-endian; threshold/decode pairs
+        // chosen consistently (start <= threshold < start+size),
+        // states computed independently.
+        let data = [0x40, 0, 0, 0, 0x80, 0xff, 0x12, 0x34];
+        let mut rc = PpmdRangeDecoder::new(&data, 0).unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0, 0x4000_0000, 0xffff_ffff, 4)
+        );
+
+        assert_eq!(rc.threshold(4), 1);
+        rc.decode(1, 1).unwrap();
+        assert_eq!((rc.low, rc.range, rc.pos), (0x3fff_ffff, 0x3fff_ffff, 4));
+
+        assert_eq!(rc.threshold(2), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!((rc.low, rc.range), (0x3fff_ffff, 0x1fff_ffff));
+
+        assert_eq!(rc.threshold(256), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(rc.range, 0x001f_ffff);
+
+        assert_eq!(rc.threshold(16), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(rc.range, 0x0001_ffff);
+
+        // Narrow range with unsettled top byte: the carry-less
+        // clamp (range = distance to the next 0x8000 boundary)
+        // fires twice, shifting in 0x80 then 0xff.
+        assert_eq!(rc.threshold(1000), 0);
+        rc.decode(0, 1).unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0xffff_0000, 0x0000_80ff, 0x0001_0000, 6)
+        );
+
+        // Binary decisions on the 2^14 probability scale.
+        let mut rc = PpmdRangeDecoder::new(&data, 0).unwrap();
+        assert!(!rc.decode_bit(8192).unwrap());
+        assert_eq!((rc.low, rc.range), (0, 0x7fff_e000));
+        assert!(rc.decode_bit(4096).unwrap());
+        assert_eq!((rc.low, rc.range), (0x1fff_f000, 0x5fff_f000));
+        assert!(!rc.decode_bit(16383).unwrap());
+        assert_eq!((rc.low, rc.range), (0x1fff_f000, 0x5ffe_4001));
+        assert!(rc.decode_bit(1).unwrap());
+        assert_eq!((rc.low, rc.range), (0x2001_6ff9, 0x5ffc_c008));
+
+        // Clamp in isolation: range 0x4000 below an unsettled top
+        // byte clamps to 0x100 before shifting.
+        let tail = [0x5a, 0xa5];
+        let mut rc = PpmdRangeDecoder {
+            data: &tail,
+            pos: 0,
+            low: 0x00ff_ff00,
+            code: 0x00ff_ff80,
+            range: 0x4000,
+        };
+        rc.normalize().unwrap();
+        assert_eq!(
+            (rc.low, rc.code, rc.range, rc.pos),
+            (0xffff_0000, 0xffff_805a, 0x0001_0000, 1)
+        );
+
+        // Truncation and underflow are Invalid, never a guess.
+        assert!(matches!(
+            PpmdRangeDecoder::new(&[0x40, 0, 0], 0),
+            Err(ArchiveError::Invalid(_))
+        ));
+        let mut rc = PpmdRangeDecoder {
+            data: &[],
+            pos: 0,
+            low: 0,
+            code: 0,
+            range: 0,
+        };
+        assert!(matches!(rc.normalize(), Err(ArchiveError::Invalid(_))));
+    }
+
+    #[test]
+    fn rar4_ppmd_see_and_bin_prob_vectors() {
+        // SEE row 0: summ 80, shift 3; escape estimate 10 leaves
+        // summ 70. Four updates exhaust the count: summ doubles,
+        // period lengthens to 24, shift grows to 4.
+        let mut see = PpmdSee::new(0);
+        assert_eq!((see.summ, see.shift, see.count), (80, 3, 4));
+        assert_eq!(see.escape_freq(), 10);
+        assert_eq!(see.summ, 70);
+        for _ in 0..4 {
+            see.update();
+        }
+        assert_eq!((see.summ, see.shift, see.count), (140, 4, 24));
+        assert_eq!(see.escape_freq(), 8);
+        assert_eq!(see.summ, 132);
+
+        // SEE row 24 (largest): summ 1040, estimate 130.
+        let mut see = PpmdSee::new(24);
+        assert_eq!(see.summ, 1040);
+        assert_eq!(see.escape_freq(), 130);
+        assert_eq!(see.summ, 910);
+
+        // No bump at r == 1; the r == 0 bump keeps a drained
+        // cell's escape at 1, never 0.
+        let mut see = PpmdSee {
+            summ: 8,
+            shift: 3,
+            count: 4,
+        };
+        assert_eq!(see.escape_freq(), 1);
+        assert_eq!(see.summ, 7);
+        let mut see = PpmdSee {
+            summ: 7,
+            shift: 3,
+            count: 4,
+        };
+        assert_eq!(see.escape_freq(), 1);
+        assert_eq!(see.summ, 7);
+
+        // Binary probability adaptation, mean step (8192+32)>>7=64.
+        assert_eq!(ppmd_bin_prob_update(8192, false), 8256);
+        assert_eq!(ppmd_bin_prob_update(8192, true), 8128);
+        assert_eq!(ppmd_bin_prob_update(16384, false), 16384 + 128 - 128);
+        assert_eq!(PPMD_EXP_ESCAPE[0], 25);
+        assert_eq!(PPMD_EXP_ESCAPE[15], 2);
+        assert_eq!(PPMD_EXP_ESCAPE[8192 >> 10], 4);
+    }
+
+    #[test]
+    fn rar4_ppmd_truncated_header_is_invalid() {
+        // A truncated PPMd header (reset flag, memory byte
+        // missing) is corrupt data, and extraction writes
+        // nothing.
+        let data = rar4_archive(&[rar4_file(&rar4_compressed_spec(
+            b"ppm.txt",
+            &[0xa5],
+            b"some text",
+        ))]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[0]),
+            Err(ArchiveError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -7432,10 +10259,10 @@ mod tests {
     }
 
     #[test]
-    fn solid_split_entries_refuse_by_feature_not_split() {
-        // A lone solid fragment names solid (it would refuse in
-        // the complete set too), and the merged split entry
-        // refuses the same way through the volume reader.
+    fn solid_split_entries_decode_in_complete_set() {
+        // A lone solid fragment names the split (the complete
+        // set decodes it), and the merged split entry reads and
+        // extracts through the volume reader.
         let (packed, expected) = abc_packed();
         let half = packed.len() / 2;
         let mut a = split_spec("abc.txt", &packed[..half], &expected, FLAG_SPLIT_AFTER);
@@ -7446,21 +10273,19 @@ mod tests {
         b.compression_extra = 0x40;
         let v1 = rar5_volume(0, &[file_block(&a)], true);
         let entries = list_rar(&v1).unwrap();
-        assert_unsupported(read_rar_entry(&v1, &entries[0]), "rar5 solid");
+        assert_unsupported(read_rar_entry(&v1, &entries[0]), "rar multi-volume entry");
         let v2 = rar5_volume(1, &[file_block(&b)], false);
         let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
-        assert!(entries[0].split && entries[0].solid && !entries[0].is_readable());
-        assert_unsupported(
-            read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
-            "rar5 solid",
+        assert!(entries[0].split && entries[0].solid && entries[0].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[0]).unwrap(),
+            expected
         );
-        let dest = std::env::temp_dir().join(format!(
-            "crabby-rar-refuse-solid-split-{}",
-            std::process::id()
-        ));
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar-solid-split-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
-        assert_unsupported(extract_rar_volumes(&[&v1, &v2], &dest), "rar5 solid");
-        assert!(!dest.exists());
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("abc.txt")).unwrap(), expected);
         let _ = fs::remove_dir_all(&dest);
     }
 
@@ -7470,7 +10295,7 @@ mod tests {
     // carry placeholder ciphertext). No WinRAR/rar-produced
     // archive is claimed. Reconciled with main's RAR
     // encryption: decryptable encrypted entries (RAR5 AES-256 /
-    // RAR4 AES-128, stored or non-solid compressed, split or
+    // RAR4 AES-128, stored or compressed, solid or not, split or
     // not) have no unsupported reason and ask for their
     // password; only entries a password cannot help with refuse
     // by exact combination.
@@ -7721,8 +10546,9 @@ mod tests {
             let lone = list_rar(&v1).unwrap();
             assert_unsupported(read_rar_entry(&v1, &lone[0]), "rar multi-volume entry");
         }
-        // RAR4 still-unsupported encrypted split combinations:
-        // solid (stored/compressed), pre-AES, and saltless.
+        // RAR4 encrypted split solid entries are decryptable
+        // (stored and compressed alike); pre-AES and saltless
+        // combinations still refuse by exact combination.
         let rar4_case = |method: u8, extra_flags: u16, salt: bool, unp_ver: u8, needle: &str| {
             let frag = |part: &'static [u8], flags: u16| {
                 let mut spec = rar4_stored(b"secret.bin", part);
@@ -7749,20 +10575,26 @@ mod tests {
             let lone = list_rar(&v1).unwrap();
             assert_unsupported(read_rar_entry(&v1, &lone[0]), needle);
         };
-        rar4_case(
-            0x30,
-            LHD_SOLID,
-            true,
-            29,
-            "rar4 encrypted split-volume solid stored entry",
-        );
-        rar4_case(
-            0x33,
-            LHD_SOLID,
-            true,
-            29,
-            "rar4 encrypted split-volume solid compressed entry",
-        );
+        for method in [0x30u8, 0x33] {
+            let frag = |part: &'static [u8], flags: u16| {
+                let mut spec = rar4_stored(b"secret.bin", part);
+                spec.method = method;
+                spec.flags = flags | LHD_PASSWORD | LHD_SOLID;
+                spec.salt = true;
+                spec.unp_size = Some(full.len() as u64);
+                spec.crc_override = Some(crc32(full));
+                rar4_file(&spec)
+            };
+            let v1 = rar4_volume(&[frag(b"01234567", LHD_SPLIT_AFTER)], true);
+            let v2 = rar4_volume(&[frag(b"89abcdef", LHD_SPLIT_BEFORE)], false);
+            let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+            assert!(entries[0].solid && entries[0].is_decryptable());
+            assert_eq!(entries[0].unsupported_reason(), None);
+            assert_unsupported(
+                read_rar_entry_volumes(&[&v1, &v2], &entries[0]),
+                "rar4 encrypted entry (password required)",
+            );
+        }
         rar4_case(
             0x30,
             0,
@@ -7966,5 +10798,511 @@ mod tests {
             read_rar_entry(&data, &entries[0]),
             "unknown compression method byte",
         );
+    }
+
+    // ---- solid-archive extraction ----
+    // Fixtures are spec-built synthetic streams (no rar/unrar/
+    // 7z tool exists on this VM, so no WinRAR-produced solid
+    // archive is claimed): the second entry's stream carries no
+    // Huffman tables and its matches reach back into the first
+    // entry's unpacked bytes, so it can only decode through the
+    // solid dictionary chain. Expected outputs are computed
+    // independently of the decoder (pattern arithmetic below).
+
+    /// RAR5 solid continuation for `abc_packed`'s 28-byte output:
+    /// no tables (carried from the previous file), one match of
+    /// length 9 at distance 28 (the whole previous file), then
+    /// repeat-last. Yields 18 bytes of the "abc" pattern.
+    fn rar5_solid_continuation() -> (Vec<u8>, Vec<u8>) {
+        let mut writer = BitWriter::default();
+        writer.code(&nc_lengths(), 262 + 7); // length slot 7 => len 9
+        writer.code(&dc_lengths(), 9); // distance slot 9: base 25
+        writer.bits(3, 3); // +3 => distance 28
+        writer.code(&nc_lengths(), 257); // repeat last match
+        let packed = compressed_block(writer, false, true);
+        let expected: Vec<u8> = b"abc".iter().copied().cycle().take(18).collect();
+        (packed, expected)
+    }
+
+    fn solid_spec<'a>(name: &'a str, packed: &'a [u8], expected: &[u8]) -> FileSpec<'a> {
+        let mut spec = compressed_spec(name, packed, expected);
+        spec.compression_extra = 0x40; // solid
+        spec
+    }
+
+    #[test]
+    fn rar5_solid_chain_tables_window_stored_and_reset() {
+        let (packed1, expected1) = abc_packed();
+        let (packed2, expected2) = rar5_solid_continuation();
+        // Stored solid entry feeds the window; the next solid
+        // entry (fresh tables) matches the stored bytes, then
+        // reaches all the way back to the first file.
+        let stored_bytes = b"XYZ!";
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.code(&nc_lengths(), 262 + 2); // len 4
+        writer.code(&dc_lengths(), 3); // distance 4: the stored bytes
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 11); // distance base 49
+        writer.code(&ldc_lengths(), 5); // low distance +5 => 54
+        let packed4 = compressed_block(writer, true, true);
+        let expected4 = b"XYZ!abcabc".to_vec();
+        let mut stored_spec = stored("seed.bin", stored_bytes);
+        stored_spec.compression_extra = 0x40;
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+            file_block(&stored_spec),
+            file_block(&solid_spec("four.txt", &packed4, &expected4)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid);
+        assert!(entries[1..].iter().all(|e| e.solid && e.is_readable()));
+        assert!(entries.iter().all(|e| e.unsupported_reason().is_none()));
+        // Reading a solid entry alone rebuilds its context.
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+        assert_eq!(read_rar_entry(&data, &entries[3]).unwrap(), expected4);
+        assert_eq!(
+            read_rar_entry_index_with_password(&data, 3, None).unwrap(),
+            expected4
+        );
+        let dest = std::env::temp_dir().join(format!("crabby-rar5-solid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let written = extract_rar(&data, &dest).unwrap();
+        assert_eq!(written.len(), 4);
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        assert_eq!(fs::read(dest.join("four.txt")).unwrap(), expected4);
+        let _ = fs::remove_dir_all(&dest);
+
+        // Archive-level solid declaration: per-file flags clear,
+        // the table-less continuation still decodes in context.
+        let mut solid_archive = RAR5_SIGNATURE.to_vec();
+        solid_archive.extend_from_slice(&block(HEADER_MAIN, 0, &[0x04], &[], &[]));
+        solid_archive.extend_from_slice(&file_block(&compressed_spec(
+            "one.txt", &packed1, &expected1,
+        )));
+        solid_archive.extend_from_slice(&file_block(&compressed_spec(
+            "two.txt", &packed2, &expected2,
+        )));
+        solid_archive.extend_from_slice(&end_header());
+        let entries = list_rar(&solid_archive).unwrap();
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry(&solid_archive, &entries[1]).unwrap(),
+            expected2
+        );
+
+        // A non-solid entry resets the chain: the solid entry
+        // after it matches the reset entry's bytes, not older
+        // dictionary content (distance 6 from "reset!").
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 4); // distance base 5, 1 extra bit
+        writer.bits(1, 1); // distance 6
+        let packed_reset = compressed_block(writer, true, true);
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+            file_block(&stored("reset.txt", b"reset!")),
+            file_block(&solid_spec("after.txt", &packed_reset, b"reset!")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[3]).unwrap(), b"reset!");
+    }
+
+    #[test]
+    fn rar5_solid_filter_and_failure_modes() {
+        let (packed1, expected1) = abc_packed();
+        // Solid entry with a delta filter over its first 12
+        // bytes, then a match back into the first file. Filter
+        // ranges address this entry; the match reads the window.
+        let desired = b"hello world!";
+        let mut raw_delta = Vec::new();
+        for channel in 0..2 {
+            let mut prev = 0u8;
+            let mut at = channel;
+            while at < desired.len() {
+                raw_delta.push(prev.wrapping_sub(desired[at]));
+                prev = desired[at];
+                at += 2;
+            }
+        }
+        let mut writer = BitWriter::default();
+        writer.tables();
+        writer.filter(0, 12, 0, Some(2));
+        for &byte in &raw_delta {
+            writer.literal(byte);
+        }
+        writer.code(&nc_lengths(), 262 + 4); // len 6
+        writer.code(&dc_lengths(), 10); // distance base 33
+        writer.code(&ldc_lengths(), 7); // +7 => distance 40
+        let packed2 = compressed_block(writer, true, true);
+        let mut expected2 = desired.to_vec();
+        expected2.extend_from_slice(b"abcabc");
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.bin", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+
+        // A match reaching before the window is Invalid, never a
+        // panic or mis-decode.
+        let mut writer = BitWriter::default();
+        writer.code(&nc_lengths(), 262 + 2); // len 4
+        writer.code(&dc_lengths(), 12); // distance base 65
+        writer.bits(2, 1); // high extra: +32
+        writer.code(&ldc_lengths(), 3); // +3 => distance 100 > 28
+        let packed_far = compressed_block(writer, false, true);
+        let data = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("far.txt", &packed_far, b"abcd")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::Invalid(_))
+        ));
+
+        // An earlier entry that fails CRC verification fails the
+        // solid target too, and extract writes nothing.
+        let (packed2, expected2) = rar5_solid_continuation();
+        let mut first = compressed_spec("one.txt", &packed1, &expected1);
+        first.crc_override = Some(crc32(b"other"));
+        let data = archive(&[
+            file_block(&first),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar(&data, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dest);
+
+        // A solid entry read against an archive that does not
+        // contain it refuses for missing dictionary context.
+        let good = archive(&[
+            file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+            file_block(&solid_spec("two.txt", &packed2, &expected2)),
+        ]);
+        let entries = list_rar(&good).unwrap();
+        let other = archive(&[file_block(&stored("x.txt", b"x"))]);
+        assert_unsupported(
+            read_rar_entry(&other, &entries[1]),
+            "dictionary context unavailable",
+        );
+    }
+
+    /// RAR4 solid pair: first entry ends with the table-carry
+    /// end marker (256, file-end 0, new-tables 0); the solid
+    /// second entry has no table header at all and matches back
+    /// into the first file, then repeats that distance.
+    fn rar4_solid_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let main = rar4_main_lengths();
+        let table = rar4_table_lengths();
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        for byte in b"abc" {
+            rar4_lit(&mut w, &main, *byte);
+        }
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 9, 3, &mut low); // 12 bytes
+        w.code(&main, 256);
+        w.bits(0, 1); // file ends
+        w.bits(0, 1); // tables carry to the next solid file
+        w.align();
+        let expected1: Vec<u8> = b"abc".iter().copied().cycle().take(12).collect();
+        let packed1 = w.bytes;
+
+        let mut w = BitWriter::default();
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 12, 12, &mut low); // whole first file
+        rar4_rep_match(&mut w, 0, 6); // distance 12 again
+        rar4_end_block(&mut w, &main, true); // next file: new tables
+        w.align();
+        let expected2: Vec<u8> = b"abc".iter().copied().cycle().take(18).collect();
+        (packed1, expected1, w.bytes, expected2)
+    }
+
+    #[test]
+    fn rar4_solid_chain_table_carry_keep_tables_and_stored_seed() {
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        // Third solid entry carries delta tables (keep flag, all
+        // deltas zero) after the second declared new tables.
+        let main = rar4_main_lengths();
+        let table = rar4_table_lengths();
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &table, true);
+        for byte in b"XYZ" {
+            rar4_lit(&mut w, &main, *byte);
+        }
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 6, 3, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let packed3 = w.bytes;
+        let expected3 = b"XYZXYZXYZ".to_vec();
+        let solid4 = |name: &'static [u8], packed: &'static [u8], expected: &[u8]| {
+            let mut spec = rar4_compressed_spec(name, packed, expected);
+            spec.flags |= LHD_SOLID;
+            spec
+        };
+        // Leak the packed buffers so specs can borrow them.
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        let packed2: &'static [u8] = Box::leak(packed2.into_boxed_slice());
+        let packed3: &'static [u8] = Box::leak(packed3.into_boxed_slice());
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&solid4(b"two.txt", packed2, &expected2)),
+            rar4_file(&solid4(b"three.txt", packed3, &expected3)),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(!entries[0].solid);
+        assert!(entries[1..].iter().all(|e| e.solid && e.is_readable()));
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), expected2);
+        assert_eq!(read_rar_entry(&data, &entries[2]).unwrap(), expected3);
+        let dest = std::env::temp_dir().join(format!("crabby-rar4-solid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar(&data, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        assert_eq!(fs::read(dest.join("three.txt")).unwrap(), expected3);
+        let _ = fs::remove_dir_all(&dest);
+
+        // Archive-level MHD_SOLID: per-file flags clear, the
+        // table-less continuation still decodes in context.
+        let mut out = RAR4_SIGNATURE.to_vec();
+        out.extend_from_slice(&rar4_main(MHD_SOLID));
+        out.extend_from_slice(&rar4_file(&rar4_compressed_spec(
+            b"one.txt", packed1, &expected1,
+        )));
+        out.extend_from_slice(&rar4_file(&rar4_compressed_spec(
+            b"two.txt", packed2, &expected2,
+        )));
+        out.extend_from_slice(&rar4_end());
+        let entries = list_rar(&out).unwrap();
+        assert!(entries[1].solid && entries[1].is_readable());
+        assert_eq!(read_rar_entry(&out, &entries[1]).unwrap(), expected2);
+
+        // A stored seed feeds the dictionary a solid match
+        // reaches into.
+        let mut w = BitWriter::default();
+        rar4_emit_tables(&mut w, &table, &[0; RAR4_TABLE_SIZE], false);
+        let mut low = (0, 0, false);
+        rar4_long_match(&mut w, 8, 8, &mut low);
+        rar4_end_block(&mut w, &main, true);
+        w.align();
+        let packed_seed: &'static [u8] = Box::leak(w.bytes.into_boxed_slice());
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"seed.txt", b"seedseed")),
+            rar4_file(&solid4(b"two.txt", packed_seed, b"seedseed")),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_eq!(read_rar_entry(&data, &entries[1]).unwrap(), b"seedseed");
+    }
+
+    #[test]
+    fn rar4_solid_bare_ppmd_flag_and_vm_refuse_no_partial_output() {
+        // First entry ends declaring new tables for the next
+        // file, so the solid second entry starts a fresh block
+        // (PPMd flag / VM command are then visible as such).
+        let (packed1, expected1) = rar4_abc_packed();
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        // Solid PPMd entry after a good first entry.
+        let mut spec = rar4_compressed_spec(b"two.txt", &[0x80], b"ab");
+        spec.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid);
+        // PPMd decodes now, but a bare flag byte is a truncated
+        // non-reset header with no model to continue: corrupt,
+        // and no partial output.
+        assert!(matches!(
+            read_rar_entry(&data, &entries[1]),
+            Err(ArchiveError::Invalid(_))
+        ));
+        let dest = std::env::temp_dir().join(format!(
+            "crabby-rar-refuse-{}-rar4-solid-ppmd",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dest);
+        assert!(extract_rar(&data, &dest).is_err());
+        assert!(!dest.exists(), "failed extract must write nothing");
+        let _ = fs::remove_dir_all(&dest);
+        // Solid VM-filter entry (minimal LZ tables, then the VM
+        // command symbol).
+        let mut writer = rar4_minimal_lz_block();
+        writer.bits(0b10, 2); // VM filter command
+        writer.align();
+        let packed_vm: &'static [u8] = Box::leak(writer.bytes.into_boxed_slice());
+        let mut spec = rar4_compressed_spec(b"two.txt", packed_vm, b"ab");
+        spec.flags |= LHD_SOLID;
+        let data = rar4_archive(&[
+            rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert_unsupported(read_rar_entry(&data, &entries[1]), "rar4 VM filter");
+        assert_extract_writes_nothing(&data, "rar4-solid-vm", "rar4 VM filter");
+    }
+
+    #[test]
+    fn encrypted_solid_entries_decrypt_then_unpack_in_chain() {
+        // RAR5: encrypted compressed first entry, solid encrypted
+        // compressed continuation (own record, table-less stream
+        // matching into the first file's plaintext).
+        let (packed1, expected1) = abc_packed();
+        let (_, cipher1, extra) = rar5_encrypted_compressed(&packed1, &expected1, true, false);
+        let (packed2, expected2) = rar5_solid_continuation();
+        let keys = derive_rar5_keys(b"packed-pw", &[0x42u8; 16], 10).unwrap();
+        let cipher2 = aes_cbc_encrypt(&keys.key, &[0x24u8; 16], &packed2);
+        let mut first = compressed_spec("one.txt", &cipher1, &expected1);
+        first.extra = extra.clone();
+        let mut second = solid_spec("two.txt", &cipher2, &expected2);
+        second.extra = extra;
+        let data = archive(&[file_block(&first), file_block(&second)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].encrypted && entries[1].is_decryptable());
+        assert_eq!(entries[1].unsupported_reason(), None);
+        let err = read_rar_entry(&data, &entries[1]).unwrap_err();
+        assert!(err.to_string().contains("password required"), "{err}");
+        assert!(read_rar_entry_with_password(&data, &entries[1], Some(b"wrong")).is_err());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(b"packed-pw")).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_with_password(&data, &dest, Some(b"packed-pw")).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4: encrypted compressed first entry, solid encrypted
+        // table-less continuation.
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        let (_, cipher1) = rar4_encrypted_compressed(&packed1, &expected1);
+        let (key, iv) = rar4_derive_key_iv(RAR4_PW, &[0xabu8; 8]).unwrap();
+        let cipher2 = aes_cbc_encrypt(&key, &iv, &packed2);
+        let cipher1: &'static [u8] = Box::leak(cipher1.into_boxed_slice());
+        let cipher2: &'static [u8] = Box::leak(cipher2.into_boxed_slice());
+        let mut first = rar4_compressed_spec(b"one.txt", cipher1, &expected1);
+        first.flags |= LHD_PASSWORD;
+        first.salt = true;
+        let mut second = rar4_compressed_spec(b"two.txt", cipher2, &expected2);
+        second.flags |= LHD_PASSWORD | LHD_SOLID;
+        second.salt = true;
+        let data = rar4_archive(&[rar4_file(&first), rar4_file(&second)]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].encrypted && entries[1].is_decryptable());
+        assert!(read_rar_entry_with_password(&data, &entries[1], None).is_err());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR4_PW)).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar4-solid-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_with_password(&data, &dest, Some(RAR4_PW)).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4 encrypted stored solid entry after a plain seed.
+        let plain = b"secretseed";
+        let cipher = aes_cbc_encrypt(&key, &iv, plain);
+        let cipher: &'static [u8] = Box::leak(cipher.into_boxed_slice());
+        let mut spec = rar4_stored(b"two.txt", cipher);
+        spec.flags |= LHD_PASSWORD | LHD_SOLID;
+        spec.salt = true;
+        spec.unp_size = Some(plain.len() as u64);
+        spec.crc_override = Some(crc32(plain));
+        let data = rar4_archive(&[
+            rar4_file(&rar4_stored(b"seed.txt", b"seedseed")),
+            rar4_file(&spec),
+        ]);
+        let entries = list_rar(&data).unwrap();
+        assert!(entries[1].solid && entries[1].is_decryptable());
+        assert_eq!(
+            read_rar_entry_with_password(&data, &entries[1], Some(RAR4_PW)).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn split_solid_entries_decode_with_prior_context() {
+        // RAR5: solid continuation split across two volumes,
+        // its dictionary seed wholly in volume 1.
+        let (packed1, expected1) = abc_packed();
+        let (packed2, expected2) = rar5_solid_continuation();
+        let half = packed2.len() / 2;
+        let mut a = split_spec("two.txt", &packed2[..half], &expected2, FLAG_SPLIT_AFTER);
+        a.method = 3;
+        a.compression_extra = 0x40;
+        let mut b = split_spec("two.txt", &packed2[half..], &expected2, FLAG_SPLIT_BEFORE);
+        b.method = 3;
+        b.compression_extra = 0x40;
+        let v1 = rar5_volume(
+            0,
+            &[
+                file_block(&compressed_spec("one.txt", &packed1, &expected1)),
+                file_block(&a),
+            ],
+            true,
+        );
+        let v2 = rar5_volume(1, &[file_block(&b)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].split && entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar5-solid-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
+
+        // RAR4: same shape in legacy volumes.
+        let (packed1, expected1, packed2, expected2) = rar4_solid_pair();
+        let packed1: &'static [u8] = Box::leak(packed1.into_boxed_slice());
+        let packed2: &'static [u8] = Box::leak(packed2.into_boxed_slice());
+        let half = packed2.len() / 2;
+        let frag = |data: &'static [u8], flags: u16| {
+            let mut spec = rar4_compressed_spec(b"two.txt", data, &expected2);
+            spec.flags |= LHD_SOLID | flags;
+            rar4_file(&spec)
+        };
+        let v1 = rar4_volume(
+            &[
+                rar4_file(&rar4_compressed_spec(b"one.txt", packed1, &expected1)),
+                frag(&packed2[..half], LHD_SPLIT_AFTER),
+            ],
+            true,
+        );
+        let v2 = rar4_volume(&[frag(&packed2[half..], LHD_SPLIT_BEFORE)], false);
+        let entries = list_rar_volumes(&[&v1, &v2]).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].split && entries[1].solid && entries[1].is_readable());
+        assert_eq!(
+            read_rar_entry_volumes(&[&v1, &v2], &entries[1]).unwrap(),
+            expected2
+        );
+        let dest =
+            std::env::temp_dir().join(format!("crabby-rar4-solid-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        extract_rar_volumes(&[&v1, &v2], &dest).unwrap();
+        assert_eq!(fs::read(dest.join("two.txt")).unwrap(), expected2);
+        let _ = fs::remove_dir_all(&dest);
     }
 }
