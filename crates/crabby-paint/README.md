@@ -31,6 +31,14 @@ cargo run -p crabby-paint -- --theme glass --view dynamics --render out.png
 cargo run -p crabby-paint -- --view selection --render out.png
 ```
 
+Headless screenshot states (`--view`, also `CRABBY_PAINT_VIEW`):
+dynamics, text, text-edit, text-selected, text-ime, font,
+gradient, shapes, layers, selection, picker, adjustment,
+a11y-focus, blank (new blank canvas), rotate (document
+rotated 90 degrees), and mask-paint (mask Hide painting
+mode), each
+driven through the same activation paths as the window.
+
 Open reads PNG/JPEG/GIF/WebP/BMP through the engine decoder,
 and `.crabbypaint` projects (detected by magic) with layers,
 masks, opacity and blend modes intact. The path field in the
