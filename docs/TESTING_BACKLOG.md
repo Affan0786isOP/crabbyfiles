@@ -445,6 +445,16 @@ app, the testing still owed before the app can be called done.
 - [ ] Sensitive-entry handling: never bulk-revealed, excluded
       from Search provider; backup-store recovery after corruption
 
+## Firewall bundle (2026-12-17)
+
+- [ ] Real Windows Defender + macOS socketfilterfw/pf verification
+      of rule toggle/create/delete plans on hardware
+- [ ] Full dialog/form i18n beyond chrome strings; Orca/UIA/
+      VoiceOver pass over the a11y semantic tree
+- [ ] Live log tailing design; anchored audit head hash;
+      typed-phrase destructive confirmation for agent actions
+- [ ] Backend rule-reorder apply design (analysis-only today)
+
 ## Shared platform (chief lane, shared duty)
 
 - [ ] Full workspace test suite + gallery recount at each
