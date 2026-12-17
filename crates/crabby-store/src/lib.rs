@@ -106,7 +106,8 @@ pub use state::{
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
-    accept_fetched_manifest, check_remote_updates, check_remote_updates_gated, discard_staged,
+    accept_fetched_manifest, cached_manifest_epoch, check_remote_updates, check_remote_updates_gated,
+    discard_staged,
     download_and_stage, download_delta_and_stage, fetch_bytes, fetch_remote_manifest,
     fetch_remote_signed_manifest, gate_fetched_manifest, install_staged, load_cached_manifest,
     parse_pubkey_hex, pending_staged, plan_download, remote_config_from_env, require_secure_url,
